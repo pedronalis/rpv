@@ -1,4 +1,4 @@
-struct Screen { width: f32, height: f32 }
+struct Screen { width: f32, height: f32, radius: f32, shadow: f32 }
 var<immediate> screen: Screen;
 @group(0) @binding(0) var<storage, read> words: array<u32>;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) local: vec2<f32>, @location(1) @interpolate(flat) quad: u32 }
@@ -29,10 +29,11 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
     var outline = 0.0;
-    for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
-        if x*x+y*y <= 5 { outline = max(outline,coverage(q,at+vec2(x,y))); }
+    let radius = i32(ceil(screen.radius));
+    for (var y = -radius; y <= radius; y++) { for (var x = -radius; x <= radius; x++) {
+        if f32(x*x+y*y) <= screen.radius*screen.radius+0.5 { outline = max(outline,coverage(q,at+vec2(x,y))); }
     } }
-    let shadow = coverage(q,at-vec2(2,2))*0.7;
+    let shadow = coverage(q,at-vec2(i32(round(screen.shadow))))*0.75;
     let total = max(alpha,max(outline*0.9,shadow));
     return vec4(ink*alpha,total);
 }
