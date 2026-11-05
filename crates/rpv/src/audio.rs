@@ -196,6 +196,27 @@ impl Audio {
         s.anchor = Instant::now();
         s.paused = paused;
     }
+    /// Unpauses so that the clock reaches its current position only once the frames already queued
+    /// on the swapchain, which still show the paused image, are on screen.
+    pub fn resume_after(&mut self, until_visible: f64) {
+        let clock = self.clock();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Real output already delays the first sample by its latency; only the remainder is padded.
+        let latency = if self.simulated { 0.0 } else { s.latency };
+        let samples = ((until_visible - latency).max(0.0) * self.rate as f64).round() as i64;
+        let shift = samples as f64 / self.rate as f64;
+        // The timeline starts `shift` earlier, so the output plays that much silence first.
+        s.start -= shift;
+        for block in &mut s.blocks {
+            block.0 += samples;
+        }
+        if let Some(end) = &mut s.queued_end {
+            *end += samples;
+        }
+        s.at_anchor = clock - shift;
+        s.anchor = Instant::now();
+        s.paused = false;
+    }
     pub fn finish(&mut self) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).eof = true;
     }
@@ -215,6 +236,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     channels: u16,
     latency: f64,
 ) {
+    s.latency = latency;
     if s.paused || (s.eof && s.samples.is_empty()) {
         for out in data {
             *out = T::from_sample(0.0);
@@ -223,7 +245,6 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     }
     s.at_anchor = s.start + s.played as f64 / rate as f64;
     s.anchor = Instant::now();
-    s.latency = latency;
     for frame in data.chunks_mut(channels as usize) {
         while let Some(&(start, count)) = s.blocks.front() {
             if start >= s.played as i64 {
@@ -334,6 +355,16 @@ mod pacing_regressions {
 #[cfg(test)]
 mod delayed_audio_test {
     use super::*;
+    #[test]
+    fn resuming_waits_for_frames_already_queued() {
+        let mut a = Audio::new(true);
+        a.reset(5.0);
+        a.pause(true);
+        a.resume_after(0.050);
+        assert!((a.clock() - 4.95).abs() < 0.002, "clock {}", a.clock());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!((a.clock() - 5.01).abs() < 0.008, "clock {}", a.clock());
+    }
     #[test]
     fn delayed_audio_is_silent_until_its_pts() {
         let mut a = Audio::new(true);

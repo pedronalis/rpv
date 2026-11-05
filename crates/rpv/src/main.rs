@@ -310,7 +310,18 @@ impl App {
                 if self.preroll && rows.iter().any(|r| r.seq >= self.preroll_start_id) {
                     self.preroll = false;
                     if let Some(media) = &mut self.playback {
-                        media.audio.pause(self.paused);
+                        if self.paused {
+                            media.audio.pause(true);
+                        } else {
+                            // Frames queued during preroll still show the first image; FIFO shows them one
+                            // refresh apart after the last reported present.
+                            let until = rows.iter().filter(|r| r.actual_ns > 0).max_by_key(|r| r.seq).map_or(0, |r| {
+                                let queued = gpu.present_id.saturating_sub(r.seq);
+                                (r.actual_ns + queued * gpu.refresh_period_ns())
+                                    .saturating_sub(rpv_bridge::monotonic_ns())
+                            });
+                            media.audio.resume_after(until as f64 / 1e9);
+                        }
                     }
                 }
                 if let Some(log) = self.log.as_mut() {
