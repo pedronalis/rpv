@@ -1,5 +1,7 @@
 #[path = "gpu_video.rs"]
 mod video;
+#[path = "gpu_osd.rs"]
+mod osd;
 // Vulkan device, swapchain and presentation with measured timing.
 
 use ash::vk::TaggedStructure;
@@ -28,6 +30,7 @@ enum Clock {
 }
 
 struct Swapchain {
+    format: vk::Format,
     handle: vk::SwapchainKHR,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
@@ -38,6 +41,8 @@ struct Swapchain {
 
 pub struct Gpu {
     video: Option<video::VideoGpu>,
+    osd: Option<osd::OsdGpu>,
+    pub overlay_dirty: bool,
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     extra_latency_ns: i64,
@@ -168,7 +173,7 @@ impl Gpu {
 
         let size = window.inner_size();
         let mut gpu = Gpu {
-            video: None, video_pts: None, last_actual_ns: 0, extra_latency_ns: 0, metadata: Default::default(),
+            video: None, osd: None, overlay_dirty: true, video_pts: None, last_actual_ns: 0, extra_latency_ns: 0, metadata: Default::default(),
             _entry: entry,
             instance,
             surface_fn,
@@ -178,7 +183,7 @@ impl Gpu {
             device,
             queue,
             swapchain_fn,
-            sc: Swapchain { handle: vk::SwapchainKHR::null(), extent: vk::Extent2D::default(), images: vec![], views: vec![], render_done: vec![] },
+            sc: Swapchain { format: vk::Format::UNDEFINED, handle: vk::SwapchainKHR::null(), extent: vk::Extent2D::default(), images: vec![], views: vec![], render_done: vec![] },
             pool,
             cmds,
             acquired,
@@ -291,7 +296,7 @@ impl Gpu {
                 render_done.push(self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             }
         }
-        self.sc = Swapchain { handle, extent, images, views, render_done };
+        self.sc = Swapchain { format: format.format, handle, extent, images, views, render_done };
 
         self.refresh_ns = 0;
         self.clock = match stage {
@@ -548,6 +553,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.destroy_osd();
             self.destroy_video();
             self.destroy_swapchain_parts();
             self.swapchain_fn.destroy_swapchain(self.sc.handle, None);

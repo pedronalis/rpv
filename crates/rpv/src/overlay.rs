@@ -6,9 +6,9 @@ impl TextRenderer {
         let attachments: Vec<_> = attachments.iter().map(|a| (a.name.clone(),a.data.clone())).collect();
         Self { catalog: rpv_text::catalog::Catalog::discover(&attachments,override_font) }
     }
-    pub fn pack(&mut self, text: &str, width: u32, height: u32, progress: Option<f64>) -> Result<Vec<u32>, String> {
-        let size = (height as f32/24.0).max(12.0);
-        let baseline = height as i32-(height/12).max(16) as i32;
+    pub fn pack(&mut self, text: &str, width: u32, height: u32, video_height: u32, progress: Option<f64>) -> Result<Vec<u32>, String> {
+        let size = (video_height as f32/24.0).max(12.0);
+        let baseline = ((height+video_height)/2) as i32-(video_height/12).max(16) as i32;
         let (mut words,text_width) = self.catalog.pack(text,size,width,baseline)?;
         if text_width > width.saturating_sub(24) {
             let size = (size*width.saturating_sub(24) as f32/text_width as f32).max(1.0);

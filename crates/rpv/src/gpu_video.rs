@@ -1,7 +1,7 @@
 use super::*;
 use rpv_core::{PixelFormat, VideoFrame};
 
-struct Buffer { handle: vk::Buffer, memory: vk::DeviceMemory, size: u64 }
+pub(super) struct Buffer { pub(super) handle: vk::Buffer, pub(super) memory: vk::DeviceMemory, pub(super) size: u64 }
 pub(super) struct VideoGpu {
     input: Buffer, output: Buffer, image: vk::Image, memory: vk::DeviceMemory,
     pipeline: vk::Pipeline, layout: vk::PipelineLayout, descriptor_layout: vk::DescriptorSetLayout,
@@ -12,7 +12,7 @@ impl Gpu {
         let props = unsafe { self.instance.get_physical_device_memory_properties(self.pdev) };
         (0..props.memory_type_count).find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags)).ok_or_else(|| "no compatible Vulkan memory".into())
     }
-    fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Res<Buffer> {
+    pub(super) fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Res<Buffer> {
         unsafe {
             let handle = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
             let req = self.device.get_buffer_memory_requirements(handle);
@@ -24,7 +24,7 @@ impl Gpu {
     fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
         unsafe {
             let size = width as u64 * height as u64 * 4;
-            let input = self.buffer(size * 4+17*1024*1024, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let input = self.buffer(size * 3, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let output = self.buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
             let image = self.device.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::B8G8R8A8_UNORM).extent(vk::Extent3D { width, height, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
             let req = self.device.get_image_memory_requirements(image);
@@ -71,15 +71,17 @@ impl Gpu {
             if depth == 8 { values.extend(plane.data.iter().map(|&b| b as u32)); }
             else { values.extend(plane.data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)); }
         }
-        let _overlay_at = if let Some(o) = overlay { let offset = values.len() as u32; values.extend_from_slice(o); offset } else { 0 };
+
         if values.len() as u64 * 4 > v.input.size { return Err("video upload exceeds buffer".into()); }
         }
-        let params = [frame.width, frame.height, cw, ch, depth, u32::from(frame.color.full_range), frame.color.matrix as u32, if overlay.is_some() { frame.width*frame.height+2*cw*ch } else { 0 }];
+        let params = [frame.width, frame.height, cw, ch, depth, u32::from(frame.color.full_range), frame.color.matrix as u32, 0];
         if upload { unsafe {
             let mapped = self.device.map_memory(v.input.memory, 0, v.input.size, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.cast::<u32>(), values.len());
             self.device.unmap_memory(v.input.memory);
         } }
+        self.upload_osd(overlay)?;
+        let v = self.video.as_ref().unwrap();
         let f = self.frame;
         unsafe { self.device.wait_for_fences(&[self.fences[f]], true, u64::MAX)?; }
         let (index, _) = unsafe { self.swapchain_fn.acquire_next_image(self.sc.handle, u64::MAX, self.acquired[f], vk::Fence::null()) }?;
@@ -112,7 +114,7 @@ impl Gpu {
             let x = (e.width as i32-w)/2; let y = (e.height as i32-h)/2;
             let blit = [vk::ImageBlit::default().src_subresource(layers).src_offsets([vk::Offset3D::default(), vk::Offset3D { x: frame.width as i32, y: frame.height as i32, z: 1 }]).dst_subresource(layers).dst_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x+w, y: y+h, z: 1 }])];
             self.device.cmd_blit_image(cb, v.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR);
-            barrier(&self.device, cb, image, (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE), (vk::ImageLayout::PRESENT_SRC_KHR, vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE));
+            self.draw_osd(cb, index, overlay.is_some())?;
             self.device.end_command_buffer(cb)?;
             let waits = [vk::SemaphoreSubmitInfo::default().semaphore(self.acquired[f]).stage_mask(vk::PipelineStageFlags2::TRANSFER)];
             let signals = [vk::SemaphoreSubmitInfo::default().semaphore(self.sc.render_done[index as usize]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];

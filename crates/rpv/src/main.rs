@@ -118,13 +118,14 @@ impl App {
                 let visible = self.osd.visible(self.epoch.elapsed());
                 let progress = if visible { Some(media.duration().map_or(0.0, |d| position/d.as_secs_f64().max(0.001))) } else { None };
                 if let Some(window) = &self.window { window.set_cursor_visible(visible); }
-                let key = format!("{}x{}:{:?}:{text}",frame.width,frame.height,progress.map(|p| (p*frame.width as f64) as u32));
+                let screen = gpu.extent();
+                let key = format!("{}x{}:{:?}:{text}",screen.width,screen.height,progress.map(|p| (p*screen.width as f64) as u32));
                 if key != self.overlay_key {
                     self.overlay_key = key;
                     self.overlay = if text.is_empty() && progress.is_none() { None } else {
-                        match self.text_renderer.pack(&text, frame.width, frame.height, progress) { Ok(o) => Some(o), Err(e) => { eprintln!("rpv: legenda: {e}"); None } }
+                        match self.text_renderer.pack(&text, screen.width, screen.height, (frame.height as f64*(screen.width as f64/frame.width as f64).min(screen.height as f64/frame.height as f64)).round() as u32, progress) { Ok(o) => Some(o), Err(e) => { eprintln!("rpv: legenda: {e}"); None } }
                     };
-                    gpu.video_pts = None;
+                    gpu.overlay_dirty = true;
                 }
                 gpu.draw_video(frame, self.overlay.as_deref())
             } else { gpu.draw_test_pattern(self.bar_x) }
