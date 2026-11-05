@@ -1,0 +1,9 @@
+[package]
+name = "rpv-bridge"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rpv-core = { path = "../rpv-core" }
+ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat", "swresample"] }
