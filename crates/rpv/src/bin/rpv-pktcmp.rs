@@ -9,6 +9,7 @@ fn compare(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
         .as_deref()
     {
         Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+        Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
         _ => return Err("no native demuxer for this container".into()),
     };
     let mut count = 0;

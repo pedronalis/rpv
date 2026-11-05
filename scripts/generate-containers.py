@@ -24,3 +24,42 @@ for extension in ['mkv','mp4']:
 
 subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(data/'h264.mkv'),'-c','copy','-live','1',str(data/'no-duration.mkv')],check=True)
 subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(data/'h264.mkv'),'-f','lavfi','-i','sine=sample_rate=48000:duration=3','-c:v','copy','-c:a','aac','-threads','4','-live','1',str(data/'audio-tail.mkv')],check=True)
+
+# Exercise several fragments, explicit base offsets, and an initial empty edit.
+for name, extra in [
+    ('h264-multifragment.mp4', ['-movflags','frag_keyframe+empty_moov+default_base_moof','-frag_duration','500000']),
+    ('h264-explicit-base.mp4', ['-movflags','frag_keyframe+empty_moov','-frag_duration','500000']),
+    ('h264-offset.mp4', ['-output_ts_offset','0.5']),
+]:
+    subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(data/'h264.mp4'),'-map','0','-c','copy',*extra,str(data/name)],check=True)
+
+# Widen the chunk offsets and the movie header without moving the preceding mdat.
+import struct
+def wide_movie(blob):
+    result=bytearray()
+    at=0
+    while at < len(blob):
+        size,kind=struct.unpack_from('>I4s',blob,at)
+        payload=blob[at+8:at+size]
+        if kind in [b'moov',b'trak',b'mdia',b'minf',b'stbl']:
+            payload=wide_movie(payload)
+        elif kind==b'stco':
+            count=struct.unpack_from('>I',payload,4)[0]
+            payload=payload[:8]+b''.join(struct.pack('>Q',struct.unpack_from('>I',payload,8+i*4)[0]) for i in range(count))
+            kind=b'co64'
+        if kind==b'moov':
+            result+=struct.pack('>I4sQ',1,kind,16+len(payload))+payload
+        else:
+            result+=struct.pack('>I4s',8+len(payload),kind)+payload
+        at+=size
+    return result
+(data/'h264-wide.mp4').write_bytes(wide_movie((data/'h264.mp4').read_bytes()))
+
+d=data
+for codec in ['ac3','eac3','libopus','flac']:
+ subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(d/'h264.mkv'),'-i',str(d/f'{codec}.mka'),'-map','0:v','-map','1:a','-c','copy','-strict','-2',str(d/f'mp4-{codec}.mp4')],check=True)
+for codec,encoder in [('vp9','libvpx-vp9'),('mpeg4','mpeg4')]:
+ subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(d/'h264.mkv'),'-i',str(d/'aac.mka'),'-map','0:v','-map','1:a','-c:v',encoder,'-threads','4','-c:a','copy',str(d/f'mp4-{codec}.mp4')],check=True)
+subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(d/'h264.mp4'),'-map','0:v','-map','0:a','-c:v','copy','-c:a','libmp3lame','-threads','4',str(d/'mp4-mp3.mp4')],check=True)
+
+subprocess.run(['nice','-n','10','ffmpeg','-v','error','-y','-threads','4','-i',str(data/'h264.mp4'),'-map','0','-c','copy','-movflags','faststart',str(data/'h264-faststart.mp4')],check=True)

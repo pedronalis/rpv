@@ -62,57 +62,147 @@ impl TextRenderer {
     }
 }
 
-use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,mpsc},thread};
-struct Job {key:String,text:String,width:u32,height:u32,video_height:u32,progress:Option<f64>}
-type Reply=(String,Result<Arc<[u32]>,String>);
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, mpsc},
+    thread,
+};
+struct Job {
+    key: String,
+    text: String,
+    width: u32,
+    height: u32,
+    video_height: u32,
+    progress: Option<f64>,
+}
+type Reply = (String, Result<Arc<[u32]>, String>);
 /// At most one queued job plus one running job; replies cannot be dropped.
 /// The producer drains replies before every submission, bounding outstanding results.
 /// Bounded work queue: font rasterization never blocks the presentation thread.
 pub struct OverlayThread {
-    jobs:Option<mpsc::SyncSender<Job>>,replies:mpsc::Receiver<Reply>,thread:Option<thread::JoinHandle<()>>,
-    cache:BTreeMap<String,Result<Arc<[u32]>,String>>,in_flight:BTreeSet<String>,
+    jobs: Option<mpsc::SyncSender<Job>>,
+    replies: mpsc::Receiver<Reply>,
+    thread: Option<thread::JoinHandle<()>>,
+    cache: BTreeMap<String, Result<Arc<[u32]>, String>>,
+    in_flight: BTreeSet<String>,
 }
 impl OverlayThread {
-    pub fn new(attachments:&[Attachment],font:Option<&std::path::Path>)->Self {
-        let mut renderer=TextRenderer::new(attachments,font);
-        let (jobs,input)=mpsc::sync_channel::<Job>(1);let (output,replies)=mpsc::channel();
-        let thread=thread::spawn(move ||while let Ok(job)=input.recv() {
-            let result=renderer.pack(&job.text,job.width,job.height,job.video_height,job.progress).map(Arc::from);
-            if output.send((job.key,result)).is_err() {break;}
+    pub fn new(attachments: &[Attachment], font: Option<&std::path::Path>) -> Self {
+        let mut renderer = TextRenderer::new(attachments, font);
+        let (jobs, input) = mpsc::sync_channel::<Job>(1);
+        let (output, replies) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            while let Ok(job) = input.recv() {
+                let result = renderer
+                    .pack(
+                        &job.text,
+                        job.width,
+                        job.height,
+                        job.video_height,
+                        job.progress,
+                    )
+                    .map(Arc::from);
+                if output.send((job.key, result)).is_err() {
+                    break;
+                }
+            }
         });
-        Self {jobs:Some(jobs),replies,thread:Some(thread),cache:BTreeMap::new(),in_flight:BTreeSet::new()}
+        Self {
+            jobs: Some(jobs),
+            replies,
+            thread: Some(thread),
+            cache: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
+        }
     }
-    pub fn request(&mut self,key:&str,text:&str,width:u32,height:u32,video_height:u32,progress:Option<f64>)->Option<Result<Arc<[u32]>,String>> {
-        while let Ok((key,result))=self.replies.try_recv() {self.in_flight.remove(&key);self.cache.insert(key.clone(),result);if self.cache.len()>4 {let victim=self.cache.keys().find(|k| k.as_str()!=key).cloned();if let Some(victim)=victim {self.cache.remove(&victim);}}}
-        if let Some(result)=self.cache.get(key) {return Some(result.clone());}
+    pub fn request(
+        &mut self,
+        key: &str,
+        text: &str,
+        width: u32,
+        height: u32,
+        video_height: u32,
+        progress: Option<f64>,
+    ) -> Option<Result<Arc<[u32]>, String>> {
+        while let Ok((key, result)) = self.replies.try_recv() {
+            self.in_flight.remove(&key);
+            self.cache.insert(key.clone(), result);
+            if self.cache.len() > 4 {
+                let victim = self.cache.keys().find(|k| k.as_str() != key).cloned();
+                if let Some(victim) = victim {
+                    self.cache.remove(&victim);
+                }
+            }
+        }
+        if let Some(result) = self.cache.get(key) {
+            return Some(result.clone());
+        }
         if !self.in_flight.contains(key) {
-            let job=Job {key:key.into(),text:text.into(),width,height,video_height,progress};
-            if self.jobs.as_ref().unwrap().try_send(job).is_ok() {self.in_flight.insert(key.into());}
+            let job = Job {
+                key: key.into(),
+                text: text.into(),
+                width,
+                height,
+                video_height,
+                progress,
+            };
+            if self.jobs.as_ref().unwrap().try_send(job).is_ok() {
+                self.in_flight.insert(key.into());
+            }
         }
         None
     }
 }
-impl Drop for OverlayThread {fn drop(&mut self) {self.jobs.take();if let Some(thread)=self.thread.take() {let _=thread.join();}}}
+impl Drop for OverlayThread {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 #[cfg(test)]
 mod worker_tests {
     use super::*;
-    #[test] fn worker_returns_glyph_quads_and_can_be_dropped_with_pending_work() {
-        let mut worker=OverlayThread::new(&[],None);let started=std::time::Instant::now();
-        let first=worker.request("one","字幕 مرحبا",640,360,360,None);assert!(first.is_none());assert!(started.elapsed()<std::time::Duration::from_millis(100));
-        loop {if let Some(result)=worker.request("one","字幕 مرحبا",640,360,360,None) {assert!(result.unwrap()[1]>3);break;}assert!(started.elapsed()<std::time::Duration::from_secs(10));thread::yield_now();}
-        let _=worker.request("two","Ação e vídeo",640,360,360,None);
+    #[test]
+    fn worker_returns_glyph_quads_and_can_be_dropped_with_pending_work() {
+        let mut worker = OverlayThread::new(&[], None);
+        let started = std::time::Instant::now();
+        let first = worker.request("one", "字幕 مرحبا", 640, 360, 360, None);
+        assert!(first.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        loop {
+            if let Some(result) = worker.request("one", "字幕 مرحبا", 640, 360, 360, None) {
+                assert!(result.unwrap()[1] > 3);
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        }
+        let _ = worker.request("two", "Ação e vídeo", 640, 360, 360, None);
     }
 }
 
 #[cfg(test)]
 mod saturation_regression {
     use super::*;
-    #[test] fn rapid_requests_and_cache_eviction_do_not_lose_the_final_caption() {
-        let mut worker=OverlayThread::new(&[],None);
-        for i in 0..1000 {let _=worker.request(&format!("caption-{i}"),"Ação e vídeo",640,360,360,None);std::thread::yield_now();}
-        let started=std::time::Instant::now();
-        for key in ["final","caption-0","final"] {
-            loop {if let Some(result)=worker.request(key,"字幕",640,360,360,None) {assert!(result.unwrap()[1]>0);break;}assert!(started.elapsed()<std::time::Duration::from_secs(10));std::thread::yield_now();}
+    #[test]
+    fn rapid_requests_and_cache_eviction_do_not_lose_the_final_caption() {
+        let mut worker = OverlayThread::new(&[], None);
+        for i in 0..1000 {
+            let _ = worker.request(&format!("caption-{i}"), "Ação e vídeo", 640, 360, 360, None);
+            std::thread::yield_now();
+        }
+        let started = std::time::Instant::now();
+        for key in ["final", "caption-0", "final"] {
+            loop {
+                if let Some(result) = worker.request(key, "字幕", 640, 360, 360, None) {
+                    assert!(result.unwrap()[1] > 0);
+                    break;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::yield_now();
+            }
         }
     }
 }

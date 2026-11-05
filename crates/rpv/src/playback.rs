@@ -36,6 +36,7 @@ impl Playback {
             .as_deref()
         {
             Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+            Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
             _ => Box::new(BridgeDemuxer::open(path)?),
         };
         let info = demux
@@ -56,7 +57,9 @@ impl Playback {
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(
-            cfg!(test) || audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
+            cfg!(test)
+                || audio_index.is_none()
+                || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
         let sidecar = match std::fs::read_to_string(path.with_extension("srt")) {
             Ok(text) => crate::subtitle::parse_srt(&text).cues,
@@ -80,7 +83,8 @@ impl Playback {
             current: None,
             pending: VecDeque::new(),
             eof: false,
-            decoded_end: 0.0, decoded_audio_end: 0.0,
+            decoded_end: 0.0,
+            decoded_audio_end: 0.0,
             last_video_pts: None,
             frame_step: 1.0 / 24.0,
         })
@@ -95,20 +99,30 @@ impl Playback {
             {
                 self.current = self.pending.pop_front();
             }
-            if self.eof || self.pending.len()>=16 || self.pending.back().is_some_and(|f| seconds(f.pts,self.time_base)>time+0.25) {
+            if self.eof
+                || self.pending.len() >= 16
+                || self
+                    .pending
+                    .back()
+                    .is_some_and(|f| seconds(f.pts, self.time_base) > time + 0.25)
+            {
                 return Ok(());
             }
             match self.demux.read_packet()? {
                 Some(packet) if packet.stream == self.video_index => {
-                    self.video.send(&packet)?;
-                    while let Some(frame) = self.video.receive()? {
+                    if recover_decode(self.video.send(&packet))?.is_none() {
+                        continue;
+                    }
+                    while let Some(frame) = recover_decode(self.video.receive())?.flatten() {
                         self.queue_video(frame);
                     }
                 }
                 Some(packet) if Some(packet.stream) == self.audio_index => {
                     if let Some(decoder) = &mut self.audio_decoder {
-                        decoder.send(&packet)?;
-                        while let Some(mut frame) = decoder.receive()? {
+                        if recover_decode(decoder.send(&packet))?.is_none() {
+                            continue;
+                        }
+                        while let Some(mut frame) = recover_decode(decoder.receive())?.flatten() {
                             let mut pts = seconds(frame.pts, self.audio_time_base);
                             if let Some(target) = self.discard_audio_before {
                                 if !trim_audio(&mut frame, &mut pts, target) {
@@ -116,7 +130,11 @@ impl Playback {
                                 }
                                 self.discard_audio_before = None;
                             }
-                            self.decoded_audio_end=self.decoded_audio_end.max(pts+frame.samples.len() as f64/frame.channels.max(1) as f64/frame.sample_rate.max(1) as f64);
+                            self.decoded_audio_end = self.decoded_audio_end.max(
+                                pts + frame.samples.len() as f64
+                                    / frame.channels.max(1) as f64
+                                    / frame.sample_rate.max(1) as f64,
+                            );
                             self.audio.enqueue(&frame, pts);
                         }
                     }
@@ -146,8 +164,8 @@ impl Playback {
                 Some(_) => (),
                 None => {
                     if let Some(decoder) = &mut self.audio_decoder {
-                        decoder.finish()?;
-                        while let Some(mut frame) = decoder.receive()? {
+                        let _ = recover_decode(decoder.finish())?;
+                        while let Some(mut frame) = recover_decode(decoder.receive())?.flatten() {
                             let mut pts = seconds(frame.pts, self.audio_time_base);
                             if let Some(target) = self.discard_audio_before {
                                 if !trim_audio(&mut frame, &mut pts, target) {
@@ -155,13 +173,17 @@ impl Playback {
                                 }
                                 self.discard_audio_before = None;
                             }
-                            self.decoded_audio_end=self.decoded_audio_end.max(pts+frame.samples.len() as f64/frame.channels.max(1) as f64/frame.sample_rate.max(1) as f64);
+                            self.decoded_audio_end = self.decoded_audio_end.max(
+                                pts + frame.samples.len() as f64
+                                    / frame.channels.max(1) as f64
+                                    / frame.sample_rate.max(1) as f64,
+                            );
                             self.audio.enqueue(&frame, pts);
                         }
                     }
                     self.audio.finish();
-                    self.video.finish()?;
-                    while let Some(frame) = self.video.receive()? {
+                    let _ = recover_decode(self.video.finish())?;
+                    while let Some(frame) = recover_decode(self.video.receive())?.flatten() {
                         self.queue_video(frame);
                     }
                     self.eof = true;
@@ -171,7 +193,8 @@ impl Playback {
     }
     pub fn duration(&self) -> Option<Duration> {
         self.demux.duration().or_else(|| {
-            (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0).then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
+            (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0)
+                .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
         })
     }
     fn queue_video(&mut self, frame: VideoFrame) {
@@ -222,7 +245,8 @@ impl Playback {
         self.pending.clear();
         self.current = None;
         self.eof = false;
-        self.decoded_end = 0.0; self.decoded_audio_end=0.0;
+        self.decoded_end = 0.0;
+        self.decoded_audio_end = 0.0;
         self.last_video_pts = None;
         self.discard_audio_before = Some(time);
         self.audio.reset(time);
@@ -350,8 +374,9 @@ mod resume_eof_tests {
 
     #[test]
     fn unknown_duration_includes_audio_that_outlasts_video() {
-        let mut p=Playback::open(&fixture("audio-tail.mkv")).unwrap();
-        p.advance(10.0).unwrap();assert!(p.eof);
+        let mut p = Playback::open(&fixture("audio-tail.mkv")).unwrap();
+        p.advance(10.0).unwrap();
+        assert!(p.eof);
         assert!((3.0..3.1).contains(&p.duration().unwrap().as_secs_f64()));
     }
     #[test]
@@ -367,5 +392,51 @@ mod resume_eof_tests {
         assert_eq!(p.audio_index, Some(1));
         assert_eq!(p.subtitle_index, Some(3));
         assert!((p.audio.clock() - 0.5).abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+mod mp4_corruption_tests {
+    use super::*;
+    #[test]
+    fn broken_aac_packet_does_not_stop_later_video() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let mut demux = rpv_mp4::Mp4Demuxer::open(&source).unwrap();
+        let mut seen = 0;
+        let bad = loop {
+            let p = demux.read_packet().unwrap().unwrap();
+            if p.stream == 1 {
+                seen += 1;
+                if seen == 20 {
+                    break p.data;
+                }
+            }
+        };
+        let mut bytes = std::fs::read(source).unwrap();
+        let at = bytes.windows(bad.len()).position(|w| w == bad).unwrap();
+        bytes[at..at + bad.len()].fill(0xff);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/corrupt-aac-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let mut p = Playback::open(&path).unwrap();
+        let result = p.advance(10.0);
+        std::fs::remove_file(path).unwrap();
+        result.expect("one corrupt packet must not terminate playback");
+        assert!(p.eof);
+        assert!(seconds(p.current.as_ref().unwrap().pts, p.time_base) > 1.9);
+    }
+}
+
+// A damaged compressed packet must not terminate subsequent audio/video playback.
+fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Invalid(e)) => {
+            eprintln!("rpv: skipping corrupt compressed packet: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }

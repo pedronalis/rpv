@@ -55,7 +55,9 @@ fn parse_args() -> Result<Opts, String> {
                     .next()
                     .and_then(|s| s.parse().ok())
                     .ok_or("--duration precisa de segundos")?;
-                if !s.is_finite() || s<0.0 || s>1e9 {return Err("duração inválida".into());}
+                if !s.is_finite() || s < 0.0 || s > 1e9 {
+                    return Err("duração inválida".into());
+                }
                 opts.duration = Some(Duration::from_secs_f64(s));
             }
             other if other.starts_with('-') => return Err(format!("opção desconhecida: {other}")),
@@ -145,8 +147,11 @@ impl App {
         self.save_position();
         match rpv::playback::Playback::open(&next) {
             Ok(mut p) => {
-                p.audio.pause(true);p.audio.reset(0.0);
-                if let Err(e)=p.advance(0.0) {return self.fail(el,e);}
+                p.audio.pause(true);
+                p.audio.reset(0.0);
+                if let Err(e) = p.advance(0.0) {
+                    return self.fail(el, e);
+                }
                 if let Ok(Some(saved)) =
                     rpv::controls::load_position(&rpv::controls::state_path(), &next)
                 {
@@ -161,9 +166,11 @@ impl App {
                 self.overlay_key.clear();
                 self.playback = Some(p);
                 self.opts.file = Some(next);
-                self.paused = false;self.preroll=true;
+                self.paused = false;
+                self.preroll = true;
                 if let Some(g) = &mut self.gpu {
-                    g.video_pts = None;self.preroll_start_id=g.present_id+1;
+                    g.video_pts = None;
+                    self.preroll_start_id = g.present_id + 1;
                 }
             }
             Err(e) => self.fail(el, e),
@@ -225,24 +232,59 @@ impl App {
                     screen.height,
                     progress.map(|p| (p * screen.width as f64) as u32)
                 );
-                let video_height=(frame.height as f64*(screen.width as f64/frame.width as f64).min(screen.height as f64/frame.height as f64)).round() as u32;
-                if key!=self.overlay_key {
-                    if text.is_empty() && progress.is_none() {self.overlay=None;self.overlay_key=key.clone();gpu.overlay_dirty=true;}
-                    else if let Some(result)=self.text_renderer.request(&key,&text,screen.width,screen.height,video_height,progress) {
-                        self.overlay=match result {Ok(words)=>Some(words),Err(e)=>{eprintln!("rpv: legenda: {e}");None}};
-                        self.overlay_key=key.clone();gpu.overlay_dirty=true;
+                let video_height = (frame.height as f64
+                    * (screen.width as f64 / frame.width as f64)
+                        .min(screen.height as f64 / frame.height as f64))
+                .round() as u32;
+                if key != self.overlay_key {
+                    if text.is_empty() && progress.is_none() {
+                        self.overlay = None;
+                        self.overlay_key = key.clone();
+                        gpu.overlay_dirty = true;
+                    } else if let Some(result) = self.text_renderer.request(
+                        &key,
+                        &text,
+                        screen.width,
+                        screen.height,
+                        video_height,
+                        progress,
+                    ) {
+                        self.overlay = match result {
+                            Ok(words) => Some(words),
+                            Err(e) => {
+                                eprintln!("rpv: legenda: {e}");
+                                None
+                            }
+                        };
+                        self.overlay_key = key.clone();
+                        gpu.overlay_dirty = true;
                     }
                 }
                 if progress.is_none() {
-                    let future=media.subtitle(position+0.25);
-                    if !future.is_empty() && future!=text {
-                        let key=format!("{}x{}:{:?}:{future}",screen.width,screen.height,None::<u32>);
-                        let _=self.text_renderer.request(&key,&future,screen.width,screen.height,video_height,None);
+                    let future = media.subtitle(position + 0.25);
+                    if !future.is_empty() && future != text {
+                        let key = format!(
+                            "{}x{}:{:?}:{future}",
+                            screen.width, screen.height, None::<u32>
+                        );
+                        let _ = self.text_renderer.request(
+                            &key,
+                            &future,
+                            screen.width,
+                            screen.height,
+                            video_height,
+                            None,
+                        );
                     }
                 }
                 // Warm the graphics path while the media clock is still stopped.
-                let warmup=[1u32,1,0,0,1,1,0,0,0,1];
-                gpu.draw_video(frame, self.overlay.as_deref().or_else(|| self.preroll.then_some(warmup.as_slice())))
+                let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
+                gpu.draw_video(
+                    frame,
+                    self.overlay
+                        .as_deref()
+                        .or_else(|| self.preroll.then_some(warmup.as_slice())),
+                )
             } else {
                 gpu.draw_test_pattern(self.bar_x)
             }
@@ -265,7 +307,7 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
-                if self.preroll && rows.iter().any(|r| r.seq>=self.preroll_start_id) {
+                if self.preroll && rows.iter().any(|r| r.seq >= self.preroll_start_id) {
                     self.preroll = false;
                     if let Some(media) = &mut self.playback {
                         media.audio.pause(self.paused);
@@ -507,7 +549,8 @@ fn main() -> ExitCode {
         osd: Default::default(),
         epoch: Instant::now(),
         paused: false,
-        preroll: playback.is_some(), preroll_start_id: 1,
+        preroll: playback.is_some(),
+        preroll_start_id: 1,
         playback,
         opts,
         window: None,

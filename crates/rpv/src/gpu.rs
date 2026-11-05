@@ -258,7 +258,7 @@ impl Gpu {
             mode: "",
         };
         gpu.recreate(size.width, size.height)?;
-        gpu.osd=Some(gpu.create_osd()?);
+        gpu.osd = Some(gpu.create_osd()?);
         Ok(gpu)
     }
 
