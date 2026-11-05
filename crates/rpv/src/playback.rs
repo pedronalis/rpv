@@ -1,8 +1,10 @@
-use rpv_bridge::{BridgeDemuxer, BridgeVideoDecoder, BridgeAudioDecoder};
+use rpv_bridge::{BridgeAudioDecoder, BridgeDemuxer, BridgeVideoDecoder};
 use rpv_core::*;
 use std::{collections::VecDeque, path::Path, time::Duration};
 
-pub fn seconds(pts: i64, tb: Rational) -> f64 { pts as f64 * tb.num as f64 / tb.den as f64 }
+pub fn seconds(pts: i64, tb: Rational) -> f64 {
+    pts as f64 * tb.num as f64 / tb.den as f64
+}
 pub struct Playback {
     pub demux: Box<dyn Demuxer>,
     pub video: BridgeVideoDecoder,
@@ -11,8 +13,13 @@ pub struct Playback {
     pub current: Option<VideoFrame>,
     pending: VecDeque<VideoFrame>,
     pub eof: bool,
+    decoded_end: f64,
+    decoded_audio_end: f64,
+    last_video_pts: Option<f64>,
+    frame_step: f64,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
+    discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
     sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
@@ -22,67 +29,194 @@ pub struct Playback {
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
-        let demux = Box::new(BridgeDemuxer::open(path)?);
-        let info = demux.streams().iter().find(|s| s.kind == StreamKind::Video).ok_or_else(|| Error::Invalid("no video stream".into()))?;
+        let demux: Box<dyn Demuxer> = Box::new(BridgeDemuxer::open(path)?);
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .ok_or_else(|| Error::Invalid("no video stream".into()))?;
         let video = BridgeVideoDecoder::new(info)?;
         let prefs = crate::tracks::Preferences::load()?;
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
-        let subtitle_index = crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
-        let audio_info = demux.streams().iter().find(|s| Some(s.index) == audio_index);
+        let subtitle_index =
+            crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
+        let audio_info = demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == audio_index);
         let audio_decoder = audio_info.map(BridgeAudioDecoder::new).transpose()?;
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
-        let audio = crate::audio::Audio::new(audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some());
+        let audio = crate::audio::Audio::new(
+            cfg!(test) || audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
+        );
         let sidecar = match std::fs::read_to_string(path.with_extension("srt")) {
-            Ok(text) => crate::subtitle::parse_srt(&text).cues, Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], Err(e) => return Err(e.into())
+            Ok(text) => crate::subtitle::parse_srt(&text).cues,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
         };
-        Ok(Self { subtitle_cues: vec![], sidecar, subtitle_index, subtitles_visible: true, audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
+        Ok(Self {
+            discard_audio_before: None,
+            subtitle_cues: vec![],
+            sidecar,
+            subtitle_index,
+            subtitles_visible: true,
+            audio,
+            audio_decoder,
+            audio_index,
+            audio_time_base,
+            video_index: info.index,
+            time_base: info.time_base,
+            demux,
+            video,
+            current: None,
+            pending: VecDeque::new(),
+            eof: false,
+            decoded_end: 0.0, decoded_audio_end: 0.0,
+            last_video_pts: None,
+            frame_step: 1.0 / 24.0,
+        })
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         loop {
-            self.subtitle_cues.retain(|c| c.end > time-120.0);
-            while self.pending.front().is_some_and(|f| self.current.is_none() || seconds(f.pts, self.time_base) <= time) { self.current = self.pending.pop_front(); }
-            if !self.pending.is_empty() || self.eof { return Ok(()); }
+            self.subtitle_cues.retain(|c| c.end > time - 120.0);
+            while self
+                .pending
+                .front()
+                .is_some_and(|f| self.current.is_none() || seconds(f.pts, self.time_base) <= time)
+            {
+                self.current = self.pending.pop_front();
+            }
+            if self.eof || self.pending.len()>=16 || self.pending.back().is_some_and(|f| seconds(f.pts,self.time_base)>time+0.25) {
+                return Ok(());
+            }
             match self.demux.read_packet()? {
                 Some(packet) if packet.stream == self.video_index => {
                     self.video.send(&packet)?;
-                    while let Some(frame) = self.video.receive()? { self.pending.push_back(frame); }
+                    while let Some(frame) = self.video.receive()? {
+                        self.queue_video(frame);
+                    }
                 }
                 Some(packet) if Some(packet.stream) == self.audio_index => {
                     if let Some(decoder) = &mut self.audio_decoder {
                         decoder.send(&packet)?;
-                        while let Some(frame) = decoder.receive()? { self.audio.enqueue(&frame, seconds(frame.pts, self.audio_time_base)); }
+                        while let Some(mut frame) = decoder.receive()? {
+                            let mut pts = seconds(frame.pts, self.audio_time_base);
+                            if let Some(target) = self.discard_audio_before {
+                                if !trim_audio(&mut frame, &mut pts, target) {
+                                    continue;
+                                }
+                                self.discard_audio_before = None;
+                            }
+                            self.decoded_audio_end=self.decoded_audio_end.max(pts+frame.samples.len() as f64/frame.channels.max(1) as f64/frame.sample_rate.max(1) as f64);
+                            self.audio.enqueue(&frame, pts);
+                        }
                     }
                 }
                 Some(packet) if Some(packet.stream) == self.subtitle_index => {
-                    let stream = self.demux.streams().iter().find(|s| s.index == packet.stream).unwrap();
+                    let stream = self
+                        .demux
+                        .streams()
+                        .iter()
+                        .find(|s| s.index == packet.stream)
+                        .unwrap();
                     let text = String::from_utf8_lossy(&packet.data);
-                    let text = if stream.codec == Codec::Ass { crate::subtitle::ass_text(&text) } else { text.into_owned() };
-                    if let (Some(pts),Some(duration)) = (packet.pts,packet.duration) {
-                        let start = seconds(pts,stream.time_base); let end = start+seconds(duration,stream.time_base);
-                        if end > start { self.subtitle_cues.push(crate::subtitle::Cue { start,end,text }); }
+                    let text = if stream.codec == Codec::Ass {
+                        crate::subtitle::ass_text(&text)
+                    } else {
+                        text.into_owned()
+                    };
+                    if let (Some(pts), Some(duration)) = (packet.pts, packet.duration) {
+                        let start = seconds(pts, stream.time_base);
+                        let end = start + seconds(duration, stream.time_base);
+                        if end > start {
+                            self.subtitle_cues
+                                .push(crate::subtitle::Cue { start, end, text });
+                        }
                     }
                 }
                 Some(_) => (),
                 None => {
+                    if let Some(decoder) = &mut self.audio_decoder {
+                        decoder.finish()?;
+                        while let Some(mut frame) = decoder.receive()? {
+                            let mut pts = seconds(frame.pts, self.audio_time_base);
+                            if let Some(target) = self.discard_audio_before {
+                                if !trim_audio(&mut frame, &mut pts, target) {
+                                    continue;
+                                }
+                                self.discard_audio_before = None;
+                            }
+                            self.decoded_audio_end=self.decoded_audio_end.max(pts+frame.samples.len() as f64/frame.channels.max(1) as f64/frame.sample_rate.max(1) as f64);
+                            self.audio.enqueue(&frame, pts);
+                        }
+                    }
+                    self.audio.finish();
                     self.video.finish()?;
-                    while let Some(frame) = self.video.receive()? { self.pending.push_back(frame); }
+                    while let Some(frame) = self.video.receive()? {
+                        self.queue_video(frame);
+                    }
                     self.eof = true;
                 }
             }
         }
     }
-    pub fn duration(&self) -> Option<Duration> { self.demux.duration() }
+    pub fn duration(&self) -> Option<Duration> {
+        self.demux.duration().or_else(|| {
+            (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0).then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
+        })
+    }
+    fn queue_video(&mut self, frame: VideoFrame) {
+        let pts = seconds(frame.pts, self.time_base);
+        if let Some(previous) = self.last_video_pts {
+            let step = pts - previous;
+            if (0.001..=1.0).contains(&step) {
+                self.frame_step = step;
+            }
+        }
+        self.last_video_pts = Some(pts);
+        self.decoded_end = pts + self.frame_step;
+        self.pending.push_back(frame);
+    }
+    pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
+        if let Some(info) = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
+        {
+            self.audio_decoder = Some(BridgeAudioDecoder::new(info)?);
+            self.audio_index = Some(info.index);
+            self.audio_time_base = info.time_base;
+        }
+        self.subtitle_index = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index as i32 == saved.sub_idx && s.kind == StreamKind::Subtitle)
+            .map(|s| s.index);
+        self.seek(saved.seconds)
+    }
 }
 
 impl Playback {
     pub fn seek(&mut self, time: f64) -> Result<()> {
-        let time = time.max(0.0).min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
-        self.demux.seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
+        let time = time
+            .max(0.0)
+            .min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
+        self.demux
+            .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         self.video.flush();
-        if let Some(a) = &mut self.audio_decoder { a.flush(); }
+        if let Some(a) = &mut self.audio_decoder {
+            a.flush();
+        }
         self.subtitle_cues.clear();
-        self.pending.clear(); self.current = None; self.eof = false;
+        self.pending.clear();
+        self.current = None;
+        self.eof = false;
+        self.decoded_end = 0.0; self.decoded_audio_end=0.0;
+        self.last_video_pts = None;
+        self.discard_audio_before = Some(time);
         self.audio.reset(time);
         self.advance(time)
     }
@@ -90,19 +224,47 @@ impl Playback {
 
 impl Playback {
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
-        let info = self.demux.streams().iter().find(|s| s.index == index && s.kind == StreamKind::Audio).ok_or_else(|| Error::Invalid("audio stream index".into()))?;
-        self.audio_decoder = Some(BridgeAudioDecoder::new(info)?); self.audio_index = Some(index); self.audio_time_base = info.time_base;
+        let info = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == index && s.kind == StreamKind::Audio)
+            .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
+        self.audio_decoder = Some(BridgeAudioDecoder::new(info)?);
+        self.audio_index = Some(index);
+        self.audio_time_base = info.time_base;
         self.seek(self.audio.clock())
     }
     pub fn cycle_audio(&mut self) -> Result<()> {
-        let indices: Vec<_> = self.demux.streams().iter().filter(|s| s.kind == StreamKind::Audio).map(|s| s.index).collect();
-        if !indices.is_empty() { let next = self.audio_index.and_then(|id| indices.iter().position(|i| *i == id)).map_or(0, |i| (i+1)%indices.len()); self.select_audio(indices[next])?; }
+        let indices: Vec<_> = self
+            .demux
+            .streams()
+            .iter()
+            .filter(|s| s.kind == StreamKind::Audio)
+            .map(|s| s.index)
+            .collect();
+        if !indices.is_empty() {
+            let next = self
+                .audio_index
+                .and_then(|id| indices.iter().position(|i| *i == id))
+                .map_or(0, |i| (i + 1) % indices.len());
+            self.select_audio(indices[next])?;
+        }
         Ok(())
     }
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         let mut indices = vec![None];
-        indices.extend(self.demux.streams().iter().filter(|s| s.kind == StreamKind::Subtitle).map(|s| Some(s.index)));
-        let next = indices.iter().position(|i| *i == self.subtitle_index).map_or(0, |i| (i+1)%indices.len());
+        indices.extend(
+            self.demux
+                .streams()
+                .iter()
+                .filter(|s| s.kind == StreamKind::Subtitle)
+                .map(|s| Some(s.index)),
+        );
+        let next = indices
+            .iter()
+            .position(|i| *i == self.subtitle_index)
+            .map_or(0, |i| (i + 1) % indices.len());
         self.subtitle_index = indices[next];
         self.seek(self.audio.clock())
     }
@@ -110,7 +272,92 @@ impl Playback {
 
 impl Playback {
     pub fn subtitle(&self, time: f64) -> String {
-        if !self.subtitles_visible { return String::new(); }
-        crate::subtitle::active(if self.sidecar.is_empty() { &self.subtitle_cues } else { &self.sidecar }, time)
+        if !self.subtitles_visible {
+            return String::new();
+        }
+        crate::subtitle::active(
+            if self.sidecar.is_empty() {
+                &self.subtitle_cues
+            } else {
+                &self.sidecar
+            },
+            time,
+        )
+    }
+}
+
+fn trim_audio(frame: &mut AudioFrame, pts: &mut f64, target: f64) -> bool {
+    if frame.sample_rate == 0 || frame.channels == 0 {
+        return false;
+    }
+    let frames = frame.samples.len() / frame.channels as usize;
+    let trim = (((target - *pts).max(0.0) * frame.sample_rate as f64) - 1e-7)
+        .ceil()
+        .max(0.0) as usize;
+    if trim >= frames {
+        return false;
+    }
+    if trim > 0 {
+        frame.samples.drain(..trim * frame.channels as usize);
+        *pts += trim as f64 / frame.sample_rate as f64;
+    }
+    true
+}
+#[cfg(test)]
+mod seek_audio_tests {
+    use super::*;
+    #[test]
+    fn seeking_discards_pre_target_samples_on_channel_boundaries() {
+        let mut frame = AudioFrame {
+            pts: 0,
+            sample_rate: 10,
+            channels: 2,
+            samples: (0..20).map(|n| n as f32).collect(),
+        };
+        let mut pts = 1.0;
+        assert!(trim_audio(&mut frame, &mut pts, 1.31));
+        assert_eq!(pts, 1.4);
+        assert_eq!(frame.samples[0], 8.0);
+        assert_eq!(frame.samples.len(), 12);
+        assert!(!trim_audio(&mut frame, &mut pts, 9.0));
+    }
+}
+
+#[cfg(test)]
+mod resume_eof_tests {
+    use super::*;
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data")
+            .join(name)
+    }
+    #[test]
+    fn drained_file_without_container_duration_has_a_finite_end() {
+        let mut p = Playback::open(&fixture("no-duration.mkv")).unwrap();
+        assert!(p.demux.duration().is_none());
+        p.advance(10.0).unwrap();
+        assert!(p.eof);
+        assert!((1.9..2.1).contains(&p.duration().unwrap().as_secs_f64()));
+    }
+
+    #[test]
+    fn unknown_duration_includes_audio_that_outlasts_video() {
+        let mut p=Playback::open(&fixture("audio-tail.mkv")).unwrap();
+        p.advance(10.0).unwrap();assert!(p.eof);
+        assert!((3.0..3.1).contains(&p.duration().unwrap().as_secs_f64()));
+    }
+    #[test]
+    fn restoring_a_file_restores_track_indices_and_position() {
+        let mut p = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
+        p.restore(&crate::controls::Position {
+            path: fixture("matrix-h264-aac.mkv"),
+            seconds: 0.5,
+            audio_idx: 1,
+            sub_idx: 3,
+        })
+        .unwrap();
+        assert_eq!(p.audio_index, Some(1));
+        assert_eq!(p.subtitle_index, Some(3));
+        assert!((p.audio.clock() - 0.5).abs() < 0.1);
     }
 }

@@ -13,7 +13,11 @@ fn main() -> ExitCode {
         }
     };
     let r = rpv::timing::analyze(&rows);
-    let hz = if r.refresh_ns > 0 { 1e9 / r.refresh_ns as f64 } else { 0.0 };
+    let hz = if r.refresh_ns > 0 {
+        1e9 / r.refresh_ns as f64
+    } else {
+        0.0
+    };
     println!(
         "quadros: {} · atualização: {:.3} Hz · atualizações sem quadro novo: {} · sem relatório: {} · pior intervalo: {:.3} ms",
         r.frames,
@@ -25,10 +29,28 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().collect();
     let mut media_ok = true;
     if let Some(i) = args.iter().position(|s| s == "--fps") {
-        let Some(fps) = args.get(i+1).and_then(|s| s.parse::<f64>().ok()).filter(|f| f.is_finite() && *f > 0.0) else { return ExitCode::from(2); };
+        let Some(fps) = args
+            .get(i + 1)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0)
+        else {
+            return ExitCode::from(2);
+        };
         let media = rpv::timing::analyze_media(&rows, fps);
-        println!("trocas: {} · repetições: {}–{} · cadência incorreta: {} · desvio máximo: {:.3} ms", media.transitions, media.min_repeats, media.max_repeats, media.bad_cadence, media.max_av_error_ns as f64/1e6);
-        media_ok = media.transitions > 1 && media.bad_cadence == 0 && media.max_av_error_ns < 10_000_000;
+        println!(
+            "trocas: {} · repetições: {}–{} · cadência incorreta: {} · desvio máximo: {:.3} ms",
+            media.transitions,
+            media.min_repeats,
+            media.max_repeats,
+            media.bad_cadence,
+            media.max_av_error_ns as f64 / 1e6
+        );
+        media_ok =
+            media.transitions > 1 && media.bad_cadence == 0 && media.max_av_error_ns < 10_000_000;
     }
-    if r.frames < 2 || r.missed > 0 || !media_ok { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if r.frames < 2 || r.missed > 0 || !media_ok {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

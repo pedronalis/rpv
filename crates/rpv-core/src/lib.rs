@@ -1,19 +1,56 @@
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
-pub enum Error { Io(std::io::Error), Invalid(String), Unsupported(String), Eof }
+pub enum Error {
+    Io(std::io::Error),
+    Invalid(String),
+    Unsupported(String),
+    Eof,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rational { pub num: i64, pub den: i64 }
+pub struct Rational {
+    pub num: i64,
+    pub den: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamKind { Video, Audio, Subtitle }
+pub enum StreamKind {
+    Video,
+    Audio,
+    Subtitle,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Codec {
-    H264, Hevc, Av1, Vp9, Vp8, Mpeg2, Mpeg1, Mpeg4Asp, Vc1, Theora, ProRes,
-    Aac, Ac3, Eac3, Dts, TrueHd, Flac, Opus, Vorbis, Mp3, Alac, Pcm,
-    Ass, Srt, Pgs, VobSub, WebVtt, DvbSub,
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+    Vp8,
+    Mpeg2,
+    Mpeg1,
+    Mpeg4Asp,
+    Vc1,
+    Theora,
+    ProRes,
+    Aac,
+    Ac3,
+    Eac3,
+    Dts,
+    TrueHd,
+    Flac,
+    Opus,
+    Vorbis,
+    Mp3,
+    Alac,
+    Pcm,
+    Ass,
+    Srt,
+    Pgs,
+    VobSub,
+    WebVtt,
+    DvbSub,
     Other(String),
 }
 
@@ -23,61 +60,87 @@ pub struct StreamInfo {
     pub kind: StreamKind,
     pub codec: Codec,
     pub time_base: Rational,
-    pub language: Option<String>,   
+    pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
     pub forced: bool,
-    pub extradata: Vec<u8>,         
-    pub width: u32, pub height: u32,          
-    pub sample_rate: u32, pub channels: u16,  
+    pub extradata: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
 }
 
 #[derive(Clone, Debug)]
-pub struct Attachment { pub name: String, pub mime: String, pub data: Vec<u8> } 
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Packet {
     pub stream: u32,
-    pub pts: Option<i64>, pub dts: Option<i64>, pub duration: Option<i64>, 
+    pub pts: Option<i64>,
+    pub dts: Option<i64>,
+    pub duration: Option<i64>,
     pub keyframe: bool,
     pub data: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
-pub enum SeekMode { Keyframe, Exact }
+pub enum SeekMode {
+    Keyframe,
+    Exact,
+}
 
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
     fn duration(&self) -> Option<std::time::Duration>;
-    fn read_packet(&mut self) -> Result<Option<Packet>>;   
+    fn read_packet(&mut self) -> Result<Option<Packet>>;
     fn seek(&mut self, to: std::time::Duration, mode: SeekMode) -> Result<()>;
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum PixelFormat { Yuv420p, Yuv420p10, Yuv422p, Yuv422p10, Yuv444p, Yuv444p10, Nv12, P010 }
+pub enum PixelFormat {
+    Yuv420p,
+    Yuv420p10,
+    Yuv422p,
+    Yuv422p10,
+    Yuv444p,
+    Yuv444p10,
+    Nv12,
+    P010,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ColorInfo {
-    pub matrix: u8, pub primaries: u8, pub transfer: u8, 
+    pub matrix: u8,
+    pub primaries: u8,
+    pub transfer: u8,
     pub full_range: bool,
 }
 
-pub struct Plane { pub stride: usize, pub data: Vec<u8> }
+pub struct Plane {
+    pub stride: usize,
+    pub data: Vec<u8>,
+}
 
 pub struct VideoFrame {
-    pub pts: i64,                 
-    pub width: u32, pub height: u32,
+    pub pts: i64,
+    pub width: u32,
+    pub height: u32,
     pub format: PixelFormat,
     pub color: ColorInfo,
-    pub planes: Vec<Plane>,       
+    pub planes: Vec<Plane>,
 }
 
 pub struct AudioFrame {
     pub pts: i64,
     pub sample_rate: u32,
     pub channels: u16,
-    pub samples: Vec<f32>,        
+    pub samples: Vec<f32>,
 }
 
 pub trait VideoDecoder: Send {
@@ -93,11 +156,18 @@ pub trait AudioDecoder: Send {
 }
 
 impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Io(e) => e.fmt(f), Self::Invalid(e) => write!(f, "invalid: {e}"), Self::Unsupported(e) => write!(f, "unsupported: {e}"), Self::Eof => f.write_str("end of file") }
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Invalid(e) => write!(f, "invalid: {e}"),
+            Self::Unsupported(e) => write!(f, "unsupported: {e}"),
+            Self::Eof => f.write_str("end of file"),
+        }
     }
 }
 impl std::error::Error for Error {}

@@ -14,8 +14,15 @@ mod tests {
 }
 
 #[derive(Default)]
-pub struct Visibility { moved_at: Option<std::time::Duration> }
+pub struct Visibility {
+    moved_at: Option<std::time::Duration>,
+}
 impl Visibility {
-    pub fn moved(&mut self, now: std::time::Duration) { self.moved_at = Some(now); }
-    pub fn visible(&self, now: std::time::Duration) -> bool { self.moved_at.is_some_and(|at| now.saturating_sub(at) < std::time::Duration::from_secs(2)) }
+    pub fn moved(&mut self, now: std::time::Duration) {
+        self.moved_at = Some(now);
+    }
+    pub fn visible(&self, now: std::time::Duration) -> bool {
+        self.moved_at
+            .is_some_and(|at| now.saturating_sub(at) < std::time::Duration::from_secs(2))
+    }
 }

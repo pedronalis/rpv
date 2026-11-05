@@ -19,7 +19,12 @@ impl Row {
         writeln!(
             w,
             "{},{},{},{},{},{}",
-            self.seq, self.source_pts_us, self.target_ns, self.actual_ns, self.refresh_ns, self.audio_clock_ns
+            self.seq,
+            self.source_pts_us,
+            self.target_ns,
+            self.actual_ns,
+            self.refresh_ns,
+            self.audio_clock_ns
         )
     }
 
@@ -44,8 +49,12 @@ pub fn read(r: impl BufRead) -> io::Result<Vec<Row>> {
         if i == 0 && line.trim() == HEADER {
             continue;
         }
-        let row = Row::parse(&line)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("linha {} inválida: {line}", i + 1)))?;
+        let row = Row::parse(&line).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("linha {} inválida: {line}", i + 1),
+            )
+        })?;
         rows.push(row);
     }
     Ok(rows)
@@ -74,15 +83,22 @@ pub fn analyze(rows: &[Row]) -> Report {
         .map(|w| w[1].actual_ns.saturating_sub(w[0].actual_ns))
         .collect();
 
-    let refresh_ns = median(rows.iter().map(|r| r.refresh_ns).filter(|&r| r > 0 && r != u64::MAX))
-        .or_else(|| median(intervals.iter().copied()))
-        .unwrap_or(0);
+    let refresh_ns = median(
+        rows.iter()
+            .map(|r| r.refresh_ns)
+            .filter(|&r| r > 0 && r != u64::MAX),
+    )
+    .or_else(|| median(intervals.iter().copied()))
+    .unwrap_or(0);
 
     let missed = if refresh_ns == 0 {
         0
     } else {
         // An interval of k refresh periods means k-1 cycles repeated the previous image.
-        intervals.iter().map(|&d| ((d + refresh_ns / 2) / refresh_ns).saturating_sub(1)).sum()
+        intervals
+            .iter()
+            .map(|&d| ((d + refresh_ns / 2) / refresh_ns).saturating_sub(1))
+            .sum()
     };
     let unreported = rows.windows(2).map(|w| w[1].seq - w[0].seq - 1).sum();
 
@@ -109,7 +125,14 @@ mod tests {
         times
             .iter()
             .enumerate()
-            .map(|(i, &t)| Row { seq: i as u64 + 1, source_pts_us: -1, target_ns: 0, actual_ns: t, refresh_ns: refresh, audio_clock_ns: -1 })
+            .map(|(i, &t)| Row {
+                seq: i as u64 + 1,
+                source_pts_us: -1,
+                target_ns: 0,
+                actual_ns: t,
+                refresh_ns: refresh,
+                audio_clock_ns: -1,
+            })
             .collect()
     }
 
@@ -153,40 +176,89 @@ mod media_tests {
     use super::*;
     #[test]
     fn cadence_rejects_skipped_source_frames_and_detects_av_offset() {
-        let rows: Vec<_> = (0..1650).map(|i| {
-            let ns = i*1_000_000_000u64/165;
-            let frame = (ns as f64/1e9*24000.0/1001.0).floor() as i64;
-            Row { seq: i+1, actual_ns: ns+1, target_ns: ns+1, refresh_ns: 1_000_000_000/165,
-                source_pts_us: (frame as f64*1001.0/24000.0*1e6).round() as i64, audio_clock_ns: ns as i64 }
-        }).collect();
-        let good = analyze_media(&rows, 24000.0/1001.0);
-        assert_eq!(good.bad_cadence, 0); assert!(good.max_av_error_ns < 10_000_000);
-        let shifted: Vec<_> = rows.into_iter().map(|mut row| { row.audio_clock_ns += 100_000_000; row }).collect();
-        assert!(analyze_media(&shifted, 24000.0/1001.0).max_av_error_ns > 90_000_000);
+        let rows: Vec<_> = (0..1650)
+            .map(|i| {
+                let ns = i * 1_000_000_000u64 / 165;
+                let frame = (ns as f64 / 1e9 * 24000.0 / 1001.0).floor() as i64;
+                Row {
+                    seq: i + 1,
+                    actual_ns: ns + 1,
+                    target_ns: ns + 1,
+                    refresh_ns: 1_000_000_000 / 165,
+                    source_pts_us: (frame as f64 * 1001.0 / 24000.0 * 1e6).round() as i64,
+                    audio_clock_ns: ns as i64,
+                }
+            })
+            .collect();
+        let good = analyze_media(&rows, 24000.0 / 1001.0);
+        assert_eq!(good.bad_cadence, 0);
+        assert!(good.max_av_error_ns < 10_000_000);
+        let shifted: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                row.audio_clock_ns += 100_000_000;
+                row
+            })
+            .collect();
+        assert!(analyze_media(&shifted, 24000.0 / 1001.0).max_av_error_ns > 90_000_000);
     }
 }
 
 #[derive(Debug)]
-pub struct MediaReport { pub bad_cadence: usize, pub transitions: usize, pub max_av_error_ns: i64, pub min_repeats: usize, pub max_repeats: usize }
+pub struct MediaReport {
+    pub bad_cadence: usize,
+    pub transitions: usize,
+    pub max_av_error_ns: i64,
+    pub min_repeats: usize,
+    pub max_repeats: usize,
+}
 pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
-    let mut rows: Vec<_> = rows.iter().filter(|r| r.source_pts_us >= 0 && r.audio_clock_ns >= 0 && r.actual_ns > 0).collect();
+    let mut rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.source_pts_us >= 0 && r.audio_clock_ns >= 0 && r.actual_ns > 0)
+        .collect();
     rows.sort_by_key(|r| r.seq);
     let refresh = analyze(&rows.iter().map(|r| **r).collect::<Vec<_>>()).refresh_ns;
-    let ratio = if refresh > 0 { 1e9 / refresh as f64 / fps } else { 0.0 };
-    let mut result = MediaReport { bad_cadence: 0, transitions: 0, max_av_error_ns: 0, min_repeats: usize::MAX, max_repeats: 0 };
+    let ratio = if refresh > 0 {
+        1e9 / refresh as f64 / fps
+    } else {
+        0.0
+    };
+    let mut result = MediaReport {
+        bad_cadence: 0,
+        transitions: 0,
+        max_av_error_ns: 0,
+        min_repeats: usize::MAX,
+        max_repeats: 0,
+    };
     let mut run = 1;
     for pair in rows.windows(2) {
-        if pair[1].seq != pair[0].seq+1 { run = 1; continue; }
-        if pair[1].source_pts_us == pair[0].source_pts_us { run += 1; continue; }
-        let step = (pair[1].source_pts_us-pair[0].source_pts_us) as f64/1e6;
-        if result.transitions > 0 {
-            result.min_repeats = result.min_repeats.min(run); result.max_repeats = result.max_repeats.max(run);
-            if (step-1.0/fps).abs() > 0.002 || run < ratio.floor() as usize || run > ratio.ceil() as usize { result.bad_cadence += 1; }
+        if pair[1].seq != pair[0].seq + 1 {
+            run = 1;
+            continue;
         }
-        let drift = pair[1].audio_clock_ns-pair[1].source_pts_us*1000;
+        if pair[1].source_pts_us == pair[0].source_pts_us {
+            run += 1;
+            continue;
+        }
+        let step = (pair[1].source_pts_us - pair[0].source_pts_us) as f64 / 1e6;
+        if result.transitions > 0 {
+            result.min_repeats = result.min_repeats.min(run);
+            result.max_repeats = result.max_repeats.max(run);
+            if (step - 1.0 / fps).abs() > 0.002
+                || run < ratio.floor() as usize
+                || run > ratio.ceil() as usize
+            {
+                result.bad_cadence += 1;
+            }
+        }
+        let drift = pair[1].audio_clock_ns - pair[1].source_pts_us * 1000;
         result.max_av_error_ns = result.max_av_error_ns.max(drift.abs());
-        result.transitions += 1; run = 1;
+        result.transitions += 1;
+        run = 1;
     }
-    if result.min_repeats == usize::MAX { result.min_repeats = 0; }
+    if result.min_repeats == usize::MAX {
+        result.min_repeats = 0;
+    }
     result
 }
