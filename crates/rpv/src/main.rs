@@ -17,14 +17,18 @@ struct Opts {
     monitor: Option<String>,
     file: Option<std::path::PathBuf>,
     dump_frame: Option<std::path::PathBuf>,
+    text_test: Option<String>,
+    text_font: Option<std::path::PathBuf>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut opts = Opts { log_timing: None, duration: None, monitor: None, file: None, dump_frame: None };
+    let mut opts = Opts { log_timing: None, duration: None, monitor: None, file: None, dump_frame: None, text_test: None, text_font: None };
     let mut test_pattern = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--text-test" => opts.text_test = Some(args.next().ok_or("missing text")?),
+            "--text-font" => opts.text_font = Some(args.next().ok_or("missing font")?.into()),
             "--test-pattern" => test_pattern = true,
             "--dump-frame" => opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into()),
             "--log-timing" => opts.log_timing = Some(args.next().ok_or("--log-timing precisa de um caminho")?),
@@ -53,6 +57,7 @@ struct App {
     bar_x: u32,
     playback: Option<rpv::playback::Playback>,
     paused: bool,
+    text_font: Option<rpv_text::Font>,
     error: Option<String>,
 }
 
@@ -103,7 +108,17 @@ impl App {
             if let Err(e) = media.advance(position) { return self.fail(el, e); }
             if let Some(frame) = &media.current {
                 gpu.stamp((rpv::playback::seconds(frame.pts, media.time_base)*1e6).round() as i64, target, (position*1e9) as i64, self.paused);
-                gpu.draw_video(frame, None)
+                let overlay = if let (Some(font), Some(text)) = (&mut self.text_font, &self.opts.text_test) {
+                    match font.layout(text, (frame.height as f32/12.0).max(14.0)) {
+                        Ok(mut layout) => {
+                            let x = (frame.width as i32-layout.width as i32)/2;
+                            for q in &mut layout.quads { q.x += x; q.y += frame.height as i32-20; }
+                            Some(font.atlas.pack(&layout.quads))
+                        }
+                        Err(e) => return self.fail(el, e)
+                    }
+                } else { None };
+                gpu.draw_video(frame, overlay.as_deref())
             } else { gpu.draw_test_pattern(self.bar_x) }
         } else { gpu.draw_test_pattern(self.bar_x) };
         if let Some(path) = self.opts.dump_frame.take() {
@@ -251,7 +266,7 @@ fn main() -> ExitCode {
     let playback = match opts.file.as_deref().map(rpv::playback::Playback::open).transpose() {
         Ok(p) => p, Err(e) => { eprintln!("rpv: {e}"); return ExitCode::FAILURE; }
     };
-    let mut app = App { paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
+    let mut app = App { text_font: opts.text_font.as_deref().map(std::fs::read).transpose().ok().flatten().and_then(|d| rpv_text::Font::new(d).ok()), paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
     {

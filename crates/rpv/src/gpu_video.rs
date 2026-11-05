@@ -24,7 +24,7 @@ impl Gpu {
     fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
         unsafe {
             let size = width as u64 * height as u64 * 4;
-            let input = self.buffer(size * 4, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let input = self.buffer(size * 4+17*1024*1024, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let output = self.buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
             let image = self.device.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::B8G8R8A8_UNORM).extent(vk::Extent3D { width, height, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
             let req = self.device.get_image_memory_requirements(image);
