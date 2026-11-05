@@ -70,7 +70,7 @@ pub fn codec(name: &str) -> Codec {
         "dvd_subtitle" => Codec::VobSub,
         "webvtt" => Codec::WebVtt,
         "dvb_subtitle" => Codec::DvbSub,
-        s if s.starts_with("pcm_") => Codec::Pcm,
+        "pcm_s16le" => Codec::Pcm,
         other => Codec::Other(other.into()),
     }
 }
@@ -415,10 +415,11 @@ impl VideoDecoder for BridgeVideoDecoder {
     }
 }
 
-pub struct BridgeAudioDecoder(Decoder);
+/// Decoder, stream time base, and the expected timestamp of the next frame.
+pub struct BridgeAudioDecoder(Decoder, Rational, Option<i64>);
 impl BridgeAudioDecoder {
     pub fn new(info: &StreamInfo) -> Result<Self> {
-        Decoder::new(info).map(Self)
+        Decoder::new(info).map(|d| Self(d, info.time_base, None))
     }
     pub fn finish(&mut self) -> Result<()> {
         self.0.finish()
@@ -430,6 +431,7 @@ impl AudioDecoder for BridgeAudioDecoder {
     }
     fn flush(&mut self) {
         self.0.flush();
+        self.2 = None;
     }
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
         if !self.0.receive()? {
@@ -437,6 +439,15 @@ impl AudioDecoder for BridgeAudioDecoder {
         }
         unsafe {
             let f = &*self.0.frame;
+            // A frame without a timestamp continues from the previous one instead of jumping to zero.
+            let pts = if f.best_effort_timestamp == av::AV_NOPTS_VALUE {
+                self.2.unwrap_or(0)
+            } else {
+                f.best_effort_timestamp
+            };
+            let tb = self.1;
+            self.2 = (tb.num > 0 && f.sample_rate > 0)
+                .then(|| pts + f.nb_samples as i64 * tb.den / (f.sample_rate as i64 * tb.num));
             let mut swr = ptr::null_mut();
             let format = std::mem::transmute::<i32, av::AVSampleFormat>(f.format);
             let mut stereo: av::AVChannelLayout = std::mem::zeroed();
@@ -471,11 +482,7 @@ impl AudioDecoder for BridgeAudioDecoder {
                 check(count)?;
                 samples.truncate(count as usize * 2);
                 Ok(Some(AudioFrame {
-                    pts: if f.best_effort_timestamp == av::AV_NOPTS_VALUE {
-                        0
-                    } else {
-                        f.best_effort_timestamp
-                    },
+                    pts,
                     sample_rate: f.sample_rate as u32,
                     channels: 2,
                     samples,

@@ -38,6 +38,10 @@ fn mutation_campaign() {
         "av1.mkv",
         "matrix-h264-aac.mkv",
         "flac.mka",
+        "zlib-subs.mkv",
+        "vfw-xvid.mkv",
+        "pcm24.mka",
+        "no-duration.mkv",
     ]
     .iter()
     .map(|p| std::fs::read(root.join(p)).unwrap())
