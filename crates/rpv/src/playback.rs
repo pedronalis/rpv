@@ -54,3 +54,15 @@ impl Playback {
     }
     pub fn duration(&self) -> Option<Duration> { self.demux.duration() }
 }
+
+impl Playback {
+    pub fn seek(&mut self, time: f64) -> Result<()> {
+        let time = time.max(0.0).min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
+        self.demux.seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
+        self.video.flush();
+        if let Some(a) = &mut self.audio_decoder { a.flush(); }
+        self.pending.clear(); self.current = None; self.eof = false;
+        self.audio.reset(time);
+        self.advance(time)
+    }
+}
