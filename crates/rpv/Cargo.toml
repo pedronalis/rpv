@@ -7,3 +7,8 @@ publish.workspace = true
 [dependencies]
 ash.workspace = true
 winit.workspace = true
+rpv-core = { path = "../rpv-core" }
+rpv-bridge = { path = "../rpv-bridge" }
+
+[build-dependencies]
+naga = { version = "29", features = ["wgsl-in", "spv-out"] }

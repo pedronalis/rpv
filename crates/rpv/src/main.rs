@@ -15,15 +15,18 @@ struct Opts {
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
+    file: Option<std::path::PathBuf>,
+    dump_frame: Option<std::path::PathBuf>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut opts = Opts { log_timing: None, duration: None, monitor: None };
+    let mut opts = Opts { log_timing: None, duration: None, monitor: None, file: None, dump_frame: None };
     let mut test_pattern = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--test-pattern" => test_pattern = true,
+            "--dump-frame" => opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into()),
             "--log-timing" => opts.log_timing = Some(args.next().ok_or("--log-timing precisa de um caminho")?),
             "--monitor" => opts.monitor = Some(args.next().ok_or("--monitor precisa do nome da saída (ex.: DP-4)")?),
             "--duration" => {
@@ -31,11 +34,11 @@ fn parse_args() -> Result<Opts, String> {
                 opts.duration = Some(Duration::from_secs_f64(s));
             }
             other if other.starts_with('-') => return Err(format!("opção desconhecida: {other}")),
-            // shortcut: files play from step 1.2 on; until then only the test pattern exists.
-            _ => return Err("tocar arquivo chega na etapa 1.2; por enquanto use --test-pattern".into()),
+            path if opts.file.is_none() => opts.file = Some(path.into()),
+            _ => return Err("only one input file is accepted".into()),
         }
     }
-    if !test_pattern {
+    if !test_pattern && opts.file.is_none() {
         return Err("uso: rpv --test-pattern [--monitor <saída>] [--log-timing <csv>] [--duration <segundos>]".into());
     }
     Ok(opts)
@@ -48,6 +51,7 @@ struct App {
     log: Option<BufWriter<File>>,
     started: Option<Instant>,
     bar_x: u32,
+    playback: Option<rpv::playback::Playback>,
     error: Option<String>,
 }
 
@@ -61,7 +65,14 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
-        let drawn = gpu.draw_test_pattern(self.bar_x);
+        let time = self.started.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        let drawn = if let Some(media) = self.playback.as_mut() {
+            if let Err(e) = media.advance(time) { return self.fail(el, e); }
+            if let Some(frame) = &media.current { gpu.draw_video(frame, None) } else { gpu.draw_test_pattern(self.bar_x) }
+        } else { gpu.draw_test_pattern(self.bar_x) };
+        if let Some(path) = self.opts.dump_frame.take() {
+            if let Err(e) = gpu.dump_video(&path) { return self.fail(el, e); }
+        }
         let took = t0.elapsed();
         if took > Duration::from_millis(50) {
             // The app itself blocked (fence/acquire/present), as opposed to the compositor holding the image.
@@ -165,7 +176,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut app = App { opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
+    let playback = match opts.file.as_deref().map(rpv::playback::Playback::open).transpose() {
+        Ok(p) => p, Err(e) => { eprintln!("rpv: {e}"); return ExitCode::FAILURE; }
+    };
+    let mut app = App { playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
     {

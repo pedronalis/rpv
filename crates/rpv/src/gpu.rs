@@ -1,4 +1,6 @@
-//! Vulkan device, swapchain and presentation with measured timing.
+#[path = "gpu_video.rs"]
+mod video;
+// Vulkan device, swapchain and presentation with measured timing.
 
 use ash::vk::TaggedStructure;
 use ash::{ext, khr, vk};
@@ -35,6 +37,7 @@ struct Swapchain {
 }
 
 pub struct Gpu {
+    video: Option<video::VideoGpu>,
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_fn: khr::surface::Instance,
@@ -161,6 +164,7 @@ impl Gpu {
 
         let size = window.inner_size();
         let mut gpu = Gpu {
+            video: None,
             _entry: entry,
             instance,
             surface_fn,
@@ -519,6 +523,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.destroy_video();
             self.destroy_swapchain_parts();
             self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
