@@ -1,31 +1,55 @@
 # Handoff — rpv
 
 ## Estado
-Execução autorizada integral de `docs/plans/2026-11-05-fase1-codex.md`, etapas 1.2–1.12, nesta sessão, sem perguntas e sem instalação/monitores reais. Branch `main`, base inicial `f54fccc`; commits locais por etapa até 1.9 (último fechamento `8e8f3b5`). Nenhum push.
+Branch `main`. Execução local de `docs/plans/2026-11-05-fase1-codex.md` salva; nenhum push, instalação real ou janela na sessão do Pedro.
 
-Feitas: contratos e ponte FFmpeg, YUV Vulkan, controles/posição atômica, faixas, rasterizador/atlas próprios, SRT/ASS simples, barra. Texto corrigido: quads em resolução do swapchain após escala; fonte variável a650 por cmap/fallback, contorno7% e sombra deslocada. Etapa1.4 tem áudio/clock implementados; orquestrador determinou prova parcial a~62,4Hz no isolado,165Hz com som fica na1.12 com ele.
+Commits desta sequência:
+- `21d1c35`: contorno de 7% e sombra deslocada.
+- `20c7715`: áudio, busca, retomada, EOF e worker de legenda com regressões.
+- `c6a1fd7`: implementação e provas MKV. A revisão do orquestrador reabriu resiliência; correções na worktree dele. Não editar `crates/rpv-mkv`.
+- `904cf13`: MP4 próprio, fragmentos sob demanda, recuperação de pacotes e provas completas da 1.11. Revisão final pertence ao orquestrador.
+- Preparação da 1.12: scripts de instalação/staging e medição real, desktop validado; conferir o commit seguinte no histórico.
 
-1.10 implementada e provada: 23 fixtures e195.770 pacotes reais idênticos; fuzz final600s/1.872.067mutações/0pânicos. Revisão final1.10/1.11 pertence ao orquestrador. Contorno/sombra em21d1c35; correções de áudio/busca/retomada/EOF/worker em20c7715, com24testes do player verdes. Isolado encerrado; parcial final62,301Hz,0perdas,1cadência incorreta,desvio19,944ms (não atende10ms).
+Fuzz MP4 final encerrado: **4.662.196 mutações em 600,000 s, zero pânicos**, semente `0x5250564d50343031`, `target/mp4-fuzz-final-v3.log`. As campanhas anteriores foram interrompidas para incorporar requisitos novos e não contam como prova final. Sem jobs em voo e sem código deixado sem commit ao encerrar. Logs e capturas ficam nos diretórios ignorados `target/` e `test-data/`.
 
 ## Próximo
-1. Implementar1.11: MP4 próprio (stbl/fragmentado/elst), pktcmp e mutação600s.
-2. Preparar1.12 (script de instalação/desktop e comandos reais) sem instalar e sem abrir janela na sessão do Pedro.
+1. Orquestrador incorpora suas correções MKV e conclui a revisão MP4. O plano mantém a 1.10 reaberta; a 1.11 tem provas executadas, aguardando a revisão dele.
+2. Com Pedro presente, executar os comandos abaixo para episódio inteiro com som nos dois monitores. A 1.4 ainda não atende o desvio de 10 ms no isolado.
+3. Instalar somente depois das duas medições verdes. Nada foi instalado na sessão atual.
 
 ## Verificação
--1.2:48quadros H.264+48HEVC10+48AV1 com hashes iguais ao framemd5; cinco codecs de áudio decodificados. A ponte agora faz downmix estéreo preservando canal central (teste5.1).
--1.3: PSNR48,713/49,040/48,684dB; capturas inspecionadas.
--1.7: erro de cobertura FreeType2,012/6,237/1,623 de255 (latim/japonês/árabe), limite12 preservado. Causa da reprovação japonesa13,505: stem darkening CFF no gabarito; só desligar essa propriedade trouxe6,237. Face0 e eixo padrão100 confirmados nos dois motores. Diferenças PNG inspecionadas.
--1.8: descoberta automática388faces, Noto Sans CJK JP e Noto Sans Arabic, peso650; capturas e fallback misto conferidos.
--1.9:320×180 em1920×1080, texto45px depois da escala; capturas de barra visível/oculta e contorno3,15px/sombra4,15px sobre amarelo inspecionadas.
--Player:23testes verdes (relógio/silêncio, PTS de áudio atrasado, fase44,1→48kHz, descarte pré-busca, posições e faixas, EOF com/sem duração e áudio mais longo, worker de legendas); ponte3testes; fontes4testes. Build release verde por `quiet-run nice -n 10 cargo build --release -p rpv --bins -j 8`.
--MKV:23fixtures (3vídeos×5áudios+8básicos), metadata/extradata/attachments e pacotes. Arquivo real GNOSIA:195.770pacotes iguais. Primeiro fuzz600s/2.298.991mutações/0pânicos (versão anterior às últimas correções); repetir/usar campanha FINAL.
--Comandos build/test sempre `quiet-run nice -n 10 cargo ... -j 8`. `cargo fmt` usa quiet-run/nice sem-j (a ferramenta não aceita).
+- 1.2: 48 quadros de cada H.264/HEVC10/AV1, total 144 hashes iguais ao FFmpeg. Cinco codecs de áudio e downmix 5.1 com canal central preservado: 3 testes da ponte verdes.
+- 1.3: PSNR 48,713/49,040/48,684 dB; três capturas inspecionadas.
+- 1.4 parcial: 3.727 apresentações a 62,301 Hz, zero perdas/relatórios ausentes, pior intervalo 17,350 ms; uma cadência incorreta, desvio 19,944 ms. NÃO atende ao limite de 10 ms. `target/cadence-warm.csv`, 60 s, relógio de teste, `--fps 23.976`.
+- 1.5: ordenação natural e posição atômica testadas; quatro buscas ±5/60 s, duas alternâncias de fullscreen, pausa/retomada, navegação Ep 2/Ep 10 e três posições preservadas no isolado.
+- 1.6: dois testes de seleção com seis assertivas; faixas restauradas também ao trocar arquivo.
+- 1.7: MAE latim/japonês/árabe 2,012/6,237/1,623 de 255, todos abaixo de 12. Face 0 e wght padrão 100 iguais nos motores. Stem darkening CFF do gabarito causava 13,505 no japonês; só desligá-lo levou a 6,237. Capturas e duas diferenças inspecionadas.
+- 1.8: 388 faces descobertas por cmap. Japonês: Noto Sans CJK JP, face 0, wght 650. Árabe: Noto Sans Arabic Regular, face 0, wght 650. Capturas inspecionadas e fallback misto testado.
+- 1.9: vídeo 320×180 em tela 1920×1080, texto de 45 px composto depois da escala. Capturas visível/oculta e texto nítido conferidas. Contorno 3,15 px (7%) e sombra deslocada 4,15 px conferidos sobre amarelo.
+- 1.10: 23 fixtures e 195.770 pacotes reais iguais. Fuzz final 600,002 s / 1.872.067 mutações / zero pânicos; mais 256.623 casos / 60 s após idioma und. Revisão de resiliência reaberta, correções com o orquestrador.
+- 1.11: 17 MP4s / 2.362 pacotes idênticos no pktcmp; teste também compara metadata, extradata, duração e keyframe. Truncados faststart/fragmentado entregam 67/25 pacotes exatos até o corte. Seis testes de resiliência verdes. Regressão de AAC corrompido preserva os quadros seguintes.
+- Integração final: 25 testes do player e 8 testes MP4 verdes, um fuzz longo ignorado no comando normal. Logs: `target/mp4-integration-final.log`, `target/mp4-pktcmp.log`. Release compilado por `quiet-run nice -n 10 cargo build --release -p rpv --bins -j 8`.
+- 1.12 preparada: staging em `target/install-stage/usr`, três binários idênticos por cmp, desktop validado por `desktop-file-validate`, dois scripts passam `bash -n`. Instalação real não executada.
 
 ## Estacionamento
-- Parada de 3,5 s da primeira rodada no M32Q: causa ainda sem explicação; vigiar na 1.12.
-- Revisões 🔍 da 1.10 e da 1.11 serão feitas pelo orquestrador do lado dele; não abrir novas revisões nesta sessão.
--Prova integral com som no M32Q165Hz e XG32V144Hz fica com o orquestrador na1.12; NÃO instalar nesta sessão.
--Isolado anuncia165Hz mas entrega~62,4Hz mesmo forçando modo; áudio indisponível (ALSA Host is down). Usar relógio de teste e registrar números reais, sem vender como som verificado.
--Primeira medição parcial anterior ao worker de legenda:3.043quadros,62,220Hz,7perdas,2cadências incorretas,desvio26,128ms (interrompida antes de60s; não é prova final). Rasterização síncrona causava pausas; worker/prefetch e nova medida em andamento.
--Gamescope headless proibido. Nunca hyprctl/grim/wtype/wl-copy diretos; só `hypr-isolado`, um por vez, down ao acabar. Se XID-ALERT aparecer, parar e registrar.
--Arquivos em /media/SSD são só leitura; fixtures/capturas/logs ficam em test-data/ e target/ (ignorados pelo git).
+- Parada de **3,5 s aos 15,85 s da primeira rodada no M32Q**, sem explicação provada; vigiar na 1.12. Suspeita antiga de reconexão de monitor, ainda não confirmada.
+- 1.4 ainda reprova o limite de 10 ms no isolado. Prova integral com som a 165/144 Hz e instalação pertencem ao orquestrador com Pedro na 1.12.
+- O isolado anuncia 165 Hz, mas entrega cerca de 62,4 Hz; áudio indisponível (ALSA Host is down). Relógio de teste não prova som real.
+- A revisão MKV encontrou requisitos de resiliência não atendidos; não vender a 1.10 como fechada até incorporar a worktree do orquestrador. Não abrir novos revisores: a revisão 1.10/1.11 fica com ele.
+- Limites do MP4 estão em Decisões: sem moov disponível não há configuração/tabela recuperável; não segue crescimento do arquivo sem reabrir; DRM, ALAC, timed text e edit lists complexas são ignorados por faixa. Busca distante em fragmentado indexa cabeçalhos até o alvo.
+- Gamescope headless proibido. Testes gráficos só por `hypr-isolado`, um por vez, down ao acabar; XID-ALERT exige parar e registrar. Arquivos em /media/SSD são somente leitura.
+
+## Comandos exatos da 1.12 — somente com Pedro presente
+Executar depois de incorporar as correções MKV e concluir a revisão MP4. A tela real abre com som; estes comandos NÃO foram executados nesta sessão. O seletor `HDMI` usa a saída HDMI do XG32V; o script exige frequência medida a1% do alvo, áudio real e checker verde.
+
+```bash
+cd /home/pedro/dev/active/rpv
+quiet-run nice -n 10 cargo build --release -p rpv --bins -j 8
+episode='/media/SSD/Animes/GNOSIA.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22/GNOSIA.S01E01.Starting.Point.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22.mkv'
+scripts/verify-monitor.sh DP-4 165 "$episode" && \
+scripts/verify-monitor.sh HDMI 144 "$episode" && \
+scripts/install.sh
+desktop-file-validate "$HOME/.local/share/applications/rpv.desktop"
+```
+
+Os scripts criam uma pasta única emtarget para cada monitor e estado de retomada vazio, rodam o episódio inteiro sem relógio de teste, recusam erro de áudio, verificam `--fps 23.976` e a frequência medida. Não tirar capturas durante a medição. Vigiar a parada de3,5s no M32Q; guardar CSV e log do player mesmo se falhar. Instalação grava origem/branch/hashes em`~/.local/share/rpv/build-info.txt` e cria a entrada “Abrir com”, sem alterar o player padrão.
