@@ -56,7 +56,7 @@ impl Gpu {
             self.destroy_video();
             self.video = Some(self.create_video(frame.width, frame.height)?);
         }
-        let upload = self.video_pts != Some(frame.pts) || overlay.is_some();
+        let upload = self.video_pts != Some(frame.pts);
         let (sx, sy, depth) = match frame.format {
             PixelFormat::Yuv420p => (2, 2, 8), PixelFormat::Yuv420p10 => (2, 2, 10),
             PixelFormat::Yuv422p => (2, 1, 8), PixelFormat::Yuv422p10 => (2, 1, 10),

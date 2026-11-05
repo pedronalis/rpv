@@ -38,6 +38,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 alpha = f32(samples[atlas+(ay+u32(y))*aw+ax+u32(x)])/255.0;
                 var outline = 0.0;
                 for (var dy = -2; dy <= 2; dy++) { for (var dx = -2; dx <= 2; dx++) {
+                    if p.height < 720u && (abs(dx) > 1 || abs(dy) > 1) { continue; }
                     let px = x+dx; let py = y+dy;
                     if px >= 0 && py >= 0 && px < i32(w) && py < i32(h) {
                         outline = max(outline, f32(samples[atlas+(ay+u32(py))*aw+ax+u32(px)])/255.0);

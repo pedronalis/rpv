@@ -13,6 +13,8 @@ pub struct Playback {
     pub eof: bool,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
+    pub subtitle_cues: Vec<crate::subtitle::Cue>,
+    sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<BridgeAudioDecoder>,
     pub audio_index: Option<u32>,
@@ -31,10 +33,14 @@ impl Playback {
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some());
-        Ok(Self { subtitle_index, subtitles_visible: true, audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
+        let sidecar = match std::fs::read_to_string(path.with_extension("srt")) {
+            Ok(text) => crate::subtitle::parse_srt(&text).cues, Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], Err(e) => return Err(e.into())
+        };
+        Ok(Self { subtitle_cues: vec![], sidecar, subtitle_index, subtitles_visible: true, audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         loop {
+            self.subtitle_cues.retain(|c| c.end > time-120.0);
             while self.pending.front().is_some_and(|f| self.current.is_none() || seconds(f.pts, self.time_base) <= time) { self.current = self.pending.pop_front(); }
             if !self.pending.is_empty() || self.eof { return Ok(()); }
             match self.demux.read_packet()? {
@@ -46,6 +52,15 @@ impl Playback {
                     if let Some(decoder) = &mut self.audio_decoder {
                         decoder.send(&packet)?;
                         while let Some(frame) = decoder.receive()? { self.audio.enqueue(&frame, seconds(frame.pts, self.audio_time_base)); }
+                    }
+                }
+                Some(packet) if Some(packet.stream) == self.subtitle_index => {
+                    let stream = self.demux.streams().iter().find(|s| s.index == packet.stream).unwrap();
+                    let text = String::from_utf8_lossy(&packet.data);
+                    let text = if stream.codec == Codec::Ass { crate::subtitle::ass_text(&text) } else { text.into_owned() };
+                    if let (Some(pts),Some(duration)) = (packet.pts,packet.duration) {
+                        let start = seconds(pts,stream.time_base); let end = start+seconds(duration,stream.time_base);
+                        if end > start { self.subtitle_cues.push(crate::subtitle::Cue { start,end,text }); }
                     }
                 }
                 Some(_) => (),
@@ -66,6 +81,7 @@ impl Playback {
         self.demux.seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         self.video.flush();
         if let Some(a) = &mut self.audio_decoder { a.flush(); }
+        self.subtitle_cues.clear();
         self.pending.clear(); self.current = None; self.eof = false;
         self.audio.reset(time);
         self.advance(time)
@@ -89,5 +105,12 @@ impl Playback {
         let next = indices.iter().position(|i| *i == self.subtitle_index).map_or(0, |i| (i+1)%indices.len());
         self.subtitle_index = indices[next];
         self.seek(self.audio.clock())
+    }
+}
+
+impl Playback {
+    pub fn subtitle(&self, time: f64) -> String {
+        if !self.subtitles_visible { return String::new(); }
+        crate::subtitle::active(if self.sidecar.is_empty() { &self.subtitle_cues } else { &self.sidecar }, time)
     }
 }

@@ -57,7 +57,9 @@ struct App {
     bar_x: u32,
     playback: Option<rpv::playback::Playback>,
     paused: bool,
-    text_font: Option<rpv_text::Font>,
+    text_renderer: rpv::overlay::TextRenderer,
+    overlay: Option<Vec<u32>>,
+    overlay_key: String,
     error: Option<String>,
 }
 
@@ -90,6 +92,8 @@ impl App {
         match rpv::playback::Playback::open(&next) {
             Ok(mut p) => {
                 if let Ok(Some(saved)) = rpv::controls::load_position(&rpv::controls::state_path(), &next) { if let Err(e) = p.seek(saved.seconds) { return self.fail(el, e); } }
+                self.text_renderer = rpv::overlay::TextRenderer::new(p.demux.attachments(), self.opts.text_font.as_deref());
+                self.overlay_key.clear();
                 self.playback = Some(p); self.opts.file = Some(next); self.paused = false;
                 if let Some(g) = &mut self.gpu { g.video_pts = None; }
             }
@@ -108,17 +112,16 @@ impl App {
             if let Err(e) = media.advance(position) { return self.fail(el, e); }
             if let Some(frame) = &media.current {
                 gpu.stamp((rpv::playback::seconds(frame.pts, media.time_base)*1e6).round() as i64, target, (position*1e9) as i64, self.paused);
-                let overlay = if let (Some(font), Some(text)) = (&mut self.text_font, &self.opts.text_test) {
-                    match font.layout(text, (frame.height as f32/12.0).max(14.0)) {
-                        Ok(mut layout) => {
-                            let x = (frame.width as i32-layout.width as i32)/2;
-                            for q in &mut layout.quads { q.x += x; q.y += frame.height as i32-20; }
-                            Some(font.atlas.pack(&layout.quads))
-                        }
-                        Err(e) => return self.fail(el, e)
-                    }
-                } else { None };
-                gpu.draw_video(frame, overlay.as_deref())
+                let text = self.opts.text_test.clone().unwrap_or_else(|| media.subtitle(position));
+                let key = format!("{}x{}:{text}",frame.width,frame.height);
+                if key != self.overlay_key {
+                    self.overlay_key = key;
+                    self.overlay = if text.is_empty() { None } else {
+                        match self.text_renderer.pack(&text, frame.width, frame.height, None) { Ok(o) => Some(o), Err(e) => { eprintln!("rpv: legenda: {e}"); None } }
+                    };
+                    gpu.video_pts = None;
+                }
+                gpu.draw_video(frame, self.overlay.as_deref())
             } else { gpu.draw_test_pattern(self.bar_x) }
         } else { gpu.draw_test_pattern(self.bar_x) };
         if let Some(path) = self.opts.dump_frame.take() {
@@ -266,7 +269,7 @@ fn main() -> ExitCode {
     let playback = match opts.file.as_deref().map(rpv::playback::Playback::open).transpose() {
         Ok(p) => p, Err(e) => { eprintln!("rpv: {e}"); return ExitCode::FAILURE; }
     };
-    let mut app = App { text_font: opts.text_font.as_deref().map(std::fs::read).transpose().ok().flatten().and_then(|d| rpv_text::Font::new(d).ok()), paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
+    let mut app = App { text_renderer: rpv::overlay::TextRenderer::new(playback.as_ref().map_or(&[], |p| p.demux.attachments()), opts.text_font.as_deref()), overlay: None, overlay_key: String::new(), paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
     {

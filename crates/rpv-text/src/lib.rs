@@ -91,17 +91,19 @@ pub struct Layout { pub quads: Vec<Quad>, pub width: u32, pub height: u32 }
 pub struct Atlas { pub width: u32, pub height: u32, pub alpha: Vec<u8>, x: u32, y: u32, row_height: u32 }
 #[derive(Clone)]
 struct Cached { left: i32, top: i32, x: u32, y: u32, width: u32, height: u32 }
-pub struct Font { data: Vec<u8>, pub atlas: Atlas, cache: HashMap<(u32,u32), Cached> }
+pub struct Font { data: Vec<u8>, face: u32, weight: Option<f32>, pub atlas: Atlas, cache: HashMap<(u32,u32), Cached> }
 impl Font {
-    pub fn new(data: Vec<u8>) -> Result<Self> {
-        FontRef::from_index(&data,0).map_err(|e| e.to_string())?;
-        Ok(Self { data, atlas: Atlas { width: 1024, height: 128, alpha: vec![0;1024*128], x: 0,y: 0,row_height: 0 }, cache: HashMap::new() })
+    pub fn new(data: Vec<u8>) -> Result<Self> { Self::new_face(data,0) }
+    pub fn new_face(data: Vec<u8>, face: u32) -> Result<Self> {
+        FontRef::from_index(&data,face).map_err(|e| e.to_string())?;
+        Ok(Self { data, face, weight: None, atlas: Atlas { width: 1024, height: 128, alpha: vec![0;1024*128], x: 0,y: 0,row_height: 0 }, cache: HashMap::new() })
     }
     pub fn layout(&mut self, text: &str, size: f32) -> Result<Layout> {
         if !size.is_finite() || !(1.0..=256.0).contains(&size) || text.len() > 16384 { return Err("text limits exceeded".into()); }
-        let face = harfrust::FontRef::from_index(&self.data,0).map_err(|e| e.to_string())?;
+        let face = harfrust::FontRef::from_index(&self.data,self.face).map_err(|e| e.to_string())?;
         let data = harfrust::ShaperData::new(&face);
-        let shaper = data.shaper(&face).build();
+        let instance = harfrust::ShaperInstance::from_variations(&face, [("wght", self.weight.unwrap_or(400.0))]);
+        let shaper = data.shaper(&face).instance(self.weight.map(|_| &instance)).build();
         let mut buffer = harfrust::UnicodeBuffer::new(); buffer.push_str(text); buffer.guess_segment_properties();
         let glyphs = shaper.shape(buffer, harfrust::ShapeOptions::default().scale(Some((size*64.0) as i32)));
         let shaped: Vec<_> = glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()).map(|(i,p)| (i.glyph_id,p.x_advance,p.x_offset,p.y_offset)).collect();
@@ -117,9 +119,11 @@ impl Font {
     fn glyph(&mut self, id: u32, size: f32) -> Result<Cached> {
         let key = (id,size.to_bits());
         if let Some(g) = self.cache.get(&key) { return Ok(g.clone()); }
-        let face = FontRef::from_index(&self.data,0).map_err(|e| e.to_string())?;
+        let face = FontRef::from_index(&self.data,self.face).map_err(|e| e.to_string())?;
         let mut pen = Path::default();
-        if let Some(outline) = face.outline_glyphs().get(skrifa::GlyphId::new(id)) { outline.draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut pen).map_err(|e| e.to_string())?; }
+        let location = face.axes().location(&[("wght",self.weight.unwrap_or(400.0))]);
+        let coords = if self.weight.is_some() { LocationRef::new(location.coords()) } else { LocationRef::default() };
+        if let Some(outline) = face.outline_glyphs().get(skrifa::GlyphId::new(id)) { outline.draw(DrawSettings::unhinted(Size::new(size), coords), &mut pen).map_err(|e| e.to_string())?; }
         let bitmap = rasterize(&pen);
         if self.atlas.x+bitmap.width > self.atlas.width { self.atlas.x=0; self.atlas.y += self.atlas.row_height; self.atlas.row_height=0; }
         let need = self.atlas.y+bitmap.height;
@@ -138,3 +142,31 @@ impl Atlas {
         words.extend(self.alpha.iter().map(|&v| v as u32)); words
     }
 }
+
+#[cfg(test)]
+mod subtitle_font_tests {
+    use super::*;
+    #[test]
+    fn variable_subtitle_weight_changes_coverage_without_changing_face() {
+        let path = "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc";
+        let mut font = Font::new(std::fs::read(path).unwrap()).unwrap();
+        let _ = font.layout("字幕", 48.0).unwrap();
+        let thin: u64 = font.atlas.alpha.iter().map(|&x| x as u64).sum();
+        font.set_weight(650.0);
+        let _ = font.layout("字幕", 48.0).unwrap();
+        let bold: u64 = font.atlas.alpha.iter().map(|&x| x as u64).sum();
+        assert!(bold > thin*2, "thin={thin}, bold={bold}");
+        assert!(font.covers('字')); assert!(!font.covers('ش'));
+    }
+}
+
+impl Font {
+    pub fn set_weight(&mut self, weight: f32) {
+        if self.weight != Some(weight) {
+            self.weight = Some(weight); self.cache.clear(); self.atlas.alpha.fill(0);
+            self.atlas.x=0; self.atlas.y=0; self.atlas.row_height=0;
+        }
+    }
+    pub fn covers(&self, c: char) -> bool { FontRef::from_index(&self.data,self.face).ok().is_some_and(|f| f.charmap().map(c).is_some()) }
+}
+pub mod catalog;
