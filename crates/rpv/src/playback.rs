@@ -29,7 +29,15 @@ pub struct Playback {
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
-        let demux: Box<dyn Demuxer> = Box::new(BridgeDemuxer::open(path)?);
+        let demux: Box<dyn Demuxer> = match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+            _ => Box::new(BridgeDemuxer::open(path)?),
+        };
         let info = demux
             .streams()
             .iter()

@@ -1,0 +1,68 @@
+use rpv_core::Demuxer;
+use std::{path::Path, process::ExitCode};
+fn compare(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut bridge = rpv_bridge::BridgeDemuxer::open(path)?;
+    let mut own: Box<dyn Demuxer> = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+        _ => return Err("no native demuxer for this container".into()),
+    };
+    let mut count = 0;
+    loop {
+        match (own.read_packet()?, bridge.read_packet()?) {
+            (None, None) => return Ok(count),
+            (Some(a), Some(b)) => {
+                if (
+                    a.stream,
+                    a.pts,
+                    a.dts,
+                    a.data.len(),
+                    rpv_bridge::md5(&a.data),
+                ) != (
+                    b.stream,
+                    b.pts,
+                    b.dts,
+                    b.data.len(),
+                    rpv_bridge::md5(&b.data),
+                ) {
+                    return Err(format!(
+                        "packet {count}: native=({},{:?},{:?},{},{}) bridge=({},{:?},{:?},{},{})",
+                        a.stream,
+                        a.pts,
+                        a.dts,
+                        a.data.len(),
+                        rpv_bridge::md5(&a.data),
+                        b.stream,
+                        b.pts,
+                        b.dts,
+                        b.data.len(),
+                        rpv_bridge::md5(&b.data)
+                    )
+                    .into());
+                }
+            }
+            _ => return Err(format!("different packet counts after {count}").into()),
+        }
+        count += 1;
+    }
+}
+fn main() -> ExitCode {
+    let Some(path) = std::env::args().nth(1) else {
+        eprintln!("uso: rpv-pktcmp <arquivo>");
+        return ExitCode::from(2);
+    };
+    match compare(Path::new(&path)) {
+        Ok(count) => {
+            println!("{count} pacotes idênticos (stream, PTS, DTS, tamanho e hash)");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rpv-pktcmp: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

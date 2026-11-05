@@ -1486,6 +1486,7 @@ dependencies = [
  "naga",
  "rpv-bridge",
  "rpv-core",
+ "rpv-mkv",
  "rpv-text",
  "winit",
 ]
@@ -1501,6 +1502,14 @@ dependencies = [
 [[package]]
 name = "rpv-core"
 version = "0.1.0"
+
+[[package]]
+name = "rpv-mkv"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+]
 
 [[package]]
 name = "rpv-text"

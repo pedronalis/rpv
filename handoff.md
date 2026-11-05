@@ -5,14 +5,11 @@ Execução autorizada integral de `docs/plans/2026-11-05-fase1-codex.md`, etapas
 
 Feitas: contratos e ponte FFmpeg, YUV Vulkan, controles/posição atômica, faixas, rasterizador/atlas próprios, SRT/ASS simples, barra. Texto corrigido: quads em resolução do swapchain após escala; fonte variável a650 por cmap/fallback, contorno7% e sombra deslocada. Etapa1.4 tem áudio/clock implementados; orquestrador determinou prova parcial a~62,4Hz no isolado,165Hz com som fica na1.12 com ele.
 
-Em voo: demuxer MKV próprio já compara23fixtures e195.770pacotes do episódio real GNOSIA sem diferença. Campanha final de mutação de600s em `target/mkv-fuzz-final.log`; não marque1.10 sem ler o resultado. Revisão independente pelo agente `review_phase1` (modelo solicitado gpt-6.1-sol/xhigh; metadado efetivo não exposto). Achados de áudio/busca/retomada/EOF corrigidos com regressões; rechecagem solicitada. MP4 ainda não implementado.
-
-Mudanças ainda sem commit incluem1.10, correções de áudio/persistência, formatação geral, worker limitado para rasterização de legendas e ajustes de contorno/sombra da1.9. Não reverta. A sessão principal implementa; subagente só revisa, conforme regra global.
+1.10 implementada e provada: 23 fixtures e195.770 pacotes reais idênticos; fuzz final600s/1.872.067mutações/0pânicos. Revisão final1.10/1.11 pertence ao orquestrador. Contorno/sombra em21d1c35; correções de áudio/busca/retomada/EOF/worker em20c7715, com24testes do player verdes. Isolado encerrado; parcial final62,301Hz,0perdas,1cadência incorreta,desvio19,944ms (não atende10ms).
 
 ## Próximo
-1. Ler `target/mkv-fuzz-final.log`, revisão independente e prova de cadência `target/cadence-partial-final.csv` (player release,60s no Hyprland isolado; encerrar isolado só depois que o player sair). Fechar1.10 com commit após correções/provas.
-2. Implementar1.11: MP4 próprio (stbl/fragmentado/elst), pktcmp e mutação600s.
-3. Preparar1.12 (script de instalação/desktop e comandos reais) sem instalar, sem abrir janela na sessão do Pedro; revisão/checks finais e relatório completo.
+1. Implementar1.11: MP4 próprio (stbl/fragmentado/elst), pktcmp e mutação600s.
+2. Preparar1.12 (script de instalação/desktop e comandos reais) sem instalar e sem abrir janela na sessão do Pedro.
 
 ## Verificação
 -1.2:48quadros H.264+48HEVC10+48AV1 com hashes iguais ao framemd5; cinco codecs de áudio decodificados. A ponte agora faz downmix estéreo preservando canal central (teste5.1).
