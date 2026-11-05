@@ -60,6 +60,8 @@ struct App {
     text_renderer: rpv::overlay::TextRenderer,
     overlay: Option<Vec<u32>>,
     overlay_key: String,
+    osd: rpv::osd::Visibility,
+    epoch: Instant,
     error: Option<String>,
 }
 
@@ -113,11 +115,14 @@ impl App {
             if let Some(frame) = &media.current {
                 gpu.stamp((rpv::playback::seconds(frame.pts, media.time_base)*1e6).round() as i64, target, (position*1e9) as i64, self.paused);
                 let text = self.opts.text_test.clone().unwrap_or_else(|| media.subtitle(position));
-                let key = format!("{}x{}:{text}",frame.width,frame.height);
+                let visible = self.osd.visible(self.epoch.elapsed());
+                let progress = if visible { Some(media.duration().map_or(0.0, |d| position/d.as_secs_f64().max(0.001))) } else { None };
+                if let Some(window) = &self.window { window.set_cursor_visible(visible); }
+                let key = format!("{}x{}:{:?}:{text}",frame.width,frame.height,progress.map(|p| (p*frame.width as f64) as u32));
                 if key != self.overlay_key {
                     self.overlay_key = key;
-                    self.overlay = if text.is_empty() { None } else {
-                        match self.text_renderer.pack(&text, frame.width, frame.height, None) { Ok(o) => Some(o), Err(e) => { eprintln!("rpv: legenda: {e}"); None } }
+                    self.overlay = if text.is_empty() && progress.is_none() { None } else {
+                        match self.text_renderer.pack(&text, frame.width, frame.height, progress) { Ok(o) => Some(o), Err(e) => { eprintln!("rpv: legenda: {e}"); None } }
                     };
                     gpu.video_pts = None;
                 }
@@ -205,6 +210,10 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CursorMoved { .. } => {
+                self.osd.moved(self.epoch.elapsed());
+                if let Some(w) = &self.window { w.set_cursor_visible(true); }
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 if let Some(Err(e)) = self.gpu.as_mut().map(|g| g.recreate(size.width, size.height)) {
                     self.fail(el, e);
@@ -269,7 +278,7 @@ fn main() -> ExitCode {
     let playback = match opts.file.as_deref().map(rpv::playback::Playback::open).transpose() {
         Ok(p) => p, Err(e) => { eprintln!("rpv: {e}"); return ExitCode::FAILURE; }
     };
-    let mut app = App { text_renderer: rpv::overlay::TextRenderer::new(playback.as_ref().map_or(&[], |p| p.demux.attachments()), opts.text_font.as_deref()), overlay: None, overlay_key: String::new(), paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
+    let mut app = App { text_renderer: rpv::overlay::TextRenderer::new(playback.as_ref().map_or(&[], |p| p.demux.attachments()), opts.text_font.as_deref()), overlay: None, overlay_key: String::new(), osd: Default::default(), epoch: Instant::now(), paused: false, playback, opts, window: None, gpu: None, log, started: None, bar_x: 0, error: None };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
     {

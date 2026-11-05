@@ -5,3 +5,4 @@ pub mod controls;
 pub mod tracks;
 pub mod subtitle;
 pub mod overlay;
+pub mod osd;
