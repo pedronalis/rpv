@@ -1,0 +1,608 @@
+//! Vulkan device, swapchain and presentation with measured timing.
+
+use ash::vk::TaggedStructure;
+use ash::{ext, khr, vk};
+use rpv::timing::Row;
+use std::ffi::CStr;
+use std::time::Instant;
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use winit::window::Window;
+
+pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const FRAMES_IN_FLIGHT: usize = 2;
+const TIMING_QUEUE: u32 = 64;
+const TIMING_BATCH: usize = 16;
+const MAX_STAGES: usize = 4;
+
+/// How the actual time each image reached the screen is obtained.
+enum Clock {
+    /// VK_EXT_present_timing: the driver reports when the first pixel became visible.
+    PresentTiming { fp: ext::present_timing::Device, stage: vk::PresentStageFlagsEXT, domain_id: u64, props_counter: u64, domains_counter: u64 },
+    /// VK_KHR_present_wait2: wait for the previous present and stamp the CPU clock.
+    Wait2(khr::present_wait2::Device),
+    /// Nothing better: stamp the CPU clock right after queueing the present.
+    Cpu,
+}
+
+struct Swapchain {
+    handle: vk::SwapchainKHR,
+    extent: vk::Extent2D,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    /// Indexed by swapchain image, so a semaphore is never reused while its present is pending.
+    render_done: Vec<vk::Semaphore>,
+}
+
+pub struct Gpu {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    surface_fn: khr::surface::Instance,
+    caps2_fn: khr::get_surface_capabilities2::Instance,
+    surface: vk::SurfaceKHR,
+    pdev: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    swapchain_fn: khr::swapchain::Device,
+    sc: Swapchain,
+    pool: vk::CommandPool,
+    cmds: Vec<vk::CommandBuffer>,
+    acquired: Vec<vk::Semaphore>,
+    fences: Vec<vk::Fence>,
+    frame: usize,
+    pub present_id: u64,
+    clock: Clock,
+    has_id2: bool,
+    has_wait2: bool,
+    has_timing: bool,
+    refresh_ns: u64,
+    cpu_epoch: Instant,
+    pub mode: &'static str,
+}
+
+impl Gpu {
+    pub fn new(window: &Window) -> Res<Gpu> {
+        let entry = unsafe { ash::Entry::load()? };
+        let display = window.display_handle()?.as_raw();
+        let mut inst_exts = vec![khr::surface::NAME.as_ptr(), khr::get_surface_capabilities2::NAME.as_ptr()];
+        inst_exts.push(match display {
+            RawDisplayHandle::Wayland(_) => khr::wayland_surface::NAME.as_ptr(),
+            RawDisplayHandle::Xlib(_) => khr::xlib_surface::NAME.as_ptr(),
+            RawDisplayHandle::Xcb(_) => khr::xcb_surface::NAME.as_ptr(),
+            RawDisplayHandle::Windows(_) => khr::win32_surface::NAME.as_ptr(),
+            other => return Err(format!("sistema de janelas não suportado: {other:?}").into()),
+        });
+        let app = vk::ApplicationInfo::default().application_name(c"rpv").api_version(vk::API_VERSION_1_3);
+        let instance = unsafe {
+            entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&inst_exts), None)?
+        };
+        let surface_fn = khr::surface::Instance::load(&entry, &instance);
+        let caps2_fn = khr::get_surface_capabilities2::Instance::load(&entry, &instance);
+        let surface = unsafe { create_surface(&entry, &instance, display, window.window_handle()?.as_raw())? };
+
+        let (pdev, family) = pick_device(&instance, &surface_fn, surface)?;
+        let available: Vec<String> = unsafe { instance.enumerate_device_extension_properties(pdev)? }
+            .iter()
+            .map(|e| e.extension_name_as_c_str().unwrap_or(c"").to_string_lossy().into_owned())
+            .collect();
+        let has = |name: &CStr| available.iter().any(|a| a.as_bytes() == name.to_bytes());
+
+        let mut q_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut q_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
+        let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
+        let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut feats = vk::PhysicalDeviceFeatures2::default().push(&mut q13);
+        if has(khr::present_id2::NAME) {
+            feats = feats.push(&mut q_id2);
+        }
+        if has(khr::present_wait2::NAME) {
+            feats = feats.push(&mut q_wait2);
+        }
+        if has(ext::present_timing::NAME) {
+            feats = feats.push(&mut q_timing);
+        }
+        unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
+        if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
+            return Err("a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into());
+        }
+        let has_id2 = q_id2.present_id2 != 0;
+        let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
+        let has_timing = has_id2 && q_timing.present_timing != 0 && has(khr::calibrated_timestamps::NAME);
+
+        let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
+        if has_id2 {
+            dev_exts.push(khr::present_id2::NAME.as_ptr());
+        }
+        if has_wait2 {
+            dev_exts.push(khr::present_wait2::NAME.as_ptr());
+        }
+        if has_timing {
+            dev_exts.extend([ext::present_timing::NAME.as_ptr(), khr::calibrated_timestamps::NAME.as_ptr()]);
+        }
+        let prio = [1.0];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+        let mut f_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
+        let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
+        let mut f_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default().present_timing(true);
+        let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dev_exts).push(&mut f13);
+        if has_id2 {
+            dinfo = dinfo.push(&mut f_id2);
+        }
+        if has_wait2 {
+            dinfo = dinfo.push(&mut f_wait2);
+        }
+        if has_timing {
+            dinfo = dinfo.push(&mut f_timing);
+        }
+        let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let swapchain_fn = khr::swapchain::Device::load(&instance, &device);
+
+        let pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let cmds = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES_IN_FLIGHT as u32),
+            )?
+        };
+        let mut acquired = Vec::new();
+        let mut fences = Vec::new();
+        for _ in 0..FRAMES_IN_FLIGHT {
+            unsafe {
+                acquired.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+                fences.push(device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?);
+            }
+        }
+
+        let size = window.inner_size();
+        let mut gpu = Gpu {
+            _entry: entry,
+            instance,
+            surface_fn,
+            caps2_fn,
+            surface,
+            pdev,
+            device,
+            queue,
+            swapchain_fn,
+            sc: Swapchain { handle: vk::SwapchainKHR::null(), extent: vk::Extent2D::default(), images: vec![], views: vec![], render_done: vec![] },
+            pool,
+            cmds,
+            acquired,
+            fences,
+            frame: 0,
+            present_id: 0,
+            clock: Clock::Cpu,
+            has_id2,
+            has_wait2,
+            has_timing,
+            refresh_ns: 0,
+            cpu_epoch: Instant::now(),
+            mode: "",
+        };
+        gpu.recreate(size.width, size.height)?;
+        Ok(gpu)
+    }
+
+    /// (Re)creates the swapchain for the window size and resets the timing source.
+    pub fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
+        unsafe { self.device.device_wait_idle()? };
+        let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
+        let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
+        let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
+        let mut c_timing = vk::PresentTimingSurfaceCapabilitiesEXT::default();
+        let mut caps2 = vk::SurfaceCapabilities2KHR::default();
+        if self.has_id2 {
+            caps2 = caps2.push(&mut c_id2);
+        }
+        if self.has_wait2 {
+            caps2 = caps2.push(&mut c_wait2);
+        }
+        if self.has_timing {
+            caps2 = caps2.push(&mut c_timing);
+        }
+        unsafe { self.caps2_fn.get_physical_device_surface_capabilities2(self.pdev, &info, &mut caps2)? };
+        let caps = caps2.surface_capabilities;
+        let id2 = self.has_id2 && c_id2.present_id2_supported != 0;
+        let wait2 = id2 && self.has_wait2 && c_wait2.present_wait2_supported != 0;
+        let timing = id2 && self.has_timing && c_timing.present_timing_supported != 0;
+        let stage = [vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE, vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT]
+            .into_iter()
+            .find(|s| c_timing.present_stage_queries.contains(*s));
+
+        let extent = if caps.current_extent.width != u32::MAX {
+            caps.current_extent
+        } else {
+            vk::Extent2D {
+                width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            }
+        };
+        let formats = unsafe { self.surface_fn.get_physical_device_surface_formats(self.pdev, self.surface)? };
+        let format = formats
+            .iter()
+            .find(|f| f.format == vk::Format::B8G8R8A8_UNORM && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .unwrap_or(&formats[0]);
+        let mut count = caps.min_image_count.max(3);
+        if caps.max_image_count > 0 {
+            count = count.min(caps.max_image_count);
+        }
+        let mut flags = vk::SwapchainCreateFlagsKHR::empty();
+        if id2 {
+            flags |= vk::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+        }
+        if wait2 {
+            flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+        }
+        if timing && stage.is_some() {
+            flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
+        }
+        let old = self.sc.handle;
+        let handle = unsafe {
+            self.swapchain_fn.create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .flags(flags)
+                    .surface(self.surface)
+                    .min_image_count(count)
+                    .image_format(format.format)
+                    .image_color_space(format.color_space)
+                    .image_extent(extent)
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .pre_transform(caps.current_transform)
+                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .present_mode(vk::PresentModeKHR::FIFO)
+                    .clipped(true)
+                    .old_swapchain(old),
+                None,
+            )?
+        };
+        self.destroy_swapchain_parts();
+        if old != vk::SwapchainKHR::null() {
+            unsafe { self.swapchain_fn.destroy_swapchain(old, None) };
+        }
+        let images = unsafe { self.swapchain_fn.get_swapchain_images(handle)? };
+        let mut views = Vec::new();
+        let mut render_done = Vec::new();
+        for &image in &images {
+            unsafe {
+                views.push(self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format.format)
+                        .subresource_range(COLOR_RANGE),
+                    None,
+                )?);
+                render_done.push(self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+            }
+        }
+        self.sc = Swapchain { handle, extent, images, views, render_done };
+
+        self.refresh_ns = 0;
+        self.clock = match stage {
+            Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
+                let fp = ext::present_timing::Device::load(&self.instance, &self.device);
+                let domain_id = unsafe { self.setup_timing(&fp, handle)? };
+                self.mode = "present_timing";
+                Clock::PresentTiming { fp, stage, domain_id, props_counter: u64::MAX, domains_counter: 0 }
+            }
+            _ if wait2 => {
+                self.mode = "present_wait2";
+                Clock::Wait2(khr::present_wait2::Device::load(&self.instance, &self.device))
+            }
+            _ => {
+                self.mode = "cpu";
+                Clock::Cpu
+            }
+        };
+        Ok(())
+    }
+
+    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered.
+    unsafe fn setup_timing(&self, fp: &ext::present_timing::Device, sc: vk::SwapchainKHR) -> Res<u64> {
+        let d = self.device.handle();
+        unsafe {
+            (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
+            let mut counter = 0;
+            let mut props = vk::SwapchainTimeDomainPropertiesEXT::default();
+            (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter).result()?;
+            let n = props.time_domain_count as usize;
+            let mut domains = vec![vk::TimeDomainKHR::default(); n];
+            let mut ids = vec![0u64; n];
+            props.p_time_domains = domains.as_mut_ptr();
+            props.p_time_domain_ids = ids.as_mut_ptr();
+            (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter).result()?;
+            let n = props.time_domain_count as usize;
+            let pick = domains[..n].iter().position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC).unwrap_or(0);
+            ids.get(pick).copied().ok_or_else(|| "o driver não informou domínio de tempo".into())
+        }
+    }
+
+    pub fn extent(&self) -> vk::Extent2D {
+        self.sc.extent
+    }
+
+    /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
+    /// that became available (they refer to earlier presents).
+    pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
+        let f = self.frame;
+        let fence = self.fences[f];
+        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        let (index, _) = match unsafe {
+            self.swapchain_fn.acquire_next_image(self.sc.handle, u64::MAX, self.acquired[f], vk::Fence::null())
+        } {
+            Ok(v) => v,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let e = self.sc.extent;
+                self.recreate(e.width, e.height)?;
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        unsafe { self.device.reset_fences(&[fence])? };
+        let cb = self.cmds[f];
+        let image = self.sc.images[index as usize];
+        let e = self.sc.extent;
+        unsafe {
+            self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            barrier(
+                &self.device,
+                cb,
+                image,
+                (vk::ImageLayout::UNDEFINED, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE),
+                (vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+            );
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(self.sc.views[index as usize])
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(color(0.08))];
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: e };
+            self.device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+            let w = 32.min(e.width);
+            let x = bar_x % (e.width - w + 1);
+            self.device.cmd_clear_attachments(
+                cb,
+                &[vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: color(1.0) }],
+                &[vk::ClearRect {
+                    rect: vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: 0 }, extent: vk::Extent2D { width: w, height: e.height } },
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }],
+            );
+            self.device.cmd_end_rendering(cb);
+            barrier(
+                &self.device,
+                cb,
+                image,
+                (vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+                (vk::ImageLayout::PRESENT_SRC_KHR, vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+            );
+            self.device.end_command_buffer(cb)?;
+            let wait = [vk::SemaphoreSubmitInfo::default().semaphore(self.acquired[f]).stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+            let signal = [vk::SemaphoreSubmitInfo::default().semaphore(self.sc.render_done[index as usize]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            self.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default().wait_semaphore_infos(&wait).command_buffer_infos(&cbs).signal_semaphore_infos(&signal)],
+                fence,
+            )?;
+        }
+        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+        self.present(index)
+    }
+
+    fn present(&mut self, index: u32) -> Res<Vec<Row>> {
+        self.present_id += 1;
+        let ids = [self.present_id];
+        let waits = [self.sc.render_done[index as usize]];
+        let scs = [self.sc.handle];
+        let idx = [index];
+        let mut id2 = vk::PresentId2KHR::default().present_ids(&ids);
+        let mut info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&scs).image_indices(&idx);
+        if self.has_id2 && !matches!(self.clock, Clock::Cpu) {
+            info = info.push(&mut id2);
+        }
+        let timing_info = match &self.clock {
+            Clock::PresentTiming { stage, domain_id, .. } => {
+                Some([vk::PresentTimingInfoEXT::default().present_stage_queries(*stage).time_domain_id(*domain_id)])
+            }
+            _ => None,
+        };
+        let mut timings = vk::PresentTimingsInfoEXT::default();
+        if let Some(t) = &timing_info {
+            timings = timings.timing_infos(t);
+            info = info.push(&mut timings);
+        }
+        match unsafe { self.swapchain_fn.queue_present(self.queue, &info) } {
+            Ok(false) => {}
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let e = self.sc.extent;
+                self.recreate(e.width, e.height)?;
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.collect()
+    }
+
+    fn cpu_ns(&self) -> u64 {
+        self.cpu_epoch.elapsed().as_nanos() as u64
+    }
+
+    fn collect(&mut self) -> Res<Vec<Row>> {
+        let row = |seq, actual_ns, refresh_ns| Row { seq, source_pts_us: -1, target_ns: 0, actual_ns, refresh_ns, audio_clock_ns: -1 };
+        match &mut self.clock {
+            Clock::Cpu => Ok(vec![row(self.present_id, self.cpu_ns(), 0)]),
+            Clock::Wait2(fp) => {
+                let prev = self.present_id - 1;
+                if prev == 0 {
+                    return Ok(vec![]);
+                }
+                let wait = vk::PresentWait2InfoKHR::default().present_id(prev).timeout(100_000_000);
+                match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
+                    Ok(()) => Ok(vec![row(prev, self.cpu_ns(), 0)]),
+                    Err(vk::Result::TIMEOUT) => Ok(vec![]),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Clock::PresentTiming { fp, stage, props_counter, domains_counter, .. } => {
+                let d = self.device.handle();
+                let mut stages = [[vk::PresentStageTimeEXT::default(); MAX_STAGES]; TIMING_BATCH];
+                let mut past: Vec<vk::PastPresentationTimingEXT> = stages
+                    .iter_mut()
+                    .map(|s| vk::PastPresentationTimingEXT {
+                        present_stage_count: MAX_STAGES as u32,
+                        p_present_stages: s.as_mut_ptr(),
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut props = vk::PastPresentationTimingPropertiesEXT {
+                    presentation_timing_count: TIMING_BATCH as u32,
+                    p_presentation_timings: past.as_mut_ptr(),
+                    ..Default::default()
+                };
+                let info = vk::PastPresentationTimingInfoEXT::default()
+                    .flags(vk::PastPresentationTimingFlagsEXT::ALLOW_OUT_OF_ORDER_RESULTS)
+                    .swapchain(self.sc.handle);
+                let r = unsafe { (fp.fp().get_past_presentation_timing_ext)(d, &info, &mut props) };
+                if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                    return Err(r.into());
+                }
+                if props.timing_properties_counter != *props_counter {
+                    *props_counter = props.timing_properties_counter;
+                    let mut tp = vk::SwapchainTimingPropertiesEXT::default();
+                    let mut c = 0;
+                    unsafe { (fp.fp().get_swapchain_timing_properties_ext)(d, self.sc.handle, &mut tp, &mut c).result()? };
+                    // UINT64_MAX means variable refresh; keep 0 = unknown and let the analysis use intervals.
+                    self.refresh_ns = if tp.refresh_duration == u64::MAX { 0 } else { tp.refresh_duration };
+                }
+                *domains_counter = props.time_domains_counter;
+                let mut rows = Vec::new();
+                for t in &past[..props.presentation_timing_count as usize] {
+                    if t.report_complete == 0 {
+                        continue;
+                    }
+                    let st = unsafe { std::slice::from_raw_parts(t.p_present_stages, t.present_stage_count as usize) };
+                    if let Some(s) = st.iter().find(|s| s.stage == *stage) {
+                        rows.push(row(t.present_id, s.time, self.refresh_ns));
+                    }
+                }
+                Ok(rows)
+            }
+        }
+    }
+
+    fn destroy_swapchain_parts(&mut self) {
+        unsafe {
+            for &v in &self.sc.views {
+                self.device.destroy_image_view(v, None);
+            }
+            for &s in &self.sc.render_done {
+                self.device.destroy_semaphore(s, None);
+            }
+        }
+        self.sc.views.clear();
+        self.sc.render_done.clear();
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.destroy_swapchain_parts();
+            self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
+            for (&s, &f) in self.acquired.iter().zip(&self.fences) {
+                self.device.destroy_semaphore(s, None);
+                self.device.destroy_fence(f, None);
+            }
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+            self.surface_fn.destroy_surface(self.surface, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+const COLOR_RANGE: vk::ImageSubresourceRange =
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+
+fn color(v: f32) -> vk::ClearValue {
+    vk::ClearValue { color: vk::ClearColorValue { float32: [v, v, v, 1.0] } }
+}
+
+type Sync = (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2);
+
+unsafe fn barrier(device: &ash::Device, cb: vk::CommandBuffer, image: vk::Image, src: Sync, dst: Sync) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .old_layout(src.0)
+        .src_stage_mask(src.1)
+        .src_access_mask(src.2)
+        .new_layout(dst.0)
+        .dst_stage_mask(dst.1)
+        .dst_access_mask(dst.2)
+        .image(image)
+        .subresource_range(COLOR_RANGE)];
+    unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
+fn pick_device(instance: &ash::Instance, surface_fn: &khr::surface::Instance, surface: vk::SurfaceKHR) -> Res<(vk::PhysicalDevice, u32)> {
+    let mut best = None;
+    for pdev in unsafe { instance.enumerate_physical_devices()? } {
+        let props = unsafe { instance.get_physical_device_properties(pdev) };
+        if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        let family = (0..families.len() as u32).find(|&i| {
+            families[i as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                && unsafe { surface_fn.get_physical_device_surface_support(pdev, i, surface).unwrap_or(false) }
+        });
+        let Some(family) = family else { continue };
+        let score = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+            vk::PhysicalDeviceType::CPU => 0,
+            _ => 1,
+        };
+        if best.as_ref().is_none_or(|&(s, _, _)| score > s) {
+            best = Some((score, pdev, family));
+        }
+    }
+    best.map(|(_, p, f)| (p, f)).ok_or_else(|| "nenhuma placa com Vulkan 1.3 consegue desenhar nesta janela".into())
+}
+
+unsafe fn create_surface(entry: &ash::Entry, instance: &ash::Instance, display: RawDisplayHandle, window: RawWindowHandle) -> Res<vk::SurfaceKHR> {
+    unsafe {
+        Ok(match (display, window) {
+            (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => khr::wayland_surface::Instance::load(entry, instance)
+                .create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(d.display.as_ptr()).surface(w.surface.as_ptr()), None)?,
+            (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
+                let dpy = d.display.ok_or("Xlib sem display")?.as_ptr();
+                khr::xlib_surface::Instance::load(entry, instance)
+                    .create_xlib_surface(&vk::XlibSurfaceCreateInfoKHR::default().dpy(dpy.cast()).window(w.window), None)?
+            }
+            (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
+                let conn = d.connection.ok_or("XCB sem conexão")?.as_ptr();
+                khr::xcb_surface::Instance::load(entry, instance)
+                    .create_xcb_surface(&vk::XcbSurfaceCreateInfoKHR::default().connection(conn).window(w.window.get()), None)?
+            }
+            (RawDisplayHandle::Windows(_), RawWindowHandle::Win32(w)) => khr::win32_surface::Instance::load(entry, instance).create_win32_surface(
+                &vk::Win32SurfaceCreateInfoKHR::default()
+                    .hinstance(w.hinstance.map_or(0, |h| h.get()))
+                    .hwnd(w.hwnd.get()),
+                None,
+            )?,
+            (d, w) => return Err(format!("combinação de janela não suportada: {d:?} / {w:?}").into()),
+        })
+    }
+}
