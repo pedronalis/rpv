@@ -231,3 +231,6 @@ pub fn md5(data: &[u8]) -> String {
     unsafe { av::av_md5_sum(digest.as_mut_ptr(), data.as_ptr(), data.len()); }
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// FFmpeg's monotonic clock, in the same domain requested by Vulkan present_timing.
+pub fn monotonic_ns() -> u64 { unsafe { av::av_gettime_relative().max(0) as u64 * 1000 } }

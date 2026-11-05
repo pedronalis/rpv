@@ -1,4 +1,4 @@
-use rpv_bridge::{BridgeDemuxer, BridgeVideoDecoder};
+use rpv_bridge::{BridgeDemuxer, BridgeVideoDecoder, BridgeAudioDecoder};
 use rpv_core::*;
 use std::{collections::VecDeque, path::Path, time::Duration};
 
@@ -11,13 +11,22 @@ pub struct Playback {
     pub current: Option<VideoFrame>,
     pending: VecDeque<VideoFrame>,
     pub eof: bool,
+    pub audio: crate::audio::Audio,
+    pub audio_decoder: Option<BridgeAudioDecoder>,
+    pub audio_index: Option<u32>,
+    pub audio_time_base: Rational,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
         let demux = Box::new(BridgeDemuxer::open(path)?);
         let info = demux.streams().iter().find(|s| s.kind == StreamKind::Video).ok_or_else(|| Error::Invalid("no video stream".into()))?;
         let video = BridgeVideoDecoder::new(info)?;
-        Ok(Self { video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
+        let audio_info = demux.streams().iter().find(|s| s.kind == StreamKind::Audio);
+        let audio_decoder = audio_info.map(BridgeAudioDecoder::new).transpose()?;
+        let audio_index = audio_info.map(|s| s.index);
+        let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
+        let audio = crate::audio::Audio::new(audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some());
+        Ok(Self { audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         loop {
@@ -27,6 +36,12 @@ impl Playback {
                 Some(packet) if packet.stream == self.video_index => {
                     self.video.send(&packet)?;
                     while let Some(frame) = self.video.receive()? { self.pending.push_back(frame); }
+                }
+                Some(packet) if Some(packet.stream) == self.audio_index => {
+                    if let Some(decoder) = &mut self.audio_decoder {
+                        decoder.send(&packet)?;
+                        while let Some(frame) = decoder.receive()? { self.audio.enqueue(&frame, seconds(frame.pts, self.audio_time_base)); }
+                    }
                 }
                 Some(_) => (),
                 None => {

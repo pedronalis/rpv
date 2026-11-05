@@ -38,6 +38,10 @@ struct Swapchain {
 
 pub struct Gpu {
     video: Option<video::VideoGpu>,
+    pub video_pts: Option<i64>,
+    last_actual_ns: u64,
+    extra_latency_ns: i64,
+    metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_fn: khr::surface::Instance,
@@ -164,7 +168,7 @@ impl Gpu {
 
         let size = window.inner_size();
         let mut gpu = Gpu {
-            video: None,
+            video: None, video_pts: None, last_actual_ns: 0, extra_latency_ns: 0, metadata: Default::default(),
             _entry: entry,
             instance,
             surface_fn,
@@ -404,6 +408,16 @@ impl Gpu {
         self.present(index)
     }
 
+
+    pub fn presentation_target_ns(&self) -> u64 {
+        let now = rpv_bridge::monotonic_ns().saturating_add(self.extra_latency_ns.max(0) as u64);
+        let refresh = if self.refresh_ns > 0 { self.refresh_ns } else { 16_666_667 };
+        if self.last_actual_ns == 0 { now+refresh } else { self.last_actual_ns + ((now.saturating_sub(self.last_actual_ns))/refresh+1)*refresh }
+    }
+    pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
+        self.metadata.insert(self.present_id+1, (pts_us, target, audio_ns, paused));
+    }
+
     fn present(&mut self, index: u32) -> Res<Vec<Row>> {
         self.present_id += 1;
         let ids = [self.present_id];
@@ -435,7 +449,18 @@ impl Gpu {
             }
             Err(e) => return Err(e.into()),
         }
-        self.collect()
+        let mut rows = self.collect()?;
+        for row in &mut rows {
+            self.last_actual_ns = self.last_actual_ns.max(row.actual_ns);
+            if let Some((pts, target, audio, paused)) = self.metadata.remove(&row.seq) {
+                self.extra_latency_ns = (self.extra_latency_ns + (row.actual_ns as i64-target as i64)/8).clamp(0, 500_000_000);
+                row.source_pts_us = pts; row.target_ns = target;
+                row.audio_clock_ns = audio + if paused { 0 } else { row.actual_ns as i64-target as i64 };
+            }
+        }
+        let cutoff = self.present_id.saturating_sub(256);
+        self.metadata.retain(|&id, _| id >= cutoff);
+        Ok(rows)
     }
 
     fn cpu_ns(&self) -> u64 {

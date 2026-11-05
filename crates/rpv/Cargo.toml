@@ -10,5 +10,7 @@ winit.workspace = true
 rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
 
+cpal = "0.17"
+
 [build-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }

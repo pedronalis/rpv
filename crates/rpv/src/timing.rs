@@ -147,3 +147,46 @@ mod tests {
         assert!(Row::parse("1,2,3").is_none());
     }
 }
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    #[test]
+    fn cadence_rejects_skipped_source_frames_and_detects_av_offset() {
+        let rows: Vec<_> = (0..1650).map(|i| {
+            let ns = i*1_000_000_000u64/165;
+            let frame = (ns as f64/1e9*24000.0/1001.0).floor() as i64;
+            Row { seq: i+1, actual_ns: ns+1, target_ns: ns+1, refresh_ns: 1_000_000_000/165,
+                source_pts_us: (frame as f64*1001.0/24000.0*1e6).round() as i64, audio_clock_ns: ns as i64 }
+        }).collect();
+        let good = analyze_media(&rows, 24000.0/1001.0);
+        assert_eq!(good.bad_cadence, 0); assert!(good.max_av_error_ns < 10_000_000);
+        let shifted: Vec<_> = rows.into_iter().map(|mut row| { row.audio_clock_ns += 100_000_000; row }).collect();
+        assert!(analyze_media(&shifted, 24000.0/1001.0).max_av_error_ns > 90_000_000);
+    }
+}
+
+#[derive(Debug)]
+pub struct MediaReport { pub bad_cadence: usize, pub transitions: usize, pub max_av_error_ns: i64, pub min_repeats: usize, pub max_repeats: usize }
+pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
+    let mut rows: Vec<_> = rows.iter().filter(|r| r.source_pts_us >= 0 && r.audio_clock_ns >= 0 && r.actual_ns > 0).collect();
+    rows.sort_by_key(|r| r.seq);
+    let refresh = analyze(&rows.iter().map(|r| **r).collect::<Vec<_>>()).refresh_ns;
+    let ratio = if refresh > 0 { 1e9 / refresh as f64 / fps } else { 0.0 };
+    let mut result = MediaReport { bad_cadence: 0, transitions: 0, max_av_error_ns: 0, min_repeats: usize::MAX, max_repeats: 0 };
+    let mut run = 1;
+    for pair in rows.windows(2) {
+        if pair[1].seq != pair[0].seq+1 { run = 1; continue; }
+        if pair[1].source_pts_us == pair[0].source_pts_us { run += 1; continue; }
+        let step = (pair[1].source_pts_us-pair[0].source_pts_us) as f64/1e6;
+        if result.transitions > 0 {
+            result.min_repeats = result.min_repeats.min(run); result.max_repeats = result.max_repeats.max(run);
+            if (step-1.0/fps).abs() > 0.002 || run < ratio.floor() as usize || run > ratio.ceil() as usize { result.bad_cadence += 1; }
+        }
+        let drift = pair[1].audio_clock_ns-pair[1].source_pts_us*1000;
+        result.max_av_error_ns = result.max_av_error_ns.max(drift.abs());
+        result.transitions += 1; run = 1;
+    }
+    if result.min_repeats == usize::MAX { result.min_repeats = 0; }
+    result
+}

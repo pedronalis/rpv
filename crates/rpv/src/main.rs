@@ -65,10 +65,16 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
-        let time = self.started.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        self.started.get_or_insert_with(Instant::now);
         let drawn = if let Some(media) = self.playback.as_mut() {
-            if let Err(e) = media.advance(time) { return self.fail(el, e); }
-            if let Some(frame) = &media.current { gpu.draw_video(frame, None) } else { gpu.draw_test_pattern(self.bar_x) }
+            let target = gpu.presentation_target_ns();
+            let clock = media.audio.clock();
+            let position = clock + target.saturating_sub(rpv_bridge::monotonic_ns()) as f64/1e9;
+            if let Err(e) = media.advance(position) { return self.fail(el, e); }
+            if let Some(frame) = &media.current {
+                gpu.stamp((rpv::playback::seconds(frame.pts, media.time_base)*1e6).round() as i64, target, (position*1e9) as i64, false);
+                gpu.draw_video(frame, None)
+            } else { gpu.draw_test_pattern(self.bar_x) }
         } else { gpu.draw_test_pattern(self.bar_x) };
         if let Some(path) = self.opts.dump_frame.take() {
             if let Err(e) = gpu.dump_video(&path) { return self.fail(el, e); }
@@ -126,6 +132,11 @@ impl ApplicationHandler for App {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);
+                if let Some(media) = &mut self.playback {
+                    media.audio.pause(true); media.audio.reset(0.0);
+                    if let Err(e) = media.advance(0.0) { return self.fail(el, e); }
+                    media.audio.pause(false);
+                }
             }
             Err(e) => return self.fail(el, e),
         }
