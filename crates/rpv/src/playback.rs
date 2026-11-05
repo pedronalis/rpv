@@ -11,6 +11,8 @@ pub struct Playback {
     pub current: Option<VideoFrame>,
     pending: VecDeque<VideoFrame>,
     pub eof: bool,
+    pub subtitle_index: Option<u32>,
+    pub subtitles_visible: bool,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<BridgeAudioDecoder>,
     pub audio_index: Option<u32>,
@@ -21,12 +23,15 @@ impl Playback {
         let demux = Box::new(BridgeDemuxer::open(path)?);
         let info = demux.streams().iter().find(|s| s.kind == StreamKind::Video).ok_or_else(|| Error::Invalid("no video stream".into()))?;
         let video = BridgeVideoDecoder::new(info)?;
-        let audio_info = demux.streams().iter().find(|s| s.kind == StreamKind::Audio);
+        let prefs = crate::tracks::Preferences::load()?;
+        let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
+        let subtitle_index = crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
+        let audio_info = demux.streams().iter().find(|s| Some(s.index) == audio_index);
         let audio_decoder = audio_info.map(BridgeAudioDecoder::new).transpose()?;
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(audio_index.is_none() || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some());
-        Ok(Self { audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
+        Ok(Self { subtitle_index, subtitles_visible: true, audio, audio_decoder, audio_index, audio_time_base, video_index: info.index, time_base: info.time_base, demux, video, current: None, pending: VecDeque::new(), eof: false })
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         loop {
@@ -64,5 +69,25 @@ impl Playback {
         self.pending.clear(); self.current = None; self.eof = false;
         self.audio.reset(time);
         self.advance(time)
+    }
+}
+
+impl Playback {
+    pub fn select_audio(&mut self, index: u32) -> Result<()> {
+        let info = self.demux.streams().iter().find(|s| s.index == index && s.kind == StreamKind::Audio).ok_or_else(|| Error::Invalid("audio stream index".into()))?;
+        self.audio_decoder = Some(BridgeAudioDecoder::new(info)?); self.audio_index = Some(index); self.audio_time_base = info.time_base;
+        self.seek(self.audio.clock())
+    }
+    pub fn cycle_audio(&mut self) -> Result<()> {
+        let indices: Vec<_> = self.demux.streams().iter().filter(|s| s.kind == StreamKind::Audio).map(|s| s.index).collect();
+        if !indices.is_empty() { let next = self.audio_index.and_then(|id| indices.iter().position(|i| *i == id)).map_or(0, |i| (i+1)%indices.len()); self.select_audio(indices[next])?; }
+        Ok(())
+    }
+    pub fn cycle_subtitle(&mut self) -> Result<()> {
+        let mut indices = vec![None];
+        indices.extend(self.demux.streams().iter().filter(|s| s.kind == StreamKind::Subtitle).map(|s| Some(s.index)));
+        let next = indices.iter().position(|i| *i == self.subtitle_index).map_or(0, |i| (i+1)%indices.len());
+        self.subtitle_index = indices[next];
+        self.seek(self.audio.clock())
     }
 }

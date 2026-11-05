@@ -64,7 +64,7 @@ impl App {
 
     fn save_position(&self) {
         if let (Some(path), Some(p)) = (&self.opts.file, &self.playback) {
-            let position = rpv::controls::Position { path: path.clone(), seconds: p.audio.clock().max(0.0), audio_idx: p.audio_index.map_or(-1, |i| i as i32), sub_idx: -1 };
+            let position = rpv::controls::Position { path: path.clone(), seconds: p.audio.clock().max(0.0), audio_idx: p.audio_index.map_or(-1, |i| i as i32), sub_idx: p.subtitle_index.map_or(-1, |i| i as i32) };
             if let Err(e) = rpv::controls::save_position(&rpv::controls::state_path(), &position, p.duration().map(|d| d.as_secs_f64())) { eprintln!("rpv: salvando posição: {e}"); }
         }
     }
@@ -168,7 +168,12 @@ impl ApplicationHandler for App {
                     if let Err(e) = media.advance(0.0) { return self.fail(el, e); }
                                         let resume = self.opts.file.as_deref().map(|path| rpv::controls::load_position(&rpv::controls::state_path(), path)).transpose();
                     match resume {
-                        Ok(Some(Some(position))) => if let Err(e) = media.seek(position.seconds) { return self.fail(el, e); },
+                        Ok(Some(Some(position))) => {
+                            if position.audio_idx >= 0 { if let Err(e) = media.select_audio(position.audio_idx as u32) { eprintln!("rpv: faixa salva: {e}"); } }
+                            media.subtitle_index = (position.sub_idx >= 0).then_some(position.sub_idx as u32);
+                            if let Err(e) = media.seek(position.seconds) { return self.fail(el, e); }
+                            eprintln!("rpv: retomada={:.3}", position.seconds);
+                        },
                         Err(e) => eprintln!("rpv: posição anterior indisponível: {e}"), _ => ()
                     }
                     media.audio.pause(false);
@@ -198,6 +203,9 @@ impl ApplicationHandler for App {
                 Key::Named(NamedKey::ArrowRight) => self.seek_by(el, 5.0),
                 Key::Named(NamedKey::ArrowDown) => self.seek_by(el, -60.0),
                 Key::Named(NamedKey::ArrowUp) => self.seek_by(el, 60.0),
+                Key::Character("#") => if let Some(p) = &mut self.playback { if let Err(e) = p.cycle_audio() { self.fail(el, e); } },
+                Key::Character("j") => if let Some(p) = &mut self.playback { if let Err(e) = p.cycle_subtitle() { self.fail(el, e); } },
+                Key::Character("v") => if let Some(p) = &mut self.playback { p.subtitles_visible = !p.subtitles_visible; },
                 Key::Character("m") => if let Some(p) = &mut self.playback { p.audio.mute(); },
                 Key::Character("9") => if let Some(p) = &mut self.playback { p.audio.volume(-0.05); },
                 Key::Character("0") => if let Some(p) = &mut self.playback { p.audio.volume(0.05); },
