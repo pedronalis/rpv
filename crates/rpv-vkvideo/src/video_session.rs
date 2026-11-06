@@ -43,6 +43,12 @@ pub(crate) fn profile<T>(caps: &CodecCaps, f: impl FnOnce(&vk::VideoProfileInfoK
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
                 .push(&mut codec))
         }
+        Codec::Vp9 => {
+            let mut codec = vk::VideoDecodeVP9ProfileInfoKHR::default().std_profile(caps.profile);
+            f(&base
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_VP9)
+                .push(&mut codec))
+        }
         _ => unreachable!("video session codec must have a native backend"),
     }
 }
@@ -173,7 +179,13 @@ impl VideoSession {
             ));
         }
         *pool = profile(&self.caps, |p| {
-            Image::array(&self.ctx, self.extent, self.caps.format, p, 64)
+            // VP9 has no sequence maximum: reserve the device extent while bounding array residency.
+            let layers = if self.caps.codec == Codec::Vp9 {
+                32
+            } else {
+                64
+            };
+            Image::array(&self.ctx, self.extent, self.caps.format, p, layers)
         })?;
         Ok(pool[0].clone())
     }

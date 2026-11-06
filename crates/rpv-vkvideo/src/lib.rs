@@ -554,3 +554,9 @@ mod video_session;
 
 mod av1_decoder;
 mod grain;
+
+mod vp9_validate;
+
+mod vp9_session;
+
+mod vp9_decoder;

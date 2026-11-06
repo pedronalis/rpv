@@ -27,6 +27,15 @@ for i,name in enumerate(paths):
         print(f'software {name}: sem oráculo FFmpeg (decisão 2.6)',flush=True)
         continue
     prefix=out/f'{i:04d}-{pathlib.Path(name).name}'
+    # Known corrupt entropy must never reach hardware merely because header bounds fit.
+    if codec=='vp9':
+        check=subprocess.run(['nice','-n','10','ffmpeg','-v','error','-threads','4','-i',name,'-map','0:v:0','-threads','4','-fps_mode','passthrough','-noautoscale','-f','framemd5','-'],capture_output=True,text=True)
+        prefix.with_suffix(prefix.suffix+'.preflight-oracle').write_text(check.stdout)
+        prefix.with_suffix(prefix.suffix+'.preflight-oracle-stderr').write_text(check.stderr)
+        if check.returncode or check.stderr.strip():
+            counts['software']+=1
+            print(f'software {name}: oráculo recusou entrada corrompida antes da placa',flush=True)
+            continue
     start=datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     before=kernel(start)
     if before:raise SystemExit('Xid before batch; GPU work stopped: '+str(before))
@@ -49,7 +58,7 @@ for i,name in enumerate(paths):
         depth10=any('10' in s.get('pix_fmt','') for s in streams)
         pix='yuv420p10le' if depth10 else 'yuv420p'
         cmd=['nice','-n','10','ffmpeg','-v','error','-threads','4']+(['-c:v','libdav1d','-filmgrain','1'] if codec=='av1' else [])+['-i',name,'-map','0:v:0','-threads','4','-fps_mode','passthrough','-noautoscale','-f','framemd5','-pix_fmt',pix,'-']
-        oracle=subprocess.run(cmd,capture_output=True,text=True)
+        oracle=check if codec=='vp9' else subprocess.run(cmd,capture_output=True,text=True)
         prefix.with_suffix(prefix.suffix+'.oracle').write_text(oracle.stdout)
         prefix.with_suffix(prefix.suffix+'.oracle-stderr').write_text(oracle.stderr)
         got,want=hashes(gpu.stdout),hashes(oracle.stdout)

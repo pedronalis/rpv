@@ -1585,6 +1585,16 @@ dependencies = [
  "rpv-hevc",
  "rpv-mkv",
  "rpv-mp4",
+ "rpv-vp9",
+]
+
+[[package]]
+name = "rpv-vp9"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rpv-bridge",
+ "rpv-core",
 ]
 
 [[package]]

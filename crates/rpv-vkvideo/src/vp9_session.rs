@@ -1,0 +1,235 @@
+//! VP9 native picture chains; one coincident DPB survives resolution changes.
+use crate::{
+    CodecCaps, DeviceContext,
+    resource::Buffer,
+    session::MAX_BITSTREAM,
+    validate::Limits,
+    video_session::{VideoSession, profile},
+    vp9_validate,
+};
+use ash::{vk, vk::TaggedStructure};
+use rpv_core::{Codec, ColorInfo, Error, Result};
+use rpv_vp9::{Params, Picture};
+use std::sync::Arc;
+pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
+    vp9_validate::parameters(p)?;
+    if !ctx.requirements.unified_layouts {
+        return Err(Error::Unsupported(
+            "shared VP9 images require unifiedImageLayoutsVideo".into(),
+        ));
+    }
+    let c = ctx
+        .requirements
+        .codecs
+        .iter()
+        .find(|c| {
+            c.codec == Codec::Vp9
+                && c.profile == p.profile as u32
+                && c.bit_depth == p.depth
+                && c.coincide
+        })
+        .cloned()
+        .ok_or_else(|| Error::Unsupported("VP9 profile or bit depth unavailable".into()))?;
+    if p.width < c.min_extent.width
+        || p.height < c.min_extent.height
+        || p.width > c.max_extent.width
+        || p.height > c.max_extent.height
+        || c.max_dpb_slots < 9
+        || c.max_active_refs < 3
+    {
+        return Err(Error::Unsupported(
+            "VP9 extent or DPB exceeds capabilities".into(),
+        ));
+    }
+    Ok(c)
+}
+pub(crate) struct Session {
+    gpu: VideoSession,
+    pub params: Params,
+    pub reserved: vk::Extent2D,
+}
+impl std::ops::Deref for Session {
+    type Target = VideoSession;
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gpu
+    }
+}
+impl Session {
+    pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
+        let caps = capabilities(ctx, &params)?;
+        let reserved = reservation(caps.max_extent, params.width, params.height);
+        let gpu = VideoSession::new(ctx, caps, reserved)?;
+        Ok(Self {
+            gpu,
+            params,
+            reserved,
+        })
+    }
+    pub fn set_params(&mut self, params: Params) -> Result<()> {
+        let caps = capabilities(&self.ctx, &params)?;
+        if caps.profile != self.caps.profile || caps.bit_depth != self.caps.bit_depth {
+            if self.slots.iter().any(Option::is_some) {
+                return Err(Error::Invalid(
+                    "VP9 format changed with live reference slots".into(),
+                ));
+            }
+            *self = Self::new(&self.ctx, params)?;
+        } else {
+            within_reservation(self.reserved, params.width, params.height)?;
+            self.params = params;
+        }
+        Ok(())
+    }
+    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
+        vp9_validate::picture(
+            p,
+            &Limits {
+                bytes: MAX_BITSTREAM,
+                slots: self.caps.max_dpb_slots,
+                refs: self.caps.max_active_refs,
+            },
+            &self.slots.iter().map(Option::is_some).collect::<Vec<_>>(),
+            &self.params,
+        )?;
+        within_reservation(self.reserved, p.header.width, p.header.height)?;
+        let image = self.gpu.acquire()?;
+        let dst = image.resource().coded_extent(vk::Extent2D {
+            width: p.header.width,
+            height: p.header.height,
+        });
+        let size =
+            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
+        let buffer = profile(&self.caps, |pr| {
+            Buffer::new(
+                &self.ctx,
+                size,
+                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
+                Some(pr),
+            )
+        })?;
+        buffer.write(&p.bitstream)?;
+        let resources: Vec<_> = p
+            .references
+            .iter()
+            .map(|i| {
+                let f = self.slots[*i as usize].as_ref().unwrap();
+                f.lease.image.resource().coded_extent(vk::Extent2D {
+                    width: f.width,
+                    height: f.height,
+                })
+            })
+            .collect();
+        let references: Vec<_> = p
+            .references
+            .iter()
+            .zip(&resources)
+            .map(|(i, r)| {
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(*i as i32)
+                    .picture_resource(r)
+            })
+            .collect();
+        let mut bound = references.clone();
+        bound.push(
+            vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(-1)
+                .picture_resource(&dst),
+        );
+        let setup = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(p.slot as i32)
+            .picture_resource(&dst);
+        let success = p.header.with_std(|header| {
+            let mut codec = vk::VideoDecodeVP9PictureInfoKHR::default()
+                .std_picture_info(header)
+                .reference_name_slot_indices(p.reference_slots)
+                .uncompressed_header_offset(0)
+                .compressed_header_offset(p.compressed_header_offset)
+                .tiles_offset(p.tiles_offset);
+            self.gpu.submit(
+                &vk::VideoDecodeInfoKHR::default()
+                    .src_buffer(buffer.handle)
+                    .src_buffer_range(size)
+                    .dst_picture_resource(dst)
+                    .setup_reference_slot(&setup)
+                    .reference_slots(&references)
+                    .push(&mut codec),
+                &bound,
+                &image,
+                buffer,
+            )
+        })?;
+        let c = &p.header.color;
+        let (matrix, primaries, transfer) = match c.color_space {
+            1 | 3 => (6, 6, 6),
+            2 => (1, 1, 1),
+            4 => (7, 7, 7),
+            5 => (9, 9, 14),
+            7 => (0, 1, 13),
+            _ => (2, 2, 2),
+        };
+        let color = ColorInfo {
+            matrix,
+            primaries,
+            transfer,
+            full_range: c.flags.color_range() != 0,
+        };
+        self.gpu.slots[p.slot as usize] =
+            Some(
+                self.gpu
+                    .frame(image, p.pts, p.header.width, p.header.height, color, [0; 2]),
+            );
+        Ok(success)
+    }
+    pub fn reset(&mut self) {
+        self.gpu.reset();
+    }
+}
+
+// VP9 has no sequence maximum; retain entropy contexts and references across resizing.
+// shortcut: grow beyond the reserved 4K envelope via software until DPB migration is tested.
+pub(crate) fn reservation(max: vk::Extent2D, width: u32, height: u32) -> vk::Extent2D {
+    vk::Extent2D {
+        width: width.max(4096).min(max.width),
+        height: height.max(2304).min(max.height),
+    }
+}
+pub(crate) fn within_reservation(reserved: vk::Extent2D, width: u32, height: u32) -> Result<()> {
+    if width > reserved.width || height > reserved.height {
+        return Err(Error::Unsupported(
+            "VP9 resolution exceeds the session's reserved extent".into(),
+        ));
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_envelope_accepts_4k_resize_and_rejects_overflow() {
+        let r = reservation(
+            vk::Extent2D {
+                width: 8192,
+                height: 8192,
+            },
+            320,
+            180,
+        );
+        assert!(within_reservation(r, 3840, 2160).is_ok());
+        assert!(within_reservation(r, 4097, 2160).is_err());
+        assert!(within_reservation(r, 3840, 2305).is_err());
+        let r = reservation(
+            vk::Extent2D {
+                width: 8192,
+                height: 8192,
+            },
+            7680,
+            4320,
+        );
+        assert!(within_reservation(r, 7680, 4320).is_ok());
+    }
+}

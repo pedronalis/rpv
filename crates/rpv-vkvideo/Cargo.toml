@@ -13,6 +13,7 @@ rpv-mkv = { path = "../rpv-mkv" }
 rpv-mp4 = { path = "../rpv-mp4" }
 rpv-hevc = { path = "../rpv-hevc" }
 rpv-av1 = { path = "../rpv-av1" }
+rpv-vp9 = { path = "../rpv-vp9" }
 
 [build-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
