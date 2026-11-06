@@ -180,6 +180,9 @@ impl App {
                     self.opts.text_font.as_deref(),
                 );
                 self.overlay_key.clear();
+                if let Err(e) = p.start_buffering() {
+                    return self.fail(el, e);
+                }
                 self.playback = Some(p);
                 self.opts.file = Some(next);
                 self.paused = false;
@@ -450,6 +453,9 @@ impl ApplicationHandler for App {
                         }
                         Err(e) => eprintln!("rpv: posição anterior indisponível: {e}"),
                         _ => (),
+                    }
+                    if let Err(e) = media.start_buffering() {
+                        return self.fail(el, e);
                     }
                     // Start the media clock only after presentation has actually begun.
                 }
