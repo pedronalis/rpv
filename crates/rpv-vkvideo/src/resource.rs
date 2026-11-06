@@ -1,0 +1,383 @@
+use crate::{DeviceContext, vk_error};
+use ash::{vk, vk::TaggedStructure};
+use rpv_core::{Error, Result};
+use std::sync::Arc;
+
+pub(crate) fn memory_type(
+    ctx: &DeviceContext,
+    bits: u32,
+    flags: vk::MemoryPropertyFlags,
+) -> Result<u32> {
+    let p = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.pdev) };
+    (0..p.memory_type_count)
+        .find(|&i| {
+            bits & (1 << i) != 0 && p.memory_types[i as usize].property_flags.contains(flags)
+        })
+        .ok_or_else(|| Error::Unsupported(format!("no Vulkan memory for {flags:?}")))
+}
+pub(crate) struct Buffer {
+    pub ctx: Arc<DeviceContext>,
+    pub handle: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+}
+impl Buffer {
+    pub fn new(
+        ctx: &Arc<DeviceContext>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        profile: Option<&vk::VideoProfileInfoKHR<'_>>,
+    ) -> Result<Self> {
+        let profiles = profile.map(|p| [*p]);
+        let mut list = vk::VideoProfileListInfoKHR::default();
+        if let Some(p) = &profiles {
+            list = list.profiles(p);
+        }
+        let mut info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if profile.is_some() {
+            info = info.push(&mut list);
+        }
+        let mut b = Self {
+            ctx: ctx.clone(),
+            handle: unsafe { ctx.device.create_buffer(&info, None) }.map_err(vk_error)?,
+            memory: vk::DeviceMemory::null(),
+            size,
+        };
+        let req = unsafe { ctx.device.get_buffer_memory_requirements(b.handle) };
+        b.memory = unsafe {
+            ctx.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(memory_type(
+                        ctx,
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )?),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
+        unsafe { ctx.device.bind_buffer_memory(b.handle, b.memory, 0) }.map_err(vk_error)?;
+        Ok(b)
+    }
+    pub fn write(&self, data: &[u8]) -> Result<()> {
+        if data.len() as u64 > self.size {
+            return Err(Error::Invalid("bitstream exceeds buffer".into()));
+        }
+        unsafe {
+            let p = self
+                .ctx
+                .device
+                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
+                .map_err(vk_error)? as *mut u8;
+            std::ptr::write_bytes(p, 0, self.size as usize);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            self.ctx.device.unmap_memory(self.memory);
+        }
+        Ok(())
+    }
+    pub fn read(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let p = self
+                .ctx
+                .device
+                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
+                .map_err(vk_error)?;
+            let bytes = std::slice::from_raw_parts(p as *const u8, self.size as usize).to_vec();
+            self.ctx.device.unmap_memory(self.memory);
+            Ok(bytes)
+        }
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.device.destroy_buffer(self.handle, None);
+            if self.memory != vk::DeviceMemory::null() {
+                self.ctx.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+pub(crate) struct Image {
+    pub ctx: Arc<DeviceContext>,
+    pub handle: vk::Image,
+    _backing: Arc<ImageBacking>,
+    pub layer: u32,
+    pub view: vk::ImageView,
+    pub luma: vk::ImageView,
+    pub chroma: vk::ImageView,
+    pub extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub initialized: std::sync::atomic::AtomicBool,
+}
+impl Image {
+    pub fn array(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+        layers: u32,
+    ) -> Result<Vec<Arc<Self>>> {
+        let profiles = [*profile];
+        let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+        let families = [ctx.decode.0, ctx.compute_family];
+        let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        let usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC;
+        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .flags(flags)
+            .push(&mut list);
+        let mut properties = vk::ImageFormatProperties2::default();
+        unsafe {
+            ctx.instance.get_physical_device_image_format_properties2(
+                ctx.pdev,
+                &query,
+                &mut properties,
+            )
+        }
+        .map_err(|e| Error::Unsupported(format!("planar mutable decode image: {e:?}")))?;
+        if extent.width > properties.image_format_properties.max_extent.width
+            || extent.height > properties.image_format_properties.max_extent.height
+            || layers > properties.image_format_properties.max_array_layers
+        {
+            return Err(Error::Unsupported(
+                "decode extent exceeds image limits".into(),
+            ));
+        }
+        let mut info = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push(&mut list);
+        if families[0] != families[1] {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families);
+        } else {
+            info = info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
+        let mut backing = ImageBacking {
+            ctx: ctx.clone(),
+            handle: unsafe { ctx.device.create_image(&info, None) }.map_err(vk_error)?,
+            memory: vk::DeviceMemory::null(),
+        };
+        let req = unsafe { ctx.device.get_image_memory_requirements(backing.handle) };
+        backing.memory = unsafe {
+            ctx.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(memory_type(
+                        ctx,
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )?),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
+        unsafe {
+            ctx.device
+                .bind_image_memory(backing.handle, backing.memory, 0)
+        }
+        .map_err(vk_error)?;
+        let backing = Arc::new(backing);
+        let mut images = Vec::new();
+        for layer in 0..layers {
+            let mut i = Self {
+                ctx: ctx.clone(),
+                handle: backing.handle,
+                _backing: backing.clone(),
+                layer,
+                view: vk::ImageView::null(),
+                luma: vk::ImageView::null(),
+                chroma: vk::ImageView::null(),
+                extent,
+                format,
+                initialized: std::sync::atomic::AtomicBool::new(false),
+            };
+            i.view = i.create_view(
+                format,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                    | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+            )?;
+            let (luma, chroma) = if format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+            } else {
+                (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+            };
+            i.luma = i.create_view(
+                luma,
+                vk::ImageAspectFlags::PLANE_0,
+                vk::ImageUsageFlags::SAMPLED,
+            )?;
+            i.chroma = i.create_view(
+                chroma,
+                vk::ImageAspectFlags::PLANE_1,
+                vk::ImageUsageFlags::SAMPLED,
+            )?;
+            images.push(Arc::new(i));
+        }
+        Ok(images)
+    }
+    fn create_view(
+        &self,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<vk::ImageView> {
+        let mut use_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        unsafe {
+            self.ctx.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(self.handle)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspect)
+                            .level_count(1)
+                            .base_array_layer(self.layer)
+                            .layer_count(1),
+                    )
+                    .push(&mut use_info),
+                None,
+            )
+        }
+        .map_err(vk_error)
+    }
+    pub fn resource(&self) -> vk::VideoPictureResourceInfoKHR<'static> {
+        vk::VideoPictureResourceInfoKHR::default()
+            .coded_extent(self.extent)
+            .image_view_binding(self.view)
+    }
+}
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            for v in [self.chroma, self.luma, self.view] {
+                if v != vk::ImageView::null() {
+                    self.ctx.device.destroy_image_view(v, None);
+                }
+            }
+        }
+    }
+}
+
+struct ImageBacking {
+    ctx: Arc<DeviceContext>,
+    handle: vk::Image,
+    memory: vk::DeviceMemory,
+}
+impl Drop for ImageBacking {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.device.destroy_image(self.handle, None);
+            if self.memory != vk::DeviceMemory::null() {
+                self.ctx.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+pub(crate) struct Timeline {
+    pub ctx: Arc<DeviceContext>,
+    pub handle: vk::Semaphore,
+}
+impl Timeline {
+    pub fn new(ctx: &Arc<DeviceContext>) -> Result<Arc<Self>> {
+        let mut ty =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let handle = unsafe {
+            ctx.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default().push(&mut ty), None)
+        }
+        .map_err(vk_error)?;
+        Ok(Arc::new(Self {
+            ctx: ctx.clone(),
+            handle,
+        }))
+    }
+    pub fn wait(&self, value: u64) -> Result<()> {
+        let sems = [self.handle];
+        let values = [value];
+        unsafe {
+            self.ctx.device.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default()
+                    .semaphores(&sems)
+                    .values(&values),
+                30_000_000_000,
+            )
+        }
+        .map_err(vk_error)
+    }
+}
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.device.destroy_semaphore(self.handle, None);
+        }
+    }
+}
+
+pub(crate) struct CommandPool {
+    pub ctx: Arc<DeviceContext>,
+    pub handle: vk::CommandPool,
+}
+impl CommandPool {
+    pub fn new(ctx: &Arc<DeviceContext>, family: u32) -> Result<Self> {
+        let handle = unsafe {
+            ctx.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
+        Ok(Self {
+            ctx: ctx.clone(),
+            handle,
+        })
+    }
+    pub fn allocate(&self, n: u32) -> Result<Vec<vk::CommandBuffer>> {
+        unsafe {
+            self.ctx.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.handle)
+                    .command_buffer_count(n),
+            )
+        }
+        .map_err(vk_error)
+    }
+}
+impl Drop for CommandPool {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.device.destroy_command_pool(self.handle, None);
+        }
+    }
+}

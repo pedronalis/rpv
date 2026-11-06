@@ -36,6 +36,7 @@ pub struct CodecCaps {
     pub bitstream_size_alignment: u64,
     pub granularity: vk::Extent2D,
     pub std_header_version: vk::ExtensionProperties,
+    pub separate_reference_images: bool,
 }
 
 #[derive(Debug)]
@@ -279,6 +280,9 @@ fn query_profile(
         bitstream_size_alignment: caps.min_bitstream_buffer_size_alignment,
         granularity: caps.picture_access_granularity,
         std_header_version: caps.std_header_version,
+        separate_reference_images: caps
+            .flags
+            .contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES),
     };
     result.output = choose_output(decode.flags, coincide, distinct)?;
     result.coincide = coincide
@@ -329,6 +333,8 @@ pub struct DeviceContext {
     pub decode: (u32, vk::Queue),
     pub compute_family: u32,
     pub requirements: Requirements,
+    pub submit_lock: std::sync::Mutex<()>,
+    validation: Option<validation_layer::Validation>,
 }
 
 impl DeviceContext {
@@ -337,9 +343,16 @@ impl DeviceContext {
         let app = vk::ApplicationInfo::default()
             .application_name(c"rpv-vkvideo")
             .api_version(vk::API_VERSION_1_3);
+        let extensions: Vec<_> = if std::env::var_os("RPV_VKVIDEO_VALIDATION").is_some() {
+            vec![ash::ext::debug_utils::NAME.as_ptr()]
+        } else {
+            Vec::new()
+        };
         let instance = unsafe {
             entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
+                &vk::InstanceCreateInfo::default()
+                    .application_info(&app)
+                    .enabled_extension_names(&extensions),
                 None,
             )
         }
@@ -352,6 +365,7 @@ impl DeviceContext {
     }
 
     fn create_headless(entry: ash::Entry, instance: ash::Instance) -> Result<Self> {
+        let validation = validation_layer::Validation::new(&entry, &instance)?;
         let devices = unsafe { instance.enumerate_physical_devices() }.map_err(vk_error)?;
         for pdev in devices {
             let Some(requirements) = probe(&entry, &instance, pdev) else {
@@ -415,7 +429,7 @@ impl DeviceContext {
             let decode = (requirements.decode_family, unsafe {
                 device.get_device_queue(requirements.decode_family, 0)
             });
-            return Ok(Self {
+            let ctx = Self {
                 entry,
                 instance,
                 pdev,
@@ -423,7 +437,10 @@ impl DeviceContext {
                 decode,
                 compute_family: compute_family as u32,
                 requirements,
-            });
+                submit_lock: std::sync::Mutex::new(()),
+                validation,
+            };
+            return Ok(ctx);
         }
         Err(Error::Unsupported(
             "no Vulkan Video device with a supported planar output".into(),
@@ -436,6 +453,7 @@ impl Drop for DeviceContext {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
+            drop(self.validation.take());
             self.instance.destroy_instance(None);
         }
     }
@@ -468,3 +486,19 @@ mod tests {
         );
     }
 }
+
+mod decoder;
+pub use decoder::VkDecoder;
+
+mod validate;
+
+mod resource;
+
+mod frame;
+pub use frame::{GpuFrame, Lease};
+
+mod session;
+
+mod validation_layer;
+
+mod missing;

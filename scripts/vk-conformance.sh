@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Compare every pinned vector against a software oracle; stop all GPU work on the first Xid.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+codec=${1:?usage: vk-conformance.sh h264|hevc|av1|vp9}
+case "$codec" in h264|hevc|av1|vp9) ;; *) exit 2;; esac
+quiet-run nice -n 10 cargo build -j 8 -p rpv-vkvideo --bin rpv-vkmd5
+mkdir -p target/vk-conformance/"$codec"
+export RPV_VKVIDEO_OUTPUT=coincide
+python3 - "$codec" <<'PY'
+import datetime, json, os, pathlib, subprocess, sys
+codec=sys.argv[1]
+out=pathlib.Path('target/vk-conformance')/codec
+counts={'igual':0,'diferente':0,'software':0}
+def kernel(start):
+    p=subprocess.run(['journalctl','-k','--since',start],text=True,capture_output=True,check=True)
+    return [s for s in p.stdout.splitlines() if 'xid' in s.lower()]
+def hashes(text):
+    return [(int(p[-2]),p[-1].strip()) for line in text.splitlines() if line.strip() and not line.startswith('#') for p in [line.split(',')] if len(p)==6]
+paths=[line.split('  ',1)[1] for line in pathlib.Path('scripts/conformance.sha256').read_text().splitlines() if '  test-data/conformance/'+codec+'/' in line]
+for i,name in enumerate(paths):
+    if name.endswith('/md5sum'):continue
+    if os.environ.get('RPV_CONFORMANCE_FILTER') and os.environ['RPV_CONFORMANCE_FILTER'] not in name:continue
+    prefix=out/f'{i:04d}-{pathlib.Path(name).name}'
+    start=datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+    before=kernel(start)
+    if before:raise SystemExit('Xid before batch; GPU work stopped: '+str(before))
+    gpu=subprocess.run(['nice','-n','10','target/debug/rpv-vkmd5',name],capture_output=True,text=True)
+    prefix.with_suffix(prefix.suffix+'.gpu').write_text(gpu.stdout)
+    prefix.with_suffix(prefix.suffix+'.stderr').write_text(gpu.stderr)
+    after=kernel(start)
+    prefix.with_suffix(prefix.suffix+'.xid').write_text('\n'.join(after))
+    if after:raise SystemExit('Xid after batch; GPU work stopped: '+str(after))
+    reason=''
+    if gpu.returncode==77:
+        result='software';reason=gpu.stderr.strip().splitlines()[-1]
+    elif gpu.returncode:
+        result='diferente';reason=f'GPU exit {gpu.returncode}: '+gpu.stderr[-400:].replace('\n',' ')
+    else:
+        probe=subprocess.run(['nice','-n','10','ffprobe','-v','error','-threads','4','-select_streams','v:0','-show_entries','stream=bits_per_raw_sample,pix_fmt','-of','json',name],capture_output=True,text=True,check=True)
+        streams=json.loads(probe.stdout)['streams']
+        depth10=any('10' in s.get('pix_fmt','') for s in streams)
+        pix='yuv420p10le' if depth10 else 'yuv420p'
+        cmd=['nice','-n','10','ffmpeg','-v','error','-threads','4','-i',name,'-map','0:v:0','-threads','4','-fps_mode','passthrough','-f','framemd5','-pix_fmt',pix,'-']
+        oracle=subprocess.run(cmd,capture_output=True,text=True)
+        prefix.with_suffix(prefix.suffix+'.oracle').write_text(oracle.stdout)
+        prefix.with_suffix(prefix.suffix+'.oracle-stderr').write_text(oracle.stderr)
+        got,want=hashes(gpu.stdout),hashes(oracle.stdout)
+        result='igual' if oracle.returncode==0 and got==want and got else 'diferente'
+        reason=f'{len(got)}/{len(want)} quadros; '+str(next((n for n,(a,b) in enumerate(zip(got,want)) if a!=b),'sem divergência de hash'))
+    counts[result]+=1
+    print(f'{result} {name}: {reason}',flush=True)
+print('Resumo: '+', '.join(f'{v} {k}' for k,v in counts.items()),flush=True)
+raise SystemExit(bool(counts['diferente']))
+PY

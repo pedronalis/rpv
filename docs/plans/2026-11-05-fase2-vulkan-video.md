@@ -48,16 +48,17 @@ CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2
             film_grain: bool, profile: u32, min_extent: vk::Extent2D, format: vk::Format,
             coincide: bool, distinct: bool, h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
             bitstream_offset_alignment: u64, bitstream_size_alignment: u64,
-            granularity: vk::Extent2D, std_header_version: vk::ExtensionProperties }
-DeviceContext { entry: ash::Entry, instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32, requirements: Requirements }
+            granularity: vk::Extent2D, std_header_version: vk::ExtensionProperties, separate_reference_images: bool }
+DeviceContext { entry: ash::Entry, instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32, requirements: Requirements, submit_lock: Mutex<()> }
 DeviceContext::headless() -> Result<DeviceContext>               // testes, sem janela
 VkDecoder::new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<VkDecoder>  // Unsupported: o chamador usa a ponte
 VkDecoder::send(&mut self, pkt: &Packet) -> Result<()>
 VkDecoder::receive(&mut self) -> Result<Option<GpuFrame>>
+VkDecoder::finish(&mut self) -> Result<()>                       // EOF: drena a saída pendente
 VkDecoder::flush(&mut self)
 GpuFrame { pts: i64, width: u32, height: u32 /* já recortados */, format: vk::Format,
            color: ColorInfo, image: vk::Image, luma: vk::ImageView, chroma: vk::ImageView,
-           ready: (vk::Semaphore /* timeline */, u64), lease: Lease /* devolve a imagem no Drop */ }
+           ready: (vk::Semaphore /* timeline */, u64), lease: Lease /* devolve a imagem no Drop */, crop: [u32; 2] /* origem em pixels */ }
 GpuFrame::download(&self) -> VideoFrame                           // só teste: yuv420p / yuv420p10le
 ```
 
@@ -90,7 +91,8 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - **Medido 05/11:** 6 testes do core + 1 de seleção de saída verdes; 1.232/1.232 sha256 conferidos; RTX 3080 Ti: 11 perfis/profundidades nos 4 codecs, fila 3, DPB 17 (H.264) / 16 (demais), alinhamento 256 bytes, consulta de status disponível; zero Xid. `target/vkprobe-full.log`.
 - [x] 2.2 H.264, sintaxe e referências (`rpv-h264`): Annex B e AVCC; SPS/PPS completos (scaling lists, VUI, recorte); slice header; POC tipos 0/1/2; sliding window e MMCO; lacuna de frame_num; bumping; campos e MBAFF marcados; referência ausente gerada. Prova: em cada um dos 191 streams no escopo de `conformance/h264` (quatro FMO excluídos por decisão abaixo), a ordem de saída é igual à ordem de pts do `ffprobe -show_frames`; fuzz do parser por 10 min sem pânico.
   - **Medido 05/11:** 191/191 streams no escopo, 19.234 saídas na ordem do ffprobe, 4 FMO listados para software; 12 testes regulares verdes. Última rodada após todos os guards: semente `0x5250564832363432`, 81.466 mutações / 600,001 s / 0 pânicos / 197 streams de corpus (`target/h264-fuzz-final-v3.log`); duas rodadas anteriores de 600 s também sem pânico.
-- [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB em modo coincide, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` no modo coincide, o resto listado como `software` e zero Xid.
+- [x] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB em modo coincide, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` no modo coincide, o resto listado como `software` e zero Xid.
+  - **Medido 05/11:** `scripts/vk-conformance.sh h264`: 98 `igual` / 13.996 quadros idênticos / 0 `diferente` / 97 `software` (70 entrelaçados da 2.4, 20 formatos fora de 8 bits 4:2:0, 3 perfis não anunciados, 4 FMO). Modo coincide; camada de validação sem erros e zero Xid em todos os lotes. `target/h264-gpu-conformance-v2.log`. Duas fixtures: 48 + 48 quadros idênticos, lease preservado após flush e destruição do decoder; 4 testes CPU do backend, workspace e clippy verdes.
 - [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
   - os streams entrelaçados dão `igual`
   - 100 mutações de um arquivo real decodificam sem travar e sem Xid
@@ -129,6 +131,11 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- Referências inferidas em lacunas são materializadas por um quadro intra I_PCM neutro válido, nunca exibido. O Rust escreve o bitstream próprio e valida seus limites antes da submissão; PPS CAVLC temporário quando necessário. O oráculo CPU confere os pixels neutros; MR3/MR4/MR5 dão 300 hashes iguais cada, cobrindo POC 0/1/2, com validação Vulkan e sem Xid. Nenhum slot inativo é apresentado como referência à placa.
+- Contratos 2.3: `finish` drena EOF sem confundi-lo com `flush` de busca; `GpuFrame.crop` preserva a origem do recorte para amostragem/download; `DeviceContext.submit_lock` cobre a sincronização externa de submissão em todas as filas compartilhadas.
+- A RTX não anuncia `SEPARATE_REFERENCE_IMAGES`: DPB e apresentação usam camadas arrendadas de uma única imagem array, sem cópia entre elas. O contexto registra esse flag real; o pool não reutiliza camada com lease vivo.
+- O caminho simultâneo de vídeo e shader em `GENERAL` requer `unifiedImageLayoutsVideo`; sem ele, `Unsupported` e ponte, até existir outro caminho testado. Não fazer transições concorrentes sobre uma referência que a apresentação ainda lê.
+- `rpv-vkvideo` reutiliza `rpv-h264`, a ponte e os demuxers MKV/MP4 do workspace; a ponte só demuxa contêineres legados e calcula MD5 nas ferramentas, nunca decodifica no backend.
 - Decisão posterior do orquestrador: os quatro FMO (`FM1_BT_B.h264`, `FM1_FT_E.264`, `FM2_SVA_B.264`, `FM2_SVA_C.264`) saem do escopo da fase 2, pois StdVideo não representa grupos de fatia e a FFmpeg não os decodifica. A prova 2.2 passa a 191/191 no escopo; o backend rejeita `num_slice_groups > 1` como `Unsupported` antes da placa e a conformidade lista `software`. Manter os quatro no fuzz e na verificação CPU de slots.
 - A RTX anuncia e habilita `VK_KHR_unified_image_layouts`, incluindo `unifiedImageLayoutsVideo` (consulta independente em `target/vulkaninfo.txt`). O contexto registra o recurso opcional para permitir leitura simultânea do DPB por vídeo e shader em `GENERAL`, evitando cópia de apresentação e transições conflitantes entre filas.
 - H.264: eventos carregam snapshots imutáveis de SPS/PPS em `Arc`; `Params::with_std` monta cabeçalhos nativos emprestados durante uma chamada, sem ponteiros persistentes em estado Rust. `Parser::initial_params` permite ao backend rejeitar suporte antes de criar a sessão.

@@ -1558,7 +1558,11 @@ name = "rpv-vkvideo"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "rpv-bridge",
  "rpv-core",
+ "rpv-h264",
+ "rpv-mkv",
+ "rpv-mp4",
 ]
 
 [[package]]
