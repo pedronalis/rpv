@@ -1509,6 +1509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-av1"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-bridge"
 version = "0.1.0"
 dependencies = [
