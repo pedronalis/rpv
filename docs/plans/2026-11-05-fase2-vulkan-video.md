@@ -44,7 +44,7 @@ enum Event { Params(Params), Decode(Picture), Output { slot: u8, pts: i64 }, Fre
 probe(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<Requirements>
 Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps>, query_status: bool }
 CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2D,
-            max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide | Distinct */,
+            max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide */,
             film_grain: bool, profile: u32, min_extent: vk::Extent2D, format: vk::Format,
             coincide: bool, distinct: bool, h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
             bitstream_offset_alignment: u64, bitstream_size_alignment: u64,
@@ -64,7 +64,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - Formatos: `G8_B8R8_2PLANE_420_UNORM` e `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`.
 - Imagens compartilhadas entre as filas por `SharingMode::CONCURRENT`.
 - Status de cada quadro por consulta de resultado, quando a placa oferece. Quadro com erro repete o anterior até o próximo keyframe.
-- `RPV_VKVIDEO_OUTPUT=coincide|distinct` força o modo de saída nos testes.
+- Só o modo `coincide` é implementado. Placa/perfil que não anuncia `coincide` retorna `Unsupported` e usa a ponte. `RPV_VKVIDEO_OUTPUT=coincide` permite fixá-lo nos testes; `distinct` retorna `Unsupported`.
 
 **Ferramentas:**
 - `rpv-vkprobe` imprime os codecs e as capacidades.
@@ -89,7 +89,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - o número de arquivos baixados é igual ao da listagem, e o sha256 confere
   - **Medido 05/11:** 6 testes do core + 1 de seleção de saída verdes; 1.232/1.232 sha256 conferidos; RTX 3080 Ti: 11 perfis/profundidades nos 4 codecs, fila 3, DPB 17 (H.264) / 16 (demais), alinhamento 256 bytes, consulta de status disponível; zero Xid. `target/vkprobe-full.log`.
 - [ ] 2.2 H.264, sintaxe e referências (`rpv-h264`): Annex B e AVCC; SPS/PPS completos (scaling lists, VUI, recorte); slice header; POC tipos 0/1/2; sliding window e MMCO; lacuna de frame_num; bumping; campos e MBAFF marcados; referência ausente gerada. Prova: em cada stream de `conformance/h264`, a ordem de saída é igual à ordem de pts do `ffprobe -show_frames`; fuzz do parser por 10 min sem pânico.
-- [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB, modos coincide e distinct, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` nos dois modos, o resto listado como `software` e zero Xid.
+- [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB em modo coincide, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` no modo coincide, o resto listado como `software` e zero Xid.
 - [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
   - os streams entrelaçados dão `igual`
   - 100 mutações de um arquivo real decodificam sem travar e sem Xid
@@ -105,7 +105,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - um filme 4K HDR inteiro idêntico
   - taxa de decodificação medida
 - [ ] 2.8 AV1, sintaxe (`rpv-av1`): OBUs; sequence header; frame header completo (refs, segmentação, filtros, CDEF, restauração, film grain, global motion, tiles); os 8 refs; `show_existing_frame`. Prova: contagem e ordem iguais à FFmpeg nos vetores libaom; fuzz por 10 min.
-- [ ] 2.9 🔍 AV1 na placa, com film grain. Prova:
+- [ ] 2.9 🔍 AV1 na placa com o grão desligado; síntese determinística de film grain em compute shader próprio conforme a norma AV1, somente quando o arquivo pedir grão. Prova:
   - `vk-conformance.sh av1` igual nos vetores 8 e 10 bits suportados, contra o libdav1d
   - um AV1 4K de 10 bits e 60 s, codificado aqui com SVT-AV1 em `nice`, idêntico e com a taxa medida
 - [ ] 2.10 🔍 VP9, sintaxe e placa (`rpv-vp9`): superframes; cabeçalho não comprimido; refresh de refs; troca de resolução; perfis 0 e 2. Prova: `vk-conformance.sh vp9` igual nos suportados; fuzz do parser por 10 min.
@@ -121,8 +121,8 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - validar limites antes de enviar;
   - mutação na placa só em lotes pequenos;
   - `journalctl -k` conferido antes e depois de cada lote, com parada e aviso no primeiro Xid.
-- Só NVIDIA é testável aqui. AMD e Intel usam outros modos e limites. Os dois modos de saída são forçados e testados na 3080 Ti, e driver com defeito cai para software.
-- O film grain do AV1 na placa pode não bater bit a bit com o dav1d. Isso será medido em 2.9: ou a diferença fica listada, ou o grão passa para um shader próprio.
+- Só NVIDIA é testável aqui. Só `coincide` é implementado e medido; placa/perfil sem esse modo retorna `Unsupported` e cai para software. `distinct` fica de fora por não ser testável nesta máquina e pelo risco de GPU sem teste.
+- A síntese de grão AV1 é feita em compute shader próprio, determinístico conforme a norma, sobre o quadro decodificado sem grão na placa. O gate é framemd5 idêntico ao libdav1d com grão; arquivos sem grão não passam pelo shader.
 - Entrelaçado sai em campos tecidos. O desentrelaçamento de qualidade é da fase 7, assim como a cor certa do Dolby Vision perfil 5.
 
 ## Decisões
@@ -133,7 +133,8 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - Medição 2.1: o driver desta RTX só anuncia `DPB_AND_OUTPUT_COINCIDE`, confirmado por consulta direta dos flags e consulta separada dos formatos. `distinct` não pode ser forçado nesta placa; AV1 com grão não tem a saída distinta exigida pelo plano. Não se inventa suporte. Baseline só é aceito no layout progressivo (consulta entrelaçada recusada).
 - Sintaxe e referências ficam num crate por codec, sem GPU; a fase 4 usa os mesmos crates.
 - Parâmetros por `VkVideoSessionParameters`, que funciona em todo driver, recriado quando SPS/PPS muda. Os parâmetros inline do maintenance2 ficam de fora.
-- Saída `distinct` quando a placa oferece (obrigatória para film grain) e `coincide` como alternativa; os dois modos são testados.
+- Decisão do orquestrador após a 2.1: implementar só `coincide`; sem esse modo, `Unsupported` e ponte. `distinct` não é testável em nenhuma placa desta máquina; código de GPU sem teste pode travar outra placa. A prova 2.3 usa somente `coincide`.
+- Decisão do orquestrador para 2.9: decodificar AV1 com o grão desligado na placa e sintetizá-lo em compute shader próprio, seguindo a norma AV1; síntese determinística comparada ao libdav1d com grão. Arquivo sem grão ignora o shader.
 - Filas compartilham as imagens em modo `CONCURRENT`, sincronizadas por semáforo timeline.
 - O quadro de software também sobe planar. Acabam a expansão de 4 vezes e a espera total da placa por quadro.
 - O oráculo é o framemd5 da FFmpeg em software. Os vetores públicos ficam em `test-data`, ignorados pelo git.

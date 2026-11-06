@@ -49,13 +49,9 @@ pub struct Requirements {
 fn choose_output(
     flags: vk::VideoDecodeCapabilityFlagsKHR,
     coincide_format: bool,
-    distinct_format: bool,
+    _distinct_format: bool,
 ) -> Option<OutputMode> {
-    if distinct_format && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
-    {
-        Some(OutputMode::Distinct)
-    } else if coincide_format
-        && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
+    if coincide_format && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
     {
         Some(OutputMode::Coincide)
     } else {
@@ -440,7 +436,7 @@ mod tests {
         let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
         assert_eq!(
             choose_output(coincide | distinct, true, true),
-            Some(OutputMode::Distinct)
+            Some(OutputMode::Coincide)
         );
         assert_eq!(
             choose_output(coincide | distinct, true, false),
