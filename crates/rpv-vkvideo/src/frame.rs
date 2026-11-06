@@ -7,7 +7,8 @@ use rpv_core::{ColorInfo, Error, PixelFormat, Plane, Result, VideoFrame};
 use std::sync::{Arc, Mutex};
 
 pub(crate) type Pool = Arc<Mutex<Vec<Arc<Image>>>>;
-/// The image becomes reusable when only its pool owns it; submissions retain leases until completion.
+/// Consumers retain the frame through completion of every command that reads its views.
+/// The image becomes reusable when only its pool owns it.
 #[derive(Clone)]
 pub struct Lease {
     pub(crate) image: Arc<Image>,
@@ -106,6 +107,19 @@ impl GpuFrame {
                 staging.handle,
                 &regions,
             );
+            let host = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(staging.handle)
+                .size(vk::WHOLE_SIZE)];
+            ctx.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().buffer_memory_barriers(&host),
+            );
             ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let waits = [vk::SemaphoreSubmitInfo::default()
@@ -133,15 +147,16 @@ impl GpuFrame {
             submitted?;
             unsafe { ctx.device.wait_for_fences(&[fence], true, 30_000_000_000) }.map_err(vk_error)
         })();
-        if result.is_err() {
-            unsafe {
-                let _ = ctx.device.device_wait_idle();
-            }
+        if let Err(e) = result {
+            // Keep the transfer's resources alive when submission/completion is uncertain.
+            std::mem::forget(staging);
+            std::mem::forget(pool);
+            std::mem::forget(self.lease.clone());
+            return Err(e);
         }
         unsafe {
             ctx.device.destroy_fence(fence, None);
         }
-        result?;
         let packed = staging.read()?;
         let mut y = packed[..y_size].to_vec();
         let (mut u, mut v) = (

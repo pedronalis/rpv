@@ -44,6 +44,15 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
         })
         .cloned()
         .ok_or_else(|| Error::Unsupported("H.264 profile unavailable".into()))?;
+    if !p.sps.frame_only
+        && !c
+            .h264_layout
+            .contains(vk::VideoDecodeH264PictureLayoutFlagsKHR::INTERLACED_INTERLEAVED_LINES)
+    {
+        return Err(Error::Unsupported(
+            "H.264 interlaced layout unavailable".into(),
+        ));
+    }
     let e = extent(p);
     if e.width < c.min_extent.width
         || e.height < c.min_extent.height
@@ -57,7 +66,7 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
     }
     Ok(c)
 }
-fn extent(p: &Params) -> vk::Extent2D {
+pub(crate) fn extent(p: &Params) -> vk::Extent2D {
     vk::Extent2D {
         width: p.sps.width_mbs * 16,
         height: p.sps.height_map_units * 16 * if p.sps.frame_only { 1 } else { 2 },
@@ -75,7 +84,8 @@ pub(crate) struct Session {
     pool: Pool,
     timeline: Arc<Timeline>,
     value: u64,
-    commands: CommandPool,
+    commands: Option<CommandPool>,
+    uncertain: bool,
     cmd: vk::CommandBuffer,
     query: vk::QueryPool,
     initialized: bool,
@@ -99,7 +109,8 @@ impl Session {
             pool: Arc::new(Mutex::new(Vec::new())),
             timeline,
             value: 0,
-            commands,
+            commands: Some(commands),
+            uncertain: false,
             cmd,
             query: vk::QueryPool::null(),
             initialized: false,
@@ -177,9 +188,14 @@ impl Session {
     pub fn set_params(&mut self, params: Params) -> Result<()> {
         let caps = capabilities(&self.ctx, &params)?;
         if extent(&params) != extent(&self.params) || caps.profile != self.caps.profile {
-            return Err(Error::Unsupported(
-                "H.264 coded extent/profile changed".into(),
-            ));
+            if self.slots.iter().any(Option::is_some) {
+                return Err(Error::Invalid(
+                    "H.264 coded format changed with live DPB slots".into(),
+                ));
+            }
+            let replacement = Self::new(&self.ctx, params)?;
+            *self = replacement;
+            return Ok(());
         }
         self.timeline.wait(self.value)?;
         let handle = params
@@ -234,7 +250,7 @@ impl Session {
         Ok(pool[0].clone())
     }
 
-    pub fn picture(&mut self, p: &Picture) -> Result<()> {
+    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
         let live: Vec<_> = self.slots.iter().map(Option::is_some).collect();
         validate::h264_picture(
             p,
@@ -244,6 +260,7 @@ impl Session {
                 refs: self.caps.max_active_refs,
             },
             &live,
+            &self.params,
         )?;
         if p.missing {
             let original = self.params.clone();
@@ -260,7 +277,19 @@ impl Session {
             return result;
         }
         let ctx = &self.ctx;
-        let image = self.acquire()?;
+        let image = if p.header.flags.field_pic_flag() != 0
+            && p.header.flags.complementary_field_pair() != 0
+        {
+            self.slots
+                .get(p.slot as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Invalid("complementary field without first field".into()))?
+                .lease
+                .image
+                .clone()
+        } else {
+            self.acquire()?
+        };
         let dst = image.resource();
         let size =
             (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
@@ -303,17 +332,26 @@ impl Session {
             })
             .collect();
         let mut bound = references.clone();
-        bound.push(
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(-1)
-                .picture_resource(&dst),
-        );
+        if !resources
+            .iter()
+            .any(|r| r.image_view_binding == dst.image_view_binding)
+        {
+            bound.push(
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(-1)
+                    .picture_resource(&dst),
+            );
+        }
         let mut flags = vk::native::StdVideoDecodeH264ReferenceInfoFlags {
             _bitfield_align_1: [],
             _bitfield_1: vk::native::__BindgenBitfieldUnit::new([0; 1]),
             __bindgen_padding_0: [0; 3],
         };
         flags.set_used_for_long_term_reference(0);
+        if p.header.flags.field_pic_flag() != 0 {
+            flags.set_top_field_flag((p.header.flags.bottom_field_flag() == 0) as u32);
+            flags.set_bottom_field_flag(p.header.flags.bottom_field_flag());
+        }
         let reference = vk::native::StdVideoDecodeH264ReferenceInfo {
             flags,
             FrameNum: p.header.frame_num,
@@ -337,7 +375,10 @@ impl Session {
             .push(&mut h264);
         unsafe {
             ctx.device
-                .reset_command_pool(self.commands.handle, vk::CommandPoolResetFlags::empty())
+                .reset_command_pool(
+                    self.commands.as_ref().unwrap().handle,
+                    vk::CommandPoolResetFlags::empty(),
+                )
                 .map_err(vk_error)?;
             ctx.device
                 .begin_command_buffer(
@@ -413,7 +454,7 @@ impl Session {
             .semaphore(self.timeline.handle)
             .value(next)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        {
+        let submitted = {
             let _lock = ctx
                 .submit_lock
                 .lock()
@@ -427,18 +468,24 @@ impl Session {
                     vk::Fence::null(),
                 )
             }
-            .map_err(vk_error)?;
+            .map_err(vk_error)
+        };
+        if let Err(e) = submitted {
+            self.uncertain = true;
+            std::mem::forget(buffer);
+            return Err(e);
         }
+
         self.value = next;
         // Keep the command buffer, bitstream and all reference images alive through completion.
         if let Err(e) = self.timeline.wait(next) {
-            unsafe {
-                let _ = ctx.device.device_wait_idle();
-            }
+            self.uncertain = true;
+            std::mem::forget(buffer);
             return Err(e);
         }
         image.initialized.store(true, Ordering::Release);
         self.initialized = true;
+        let mut successful = true;
         if self.query != vk::QueryPool::null() {
             let mut status = [0i32];
             unsafe {
@@ -450,9 +497,7 @@ impl Session {
                 )
             }
             .map_err(vk_error)?;
-            if status[0] <= 0 {
-                return Err(Error::Invalid(format!("video decode status {}", status[0])));
-            }
+            successful = status[0] > 0;
         }
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
@@ -479,9 +524,9 @@ impl Session {
                 timeline: self.timeline.clone(),
                 _pool: self.pool.clone(),
             },
-            crop: [a.crop[0] * 2, a.crop[2] * 2],
+            crop: [a.crop[0] * 2, a.crop[2] * if a.frame_only { 2 } else { 4 }],
         });
-        Ok(())
+        Ok(successful)
     }
     pub fn reset(&mut self) {
         self.slots.fill(None);
@@ -490,7 +535,13 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.timeline.wait(self.value);
+        if self.uncertain || self.timeline.wait(self.value).is_err() {
+            // A failed wait does not prove completion: retain every object the queue may still use.
+            std::mem::forget(self.pool.clone());
+            std::mem::forget(self.timeline.clone());
+            std::mem::forget(self.commands.take());
+            return;
+        }
         unsafe {
             self.ctx.device.destroy_query_pool(self.query, None);
             self.api
@@ -500,5 +551,40 @@ impl Drop for Session {
                 self.ctx.device.free_memory(m, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    #[ignore = "creates video sessions for a resolution switch; no bitstream submission"]
+    fn parameter_switch_recreates_an_empty_session_and_keeps_old_timeline_alive() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap();
+        let params = rpv_h264::Parser::new(info)
+            .unwrap()
+            .initial_params()
+            .unwrap();
+        let ctx = Arc::new(DeviceContext::headless().unwrap());
+        let mut s = Session::new(&ctx, params.clone()).unwrap();
+        let old = s.timeline.clone();
+        let mut changed = params;
+        let a = Arc::make_mut(&mut changed.sps);
+        a.width_mbs *= 2;
+        a.width *= 2;
+        a.level = 31;
+        s.set_params(changed.clone()).unwrap();
+        assert_eq!(extent(&s.params), extent(&changed));
+        assert_ne!(s.timeline.handle, old.handle);
+        old.wait(0).unwrap();
+        assert!(s.slots.iter().all(Option::is_none));
     }
 }

@@ -23,6 +23,7 @@ struct Entry {
 #[derive(Clone)]
 struct Pending {
     slice: Slice,
+    all_intra: bool,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -121,7 +122,7 @@ impl Parser {
     }
     fn finish_pending(&mut self, out: &mut Vec<Event>) -> Result<()> {
         if let Some(p) = self.pending.take() {
-            self.decode(p.slice, p.params, p.bytes, p.offsets, p.pts, out)?;
+            self.decode(p, out)?;
         }
         Ok(())
     }
@@ -153,13 +154,16 @@ impl Parser {
                     {
                         self.finish_pending(&mut out)?;
                     }
+                    let intra = matches!(slice.kind, 2 | 4);
                     let p = self.pending.get_or_insert_with(|| Pending {
+                        all_intra: true,
                         slice,
                         params: Params { sps, pps },
                         bytes: Vec::new(),
                         offsets: Vec::new(),
                         pts: pkt.pts.unwrap_or(0),
                     });
+                    p.all_intra &= intra;
                     if p.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024 || p.offsets.len() >= 65536
                     {
                         return Err(invalid("access unit exceeds limit"));
@@ -182,15 +186,15 @@ impl Parser {
         }
         Ok(out)
     }
-    fn decode(
-        &mut self,
-        s: Slice,
-        p: Params,
-        bitstream: Vec<u8>,
-        offsets: Vec<u32>,
-        pts: i64,
-        out: &mut Vec<Event>,
-    ) -> Result<()> {
+    fn decode(&mut self, pending: Pending, out: &mut Vec<Event>) -> Result<()> {
+        let Pending {
+            slice: s,
+            params: p,
+            bytes: bitstream,
+            offsets,
+            pts,
+            all_intra,
+        } = pending;
         let sps = &p.sps;
         let complementary = self
             .dpb
@@ -274,6 +278,7 @@ impl Parser {
             self.allocate(out)?
         };
         let mut header = picture_header(&s, sps.id, p.pps.id, poc);
+        header.flags.set_is_intra(all_intra as u32);
         header
             .flags
             .set_complementary_field_pair(complementary.is_some() as u32);

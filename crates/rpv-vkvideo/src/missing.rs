@@ -194,4 +194,95 @@ mod tests {
         );
         assert!(decoder.receive().unwrap().is_none());
     }
+    #[test]
+    fn mixed_intra_predictive_slices_are_not_reported_as_an_intra_picture() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = rpv_h264::Parser::new(&info).unwrap();
+        let params = parser.initial_params().unwrap();
+        assert!(!params.pps.entropy && !params.pps.weighted);
+        let mut bytes = Vec::new();
+        for (first, kind) in [(0, 2), (1, 0)] {
+            let a = &params.sps;
+            let b = &params.pps;
+            let mut w = Writer {
+                bytes: Vec::new(),
+                bits: 0,
+            };
+            w.ue(first);
+            w.ue(kind);
+            w.ue(u32::from(b.id));
+            w.u(1, u32::from(a.log2_frame_num));
+            if !a.frame_only {
+                w.u(0, 1);
+            }
+            if a.poc_type == 0 {
+                w.u(2, u32::from(a.log2_poc));
+                if b.bottom_poc {
+                    w.se(0);
+                }
+            } else if a.poc_type == 1 && !a.delta_always_zero {
+                w.se(0);
+                if b.bottom_poc {
+                    w.se(0);
+                }
+            }
+            if b.redundant {
+                w.ue(0);
+            }
+            if kind == 0 {
+                w.u(0, 1);
+                w.u(0, 1);
+            }
+            w.u(0, 1);
+            w.se(0);
+            if b.deblock {
+                w.ue(1);
+            }
+            w.u(1, 1);
+            w.align();
+            let mut nal = vec![0x41];
+            let mut zeros = 0;
+            for v in w.bytes {
+                if zeros == 2 && v <= 3 {
+                    nal.push(3);
+                    zeros = 0;
+                }
+                nal.push(v);
+                zeros = if v == 0 { zeros + 1 } else { 0 };
+            }
+            bytes.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(&nal);
+        }
+        bytes.extend_from_slice(&[0, 0, 0, 2, 9, 0xf0]);
+        let events = parser
+            .push(&Packet {
+                stream: info.index,
+                pts: Some(7),
+                dts: Some(7),
+                duration: None,
+                keyframe: false,
+                data: bytes,
+            })
+            .unwrap();
+        let picture = events
+            .into_iter()
+            .find_map(|e| {
+                if let rpv_h264::Event::Decode(p) = e {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(picture.offsets.len(), 2);
+        assert_eq!(picture.header.flags.is_intra(), 0);
+    }
 }

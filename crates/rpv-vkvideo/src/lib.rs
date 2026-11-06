@@ -450,6 +450,7 @@ impl DeviceContext {
 
 impl Drop for DeviceContext {
     fn drop(&mut self) {
+        let _lock = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
@@ -502,3 +503,5 @@ mod session;
 mod validation_layer;
 
 mod missing;
+
+mod recovery;

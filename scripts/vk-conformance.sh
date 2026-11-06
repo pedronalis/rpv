@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 codec=${1:?usage: vk-conformance.sh h264|hevc|av1|vp9}
 case "$codec" in h264|hevc|av1|vp9) ;; *) exit 2;; esac
-quiet-run nice -n 10 cargo build -j 8 -p rpv-vkvideo --bin rpv-vkmd5
+quiet-run nice -n 10 cargo build --release -j 8 -p rpv-vkvideo --bin rpv-vkmd5
 mkdir -p target/vk-conformance/"$codec"
 export RPV_VKVIDEO_OUTPUT=coincide
 python3 - "$codec" <<'PY'
@@ -26,7 +26,7 @@ for i,name in enumerate(paths):
     start=datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     before=kernel(start)
     if before:raise SystemExit('Xid before batch; GPU work stopped: '+str(before))
-    gpu=subprocess.run(['nice','-n','10','target/debug/rpv-vkmd5',name],capture_output=True,text=True)
+    gpu=subprocess.run(['nice','-n','10','target/release/rpv-vkmd5',name],capture_output=True,text=True)
     prefix.with_suffix(prefix.suffix+'.gpu').write_text(gpu.stdout)
     prefix.with_suffix(prefix.suffix+'.stderr').write_text(gpu.stderr)
     after=kernel(start)

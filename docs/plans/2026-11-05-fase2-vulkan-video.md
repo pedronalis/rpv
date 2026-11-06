@@ -51,6 +51,9 @@ CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2
             granularity: vk::Extent2D, std_header_version: vk::ExtensionProperties, separate_reference_images: bool }
 DeviceContext { entry: ash::Entry, instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32, requirements: Requirements, submit_lock: Mutex<()> }
 DeviceContext::headless() -> Result<DeviceContext>               // testes, sem janela
+unsafe DeviceContext::adopt(entry: ash::Entry, instance: ash::Instance, pdev: vk::PhysicalDevice,
+                           device: ash::Device, compute_family: u32, requirements: Requirements) -> Result<DeviceContext>
+    // assume posse exclusiva; extensões/recursos e ambas as filas já habilitados pelo renderer
 VkDecoder::new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<VkDecoder>  // Unsupported: o chamador usa a ponte
 VkDecoder::send(&mut self, pkt: &Packet) -> Result<()>
 VkDecoder::receive(&mut self) -> Result<Option<GpuFrame>>
@@ -93,15 +96,17 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - **Medido 05/11:** 191/191 streams no escopo, 19.234 saídas na ordem do ffprobe, 4 FMO listados para software; 12 testes regulares verdes. Última rodada após todos os guards: semente `0x5250564832363432`, 81.466 mutações / 600,001 s / 0 pânicos / 197 streams de corpus (`target/h264-fuzz-final-v3.log`); duas rodadas anteriores de 600 s também sem pânico.
 - [x] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB em modo coincide, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` no modo coincide, o resto listado como `software` e zero Xid.
   - **Medido 05/11:** `scripts/vk-conformance.sh h264`: 98 `igual` / 13.996 quadros idênticos / 0 `diferente` / 97 `software` (70 entrelaçados da 2.4, 20 formatos fora de 8 bits 4:2:0, 3 perfis não anunciados, 4 FMO). Modo coincide; camada de validação sem erros e zero Xid em todos os lotes. `target/h264-gpu-conformance-v2.log`. Duas fixtures: 48 + 48 quadros idênticos, lease preservado após flush e destruição do decoder; 4 testes CPU do backend, workspace e clippy verdes.
-- [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
+- [x] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
   - os streams entrelaçados dão `igual`
   - 100 mutações de um arquivo real decodificam sem travar e sem Xid
   - o remux 1080p de 27 GB inteiro dá framemd5 idêntico
+  - **Medido 06/11:** conformidade repetida: 165 iguais / 17.863 quadros idênticos / 0 diferentes / 30 software. Remux inteiro: 154.883/154.883 hashes e tamanhos iguais em 2.681,37 s, validação Vulkan sem erros e zero Xid (`target/remux-gpu-full.result.txt`). 100 mutações reais / 3.200 quadros pós-IDR idênticos / zero Xid; troca de SPS/perfil com 4 quadros iguais e lease preservado; lote FMO recusado seguido de 48 quadros iguais. Revisão 2.3 A/B/C/D/F/G/H incorporada; E é a retenção do renderer, testada na 2.5. Fuzz após correção de `is_intra` por todas as fatias: 103.686 mutações / 600,029 s / zero pânicos; ordem 191/191 e 19.234 saídas mantida.
 - [ ] 2.5 Player com o quadro na placa: `Frame::Gpu`, shader por planos, upload planar do software, semáforo timeline, busca e flush, queda para a ponte. Prova:
   - H.264 real no Hyprland isolado com `rpv-timing-check --fps 23.976` verde
   - PSNR da 1.3 mantido (≥ 45 dB, capturas conferidas)
   - zero bytes enviados por quadro no caminho da placa, pelo contador
   - CPU do processo antes e depois, medida no remux
+  - **Parcial 06/11:** capturas `target/capturas/2.5-{h264-auto,h264-no,hevc-auto,av1-auto}.png` inspecionadas; PSNR 48,713 / 48,713 / 49,040 / 48,684 dB. Upload H.264 GPU: zero bytes; H.264 software: 86.400 bytes por quadro (planar nativo). Workspace 31 testes do player verdes; clippy verde. Duas provas finais de 60 s, sem outro job GPU: 3.741/3.742 apresentações, zero perdas/relatórios ausentes/cadência incorreta, desvio máximo 8,683/8,166 ms. CPU 23,71 → 3,91/3,92 s por minuto; memória 439.808 → 340.220/339.676 KiB. Quatro saltos no filme com upload zero e troca H.264 GPU→HEVC software→H.264 GPU sem erros de validação; quatro capturas adicionais inspecionadas. Logs `target/player-remux-after-repeat-{one,two}.*` e `target/player-controls.log`. As paradas iniciais não reproduzidas ficam vigiadas na prova integral da 2.11.
 - [ ] 2.6 HEVC, sintaxe e referências (`rpv-hevc`): VPS/SPS/PPS, com as extensões de faixa; RPS curto e longo; POC; bumping; IRAP/CRA/BLA; RASL/RADL. Prova: ordem de saída igual à FFmpeg em `conformance/hevc`; fuzz por 10 min.
 - [ ] 2.7 🔍 HEVC na placa: Main, Main10 e RExt se a placa expuser. Prova:
   - `vk-conformance.sh hevc` igual nos suportados
@@ -131,6 +136,16 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- 2.6: 188 vetores HEVC são inspecionados. `EXT_A_ericsson_3.bit` tem SPS antigo truncado nas extensões; `TSUNEQBD_A_MAIN10_Technicolor_2.bit` usa luma de 10 bits e chroma de 9 bits. Nenhum produz quadros na FFmpeg instalada (duas rotas: ffprobe com contagem e ffmpeg framemd5, logs `target/hevc-{ext,unequal}-{probe,oracle}.log`); ficam identificados como software/sem oráculo, sem hash inventado. O parser ainda passa esses bytes pelo fuzz em CPU.
+- 2.6: comparação de ordem em multiview considera apenas a camada base, como o oráculo. Extensões multilayer/3D não modeladas, PPS fora dos limites normativos e referências não representáveis em StdVideo são sinalizados; a 2.7 deve recusá-los como Unsupported antes de qualquer envio. Bits de extensões futuras declarados ignoráveis pela norma são consumidos até o stop bit.
+- 2.6: PPS pode preceder o SPS referido; seus bytes ficam próprios e a leitura contextual ocorre ao ativar o par. Isso preserva o perfil usado para interpretar extensões e evita descartar PPS ainda sem SPS.
+- 2.6: o separador genérico Annex B/com prefixo de tamanho passa para `rpv_core::bits::nal_units(data, length_size) -> Result<Vec<&[u8]>>`; `rpv-h264::nal_units` reexporta a mesma função, preservando sua API e seus bytes. HEVC reutiliza o enquadramento sem depender do parser H.264.
+- Prova GPU integral não é suspensa com SIGSTOP: uma pausa de mais de 30 s fez a espera Vulkan expirar após a retomada, sem Xid. Resultado parcial não fecha o gate; comparação reiniciada integralmente, sem pausas.
+- 2.5: `DeviceContext::adopt` transfere a posse do dispositivo e da instância criados com superfície pelo renderer; renderer e decoder guardam o mesmo `Arc`, mutex de submissão e filas. Sem capacidades de vídeo, o renderer mantém o dispositivo comum e usa a ponte. `rpv` passa a depender de `rpv-vkvideo`, já pertencente ao workspace.
+- 2.5: o renderer espera suas fences antes de trocar descritores, staging ou lease; mantém o `GpuFrame` até a última leitura terminar, inclusive durante busca, troca de arquivo e destruição. A revisão 2.3 E fecha por essa retenção, sem permitir reciclar camada em leitura.
+- 2.5: queda tardia para software repassa o GOP comprimido (até 64 MiB), drena a ponte a cada pacote e descarta as saídas já enfileiradas; sem GOP disponível, aguarda keyframe. Isso evita EAGAIN e repetição de quadros na mudança de formato.
+- Leitura de prova da GPU prefere memória HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, com fallback aos flags obrigatórios; subida de bitstream mantém a seleção anterior. Barreira TRANSFER_WRITE→HOST_READ e fence antecedem a leitura. Amostra de 2.000 quadros idênticos caiu de 66,61 para 45,41 s; não muda o caminho de apresentação sem cópia.
+- Aplicação de eventos H.264 é transacional com preflight de todo o lote; falha descarta sessão e DPB lógico juntos. Status ruim repete a última saída válida até IDR; IDR reinicia a sessão. Espera de conclusão malsucedida preserva os objetos potencialmente em uso, em vez de destruí-los.
 - Referências inferidas em lacunas são materializadas por um quadro intra I_PCM neutro válido, nunca exibido. O Rust escreve o bitstream próprio e valida seus limites antes da submissão; PPS CAVLC temporário quando necessário. O oráculo CPU confere os pixels neutros; MR3/MR4/MR5 dão 300 hashes iguais cada, cobrindo POC 0/1/2, com validação Vulkan e sem Xid. Nenhum slot inativo é apresentado como referência à placa.
 - Contratos 2.3: `finish` drena EOF sem confundi-lo com `flush` de busca; `GpuFrame.crop` preserva a origem do recorte para amostragem/download; `DeviceContext.submit_lock` cobre a sincronização externa de submissão em todas as filas compartilhadas.
 - A RTX não anuncia `SEPARATE_REFERENCE_IMAGES`: DPB e apresentação usam camadas arrendadas de uma única imagem array, sem cópia entre elas. O contexto registra esse flag real; o pool não reutiliza camada com lease vivo.

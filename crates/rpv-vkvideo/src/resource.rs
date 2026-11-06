@@ -8,12 +8,30 @@ pub(crate) fn memory_type(
     bits: u32,
     flags: vk::MemoryPropertyFlags,
 ) -> Result<u32> {
-    let p = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.pdev) };
-    (0..p.memory_type_count)
-        .find(|&i| {
+    preferred_memory_type(ctx, bits, flags, vk::MemoryPropertyFlags::empty())
+}
+fn preferred_memory_type(
+    ctx: &DeviceContext,
+    bits: u32,
+    required: vk::MemoryPropertyFlags,
+    preferred: vk::MemoryPropertyFlags,
+) -> Result<u32> {
+    let properties = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.pdev) };
+    select_memory_type(&properties, bits, required, preferred)
+        .ok_or_else(|| Error::Unsupported(format!("no Vulkan memory for {required:?}")))
+}
+fn select_memory_type(
+    p: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    required: vk::MemoryPropertyFlags,
+    preferred: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    let find = |flags| {
+        (0..p.memory_type_count).find(|&i| {
             bits & (1 << i) != 0 && p.memory_types[i as usize].property_flags.contains(flags)
         })
-        .ok_or_else(|| Error::Unsupported(format!("no Vulkan memory for {flags:?}")))
+    };
+    find(required | preferred).or_else(|| find(required))
 }
 pub(crate) struct Buffer {
     pub ctx: Arc<DeviceContext>,
@@ -51,11 +69,16 @@ impl Buffer {
             ctx.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(memory_type(
+                    .memory_type_index(preferred_memory_type(
                         ctx,
                         req.memory_type_bits,
                         vk::MemoryPropertyFlags::HOST_VISIBLE
                             | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        if usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
+                            vk::MemoryPropertyFlags::HOST_CACHED
+                        } else {
+                            vk::MemoryPropertyFlags::empty()
+                        },
                     )?),
                 None,
             )
@@ -379,5 +402,30 @@ impl Drop for CommandPool {
         unsafe {
             self.ctx.device.destroy_command_pool(self.handle, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readback_prefers_cached_coherent_host_memory_without_violating_the_mask() {
+        let required =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
+        let mut p = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            ..Default::default()
+        };
+        p.memory_types[0].property_flags = required;
+        p.memory_types[1].property_flags = required | cached;
+        assert_eq!(select_memory_type(&p, 3, required, cached), Some(1));
+        assert_eq!(select_memory_type(&p, 1, required, cached), Some(0));
+        assert_eq!(select_memory_type(&p, 2, required, cached), Some(1));
+        assert_eq!(select_memory_type(&p, 0, required, cached), None);
+        assert_eq!(
+            select_memory_type(&p, 3, required, vk::MemoryPropertyFlags::empty()),
+            Some(0)
+        );
     }
 }

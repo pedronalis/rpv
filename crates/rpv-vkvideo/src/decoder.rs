@@ -13,6 +13,8 @@ pub struct VkDecoder {
     session: Option<Session>,
     output: VecDeque<GpuFrame>,
     previous: Option<GpuFrame>,
+    live: [bool; 17],
+    recovery: crate::recovery::Recovery,
 }
 impl VkDecoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
@@ -36,18 +38,27 @@ impl VkDecoder {
             session: None,
             output: VecDeque::new(),
             previous: None,
+            live: [false; 17],
+            recovery: Default::default(),
         })
     }
     // Validate the whole event batch before any command from this packet reaches the queue.
     fn events(&mut self, events: Vec<Event>) -> Result<()> {
-        let mut live = self.session.as_ref().map_or(vec![false; 17], |s| {
-            s.slots.iter().map(Option::is_some).collect()
-        });
+        let mut live = self.live;
         let mut caps = self.session.as_ref().map(|s| s.caps.clone());
         let mut params = self.session.as_ref().map(|s| s.params.clone());
         for e in &events {
             match e {
                 Event::Params(p) => {
+                    if params.as_ref().is_some_and(|old| {
+                        session::extent(old) != session::extent(p)
+                            || old.sps.profile != p.sps.profile
+                    }) && live.iter().any(|&v| v)
+                    {
+                        return Err(Error::Invalid(
+                            "H.264 coded format changed with live DPB slots".into(),
+                        ));
+                    }
                     caps = Some(session::capabilities(&self.ctx, p)?);
                     params = Some(p.clone());
                 }
@@ -63,6 +74,9 @@ impl VkDecoder {
                             refs: c.max_active_refs,
                         },
                         &live,
+                        params
+                            .as_ref()
+                            .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
                     )?;
                     if p.missing {
                         let mut temporary = params.clone().ok_or_else(|| {
@@ -78,6 +92,9 @@ impl VkDecoder {
                                 refs: c.max_active_refs,
                             },
                             &live,
+                            params.as_ref().ok_or_else(|| {
+                                Error::Invalid("picture before parameters".into())
+                            })?,
                         )?;
                     }
                     live[p.slot as usize] = true;
@@ -104,22 +121,43 @@ impl VkDecoder {
                         self.session = Some(Session::new(&self.ctx, p)?);
                     }
                 }
-                Event::Decode(p) => self
-                    .session
-                    .as_mut()
-                    .ok_or_else(|| Error::Invalid("no video session".into()))?
-                    .picture(&p)?,
+                Event::Decode(p) => {
+                    let random_access = p.header.flags.IdrPicFlag() != 0
+                        && p.header.flags.complementary_field_pair() == 0;
+                    let was_concealing = self.recovery.concealing();
+                    if self.recovery.may_decode(random_access) {
+                        let session = self
+                            .session
+                            .as_mut()
+                            .ok_or_else(|| Error::Invalid("no video session".into()))?;
+                        if was_concealing && random_access {
+                            session.reset();
+                        }
+                        let success = session.picture(&p)?;
+                        self.recovery.status(success);
+                    }
+                    self.live[p.slot as usize] = true;
+                }
                 Event::Output { slot, pts } => {
-                    let mut f = self
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.slots[slot as usize].clone())
-                        .ok_or_else(|| Error::Invalid("inactive output slot".into()))?;
-                    f.pts = pts;
-                    self.previous = Some(f.clone());
-                    self.output.push_back(f);
+                    let frame = if self.recovery.concealing() {
+                        self.previous.clone()
+                    } else {
+                        self.session
+                            .as_ref()
+                            .and_then(|s| s.slots[slot as usize].clone())
+                    };
+                    if let Some(mut f) = frame {
+                        f.pts = pts;
+                        if !self.recovery.concealing() {
+                            self.previous = Some(f.clone());
+                        }
+                        self.output.push_back(f);
+                    } else if !self.recovery.concealing() {
+                        return Err(Error::Invalid("inactive output slot".into()));
+                    }
                 }
                 Event::Free { slot } => {
+                    self.live[slot as usize] = false;
                     if let Some(s) = &mut self.session {
                         s.slots[slot as usize] = None;
                     }
@@ -128,21 +166,49 @@ impl VkDecoder {
         }
         Ok(())
     }
+    fn reject_batch(&mut self) {
+        self.recovery.status(false);
+        self.parser.reset();
+        self.live.fill(false);
+        self.session = None;
+    }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
-        let events = self.parser.push(pkt)?;
-        self.events(events)
+        let mut candidate = self.parser.clone();
+        let result = candidate.push(pkt).and_then(|events| self.events(events));
+        match result {
+            Ok(()) => {
+                self.parser = candidate;
+                Ok(())
+            }
+            Err(e) => {
+                self.reject_batch();
+                Err(e)
+            }
+        }
     }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
         Ok(self.output.pop_front())
     }
     /// Drains delayed pictures at end of stream; flush is reserved for seek/reset.
     pub fn finish(&mut self) -> Result<()> {
-        let events = self.parser.flush();
-        self.events(events)
+        let mut candidate = self.parser.clone();
+        let events = candidate.flush();
+        match self.events(events) {
+            Ok(()) => {
+                self.parser = candidate;
+                Ok(())
+            }
+            Err(e) => {
+                self.reject_batch();
+                Err(e)
+            }
+        }
     }
     pub fn flush(&mut self) {
         self.output.clear();
         self.previous = None;
+        self.live.fill(false);
+        self.recovery = Default::default();
         self.parser.reset();
         if let Some(s) = &mut self.session {
             s.reset();
