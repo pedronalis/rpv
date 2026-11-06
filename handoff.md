@@ -9,6 +9,7 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - Lint da toolchain nova (clippy 1.98) e `cargo fmt` aplicados no workspace.
 
 ## Próximo
+0. Fase 2 (Vulkan Video) em execução pelo Codex: plano `docs/plans/2026-11-05-fase2-vulkan-video.md`, pedido `docs/plans/2026-11-05-fase2-codex.md`. Etapa atual: 2.1 (falta `rpv-vkvideo` e `rpv-vkprobe`; leitor de bits e 1.232 vetores conferidos já feitos).
 1. Com Pedro presente e avisado (abre tela e som): comandos da seção final, M32Q e depois XG32V.
 2. Instalar só depois das duas medições verdes.
 

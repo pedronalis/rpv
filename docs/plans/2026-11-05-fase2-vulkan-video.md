@@ -1,0 +1,146 @@
+# Fase 2: vídeo decodificado pela placa (Vulkan Video), com leitura própria
+
+H.264, HEVC, AV1 e VP9 passam da FFmpeg na CPU para o decodificador da placa; cabeçalhos e referências são lidos por código Rust próprio e o quadro nasce e fica na placa. Efeito: 4K HDR sem a CPU trabalhar, menos consumo, e os quadros já na placa para a interpolação da fase 9.
+
+O que a placa não decodifica continua pela ponte FFmpeg até a fase 4: H.264 10 bits (Hi10p), 4:2:2/4:4:4 e placa sem Vulkan Video.
+
+Medido em 05/11:
+- A RTX 3080 Ti (driver 615.78) expõe decodificação H.264, H.265, AV1 e VP9, além de `video_maintenance1/2`, numa fila só de decodificação (família 3). A Intel UHD 630 não tem decodificação por Vulkan.
+- O ash fixado (0.38+1.4.352) já traz as extensões e as estruturas `StdVideo*` dos quatro codecs, VP9 inclusive.
+- Vetores públicos: FATE h264 140 MB, hevc 84 MB, vp9 4 MB e av1 2 MB; libaom 244 arquivos, 6,5 MB; libvpx vp90/91/92 366 arquivos, 1,87 GB. Total de cerca de 2,1 GB, gratuito.
+- `journalctl -k` é legível sem sudo e não registrou nenhum Xid nos últimos 30 dias.
+
+## Contratos
+
+**`rpv_core::bits`** (módulo novo):
+- `BitReader<'a>::new(&'a [u8])`
+- Leitura: `u(n: u32) -> Result<u32>`, `flag() -> Result<bool>`, `ue() -> Result<u32>`, `se() -> Result<i32>`, `uvlc() -> Result<u32>`, `le(n) -> Result<u64>`, `su(n) -> Result<i32>`, `ns(n) -> Result<u32>`
+- Posição: `byte_align()`, `position() -> usize` (em bits), `bits_left() -> usize`
+- `pub fn unescape(nal: &[u8]) -> Cow<'_, [u8]>` remove o `0x000003`. Só os cabeçalhos são lidos na cópia limpa. A placa recebe o NAL original, com o código de início `00 00 01`.
+
+**Crates por codec**: `rpv-h264`, `rpv-hevc`, `rpv-av1` e `rpv-vp9`. Rust seguro, sem GPU; a fase 4 reaproveita os mesmos crates.
+
+```
+Parser::new(info: &StreamInfo) -> Result<Parser>
+Parser::push(&mut self, pkt: &Packet) -> Result<Vec<Event>>   // eventos na ordem de decodificação
+Parser::flush(&mut self) -> Vec<Event>                         // fim do arquivo: solta as saídas pendentes
+Parser::reset(&mut self)                                       // busca: esquece as referências
+enum Event { Params(Params), Decode(Picture), Output { slot: u8, pts: i64 }, Free { slot: u8 } }
+```
+
+- O parser escolhe o slot e diz quando ele sai: referência marcada, bumping e `show_existing_frame`. O backend só obedece.
+- `Picture` carrega:
+  - os cabeçalhos do codec (`header`), já no formato das `StdVideo*` daquele codec;
+  - `bitstream: Vec<u8>`, com os NALs e seus códigos de início, ou as OBUs/o quadro VP9;
+  - `offsets: Vec<u32>` das fatias ou tiles;
+  - o slot e as referências `(slot, info do codec)`;
+  - `pts`;
+  - `missing: bool`, para referência ausente gerada.
+- Limites antes de enviar à placa: tamanho ≤ capacidade, slot < máximo, referências existentes. Se algo falha, o retorno é `Error::Invalid` e nada vai para a placa.
+
+**`rpv-vkvideo`** (backend):
+
+```
+probe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<Requirements>
+Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps> }
+CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2D,
+            max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide | Distinct */,
+            film_grain: bool }
+DeviceContext { instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32 }
+DeviceContext::headless() -> Result<DeviceContext>               // testes, sem janela
+VkDecoder::new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<VkDecoder>  // Unsupported: o chamador usa a ponte
+VkDecoder::send(&mut self, pkt: &Packet) -> Result<()>
+VkDecoder::receive(&mut self) -> Result<Option<GpuFrame>>
+VkDecoder::flush(&mut self)
+GpuFrame { pts: i64, width: u32, height: u32 /* já recortados */, format: vk::Format,
+           color: ColorInfo, image: vk::Image, luma: vk::ImageView, chroma: vk::ImageView,
+           ready: (vk::Semaphore /* timeline */, u64), lease: Lease /* devolve a imagem no Drop */ }
+GpuFrame::download(&self) -> VideoFrame                           // só teste: yuv420p / yuv420p10le
+```
+
+- Formatos: `G8_B8R8_2PLANE_420_UNORM` e `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`.
+- Imagens compartilhadas entre as filas por `SharingMode::CONCURRENT`.
+- Status de cada quadro por consulta de resultado, quando a placa oferece. Quadro com erro repete o anterior até o próximo keyframe.
+- `RPV_VKVIDEO_OUTPUT=coincide|distinct` força o modo de saída nos testes.
+
+**Ferramentas:**
+- `rpv-vkprobe` imprime os codecs e as capacidades.
+- `rpv-vkmd5 <arquivo> [--frames N]` imprime um md5 por quadro, no formato de `ffmpeg -f framemd5`.
+- `scripts/fetch-conformance.sh` baixa para `test-data/conformance/{h264,hevc,av1,vp9}` e confere o sha256.
+- `scripts/vk-conformance.sh <codec>` dá, por arquivo, `igual`, `diferente` ou `software` (fora do suporte), mais um resumo. Sai com erro se algum arquivo der `diferente` ou se aparecer Xid novo no `journalctl -k`.
+- Oráculo: `ffmpeg -i f -map 0:v:0 -f framemd5 -pix_fmt yuv420p|yuv420p10le -`, comparando contagem e hashes.
+
+**Player:**
+- `enum Frame { Cpu(VideoFrame), Gpu(GpuFrame) }` na fila de `crates/rpv/src/playback.rs`.
+- `crates/rpv/src/gpu.rs` cria o device com as extensões e a fila de `probe`.
+- `crates/rpv/src/video.wgsl` lê os planos por image views (8 bits; 10 bits alinhados no topo ou na base, por parâmetro).
+- O quadro de software sobe para imagens planares R8/R16 por buffer de staging, sem a expansão para u32 e sem `device_wait_idle` por quadro.
+- Ordem por faixa: `VkDecoder` primeiro, depois `BridgeVideoDecoder`.
+- Flag `--hwdec=auto|no`; o padrão é `auto`.
+
+## Etapas (~1 sessão cada)
+
+- [ ] 2.1 Base: `rpv_core::bits` com testes, `rpv-vkvideo::probe` + `DeviceContext::headless` + `rpv-vkprobe`, download dos vetores. Prova:
+  - `quiet-run nice -n 10 cargo test -j 8 -p rpv-core`
+  - `cargo run -p rpv-vkvideo --bin rpv-vkprobe` lista os 4 codecs com perfis e limites na 3080 Ti
+  - o número de arquivos baixados é igual ao da listagem, e o sha256 confere
+- [ ] 2.2 H.264, sintaxe e referências (`rpv-h264`): Annex B e AVCC; SPS/PPS completos (scaling lists, VUI, recorte); slice header; POC tipos 0/1/2; sliding window e MMCO; lacuna de frame_num; bumping; campos e MBAFF marcados; referência ausente gerada. Prova: em cada stream de `conformance/h264`, a ordem de saída é igual à ordem de pts do `ffprobe -show_frames`; fuzz do parser por 10 min sem pânico.
+- [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB, modos coincide e distinct, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` nos dois modos, o resto listado como `software` e zero Xid.
+- [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
+  - os streams entrelaçados dão `igual`
+  - 100 mutações de um arquivo real decodificam sem travar e sem Xid
+  - o remux 1080p de 27 GB inteiro dá framemd5 idêntico
+- [ ] 2.5 Player com o quadro na placa: `Frame::Gpu`, shader por planos, upload planar do software, semáforo timeline, busca e flush, queda para a ponte. Prova:
+  - H.264 real no Hyprland isolado com `rpv-timing-check --fps 23.976` verde
+  - PSNR da 1.3 mantido (≥ 45 dB, capturas conferidas)
+  - zero bytes enviados por quadro no caminho da placa, pelo contador
+  - CPU do processo antes e depois, medida no remux
+- [ ] 2.6 HEVC, sintaxe e referências (`rpv-hevc`): VPS/SPS/PPS, com as extensões de faixa; RPS curto e longo; POC; bumping; IRAP/CRA/BLA; RASL/RADL. Prova: ordem de saída igual à FFmpeg em `conformance/hevc`; fuzz por 10 min.
+- [ ] 2.7 🔍 HEVC na placa: Main, Main10 e RExt se a placa expuser. Prova:
+  - `vk-conformance.sh hevc` igual nos suportados
+  - um filme 4K HDR inteiro idêntico
+  - taxa de decodificação medida
+- [ ] 2.8 AV1, sintaxe (`rpv-av1`): OBUs; sequence header; frame header completo (refs, segmentação, filtros, CDEF, restauração, film grain, global motion, tiles); os 8 refs; `show_existing_frame`. Prova: contagem e ordem iguais à FFmpeg nos vetores libaom; fuzz por 10 min.
+- [ ] 2.9 🔍 AV1 na placa, com film grain. Prova:
+  - `vk-conformance.sh av1` igual nos vetores 8 e 10 bits suportados, contra o libdav1d
+  - um AV1 4K de 10 bits e 60 s, codificado aqui com SVT-AV1 em `nice`, idêntico e com a taxa medida
+- [ ] 2.10 🔍 VP9, sintaxe e placa (`rpv-vp9`): superframes; cabeçalho não comprimido; refresh de refs; troca de resolução; perfis 0 e 2. Prova: `vk-conformance.sh vp9` igual nos suportados; fuzz do parser por 10 min.
+- [ ] 2.11 Fechamento: os quatro codecs no player, com busca e troca de arquivo. Prova:
+  - um episódio H.264 inteiro e um filme 4K HEVC no Hyprland isolado, com timing verde
+  - CPU e memória antes e depois
+  - zero Xid
+  - a reinstalação fica junto da 1.12, só com o Pedro presente
+
+## Riscos
+
+- **Entrada corrompida na placa pode travar a GPU.** Esta RTX já precisou de reinício. Mitigações:
+  - validar limites antes de enviar;
+  - mutação na placa só em lotes pequenos;
+  - `journalctl -k` conferido antes e depois de cada lote, com parada e aviso no primeiro Xid.
+- Só NVIDIA é testável aqui. AMD e Intel usam outros modos e limites. Os dois modos de saída são forçados e testados na 3080 Ti, e driver com defeito cai para software.
+- O film grain do AV1 na placa pode não bater bit a bit com o dav1d. Isso será medido em 2.9: ou a diferença fica listada, ou o grão passa para um shader próprio.
+- Entrelaçado sai em campos tecidos. O desentrelaçamento de qualidade é da fase 7, assim como a cor certa do Dolby Vision perfil 5.
+
+## Decisões
+
+**Tomadas**
+- Sintaxe e referências ficam num crate por codec, sem GPU; a fase 4 usa os mesmos crates.
+- Parâmetros por `VkVideoSessionParameters`, que funciona em todo driver, recriado quando SPS/PPS muda. Os parâmetros inline do maintenance2 ficam de fora.
+- Saída `distinct` quando a placa oferece (obrigatória para film grain) e `coincide` como alternativa; os dois modos são testados.
+- Filas compartilham as imagens em modo `CONCURRENT`, sincronizadas por semáforo timeline.
+- O quadro de software também sobe planar. Acabam a expansão de 4 vezes e a espera total da placa por quadro.
+- O oráculo é o framemd5 da FFmpeg em software. Os vetores públicos ficam em `test-data`, ignorados pelo git.
+- Normas ITU (H.264/H.265, gratuitas), AV1 e VP9, e o código de referência, são lidos só para entender; nada é copiado.
+
+**Descartadas**
+- hwaccel Vulkan da FFmpeg: o plano exige leitura própria.
+- VA-API/NVDEC: presos a um fabricante.
+- Interface única entre os quatro codecs no backend: o comum é só o modelo de slots e eventos.
+
+## Verificação ponta a ponta
+
+- `scripts/vk-conformance.sh h264|hevc|av1|vp9` sem nenhum `diferente`.
+- `quiet-run nice -n 10 cargo test -j 8 --workspace` e clippy `-D warnings` verdes.
+- No Hyprland isolado, o episódio e o 4K com `rpv-timing-check` verde; contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`.
+
+Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sessões. A 1.12 (medição nos monitores reais) continua pendente com o Pedro.
