@@ -44,6 +44,7 @@ pub struct Requirements {
     pub decode_family: u32,
     pub codecs: Vec<CodecCaps>,
     pub query_status: bool,
+    pub unified_layouts: bool,
 }
 
 fn choose_output(
@@ -87,6 +88,13 @@ pub fn probe(
         .map(|p| p.queue_family_properties.queue_flags)
         .collect();
     drop(families);
+    let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default();
+    if has(khr::unified_image_layouts::NAME) {
+        let mut features = vk::PhysicalDeviceFeatures2::default().push(&mut unified);
+        unsafe { instance.get_physical_device_features2(pdev, &mut features) };
+    }
+    let unified_layouts =
+        unified.unified_image_layouts != 0 && unified.unified_image_layouts_video != 0;
     let api = khr::video_queue::Instance::load(entry, instance);
     let mut best = None;
     for (family, flags) in flags.iter().enumerate() {
@@ -95,6 +103,9 @@ pub fn probe(
         }
         let ops = video[family].video_codec_operations;
         let mut extensions = vec![khr::video_queue::NAME, khr::video_decode_queue::NAME];
+        if unified_layouts {
+            extensions.push(khr::unified_image_layouts::NAME);
+        }
         let mut codecs = Vec::new();
         let candidates = [
             (
@@ -206,6 +217,7 @@ pub fn probe(
                 decode_family: family as u32,
                 codecs,
                 query_status: status[family].query_result_status_support != 0,
+                unified_layouts,
             });
         }
     }
@@ -379,6 +391,9 @@ impl DeviceContext {
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
             let mut vp9 =
                 vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
+            let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
+                .unified_image_layouts(true)
+                .unified_image_layouts_video(true);
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
@@ -389,6 +404,9 @@ impl DeviceContext {
                 .contains(&khr::video_decode_vp9::NAME)
             {
                 info = info.push(&mut vp9);
+            }
+            if requirements.unified_layouts {
+                info = info.push(&mut unified);
             }
             let device = match unsafe { instance.create_device(pdev, &info, None) } {
                 Ok(d) => d,

@@ -4,11 +4,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = DeviceContext::headless()?;
     let props = unsafe { ctx.instance.get_physical_device_properties(ctx.pdev) };
     println!(
-        "{}: decode family {}, compute family {}, status queries {}",
+        "{}: decode family {}, compute family {}, status queries {}, unified video layouts {}",
         props.device_name_as_c_str()?.to_string_lossy(),
         ctx.decode.0,
         ctx.compute_family,
-        ctx.requirements.query_status
+        ctx.requirements.query_status,
+        ctx.requirements.unified_layouts
     );
     for c in &ctx.requirements.codecs {
         println!(

@@ -42,7 +42,7 @@ enum Event { Params(Params), Decode(Picture), Output { slot: u8, pts: i64 }, Fre
 
 ```
 probe(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<Requirements>
-Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps>, query_status: bool }
+Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps>, query_status: bool, unified_layouts: bool }
 CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2D,
             max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide */,
             film_grain: bool, profile: u32, min_extent: vk::Extent2D, format: vk::Format,
@@ -128,6 +128,10 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- A RTX anuncia e habilita `VK_KHR_unified_image_layouts`, incluindo `unifiedImageLayoutsVideo` (consulta independente em `target/vulkaninfo.txt`). O contexto registra o recurso opcional para permitir leitura simultânea do DPB por vídeo e shader em `GENERAL`, evitando cópia de apresentação e transições conflitantes entre filas.
+- H.264: eventos carregam snapshots imutáveis de SPS/PPS em `Arc`; `Params::with_std` monta cabeçalhos nativos emprestados durante uma chamada, sem ponteiros persistentes em estado Rust. `Parser::initial_params` permite ao backend rejeitar suporte antes de criar a sessão.
+- O teste de ordem percorre os 195 vídeos H.264 do manifesto, incluindo a subpasta FRext; os dois arquivos `md5sum` são metadados. Como os elementares não têm PTS, a posição do pacote identifica o PTS sintético, comparado à ordem de `pkt_pos` de `ffprobe -show_frames`.
+- A 2.2 tem quatro FMO sem oráculo confiável na FFmpeg: duas rotas medidas (`ffprobe` e a ponte) dão zero quadros em três e 305 em FM1_FT_E (parser: 300), com diagnóstico de FMO não implementado. A prova integral permanece pendente; 191 arquivos / 19.234 saídas coincidem. Não imitar a limitação do oráculo.
 - `probe` recebe também `&ash::Entry`; o contexto mantém o loader vivo e as capacidades consultadas, porque as funções de vídeo de instância não são carregáveis só a partir de `ash::Instance`.
 - Capacidades incluem perfil, formato confirmado por consulta, limites mínimos, alinhamentos, granularidade, versão StdVideo, layout H.264 e os dois modos anunciados, para evitar suposições no backend. `Chroma::Yuv420` identifica o único formato planar deste contrato.
 - Medição 2.1: o driver desta RTX só anuncia `DPB_AND_OUTPUT_COINCIDE`, confirmado por consulta direta dos flags e consulta separada dos formatos. `distinct` não pode ser forçado nesta placa; AV1 com grão não tem a saída distinta exigida pelo plano. Não se inventa suporte. Baseline só é aceito no layout progressivo (consulta entrelaçada recusada).
