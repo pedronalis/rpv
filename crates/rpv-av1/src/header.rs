@@ -105,11 +105,11 @@ pub(crate) fn relative(a: u8, b: u8, bits: u8) -> i32 {
     let m = 1 << (bits - 1);
     (diff & (m - 1)) - (diff & m)
 }
-fn reference(refs: &[Option<Reference>; 8], idx: u8) -> rpv_core::Result<&Reference> {
+fn reference(refs: &[Option<Reference>; 8], idx: u8) -> HeaderResult<&Reference> {
     refs.get(idx as usize)
         .and_then(Option::as_ref)
         .filter(|v| v.valid)
-        .ok_or_else(|| crate::sequence::invalid("AV1 reference absent or invalid"))
+        .ok_or(HeaderError::MissingReference)
 }
 fn short_refs(
     h: &mut Header,
@@ -117,8 +117,9 @@ fn short_refs(
     refs: &[Option<Reference>; 8],
     last: u8,
     gold: u8,
-) -> rpv_core::Result<()> {
-    use crate::sequence::invalid;
+) -> HeaderResult<()> {
+    reference(refs, last)?;
+    reference(refs, gold)?;
     let cur = 1 << (s.order_bits - 1);
     let hints: [i32; 8] = std::array::from_fn(|i| {
         cur + relative(
@@ -175,7 +176,7 @@ fn superres(
     r: &mut rpv_core::bits::BitReader<'_>,
     s: &Sequence,
     h: &mut Header,
-) -> rpv_core::Result<()> {
+) -> HeaderResult<()> {
     let enabled = s.data.flags.enable_superres() != 0 && r.flag()?;
     h.data.flags.set_use_superres(enabled as u32);
     let denom = if enabled {
@@ -187,11 +188,7 @@ fn superres(
     h.width = (h.upscaled * 8 + denom / 2) / denom;
     Ok(())
 }
-fn size(
-    r: &mut rpv_core::bits::BitReader<'_>,
-    s: &Sequence,
-    h: &mut Header,
-) -> rpv_core::Result<()> {
+fn size(r: &mut rpv_core::bits::BitReader<'_>, s: &Sequence, h: &mut Header) -> HeaderResult<()> {
     if h.data.flags.frame_size_override_flag() != 0 {
         h.upscaled = r.u(s.data.frame_width_bits_minus_1 as u32 + 1)? + 1;
         h.height = r.u(s.data.frame_height_bits_minus_1 as u32 + 1)? + 1;
@@ -201,7 +198,7 @@ fn size(
     }
     superres(r, s, h)
 }
-fn render(r: &mut rpv_core::bits::BitReader<'_>, h: &mut Header) -> rpv_core::Result<()> {
+fn render(r: &mut rpv_core::bits::BitReader<'_>, h: &mut Header) -> HeaderResult<()> {
     let different = r.flag()?;
     h.data
         .flags
@@ -218,7 +215,7 @@ fn skip_mode(
     s: &Sequence,
     h: &mut Header,
     refs: &[Option<Reference>; 8],
-) -> rpv_core::Result<()> {
+) -> HeaderResult<()> {
     if h.data.frame_type == 0
         || h.data.frame_type == 2
         || h.data.flags.reference_select() == 0
@@ -250,14 +247,14 @@ fn skip_mode(
     }
     Ok(())
 }
-pub fn parse(
+fn parse_inner(
     payload: &[u8],
     s: &Sequence,
     refs: &mut [Option<Reference>; 8],
     temporal: u8,
     spatial: u8,
-) -> rpv_core::Result<Header> {
-    use crate::sequence::invalid;
+    refresh: &mut u8,
+) -> HeaderResult<Header> {
     use rpv_core::bits::BitReader;
     let mut r = BitReader::new(payload);
     let mut h = Header {
@@ -269,7 +266,7 @@ pub fn parse(
     let id_bits = s.data.additional_frame_id_length_minus_1 as u32
         + s.data.delta_frame_id_length_minus_2 as u32
         + 3;
-    let presentation = |r: &mut BitReader<'_>| -> rpv_core::Result<()> {
+    let presentation = |r: &mut BitReader<'_>| -> HeaderResult<()> {
         if let Some(m) = &s.model
             && s.timing
                 .as_ref()
@@ -384,6 +381,7 @@ pub fn parse(
     } else {
         r.u(8)? as u8
     };
+    *refresh = h.data.refresh_frame_flags;
     if (!intra || h.data.refresh_frame_flags != 255) && resilient && s.order_bits != 0 {
         for v in refs.iter_mut() {
             let hint = r.u(s.order_bits as u32)? as u8;
@@ -418,7 +416,7 @@ pub fn parse(
                 let expected = (h.data.current_frame_id + (1 << id_bits) - delta) % (1 << id_bits);
                 h.data.expectedFrameId[i + 1] = expected;
                 if expected != source.header.data.current_frame_id {
-                    return Err(invalid("AV1 selected reference has wrong frame ID"));
+                    return Err(HeaderError::MissingReference);
                 }
             }
         }
@@ -440,6 +438,7 @@ pub fn parse(
             size(&mut r, s, &mut h)?;
             render(&mut r, &mut h)?;
         }
+        reference_sizes(&h, refs)?;
         if h.data.flags.force_integer_mv() == 0 {
             h.data.flags.set_allow_high_precision_mv(r.u(1)?);
         }
@@ -494,4 +493,105 @@ pub fn parse(
     crate::parameters::grain(&mut r, s, &mut h, refs)?;
     h.header_bits = r.position();
     Ok(h)
+}
+
+fn reference_sizes(h: &Header, refs: &[Option<Reference>; 8]) -> HeaderResult<()> {
+    for &idx in &h.refs {
+        let source = reference(refs, idx)?;
+        let old = &source.header;
+        if u64::from(h.width) * 2 < u64::from(old.upscaled)
+            || u64::from(h.width) > 16 * u64::from(old.upscaled)
+            || u64::from(h.height) * 2 < u64::from(old.height)
+            || u64::from(h.height) > 16 * u64::from(old.height)
+        {
+            return Err(invalid("AV1 reference scaling limits"));
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    #[test]
+    fn each_inter_reference_must_fit_the_two_to_sixteen_scaling_range() {
+        let h = Header {
+            width: 320,
+            height: 180,
+            upscaled: 320,
+            refs: [0, 1, 2, 3, 4, 5, 6],
+            ..Default::default()
+        };
+        let refs = std::array::from_fn(|_| {
+            Some(Reference {
+                slot: 0,
+                header: Arc::new(h.clone()),
+                valid: true,
+            })
+        });
+        assert!(reference_sizes(&h, &refs).is_ok());
+        for (w, y) in [(641, 180), (19, 180), (320, 361), (320, 11)] {
+            let mut bad = refs.clone();
+            let r = bad[6].as_mut().unwrap();
+            let header = Arc::make_mut(&mut r.header);
+            header.upscaled = w;
+            header.height = y;
+            assert!(
+                reference_sizes(&h, &bad).is_err(),
+                "accepted reference {w}x{y}"
+            );
+        }
+        for (w, y) in [(640, 360), (20, 12)] {
+            let mut valid = refs.clone();
+            let header = Arc::make_mut(&mut valid[6].as_mut().unwrap().header);
+            header.upscaled = w;
+            header.height = y;
+            assert!(reference_sizes(&h, &valid).is_ok());
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HeaderError {
+    Core(rpv_core::Error),
+    MissingReference,
+}
+pub(crate) type HeaderResult<T> = std::result::Result<T, HeaderError>;
+impl From<rpv_core::Error> for HeaderError {
+    fn from(e: rpv_core::Error) -> Self {
+        Self::Core(e)
+    }
+}
+pub(crate) fn invalid(s: &str) -> HeaderError {
+    HeaderError::Core(crate::sequence::invalid(s))
+}
+impl HeaderError {
+    fn core(self) -> rpv_core::Error {
+        match self {
+            Self::Core(e) => e,
+            Self::MissingReference => crate::sequence::invalid("AV1 reference absent or invalid"),
+        }
+    }
+}
+pub fn parse(
+    payload: &[u8],
+    s: &Sequence,
+    refs: &mut [Option<Reference>; 8],
+    temporal: u8,
+    spatial: u8,
+) -> rpv_core::Result<Header> {
+    parse_inner(payload, s, refs, temporal, spatial, &mut 0).map_err(HeaderError::core)
+}
+pub(crate) fn parse_recovering(
+    payload: &[u8],
+    s: &Sequence,
+    refs: &mut [Option<Reference>; 8],
+    temporal: u8,
+    spatial: u8,
+) -> rpv_core::Result<(Option<Header>, u8)> {
+    let mut refresh = 0;
+    match parse_inner(payload, s, refs, temporal, spatial, &mut refresh) {
+        Ok(h) => Ok((Some(h), 0)),
+        Err(HeaderError::MissingReference) => Ok((None, refresh)),
+        Err(e) => Err(e.core()),
+    }
 }

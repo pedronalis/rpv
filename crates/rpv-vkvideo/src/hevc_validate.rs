@@ -30,6 +30,22 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
     {
         return Err(unsupported());
     }
+    if matches!(a.profile.general_profile_idc, 1..=3)
+        && (s.flags.transform_skip_rotation_enabled_flag() != 0
+            || s.flags.transform_skip_context_enabled_flag() != 0
+            || s.flags.implicit_rdpcm_enabled_flag() != 0
+            || s.flags.explicit_rdpcm_enabled_flag() != 0
+            || s.flags.extended_precision_processing_flag() != 0
+            || s.flags.intra_smoothing_disabled_flag() != 0
+            || s.flags.high_precision_offsets_enabled_flag() != 0
+            || s.flags.persistent_rice_adaptation_enabled_flag() != 0
+            || s.flags.cabac_bypass_alignment_enabled_flag() != 0
+            || b.log2_max_transform_skip_block_size_minus2 != 0
+            || b.flags.chroma_qp_offset_list_enabled_flag() != 0
+            || b.flags.residual_adaptive_colour_transform_enabled_flag() != 0)
+    {
+        return Err(unsupported());
+    }
     if a.id != s.sps_seq_parameter_set_id
         || a.vps_id != s.sps_video_parameter_set_id
         || a.vps_id != p.vps.data.vps_video_parameter_set_id
@@ -60,6 +76,9 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
         return Err(invalid());
     }
     let min_cb = s.log2_min_luma_coding_block_size_minus3 + 3;
+    if !a.coded_width.is_multiple_of(1 << min_cb) || !a.coded_height.is_multiple_of(1 << min_cb) {
+        return Err(invalid());
+    }
     let ctb_log = min_cb + s.log2_diff_max_min_luma_coding_block_size;
     let min_tb = s.log2_min_luma_transform_block_size_minus2 + 2;
     let max_tb = min_tb + s.log2_diff_max_min_luma_transform_block_size;
@@ -170,9 +189,6 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
 }
 pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Params) -> Result<()> {
     parameters(params)?;
-    if p.incomplete_refs || p.missing {
-        return Err(unsupported());
-    }
     if p.slot as u32 >= limits.slots
         || p.slot as usize >= live.len()
         || live[p.slot as usize]
@@ -187,6 +203,10 @@ pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Para
     {
         return Err(invalid());
     }
+    if p.offsets.len() > rpv_hevc::slice::slice_limit(&params.sps)? {
+        return Err(invalid());
+    }
+    let mut addresses = Vec::new();
     for (i, &offset) in p.offsets.iter().enumerate() {
         let at = offset as usize;
         let end = p
@@ -200,6 +220,13 @@ pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Para
             return Err(invalid());
         }
         let h = rpv_hevc::slice::parse(&p.bitstream[at + 3..end], &params.sps, &params.pps)?;
+        if addresses.contains(&h.address) {
+            return Err(invalid());
+        }
+        addresses.push(h.address);
+        if h.rps.as_ref().is_some_and(|r| !r.native_complete) {
+            return Err(unsupported());
+        }
         if !matches!(h.kind,0..=9|16..=21) {
             return Err(unsupported());
         }
@@ -212,6 +239,9 @@ pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Para
         {
             return Err(invalid());
         }
+    }
+    if p.incomplete_refs || p.missing {
+        return Err(invalid());
     }
     for (i, (slot, info)) in p.references.iter().enumerate() {
         if *slot as u32 >= limits.slots
@@ -283,6 +313,89 @@ mod tests {
             }
         }
         panic!("no HEVC picture");
+    }
+    #[test]
+    fn repeated_slice_address_is_rejected_at_the_native_boundary() {
+        let (params, mut p) = fixture();
+        let bytes = p.bitstream.clone();
+        p.offsets.push(bytes.len() as u32);
+        p.bitstream.extend_from_slice(&bytes);
+        assert!(
+            picture(
+                &p,
+                &Limits {
+                    bytes: 64 * 1024 * 1024,
+                    slots: 16,
+                    refs: 16
+                },
+                &[false; 16],
+                &params
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn coded_dimensions_must_be_multiples_of_the_minimum_coding_block() {
+        let (base, _) = fixture();
+        for width in [319, 318] {
+            let mut p = base.clone();
+            let s = Arc::make_mut(&mut p.sps);
+            s.coded_width = width;
+            s.data.pic_width_in_luma_samples = width;
+            s.width = width - (s.crop[0] + s.crop[1]) * 2;
+            assert!(matches!(parameters(&p), Err(rpv_core::Error::Invalid(_))));
+        }
+    }
+    #[test]
+    fn main_profiles_reject_range_extension_tools_but_allow_zero_extensions() {
+        let (mut base, _) = fixture();
+        Arc::make_mut(&mut base.sps)
+            .data
+            .flags
+            .set_sps_range_extension_flag(1);
+        assert!(parameters(&base).is_ok());
+        let tools: [fn(&mut ash::vk::native::StdVideoH265SpsFlags, u32); 9] = [
+            |f, v| f.set_transform_skip_rotation_enabled_flag(v),
+            |f, v| f.set_transform_skip_context_enabled_flag(v),
+            |f, v| f.set_implicit_rdpcm_enabled_flag(v),
+            |f, v| f.set_explicit_rdpcm_enabled_flag(v),
+            |f, v| f.set_extended_precision_processing_flag(v),
+            |f, v| f.set_intra_smoothing_disabled_flag(v),
+            |f, v| f.set_high_precision_offsets_enabled_flag(v),
+            |f, v| f.set_persistent_rice_adaptation_enabled_flag(v),
+            |f, v| f.set_cabac_bypass_alignment_enabled_flag(v),
+        ];
+        for set in tools {
+            let mut p = base.clone();
+            set(&mut Arc::make_mut(&mut p.sps).data.flags, 1);
+            assert!(matches!(
+                parameters(&p),
+                Err(rpv_core::Error::Unsupported(_))
+            ));
+        }
+        let mut p = base.clone();
+        Arc::make_mut(&mut p.pps)
+            .data
+            .log2_max_transform_skip_block_size_minus2 = 1;
+        assert!(parameters(&p).is_err());
+    }
+    #[test]
+    fn absent_reference_is_recoverable_damage_not_unsupported_hardware() {
+        let (params, mut p) = fixture();
+        p.incomplete_refs = true;
+        assert!(matches!(
+            picture(
+                &p,
+                &Limits {
+                    bytes: 64 * 1024 * 1024,
+                    slots: 16,
+                    refs: 16
+                },
+                &[false; 16],
+                &params
+            ),
+            Err(rpv_core::Error::Invalid(_))
+        ));
     }
     #[test]
     fn native_parameters_reject_unsupported_extensions_formats_and_invalid_tile_geometry() {

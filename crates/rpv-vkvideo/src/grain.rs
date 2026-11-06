@@ -321,6 +321,13 @@ impl Engine {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
+        let storage_extent = crate::resource::planar_extent(
+            vk::Extent2D {
+                width: input.width,
+                height: input.height,
+            },
+            input.format,
+        )?;
         let image = {
             let mut pool = self
                 .pool
@@ -328,12 +335,13 @@ impl Engine {
                 .map_err(|_| Error::Invalid("grain image pool lock poisoned".into()))?;
             if let Some(i) = pool.iter().find(|i| {
                 Arc::strong_count(i) == 1
-                    && i.extent.width == input.width
-                    && i.extent.height == input.height
+                    && i.extent.width == storage_extent.width
+                    && i.extent.height == storage_extent.height
                     && i.format == input.format
             }) {
                 i.clone()
             } else {
+                reclaim_unused(&mut pool);
                 if pool.len() >= 64 {
                     return Err(Error::Invalid(
                         "all grain image leases are still in use".into(),
@@ -592,5 +600,27 @@ impl Drop for Engine {
                 .device
                 .destroy_descriptor_set_layout(self.layout, None);
         }
+    }
+}
+
+fn reclaim_unused<T>(pool: &mut Vec<Arc<T>>) {
+    pool.retain(|image| Arc::strong_count(image) > 1);
+}
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    #[test]
+    fn resizing_discards_unused_cached_images_and_preserves_outstanding_leases() {
+        let leased = Arc::new(1);
+        let mut pool = vec![leased.clone()];
+        for i in 2..100 {
+            pool.push(Arc::new(i));
+        }
+        reclaim_unused(&mut pool);
+        assert_eq!(pool.len(), 1);
+        assert!(Arc::ptr_eq(&pool[0], &leased));
+        drop(leased);
+        reclaim_unused(&mut pool);
+        assert!(pool.is_empty());
     }
 }

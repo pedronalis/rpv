@@ -24,6 +24,7 @@ struct Entry {
 struct Pending {
     slice: Slice,
     all_intra: bool,
+    recovery: Option<crate::sei::RecoveryPoint>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -40,6 +41,7 @@ pub struct Parser {
     active: Option<(u8, u8, u64)>,
     generation: u64,
     pending: Option<Pending>,
+    recovery: Option<crate::sei::RecoveryPoint>,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -56,6 +58,7 @@ impl Parser {
             active: None,
             generation: 0,
             pending: None,
+            recovery: None,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -84,6 +87,13 @@ impl Parser {
             }
         }
         Ok(p)
+    }
+    pub fn pending_random_access(&self) -> bool {
+        self.recovery.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.slice.idr || p.all_intra && p.recovery.is_some())
     }
     pub fn initial_params(&self) -> Option<Params> {
         let pps = self.pps.values().next()?.clone();
@@ -157,6 +167,7 @@ impl Parser {
                     let intra = matches!(slice.kind, 2 | 4);
                     let p = self.pending.get_or_insert_with(|| Pending {
                         all_intra: true,
+                        recovery: self.recovery.take(),
                         slice,
                         params: Params { sps, pps },
                         bytes: Vec::new(),
@@ -173,7 +184,13 @@ impl Parser {
                     p.bytes.extend_from_slice(nal);
                 }
                 3 | 4 => return Err(Error::Unsupported("H.264 data partitioning".into())),
-                6 | 9..=11 => {
+                6 => {
+                    self.finish_pending(&mut out)?;
+                    if let Some(point) = crate::sei::recovery_point(nal)? {
+                        self.recovery = Some(point);
+                    }
+                }
+                9..=11 => {
                     self.finish_pending(&mut out)?;
                 }
                 14 | 15 | 20 | 21 => {
@@ -194,6 +211,7 @@ impl Parser {
             offsets,
             pts,
             all_intra,
+            recovery,
         } = pending;
         let sps = &p.sps;
         let complementary = self
@@ -259,6 +277,7 @@ impl Parser {
                         references: Vec::new(),
                         pts: 0,
                         missing: true,
+                        recovery: None,
                     }));
                     self.dpb.push(e);
                     frame = (frame + 1) % max;
@@ -290,6 +309,7 @@ impl Parser {
             references,
             pts,
             missing: false,
+            recovery: if all_intra { recovery } else { None },
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
             self.output_all(out);
@@ -530,7 +550,15 @@ impl Parser {
         }
         out
     }
+    pub fn end_access_unit(&mut self) -> Result<Vec<Event>> {
+        let mut next = self.clone();
+        let mut events = Vec::new();
+        next.finish_pending(&mut events)?;
+        *self = next;
+        Ok(events)
+    }
     pub fn reset(&mut self) {
+        self.recovery = None;
         self.pending = None;
         self.dpb.clear();
         self.poc = Poc::default();

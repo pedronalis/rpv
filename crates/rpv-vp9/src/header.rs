@@ -14,6 +14,8 @@ pub struct Header {
     pub refs: [u8; 3],
     pub show: bool,
     pub show_existing: Option<u8>,
+    pub reference_scale_valid: bool,
+    pub context_index: u8,
     pub header_bytes: u32,
     pub compressed_bytes: u32,
 }
@@ -33,12 +35,21 @@ impl Default for Header {
             refs: [0; 3],
             show: false,
             show_existing: None,
+            reference_scale_valid: true,
+            context_index: 0,
             header_bytes: 0,
             compressed_bytes: 0,
         }
     }
 }
 impl Header {
+    pub fn random_access(&self) -> bool {
+        self.data.frame_type == 0
+            || self.data.flags.intra_only() != 0
+                && (self.data.flags.error_resilient_mode() != 0
+                    || self.data.reset_frame_context == 3
+                    || self.data.reset_frame_context == 2 && self.context_index == 0)
+    }
     pub fn with_std<T>(&self, f: impl FnOnce(&n::StdVideoDecodeVP9PictureInfo) -> T) -> T {
         let mut d = self.data.native();
         d.pColorConfig = &self.color;
@@ -188,16 +199,19 @@ pub fn parse(
                 size(&mut r, &mut h)?;
             }
             render(&mut r, &mut h)?;
-            if !h.refs.iter().any(|&i| {
-                refs[i as usize].as_ref().is_some_and(|a| {
+            let valid: [bool; 3] = std::array::from_fn(|i| {
+                refs[h.refs[i] as usize].as_ref().is_some_and(|a| {
                     h.width * 2 >= a.width
                         && h.height * 2 >= a.height
                         && h.width <= a.width * 16
                         && h.height <= a.height * 16
                 })
-            }) {
+            });
+            if !valid.iter().any(|&v| v) {
                 return Err(invalid("VP9 reference scaling limits"));
             }
+            // The syntax allows unused names with other scales; native bindings must all be safe.
+            h.reference_scale_valid = valid.iter().all(|&v| v);
             h.data.flags.set_allow_high_precision_mv(r.u(1)?);
             h.data.interpolation_filter = if r.flag()? {
                 4
@@ -217,7 +231,9 @@ pub fn parse(
         h.data.flags.set_frame_parallel_decoding_mode(1);
     }
     h.data.frame_context_idx = r.u(2)? as u8;
+    h.context_index = h.data.frame_context_idx;
     if intra || resilient {
+        h.data.frame_context_idx = 0;
         h.filter = data::filter();
         h.filter.flags.set_loop_filter_delta_enabled(1);
         h.filter.loop_filter_ref_deltas = [1, 0, -1, -1];
@@ -326,11 +342,7 @@ pub fn parse(
         h.data.tile_rows_log2 += r.u(1)? as u8;
     }
     h.compressed_bytes = r.u(16)?;
-    while !r.position().is_multiple_of(8) {
-        if r.flag()? {
-            return Err(invalid("VP9 trailing alignment"));
-        }
-    }
+    r.byte_align();
     h.header_bytes = (r.position() / 8) as u32;
     if h.compressed_bytes == 0
         || h.header_bytes as usize + h.compressed_bytes as usize >= bytes.len()
@@ -338,4 +350,152 @@ pub fn parse(
         return Err(invalid("VP9 compressed header or tiles truncated"));
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    fn bits(fields: &[(u32, u32)], alignment: bool) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut at = 0;
+        for &(v, n) in fields {
+            for i in (0..n).rev() {
+                if at % 8 == 0 {
+                    data.push(0);
+                }
+                data[at / 8] |= (((v >> i) & 1) as u8) << (7 - at % 8);
+                at += 1;
+            }
+        }
+        if alignment && at % 8 != 0 {
+            *data.last_mut().unwrap() |= (1 << (8 - at % 8)) - 1;
+        }
+        data.extend_from_slice(&[0, 0]);
+        data
+    }
+    fn key(alignment: bool) -> Vec<u8> {
+        bits(
+            &[
+                (2, 2),
+                (0, 2),
+                (0, 1),
+                (0, 1),
+                (1, 1),
+                (0, 1),
+                (0x498342, 24),
+                (6, 3),
+                (0, 1),
+                (319, 16),
+                (179, 16),
+                (0, 1),
+                (1, 1),
+                (1, 1),
+                (3, 2),
+                (0, 6),
+                (0, 3),
+                (1, 1),
+                (0, 1),
+                (100, 8),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (1, 16),
+            ],
+            alignment,
+        )
+    }
+    #[test]
+    fn intra_only_recovery_requires_default_entropy_context_zero() {
+        let mut h = Header::default();
+        h.data.frame_type = 1;
+        h.data.flags.set_intra_only(1);
+        for reset in 0..4 {
+            for index in 0..4 {
+                h.data.reset_frame_context = reset;
+                h.context_index = index;
+                assert_eq!(
+                    h.random_access(),
+                    reset == 3 || reset == 2 && index == 0,
+                    "reset {reset}, context {index}"
+                );
+            }
+        }
+        h.data.flags.set_error_resilient_mode(1);
+        assert!(h.random_access());
+        h.data.flags.set_intra_only(0);
+        assert!(!h.random_access());
+        h.data.frame_type = 0;
+        assert!(h.random_access());
+    }
+    #[test]
+    fn intra_frame_uses_context_zero_after_loading_the_signaled_context() {
+        let h = parse(&key(false), None, &std::array::from_fn(|_| None)).unwrap();
+        assert_eq!(h.data.frame_context_idx, 0);
+    }
+    #[test]
+    fn trailing_alignment_bits_are_ignored() {
+        let h = parse(&key(true), None, &std::array::from_fn(|_| None)).unwrap();
+        assert_eq!((h.width, h.height, h.color.color_space), (320, 180, 6));
+    }
+    #[test]
+    fn every_selected_reference_must_satisfy_the_scaling_bounds() {
+        let h = parse(&key(false), None, &std::array::from_fn(|_| None)).unwrap();
+        let mut other = h.clone();
+        other.width = 641;
+        let refs = [
+            Some(std::sync::Arc::new(h.clone())),
+            Some(std::sync::Arc::new(other)),
+            Some(std::sync::Arc::new(h.clone())),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let bytes = bits(
+            &[
+                (2, 2),
+                (0, 2),
+                (0, 1),
+                (1, 1),
+                (1, 1),
+                (0, 1),
+                (0, 2),
+                (0, 8),
+                (0, 3),
+                (0, 1),
+                (1, 3),
+                (0, 1),
+                (2, 3),
+                (0, 1),
+                (1, 1),
+                (0, 1),
+                (0, 1),
+                (1, 1),
+                (1, 1),
+                (1, 1),
+                (0, 2),
+                (0, 6),
+                (0, 3),
+                (0, 1),
+                (100, 8),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (0, 1),
+                (1, 16),
+            ],
+            false,
+        );
+        assert!(
+            !parse(&bytes, Some(&h), &refs)
+                .unwrap()
+                .reference_scale_valid
+        );
+        let refs = std::array::from_fn(|_| Some(std::sync::Arc::new(h.clone())));
+        assert!(parse(&bytes, Some(&h), &refs).is_ok());
+    }
 }

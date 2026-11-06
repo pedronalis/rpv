@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! H.264 syntax and reference management; no device or decoder dependency.
 
+pub mod sei;
 pub mod syntax;
 pub use rpv_core::bits::nal_units;
 
@@ -39,6 +40,7 @@ pub struct Picture {
     pub references: Vec<(u8, ash::vk::native::StdVideoDecodeH264ReferenceInfo)>,
     pub pts: i64,
     pub missing: bool,
+    pub recovery: Option<sei::RecoveryPoint>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {

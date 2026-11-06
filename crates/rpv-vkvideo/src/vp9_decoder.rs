@@ -47,6 +47,18 @@ impl Vp9Decoder {
     // Validate the whole event batch before any command from this packet reaches the queue.
     fn events(&mut self, events: Vec<Event>, reset: bool) -> Result<()> {
         let mut live = if reset { [false; 16] } else { self.live };
+        let mut dimensions: [Option<(u32, u32)>; 16] = if reset {
+            [None; 16]
+        } else {
+            std::array::from_fn(|i| {
+                self.session.as_ref().and_then(|s| {
+                    s.slots
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .map(|f| (f.width, f.height))
+                })
+            })
+        };
         let mut caps = self.session.as_ref().map(|s| s.caps.clone());
         let mut params = self.session.as_ref().map(|s| s.params.clone());
         let mut reserved = self.session.as_ref().map(|s| s.reserved);
@@ -62,7 +74,13 @@ impl Vp9Decoder {
                         ));
                     }
                     let c = session::capabilities(&self.ctx, p)?;
-                    if reserved.is_none() || changed {
+                    let grows = reserved.is_some_and(|r| p.width > r.width || p.height > r.height);
+                    if grows && live.iter().any(|&v| v) {
+                        return Err(Error::Invalid(
+                            "VP9 resize requires preserving references".into(),
+                        ));
+                    }
+                    if reserved.is_none() || changed || grows {
                         reserved = Some(session::reservation(c.max_extent, p.width, p.height));
                     }
                     session::within_reservation(reserved.unwrap(), p.width, p.height)?;
@@ -73,6 +91,12 @@ impl Vp9Decoder {
                     let c = caps
                         .as_ref()
                         .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
+                    crate::validate::reference_sizes(
+                        p.header.width,
+                        p.header.height,
+                        p.references.iter().copied(),
+                        &dimensions,
+                    )?;
                     validate::picture(
                         p,
                         &Limits {
@@ -85,6 +109,7 @@ impl Vp9Decoder {
                             .as_ref()
                             .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
                     )?;
+                    dimensions[p.slot as usize] = Some((p.header.width, p.header.height));
                     live[p.slot as usize] = true;
                 }
                 Event::Output { slot, .. } => {
@@ -97,11 +122,14 @@ impl Vp9Decoder {
                         .get_mut(*slot as usize)
                         .ok_or_else(|| Error::Invalid("free outside DPB".into()))?;
                     *l = false;
+                    dimensions[*slot as usize] = None;
                 }
             }
         }
         if reset {
-            self.session = None;
+            if let Some(session) = &mut self.session {
+                session.reset();
+            }
             self.live.fill(false);
         }
         for e in events {
@@ -114,8 +142,7 @@ impl Vp9Decoder {
                     }
                 }
                 Event::Decode(p) => {
-                    let random_access =
-                        p.header.data.frame_type == 0 || p.header.data.flags.intra_only() != 0;
+                    let random_access = p.header.random_access();
                     let was_concealing = self.recovery.concealing();
                     if self.recovery.may_decode(random_access) {
                         let session = self
@@ -162,7 +189,9 @@ impl Vp9Decoder {
         self.recovery.status(false);
         self.parser.reset();
         self.live.fill(false);
-        self.session = None;
+        if let Some(session) = &mut self.session {
+            session.reset();
+        }
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
         let reset = self.recovery.concealing()
@@ -173,7 +202,7 @@ impl Vp9Decoder {
                         rpv_vp9::header::parse(bytes, None, &std::array::from_fn(|_| None)).ok()
                     })
                 })
-                .is_some_and(|h| h.data.frame_type == 0 || h.data.flags.intra_only() != 0);
+                .is_some_and(|h| h.random_access());
         let mut candidate = self.parser.clone();
         if reset {
             candidate.reset();
@@ -190,6 +219,18 @@ impl Vp9Decoder {
                 self.reject_batch();
                 Err(e)
             }
+        }
+    }
+    pub(crate) fn submitted(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(Option::is_some))
+    }
+    pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
+        self.reject_batch();
+        if let Some(mut f) = self.previous.clone() {
+            f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+            self.output.push_back(f);
         }
     }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {

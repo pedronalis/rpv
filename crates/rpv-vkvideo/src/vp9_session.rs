@@ -72,7 +72,10 @@ impl Session {
     }
     pub fn set_params(&mut self, params: Params) -> Result<()> {
         let caps = capabilities(&self.ctx, &params)?;
-        if caps.profile != self.caps.profile || caps.bit_depth != self.caps.bit_depth {
+        if caps.profile != self.caps.profile
+            || caps.bit_depth != self.caps.bit_depth
+            || within_reservation(self.reserved, params.width, params.height).is_err()
+        {
             if self.slots.iter().any(Option::is_some) {
                 return Err(Error::Invalid(
                     "VP9 format changed with live reference slots".into(),
@@ -86,6 +89,16 @@ impl Session {
         Ok(())
     }
     pub fn picture(&mut self, p: &Picture) -> Result<bool> {
+        crate::validate::reference_sizes(
+            p.header.width,
+            p.header.height,
+            p.references.iter().copied(),
+            &self
+                .slots
+                .iter()
+                .map(|f| f.as_ref().map(|f| (f.width, f.height)))
+                .collect::<Vec<_>>(),
+        )?;
         vp9_validate::picture(
             p,
             &Limits {
@@ -191,16 +204,16 @@ impl Session {
 }
 
 // VP9 has no sequence maximum; retain entropy contexts and references across resizing.
-// shortcut: grow beyond the reserved 4K envelope via software until DPB migration is tested.
+// Allocate only the physical extent needed by this picture.
 pub(crate) fn reservation(max: vk::Extent2D, width: u32, height: u32) -> vk::Extent2D {
     vk::Extent2D {
-        width: width.max(4096).min(max.width),
-        height: height.max(2304).min(max.height),
+        width: (width + (width & 1)).min(max.width),
+        height: (height + (height & 1)).min(max.height),
     }
 }
 pub(crate) fn within_reservation(reserved: vk::Extent2D, width: u32, height: u32) -> Result<()> {
     if width > reserved.width || height > reserved.height {
-        return Err(Error::Unsupported(
+        return Err(Error::Invalid(
             "VP9 resolution exceeds the session's reserved extent".into(),
         ));
     }
@@ -209,6 +222,31 @@ pub(crate) fn within_reservation(reserved: vk::Extent2D, width: u32, height: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reservation_uses_the_actual_padded_picture_and_damage_is_not_unsupported() {
+        let max = vk::Extent2D {
+            width: 8192,
+            height: 8192,
+        };
+        assert_eq!(
+            reservation(max, 320, 180),
+            vk::Extent2D {
+                width: 320,
+                height: 180
+            }
+        );
+        assert_eq!(
+            reservation(max, 4097, 2401),
+            vk::Extent2D {
+                width: 4098,
+                height: 2402
+            }
+        );
+        assert!(matches!(
+            within_reservation(reservation(max, 320, 180), 3840, 2160),
+            Err(Error::Invalid(_))
+        ));
+    }
     #[test]
     fn session_envelope_accepts_4k_resize_and_rejects_overflow() {
         let r = reservation(
@@ -219,7 +257,7 @@ mod tests {
             320,
             180,
         );
-        assert!(within_reservation(r, 3840, 2160).is_ok());
+        assert!(within_reservation(r, 320, 180).is_ok());
         assert!(within_reservation(r, 4097, 2160).is_err());
         assert!(within_reservation(r, 3840, 2305).is_err());
         let r = reservation(

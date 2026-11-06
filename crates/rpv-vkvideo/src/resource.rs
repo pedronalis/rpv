@@ -183,6 +183,7 @@ impl Image {
         profile: Option<&vk::VideoProfileInfoKHR<'_>>,
         layers: u32,
     ) -> Result<Vec<Arc<Self>>> {
+        let extent = planar_extent(extent, format)?;
         let profiles = profile.map(|p| [*p]);
         let mut list = vk::VideoProfileListInfoKHR::default();
         if let Some(p) = &profiles {
@@ -476,5 +477,54 @@ mod tests {
             select_memory_type(&p, 3, required, vk::MemoryPropertyFlags::empty()),
             Some(0)
         );
+    }
+}
+
+pub(crate) fn planar_extent(extent: vk::Extent2D, format: vk::Format) -> Result<vk::Extent2D> {
+    if extent.width == 0 || extent.height == 0 {
+        return Err(Error::Invalid("zero image extent".into()));
+    }
+    if matches!(
+        format,
+        vk::Format::G8_B8R8_2PLANE_420_UNORM
+            | vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+    ) {
+        let even = |v: u32| {
+            v.checked_add(v & 1)
+                .ok_or_else(|| Error::Invalid("planar image extent overflow".into()))
+        };
+        Ok(vk::Extent2D {
+            width: even(extent.width)?,
+            height: even(extent.height)?,
+        })
+    } else {
+        Ok(extent)
+    }
+}
+#[cfg(test)]
+mod planar_tests {
+    use super::*;
+    #[test]
+    fn odd_420_allocations_cover_the_last_chroma_sample_without_changing_crop() {
+        for format in [
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        ] {
+            let r = planar_extent(
+                vk::Extent2D {
+                    width: 1919,
+                    height: 817,
+                },
+                format,
+            )
+            .unwrap();
+            assert_eq!(
+                r,
+                vk::Extent2D {
+                    width: 1920,
+                    height: 818
+                }
+            );
+        }
     }
 }

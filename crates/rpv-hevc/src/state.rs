@@ -23,7 +23,24 @@ struct Pending {
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
+    addresses: Vec<u32>,
     pts: i64,
+}
+impl Pending {
+    fn append(&mut self, nal: &[u8], address: u32) -> Result<()> {
+        if self.offsets.len() >= slice::slice_limit(&self.params.sps)?
+            || address >= slice::ctb_count(&self.params.sps)?
+            || self.addresses.contains(&address)
+            || self.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024
+        {
+            return Err(invalid("HEVC picture bitstream exceeds limit"));
+        }
+        self.addresses.push(address);
+        self.offsets.push(self.bytes.len() as u32);
+        self.bytes.extend_from_slice(&[0, 0, 1]);
+        self.bytes.extend_from_slice(nal);
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub struct Parser {
@@ -181,10 +198,11 @@ impl Parser {
                     }
                     if first {
                         self.pending = Some(Pending {
-                            slice: parsed,
+                            slice: parsed.clone(),
                             params,
                             bytes: Vec::new(),
                             offsets: Vec::new(),
+                            addresses: Vec::new(),
                             pts: pkt.pts.or(pkt.dts).unwrap_or(0),
                         });
                     }
@@ -192,14 +210,7 @@ impl Parser {
                         .pending
                         .as_mut()
                         .ok_or_else(|| invalid("HEVC slice has no first segment"))?;
-                    if pending.offsets.len() >= 65536
-                        || pending.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024
-                    {
-                        return Err(invalid("HEVC picture bitstream exceeds limit"));
-                    }
-                    pending.offsets.push(pending.bytes.len() as u32);
-                    pending.bytes.extend_from_slice(&[0, 0, 1]);
-                    pending.bytes.extend_from_slice(nal);
+                    pending.append(nal, parsed.address)?;
                 }
                 36 | 37 => {
                     self.finish_picture(&mut out)?;
@@ -284,6 +295,12 @@ impl Parser {
                 needed.push((full, Some(long.lsb as i32), long.used, true));
             }
         }
+        let eligible: Vec<_> = self
+            .dpb
+            .iter()
+            .filter(|e| e.reference)
+            .map(|e| e.slot)
+            .collect();
         for e in &mut self.dpb {
             e.reference = false;
             e.long = false;
@@ -295,7 +312,8 @@ impl Parser {
         let mut incomplete = h.rps.as_ref().is_some_and(|r| !r.native_complete);
         for (wanted, lsb, used, long) in needed {
             let matched = self.dpb.iter_mut().find(|e| {
-                wanted.map_or_else(|| lsb == Some(e.poc.rem_euclid(max_poc)), |v| e.poc == v)
+                eligible.contains(&e.slot)
+                    && wanted.map_or_else(|| lsb == Some(e.poc.rem_euclid(max_poc)), |v| e.poc == v)
             });
             if let Some(e) = matched {
                 e.reference = true;
@@ -505,6 +523,119 @@ mod tests {
             rps_bits: 0,
             long: Vec::new(),
             header_bits: 8,
+        }
+    }
+    #[test]
+    fn slice_addresses_are_unique_and_count_is_bounded_by_level_and_ctbs() {
+        use rpv_core::{Demuxer, StreamKind};
+        let d = rpv_bridge::BridgeDemuxer::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/hevc.mkv"),
+        )
+        .unwrap();
+        let parser = Parser::new(
+            d.streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Video)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut params = parser.initial_params().unwrap();
+        let s = Arc::make_mut(&mut params.sps);
+        s.coded_width = 1920;
+        s.coded_height = 1080;
+        s.profile.general_level_idc = 0;
+        let mut p = Pending {
+            slice: header(),
+            params,
+            bytes: Vec::new(),
+            offsets: Vec::new(),
+            addresses: Vec::new(),
+            pts: 0,
+        };
+        p.append(&[2, 1, 0x80], 0).unwrap();
+        assert!(p.append(&[2, 1, 0x80], 0).is_err());
+        for i in 1..16 {
+            p.append(&[2, 1, 0x80], i).unwrap();
+        }
+        assert!(p.append(&[2, 1, 0x80], 16).is_err());
+        let mut params = p.params.clone();
+        let s = Arc::make_mut(&mut params.sps);
+        s.coded_width = 8;
+        s.coded_height = 8;
+        let mut p = Pending {
+            slice: header(),
+            params,
+            bytes: Vec::new(),
+            offsets: Vec::new(),
+            addresses: Vec::new(),
+            pts: 0,
+        };
+        p.append(&[2, 1, 0x80], 0).unwrap();
+        assert!(p.append(&[2, 1, 0x80], 1).is_err());
+    }
+    #[test]
+    fn rps_cannot_revive_an_output_only_picture_as_short_or_long_reference() {
+        use rpv_core::{Demuxer, StreamKind};
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/hevc.mkv");
+        let d = rpv_bridge::BridgeDemuxer::open(&root).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap();
+        for long in [false, true] {
+            let mut parser = Parser::new(info).unwrap();
+            let params = parser.initial_params().unwrap();
+            parser.first = false;
+            parser.dpb.push(Entry {
+                slot: 0,
+                poc: 0,
+                pts: 0,
+                reference: false,
+                long: false,
+                output: true,
+                age: 0,
+            });
+            let mut h = header();
+            h.poc_lsb = 1;
+            if long {
+                h.long.push(slice::LongRef {
+                    lsb: 0,
+                    used: true,
+                    cycle: None,
+                });
+            } else {
+                h.rps = Some(
+                    crate::rps::parse(&mut rpv_core::bits::BitReader::new(&[0x5c]), &[], false)
+                        .unwrap(),
+                );
+            }
+            parser.pending = Some(Pending {
+                slice: h,
+                params,
+                bytes: vec![0, 0, 1, 2, 1, 0x80],
+                offsets: vec![0],
+                addresses: vec![0],
+                pts: 1,
+            });
+            let mut events = Vec::new();
+            parser.finish_picture(&mut events).unwrap();
+            let p = events
+                .iter()
+                .find_map(|e| {
+                    if let Event::Decode(p) = e {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert!(
+                p.incomplete_refs,
+                "output-only picture was revived ({long})"
+            );
+            assert!(p.references.is_empty());
         }
     }
     #[test]

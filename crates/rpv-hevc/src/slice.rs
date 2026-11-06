@@ -87,6 +87,26 @@ fn weights(r: &mut BitReader<'_>, chroma: bool, l0: u32, l1: Option<u32>) -> Res
     }
     Ok(())
 }
+pub fn ctb_count(sps: &Sps) -> Result<u32> {
+    let s = &sps.data;
+    let min = s.log2_min_luma_coding_block_size_minus3 as u32 + 3;
+    let log = min + s.log2_diff_max_min_luma_coding_block_size as u32;
+    if min > 6 || log > 6 || sps.coded_width == 0 || sps.coded_height == 0 {
+        return Err(invalid("HEVC coding block geometry"));
+    }
+    sps.coded_width
+        .div_ceil(1 << log)
+        .checked_mul(sps.coded_height.div_ceil(1 << log))
+        .ok_or_else(|| invalid("HEVC CTB count overflow"))
+}
+pub fn slice_limit(sps: &Sps) -> Result<usize> {
+    let level = [16, 16, 20, 30, 40, 75, 75, 200, 200, 200, 600, 600, 600];
+    let max = level
+        .get(sps.profile.general_level_idc as usize)
+        .copied()
+        .unwrap_or(1800);
+    Ok(ctb_count(sps)?.min(max) as usize)
+}
 pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     let (kind, temporal_id) = nal_header(nal)?;
     if kind > 31 || nal.len() > 64 * 1024 * 1024 {
@@ -102,9 +122,7 @@ pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     if pps_id != p.pps_pic_parameter_set_id || p.pps_seq_parameter_set_id != sps.id {
         return Err(invalid("HEVC slice parameters disagree"));
     }
-    let ctb_log =
-        s.log2_min_luma_coding_block_size_minus3 + s.log2_diff_max_min_luma_coding_block_size + 3;
-    let ctbs = sps.coded_width.div_ceil(1 << ctb_log) * sps.coded_height.div_ceil(1 << ctb_log);
+    let ctbs = ctb_count(sps)?;
     let dependent = !first && p.flags.dependent_slice_segments_enabled_flag() != 0 && r.flag()?;
     let address = if first { 0 } else { r.u(ceil_log2(ctbs))? };
     if address >= ctbs || (!first && address == 0) {
@@ -179,20 +197,7 @@ pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
                     } else {
                         (r.u(pocbits)?, r.flag()?)
                     };
-                    let present = r.flag()?;
-                    let c = if present {
-                        let v = bounded(&mut r, 65535)?;
-                        cycle = if i == 0 || i == fromsps {
-                            v
-                        } else {
-                            cycle
-                                .checked_add(v)
-                                .ok_or_else(|| invalid("HEVC long-term cycle overflow"))?
-                        };
-                        Some(cycle)
-                    } else {
-                        None
-                    };
+                    let c = long_cycle(&mut r, &mut cycle, i, fromsps)?;
                     out.long.push(LongRef {
                         lsb,
                         used,
@@ -326,4 +331,36 @@ pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     }
     out.header_bits = r.position();
     Ok(out)
+}
+
+fn long_cycle(r: &mut BitReader<'_>, cycle: &mut u32, i: u32, fromsps: u32) -> Result<Option<u32>> {
+    if i == 0 || i == fromsps {
+        *cycle = 0;
+    }
+    let present = r.flag()?;
+    Ok(if present {
+        let v = bounded(r, 65535)?;
+        *cycle = if i == 0 || i == fromsps {
+            v
+        } else {
+            cycle
+                .checked_add(v)
+                .ok_or_else(|| invalid("HEVC long-term cycle overflow"))?
+        };
+        Some(*cycle)
+    } else {
+        None
+    })
+}
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn extra_long_term_group_resets_cycle_even_when_the_first_cycle_is_absent() {
+        let mut r = BitReader::new(&[0b10011001, 0b01000000]);
+        let mut cycle = 0;
+        assert_eq!(long_cycle(&mut r, &mut cycle, 0, 1).unwrap(), Some(5));
+        assert_eq!(long_cycle(&mut r, &mut cycle, 1, 1).unwrap(), None);
+        assert_eq!(long_cycle(&mut r, &mut cycle, 2, 1).unwrap(), Some(1));
+    }
 }

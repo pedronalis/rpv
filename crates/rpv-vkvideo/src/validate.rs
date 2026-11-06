@@ -25,6 +25,11 @@ pub(crate) fn h264_picture(
     {
         return Err(invalid());
     }
+    let complementary =
+        p.header.flags.field_pic_flag() != 0 && p.header.flags.complementary_field_pair() != 0;
+    if live.get(p.slot as usize).copied().unwrap_or(false) != complementary {
+        return Err(invalid());
+    }
     if p.missing {
         return if p.bitstream.is_empty() && p.offsets.is_empty() && p.references.is_empty() {
             Ok(())
@@ -76,6 +81,108 @@ pub(crate) fn h264_picture(
     if count > limits.refs {
         return Err(invalid());
     }
+    if p.recovery
+        .is_some_and(|point| point.frame_count >= (1u32 << params.sps.log2_frame_num))
+    {
+        return Err(invalid());
+    }
+    if p.header.flags.is_intra() == 0 {
+        for (i, &offset) in p.offsets.iter().enumerate() {
+            let end = p
+                .offsets
+                .get(i + 1)
+                .map_or(p.bitstream.len(), |&v| v as usize);
+            let nal = p
+                .bitstream
+                .get(offset as usize + 3..end)
+                .ok_or_else(invalid)?;
+            let slice = rpv_h264::syntax::parse_slice(nal, &params.sps, &params.pps)?;
+            h264_lists_complete(&slice, params, &p.references)?;
+        }
+    }
+    Ok(())
+}
+fn h264_lists_complete(
+    slice: &rpv_h264::syntax::Slice,
+    params: &Params,
+    refs: &[(u8, ash::vk::native::StdVideoDecodeH264ReferenceInfo)],
+) -> Result<()> {
+    if matches!(slice.kind, 2 | 4) {
+        return Ok(());
+    }
+    let invalid = || Error::Invalid("H.264 incomplete active reference list".into());
+    let max_frame = 1u32 << params.sps.log2_frame_num;
+    let max_num = max_frame * (if slice.field { 2 } else { 1 });
+    let current =
+        u32::from(slice.frame_num) * (if slice.field { 2 } else { 1 }) + u32::from(slice.field);
+    let mut available = Vec::new();
+    for (_, r) in refs {
+        let long = r.flags.used_for_long_term_reference() != 0;
+        let value = if !long && r.FrameNum > slice.frame_num {
+            i64::from(r.FrameNum) - i64::from(max_frame)
+        } else {
+            i64::from(r.FrameNum)
+        };
+        if slice.field {
+            let top = r.flags.top_field_flag() != 0;
+            let bottom = r.flags.bottom_field_flag() != 0;
+            if top || !bottom {
+                available.push((long, value * 2 + i64::from(!slice.bottom)));
+            }
+            if bottom || !top {
+                available.push((long, value * 2 + i64::from(slice.bottom)));
+            }
+        } else {
+            available.push((long, value));
+        }
+    }
+    for i in 0..if slice.kind == 1 { 2 } else { 1 } {
+        let mut list = available.clone();
+        let mut predicted = current;
+        for (index, &(op, arg)) in slice.modifications[i].iter().enumerate() {
+            let target = match op {
+                0 | 1 => {
+                    let delta = arg
+                        .checked_add(1)
+                        .filter(|&d| d <= max_num)
+                        .ok_or_else(invalid)?;
+                    predicted = if op == 0 {
+                        (predicted + max_num - delta) % max_num
+                    } else {
+                        (predicted + delta) % max_num
+                    };
+                    (
+                        false,
+                        if predicted > current {
+                            i64::from(predicted) - i64::from(max_num)
+                        } else {
+                            i64::from(predicted)
+                        },
+                    )
+                }
+                2 => (true, i64::from(arg)),
+                _ => return Err(invalid()),
+            };
+            if index >= slice.active_refs[i] as usize
+                || index > list.len()
+                || !available.contains(&target)
+            {
+                return Err(invalid());
+            }
+            list.insert(index, target);
+            let mut j = index + 1;
+            while j < list.len() {
+                if list[j] == target {
+                    list.remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        if list.len() < slice.active_refs[i] as usize {
+            return Err(invalid());
+        }
+    }
     Ok(())
 }
 pub(crate) fn h264_params(p: &Params) -> Result<()> {
@@ -120,7 +227,68 @@ mod tests {
             references: Vec::new(),
             pts: 0,
             missing: false,
+            recovery: None,
         }
+    }
+    #[test]
+    fn destination_slot_held_only_for_output_cannot_be_overwritten() {
+        let p = picture();
+        let mut live = [false; 17];
+        live[p.slot as usize] = true;
+        assert!(p.references.is_empty());
+        assert!(matches!(
+            h264_picture(
+                &p,
+                &Limits {
+                    bytes: 256,
+                    slots: 17,
+                    refs: 16
+                },
+                &live,
+                &params()
+            ),
+            Err(Error::Invalid(_))
+        ));
+    }
+    #[test]
+    fn nonempty_b_reference_lists_still_reject_missing_entries_and_reordering_targets() {
+        use rpv_core::{Demuxer, StreamKind};
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let mut d = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = rpv_h264::Parser::new(&info).unwrap();
+        let params = parser.initial_params().unwrap();
+        while let Some(pkt) = d.read_packet().unwrap() {
+            if pkt.stream != info.index {
+                continue;
+            }
+            for e in parser.push(&pkt).unwrap() {
+                if let rpv_h264::Event::Decode(p) = e {
+                    if p.header.flags.is_intra() != 0 || p.references.is_empty() {
+                        continue;
+                    }
+                    let mut slice =
+                        rpv_h264::syntax::parse_slice(&p.bitstream[3..], &params.sps, &params.pps)
+                            .unwrap();
+                    let refs = &p.references[..1];
+                    slice.kind = 1;
+                    slice.active_refs = [2, 1];
+                    slice.modifications = [Vec::new(), Vec::new()];
+                    assert!(h264_lists_complete(&slice, &params, refs).is_err());
+                    slice.active_refs = [1, 1];
+                    slice.modifications[0] = vec![(2, 65535)];
+                    assert!(h264_lists_complete(&slice, &params, refs).is_err());
+                    return;
+                }
+            }
+        }
+        panic!("no predictive picture");
     }
     #[test]
     fn invalid_sizes_slots_offsets_and_missing_references_cannot_reach_decode() {
@@ -295,5 +463,46 @@ mod level_tests {
             super::level(u32::MAX, Some(12)),
             Err(rpv_core::Error::Unsupported(_))
         ));
+    }
+}
+
+pub(crate) fn reference_sizes(
+    width: u32,
+    height: u32,
+    slots: impl Iterator<Item = u8>,
+    dimensions: &[Option<(u32, u32)>],
+) -> Result<()> {
+    for slot in slots {
+        let (w, h) = dimensions
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| Error::Invalid("reference dimensions unavailable".into()))?;
+        if w == 0
+            || h == 0
+            || u64::from(width) * 2 < u64::from(w)
+            || u64::from(height) * 2 < u64::from(h)
+            || u64::from(width) > 16 * u64::from(w)
+            || u64::from(height) > 16 * u64::from(h)
+        {
+            return Err(Error::Invalid("reference scaling limits".into()));
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    #[test]
+    fn native_reference_scaling_checks_every_used_slot_and_both_axes() {
+        let mut dimensions = [Some((320, 180)); 16];
+        for (w, h) in [(641, 180), (19, 180), (320, 361), (320, 11)] {
+            dimensions[7] = Some((w, h));
+            assert!(reference_sizes(320, 180, [0, 7].into_iter(), &dimensions).is_err());
+        }
+        dimensions[7] = Some((640, 360));
+        assert!(reference_sizes(320, 180, [0, 7].into_iter(), &dimensions).is_ok());
+        dimensions[7] = None;
+        assert!(reference_sizes(320, 180, [0, 7].into_iter(), &dimensions).is_err());
     }
 }

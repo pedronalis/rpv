@@ -15,6 +15,11 @@ pub struct H264Decoder {
     previous: Option<GpuFrame>,
     live: [bool; 17],
     recovery: crate::recovery::Recovery,
+    length_size: usize,
+    recovery_target: Option<u16>,
+    recovery_poc: Option<i32>,
+    recovery_floor: Option<i64>,
+    pocs: [Option<i32>; 17],
 }
 impl H264Decoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
@@ -40,6 +45,15 @@ impl H264Decoder {
             previous: None,
             live: [false; 17],
             recovery: Default::default(),
+            recovery_target: None,
+            recovery_poc: None,
+            recovery_floor: None,
+            pocs: [None; 17],
+            length_size: if info.extradata.first() == Some(&1) {
+                (info.extradata[4] & 3) as usize + 1
+            } else {
+                0
+            },
         })
     }
     // Validate the whole event batch before any command from this packet reaches the queue.
@@ -122,7 +136,8 @@ impl H264Decoder {
                     }
                 }
                 Event::Decode(p) => {
-                    let random_access = p.header.flags.IdrPicFlag() != 0
+                    let random_access = (p.header.flags.IdrPicFlag() != 0
+                        || p.recovery.is_some() && p.header.flags.is_intra() != 0)
                         && p.header.flags.complementary_field_pair() == 0;
                     let was_concealing = self.recovery.concealing();
                     if self.recovery.may_decode(random_access) {
@@ -132,14 +147,38 @@ impl H264Decoder {
                             .ok_or_else(|| Error::Invalid("no video session".into()))?;
                         if was_concealing && random_access {
                             session.reset();
+                            if let Some(point) = p.recovery {
+                                let max = 1u32 << session.params.sps.log2_frame_num;
+                                if point.frame_count >= max {
+                                    return Err(Error::Invalid(
+                                        "H.264 recovery distance exceeds MaxFrameNum".into(),
+                                    ));
+                                }
+                                self.recovery_target = Some(
+                                    ((u32::from(p.header.frame_num) + point.frame_count) % max)
+                                        as u16,
+                                );
+                                self.recovery_poc = None;
+                                self.recovery_floor = Some(p.pts);
+                            }
                         }
                         let success = session.picture(&p)?;
                         self.recovery.status(success);
+                        let poc = *p.header.PicOrderCnt.iter().min().unwrap();
+                        self.pocs[p.slot as usize] = Some(poc);
+                        if self.recovery_target == Some(p.header.frame_num) {
+                            self.recovery_poc = Some(poc);
+                        }
                     }
                     self.live[p.slot as usize] = true;
                 }
                 Event::Output { slot, pts } => {
-                    let frame = if self.recovery.concealing() {
+                    let conceal = self.recovery.concealing()
+                        || self.recovery_target.is_some()
+                            && self.recovery_poc.is_none_or(|target| {
+                                self.pocs[slot as usize].is_none_or(|poc| poc < target)
+                            });
+                    let frame = if conceal {
                         self.previous.clone()
                     } else {
                         self.session
@@ -148,11 +187,13 @@ impl H264Decoder {
                     };
                     if let Some(mut f) = frame {
                         f.pts = pts;
-                        if !self.recovery.concealing() {
+                        if !conceal {
+                            self.recovery_target = None;
+                            self.recovery_poc = None;
                             self.previous = Some(f.clone());
                         }
                         self.output.push_back(f);
-                    } else if !self.recovery.concealing() {
+                    } else if !conceal {
                         return Err(Error::Invalid("inactive output slot".into()));
                     }
                 }
@@ -167,17 +208,72 @@ impl H264Decoder {
         Ok(())
     }
     fn reject_batch(&mut self) {
+        self.recovery_target = None;
+        self.recovery_poc = None;
+        self.recovery_floor = None;
+        self.pocs.fill(None);
         self.recovery.status(false);
         self.parser.reset();
         self.live.fill(false);
-        self.session = None;
+        if let Some(session) = &mut self.session {
+            session.reset();
+        }
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
+        if pkt.data.len() > MAX_BITSTREAM {
+            return Err(Error::Invalid(
+                "H.264 packet exceeds bitstream limit".into(),
+            ));
+        }
+        let nals = rpv_h264::nal_units(&pkt.data, self.length_size)?;
+        let mut random = nals
+            .iter()
+            .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
+        for nal in &nals {
+            if nal[0] & 31 == 6 && rpv_h264::sei::recovery_point(nal)?.is_some() {
+                random = true;
+            }
+        }
+        if !random
+            && self
+                .recovery_floor
+                .is_some_and(|floor| pkt.pts.is_some_and(|pts| pts < floor))
+        {
+            if let Some(mut f) = self.previous.clone() {
+                f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+                self.output.push_back(f);
+            }
+            return Ok(());
+        }
+        if self.recovery.concealing() && !random && !self.parser.pending_random_access() {
+            let mut candidate = self.parser.clone();
+            if candidate.push(pkt).is_ok() {
+                self.parser = candidate;
+            } else {
+                self.parser.reset();
+            }
+            if nals.iter().any(|nal| matches!(nal[0] & 31, 1 | 2 | 5))
+                && let Some(mut f) = self.previous.clone()
+            {
+                f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+                self.output.push_back(f);
+            }
+            return Ok(());
+        }
         let mut candidate = self.parser.clone();
-        let result = candidate.push(pkt).and_then(|events| self.events(events));
+        if self.recovery.concealing() && random {
+            candidate.reset();
+        }
+        let result = candidate.push(pkt).and_then(|mut events| {
+            events.extend(candidate.end_access_unit()?);
+            self.events(events)
+        });
         match result {
             Ok(()) => {
                 self.parser = candidate;
+                if self.recovery.concealing() {
+                    self.reject_batch();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -186,11 +282,27 @@ impl H264Decoder {
             }
         }
     }
+    pub(crate) fn submitted(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(Option::is_some))
+    }
+    pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
+        self.reject_batch();
+        if let Some(mut f) = self.previous.clone() {
+            f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+            self.output.push_back(f);
+        }
+    }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
         Ok(self.output.pop_front())
     }
     /// Drains delayed pictures at end of stream; flush is reserved for seek/reset.
     pub fn finish(&mut self) -> Result<()> {
+        if self.recovery.concealing() {
+            self.parser.reset();
+            return Ok(());
+        }
         let mut candidate = self.parser.clone();
         let events = candidate.flush();
         match self.events(events) {
@@ -205,6 +317,10 @@ impl H264Decoder {
         }
     }
     pub fn flush(&mut self) {
+        self.recovery_target = None;
+        self.recovery_poc = None;
+        self.recovery_floor = None;
+        self.pocs.fill(None);
         self.output.clear();
         self.previous = None;
         self.live.fill(false);
@@ -224,6 +340,7 @@ enum Backend {
 }
 pub struct VkDecoder {
     backend: Backend,
+    opened: bool,
 }
 impl VkDecoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
@@ -238,14 +355,39 @@ impl VkDecoder {
                 ));
             }
         };
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            opened: false,
+        })
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::H264(d) => d.send(pkt),
             Backend::Hevc(d) => d.send(pkt),
             Backend::Av1(d) => d.send(pkt),
             Backend::Vp9(d) => d.send(pkt),
+        };
+        match result {
+            Ok(()) => {
+                self.opened |= match &self.backend {
+                    Backend::H264(d) => d.submitted(),
+                    Backend::Hevc(d) => d.submitted(),
+                    Backend::Av1(d) => d.submitted(),
+                    Backend::Vp9(d) => d.submitted(),
+                };
+                Ok(())
+            }
+            Err(e @ Error::Unsupported(_)) if !self.opened => Err(e),
+            Err(e) => {
+                eprintln!("rpv: Vulkan packet discarded: {e}");
+                match &mut self.backend {
+                    Backend::H264(d) => d.recover_packet(pkt),
+                    Backend::Hevc(d) => d.recover_packet(pkt),
+                    Backend::Av1(d) => d.recover_packet(pkt),
+                    Backend::Vp9(d) => d.recover_packet(pkt),
+                }
+                Ok(())
+            }
         }
     }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
@@ -257,11 +399,15 @@ impl VkDecoder {
         }
     }
     pub fn finish(&mut self) -> Result<()> {
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::H264(d) => d.finish(),
             Backend::Hevc(d) => d.finish(),
             Backend::Av1(d) => d.finish(),
             Backend::Vp9(d) => d.finish(),
+        };
+        match result {
+            Err(Error::Unsupported(message)) if self.opened => Err(Error::Invalid(message)),
+            other => other,
         }
     }
     pub fn flush(&mut self) {

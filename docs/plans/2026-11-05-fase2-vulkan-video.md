@@ -36,7 +36,7 @@ enum Event { Params(Params), Decode(Picture), Output { slot: u8, pts: i64 }, Fre
   - o slot e as referências `(slot, info do codec)`;
   - `pts`;
   - `missing: bool`, para referência ausente gerada.
-- Limites antes de enviar à placa: tamanho ≤ capacidade, slot < máximo, referências existentes. Se algo falha, o retorno é `Error::Invalid` e nada vai para a placa.
+- Limites antes de enviar à placa: tamanho ≤ capacidade, slot < máximo, referências existentes. A fronteira nativa recusa o lote inválido antes de qualquer comando. O `VkDecoder` público entra em ocultação e retorna `Ok(())` por dano de pacote; somente propriedade estática não suportada na abertura retorna `Error::Unsupported` para a ponte. Na drenagem final, Unsupported tardio também não escapa como escolha de software.
 
 **`rpv-vkvideo`** (backend):
 
@@ -129,6 +129,39 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - zero Xid
   - a reinstalação fica junto da 1.12, só com o Pedro presente
 
+## Revisão obrigatória antes da 2.11
+
+Fontes: `target/review-2.7-2.9.md` e `target/review-2.10.md`. Cada correção terá regressão vermelho→verde; só depois repetir conformidade dos quatro codecs. Nenhuma entrada corrompida vai à GPU.
+
+- [x] H.264 G: retomar em SEI recovery point + I não-IDR e provar os quadros durante a ocultação.
+- [x] H.264 C/B: bloquear listas incompletas e isolar o teste de slot com quadro antigo.
+- [x] HEVC c1: referência ausente causa ocultação até IRAP, nunca queda permanente para software; início no meio de GOP e busca cobertos.
+- [x] HEVC a1/a2/a3: dimensões MinCb/pares, teto de fatias/endereço único e extensões de faixa compatíveis com o perfil.
+- [x] HEVC c2/c3: ciclo de POC longo reiniciado na fronteira SPS/fatia e RPS sem reviver referência liberada.
+- [x] AV1 1/2/3: imagens pares com recorte ímpar, nível 31 sem restrição e limites de escala das referências.
+- [x] AV1 4/7/8: keyframe oculto/intra-only em recuperação, troca completa de sequência e limite real de slots.
+- [x] AV1 5/6: reciclagem do pool de grão entre resoluções e bits OBU reservados ignorados.
+- [x] Grão: variações overlap desligado, faixa limitada e ar_coeff_lag contra libdav1d.
+- [x] Fuzz AV1: eventos passam pela validação nativa e coerência de slots/referências, inclusive desde estado vazio.
+- [ ] `scripts/vk-conformance.sh h264`, `hevc`, `av1` e `vp9`: zero diferentes; zero Xid.
+
+Resultados parciais da revisão (06/11, ainda falta a conformidade final):
+- Recuperação ampliada: oito testes de status/falta de memória injetados nos quatro codecs, sem esgotar VRAM nem enviar entropia inválida. Status ruim expôs estado H.264 obsoleto ao próximo IDR; reset lógico/nativo corrigido com vermelho→verde (`target/review-native-results-green-v2.*`). A política de Unsupported também cobre a drenagem final.
+- HEVC CRA: 84 hashes iguais em cada cenário — início no meio de GOP, busca/flush e emenda sem EOS. H.264: ocultação até SEI não-IDR conferida em pixels e PTS, 72 hashes após retomada (`target/review-regression-all-codecs-final.*`).
+- AV1 recuperação: 80 hashes após key oculto + inter perdido na mesma unidade temporal; intra-only não resiliente retoma com um hash igual. Inter perdido invalida os mapeamentos de refresh que substituiria, sem reviver imagem antiga; regressão CPU vermelho→verde (`target/review-av1-lost-refresh-*`).
+- Redimensionamento independente: H.264 quatro hashes, HEVC oito, AV1 52 e VP9 oito; todos iguais ao software, dimensões corretas e lease antigo válido. VP9 real 319×179: quatro hashes+PTS iguais com validação limpa.
+- Grão: 18 variantes, 72 hashes idênticos ao libdav1d explícito com grão; overlap 0/1, faixa limitada 0/1 e ar_coeff_lag 0/1/2/3 (`target/review-grain-18-variants.*`). Tabelas de teste próprias no formato público documentado pelo libaom: https://aomedia.googlesource.com/aom/+/refs/heads/main/aom_dsp/grain_table.c . Nenhum código externo incorporado.
+- Conformidade final já concluída para H.264 (165 iguais / 17.863 quadros / 30 software) e HEVC (143 iguais / 7.902 quadros / 45 software), zero diferentes e zero Xid. AV1/VP9 ainda em execução. Ordem VP9 repetida: 590 arquivos / 398.372 saídas iguais / duas entradas sem oráculo / zero falhas (`target/review-vp9-order-final.log`).
+- Fuzz finais dos outros parsers: H.264 623.549 mutações / 600,016 s / 197 streams / semente 0x5250564832363432; HEVC 1.212.437 / 600,000 s / 189 / 0x5250564832363531; VP9 63.678.908 / 600,000 s / 593 / 0x5250565650393031. Zero pânico nos três (`target/review-three-parser-fuzz-final.log`). Workspace atual: 161 testes regulares verdes; fmt/clippy e build release verdes.
+- Novo fuzz AV1: primeira rodada 71.129.860 mutações / 600,000 s / zero pânico ou incoerência / 277 streams, com eventos na validação nativa e metade das mutações desde vazio. Segunda rodada após o guard de refresh perdido: 48.499.011 mutações / 600,000 s / 24.249.506 desde vazio / 279 streams / zero pânico ou incoerência (`target/review-av1-native-fuzz-v2.log`), semente 0x5250564156315232.
+
+- HEVC a1/a2/a3/c2/c3: regressões vermelho→verde em `target/review-hevc-{geometry-tools,slices-parser,slices-native,long-cycle,rps-revive}-*.log`; parser: 21 testes regulares verdes; ordem repetida 186/186 arquivos e 9.511 saídas iguais (`target/review-hevc-order.log`). Limites de fatias vêm da tabela A.8 e do número de CTBs; todos os endereços são únicos nas duas fronteiras.
+- AV1 1/2/3: testes vermelho→verde; SVT real 1920×817/10 bits com grão e 319×179/8 bits sem grão, quatro hashes+PTS iguais cada; nível 31 real, 48 hashes+PTS iguais. Validação limpa e zero Xid (`target/review-av1-odd-full-v2.*`, `target/review-av1-odd8-full.*`, `target/review-av1-level31-full.*`). Escala checada em cada referência pelo parser e nas duas fronteiras nativas, também no VP9; sem overflow.
+- AV1 5/6/7/8: pool libera 98 imagens antigas sem lease em teste de redimensionamento; bits OBU reservados ignorados (forbidden bit continua recusado); sequência nova com DPB vivo recusada por identidade do snapshot validado; substituição de camada SVC libera a apresentação inferior antes de escolher slot entre 0 e 8. Todos com vermelho→verde (`target/review-av1-{grain-pool,obu,sequence,slot}-*.log`). O item 4 ganhou as provas de recuperação acima.
+- Regra comum: quatro testes GPU vermelho→verde; por codec, oito quadros repetidos com PTS atual, 48 hashes+PTS iguais após retomada e lease antigo válido. Outro vermelho→verde provou reuso do MESMO array de imagens em recuperação do mesmo tamanho nos quatro codecs, evitando duplicar a residência (`target/review-recovery-memory-{red,green}.*`). Política de Unsupported tardio: quatro reproduções vermelhas e primeira rodada verde (`target/review-opening-policy-*`); abertura continua escolhendo software para propriedades não suportadas.
+- H.264: leitura própria de recovery-point SEI, metadados por quadro e finalização explícita do access unit no backend; x264 open-GOP gerado aqui, retomada não-IDR no pacote 21 com 72 hashes iguais ao software (`target/review-h264-open-gop-{red,green-v1}.*`). Listas ativas e alvos de reordenação ausentes, inclusive lista B não vazia, e slot antigo aguardando saída têm testes CPU vermelho→verde. Repetir a conformidade antes de marcar os itens H.264.
+- VP9: contexto intra/resilient normalizado a zero após interpretar o índice sinalizado; intra-only só retoma com contexto 0 realmente reinicializado. Alinhamento e sobra do superframe ignoráveis; cor 6 preserva a interpretação padrão. Testes vermelho→verde. Reserva inicial passa a ser a dimensão física real/par; keyframe 320×180→512×288: oito hashes e dimensões iguais, lease antigo preservado (`target/review-vp9-resize-{red-v2,green-v2}.*`).
+
 ## Riscos
 
 - **Entrada corrompida na placa pode travar a GPU.** Esta RTX já precisou de reinício. Mitigações:
@@ -142,9 +175,14 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
-- Antes da 2.11, incorporar integralmente a revisão do orquestrador `target/review-2.7-2.9.md` (inclui sobra 2.3), com testes vermelho→verde e repetição de vk-conformance H.264/HEVC/AV1, zero diferentes e zero Xid. A 2.10 fecha primeiro. Capturas da 2.5 aprovadas pelo orquestrador.
+- A conformidade VP9 mede também as dimensões reais de vetores com saída de tamanho variável antes da GPU e compara com o probe da placa. Quatro vetores 320×180/240 encolhem para altura 90/120, abaixo do mínimo 128 da RTX; já eram software na prova original, por Unsupported tardio. Agora são classificados como propriedade estática do vetor completo, antes da submissão, sem nomes fixos nem relaxar a recuperação do player. Vermelho reproduzido em `target/review-conformance-vp9-extent-red.log`. Não se falsifica codedExtent por padding para contornar o mínimo normativo (Vulkan Video Coding / VkVideoBeginCodingInfoKHR VUID-07241).
+- A conformidade classifica os quatro FMO explicitamente excluídos antes da GPU, assim como os vetores HEVC sem oráculo e os VP9 corrompidos. FM1_FT_E anuncia FMO só depois de quadros comuns; o backend privado continua recusando PPS com grupos antes da submissão, e a API pública mantém ocultação após abertura, conforme a regra única. Regredir a política para permitir software tardio seria incorreto. A rodada inicial reproduziu a classificação errada (`target/review-conformance-h264-fmo-red.log`), sem Xid, e foi interrompida para corrigir o script.
+- Revisão VP9: a sintaxe 7.2.5 exige pelo menos um nome de referência com escala válida; nomes não usados podem ter outro tamanho. O parser preserva essa sintaxe e registra separadamente se TODOS os bindings seriam seguros para a GPU. Native preflight e submissão conferem cada referência real. A configuração SVC com crescimento e referências vivas no mesmo superframe exige migração de DPB não implementada; é identificada no primeiro lote, antes de qualquer comando, como propriedade estática para software. O vetor vp90-2-22-svc_1280x720_3.ivf fica nessa classificação; o parser CPU conserva sua ordem completa. Não se substitui referência nem se envia binding fora dos limites. Mudanças independentes em keyframe recriam a sessão.
+- Contratos complementares da revisão: H.264 Picture guarda recovery: Option<RecoveryPoint> e Slice guarda active_refs; Parser::end_access_unit drena o quadro completo do pacote no backend, preservando push/flush existentes. VP9 Header guarda o índice de contexto sinalizado e a elegibilidade de escala dos bindings; Parameters identifica configuração espacial que exige migração. Nenhuma dependência nova.
+- Regra única de abertura e recuperação dos quatro codecs (revisão 2.10): `Unsupported` somente na abertura, por propriedade estática do stream/placa ou falta de memória ao criar sessão/imagens; a ponte é escolhida nessa abertura. Problema por pacote (limites, referência, alinhamento, superframe, status) descarta até um ponto de retomada válido e repete o último quadro bom, sem trocar para software. Mudança legítima de tamanho em IDR/IRAP/keyframe, sem referências a preservar, recria a sessão na GPU. Imagens 4:2:0 têm extensão física par e recorte visível original. Cada regra terá teste por codec; antes da 2.11, repetir a conformidade dos quatro codecs com zero diferentes e zero Xid.
+- Antes da 2.11, incorporar integralmente a revisão do orquestrador `target/review-2.7-2.9.md` (inclui sobra 2.3), com testes vermelho→verde e repetição de vk-conformance H.264/HEVC/AV1/VP9, zero diferentes e zero Xid. A 2.10 fecha primeiro. Capturas da 2.5 aprovadas pelo orquestrador.
 - 2.10: perfil 2/10 bits foi testado também em fixture própria libvpx (48 quadros, 320×180), pois o vetor público 160×90 fica abaixo do limite mínimo da GPU. Perfil 0 e perfil 2 têm 48 hashes+PTS e 144 em busca/recusa, todos iguais. Fuzz inclui os 592 vetores e a fixture; limite do corpus elevado a 64 MiB para não excluir os dois largescaling.
-- 2.10: VP9 mantém a mesma sessão e imagem array ao mudar a resolução, para preservar referências e contextos de entropia. Reserva inicial: pelo menos 4096×2304, ou a dimensão inicial se maior, limitada às capacidades; aumento posterior além da reserva retorna Unsupported antes de qualquer comando do lote. A reserva máxima 8192² em 32 camadas de 10 bits exigiria cerca de 6 GiB, contra 3.608 MiB livres medidos; o pool VP9 usa 32 camadas, compatível com os 16 quadros enfileirados e oito referências.
+- Decisão original da 2.10 substituída pela revisão: VP9 mantinha a mesma sessão e imagem array ao mudar a resolução, para preservar referências e contextos de entropia. Reserva inicial: pelo menos 4096×2304, ou a dimensão inicial se maior, limitada às capacidades; aumento posterior além da reserva retorna Unsupported antes de qualquer comando do lote. A reserva máxima 8192² em 32 camadas de 10 bits exigiria cerca de 6 GiB, contra 3.608 MiB livres medidos; o pool VP9 usa 32 camadas, compatível com os 16 quadros enfileirados e oito referências.
 - 2.10: ordem VP9 é comparada por PTS. Em show_existing_frame, o pkt_pos do ffprobe permanece o da imagem original, embora o PTS seja o do novo pacote. Dois vetores conhecidos com entropia/contêiner corrompidos (vp90-2-15-fuzz-flicker.webm e vp91-2-04-yv444.webm) são verificados por duas rotas de software; permanecem no fuzz, mas o script roda o oráculo antes de qualquer submissão VP9 e lista software se ele rejeitar a entrada. Não enviar entropia sabidamente inválida à placa.
 - 2.9: o oráculo framemd5 usa -noautoscale. A FFmpeg, por padrão, redimensionava os quadros após a troca de resolução para a resolução inicial, produzindo quatro falsos diferentes; os dois casos FATE (40 quadros) ficaram idênticos ao desativar a escala, e a conformidade inteira é repetida. O libdav1d e o grão continuam habilitados explicitamente.
 - 2.9: empate de OrderHint no skip mode mantém o primeiro nome de referência, conforme a norma. O max_by_key de Rust mantinha o último; a prova GPU mostrou repetição de imagem mesmo com status de sucesso. Regressão CPU vermelho→verde e 48 hashes+PTS GPU idênticos após a correção; novo fuzz e corpus completo repetidos.
@@ -205,3 +243,10 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - No Hyprland isolado, o episódio e o 4K com `rpv-timing-check` verde; contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`.
 
 Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sessões. A 1.12 (medição nos monitores reais) continua pendente com o Pedro.
+
+### Revisão VP9 e regra transversal (antes da 2.11)
+- [x] Abertura: formatos/capacidades e falta de memória escolhem software; erros por pacote nunca o fazem. Teste nos quatro codecs.
+- [x] Recuperação: repetição com PTS atual até ponto válido, sem referências/contextos inventados. Teste nos quatro codecs.
+- [x] Tamanho: reserva pela necessidade real, recriação em ponto independente, lote inteiro validado antes da GPU, extensão física par. Teste nos quatro codecs.
+- [x] VP9: alinhamento e sobra de superframe ignoráveis, escala de cada referência, cor reservada 6, frame_context_idx normalizado conforme a norma.
+- [ ] Conformidade final H.264/HEVC/AV1/VP9: zero diferentes, zero Xid.

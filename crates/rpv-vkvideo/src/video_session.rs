@@ -73,6 +73,16 @@ pub(crate) struct VideoSession {
 }
 impl VideoSession {
     pub fn new(ctx: &Arc<DeviceContext>, caps: CodecCaps, extent: vk::Extent2D) -> Result<Self> {
+        #[cfg(test)]
+        if FAILED_ALLOCATION.take() {
+            return Err(vk_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        }
+        let extent = crate::resource::planar_extent(extent, caps.format)?;
+        if extent.width > caps.max_extent.width || extent.height > caps.max_extent.height {
+            return Err(Error::Unsupported(
+                "padded decode extent exceeds device capabilities".into(),
+            ));
+        }
         let commands = CommandPool::new(ctx, ctx.decode.0)?;
         let cmd = commands.allocate(1)?[0];
         let timeline = Timeline::new(ctx)?;
@@ -326,6 +336,10 @@ impl VideoSession {
             .map_err(vk_error)?;
             successful = status[0] > 0;
         }
+        #[cfg(test)]
+        {
+            successful &= !FAILED_QUERY.take();
+        }
         Ok(successful)
     }
     pub fn frame(
@@ -379,4 +393,11 @@ impl Drop for VideoSession {
             }
         }
     }
+}
+
+// Fault injection replaces only the native result, after known-good work has completed.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FAILED_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAILED_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

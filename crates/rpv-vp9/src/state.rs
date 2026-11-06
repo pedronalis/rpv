@@ -17,6 +17,7 @@ pub struct Parser {
     live: [bool; 16],
     previous: Option<Arc<Header>>,
     params: Option<Params>,
+    spatial_scalable: bool,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -28,6 +29,7 @@ impl Parser {
             live: [false; 16],
             previous: None,
             params: None,
+            spatial_scalable: false,
         })
     }
     pub fn initial_params(&self) -> Option<Params> {
@@ -36,13 +38,15 @@ impl Parser {
     pub fn push(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
         let mut candidate = self.clone();
         let mut out = Vec::new();
-        for bytes in superframes(&pkt.data)? {
-            candidate.frame(bytes, pkt.pts.or(pkt.dts).unwrap_or(0), &mut out)?;
+        let frames = superframes(&pkt.data)?;
+        let layers = frames.len() > 1;
+        for bytes in frames {
+            candidate.frame(bytes, pkt.pts.or(pkt.dts).unwrap_or(0), &mut out, layers)?;
         }
         *self = candidate;
         Ok(out)
     }
-    fn frame(&mut self, bytes: &[u8], pts: i64, out: &mut Vec<Event>) -> Result<()> {
+    fn frame(&mut self, bytes: &[u8], pts: i64, out: &mut Vec<Event>, layers: bool) -> Result<()> {
         let refs = std::array::from_fn(|i| self.refs[i].as_ref().map(|v| v.header.clone()));
         let h = header::parse(bytes, self.previous.as_deref(), &refs)?;
         if let Some(idx) = h.show_existing {
@@ -56,7 +60,15 @@ impl Parser {
             self.refs.fill(None);
             self.free(out);
         }
+        self.spatial_scalable |= layers
+            && h.data.frame_type != 0
+            && h.data.flags.intra_only() == 0
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|old| h.width > old.width || h.height > old.height);
         let params = Arc::new(Parameters {
+            spatial_scalable: self.spatial_scalable,
             profile: h.data.profile as u8,
             depth: h.color.BitDepth,
             width: h.width,
@@ -165,5 +177,6 @@ impl Parser {
         self.live.fill(false);
         self.previous = None;
         self.params = None;
+        self.spatial_scalable = false;
     }
 }

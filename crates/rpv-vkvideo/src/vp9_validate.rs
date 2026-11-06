@@ -6,12 +6,14 @@ fn invalid() -> Error {
     Error::Invalid("VP9 native headers, tile bounds or live reference mapping".into())
 }
 pub(crate) fn parameters(p: &Params) -> Result<()> {
-    if !matches!((p.profile, p.depth), (0, 8) | (2, 10))
+    if p.spatial_scalable
+        || !matches!((p.profile, p.depth), (0, 8) | (2, 10))
         || p.color.subsampling_x != 1
         || p.color.subsampling_y != 1
     {
         return Err(Error::Unsupported(
-            "VP9 native output requires profiles 0/2, 8/10-bit 4:2:0".into(),
+            "VP9 native output requires profiles 0/2, 8/10-bit 4:2:0 without spatial DPB migration"
+                .into(),
         ));
     }
     if p.width == 0
@@ -19,7 +21,6 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
         || p.width > 65536
         || p.height > 65536
         || p.color.BitDepth != p.depth
-        || p.color.color_space == 6
         || p.color.color_space == 7
     {
         return Err(invalid());
@@ -37,6 +38,7 @@ pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Para
         || p.bitstream.is_empty()
         || p.bitstream.len() > limits.bytes
         || p.references.len() > limits.refs as usize
+        || !h.reference_scale_valid
         || h.show_existing.is_some()
         || d.profile != params.profile as u32
         || h.color.BitDepth != params.depth
@@ -129,6 +131,39 @@ pub(crate) fn picture(p: &Picture, limits: &Limits, live: &[bool], params: &Para
 mod tests {
     use super::*;
     use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    fn spatial_scalability_requiring_dpb_migration_is_an_opening_property() {
+        let mut color = rpv_vp9::data::color();
+        color.BitDepth = 8;
+        color.subsampling_x = 1;
+        color.subsampling_y = 1;
+        let p = std::sync::Arc::new(rpv_vp9::Parameters {
+            spatial_scalable: true,
+            profile: 0,
+            depth: 8,
+            width: 320,
+            height: 180,
+            color,
+        });
+        assert!(matches!(parameters(&p), Err(Error::Unsupported(_))));
+    }
+    #[test]
+    fn reserved_color_space_six_keeps_the_default_color_mapping() {
+        let mut color = rpv_vp9::data::color();
+        color.BitDepth = 8;
+        color.subsampling_x = 1;
+        color.subsampling_y = 1;
+        color.color_space = 6;
+        let p = std::sync::Arc::new(rpv_vp9::Parameters {
+            spatial_scalable: false,
+            profile: 0,
+            depth: 8,
+            width: 320,
+            height: 180,
+            color,
+        });
+        assert!(parameters(&p).is_ok());
+    }
     #[test]
     fn native_preflight_rejects_bad_tiles_slots_and_reference_names() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

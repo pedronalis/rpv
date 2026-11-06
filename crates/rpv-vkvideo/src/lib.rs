@@ -500,12 +500,30 @@ impl Drop for DeviceContext {
 }
 
 fn vk_error(error: vk::Result) -> Error {
-    Error::Invalid(format!("Vulkan: {error:?}"))
+    match error {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+            Error::Unsupported(format!("Vulkan allocation: {error:?}"))
+        }
+        _ => Error::Invalid(format!("Vulkan: {error:?}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn allocation_exhaustion_allows_opening_the_software_bridge() {
+        for error in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        ] {
+            assert!(matches!(vk_error(error), Error::Unsupported(_)));
+        }
+        assert!(matches!(
+            vk_error(vk::Result::ERROR_DEVICE_LOST),
+            Error::Invalid(_)
+        ));
+    }
     #[test]
     fn output_requires_both_capability_and_matching_format() {
         let coincide = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
@@ -560,3 +578,9 @@ mod vp9_validate;
 mod vp9_session;
 
 mod vp9_decoder;
+
+#[cfg(test)]
+mod av1_fuzz;
+
+#[cfg(test)]
+mod recovery_policy_tests;

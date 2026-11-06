@@ -160,3 +160,37 @@ fn a_rejected_late_superframe_member_cannot_change_live_reference_state() {
         packets.iter().map(|p| p.pts.unwrap()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn superframe_padding_before_the_index_is_ignored() {
+    let bytes = [0x82, 0x12, 0x34, 0, 0, 0xc0, 3, 0xc0];
+    assert_eq!(rpv_vp9::superframes(&bytes).unwrap(), vec![&bytes[..3]]);
+}
+
+#[test]
+fn spatial_scalability_is_identified_before_the_first_temporal_unit_reaches_a_device() {
+    use rpv_core::{Demuxer, StreamKind};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/conformance/vp9/libvpx/vp90-2-22-svc_1280x720_3.ivf");
+    let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+    let info = d
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut parser = rpv_vp9::Parser::new(&info).unwrap();
+    while let Some(p) = d.read_packet().unwrap() {
+        if p.stream != info.index {
+            continue;
+        }
+        let events = parser.push(&p).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,rpv_vp9::Event::Params(p) if p.spatial_scalable))
+        );
+        return;
+    }
+    panic!("no packet");
+}

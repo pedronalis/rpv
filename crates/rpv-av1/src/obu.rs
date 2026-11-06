@@ -37,16 +37,13 @@ pub fn parse(data: &[u8]) -> Result<Vec<Obu<'_>>> {
         let start = at;
         let h = data[at];
         at += 1;
-        if h & 0x81 != 0 {
+        if h & 0x80 != 0 {
             return Err(invalid());
         }
         let (mut temporal, mut spatial) = (0, 0);
         if h & 4 != 0 {
             let e = *data.get(at).ok_or_else(invalid)?;
             at += 1;
-            if e & 7 != 0 {
-                return Err(invalid());
-            }
             temporal = e >> 5;
             spatial = (e >> 3) & 3;
         }

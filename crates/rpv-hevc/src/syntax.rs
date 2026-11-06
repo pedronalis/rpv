@@ -214,6 +214,12 @@ pub fn sps(nal: &[u8]) -> Result<Sps> {
         data.flags.sps_sub_layer_ordering_info_present_flag() != 0,
     )?;
     data.log2_min_luma_coding_block_size_minus3 = bounded(&mut r, 3)? as u8;
+    let min_cb = 1u32 << (data.log2_min_luma_coding_block_size_minus3 + 3);
+    if !coded_width.is_multiple_of(min_cb) || !coded_height.is_multiple_of(min_cb) {
+        return Err(invalid(
+            "HEVC coded dimensions must be multiples of MinCbSizeY",
+        ));
+    }
     data.log2_diff_max_min_luma_coding_block_size = bounded(
         &mut r,
         3 - data.log2_min_luma_coding_block_size_minus3 as u32,

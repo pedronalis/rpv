@@ -36,7 +36,9 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
         })
         .cloned()
         .ok_or_else(|| Error::Unsupported("AV1 profile or depth unavailable".into()))?;
-    crate::validate::level(p.ops[0].level as u32, c.max_level)?;
+    if p.ops[0].level != 31 {
+        crate::validate::level(p.ops[0].level as u32, c.max_level)?;
+    }
     if p.width < c.min_extent.width
         || p.height < c.min_extent.height
         || p.width > c.max_extent.width
@@ -86,8 +88,14 @@ impl Session {
         Ok(s)
     }
     pub fn set_params(&mut self, params: Params) -> Result<()> {
+        av1_validate::sequence_change(
+            &self.params,
+            &params,
+            self.slots.iter().any(Option::is_some),
+        )?;
         let caps = capabilities(&self.ctx, &params)?;
-        if extent(&params) != extent(&self.params)
+        if !Arc::ptr_eq(&params, &self.params)
+            || extent(&params) != extent(&self.params)
             || caps.profile != self.caps.profile
             || caps.bit_depth != self.caps.bit_depth
         {
@@ -125,6 +133,16 @@ impl Session {
         Ok(())
     }
     pub fn picture(&mut self, p: &Picture) -> Result<bool> {
+        crate::validate::reference_sizes(
+            p.header.width,
+            p.header.height,
+            p.references.iter().map(|(slot, _)| *slot),
+            &self
+                .slots
+                .iter()
+                .map(|f| f.as_ref().map(|f| (f.width, f.height)))
+                .collect::<Vec<_>>(),
+        )?;
         av1_validate::picture(
             p,
             &Limits {

@@ -118,10 +118,10 @@ fn av1_seek_and_rejected_packet_preserve_output_and_old_leases() {
         if round == 2 {
             let mut invalid = packets[0].clone();
             invalid.data.truncate(1);
-            assert!(matches!(
-                gpu.send(&invalid),
-                Err(rpv_core::Error::Invalid(_))
-            ));
+            gpu.send(&invalid).unwrap();
+            let concealed = gpu.receive().unwrap().expect("repeat the last good image");
+            assert_eq!(concealed.pts, invalid.pts.or(invalid.dts).unwrap());
+            assert_eq!(hash(concealed.download()), want.last().unwrap().1);
             assert!(gpu.receive().unwrap().is_none());
         }
         let mut got = Vec::new();

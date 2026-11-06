@@ -28,6 +28,9 @@ pub struct Parser {
     live: [bool; 16],
     pending: Option<Pending>,
     presentation: Option<(u8, u8, i64)>,
+    recovering: bool,
+    discarded: bool,
+    skipping_frame: bool,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -42,6 +45,9 @@ impl Parser {
             live: [false; 16],
             pending: None,
             presentation: None,
+            recovering: false,
+            discarded: false,
+            skipping_frame: false,
         };
         let extra = &info.extradata;
         let bytes = if extra.first() == Some(&0x81) {
@@ -69,6 +75,13 @@ impl Parser {
         }
         Ok(())
     }
+    pub fn start_recovery(&mut self) {
+        self.reset();
+        self.recovering = true;
+    }
+    pub fn discarded_frames(&self) -> bool {
+        self.discarded
+    }
     pub fn initial_params(&self) -> Option<Params> {
         self.seq.clone()
     }
@@ -82,6 +95,7 @@ impl Parser {
         Ok(events)
     }
     fn push_inner(&mut self, packet: &Packet) -> Result<Vec<Event>> {
+        self.discarded = false;
         let mut out = Vec::new();
         for o in obu::parse(&packet.data)? {
             if !matches!(o.kind, 1 | 2)
@@ -108,8 +122,32 @@ impl Parser {
                         .seq
                         .clone()
                         .ok_or_else(|| invalid("AV1 frame before sequence"))?;
-                    let h =
-                        header::parse(o.payload, &params, &mut self.refs, o.temporal, o.spatial)?;
+                    self.skipping_frame = false;
+                    let h = if self.recovering {
+                        match header::parse_recovering(
+                            o.payload,
+                            &params,
+                            &mut self.refs,
+                            o.temporal,
+                            o.spatial,
+                        )? {
+                            (Some(h), _) => h,
+                            (None, refresh) => {
+                                // A lost picture invalidates every mapping it would refresh.
+                                for (i, v) in self.refs.iter_mut().enumerate() {
+                                    if refresh & (1 << i) != 0 {
+                                        *v = None;
+                                    }
+                                }
+                                self.free_unused(&mut out);
+                                self.discarded = true;
+                                self.skipping_frame = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        header::parse(o.payload, &params, &mut self.refs, o.temporal, o.spatial)?
+                    };
                     if let Some(idx) = h.show_existing {
                         self.existing(idx, &h, packet.pts.or(packet.dts).unwrap_or(0), &mut out)?;
                         if o.kind == 3 {
@@ -141,6 +179,9 @@ impl Parser {
                     }
                 }
                 4 => {
+                    if self.skipping_frame {
+                        continue;
+                    }
                     let pending = self
                         .pending
                         .as_mut()
@@ -153,6 +194,9 @@ impl Parser {
                     self.tiles(o.payload, offset, None, &mut out)?;
                 }
                 7 => {
+                    if self.skipping_frame {
+                        continue;
+                    }
                     let pending = self
                         .pending
                         .as_ref()
@@ -171,6 +215,14 @@ impl Parser {
         }
         if self.pending.is_none() {
             self.output_presentation(&mut out);
+        }
+        if !self.discarded
+            && self
+                .refs
+                .iter()
+                .all(|r| r.as_ref().is_some_and(|r| r.valid))
+        {
+            self.recovering = false;
         }
         Ok(out)
     }
@@ -293,9 +345,18 @@ impl Parser {
                 ));
             }
         }
+        if h.show
+            && self
+                .presentation
+                .is_some_and(|(spatial, _, _)| h.spatial >= spatial)
+        {
+            self.presentation = None;
+            self.free_unused(out);
+        }
         let slot = self
             .live
             .iter()
+            .take(9)
             .position(|&v| !v)
             .ok_or_else(|| invalid("AV1 physical DPB full"))? as u8;
         if !self
@@ -383,6 +444,9 @@ impl Parser {
         out
     }
     pub fn reset(&mut self) {
+        self.recovering = false;
+        self.discarded = false;
+        self.skipping_frame = false;
         self.pending = None;
         self.presentation = None;
         self.refs = std::array::from_fn(|_| None);
@@ -416,4 +480,84 @@ fn bit(bytes: &[u8], index: usize) -> Option<bool> {
     bytes
         .get(index / 8)
         .map(|v| v & (1 << (7 - index % 8)) != 0)
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    fn replacing_a_lower_spatial_output_does_not_require_a_tenth_dpb_slot() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/av1.mkv");
+        let mut d = rpv_bridge::BridgeDemuxer::open(&root).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = Parser::new(&info).unwrap();
+        let params = parser.initial_params().unwrap();
+        let mut first = None;
+        while let Some(pkt) = d.read_packet().unwrap() {
+            if pkt.stream != info.index {
+                continue;
+            }
+            for e in parser.push(&pkt).unwrap() {
+                if let Event::Decode(p) = e {
+                    first = Some(p);
+                    break;
+                }
+            }
+            if first.is_some() {
+                break;
+            }
+        }
+        let first = first.unwrap();
+        parser.reset();
+        parser.refs = std::array::from_fn(|i| {
+            Some(Reference {
+                slot: i as u8,
+                header: first.header.clone(),
+                valid: true,
+            })
+        });
+        parser.live[..9].fill(true);
+        parser.presentation = Some((0, 8, 0));
+        let mut h = (*first.header).clone();
+        h.data.frame_type = 1;
+        h.data.refresh_frame_flags = 0;
+        h.refs = [0, 1, 2, 3, 4, 5, 6];
+        h.show = true;
+        h.spatial = 1;
+        parser.pending = Some(Pending {
+            header: Arc::new(h),
+            params,
+            bytes: first.bitstream,
+            offsets: first.offsets,
+            sizes: first.sizes,
+            next: 1,
+            pts: 1,
+            header_payload: Vec::new(),
+        });
+        let mut events = Vec::new();
+        parser.finish_picture(&mut events).unwrap();
+        let slot = events
+            .iter()
+            .find_map(|e| {
+                if let Event::Decode(p) = e {
+                    Some(p.slot)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(slot < 9, "requested physical slot {slot}");
+        parser.output_presentation(&mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,Event::Output{slot:s,pts:1} if *s==slot))
+        );
+    }
 }

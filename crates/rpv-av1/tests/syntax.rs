@@ -12,12 +12,7 @@ fn obu_lengths_extensions_and_payloads_preserve_original_bytes() {
         (obus[2].kind, obus[2].offset, obus[2].header_size),
         (1, 6, 2)
     );
-    for bad in [
-        &[0x92, 0][..],
-        &[0x0a, 0x80][..],
-        &[0x0a, 2, 0][..],
-        &[0x2e, 0x49, 0][..],
-    ] {
+    for bad in [&[0x92, 0][..], &[0x0a, 0x80][..], &[0x0a, 2, 0][..]] {
         assert!(rpv_av1::obu::parse(bad).is_err(), "{bad:?}");
     }
 }
@@ -200,4 +195,20 @@ fn skip_mode_selects_the_first_reference_name_when_order_hints_tie() {
         }
     }
     panic!("fixture lacks bidirectional frame 8");
+}
+
+#[test]
+fn obu_reserved_bits_are_ignored_but_the_forbidden_bit_is_rejected() {
+    for header in [0x7a, 0x7b] {
+        for extension in 0..8 {
+            let bytes = [header | 4, 0x48 | extension, 1, 0xff];
+            let o = rpv_av1::obu::parse(&bytes).unwrap();
+            assert_eq!(
+                (o[0].kind, o[0].temporal, o[0].spatial, o[0].payload),
+                (15, 2, 1, &[0xff][..])
+            );
+            let bytes = [header | 0x80, 1, 0xff];
+            assert!(rpv_av1::obu::parse(&bytes).is_err());
+        }
+    }
 }

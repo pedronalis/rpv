@@ -557,6 +557,7 @@ mod tests {
             adaptive: false,
             mmco: Vec::new(),
             modifications: [Vec::new(), Vec::new()],
+            active_refs: [1; 2],
         };
         let mut p = Poc::default();
         assert_eq!(p.compute(&sps, &s).unwrap(), [0, 0]);
@@ -604,6 +605,7 @@ mod tests {
             adaptive: false,
             mmco: Vec::new(),
             modifications: [Vec::new(), Vec::new()],
+            active_refs: [1; 2],
         };
         let mut p = Poc::default();
         assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 1]);
@@ -691,6 +693,7 @@ pub struct Slice {
     pub adaptive: bool,
     pub mmco: Vec<(u32, u32, u32)>,
     pub modifications: [Vec<(u32, u32)>; 2],
+    pub active_refs: [u8; 2],
 }
 pub fn slice_pps_id(nal: &[u8]) -> Result<u8> {
     if nal.is_empty() {
@@ -745,6 +748,7 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         adaptive: false,
         mmco: Vec::new(),
         modifications: [Vec::new(), Vec::new()],
+        active_refs: [1; 2],
     };
     if sps.poc_type == 0 {
         s.poc_lsb = r.u(sps.log2_poc as u32)?;
@@ -771,6 +775,7 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
             refs[1] = ue(&mut r, 31)? as u8 + 1;
         }
     }
+    s.active_refs = refs;
     for list in 0..if kind == 1 {
         2
     } else if kind != 2 && kind != 4 {

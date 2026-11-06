@@ -124,10 +124,10 @@ fn vp9_seek_and_rejected_packet_preserve_output_and_old_leases() {
         if round == 2 {
             let mut invalid = packets[0].clone();
             invalid.data.truncate(1);
-            assert!(matches!(
-                gpu.send(&invalid),
-                Err(rpv_core::Error::Invalid(_))
-            ));
+            gpu.send(&invalid).unwrap();
+            let concealed = gpu.receive().unwrap().expect("repeat the last good image");
+            assert_eq!(concealed.pts, invalid.pts.or(invalid.dts).unwrap());
+            assert_eq!(hash(concealed.download()), want.last().unwrap().1);
             assert!(gpu.receive().unwrap().is_none());
         }
         let mut got = Vec::new();
@@ -149,4 +149,81 @@ fn vp9_seek_and_rejected_packet_preserve_output_and_old_leases() {
     drop(gpu);
     assert_eq!(hash(held.unwrap().download()), want[0].1);
     println!("144 VP9 hashes and timestamps equal across seek and CPU rejection; old lease valid");
+}
+
+#[test]
+#[ignore = "known-good VP9 keyframe grows the session; monitor Xid"]
+fn vp9_larger_keyframe_recreates_the_session_instead_of_using_software() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut d = rpv_bridge::BridgeDemuxer::open(&root.join("test-data/mp4-vp9.mp4")).unwrap();
+    let info = d
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut gpu = VkDecoder::new(&ctx, &info).unwrap();
+    let mut cpu = BridgeVideoDecoder::new(&info).unwrap();
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    let mut held = None;
+    let mut n = 0;
+    while let Some(pkt) = d.read_packet().unwrap() {
+        if pkt.stream != info.index {
+            continue;
+        }
+        gpu.send(&pkt).unwrap();
+        cpu.send(&pkt).unwrap();
+        while let Some(f) = gpu.receive().unwrap() {
+            if held.is_none() {
+                held = Some(f.clone());
+            }
+            got.push((f.width, f.height, hash(f.download())));
+        }
+        while let Some(f) = cpu.receive().unwrap() {
+            want.push((f.width, f.height, hash(f)));
+        }
+        n += 1;
+        if n == 4 {
+            break;
+        }
+    }
+    cpu.finish().unwrap();
+    while let Some(f) = cpu.receive().unwrap() {
+        want.push((f.width, f.height, hash(f)));
+    }
+    let mut d =
+        rpv_bridge::BridgeDemuxer::open(&root.join("target/review-vp9-resize.mkv")).unwrap();
+    let info = d
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut cpu = BridgeVideoDecoder::new(&info).unwrap();
+    while let Some(pkt) = d.read_packet().unwrap() {
+        if pkt.stream != info.index {
+            continue;
+        }
+        gpu.send(&pkt).unwrap();
+        cpu.send(&pkt).unwrap();
+        while let Some(f) = gpu.receive().unwrap() {
+            got.push((f.width, f.height, hash(f.download())));
+        }
+        while let Some(f) = cpu.receive().unwrap() {
+            want.push((f.width, f.height, hash(f)));
+        }
+    }
+    gpu.finish().unwrap();
+    cpu.finish().unwrap();
+    while let Some(f) = gpu.receive().unwrap() {
+        got.push((f.width, f.height, hash(f.download())));
+    }
+    while let Some(f) = cpu.receive().unwrap() {
+        want.push((f.width, f.height, hash(f)));
+    }
+    assert_eq!(got, want);
+    assert_eq!(got.len(), 8);
+    assert_eq!(hash(held.unwrap().download()), got[0].2);
+    println!("VP9 320x180 to 512x288: 8 hashes and dimensions equal, old lease valid");
 }

@@ -208,7 +208,7 @@ pub(crate) fn grain(
     s: &Sequence,
     h: &mut Header,
     refs: &[Option<Reference>; 8],
-) -> Result<()> {
+) -> crate::header::HeaderResult<()> {
     h.grain = crate::data::grain();
     if s.data.flags.film_grain_params_present() == 0 || (!h.show && !h.showable) {
         return Ok(());
@@ -225,7 +225,7 @@ pub(crate) fn grain(
         let source = refs[idx]
             .as_ref()
             .filter(|v| v.valid)
-            .ok_or_else(|| invalid("AV1 grain reference absent"))?;
+            .ok_or(crate::header::HeaderError::MissingReference)?;
         h.grain = source.header.grain;
         h.grain.grain_seed = seed;
         h.grain.film_grain_params_ref_idx = idx as u8;
@@ -237,13 +237,15 @@ pub(crate) fn grain(
     g.flags.set_update_grain(1);
     g.num_y_points = r.u(4)? as u8;
     if g.num_y_points > 14 {
-        return Err(invalid("AV1 luma grain point overflow"));
+        return Err(crate::header::invalid("AV1 luma grain point overflow"));
     }
     for i in 0..g.num_y_points as usize {
         g.point_y_value[i] = r.u(8)? as u8;
         g.point_y_scaling[i] = r.u(8)? as u8;
         if i > 0 && g.point_y_value[i] <= g.point_y_value[i - 1] {
-            return Err(invalid("AV1 luma grain points are not increasing"));
+            return Err(crate::header::invalid(
+                "AV1 luma grain points are not increasing",
+            ));
         }
     }
     let mono = s.color.flags.mono_chrome() != 0;
@@ -255,24 +257,28 @@ pub(crate) fn grain(
     {
         g.num_cb_points = r.u(4)? as u8;
         if g.num_cb_points > 10 {
-            return Err(invalid("AV1 chroma grain point overflow"));
+            return Err(crate::header::invalid("AV1 chroma grain point overflow"));
         }
         for i in 0..g.num_cb_points as usize {
             g.point_cb_value[i] = r.u(8)? as u8;
             g.point_cb_scaling[i] = r.u(8)? as u8;
             if i > 0 && g.point_cb_value[i] <= g.point_cb_value[i - 1] {
-                return Err(invalid("AV1 chroma grain points are not increasing"));
+                return Err(crate::header::invalid(
+                    "AV1 chroma grain points are not increasing",
+                ));
             }
         }
         g.num_cr_points = r.u(4)? as u8;
         if g.num_cr_points > 10 {
-            return Err(invalid("AV1 chroma grain point overflow"));
+            return Err(crate::header::invalid("AV1 chroma grain point overflow"));
         }
         for i in 0..g.num_cr_points as usize {
             g.point_cr_value[i] = r.u(8)? as u8;
             g.point_cr_scaling[i] = r.u(8)? as u8;
             if i > 0 && g.point_cr_value[i] <= g.point_cr_value[i - 1] {
-                return Err(invalid("AV1 chroma grain points are not increasing"));
+                return Err(crate::header::invalid(
+                    "AV1 chroma grain points are not increasing",
+                ));
             }
         }
     }
@@ -409,4 +415,39 @@ pub(crate) fn motion(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    fn inherited_grain_without_its_reference_is_recoverable_reference_loss() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/av1.mkv");
+        let d = rpv_bridge::BridgeDemuxer::open(&root).unwrap();
+        let mut seq = rpv_av1_sequence(
+            d.streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Video)
+                .unwrap(),
+        );
+        seq.data.flags.set_film_grain_params_present(1);
+        let mut h = Header {
+            show: true,
+            ..Default::default()
+        };
+        h.data.frame_type = 1;
+        assert!(matches!(
+            grain(
+                &mut BitReader::new(&[0x80, 0, 0]),
+                &seq,
+                &mut h,
+                &std::array::from_fn(|_| None)
+            ),
+            Err(crate::header::HeaderError::MissingReference)
+        ));
+    }
+    fn rpv_av1_sequence(info: &rpv_core::StreamInfo) -> Sequence {
+        (*crate::Parser::new(info).unwrap().initial_params().unwrap()).clone()
+    }
 }

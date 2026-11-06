@@ -42,7 +42,11 @@ impl HevcDecoder {
             output: VecDeque::new(),
             previous: None,
             live: [false; 16],
-            recovery: Default::default(),
+            recovery: {
+                let mut r = crate::recovery::Recovery::default();
+                r.status(false);
+                r
+            },
             length_size: if info.extradata.first() == Some(&1) {
                 (info.extradata[21] & 3) as usize + 1
             } else {
@@ -104,7 +108,9 @@ impl HevcDecoder {
             }
         }
         if reset {
-            self.session = None;
+            if let Some(session) = &mut self.session {
+                session.reset();
+            }
             self.live.fill(false);
         }
         for e in events {
@@ -164,28 +170,70 @@ impl HevcDecoder {
         self.recovery.status(false);
         self.parser.reset();
         self.live.fill(false);
-        self.session = None;
+        if let Some(session) = &mut self.session {
+            session.reset();
+        }
+    }
+    fn conceal_packet(&mut self, pkt: &Packet) {
+        if let Some(mut f) = self.previous.clone() {
+            f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+            self.output.push_back(f);
+        }
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
-        let reset = self.recovery.concealing()
-            && rpv_hevc::nal_units(&pkt.data, self.length_size)?
-                .iter()
-                .any(|nal| {
-                    nal.len() >= 2
-                        && nal[0] & 0x81 == 0
-                        && nal[1] >> 3 == 0
-                        && matches!(nal[0] >> 1 & 63, 16..=21)
-                });
+        if pkt.data.len() > MAX_BITSTREAM {
+            self.reject_batch();
+            return Err(Error::Invalid("HEVC packet exceeds bitstream limit".into()));
+        }
+        let nals = match rpv_hevc::nal_units(&pkt.data, self.length_size) {
+            Ok(v) => v,
+            Err(e) => {
+                self.reject_batch();
+                return Err(e);
+            }
+        };
+        let irap = nals.iter().any(|nal| {
+            nal.len() >= 2
+                && nal[0] & 0x81 == 0
+                && nal[1] >> 3 == 0
+                && matches!(nal[0] >> 1 & 63, 16..=21)
+        });
+        let vcl = nals
+            .iter()
+            .any(|nal| nal.len() >= 2 && nal[0] >> 1 & 63 <= 31);
+        if self.recovery.concealing() && !irap {
+            // Keep in-band parameter sets, but no dependent picture reaches native validation.
+            let mut candidate = self.parser.clone();
+            if candidate.push(pkt).is_ok() {
+                self.parser = candidate;
+            } else {
+                self.parser.reset();
+            }
+            if vcl {
+                self.conceal_packet(pkt);
+            }
+            return Ok(());
+        }
+        let reset = self.recovery.concealing() && irap;
         let mut candidate = self.parser.clone();
         if reset {
             candidate.reset();
         }
-        let result = candidate
-            .push(pkt)
-            .and_then(|events| self.events(events, reset));
+        let mut absent = false;
+        let result = candidate.push(pkt).and_then(|events| {
+            absent = events
+                .iter()
+                .any(|e| matches!(e,Event::Decode(p) if p.incomplete_refs || p.missing));
+            self.events(events, reset)
+        });
         match result {
             Ok(()) => {
                 self.parser = candidate;
+                Ok(())
+            }
+            Err(Error::Invalid(_)) if absent => {
+                self.reject_batch();
+                self.conceal_packet(pkt);
                 Ok(())
             }
             Err(e) => {
@@ -194,11 +242,27 @@ impl HevcDecoder {
             }
         }
     }
+    pub(crate) fn submitted(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(Option::is_some))
+    }
+    pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
+        self.reject_batch();
+        if let Some(mut f) = self.previous.clone() {
+            f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+            self.output.push_back(f);
+        }
+    }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
         Ok(self.output.pop_front())
     }
     /// Drains delayed pictures at end of stream; flush is reserved for seek/reset.
     pub fn finish(&mut self) -> Result<()> {
+        if self.recovery.concealing() {
+            self.parser.reset();
+            return Ok(());
+        }
         let mut candidate = self.parser.clone();
         let events = candidate.flush();
         match self.events(events, false) {
@@ -217,6 +281,7 @@ impl HevcDecoder {
         self.previous = None;
         self.live.fill(false);
         self.recovery = Default::default();
+        self.recovery.status(false);
         self.parser.reset();
         if let Some(s) = &mut self.session {
             s.reset();

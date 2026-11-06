@@ -41,13 +41,11 @@ pub fn superframes(bytes: &[u8]) -> Result<Vec<&[u8]>> {
         out.push(&bytes[at..next]);
         at = next;
     }
-    if at != end {
-        return Err(invalid("VP9 superframe has unclaimed bytes"));
-    }
     Ok(out)
 }
 #[derive(Clone, Debug)]
 pub struct Parameters {
+    pub spatial_scalable: bool,
     pub profile: u8,
     pub depth: u8,
     pub width: u32,

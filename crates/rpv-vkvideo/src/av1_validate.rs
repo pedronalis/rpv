@@ -19,9 +19,15 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
         || p.height != u32::from(p.data.max_frame_height_minus_1) + 1
         || p.data.seq_profile != p.profile as u32
         || p.ops.is_empty()
-        || p.ops[0].level > 23
+        || p.ops[0].level > 23 && p.ops[0].level != 31
         || p.order_bits > 8
     {
+        return Err(invalid());
+    }
+    Ok(())
+}
+pub(crate) fn sequence_change(old: &Params, new: &Params, live: bool) -> Result<()> {
+    if live && !std::sync::Arc::ptr_eq(old, new) {
         return Err(invalid());
     }
     Ok(())
@@ -124,9 +130,62 @@ mod tests {
     use super::*;
     use rpv_core::{Demuxer, StreamKind};
     #[test]
+    fn live_dpb_rejects_any_new_sequence_including_order_hint_and_superblock_changes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/av1.mkv");
+        let d = rpv_mkv::MkvDemuxer::open(&root).unwrap();
+        let base = rpv_av1::Parser::new(
+            d.streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Video)
+                .unwrap(),
+        )
+        .unwrap()
+        .initial_params()
+        .unwrap();
+        assert!(sequence_change(&base, &base, true).is_ok());
+        let mut changed = base.clone();
+        std::sync::Arc::make_mut(&mut changed).order_bits ^= 1;
+        assert!(sequence_change(&base, &changed, true).is_err());
+        assert!(sequence_change(&base, &changed, false).is_ok());
+        let mut changed = base.clone();
+        let s = std::sync::Arc::make_mut(&mut changed);
+        s.data
+            .flags
+            .set_use_128x128_superblock(1 - s.data.flags.use_128x128_superblock());
+        assert!(sequence_change(&base, &changed, true).is_err());
+    }
+    #[test]
+    fn unrestricted_level_31_is_not_a_malformed_sequence() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let d = rpv_mkv::MkvDemuxer::open(&root.join("test-data/av1.mkv")).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap();
+        let mut p = rpv_av1::Parser::new(info)
+            .unwrap()
+            .initial_params()
+            .unwrap();
+        std::sync::Arc::make_mut(&mut p).ops[0].level = 31;
+        assert!(
+            parameters(&p).is_ok(),
+            "level 31 means unconstrained, not invalid"
+        );
+        for reserved in 24..31 {
+            std::sync::Arc::make_mut(&mut p).ops[0].level = reserved;
+            assert!(parameters(&p).is_err());
+        }
+    }
+    #[test]
     fn native_preflight_accepts_fixture_and_rejects_tiles_slots_and_reference_corruption() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut d = rpv_mkv::MkvDemuxer::open(&root.join("test-data/av1.mkv")).unwrap();
+        let generated = std::env::var_os("RPV_AV1_PREFLIGHT_INPUT");
+        let path = generated
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("test-data/av1.mkv"));
+        let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
         let info = d
             .streams()
             .iter()
@@ -177,7 +236,7 @@ mod tests {
                 }
             }
         }
-        assert!(pictures >= 48);
+        assert!(pictures >= if generated.is_some() { 1 } else { 48 });
     }
 }
 

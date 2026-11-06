@@ -51,20 +51,25 @@ impl Av1Decoder {
     // Validate the whole event batch before any command from this packet reaches the queue.
     fn events(&mut self, events: Vec<Event>, reset: bool) -> Result<()> {
         let mut live = if reset { [false; 16] } else { self.live };
+        let mut dimensions: [Option<(u32, u32)>; 16] = if reset {
+            [None; 16]
+        } else {
+            std::array::from_fn(|i| {
+                self.session.as_ref().and_then(|s| {
+                    s.slots
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .map(|f| (f.width, f.height))
+                })
+            })
+        };
         let mut caps = self.session.as_ref().map(|s| s.caps.clone());
         let mut params = self.session.as_ref().map(|s| s.params.clone());
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    if params.as_ref().is_some_and(|old| {
-                        session::extent(old) != session::extent(p)
-                            || old.profile != p.profile
-                            || old.depth != p.depth
-                    }) && live.iter().any(|&v| v)
-                    {
-                        return Err(Error::Invalid(
-                            "AV1 coded format changed with live DPB slots".into(),
-                        ));
+                    if let Some(old) = &params {
+                        validate::sequence_change(old, p, live.iter().any(|&v| v))?;
                     }
                     caps = Some(session::capabilities(&self.ctx, p)?);
                     params = Some(p.clone());
@@ -83,6 +88,12 @@ impl Av1Decoder {
                             &p.header.grain,
                         )?;
                     }
+                    crate::validate::reference_sizes(
+                        p.header.width,
+                        p.header.height,
+                        p.references.iter().map(|(slot, _)| *slot),
+                        &dimensions,
+                    )?;
                     validate::picture(
                         p,
                         &Limits {
@@ -95,6 +106,7 @@ impl Av1Decoder {
                             .as_ref()
                             .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
                     )?;
+                    dimensions[p.slot as usize] = Some((p.header.upscaled, p.header.height));
                     live[p.slot as usize] = true;
                 }
                 Event::Output { slot, .. } => {
@@ -107,11 +119,14 @@ impl Av1Decoder {
                         .get_mut(*slot as usize)
                         .ok_or_else(|| Error::Invalid("free outside DPB".into()))?;
                     *l = false;
+                    dimensions[*slot as usize] = None;
                 }
             }
         }
         if reset {
-            self.session = None;
+            if let Some(session) = &mut self.session {
+                session.reset();
+            }
             self.live.fill(false);
         }
         for e in events {
@@ -181,29 +196,57 @@ impl Av1Decoder {
     }
     fn reject_batch(&mut self) {
         self.recovery.status(false);
-        self.parser.reset();
+        self.parser.start_recovery();
         self.headers.fill(None);
         self.live.fill(false);
-        self.session = None;
+        if let Some(session) = &mut self.session {
+            session.reset();
+        }
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
         let reset = self.recovery.concealing() && packet_starts_random_access(&self.parser, pkt);
         let mut candidate = self.parser.clone();
         if reset {
-            candidate.reset();
+            candidate.start_recovery();
         }
-        let result = candidate
-            .push(pkt)
-            .and_then(|events| self.events(events, reset));
+        let mut discarded = false;
+        let mut output = false;
+        let result = candidate.push(pkt).and_then(|events| {
+            discarded = candidate.discarded_frames();
+            output = events.iter().any(|e| matches!(e, Event::Output { .. }));
+            self.events(events, reset)
+        });
         match result {
             Ok(()) => {
                 self.parser = candidate;
+                if self.recovery.concealing() {
+                    self.reject_batch();
+                }
+                if discarded
+                    && !output
+                    && let Some(mut f) = self.previous.clone()
+                {
+                    f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+                    self.output.push_back(f);
+                }
                 Ok(())
             }
             Err(e) => {
                 self.reject_batch();
                 Err(e)
             }
+        }
+    }
+    pub(crate) fn submitted(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(Option::is_some))
+    }
+    pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
+        self.reject_batch();
+        if let Some(mut f) = self.previous.clone() {
+            f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+            self.output.push_back(f);
         }
     }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
@@ -260,11 +303,43 @@ fn packet_starts_random_access(parser: &Parser, pkt: &Packet) -> bool {
                 o.temporal,
                 o.spatial,
             )
-            .is_ok_and(|h| {
-                h.data.frame_type == 0
-                    || h.data.frame_type == 2 && h.data.flags.error_resilient_mode() != 0
-            });
+            .is_ok_and(|h| h.data.frame_type == 0 || h.data.frame_type == 2);
         }
     }
     false
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    #[ignore = "generated non-resilient intra-only AV1 fixture; CPU only"]
+    fn a_non_resilient_intra_only_point_resets_parser_and_native_state_together() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/review-av1-intra-only.ivf");
+        let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = Parser::new(&info).unwrap();
+        let mut found = false;
+        while let Some(p) = d.read_packet().unwrap() {
+            if p.stream != info.index {
+                continue;
+            }
+            let is_point = packet_starts_random_access(&parser, &p);
+            let events = parser.push(&p).unwrap();
+            if events.iter().any(|e|matches!(e,Event::Decode(q) if q.header.data.frame_type==2 && q.header.data.flags.error_resilient_mode()==0)) {
+                assert!(is_point);found=true;
+            }
+        }
+        assert!(
+            found,
+            "fixture must contain a non-resilient intra-only frame"
+        );
+    }
 }
