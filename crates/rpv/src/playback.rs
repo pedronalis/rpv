@@ -54,6 +54,7 @@ pub(super) struct Decoder {
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
+    cues_version: u64,
     sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<BridgeAudioDecoder>,
@@ -102,6 +103,7 @@ impl Decoder {
         Ok(Self {
             discard_audio_before: None,
             subtitle_cues: vec![],
+            cues_version: 0,
             sidecar,
             subtitle_index,
             subtitles_visible: true,
@@ -146,7 +148,11 @@ impl Decoder {
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
         loop {
+            let count = self.subtitle_cues.len();
             self.subtitle_cues.retain(|c| c.end > time - 120.0);
+            if self.subtitle_cues.len() != count {
+                self.cues_version = self.cues_version.wrapping_add(1);
+            }
             while present
                 && self.pending.front().is_some_and(|f| {
                     self.current.is_none() || seconds(f.pts(), self.time_base) <= time
@@ -214,6 +220,7 @@ impl Decoder {
                         if end > start {
                             self.subtitle_cues
                                 .push(crate::subtitle::Cue { start, end, text });
+                            self.cues_version = self.cues_version.wrapping_add(1);
                         }
                     }
                 }
@@ -297,7 +304,10 @@ impl Decoder {
         if let Some(a) = &mut self.audio_decoder {
             a.flush();
         }
-        self.subtitle_cues.clear();
+        if !self.subtitle_cues.is_empty() {
+            self.subtitle_cues.clear();
+            self.cues_version = self.cues_version.wrapping_add(1);
+        }
         self.pending.clear();
         self.current = None;
         self.eof = false;

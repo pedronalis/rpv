@@ -204,3 +204,55 @@ fn buffered_unknown_duration_includes_a_longer_audio_tail() {
         assert!((minimum..maximum).contains(&media.duration().unwrap().as_secs_f64()));
     }
 }
+
+#[test]
+fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
+    let mut media = Decoder::open(&fixture()).unwrap();
+    media.audio.pause(true);
+    media.advance(0.0).unwrap();
+    media.pending.truncate(4);
+    assert_eq!(media.pending.len(), 4);
+    media.subtitle_cues = (0..5000)
+        .map(|i| crate::subtitle::Cue {
+            start: 0.0,
+            end: 10000.0,
+            text: format!("Caption {i}"),
+        })
+        .collect();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    media.demux = Box::new(GatedDemux {
+        inner: media.demux,
+        entered: Some(entered_tx),
+        release: release_rx,
+    });
+    let (commands, input) = mpsc::channel();
+    let (frames_tx, frames_rx) = mpsc::sync_channel(READY);
+    let (output, replies) = mpsc::channel();
+    let worker = thread::spawn(move || decode(media, 0, input, frames_tx, output));
+    // Reaching the next read proves that all four initial frames fit without consuming the channel.
+    let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+    let messages: Vec<_> = replies.try_iter().collect();
+    let frames = frames_rx.try_iter().count();
+    let captions = messages
+        .iter()
+        .filter(|m| matches!(m, Output::Cues(_, _, _)))
+        .count();
+    drop(commands);
+    drop(replies);
+    drop(frames_rx);
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+    assert!(
+        entered.is_ok(),
+        "caption messages consumed the four frame slots"
+    );
+    assert_eq!(frames, 4);
+    assert_eq!(captions, 1, "unchanged captions were cloned more than once");
+    let Output::Cues(_, _, cues) = &messages[0] else {
+        panic!("expected initial captions")
+    };
+    assert_eq!(cues.len(), 5000);
+    assert_eq!(cues.first().unwrap().text, "Caption 0");
+    assert_eq!(cues.last().unwrap().text, "Caption 4999");
+}

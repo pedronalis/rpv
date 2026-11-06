@@ -30,6 +30,7 @@ struct Snapshot {
     audio_index: Option<u32>,
     subtitle_index: Option<u32>,
     cues: Vec<crate::subtitle::Cue>,
+    cues_version: u64,
 }
 impl Snapshot {
     fn take(media: &mut Decoder) -> Self {
@@ -40,19 +41,24 @@ impl Snapshot {
             audio_index: media.audio_index,
             subtitle_index: media.subtitle_index,
             cues: media.subtitle_cues.clone(),
+            cues_version: media.cues_version,
         }
     }
 }
 enum Output {
-    Frame(Frame),
-    Cues(Vec<crate::subtitle::Cue>),
-    End(Option<Duration>),
-    Reply(Result<Snapshot>),
+    Cues(u64, u64, Vec<crate::subtitle::Cue>),
+    End(u64, Option<Duration>),
+    Reply(u64, Result<Snapshot>),
     Error(Error),
 }
+struct ReadyFrame {
+    generation: u64,
+    frame: Frame,
+}
 struct Pump {
-    commands: Option<mpsc::Sender<Command>>,
+    commands: Option<mpsc::Sender<(u64, Command)>>,
     output: Option<mpsc::Receiver<Output>>,
+    frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Pump {
@@ -60,6 +66,7 @@ impl Drop for Pump {
         self.commands.take();
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
+        self.frames.take();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -80,6 +87,8 @@ pub struct Playback {
     pub subtitles_visible: bool,
     duration: Option<Duration>,
     cues: Vec<crate::subtitle::Cue>,
+    cues_version: u64,
+    generation: u64,
     sidecar: Vec<crate::subtitle::Cue>,
 }
 impl Playback {
@@ -101,6 +110,8 @@ impl Playback {
             subtitles_visible: media.subtitles_visible,
             duration: media.duration(),
             cues: media.subtitle_cues.clone(),
+            cues_version: media.cues_version,
+            generation: 0,
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -123,13 +134,18 @@ impl Playback {
             return Ok(());
         };
         let (commands, input) = mpsc::channel();
-        let (output, replies) = mpsc::sync_channel(READY);
+        let (frames, ready) = mpsc::sync_channel(READY);
+        // Only frames consume capacity. Frame backpressure also bounds pending notices;
+        // the single presentation consumer drains notices before and after receiving frames.
+        let (output, replies) = mpsc::channel();
+        let generation = self.generation;
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, input, output))?;
+            .spawn(move || decode(media, generation, input, frames, output))?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
+            frames: Some(ready),
             thread: Some(worker),
         });
         Ok(())
@@ -141,6 +157,51 @@ impl Playback {
         self.audio_index = state.audio_index;
         self.subtitle_index = state.subtitle_index;
         self.cues = state.cues;
+        self.cues_version = state.cues_version;
+    }
+    fn notice(&mut self, output: Output) -> Result<()> {
+        match output {
+            Output::Cues(generation, version, cues) if generation == self.generation => {
+                if version != self.cues_version {
+                    self.cues = cues;
+                    self.cues_version = version;
+                }
+            }
+            Output::End(generation, duration) if generation == self.generation => {
+                self.eof = true;
+                self.duration = duration;
+            }
+            Output::Error(error) => return Err(error),
+            Output::Reply(_, _) => return Err(Error::Invalid("unexpected media reply".into())),
+            _ => (),
+        }
+        Ok(())
+    }
+    fn drain_notices(&mut self) -> Result<()> {
+        loop {
+            let output = self
+                .worker
+                .as_ref()
+                .ok_or_else(disconnected)?
+                .output
+                .as_ref()
+                .unwrap()
+                .try_recv();
+            match output {
+                Ok(output) => self.notice(output)?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+            }
+        }
+    }
+    fn select_current(&mut self, time: f64) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
+        {
+            self.current = self.pending.pop_front();
+        }
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         if let Some(media) = &mut self.direct {
@@ -150,14 +211,9 @@ impl Playback {
             self.apply(state);
             return Ok(());
         }
-        loop {
-            while self
-                .pending
-                .front()
-                .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
-            {
-                self.current = self.pending.pop_front();
-            }
+        self.drain_notices()?;
+        for _ in 0..READY {
+            self.select_current(time);
             if self.pending.len() >= READY {
                 return Ok(());
             }
@@ -165,25 +221,23 @@ impl Playback {
                 .worker
                 .as_ref()
                 .ok_or_else(disconnected)?
-                .output
+                .frames
                 .as_ref()
                 .unwrap()
                 .try_recv()
             {
-                Ok(Output::Frame(frame)) => self.pending.push_back(frame),
-                Ok(Output::Cues(cues)) => self.cues = cues,
-                Ok(Output::End(duration)) => {
-                    self.eof = true;
-                    self.duration = duration;
-                }
-                Ok(Output::Error(error)) => return Err(error),
-                Ok(Output::Reply(_)) => {
-                    return Err(Error::Invalid("unexpected media reply".into()));
+                Ok(ReadyFrame { generation, frame }) => {
+                    if generation == self.generation {
+                        self.pending.push_back(frame);
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
+            self.drain_notices()?;
         }
+        self.select_current(time);
+        Ok(())
     }
     pub fn duration(&self) -> Option<Duration> {
         self.duration
@@ -197,29 +251,56 @@ impl Playback {
             self.apply(state);
             return Ok(());
         }
-        let worker = self.worker.as_mut().ok_or_else(disconnected)?;
-        worker
+        self.generation = self.generation.wrapping_add(1);
+        self.worker
+            .as_ref()
+            .ok_or_else(disconnected)?
             .commands
             .as_ref()
             .unwrap()
-            .send(command)
+            .send((self.generation, command))
             .map_err(|_| disconnected())?;
         // Consume the old bounded output before awaiting the acknowledged new generation.
         loop {
-            match worker
+            // Draining frames unblocks a producer that was already publishing the old generation.
+            for _ in 0..READY {
+                if self.pending.len() >= READY {
+                    break;
+                }
+                match self
+                    .worker
+                    .as_ref()
+                    .unwrap()
+                    .frames
+                    .as_ref()
+                    .unwrap()
+                    .try_recv()
+                {
+                    Ok(ReadyFrame { generation, frame }) if generation == self.generation => {
+                        self.pending.push_back(frame)
+                    }
+                    Ok(_) => (),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+                }
+            }
+            let output = self
+                .worker
+                .as_ref()
+                .unwrap()
                 .output
                 .as_ref()
                 .unwrap()
-                .recv()
-                .map_err(|_| disconnected())?
-            {
-                Output::Reply(state) => {
+                .recv_timeout(Duration::from_millis(1));
+            match output {
+                Ok(Output::Reply(generation, state)) if generation == self.generation => {
                     let state = state?;
                     self.apply(state);
                     return Ok(());
                 }
-                Output::Error(error) => return Err(error),
-                _ => (),
+                Ok(output) => self.notice(output)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
             }
         }
     }
@@ -260,8 +341,15 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
         Command::Subtitle => media.cycle_subtitle(),
     }
 }
-fn decode(mut media: Decoder, commands: mpsc::Receiver<Command>, output: mpsc::SyncSender<Output>) {
+fn decode(
+    mut media: Decoder,
+    mut generation: u64,
+    commands: mpsc::Receiver<(u64, Command)>,
+    frames: mpsc::SyncSender<ReadyFrame>,
+    output: mpsc::Sender<Output>,
+) {
     let mut ended = false;
+    let mut cues_version = None;
     loop {
         let command = if ended {
             match commands.recv() {
@@ -275,9 +363,11 @@ fn decode(mut media: Decoder, commands: mpsc::Receiver<Command>, output: mpsc::S
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         };
-        if let Some(command) = command {
+        if let Some((next, command)) = command {
+            generation = next;
             let state = execute(&mut media, command).map(|()| Snapshot::take(&mut media));
-            if output.send(Output::Reply(state)).is_err() {
+            cues_version = Some(media.cues_version);
+            if output.send(Output::Reply(generation, state)).is_err() {
                 return;
             }
             ended = false;
@@ -289,18 +379,28 @@ fn decode(mut media: Decoder, commands: mpsc::Receiver<Command>, output: mpsc::S
             let _ = output.send(Output::Error(error));
             return;
         }
-        if output
-            .send(Output::Cues(media.subtitle_cues.clone()))
-            .is_err()
-        {
-            return;
+        if cues_version != Some(media.cues_version) {
+            if output
+                .send(Output::Cues(
+                    generation,
+                    media.cues_version,
+                    media.subtitle_cues.clone(),
+                ))
+                .is_err()
+            {
+                return;
+            }
+            cues_version = Some(media.cues_version);
         }
         if let Some(frame) = media.pending.pop_front() {
-            if output.send(Output::Frame(frame)).is_err() {
+            if frames.send(ReadyFrame { generation, frame }).is_err() {
                 return;
             }
         } else if media.eof {
-            if output.send(Output::End(media.duration())).is_err() {
+            if output
+                .send(Output::End(generation, media.duration()))
+                .is_err()
+            {
                 return;
             }
             ended = true;
