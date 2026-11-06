@@ -1,0 +1,620 @@
+//! Section state machine for whole ASS/SSA scripts.
+
+use crate::tags::{parse_double, parse_int_radix};
+use crate::uuencode::decode_uuencode;
+use crate::{
+    Color, Event, EventKind, Font, Graphic, Script, ScriptFormat, Style, YcbcrMatrix, parse_text,
+};
+
+const ASS_STYLE_FORMAT: &[&str] = &[
+    "Name",
+    "Fontname",
+    "Fontsize",
+    "PrimaryColour",
+    "SecondaryColour",
+    "OutlineColour",
+    "BackColour",
+    "Bold",
+    "Italic",
+    "Underline",
+    "StrikeOut",
+    "ScaleX",
+    "ScaleY",
+    "Spacing",
+    "Angle",
+    "BorderStyle",
+    "Outline",
+    "Shadow",
+    "Alignment",
+    "MarginL",
+    "MarginR",
+    "MarginV",
+    "Encoding",
+];
+
+const SSA_STYLE_FORMAT: &[&str] = &[
+    "Name",
+    "Fontname",
+    "Fontsize",
+    "PrimaryColour",
+    "SecondaryColour",
+    "TertiaryColour",
+    "BackColour",
+    "Bold",
+    "Italic",
+    "BorderStyle",
+    "Outline",
+    "Shadow",
+    "Alignment",
+    "MarginL",
+    "MarginR",
+    "MarginV",
+    "AlphaLevel",
+    "Encoding",
+];
+
+const ASS_EVENT_FORMAT: &[&str] = &[
+    "Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text",
+];
+
+const SSA_EVENT_FORMAT: &[&str] = &[
+    "Marked", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Info,
+    Styles,
+    Events,
+    Fonts,
+    Graphics,
+    Other,
+}
+
+#[derive(Default)]
+struct Embedded {
+    name: Option<String>,
+    data: String,
+    graphic: bool,
+}
+
+impl Embedded {
+    fn start(&mut self, script: &mut Script, name: String, graphic: bool) {
+        self.flush(script);
+        self.name = Some(name);
+        self.graphic = graphic;
+    }
+
+    fn flush(&mut self, script: &mut Script) {
+        let Some(name) = self.name.take() else {
+            self.data.clear();
+            return;
+        };
+        if !self.data.is_empty() {
+            let data = decode_uuencode(&self.data);
+            if self.graphic {
+                script.graphics.push(Graphic { name, data });
+            } else {
+                script.fonts.push(Font { name, data });
+            }
+        }
+        self.data.clear();
+    }
+}
+
+pub(crate) fn parse(text: &str) -> Script {
+    let mut script = Script::default();
+    let mut section = Section::Other;
+    let mut embedded = Embedded::default();
+
+    for raw in text.split(['\n', '\r']) {
+        let line = normalize(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((next, format)) = header(line) {
+            embedded.flush(&mut script);
+            section = next;
+            if let Some(format) = format {
+                script.format = format;
+            }
+            continue;
+        }
+
+        match section {
+            Section::Info => parse_info(line, &mut script),
+            Section::Styles => parse_styles_line(line, &mut script),
+            Section::Events => parse_events_line(line, &mut script),
+            Section::Fonts => {
+                if let Some(name) = strip_prefix_ci(line, "fontname:") {
+                    embedded.start(&mut script, name.trim_start().to_string(), false);
+                } else {
+                    embedded.data.push_str(line);
+                }
+            }
+            Section::Graphics => {
+                if let Some(name) = strip_prefix_ci(line, "filename:") {
+                    embedded.start(&mut script, name.trim_start().to_string(), true);
+                } else {
+                    embedded.data.push_str(line);
+                }
+            }
+            Section::Other => {}
+        }
+    }
+    embedded.flush(&mut script);
+    script
+}
+
+fn normalize(line: &str) -> &str {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    line.trim_start_matches([' ', '\t'])
+}
+
+fn header(line: &str) -> Option<(Section, Option<ScriptFormat>)> {
+    const HEADERS: &[(&str, Section, Option<ScriptFormat>)] = &[
+        ("[Script Info]", Section::Info, None),
+        ("[V4 Styles]", Section::Styles, Some(ScriptFormat::Ssa)),
+        ("[V4+ Styles]", Section::Styles, Some(ScriptFormat::Ass)),
+        ("[Events]", Section::Events, None),
+        ("[Fonts]", Section::Fonts, None),
+        ("[Graphics]", Section::Graphics, None),
+    ];
+    HEADERS
+        .iter()
+        .find(|(name, _, _)| strip_prefix_ci(line, name).is_some())
+        .map(|&(_, section, format)| (section, format))
+}
+
+fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    line.get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &line[prefix.len()..])
+}
+
+fn parse_info(line: &str, script: &mut Script) {
+    let Some((key, value)) = line.split_once(':') else {
+        return;
+    };
+    let key = key.trim();
+    let value = value.trim();
+
+    if key.eq_ignore_ascii_case("PlayResX") {
+        script.info.play_res_x = parse_resolution(value);
+    } else if key.eq_ignore_ascii_case("PlayResY") {
+        script.info.play_res_y = parse_resolution(value);
+    } else if key.eq_ignore_ascii_case("ScaledBorderAndShadow") {
+        script.info.scaled_border_and_shadow = Some(parse_bool(value));
+    } else if key.eq_ignore_ascii_case("WrapStyle") {
+        script.info.wrap_style = u8::try_from(parse_int_header(value)).ok();
+    } else if key.eq_ignore_ascii_case("YCbCr Matrix") {
+        if !value.is_empty() {
+            script.info.ycbcr_matrix = Some(parse_ycbcr(value));
+        }
+    } else if key.eq_ignore_ascii_case("Timer") {
+        script.info.timer = Some(parse_double(value));
+    } else if key.eq_ignore_ascii_case("ScriptType") {
+        let value = value.trim().to_ascii_lowercase();
+        if value.ends_with('+') {
+            script.format = ScriptFormat::Ass;
+        } else if value.contains("4.00") {
+            script.format = ScriptFormat::Ssa;
+        }
+    }
+}
+
+fn parse_resolution(value: &str) -> Option<u32> {
+    if value.is_empty() {
+        return None;
+    }
+    u32::try_from(parse_int_header(value)).ok()
+}
+
+fn parse_bool(value: &str) -> bool {
+    let value = value.trim_start();
+    value
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("yes"))
+        || parse_int_header(value) > 0
+}
+
+fn parse_ycbcr(value: &str) -> YcbcrMatrix {
+    if value.eq_ignore_ascii_case("none") {
+        YcbcrMatrix::None
+    } else if value.eq_ignore_ascii_case("tv.601") {
+        YcbcrMatrix::Tv601
+    } else if value.eq_ignore_ascii_case("pc.601") {
+        YcbcrMatrix::Pc601
+    } else if value.eq_ignore_ascii_case("tv.709") {
+        YcbcrMatrix::Tv709
+    } else if value.eq_ignore_ascii_case("pc.709") {
+        YcbcrMatrix::Pc709
+    } else if value.eq_ignore_ascii_case("tv.240m") {
+        YcbcrMatrix::Tv240m
+    } else if value.eq_ignore_ascii_case("pc.240m") {
+        YcbcrMatrix::Pc240m
+    } else if value.eq_ignore_ascii_case("tv.2020") {
+        YcbcrMatrix::Tv2020
+    } else if value.eq_ignore_ascii_case("pc.2020") {
+        YcbcrMatrix::Pc2020
+    } else if value.eq_ignore_ascii_case("tv.fcc") {
+        YcbcrMatrix::TvFcc
+    } else if value.eq_ignore_ascii_case("pc.fcc") {
+        YcbcrMatrix::PcFcc
+    } else {
+        YcbcrMatrix::Unknown
+    }
+}
+
+fn parse_styles_line(line: &str, script: &mut Script) {
+    if let Some(format) = strip_prefix_ci(line, "format:") {
+        script.style_format = split_format(format);
+        return;
+    }
+    let Some(value) = strip_prefix_ci(line, "style:") else {
+        return;
+    };
+    if script.style_format.is_empty() {
+        script.style_format = default_style_format(script.format);
+    }
+    let format = script.style_format.clone();
+    let style = parse_style(value.trim_start(), &format, script.format);
+    script.styles.push(style);
+}
+
+fn default_style_format(format: ScriptFormat) -> Vec<String> {
+    let fields = match format {
+        ScriptFormat::Ass => ASS_STYLE_FORMAT,
+        ScriptFormat::Ssa => SSA_STYLE_FORMAT,
+    };
+    fields.iter().map(|field| (*field).to_string()).collect()
+}
+
+fn default_event_format(format: ScriptFormat) -> Vec<String> {
+    let fields = match format {
+        ScriptFormat::Ass => ASS_EVENT_FORMAT,
+        ScriptFormat::Ssa => SSA_EVENT_FORMAT,
+    };
+    fields.iter().map(|field| (*field).to_string()).collect()
+}
+
+fn split_format(format: &str) -> Vec<String> {
+    format
+        .split(',')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_style(value: &str, format: &[String], script_format: ScriptFormat) -> Style {
+    let mut style = Style {
+        scale_x: 100.0,
+        scale_y: 100.0,
+        ..Style::default()
+    };
+    let mut alpha_level = None;
+    let mut position = 0usize;
+
+    for field in format {
+        let Some((token, next)) = next_token(value, position) else {
+            break;
+        };
+        position = next;
+
+        if field.eq_ignore_ascii_case("Name") {
+            style.name = token.trim_start_matches('*').to_string();
+        } else if field.eq_ignore_ascii_case("Fontname") {
+            style.font_name = token.to_string();
+        } else if field.eq_ignore_ascii_case("Fontsize") {
+            style.font_size = parse_double(token);
+        } else if field.eq_ignore_ascii_case("PrimaryColour")
+            || field.eq_ignore_ascii_case("PrimaryColor")
+        {
+            style.primary_color = parse_color_header(token);
+        } else if field.eq_ignore_ascii_case("SecondaryColour")
+            || field.eq_ignore_ascii_case("SecondaryColor")
+        {
+            style.secondary_color = parse_color_header(token);
+        } else if field.eq_ignore_ascii_case("OutlineColour")
+            || field.eq_ignore_ascii_case("OutlineColor")
+            || field.eq_ignore_ascii_case("TertiaryColour")
+            || field.eq_ignore_ascii_case("TertiaryColor")
+        {
+            style.outline_color = parse_color_header(token);
+        } else if field.eq_ignore_ascii_case("BackColour")
+            || field.eq_ignore_ascii_case("BackColor")
+        {
+            style.back_color = parse_color_header(token);
+        } else if field.eq_ignore_ascii_case("Bold") {
+            style.bold = parse_int_header(token) != 0;
+        } else if field.eq_ignore_ascii_case("Italic") {
+            style.italic = parse_int_header(token) != 0;
+        } else if field.eq_ignore_ascii_case("Underline") {
+            style.underline = parse_int_header(token) != 0;
+        } else if field.eq_ignore_ascii_case("StrikeOut") {
+            style.strikeout = parse_int_header(token) != 0;
+        } else if field.eq_ignore_ascii_case("ScaleX") {
+            style.scale_x = parse_double(token);
+        } else if field.eq_ignore_ascii_case("ScaleY") {
+            style.scale_y = parse_double(token);
+        } else if field.eq_ignore_ascii_case("Spacing") {
+            style.spacing = parse_double(token);
+        } else if field.eq_ignore_ascii_case("Angle") {
+            style.angle = parse_double(token);
+        } else if field.eq_ignore_ascii_case("BorderStyle") {
+            style.border_style = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("Outline") {
+            style.outline = parse_double(token);
+        } else if field.eq_ignore_ascii_case("Shadow") {
+            style.shadow = parse_double(token);
+        } else if field.eq_ignore_ascii_case("Alignment") {
+            style.alignment = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("MarginL") {
+            style.margin_l = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("MarginR") {
+            style.margin_r = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("MarginV") {
+            style.margin_v = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("Encoding") {
+            style.encoding = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("AlphaLevel") {
+            alpha_level = Some(parse_int_header(token));
+        }
+    }
+
+    if style.name.is_empty() {
+        style.name = "Default".to_string();
+    }
+    if style.font_name.is_empty() {
+        style.font_name = "Arial".to_string();
+    }
+    style.scale_x = style.scale_x.max(0.0) / 100.0;
+    style.scale_y = style.scale_y.max(0.0) / 100.0;
+    style.spacing = style.spacing.max(0.0);
+    style.outline = style.outline.max(0.0);
+    style.shadow = style.shadow.max(0.0);
+
+    if script_format == ScriptFormat::Ssa
+        && let Some(alpha) = alpha_level
+    {
+        let alpha = alpha.clamp(0, 255) as u8;
+        style.primary_color.alpha = alpha;
+        style.secondary_color.alpha = alpha;
+        style.outline_color.alpha = alpha;
+        style.back_color.alpha = alpha;
+    }
+    style
+}
+
+fn parse_events_line(line: &str, script: &mut Script) {
+    if let Some(format) = strip_prefix_ci(line, "format:") {
+        script.event_format = split_format(format);
+        return;
+    }
+    let (kind, rest) = if let Some(rest) = strip_prefix_ci(line, "dialogue:") {
+        (EventKind::Dialogue, rest)
+    } else if let Some(rest) = strip_prefix_ci(line, "comment:") {
+        (EventKind::Comment, rest)
+    } else {
+        return;
+    };
+    if script.event_format.is_empty() {
+        script.event_format = default_event_format(script.format);
+    }
+    let format = script.event_format.clone();
+    if let Some(event) = parse_event(kind, rest.trim_start(), &format) {
+        script.events.push(event);
+    }
+}
+
+fn parse_event(kind: EventKind, value: &str, format: &[String]) -> Option<Event> {
+    let mut event = Event {
+        kind,
+        layer: 0,
+        start_cs: 0,
+        end_cs: 0,
+        style: String::new(),
+        name: String::new(),
+        margin_l: 0,
+        margin_r: 0,
+        margin_v: 0,
+        effect: String::new(),
+        text: String::new(),
+        spans: Vec::new(),
+    };
+    let mut position = 0usize;
+    let mut has_text = false;
+
+    for field in format {
+        if field.eq_ignore_ascii_case("Text") {
+            let text = &value[position.min(value.len())..];
+            event.text = text.trim_end_matches([' ', '\t', '\r']).to_string();
+            has_text = true;
+            break;
+        }
+        let Some((token, next)) = next_token(value, position) else {
+            break;
+        };
+        position = next;
+
+        if field.eq_ignore_ascii_case("Layer") {
+            event.layer = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("Marked") {
+            let token = token.rsplit_once('=').map_or(token, |(_, value)| value);
+            event.layer = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("Start") {
+            event.start_cs = parse_timecode(token).unwrap_or(0);
+        } else if field.eq_ignore_ascii_case("End") {
+            event.end_cs = parse_timecode(token).unwrap_or(0);
+        } else if field.eq_ignore_ascii_case("Style") {
+            event.style = token.to_string();
+        } else if field.eq_ignore_ascii_case("Name") || field.eq_ignore_ascii_case("Actor") {
+            event.name = token.to_string();
+        } else if field.eq_ignore_ascii_case("MarginL") {
+            event.margin_l = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("MarginR") {
+            event.margin_r = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("MarginV") {
+            event.margin_v = parse_int_header(token);
+        } else if field.eq_ignore_ascii_case("Effect") {
+            event.effect = token.to_string();
+        }
+    }
+
+    if !has_text {
+        return None;
+    }
+    event.spans = parse_text(&event.text);
+    Some(event)
+}
+
+fn next_token(value: &str, position: usize) -> Option<(&str, usize)> {
+    let bytes = value.as_bytes();
+    let mut start = position;
+    while start < bytes.len() && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b',' {
+        end += 1;
+    }
+    let mut trimmed = end;
+    while trimmed > start && (bytes[trimmed - 1] == b' ' || bytes[trimmed - 1] == b'\t') {
+        trimmed -= 1;
+    }
+    let next = if end < bytes.len() { end + 1 } else { end };
+    Some((&value[start..trimmed], next))
+}
+
+fn parse_int_header(value: &str) -> i32 {
+    let value = value.trim_start();
+    if let Some(digits) = strip_prefix_ci(value, "&h") {
+        parse_int_radix(digits, 16)
+    } else if let Some(digits) = strip_prefix_ci(value, "0x") {
+        parse_int_radix(digits, 16)
+    } else {
+        parse_int_radix(value, 10)
+    }
+}
+
+fn parse_color_header(value: &str) -> Color {
+    let value = value.trim_start();
+    if let Some(digits) = strip_prefix_ci(value, "&h") {
+        Color::from_ass(parse_u32_radix(digits, 16))
+    } else if let Some(digits) = strip_prefix_ci(value, "0x") {
+        Color::from_ass(parse_u32_radix(digits, 16))
+    } else {
+        Color::from_ass(parse_u32_radix(value, 10))
+    }
+}
+
+/// Header integers are reduced modulo 2^32 like VSFilter's `scanf`, unlike tag arguments.
+fn parse_u32_radix(value: &str, radix: u32) -> u32 {
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    if radix == 16
+        && i + 1 < bytes.len()
+        && bytes[i] == b'0'
+        && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+    {
+        i += 2;
+    }
+    let digits_at = i;
+    let mut value = 0u32;
+    while i < bytes.len() {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => u32::from(bytes[i] - b'0'),
+            b'a'..=b'f' => u32::from(bytes[i] - b'a') + 10,
+            b'A'..=b'F' => u32::from(bytes[i] - b'A') + 10,
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        value = value.wrapping_mul(radix).wrapping_add(digit);
+        i += 1;
+    }
+    if i == digits_at {
+        return 0;
+    }
+    if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    }
+}
+
+pub(crate) fn parse_timecode(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let mut position = 0usize;
+
+    let hours = read_int(bytes, &mut position)?;
+    expect(bytes, &mut position, b':')?;
+    let minutes = read_int(bytes, &mut position)?;
+    expect(bytes, &mut position, b':')?;
+    let seconds = read_int(bytes, &mut position)?;
+    expect(bytes, &mut position, b'.')?;
+    let fraction = read_unsigned(bytes, &mut position)?;
+
+    let total_seconds = i128::from(hours)
+        .checked_mul(3600)?
+        .checked_add(i128::from(minutes).checked_mul(60)?)?
+        .checked_add(i128::from(seconds))?;
+    let centiseconds = total_seconds
+        .checked_mul(100)?
+        .checked_add(i128::from(fraction))?;
+    u32::try_from(centiseconds).ok()
+}
+
+fn skip_whitespace(bytes: &[u8], position: &mut usize) {
+    while *position < bytes.len() && bytes[*position].is_ascii_whitespace() {
+        *position += 1;
+    }
+}
+
+fn read_int(bytes: &[u8], position: &mut usize) -> Option<i64> {
+    skip_whitespace(bytes, position);
+    let mut negative = false;
+    if *position < bytes.len() && (bytes[*position] == b'+' || bytes[*position] == b'-') {
+        negative = bytes[*position] == b'-';
+        *position += 1;
+    }
+    let magnitude = read_unsigned(bytes, position)?;
+    let value = i128::from(magnitude);
+    let value = if negative { -value } else { value };
+    i64::try_from(value).ok()
+}
+
+fn read_unsigned(bytes: &[u8], position: &mut usize) -> Option<u32> {
+    let start = *position;
+    let mut value = 0u32;
+    while *position < bytes.len() && bytes[*position].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u32::from(bytes[*position] - b'0'));
+        *position += 1;
+    }
+    (*position > start).then_some(value)
+}
+
+fn expect(bytes: &[u8], position: &mut usize, byte: u8) -> Option<()> {
+    if bytes.get(*position) == Some(&byte) {
+        *position += 1;
+        Some(())
+    } else {
+        None
+    }
+}

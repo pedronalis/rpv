@@ -1509,6 +1509,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-ass"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-av1"
 version = "0.1.0"
 dependencies = [
