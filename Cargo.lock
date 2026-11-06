@@ -1538,6 +1538,13 @@ name = "rpv-core"
 version = "0.1.0"
 
 [[package]]
+name = "rpv-dvbsub"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-h264"
 version = "0.1.0"
 dependencies = [
