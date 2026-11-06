@@ -22,6 +22,10 @@ paths=[line.split('  ',1)[1] for line in pathlib.Path('scripts/conformance.sha25
 for i,name in enumerate(paths):
     if name.endswith('/md5sum'):continue
     if os.environ.get('RPV_CONFORMANCE_FILTER') and os.environ['RPV_CONFORMANCE_FILTER'] not in name:continue
+    if codec=='hevc' and pathlib.Path(name).name in {'EXT_A_ericsson_3.bit','TSUNEQBD_A_MAIN10_Technicolor_2.bit'}:
+        counts['software']+=1
+        print(f'software {name}: sem oráculo FFmpeg (decisão 2.6)',flush=True)
+        continue
     prefix=out/f'{i:04d}-{pathlib.Path(name).name}'
     start=datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     before=kernel(start)

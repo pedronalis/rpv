@@ -158,23 +158,7 @@ impl GpuFrame {
             ctx.device.destroy_fence(fence, None);
         }
         let packed = staging.read()?;
-        let mut y = packed[..y_size].to_vec();
-        let (mut u, mut v) = (
-            Vec::with_capacity(cw * ch * bytes),
-            Vec::with_capacity(cw * ch * bytes),
-        );
-        for pair in packed[uv_offset..uv_offset + uv_size].chunks_exact(2 * bytes) {
-            u.extend_from_slice(&pair[..bytes]);
-            v.extend_from_slice(&pair[bytes..]);
-        }
-        if bytes == 2 {
-            for plane in [&mut y, &mut u, &mut v] {
-                for sample in plane.as_chunks_mut::<2>().0 {
-                    let value = u16::from_le_bytes([sample[0], sample[1]]) >> 6;
-                    sample.copy_from_slice(&value.to_le_bytes());
-                }
-            }
-        }
+        let [y, u, v] = unpack(&packed, y_size, uv_offset, uv_size, bytes);
         Ok(VideoFrame {
             pts: self.pts,
             width: self.width,
@@ -200,5 +184,55 @@ impl GpuFrame {
                 },
             ],
         })
+    }
+}
+
+fn unpack(
+    packed: &[u8],
+    y_size: usize,
+    uv_offset: usize,
+    uv_size: usize,
+    bytes: usize,
+) -> [Vec<u8>; 3] {
+    let mut y = packed[..y_size].to_vec();
+    let mut u = vec![0; uv_size / 2];
+    let mut v = vec![0; uv_size / 2];
+    let uv = &packed[uv_offset..uv_offset + uv_size];
+    if bytes == 2 {
+        for sample in y.as_chunks_mut::<2>().0 {
+            *sample = (u16::from_le_bytes(*sample) >> 6).to_le_bytes();
+        }
+        for ((pair, u), v) in uv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(u.as_chunks_mut::<2>().0)
+            .zip(v.as_chunks_mut::<2>().0)
+        {
+            u.copy_from_slice(&(u16::from_le_bytes([pair[0], pair[1]]) >> 6).to_le_bytes());
+            v.copy_from_slice(&(u16::from_le_bytes([pair[2], pair[3]]) >> 6).to_le_bytes());
+        }
+    } else {
+        for ((pair, u), v) in uv.as_chunks::<2>().0.iter().zip(&mut u).zip(&mut v) {
+            *u = pair[0];
+            *v = pair[1];
+        }
+    }
+    [y, u, v]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpack;
+    #[test]
+    fn download_unpacks_nv12_and_p010_without_padding_or_high_alignment_bits() {
+        assert_eq!(
+            unpack(&[7, 99, 99, 99, 11, 13], 1, 4, 2, 1),
+            [vec![7], vec![11], vec![13]]
+        );
+        assert_eq!(
+            unpack(&[64, 0, 128, 0, 192, 0, 0, 1, 0, 2, 192, 255], 4, 4, 8, 2),
+            [vec![1, 0, 2, 0], vec![3, 0, 8, 0], vec![4, 0, 255, 3]]
+        );
     }
 }

@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for c in &ctx.requirements.codecs {
         println!(
-            "{:?} profile {}: {} bits {:?}, {}x{}..{}x{}, DPB {}, active refs {}, {:?} (coincide {}, distinct {}), film grain {}, {:?}, bitstream alignment {}/{}",
+            "{:?} profile {}: {} bits {:?}, {}x{}..{}x{}, DPB {}, active refs {}, maximum StdVideo level {:?}, {:?} (coincide {}, distinct {}), film grain {}, {:?}, bitstream alignment {}/{}",
             c.codec,
             c.profile,
             c.bit_depth,
@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.max_extent.height,
             c.max_dpb_slots,
             c.max_active_refs,
+            c.max_level,
             c.output,
             c.coincide,
             c.distinct,

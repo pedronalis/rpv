@@ -161,3 +161,26 @@ fn main_profile_future_extension_keeps_output_order_and_marks_native_fallback() 
     assert!(!flags.is_empty());
     assert!(flags.into_iter().all(|v| v));
 }
+
+#[test]
+fn native_references_only_use_previously_reference_marked_pictures() {
+    for name in ["NUT_A_ericsson_4.bit", "NUT_A_ericsson_5.bit"] {
+        let mut reference = [false; 16];
+        for event in indexed_events(name) {
+            match event {
+                Event::Decode(p) => {
+                    for (slot, _) in &p.references {
+                        assert!(
+                            reference[*slot as usize],
+                            "{name}: POC {} uses non-reference slot {slot}",
+                            p.header.PicOrderCntVal
+                        );
+                    }
+                    reference[p.slot as usize] = p.header.flags.IsReference() != 0;
+                }
+                Event::Free { slot } => reference[slot as usize] = false,
+                _ => {}
+            }
+        }
+    }
+}

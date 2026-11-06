@@ -20,6 +20,7 @@ pub enum OutputMode {
 pub struct CodecCaps {
     pub codec: Codec,
     pub profile: u32,
+    pub max_level: Option<u32>,
     pub bit_depth: u8,
     pub chroma: Chroma,
     pub min_extent: vk::Extent2D,
@@ -119,7 +120,7 @@ pub fn probe(
                 Codec::Hevc,
                 khr::video_decode_h265::NAME,
                 vk::VideoCodecOperationFlagsKHR::DECODE_H265,
-                vec![(1, 8), (2, 10), (4, 8), (4, 10)],
+                vec![(1, 8), (2, 8), (2, 10), (3, 8), (4, 8), (4, 10)],
             ),
             (
                 Codec::Av1,
@@ -263,6 +264,7 @@ fn query_profile(
         && format_supported(api, pdev, profile, format, dpb_usage);
     let mut result = CodecCaps {
         codec,
+        max_level: None,
         profile: id,
         bit_depth: depth,
         chroma: Chroma::Yuv420,
@@ -283,6 +285,11 @@ fn query_profile(
         separate_reference_images: caps
             .flags
             .contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES),
+    };
+    result.max_level = match result.codec {
+        Codec::H264 => Some(h264.max_level_idc),
+        Codec::Hevc => Some(h265.max_level_idc),
+        _ => None,
     };
     result.output = choose_output(decode.flags, coincide, distinct)?;
     result.coincide = coincide
@@ -536,3 +543,8 @@ mod validation_layer;
 mod missing;
 
 mod recovery;
+
+mod hevc_decoder;
+mod hevc_session;
+mod hevc_validate;
+mod video_session;

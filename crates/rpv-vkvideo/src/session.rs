@@ -1,30 +1,16 @@
 //! Owned H.264 video session. Submission lifetimes end only after timeline completion.
+use crate::video_session::profile;
 use crate::{
-    CodecCaps, DeviceContext, GpuFrame, Lease,
-    frame::Pool,
-    resource::{Buffer, CommandPool, Image, Timeline, memory_type},
+    CodecCaps, DeviceContext,
+    resource::Buffer,
     validate::{self, Limits},
     vk_error,
 };
-use ash::vk::TaggedStructure;
-use ash::{khr, vk};
+use ash::{vk, vk::TaggedStructure};
 use rpv_core::{ColorInfo, Error, Result};
 use rpv_h264::{Params, Picture};
-use std::sync::{Arc, Mutex, atomic::Ordering};
-
+use std::sync::Arc;
 pub(crate) const MAX_BITSTREAM: usize = 64 * 1024 * 1024;
-pub(crate) fn profile<T>(caps: &CodecCaps, f: impl FnOnce(&vk::VideoProfileInfoKHR<'_>) -> T) -> T {
-    let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
-        .std_profile_idc(caps.profile)
-        .picture_layout(caps.h264_layout);
-    let p = vk::VideoProfileInfoKHR::default()
-        .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
-        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-        .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-        .push(&mut h264);
-    f(&p)
-}
 pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
     validate::h264_params(p)?;
     if !ctx.requirements.unified_layouts {
@@ -53,6 +39,7 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
             "H.264 interlaced layout unavailable".into(),
         ));
     }
+    validate::level(p.with_std(|sps, _| sps.level_idc), c.max_level)?;
     let e = extent(p);
     if e.width < c.min_extent.width
         || e.height < c.min_extent.height
@@ -73,115 +60,25 @@ pub(crate) fn extent(p: &Params) -> vk::Extent2D {
     }
 }
 pub(crate) struct Session {
-    ctx: Arc<DeviceContext>,
-    api: khr::video_queue::Device,
-    decode: khr::video_decode_queue::Device,
-    handle: vk::VideoSessionKHR,
-    memory: Vec<vk::DeviceMemory>,
-    parameters: vk::VideoSessionParametersKHR,
+    gpu: crate::video_session::VideoSession,
     pub params: Params,
-    pub caps: CodecCaps,
-    pool: Pool,
-    timeline: Arc<Timeline>,
-    value: u64,
-    commands: Option<CommandPool>,
-    uncertain: bool,
-    cmd: vk::CommandBuffer,
-    query: vk::QueryPool,
-    initialized: bool,
-    pub slots: Vec<Option<GpuFrame>>,
+}
+impl std::ops::Deref for Session {
+    type Target = crate::video_session::VideoSession;
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gpu
+    }
 }
 impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
-        let commands = CommandPool::new(ctx, ctx.decode.0)?;
-        let cmd = commands.allocate(1)?[0];
-        let timeline = Timeline::new(ctx)?;
-        let mut s = Self {
-            ctx: ctx.clone(),
-            api: khr::video_queue::Device::load(&ctx.instance, &ctx.device),
-            decode: khr::video_decode_queue::Device::load(&ctx.instance, &ctx.device),
-            handle: vk::VideoSessionKHR::null(),
-            memory: Vec::new(),
-            parameters: vk::VideoSessionParametersKHR::null(),
-            params,
-            caps,
-            pool: Arc::new(Mutex::new(Vec::new())),
-            timeline,
-            value: 0,
-            commands: Some(commands),
-            uncertain: false,
-            cmd,
-            query: vk::QueryPool::null(),
-            initialized: false,
-            slots: vec![None; 17],
-        };
-        s.handle = profile(&s.caps, |p| unsafe {
-            s.api.create_video_session(
-                &vk::VideoSessionCreateInfoKHR::default()
-                    .queue_family_index(ctx.decode.0)
-                    .video_profile(p)
-                    .picture_format(s.caps.format)
-                    .max_coded_extent(extent(&s.params))
-                    .reference_picture_format(s.caps.format)
-                    .max_dpb_slots(s.caps.max_dpb_slots)
-                    .max_active_reference_pictures(s.caps.max_active_refs)
-                    .std_header_version(&s.caps.std_header_version),
-                None,
-            )
-        })
-        .map_err(vk_error)?;
-        let n = unsafe { s.api.get_video_session_memory_requirements_len(s.handle) }
-            .map_err(vk_error)?;
-        let mut req = vec![vk::VideoSessionMemoryRequirementsKHR::default(); n];
-        unsafe {
-            s.api
-                .get_video_session_memory_requirements(s.handle, &mut req)
-        }
-        .map_err(vk_error)?;
-        for r in &req {
-            let m = r.memory_requirements;
-            let memory = unsafe {
-                ctx.device.allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(m.size)
-                        .memory_type_index(memory_type(
-                            ctx,
-                            m.memory_type_bits,
-                            vk::MemoryPropertyFlags::empty(),
-                        )?),
-                    None,
-                )
-            }
-            .map_err(vk_error)?;
-            s.memory.push(memory);
-        }
-        let binds: Vec<_> = req
-            .iter()
-            .zip(&s.memory)
-            .map(|(r, &m)| {
-                vk::BindVideoSessionMemoryInfoKHR::default()
-                    .memory_bind_index(r.memory_bind_index)
-                    .memory(m)
-                    .memory_size(r.memory_requirements.size)
-            })
-            .collect();
-        unsafe { s.api.bind_video_session_memory(s.handle, &binds) }.map_err(vk_error)?;
-        if ctx.requirements.query_status {
-            s.query = profile(&s.caps, |p| {
-                let mut p = *p;
-                unsafe {
-                    ctx.device.create_query_pool(
-                        &vk::QueryPoolCreateInfo::default()
-                            .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
-                            .query_count(1)
-                            .extend(&mut p),
-                        None,
-                    )
-                }
-            })
-            .map_err(vk_error)?;
-        }
+        let gpu = crate::video_session::VideoSession::new(ctx, caps, extent(&params))?;
+        let mut s = Self { gpu, params };
         s.set_params(s.params.clone())?;
         Ok(s)
     }
@@ -197,7 +94,7 @@ impl Session {
             *self = replacement;
             return Ok(());
         }
-        self.timeline.wait(self.value)?;
+        self.gpu.wait()?;
         let handle = params
             .with_std(|sps, pps| {
                 let a = [*sps];
@@ -227,29 +124,6 @@ impl Session {
         self.params = params;
         Ok(())
     }
-    fn acquire(&self) -> Result<Arc<Image>> {
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| Error::Invalid("image pool lock poisoned".into()))?;
-        if let Some(image) = pool.iter().find(|i| {
-            Arc::strong_count(i) == 1
-                && i.extent == extent(&self.params)
-                && i.format == self.caps.format
-        }) {
-            return Ok(image.clone());
-        }
-        if !pool.is_empty() {
-            return Err(Error::Invalid(
-                "all video image leases are still in use".into(),
-            ));
-        }
-        *pool = profile(&self.caps, |p| {
-            Image::array(&self.ctx, extent(&self.params), self.caps.format, p, 64)
-        })?;
-        Ok(pool[0].clone())
-    }
-
     pub fn picture(&mut self, p: &Picture) -> Result<bool> {
         let live: Vec<_> = self.slots.iter().map(Option::is_some).collect();
         validate::h264_picture(
@@ -373,132 +247,7 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references)
             .push(&mut h264);
-        unsafe {
-            ctx.device
-                .reset_command_pool(
-                    self.commands.as_ref().unwrap().handle,
-                    vk::CommandPoolResetFlags::empty(),
-                )
-                .map_err(vk_error)?;
-            ctx.device
-                .begin_command_buffer(
-                    self.cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(vk_error)?;
-            let barriers = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
-                .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
-                .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
-                .dst_access_mask(
-                    vk::AccessFlags2::VIDEO_DECODE_READ_KHR
-                        | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                )];
-            ctx.device.cmd_pipeline_barrier2(
-                self.cmd,
-                &vk::DependencyInfo::default().memory_barriers(&barriers),
-            );
-            if !image.initialized.load(Ordering::Acquire) {
-                let barrier = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
-                    .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .image(image.handle)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .base_array_layer(image.layer)
-                            .level_count(1)
-                            .layer_count(1),
-                    )];
-                ctx.device.cmd_pipeline_barrier2(
-                    self.cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barrier),
-                );
-            }
-            if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_reset_query_pool(self.cmd, self.query, 0, 1);
-            }
-            self.api.cmd_begin_video_coding(
-                self.cmd,
-                &vk::VideoBeginCodingInfoKHR::default()
-                    .video_session(self.handle)
-                    .video_session_parameters(self.parameters)
-                    .reference_slots(&bound),
-            );
-            if !self.initialized {
-                self.api.cmd_control_video_coding(
-                    self.cmd,
-                    &vk::VideoCodingControlInfoKHR::default()
-                        .flags(vk::VideoCodingControlFlagsKHR::RESET),
-                );
-            }
-            if self.query != vk::QueryPool::null() {
-                ctx.device
-                    .cmd_begin_query(self.cmd, self.query, 0, vk::QueryControlFlags::empty());
-            }
-            self.decode.cmd_decode_video(self.cmd, &info);
-            if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_end_query(self.cmd, self.query, 0);
-            }
-            self.api
-                .cmd_end_video_coding(self.cmd, &vk::VideoEndCodingInfoKHR::default());
-            ctx.device.end_command_buffer(self.cmd).map_err(vk_error)?;
-        }
-        let next = self.value + 1;
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
-        let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.timeline.handle)
-            .value(next)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let submitted = {
-            let _lock = ctx
-                .submit_lock
-                .lock()
-                .map_err(|_| Error::Invalid("submit lock poisoned".into()))?;
-            unsafe {
-                ctx.device.queue_submit2(
-                    ctx.decode.1,
-                    &[vk::SubmitInfo2::default()
-                        .command_buffer_infos(&commands)
-                        .signal_semaphore_infos(&signals)],
-                    vk::Fence::null(),
-                )
-            }
-            .map_err(vk_error)
-        };
-        if let Err(e) = submitted {
-            self.uncertain = true;
-            std::mem::forget(buffer);
-            return Err(e);
-        }
-
-        self.value = next;
-        // Keep the command buffer, bitstream and all reference images alive through completion.
-        if let Err(e) = self.timeline.wait(next) {
-            self.uncertain = true;
-            std::mem::forget(buffer);
-            return Err(e);
-        }
-        image.initialized.store(true, Ordering::Release);
-        self.initialized = true;
-        let mut successful = true;
-        if self.query != vk::QueryPool::null() {
-            let mut status = [0i32];
-            unsafe {
-                ctx.device.get_query_pool_results(
-                    self.query,
-                    0,
-                    &mut status,
-                    vk::QueryResultFlags::WAIT | vk::QueryResultFlags::WITH_STATUS_KHR,
-                )
-            }
-            .map_err(vk_error)?;
-            successful = status[0] > 0;
-        }
+        let successful = self.gpu.submit(&info, &bound, &image, buffer)?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {
@@ -509,48 +258,18 @@ impl Session {
             },
             |v| v.color,
         );
-        self.slots[p.slot as usize] = Some(GpuFrame {
-            pts: p.pts,
-            width: a.width,
-            height: a.height,
-            format: self.caps.format,
+        self.gpu.slots[p.slot as usize] = Some(self.gpu.frame(
+            image,
+            p.pts,
+            a.width,
+            a.height,
             color,
-            image: image.handle,
-            luma: image.luma,
-            chroma: image.chroma,
-            ready: (self.timeline.handle, next),
-            lease: Lease {
-                image,
-                timeline: self.timeline.clone(),
-                _pool: self.pool.clone(),
-            },
-            crop: [a.crop[0] * 2, a.crop[2] * if a.frame_only { 2 } else { 4 }],
-        });
+            [a.crop[0] * 2, a.crop[2] * if a.frame_only { 2 } else { 4 }],
+        ));
         Ok(successful)
     }
     pub fn reset(&mut self) {
-        self.slots.fill(None);
-        self.initialized = false;
-    }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        if self.uncertain || self.timeline.wait(self.value).is_err() {
-            // A failed wait does not prove completion: retain every object the queue may still use.
-            std::mem::forget(self.pool.clone());
-            std::mem::forget(self.timeline.clone());
-            std::mem::forget(self.commands.take());
-            return;
-        }
-        unsafe {
-            self.ctx.device.destroy_query_pool(self.query, None);
-            self.api
-                .destroy_video_session_parameters(self.parameters, None);
-            self.api.destroy_video_session(self.handle, None);
-            for m in self.memory.drain(..) {
-                self.ctx.device.free_memory(m, None);
-            }
-        }
+        self.gpu.reset();
     }
 }
 

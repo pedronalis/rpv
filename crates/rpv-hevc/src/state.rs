@@ -38,7 +38,7 @@ pub struct Parser {
     irap_poc: i32,
     decode_count: u64,
     generation: u64,
-    active: Option<u64>,
+    active: Option<(u64, u8)>,
     pending: Option<Pending>,
 }
 impl Parser {
@@ -346,7 +346,8 @@ impl Parser {
             _bitfield_1: n::__BindgenBitfieldUnit::new([0; 1]),
             __bindgen_padding_0: [0; 3],
         };
-        let is_ref = h.kind >= 16 || h.kind & 1 != 0;
+        // SLNR pictures can still be referenced by higher temporal sub-layers.
+        let is_ref = true;
         flags.set_IrapPicFlag(irap as u32);
         flags.set_IdrPicFlag(idr as u32);
         flags.set_IsReference(is_ref as u32);
@@ -372,9 +373,9 @@ impl Parser {
             RefPicSetStCurrAfter: fill(&after),
             RefPicSetLtCurr: fill(&lt),
         };
-        if self.active != Some(self.generation) {
+        if self.active != Some((self.generation, h.pps_id)) {
             out.push(Event::Params(p.params.clone()));
-            self.active = Some(self.generation);
+            self.active = Some((self.generation, h.pps_id));
         }
         out.push(Event::Decode(Picture {
             header,

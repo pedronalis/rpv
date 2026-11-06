@@ -45,7 +45,7 @@ probe(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) ->
 Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps>, query_status: bool, unified_layouts: bool }
 CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2D,
             max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide */,
-            film_grain: bool, profile: u32, min_extent: vk::Extent2D, format: vk::Format,
+            film_grain: bool, profile: u32, max_level: Option<u32> /* enum StdVideo do codec */, min_extent: vk::Extent2D, format: vk::Format,
             coincide: bool, distinct: bool, h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
             bitstream_offset_alignment: u64, bitstream_size_alignment: u64,
             granularity: vk::Extent2D, std_header_version: vk::ExtensionProperties, separate_reference_images: bool }
@@ -72,7 +72,8 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 
 **Ferramentas:**
 - `rpv-vkprobe` imprime os codecs e as capacidades.
-- `rpv-vkmd5 <arquivo> [--frames N]` imprime um md5 por quadro, no formato de `ffmpeg -f framemd5`.
+- `rpv-vkmd5 <arquivo> [--frames N] [--threads 1..4]` imprime um md5 por quadro, no formato de `ffmpeg -f framemd5`.
+- `rpv-vkbench <arquivo> [--frames N]` mede contagem, duração e quadros/s sem download nem apresentação, incluindo demux e inicialização.
 - `scripts/fetch-conformance.sh` baixa para `test-data/conformance/{h264,hevc,av1,vp9}` e confere o sha256.
 - `scripts/vk-conformance.sh <codec>` dá, por arquivo, `igual`, `diferente` ou `software` (fora do suporte), mais um resumo. Sai com erro se algum arquivo der `diferente` ou se aparecer Xid novo no `journalctl -k`.
 - Oráculo: `ffmpeg -i f -map 0:v:0 -f framemd5 -pix_fmt yuv420p|yuv420p10le -`, comparando contagem e hashes.
@@ -109,11 +110,13 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - **Medido 06/11:** capturas `target/capturas/2.5-{h264-auto,h264-no,hevc-auto,av1-auto}.png` inspecionadas; PSNR 48,713 / 48,713 / 49,040 / 48,684 dB. Upload H.264 GPU: zero bytes; H.264 software: 86.400 bytes por quadro (planar nativo). Workspace 31 testes do player verdes; clippy verde. Duas provas finais de 60 s, sem outro job GPU: 3.741/3.742 apresentações, zero perdas/relatórios ausentes/cadência incorreta, desvio máximo 8,683/8,166 ms. CPU 23,71 → 3,91/3,92 s por minuto; memória 439.808 → 340.220/339.676 KiB. Quatro saltos no filme com upload zero e troca H.264 GPU→HEVC software→H.264 GPU sem erros de validação; quatro capturas adicionais inspecionadas. Logs `target/player-remux-after-repeat-{one,two}.*` e `target/player-controls.log`. As paradas iniciais não reproduzidas ficam vigiadas na prova integral da 2.11.
 - [x] 2.6 HEVC, sintaxe e referências (`rpv-hevc`): VPS/SPS/PPS, com as extensões de faixa; RPS curto e longo; POC; bumping; IRAP/CRA/BLA; RASL/RADL. Prova: ordem de saída igual à FFmpeg nos 186 vetores HEVC com oráculo (dois sem decodificador de referência, identificados abaixo); fuzz por 10 min.
   - **Medido 06/11:** 188 vetores inspecionados; 186 com oráculo / 9.511 saídas na mesma ordem / zero diferenças (`target/hevc-order-final.log`); dois software/sem oráculo. 16 testes regulares verdes, incluindo POC com quadro não referência, EOS/CRA, PPS antes do SPS, hvcC truncado e campo RPS não representável no StdVideo. Fuzz final: semente `0x5250564832363531`, 108.087 mutações / 600,013 s / zero pânicos / 189 streams (`target/hevc-fuzz-final.log`); primeira rodada de 600,003 s também sem pânico. Separador NAL compartilhado: core/H.264 mantiveram os testes verdes; workspace e clippy verdes.
-- [ ] 2.7 🔍 HEVC na placa: Main, Main10 e RExt se a placa expuser. Prova:
+- [x] 2.7 🔍 HEVC na placa: Main, Main10 e RExt se a placa expuser. Prova:
   - `vk-conformance.sh hevc` igual nos suportados
   - um filme 4K HDR inteiro idêntico
   - taxa de decodificação medida
+  - **Medido 06/11:** 143 arquivos / 7.902 quadros iguais / 45 software / zero diferenças (`target/hevc-gpu-conformance-final.*`). Filme 4K HDR inteiro: 148.025/148.025 hashes e tamanhos iguais / 3.474,22 s / 586.912 KiB, validação limpa e zero Xid (`target/hevc-4k-gpu-full.result.txt`). Taxa sem download: 1.000 quadros / 5,460 s / 183,146 quadros/s. Regressão H.264: 165 arquivos / 17.863 quadros iguais / 30 software / zero diferenças. Replay/flush/recusa: 144 hashes+PTS iguais, lease antigo preservado; workspace, clippy e build verdes. Candidato imutável e patch preservados em `target/fase2-2.7`.
 - [ ] 2.8 AV1, sintaxe (`rpv-av1`): OBUs; sequence header; frame header completo (refs, segmentação, filtros, CDEF, restauração, film grain, global motion, tiles); os 8 refs; `show_existing_frame`. Prova: contagem e ordem iguais à FFmpeg nos vetores libaom; fuzz por 10 min.
+  - **Medido 06/11, gate pronto; caixa/commit aguardam a prova integral 2.7:** 255/255 arquivos / 760 saídas na ordem do ffprobe / zero diferenças; sete testes regulares e clippy verdes. Fuzz final: semente `0x5250564156313031`, 12.639.540 mutações / 600,000 s / zero pânicos / 256 streams (`target/av1-fuzz-final.log`). SVC e transação de lote têm regressões vermelho→verde.
 - [ ] 2.9 🔍 AV1 na placa com o grão desligado; síntese determinística de film grain em compute shader próprio conforme a norma AV1, somente quando o arquivo pedir grão. Prova:
   - `vk-conformance.sh av1` igual nos vetores 8 e 10 bits suportados, contra o libdav1d
   - um AV1 4K de 10 bits e 60 s, codificado aqui com SVT-AV1 em `nice`, idêntico e com a taxa medida
@@ -137,6 +140,19 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- 2.9: naga 29 já usado no build do player é reutilizado no build do backend para compilar os shaders de grão próprios; nenhuma nova biblioteca de parser/decoder. Tabela Gaussian_Sequence extraída como dados da tabela normativa AV1 A.2; nenhum código de implementação copiado.
+- 2.9: grão é aplicado apenas à saída apresentada, em imagem própria; o DPB permanece sem grão. Shader escreve buffer local e copia para NV12/P010 amostrado, sem exigir STORAGE em imagem multiplanar. Sequence/Picture nativos desabilitam o grão; os parâmetros originais ficam próprios para a síntese.
+- 2.9: a view nativa converte CDEF secundário 4 para o valor de bitstream 3 e tamanho de restauração para log2(tamanho)−5, conforme o contrato Khronos; a sintaxe própria preserva os valores normativos para uso em CPU.
+- Provas integrais longas rodam com binário imutável, base e patch preservados em target; durante a espera, adianta-se apenas o parser seguinte em CPU. Nenhum lote GPU concorrente; caixas e commits fecham na ordem das etapas.
+- 2.8: em SVC são decodificadas todas as camadas do operating point escolhido, preservando suas referências; a apresentação seleciona a camada espacial superior da unidade temporal, como o libdav1d padrão. Pacotes completos do demuxer delimitam unidades temporais; delimitadores OBU também fecham a seleção.
+- 2.8: Picture AV1 guarda também sizes dos tiles, frame_header_offset e reference_slots dos sete nomes de referência, necessários ao VkVideoDecodeAV1PictureInfoKHR; offsets/sizes apontam somente aos bytes originais.
+- 2.8: os dados próprios AV1 não guardam ponteiros. Os structs StdVideo de sequência, quadro e tiles contêm ponteiros para parâmetros; with_std cria essas views emprestadas somente no callback da fronteira nativa, como já acontece com os parâmetros HEVC.
+- 2.7: download de prova usa de um a quatro leitores com fila limitada, leases preservados e escrita ordenada por índice; o padrão continua um. Apenas a ferramenta faz leitura CPU. Amostra 4K de 200 quadros: 23,39 → 16,66 s pela conversão planar sem crescimento por amostra → 5,92 s com quatro leitores; todos os hashes e tamanhos iguais, validação limpa e zero Xid. Não altera o caminho do player.
+- 2.7: CodecCaps guarda também max_level (enum StdVideo para H.264/HEVC); ambos os backends recusam nível acima do anunciado antes de criar parâmetros nativos, em todos os call-sites de seleção de capacidades.
+- 2.7: sessão, memória, consulta de status, pool de imagens e submissão passam a um núcleo comum interno; as cadeias StdVideo continuam específicas de cada codec. H.264 mantém seus contratos e recebe regressão GPU após a extração. `rpv-vkbench` mede a taxa sem o custo do download e MD5 da ferramenta de conformidade.
+- 2.7: level_idc reservado (zero) não tem representação válida no enum StdVideo; esses vetores retornam Unsupported antes da GPU, sem inventar outro nível. Probe ampliado confirma Main10 com amostras de 8 bits e Main Still Picture de 8 bits na RTX, além dos perfis já registrados na 2.1.
+- 2.7: todo quadro HEVC recém-decodificado entra como referência de curto prazo (H.265 C.3.4); os NALs SLNR deixam de servir à própria camada temporal, mas ainda podem servir às superiores. IsReference não pode ser inferido pela paridade do tipo NAL. Os dois NUT expuseram a falha em validação, sem Xid; regressão CPU vermelho→verde e 68 hashes GPU iguais após a correção.
+- 2.7: mudar para outro PPS já carregado também emite Params, mesmo sem novos NALs de parâmetros; teste do PPS_A_qualcomm_7 reproduz a falha em POC 8 e confere todos os pares ativos.
 - 2.6: 188 vetores HEVC são inspecionados. `EXT_A_ericsson_3.bit` tem SPS antigo truncado nas extensões; `TSUNEQBD_A_MAIN10_Technicolor_2.bit` usa luma de 10 bits e chroma de 9 bits. Nenhum produz quadros na FFmpeg instalada (duas rotas: ffprobe com contagem e ffmpeg framemd5, logs `target/hevc-{ext,unequal}-{probe,oracle}.log`); ficam identificados como software/sem oráculo, sem hash inventado. O parser ainda passa esses bytes pelo fuzz em CPU.
 - 2.6: comparação de ordem em multiview considera apenas a camada base, como o oráculo. Extensões multilayer/3D não modeladas, PPS fora dos limites normativos e referências não representáveis em StdVideo são sinalizados; a 2.7 deve recusá-los como Unsupported antes de qualquer envio. Bits de extensões futuras declarados ignoráveis pela norma são consumidos até o stop bit.
 - 2.6: PPS pode preceder o SPS referido; seus bytes ficam próprios e a leitura contextual ocorre ao ativar o par. Isso preserva o perfil usado para interpretar extensões e evita descartar PPS ainda sem SPS.

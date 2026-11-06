@@ -239,3 +239,44 @@ fn hvcc_rejects_truncated_arrays_and_parser_data_can_cross_threads() {
         );
     }
 }
+
+#[test]
+fn switching_preloaded_pps_emits_the_matching_parameters_before_each_picture() {
+    use rpv_hevc::{Event, Parser};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/conformance/hevc/fate/PPS_A_qualcomm_7.bit");
+    let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+    let info = d
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut parser = Parser::new(&info).unwrap();
+    let mut current = None;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut frames = 0;
+    while let Some(pkt) = d.read_packet().unwrap() {
+        if pkt.stream != info.index {
+            continue;
+        }
+        for e in parser.push(&pkt).unwrap() {
+            match e {
+                Event::Params(p) => current = Some(p.pps.data.pps_pic_parameter_set_id),
+                Event::Decode(p) => {
+                    assert_eq!(
+                        current,
+                        Some(p.header.pps_pic_parameter_set_id),
+                        "POC {}",
+                        p.header.PicOrderCntVal
+                    );
+                    ids.insert(p.header.pps_pic_parameter_set_id);
+                    frames += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(frames > 1);
+    assert!(ids.len() > 1);
+}

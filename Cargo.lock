@@ -1571,6 +1571,7 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-h264",
+ "rpv-hevc",
  "rpv-mkv",
  "rpv-mp4",
 ]

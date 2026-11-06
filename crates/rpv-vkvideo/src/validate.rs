@@ -269,3 +269,31 @@ mod tests {
         assert!(h264_picture(&p, &limits, &[true; 17], &params()).is_err());
     }
 }
+
+pub(crate) fn level(level: u32, maximum: Option<u32>) -> Result<()> {
+    if maximum.is_none_or(|limit| level > limit) {
+        return Err(rpv_core::Error::Unsupported(
+            "video level exceeds device capabilities".into(),
+        ));
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod level_tests {
+    #[test]
+    fn declared_levels_above_the_device_limit_or_unknown_limits_use_software() {
+        assert!(super::level(6, Some(6)).is_ok());
+        assert!(matches!(
+            super::level(7, Some(6)),
+            Err(rpv_core::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            super::level(0, None),
+            Err(rpv_core::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            super::level(u32::MAX, Some(12)),
+            Err(rpv_core::Error::Unsupported(_))
+        ));
+    }
+}

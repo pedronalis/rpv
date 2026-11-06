@@ -7,7 +7,7 @@ use rpv_core::{Codec, Error, Packet, Result, StreamInfo};
 use rpv_h264::{Event, Parser};
 use std::{collections::VecDeque, sync::Arc};
 
-pub struct VkDecoder {
+pub struct H264Decoder {
     ctx: Arc<DeviceContext>,
     parser: Parser,
     session: Option<Session>,
@@ -16,7 +16,7 @@ pub struct VkDecoder {
     live: [bool; 17],
     recovery: crate::recovery::Recovery,
 }
-impl VkDecoder {
+impl H264Decoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
         if info.codec != Codec::H264 {
             return Err(Error::Unsupported(
@@ -212,6 +212,52 @@ impl VkDecoder {
         self.parser.reset();
         if let Some(s) = &mut self.session {
             s.reset();
+        }
+    }
+}
+
+enum Backend {
+    H264(H264Decoder),
+    Hevc(crate::hevc_decoder::HevcDecoder),
+}
+pub struct VkDecoder {
+    backend: Backend,
+}
+impl VkDecoder {
+    pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
+        let backend = match info.codec {
+            Codec::H264 => Backend::H264(H264Decoder::new(ctx, info)?),
+            Codec::Hevc => Backend::Hevc(crate::hevc_decoder::HevcDecoder::new(ctx, info)?),
+            _ => {
+                return Err(Error::Unsupported(
+                    "Vulkan codec backend not implemented".into(),
+                ));
+            }
+        };
+        Ok(Self { backend })
+    }
+    pub fn send(&mut self, pkt: &Packet) -> Result<()> {
+        match &mut self.backend {
+            Backend::H264(d) => d.send(pkt),
+            Backend::Hevc(d) => d.send(pkt),
+        }
+    }
+    pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
+        match &mut self.backend {
+            Backend::H264(d) => d.receive(),
+            Backend::Hevc(d) => d.receive(),
+        }
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        match &mut self.backend {
+            Backend::H264(d) => d.finish(),
+            Backend::Hevc(d) => d.finish(),
+        }
+    }
+    pub fn flush(&mut self) {
+        match &mut self.backend {
+            Backend::H264(d) => d.flush(),
+            Backend::Hevc(d) => d.flush(),
         }
     }
 }

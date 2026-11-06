@@ -11,3 +11,4 @@ rpv-h264 = { path = "../rpv-h264" }
 rpv-bridge = { path = "../rpv-bridge" }
 rpv-mkv = { path = "../rpv-mkv" }
 rpv-mp4 = { path = "../rpv-mp4" }
+rpv-hevc = { path = "../rpv-hevc" }
