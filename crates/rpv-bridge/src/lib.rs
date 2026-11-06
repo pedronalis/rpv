@@ -471,10 +471,10 @@ impl AudioDecoder for BridgeAudioDecoder {
             let result = (|| {
                 check(av::swr_init(swr))?;
                 let mut samples = vec![0.0f32; f.nb_samples as usize * 2];
-                let mut output = samples.as_mut_ptr() as *mut u8;
+                let output = samples.as_mut_ptr() as *mut u8;
                 let count = av::swr_convert(
                     swr,
-                    &mut output,
+                    &output,
                     f.nb_samples,
                     f.extended_data as *mut *const u8,
                     f.nb_samples,

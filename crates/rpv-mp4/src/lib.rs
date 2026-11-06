@@ -35,7 +35,8 @@ fn signed(d: &[u8], at: usize, n: usize) -> Result<i64> {
 }
 fn atoms(mut data: &[u8], mut base: u64) -> Result<Vec<Atom<'_>>> {
     let mut out = Vec::new();
-    while !data.is_empty() {
+    // Fewer than 8 bytes cannot hold an atom: QuickTime pads lists with a 4-byte zero terminator.
+    while data.len() >= 8 {
         let short = be(data, 0, 4)?;
         let kind = data
             .get(4..8)
@@ -126,9 +127,13 @@ pub struct Mp4Demuxer {
     duration: Option<Duration>,
     scan: u64,
     scanned: usize,
+    /// mdat payload ranges in file order, so a binary search finds the one holding a sample.
     media: Vec<(u64, u64)>,
     remaining: usize,
-    deferred: BTreeMap<u32, Packet>,
+    /// trex defaults of every track, kept for dropped tracks so their fragments can be stepped over.
+    trex: BTreeMap<u32, Defaults>,
+    /// After a seek: video samples before this index precede the keyframe and are skipped.
+    skip_video_before: usize,
 }
 fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
     let bytes = input.read(at, (input.len - at).min(16))?;
@@ -200,16 +205,15 @@ impl Mp4Demuxer {
                 if original_index >= 256 {
                     return Err(invalid("too many tracks"));
                 }
-                match parse_track(a.data, original_index, scale) {
-                    Ok(t) => {
-                        count += t.samples.len();
-                        if count > MAX_SAMPLES {
-                            return Err(invalid("total sample limit"));
-                        }
-                        tracks.push(t);
+                // A track that cannot be read is dropped; the others still play.
+                if let Ok(t) = parse_track(a.data, original_index, scale)
+                    && !tracks.iter().any(|x: &Track| x.id == t.id)
+                {
+                    count += t.samples.len();
+                    if count > MAX_SAMPLES {
+                        return Err(invalid("total sample limit"));
                     }
-                    Err(Error::Unsupported(_)) => {}
-                    Err(e) => return Err(e),
+                    tracks.push(t);
                 }
                 original_index += 1;
             }
@@ -217,28 +221,21 @@ impl Mp4Demuxer {
         if tracks.is_empty() {
             return Err(Error::Unsupported("no supported tracks".into()));
         }
-        let mut ids = BTreeSet::new();
-        for t in &tracks {
-            if !ids.insert(t.id) {
-                return Err(invalid("duplicate track ID"));
-            }
-        }
+        let mut trex = BTreeMap::new();
         if let Some(mvex) = optional(&movie, b"mvex")? {
             for a in atoms(mvex, 0)? {
                 if &a.kind == b"trex" {
-                    let id = u32at(a.data, 4)?;
-                    if let Some(t) = tracks.iter_mut().find(|t| t.id == id) {
-                        if u32at(a.data, 8)? != 1 {
-                            continue;
-                        }
-                        t.defaults = Defaults {
-                            duration: u32at(a.data, 12)?,
-                            size: u32at(a.data, 16)?,
-                            flags: u32at(a.data, 20)?,
-                        };
-                    }
+                    let defaults = Defaults {
+                        duration: u32at(a.data, 12)?,
+                        size: u32at(a.data, 16)?,
+                        flags: u32at(a.data, 20)?,
+                    };
+                    trex.insert(u32at(a.data, 4)?, defaults);
                 }
             }
+        }
+        for t in &mut tracks {
+            t.defaults = trex.get(&t.id).copied().unwrap_or_default();
         }
         let streams: Vec<_> = tracks.iter().map(|t| t.info.clone()).collect();
         let mut samples = Vec::new();
@@ -263,7 +260,8 @@ impl Mp4Demuxer {
             scanned,
             media,
             remaining: MAX_SAMPLES - count,
-            deferred: BTreeMap::new(),
+            trex,
+            skip_video_before: 0,
         })
     }
     /// Read one top-level header, never the media payload. Fragment indexes are built on demand.
@@ -281,16 +279,23 @@ impl Mp4Demuxer {
         if kind == b"mdat" {
             self.media.push((start, end));
         }
-        if kind == b"moof" {
-            if let Ok(data) = self.input.read(start, end - start) {
-                // An invalid fragment is isolated; previously indexed media remains playable.
-                let _ = parse_fragment(&data, start, at, &mut self.tracks, &mut self.remaining);
-                let mut batch = Vec::new();
-                for t in &mut self.tracks {
-                    batch.append(&mut t.samples);
-                }
-                self.samples.extend(interleave(batch, &self.streams));
+        if kind == b"moof"
+            && let Ok(data) = self.input.read(start, end - start)
+        {
+            // An invalid fragment is isolated; previously indexed media remains playable.
+            let _ = parse_fragment(
+                &data,
+                start,
+                at,
+                &mut self.tracks,
+                &self.trex,
+                &mut self.remaining,
+            );
+            let mut batch = Vec::new();
+            for t in &mut self.tracks {
+                batch.append(&mut t.samples);
             }
+            self.samples.extend(interleave(batch, &self.streams));
         }
         true
     }
@@ -309,9 +314,17 @@ impl Demuxer for Mp4Demuxer {
         loop {
             while self.cursor >= self.samples.len() && self.scan_next() {}
             let Some(s) = self.samples.get(self.cursor).copied() else {
-                return Ok(self.deferred.pop_first().map(|(_, p)| p));
+                return Ok(None);
             };
             self.cursor += 1;
+            if self.cursor <= self.skip_video_before
+                && self
+                    .streams
+                    .iter()
+                    .any(|t| t.index == s.stream && t.kind == StreamKind::Video)
+            {
+                continue;
+            }
             let Some(end) = s
                 .offset
                 .checked_add(s.size as u64)
@@ -322,14 +335,16 @@ impl Demuxer for Mp4Demuxer {
             if s.size as u64 > rpv_core::container::MAX_ELEMENT {
                 continue;
             }
-            while !self.media.iter().any(|&(a, b)| s.offset >= a && end <= b)
-                && self.scan < self.input.len
-            {
+            let inside = |media: &[(u64, u64)]| {
+                let i = media.partition_point(|&(a, _)| a <= s.offset);
+                i > 0 && end <= media[i - 1].1
+            };
+            while !inside(&self.media) && self.scan < self.input.len {
                 if !self.scan_next() {
                     break;
                 }
             }
-            if !self.media.iter().any(|&(a, b)| s.offset >= a && end <= b) {
+            if !inside(&self.media) {
                 continue;
             }
             let Ok(data) = self.input.read(s.offset, s.size as u64) else {
@@ -339,82 +354,82 @@ impl Demuxer for Mp4Demuxer {
             if !valid_sample(&data, info) {
                 continue;
             }
-            let mut packet = Packet {
+            return Ok(Some(Packet {
                 stream: s.stream,
                 pts: Some(s.pts),
                 dts: Some(s.dts),
                 duration: Some(s.duration),
                 keyframe: s.key,
                 data,
-            };
-            if info.codec == Codec::Mp3 {
-                let byte = packet.data.get(1).copied().unwrap_or(0);
-                let version = (byte >> 3) & 3;
-                let layer = (byte >> 1) & 3;
-                let samples = if layer == 3 {
-                    384
-                } else if layer == 1 && version != 3 {
-                    576
-                } else {
-                    1152
-                };
-                packet.duration =
-                    Some(samples * info.time_base.den / info.sample_rate.max(1) as i64);
-            }
-            // The comparison bridge's AC-3 parser releases an access unit after seeing the next one.
-            if matches!(info.codec, Codec::Ac3 | Codec::Eac3) {
-                let frames = if info.codec == Codec::Ac3 {
-                    1536
-                } else {
-                    let byte = packet.data.get(4).copied().unwrap_or(0xc0);
-                    if byte >> 6 == 3 {
-                        1536
-                    } else {
-                        [256, 512, 768, 1536][((byte >> 4) & 3) as usize]
-                    }
-                };
-                packet.duration =
-                    Some(frames * info.time_base.den / info.sample_rate.max(1) as i64);
-                if let Some(previous) = self.deferred.insert(s.stream, packet) {
-                    return Ok(Some(previous));
-                }
-                continue;
-            }
-            return Ok(Some(packet));
+            }));
         }
     }
     fn seek(&mut self, to: Duration, _: SeekMode) -> Result<()> {
-        self.deferred.clear();
         let video = self
             .streams
             .iter()
             .find(|s| s.kind == StreamKind::Video)
             .ok_or_else(|| Error::Unsupported("seek requires a video sync track".into()))?;
-        let id = video.index;
-        let target = to.as_secs_f64() * video.time_base.den as f64;
-        while !self
-            .samples
+        let (id, video_base) = (video.index, video.time_base);
+        let target = to.as_secs_f64();
+        // Index fragments until a video sample at or past the target is known; only new samples are checked.
+        let mut checked = 0;
+        while !self.samples[checked..]
             .iter()
-            .any(|s| s.stream == id && s.pts as f64 >= target)
-            && self.scan_next()
-        {}
-        let candidate = self
+            .any(|s| s.stream == id && seconds(s.pts, video_base) >= target)
+        {
+            checked = self.samples.len();
+            if !self.scan_next() {
+                break;
+            }
+        }
+        let key = self
             .samples
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.stream == id && s.key && s.pts as f64 <= target)
+            .filter(|(_, s)| s.stream == id && s.key && seconds(s.pts, video_base) <= target)
             .max_by_key(|(_, s)| s.pts)
             .or_else(|| {
                 self.samples
                     .iter()
                     .enumerate()
                     .find(|(_, s)| s.stream == id && s.key)
-            });
-        self.cursor = candidate
-            .map(|(i, _)| i)
+            })
+            .map(|(i, s)| (i, seconds(s.pts, video_base)))
             .ok_or_else(|| invalid("no video sync sample"))?;
+        // Audio and subtitles stored before the keyframe but due after it still have to play.
+        let base = |stream: u32| {
+            self.streams
+                .iter()
+                .find(|t| t.index == stream)
+                .map(|t| t.time_base)
+        };
+        let first = self.samples[..key.0]
+            .iter()
+            .position(|s| {
+                s.stream != id && base(s.stream).is_some_and(|b| seconds(s.pts, b) >= key.1)
+            })
+            .unwrap_or(key.0);
+        self.cursor = first;
+        self.skip_video_before = key.0;
         Ok(())
     }
+}
+/// FFmpeg's table (libavformat/isom.c); empty entries mean no ISO equivalent.
+const MAC_LANGUAGES: [&str; 139] = [
+    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara",
+    "fin", "gre", "ice", "mlt", "tur", "hr ", "chi", "urd", "hin", "tha", "kor", "lit", "pol",
+    "hun", "est", "lav", "smi", "fo ", "per", "rus", "chi", "", "iri", "alb", "ron", "ces", "slk",
+    "slv", "yid", "sr ", "mac", "bul", "ukr", "bel", "uzb", "kaz", "aze", "aze", "arm", "geo",
+    "mol", "kir", "tgk", "tuk", "mon", "", "pus", "kur", "kas", "snd", "tib", "nep", "san", "mar",
+    "ben", "asm", "guj", "pa ", "ori", "mal", "kan", "tam", "tel", "sin", "bur", "khm", "lao",
+    "vie", "ind", "tgl", "may", "may", "amh", "tir", "orm", "som", "swa", "kin", "run", "nya",
+    "mlg", "epo", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "", "", "", "", "wel", "baq", "cat", "lat", "que", "grn",
+    "aym", "tat", "uig", "dzo", "jav",
+];
+fn seconds(ticks: i64, base: Rational) -> f64 {
+    ticks as f64 * base.num as f64 / base.den.max(1) as f64
 }
 
 fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
@@ -435,10 +450,19 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         return Err(invalid("zero timescale"));
     }
     let lang = be(mdhd, if version == 1 { 32 } else { 20 }, 2)?;
-    let language: String = [10, 5, 0]
-        .iter()
-        .map(|&shift| (((lang >> shift) & 31) as u8 + 0x60) as char)
-        .collect();
+    let language = match lang {
+        0x400.. if lang != 0x7fff => Some(
+            [10, 5, 0]
+                .iter()
+                .map(|&shift| (((lang >> shift) & 31) as u8 + 0x60) as char)
+                .collect(),
+        ),
+        // QuickTime files may carry a Macintosh language code instead of packed ISO 639-2.
+        _ => MAC_LANGUAGES
+            .get(lang as usize)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_string()),
+    };
     let handler = child(mdia, b"hdlr")?;
     let kind = match handler.get(8..12) {
         Some(b"vide") => StreamKind::Video,
@@ -454,7 +478,7 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
             num: 1,
             den: scale as i64,
         },
-        language: Some(language),
+        language,
         title: None,
         default: be(tkhd, 1, 3)? & 1 != 0,
         forced: false,
@@ -473,27 +497,19 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         if v > 1 {
             return Err(invalid("edit version"));
         }
-        let rows = entries(elst, if v == 1 { 20 } else { 12 })?;
-        if rows.len() > 2 {
-            return Err(Error::Unsupported("complex edit list".into()));
-        }
-        let mut normal = false;
-        for row in rows {
-            let n = if v == 1 { 8 } else { 4 };
+        // Leading empty edits and the first media edit position the track. Later edits (trims,
+        // repeats) and playback rates are ignored: the whole media plays instead of the track dropping.
+        let n = if v == 1 { 8 } else { 4 };
+        for row in entries(elst, if v == 1 { 20 } else { 12 })? {
             let duration = be(row, 0, n)?;
             let media_time = signed(row, n, n)?;
-            if be(row, 2 * n, 4)? != 0x10000 {
-                return Err(Error::Unsupported("edit playback rate".into()));
-            }
-            if media_time == -1 && !normal {
+            if media_time == -1 {
                 let converted = (duration as u128 * scale as u128 / movie_scale as u128)
                     .min(i64::MAX as u128) as i64;
                 shift = sum(shift, converted)?;
-            } else if media_time >= 0 && !normal {
+            } else if media_time >= 0 {
                 shift = sum(shift, -media_time)?;
-                normal = true;
-            } else {
-                return Err(Error::Unsupported("complex edit list".into()));
+                break;
             }
         }
     }
@@ -509,17 +525,14 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     Ok(track)
 }
 fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
-    if u32at(data, 4)? != 1 {
-        return Err(Error::Unsupported("multiple sample descriptions".into()));
-    }
+    // With several descriptions the first one decides the codec, as most players do.
     let list = atoms(
         data.get(8..).ok_or_else(|| invalid("sample description"))?,
         0,
     )?;
-    if list.len() != 1 {
-        return Err(invalid("sample descriptions count"));
-    }
-    let a = list[0];
+    let a = *list
+        .first()
+        .ok_or_else(|| invalid("no sample description"))?;
     info.codec = match &a.kind {
         b"avc1" | b"avc3" => Codec::H264,
         b"hev1" | b"hvc1" => Codec::Hevc,
@@ -531,7 +544,7 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
         b"ec-3" => Codec::Eac3,
         b"Opus" => Codec::Opus,
         b"fLaC" => Codec::Flac,
-        b"alac" => return Err(Error::Unsupported("ALAC sample entry".into())),
+        b"alac" => Codec::Alac,
         b"tx3g" => return Err(Error::Unsupported("timed text sample entry".into())),
         _ => return Err(Error::Unsupported("sample entry codec".into())),
     };
@@ -542,9 +555,16 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
             78
         }
         StreamKind::Audio => {
-            info.channels = be(a.data, 16, 2)? as u16;
-            info.sample_rate = u32at(a.data, 24)? >> 16;
-            match be(a.data, 8, 2)? {
+            let version = be(a.data, 8, 2)?;
+            if version == 2 {
+                // QuickTime v2 keeps placeholders in the v0 fields: the real rate is a float64.
+                info.sample_rate = f64::from_bits(be(a.data, 32, 8)?) as u32;
+                info.channels = u32at(a.data, 40)? as u16;
+            } else {
+                info.channels = be(a.data, 16, 2)? as u16;
+                info.sample_rate = u32at(a.data, 24)? >> 16;
+            }
+            match version {
                 0 => 28,
                 1 => 44,
                 2 => 64,
@@ -559,7 +579,24 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
         .ok_or_else(|| invalid("truncated sample entry"))?;
     for c in atoms(children, 0)? {
         match &c.kind {
-            b"avcC" | b"hvcC" | b"av1C" | b"alac" => info.extradata = c.data.to_vec(),
+            b"avcC" | b"hvcC" | b"av1C" => info.extradata = c.data.to_vec(),
+            b"alac" => {
+                // FFmpeg's ALAC decoder takes the whole atom, header included.
+                info.extradata = [
+                    &(c.data.len() as u32 + 8).to_be_bytes()[..],
+                    b"alac",
+                    c.data,
+                ]
+                .concat();
+                if let (Ok(channels), Ok(rate)) = (be(c.data, 13, 1), u32at(c.data, 24)) {
+                    if channels > 0 {
+                        info.channels = channels as u16;
+                    }
+                    if rate > 0 {
+                        info.sample_rate = rate;
+                    }
+                }
+            }
             b"esds" => {
                 let (codec, extra) = esds(c.data.get(4..).ok_or_else(|| invalid("esds version"))?)?;
                 info.codec = codec;
@@ -630,10 +667,10 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
     if info.codec == Codec::Aac && info.extradata.len() >= 2 {
         let channel = (info.extradata[1] >> 3) & 15;
         let channels = [0, 1, 2, 3, 4, 5, 6, 8];
-        if let Some(&n) = channels.get(channel as usize) {
-            if n > 0 {
-                info.channels = n;
-            }
+        if let Some(&n) = channels.get(channel as usize)
+            && n > 0
+        {
+            info.channels = n;
         }
     }
     Ok(())
@@ -693,16 +730,16 @@ fn decoder_config(
             4 => Some(13),
             _ => None,
         };
-        if let Some(n) = skip {
-            if let Some(found) = decoder_config(
+        if let Some(n) = skip
+            && let Some(found) = decoder_config(
                 payload
                     .get(n..)
                     .ok_or_else(|| invalid("descriptor prefix"))?,
                 depth + 1,
                 object,
-            )? {
-                return Ok(Some(found));
-            }
+            )?
+        {
+            return Ok(Some(found));
         }
         data = &data[end..];
     }
@@ -754,11 +791,8 @@ fn parse_samples(stbl: &[u8], track: &mut Track) -> Result<()> {
                 .checked_add(count)
                 .filter(|&v| v <= n)
                 .ok_or_else(|| invalid("composition count"))?;
-            let value = if version == 1 {
-                signed(row, 4, 4)?
-            } else {
-                u32at(row, 4)? as i64
-            };
+            // Signed in both versions: v0 writers store negative offsets too, and FFmpeg reads them so.
+            let value = signed(row, 4, 4)?;
             offsets[at..end].fill(value);
             at = end;
         }
@@ -783,7 +817,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     if mapping.first().is_none_or(|m| m.0 != 1)
         || mapping.windows(2).any(|m| m[0].0 >= m[1].0)
-        || mapping.iter().any(|m| m.1 == 0 || m.2 != 1)
+        || mapping.iter().any(|m| m.1 == 0)
     {
         return Err(invalid("invalid chunk mapping"));
     }
@@ -839,6 +873,7 @@ fn parse_fragment(
     base: u64,
     moof: u64,
     tracks: &mut [Track],
+    trex: &BTreeMap<u32, Defaults>,
     remaining: &mut usize,
 ) -> Result<()> {
     let mut implicit = moof;
@@ -849,9 +884,8 @@ fn parse_fragment(
         let head = child(traf.data, b"tfhd")?;
         let flags = be(head, 1, 3)?;
         let id = u32at(head, 4)?;
-        let Some(track) = tracks.iter_mut().find(|t| t.id == id) else {
-            continue;
-        };
+        // A dropped track's runs are still walked: the next traf's implicit offset starts after them.
+        let mut track = tracks.iter_mut().find(|t| t.id == id);
         let mut at = 8;
         let mut read = |count| {
             let value = be(head, at, count);
@@ -865,10 +899,13 @@ fn parse_fragment(
         } else {
             implicit
         };
-        if flags & 2 != 0 && read(4)? != 1 {
-            return Err(Error::Unsupported("fragment sample description".into()));
+        if flags & 2 != 0 {
+            read(4)?;
         }
-        let mut defaults = track.defaults;
+        let mut defaults = track.as_ref().map_or_else(
+            || trex.get(&id).copied().unwrap_or_default(),
+            |t| t.defaults,
+        );
         if flags & 8 != 0 {
             defaults.duration = read(4)? as u32;
         }
@@ -886,7 +923,7 @@ fn parse_fragment(
             i64::try_from(be(tfdt, 4, if v == 1 { 8 } else { 4 })?)
                 .map_err(|_| invalid("decode time overflow"))?
         } else {
-            track.next_dts
+            track.as_ref().map_or(0, |t| t.next_dts)
         };
         let mut next = base_offset;
         for run in atoms(traf.data, traf.start + 8)? {
@@ -900,10 +937,6 @@ fn parse_fragment(
             }
             let flags = be(data, 1, 3)?;
             let n = u32at(data, 4)? as usize;
-            if n > *remaining {
-                return Err(invalid("fragment sample limit"));
-            }
-            *remaining -= n;
             let mut at = 8;
             if flags & 1 != 0 {
                 let delta = signed(data, at, 4)?;
@@ -923,11 +956,18 @@ fn parse_fragment(
                 None
             };
             let stride = (flags & 0xf00).count_ones() as usize * 4;
-            if at
-                .checked_add(n * stride)
+            if n.checked_mul(stride)
+                .and_then(|v| v.checked_add(at))
                 .is_none_or(|end| end > data.len())
             {
                 return Err(invalid("truncated run samples"));
+            }
+            // The budget is charged only for runs that really hold their samples.
+            if track.is_some() {
+                if n > *remaining {
+                    return Err(invalid("fragment sample limit"));
+                }
+                *remaining -= n;
             }
             for i in 0..n {
                 let mut value = |flag, default| -> Result<u32> {
@@ -949,29 +989,28 @@ fn parse_fragment(
                         defaults.flags
                     },
                 )?;
-                let cts = value(0x800, 0)?;
-                let cts = if version == 1 {
-                    cts as i32 as i64
-                } else {
-                    cts as i64
-                };
-                let shifted = sum(dts, track.shift)?;
-                track.samples.push(Sample {
-                    stream: track.info.index,
-                    offset: next,
-                    size,
-                    pts: sum(shifted, cts)?,
-                    dts: shifted,
-                    duration: duration as i64,
-                    key: sample_flags & 0x10000 == 0,
-                });
+                let cts = value(0x800, 0)? as i32 as i64;
+                if let Some(track) = track.as_mut() {
+                    let shifted = sum(dts, track.shift)?;
+                    track.samples.push(Sample {
+                        stream: track.info.index,
+                        offset: next,
+                        size,
+                        pts: sum(shifted, cts)?,
+                        dts: shifted,
+                        duration: duration as i64,
+                        key: sample_flags & 0x10000 == 0,
+                    });
+                }
                 next = next
                     .checked_add(size as u64)
                     .ok_or_else(|| invalid("fragment offset overflow"))?;
                 dts = sum(dts, duration as i64)?;
             }
         }
-        track.next_dts = dts;
+        if let Some(track) = track {
+            track.next_dts = dts;
+        }
         implicit = next;
     }
     Ok(())
@@ -1027,31 +1066,61 @@ fn esds(data: &[u8]) -> Result<(Codec, Vec<u8>)> {
     Ok((codec, extra))
 }
 
+/// Rejects only samples whose NAL lengths run past the data or that hold no usable unit;
+/// empty NALs and short zero padding at the end are left for the decoder, as FFmpeg does.
 fn valid_sample(data: &[u8], info: &StreamInfo) -> bool {
     let count = match info.codec {
-        Codec::H264 => info.extradata.get(4).map(|n| (n & 3) + 1),
-        Codec::Hevc => info.extradata.get(21).map(|n| (n & 3) + 1),
+        Codec::H264 => info.extradata.get(4).map(|n| (n & 3) as usize + 1),
+        Codec::Hevc => info.extradata.get(21).map(|n| (n & 3) as usize + 1),
         _ => return true,
     };
     let Some(count) = count else { return false };
     let mut at = 0usize;
     let mut units = 0;
-    while at < data.len() {
-        let Ok(n) = be(data, at, count as usize) else {
+    while data.len() - at >= count {
+        let Ok(n) = be(data, at, count) else {
             return false;
         };
-        at += count as usize;
-        let Some(end) = at
-            .checked_add(n as usize)
-            .filter(|&e| n > 0 && e <= data.len())
-        else {
+        at += count;
+        if n == 0 {
+            continue;
+        }
+        let Some(end) = at.checked_add(n as usize).filter(|&e| e <= data.len()) else {
             return false;
         };
-        if data[at] & 0x80 != 0 {
-            return false;
+        if data[at] & 0x80 == 0 {
+            units += 1;
         }
         at = end;
-        units += 1;
     }
     units > 0
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nal_validation_tolerates_empty_units_and_short_padding() {
+        let info = StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Codec::H264,
+            time_base: Rational { num: 1, den: 1 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: vec![1, 100, 0, 31, 0xff],
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let unit = [0, 0, 0, 2, 0x65, 0x88];
+        assert!(valid_sample(&unit, &info));
+        assert!(valid_sample(&[&[0, 0, 0, 0][..], &unit].concat(), &info));
+        assert!(valid_sample(&[&unit[..], &[0, 0]].concat(), &info));
+        assert!(!valid_sample(&[0, 0, 0, 0], &info));
+        assert!(!valid_sample(&[0, 0, 0, 9, 0x65], &info));
+        assert!(!valid_sample(&[0, 0, 0, 1, 0x80], &info));
+    }
 }

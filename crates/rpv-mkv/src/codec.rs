@@ -2,7 +2,14 @@
 use rpv_core::Codec;
 
 /// Returns the codec and, when the container wraps or omits it, the extradata the decoder expects.
-pub fn resolve(id: &str, private: &[u8], core_rate: u32, out_rate: u32, channels: u16, bit_depth: u64) -> (Codec, Option<Vec<u8>>) {
+pub fn resolve(
+    id: &str,
+    private: &[u8],
+    core_rate: u32,
+    out_rate: u32,
+    channels: u16,
+    bit_depth: u64,
+) -> (Codec, Option<Vec<u8>>) {
     if id == "V_MS/VFW/FOURCC" && private.len() >= 40 {
         return (fourcc(&private[16..20]), Some(private[40..].to_vec()));
     }
@@ -41,9 +48,19 @@ pub fn resolve(id: &str, private: &[u8], core_rate: u32, out_rate: u32, channels
         _ if id.starts_with("A_WAVPACK4") => other("wavpack"),
         _ if id.starts_with("A_PCM/INT/LIT") => pcm(bit_depth, "le"),
         _ if id.starts_with("A_PCM/INT/BIG") => pcm(bit_depth, "be"),
-        _ if id.starts_with("A_PCM/FLOAT/IEEE") => other(if bit_depth == 64 { "pcm_f64le" } else { "pcm_f32le" }),
+        _ if id.starts_with("A_PCM/FLOAT/IEEE") => other(if bit_depth == 64 {
+            "pcm_f64le"
+        } else {
+            "pcm_f32le"
+        }),
         _ if id.starts_with("S_TEXT/UTF8") || id.starts_with("S_TEXT/ASCII") => Codec::Srt,
-        _ if id.starts_with("S_TEXT/ASS") || id.starts_with("S_TEXT/SSA") || id.starts_with("S_ASS") || id.starts_with("S_SSA") => Codec::Ass,
+        _ if id.starts_with("S_TEXT/ASS")
+            || id.starts_with("S_TEXT/SSA")
+            || id.starts_with("S_ASS")
+            || id.starts_with("S_SSA") =>
+        {
+            Codec::Ass
+        }
         _ if id.starts_with("S_HDMV/PGS") => Codec::Pgs,
         _ if id.starts_with("S_HDMV/TEXTST") => other("hdmv_text_subtitle"),
         _ if id.starts_with("S_VOBSUB") => Codec::VobSub,
@@ -55,7 +72,9 @@ pub fn resolve(id: &str, private: &[u8], core_rate: u32, out_rate: u32, channels
         // Legacy AAC IDs carry the profile in the name instead of an AudioSpecificConfig.
         Codec::Aac if private.is_empty() => Some(aac_config(id, core_rate, out_rate, channels)),
         // The decoder wants the bare STREAMINFO block, without the "fLaC" marker and block header.
-        Codec::Flac if private.starts_with(b"fLaC") && private.len() >= 42 => Some(private[8..42].to_vec()),
+        Codec::Flac if private.starts_with(b"fLaC") && private.len() >= 42 => {
+            Some(private[8..42].to_vec())
+        }
         _ => None,
     };
     (codec, extradata)
@@ -68,13 +87,27 @@ fn pcm(bit_depth: u64, endian: &str) -> Codec {
         _ => Codec::Other(format!("pcm_s16{endian}")),
     }
 }
-const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+const AAC_RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
 /// Builds the AudioSpecificConfig exactly as FFmpeg's Matroska reader does for name-only AAC tracks.
 fn aac_config(id: &str, core_rate: u32, out_rate: u32, channels: u16) -> Vec<u8> {
-    let profile = ["MAIN", "LC", "SSR"].iter().position(|p| id.contains(p)).unwrap_or(3) as u8 + 1;
-    let index = |rate: u32| AAC_RATES.iter().position(|&r| r == rate).unwrap_or(AAC_RATES.len()) as u8;
+    let profile = ["MAIN", "LC", "SSR"]
+        .iter()
+        .position(|p| id.contains(p))
+        .unwrap_or(3) as u8
+        + 1;
+    let index = |rate: u32| {
+        AAC_RATES
+            .iter()
+            .position(|&r| r == rate)
+            .unwrap_or(AAC_RATES.len()) as u8
+    };
     let sri = index(core_rate);
-    let mut config = vec![(profile << 3) | ((sri & 0x0e) >> 1), ((sri & 1) << 7) | ((channels as u8) << 3)];
+    let mut config = vec![
+        (profile << 3) | ((sri & 0x0e) >> 1),
+        ((sri & 1) << 7) | ((channels as u8) << 3),
+    ];
     if id.contains("SBR") {
         config.extend([0x56, 0xe5, 0x80 | (index(out_rate) << 3)]);
     }
@@ -106,7 +139,11 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
     let u16le = |at: usize| u16::from_le_bytes([private[at], private[at + 1]]);
     let mut tag = u16le(0);
     let bits = u16le(14);
-    let size = if private.len() >= 18 { u16le(16) as usize } else { 0 };
+    let size = if private.len() >= 18 {
+        u16le(16) as usize
+    } else {
+        0
+    };
     let mut extra = private.get(18..).unwrap_or_default();
     extra = &extra[..size.min(extra.len())];
     // WAVE_FORMAT_EXTENSIBLE keeps the real tag in the first two bytes of its SubFormat GUID.

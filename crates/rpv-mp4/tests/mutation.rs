@@ -69,7 +69,7 @@ fn mutation_campaign() {
             let at = (next(&mut state) % data.len() as u64) as usize;
             data[at] ^= next(&mut state) as u8;
         }
-        if next(&mut state) % 4 == 0 {
+        if next(&mut state).is_multiple_of(4) {
             let len = next(&mut state) % data.len() as u64;
             data.truncate(len as usize);
         }

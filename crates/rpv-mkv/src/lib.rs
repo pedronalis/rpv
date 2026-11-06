@@ -21,7 +21,16 @@ const CHAPTERS: u64 = 0x1043a770;
 const TAGS: u64 = 0x1254c367;
 const TIMESTAMP: u64 = 0xe7;
 /// Any of these ends an unknown-size cluster.
-const LEVEL1: [u64; 8] = [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES, CLUSTER, CHAPTERS, TAGS];
+const LEVEL1: [u64; 8] = [
+    SEEK_HEAD,
+    INFO,
+    TRACKS,
+    ATTACHMENTS,
+    CUES,
+    CLUSTER,
+    CHAPTERS,
+    TAGS,
+];
 /// A frame that inflates past this is treated as corrupt.
 const MAX_INFLATED: usize = 64 << 20;
 /// Attachment bytes kept in memory; attachments past this budget are skipped.
@@ -170,7 +179,11 @@ impl MkvDemuxer {
         let mut i = 0;
         while let Some(&(id, position)) = meta.seeks.get(i) {
             i += 1;
-            let Some(at) = this.segment_start.checked_add(position).filter(|&p| p < this.segment_end) else {
+            let Some(at) = this
+                .segment_start
+                .checked_add(position)
+                .filter(|&p| p < this.segment_end)
+            else {
                 continue;
             };
             if meta.visited.contains(&at) || (id != SEEK_HEAD && meta.done.contains(&id)) {
@@ -358,7 +371,11 @@ impl MkvDemuxer {
             }
             let Some(time) = time else { continue };
             for (track, position) in positions {
-                if let Some(at) = self.segment_start.checked_add(position).filter(|&p| p < self.segment_end) {
+                if let Some(at) = self
+                    .segment_start
+                    .checked_add(position)
+                    .filter(|&p| p < self.segment_end)
+                {
                     self.cues.push((time, track, at));
                 }
             }
@@ -375,7 +392,9 @@ impl MkvDemuxer {
         let Some(track) = self.tracks.iter_mut().find(|t| t.number == number) else {
             return Ok(());
         };
-        let base = time.checked_add(rel).ok_or_else(|| invalid("timestamp overflow"))?;
+        let base = time
+            .checked_add(rel)
+            .ok_or_else(|| invalid("timestamp overflow"))?;
         let delay = ((track.delay_ns as i128 + self.scale as i128 / 2) / self.scale as i128) as i64;
         let count = sizes.len() as i128;
         let block_duration = duration.map(|d| d as i128).or_else(|| {
@@ -394,7 +413,10 @@ impl MkvDemuxer {
                 }
                 None => (running.map(i128::from), None),
             };
-            let explicit = explicit.map(i64::try_from).transpose().map_err(|_| invalid("lace duration overflow"))?;
+            let explicit = explicit
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| invalid("lace duration overflow"))?;
             let duration = explicit.or_else(|| packet_duration(track, &bytes, self.scale));
             if block_duration.is_none() {
                 running = running.zip(duration).and_then(|(o, d)| o.checked_add(d));
@@ -428,9 +450,13 @@ impl MkvDemuxer {
         let mut at = from;
         while at + 4 <= self.input.len {
             let n = (self.input.len - at).min(1 << 16);
-            let Ok(chunk) = self.input.read(at, n) else { break };
+            let Ok(chunk) = self.input.read(at, n) else {
+                break;
+            };
             for i in 0..chunk.len().saturating_sub(3) {
-                if chunk[i..i + 4] == [0x1f, 0x43, 0xb6, 0x75] && self.plausible_cluster(at + i as u64) {
+                if chunk[i..i + 4] == [0x1f, 0x43, 0xb6, 0x75]
+                    && self.plausible_cluster(at + i as u64)
+                {
                     self.top = at + i as u64;
                     return;
                 }
@@ -457,7 +483,9 @@ impl MkvDemuxer {
             let mut list = vec![];
             let mut at = self.first_cluster;
             while at < self.segment_end && list.len() < 1_000_000 {
-                let Ok((e, _)) = header(&mut self.input, at, self.segment_end) else { break };
+                let Ok((e, _)) = header(&mut self.input, at, self.segment_end) else {
+                    break;
+                };
                 if e.id != CLUSTER {
                     if e.unknown || e.end <= at {
                         break;
@@ -467,13 +495,20 @@ impl MkvDemuxer {
                 }
                 let (mut time, mut end, mut child) = (0, e.end, e.data);
                 while child < e.end {
-                    let Ok((c, _)) = header(&mut self.input, child, e.end) else { break };
+                    let Ok((c, _)) = header(&mut self.input, child, e.end) else {
+                        break;
+                    };
                     if LEVEL1.contains(&c.id) {
                         end = child;
                         break;
                     }
                     if c.id == TIMESTAMP {
-                        time = self.input.read(c.data, c.end - c.data).ok().and_then(|v| uint(&v).ok()).unwrap_or(0) as i64;
+                        time = self
+                            .input
+                            .read(c.data, c.end - c.data)
+                            .ok()
+                            .and_then(|v| uint(&v).ok())
+                            .unwrap_or(0) as i64;
                         if !e.unknown {
                             break;
                         }
@@ -528,7 +563,10 @@ impl Demuxer for MkvDemuxer {
                 }
                 match header(&mut self.input, self.top, self.segment_end) {
                     Ok((e, _)) if e.id == CLUSTER => {
-                        self.cluster = Some(Cluster { end: e.end, time: 0 });
+                        self.cluster = Some(Cluster {
+                            end: e.end,
+                            time: 0,
+                        });
                         self.cursor = e.data;
                         self.top = e.end;
                     }
@@ -577,9 +615,14 @@ impl Demuxer for MkvDemuxer {
                     let _ = self.block(&data, cluster.time, false, None);
                 }
                 0xa0 => {
-                    let Ok(children) = elements(&data) else { continue };
+                    let Ok(children) = elements(&data) else {
+                        continue;
+                    };
                     let key = !children.iter().any(|(id, _)| *id == 0xfb);
-                    let duration = children.iter().find(|(id, _)| *id == 0x9b).and_then(|(_, v)| uint(v).ok());
+                    let duration = children
+                        .iter()
+                        .find(|(id, _)| *id == 0x9b)
+                        .and_then(|(_, v)| uint(v).ok());
                     if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
                         let _ = self.block(block, cluster.time, key, duration);
                     }
@@ -590,13 +633,24 @@ impl Demuxer for MkvDemuxer {
     }
     fn seek(&mut self, to: Duration, _mode: SeekMode) -> Result<()> {
         let ticks = (to.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
-        let cue = self.cues.iter().rev().find(|c| c.0 <= ticks).or(self.cues.first()).map(|c| c.2);
+        let cue = self
+            .cues
+            .iter()
+            .rev()
+            .find(|c| c.0 <= ticks)
+            .or(self.cues.first())
+            .map(|c| c.2);
         let (target, need_key) = match cue {
             Some(at) if self.is_cluster(at) => (at, false),
             _ => {
                 let first = self.first_cluster;
                 let index = self.index();
-                let at = index.iter().rev().find(|c| c.0 <= ticks).or(index.first()).map_or(first, |c| c.1);
+                let at = index
+                    .iter()
+                    .rev()
+                    .find(|c| c.0 <= ticks)
+                    .or(index.first())
+                    .map_or(first, |c| c.1);
                 (at, true)
             }
         };
@@ -648,8 +702,14 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
             0xe0 => {
                 for (id, value) in elements(value)? {
                     match id {
-                        0xb0 => info.width = u32::try_from(uint(value)?).map_err(|_| invalid("width overflow"))?,
-                        0xba => info.height = u32::try_from(uint(value)?).map_err(|_| invalid("height overflow"))?,
+                        0xb0 => {
+                            info.width = u32::try_from(uint(value)?)
+                                .map_err(|_| invalid("width overflow"))?
+                        }
+                        0xba => {
+                            info.height = u32::try_from(uint(value)?)
+                                .map_err(|_| invalid("height overflow"))?
+                        }
                         _ => (),
                     }
                 }
@@ -659,7 +719,10 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                     match id {
                         0xb5 => rate = float(value)?,
                         0x78b5 => output_rate = Some(float(value)?),
-                        0x9f => info.channels = u16::try_from(uint(value)?).map_err(|_| invalid("channel count overflow"))?,
+                        0x9f => {
+                            info.channels = u16::try_from(uint(value)?)
+                                .map_err(|_| invalid("channel count overflow"))?
+                        }
                         0x6264 => bit_depth = uint(value)?,
                         _ => (),
                     }
@@ -670,7 +733,8 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                     if id != 0x6240 {
                         continue;
                     }
-                    let (mut order, mut scope, mut encoding_type, mut algorithm, mut settings) = (0, 1, 0, 0, vec![]);
+                    let (mut order, mut scope, mut encoding_type, mut algorithm, mut settings) =
+                        (0, 1, 0, 0, vec![]);
                     for (id, value) in elements(encoding)? {
                         match id {
                             0x5031 => order = uint(value)?,
@@ -714,7 +778,11 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
             info.extradata = decode(std::slice::from_ref(encoding), &info.extradata)?;
         }
     }
-    let encodings = encodings.into_iter().filter(|e| e.1 & 1 != 0).map(|e| e.2).collect();
+    let encodings = encodings
+        .into_iter()
+        .filter(|e| e.1 & 1 != 0)
+        .map(|e| e.2)
+        .collect();
     let mut core_rate = 0;
     if info.kind == StreamKind::Audio {
         if !(1.0..=768000.0).contains(&rate) {
@@ -722,23 +790,43 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
         }
         core_rate = rate as u32;
         // Matches FFmpeg: the stream reports the output rate, which SBR doubles.
-        info.sample_rate = output_rate.filter(|r| (1.0..=768000.0).contains(r)).map_or(core_rate, |r| r as u32);
+        info.sample_rate = output_rate
+            .filter(|r| (1.0..=768000.0).contains(r))
+            .map_or(core_rate, |r| r as u32);
         info.channels = info.channels.max(1);
     }
-    let (codec, extradata) = codec::resolve(&codec_id, &info.extradata, core_rate, info.sample_rate, info.channels, bit_depth);
+    let (codec, extradata) = codec::resolve(
+        &codec_id,
+        &info.extradata,
+        core_rate,
+        info.sample_rate,
+        info.channels,
+        bit_depth,
+    );
     info.codec = codec;
     if let Some(extradata) = extradata {
         info.extradata = extradata;
     }
-    Ok(Some(Track { number, info, default_ns, delay_ns, core_rate, reorder: 0, pts: vec![], encodings }))
+    Ok(Some(Track {
+        number,
+        info,
+        default_ns,
+        delay_ns,
+        core_rate,
+        reorder: 0,
+        pts: vec![],
+        encodings,
+    }))
 }
 fn decode(encodings: &[Encoding], payload: &[u8]) -> Result<Vec<u8>> {
     let mut data = payload.to_vec();
     for encoding in encodings {
         data = match encoding {
             Encoding::Strip(prefix) => [prefix.as_slice(), &data].concat(),
-            Encoding::Zlib => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, MAX_INFLATED)
-                .map_err(|_| invalid("corrupt zlib frame"))?,
+            Encoding::Zlib => {
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, MAX_INFLATED)
+                    .map_err(|_| invalid("corrupt zlib frame"))?
+            }
         };
     }
     Ok(data)
@@ -770,7 +858,9 @@ fn lacing(data: &[u8], at: &mut usize, mode: u8) -> Result<Vec<usize>> {
             let mut size = 0usize;
             loop {
                 let b = take(data, at, 1)?[0];
-                size = size.checked_add(b as usize).ok_or_else(|| invalid("lace overflow"))?;
+                size = size
+                    .checked_add(b as usize)
+                    .ok_or_else(|| invalid("lace overflow"))?;
                 if b != 255 {
                     break;
                 }
@@ -791,8 +881,15 @@ fn lacing(data: &[u8], at: &mut usize, mode: u8) -> Result<Vec<usize>> {
             sizes.push(previous as usize);
         }
     }
-    let sum = sizes.iter().try_fold(0usize, |a, &b| a.checked_add(b)).ok_or_else(|| invalid("lace overflow"))?;
-    sizes.push((data.len() - *at).checked_sub(sum).ok_or_else(|| invalid("laces exceed block"))?);
+    let sum = sizes
+        .iter()
+        .try_fold(0usize, |a, &b| a.checked_add(b))
+        .ok_or_else(|| invalid("lace overflow"))?;
+    sizes.push(
+        (data.len() - *at)
+            .checked_sub(sum)
+            .ok_or_else(|| invalid("laces exceed block"))?,
+    );
     Ok(sizes)
 }
 fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
@@ -805,7 +902,10 @@ fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
         Codec::Mp3 => {
             // MPEG-1 Layer III frames hold 1152 samples; MPEG-2 and 2.5 hold 576.
             let version = (*data.get(1)? >> 3) & 3;
-            (if version == 3 { 1152 } else { 576 }, track.info.sample_rate)
+            (
+                if version == 3 { 1152 } else { 576 },
+                track.info.sample_rate,
+            )
         }
         Codec::Opus => {
             let toc = *data.first()?;
@@ -832,7 +932,11 @@ fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
                 8..=15 => 256 << (code - 8),
                 6 | 7 => {
                     let first = *data.get(4)?;
-                    let len = if first < 128 { 1 } else { first.leading_ones() as usize };
+                    let len = if first < 128 {
+                        1
+                    } else {
+                        first.leading_ones() as usize
+                    };
                     let p = 4 + len;
                     if code == 6 {
                         *data.get(p)? as u64 + 1

@@ -33,10 +33,10 @@ impl Catalog {
         for (name, data) in attachments {
             this.add(Arc::from(data.as_slice()), None, Some(name), true);
         }
-        if let Some(path) = override_font {
-            if let Ok(data) = std::fs::read(path) {
-                this.add(Arc::from(data), Some(path), None, true);
-            }
+        if let Some(path) = override_font
+            && let Ok(data) = std::fs::read(path)
+        {
+            this.add(Arc::from(data), Some(path), None, true);
         }
         let mut roots = vec![];
         #[cfg(windows)]
@@ -58,10 +58,10 @@ impl Catalog {
             discover(&root, &mut files);
         }
         for path in files {
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024) {
-                if let Ok(data) = std::fs::read(&path) {
-                    this.add(Arc::from(data), Some(&path), None, false);
-                }
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
+                && let Ok(data) = std::fs::read(&path)
+            {
+                this.add(Arc::from(data), Some(&path), None, false);
             }
         }
         this.faces.sort_by_key(|f| f.score);
@@ -99,7 +99,7 @@ impl Catalog {
                 .collect();
             coverage.sort_unstable();
             coverage.dedup();
-            let variable = font.axes().iter().any(|a| a.tag().to_string() == "wght");
+            let variable = font.axes().iter().any(|a| a.tag() == "wght");
             let weight = if variable {
                 650.0
             } else {

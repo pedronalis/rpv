@@ -154,10 +154,9 @@ impl App {
                 }
                 if let Ok(Some(saved)) =
                     rpv::controls::load_position(&rpv::controls::state_path(), &next)
+                    && let Err(e) = p.restore(&saved)
                 {
-                    if let Err(e) = p.restore(&saved) {
-                        return self.fail(el, e);
-                    }
+                    return self.fail(el, e);
                 }
                 self.text_renderer = rpv::overlay::OverlayThread::new(
                     p.demux.attachments(),
@@ -291,10 +290,10 @@ impl App {
         } else {
             gpu.draw_test_pattern(self.bar_x)
         };
-        if let Some(path) = self.opts.dump_frame.take() {
-            if let Err(e) = gpu.dump_video(&path) {
-                return self.fail(el, e);
-            }
+        if let Some(path) = self.opts.dump_frame.take()
+            && let Err(e) = gpu.dump_video(&path)
+        {
+            return self.fail(el, e);
         }
         let took = t0.elapsed();
         if took > Duration::from_millis(50) {
@@ -315,11 +314,15 @@ impl App {
                         } else {
                             // Frames queued during preroll still show the first image; FIFO shows them one
                             // refresh apart after the last reported present.
-                            let until = rows.iter().filter(|r| r.actual_ns > 0).max_by_key(|r| r.seq).map_or(0, |r| {
-                                let queued = gpu.present_id.saturating_sub(r.seq);
-                                (r.actual_ns + queued * gpu.refresh_period_ns())
-                                    .saturating_sub(rpv_bridge::monotonic_ns())
-                            });
+                            let until = rows
+                                .iter()
+                                .filter(|r| r.actual_ns > 0)
+                                .max_by_key(|r| r.seq)
+                                .map_or(0, |r| {
+                                    let queued = gpu.present_id.saturating_sub(r.seq);
+                                    (r.actual_ns + queued * gpu.refresh_period_ns())
+                                        .saturating_sub(rpv_bridge::monotonic_ns())
+                                });
                             media.audio.resume_after(until as f64 / 1e9);
                         }
                     }
@@ -455,17 +458,17 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::ArrowDown) => self.seek_by(el, -60.0),
                     Key::Named(NamedKey::ArrowUp) => self.seek_by(el, 60.0),
                     Key::Character("#") => {
-                        if let Some(p) = &mut self.playback {
-                            if let Err(e) = p.cycle_audio() {
-                                self.fail(el, e);
-                            }
+                        if let Some(p) = &mut self.playback
+                            && let Err(e) = p.cycle_audio()
+                        {
+                            self.fail(el, e);
                         }
                     }
                     Key::Character("j") => {
-                        if let Some(p) = &mut self.playback {
-                            if let Err(e) = p.cycle_subtitle() {
-                                self.fail(el, e);
-                            }
+                        if let Some(p) = &mut self.playback
+                            && let Err(e) = p.cycle_subtitle()
+                        {
+                            self.fail(el, e);
                         }
                     }
                     Key::Character("v") => {

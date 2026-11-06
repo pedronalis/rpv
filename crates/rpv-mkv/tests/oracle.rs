@@ -39,12 +39,34 @@ fn packets_match_bridge() {
             "{name} streams"
         );
         for (a, b) in own.streams().iter().zip(bridge.streams()) {
-            assert_eq!((a.index,a.kind,a.time_base,&a.language,&a.title,a.default,a.forced),(b.index,b.kind,b.time_base,&b.language,&b.title,b.default,b.forced),"{name} track metadata");
+            assert_eq!(
+                (
+                    a.index,
+                    a.kind,
+                    a.time_base,
+                    &a.language,
+                    &a.title,
+                    a.default,
+                    a.forced
+                ),
+                (
+                    b.index,
+                    b.kind,
+                    b.time_base,
+                    &b.language,
+                    &b.title,
+                    b.default,
+                    b.forced
+                ),
+                "{name} track metadata"
+            );
             // FFmpeg lifts in-band headers (the MPEG-4 VOL of VfW video) into extradata while probing;
             // the container stores none, and the decoder reads them from the first packet anyway.
             let first = |index: u32| {
                 let mut d = MkvDemuxer::open(&path).unwrap();
-                std::iter::from_fn(|| d.read_packet().unwrap()).find(|p| p.stream == index).map(|p| p.data)
+                std::iter::from_fn(|| d.read_packet().unwrap())
+                    .find(|p| p.stream == index)
+                    .map(|p| p.data)
             };
             let lifted = a.extradata.is_empty()
                 && !b.extradata.is_empty()

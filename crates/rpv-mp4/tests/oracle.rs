@@ -20,6 +20,8 @@ fn regular_and_fragmented_packets_match_bridge() {
                 "mp4-vp9.mp4",
                 "mp4-mpeg4.mp4",
                 "mp4-mp3.mp4",
+                "mp4-alac.mp4",
+                "mov-aac51.mov",
             ]
             .into_iter()
             .map(String::from),
@@ -64,35 +66,51 @@ fn regular_and_fragmented_packets_match_bridge() {
                 a.index
             );
         }
-        let mut n = 0;
-        loop {
-            match (own.read_packet().unwrap(), oracle.read_packet().unwrap()) {
-                (None, None) => break,
-                (Some(a), Some(b)) => assert_eq!(
-                    (
-                        a.stream,
-                        a.pts,
-                        a.dts,
-                        a.duration,
-                        a.keyframe,
-                        a.data.len(),
-                        md5(&a.data)
-                    ),
-                    (
-                        b.stream,
-                        b.pts,
-                        b.dts,
-                        b.duration,
-                        b.keyframe,
-                        b.data.len(),
-                        md5(&b.data)
-                    ),
-                    "{name} packet {n}"
-                ),
-                _ => panic!("{name} count {n}"),
+        // Streams are compared one by one: FFmpeg's AC-3 parser holds each access unit until the
+        // next arrives, which changes the interleaving but never a stream's own sequence.
+        let packets = |d: &mut dyn rpv_core::Demuxer| {
+            let mut by_stream = std::collections::BTreeMap::<u32, Vec<_>>::new();
+            while let Some(p) = d.read_packet().unwrap() {
+                by_stream.entry(p.stream).or_default().push((
+                    p.pts,
+                    p.dts,
+                    p.duration,
+                    p.keyframe,
+                    p.data.len(),
+                    md5(&p.data),
+                ));
             }
-            n += 1;
+            by_stream
+        };
+        let (a, b) = (packets(&mut own), packets(&mut oracle));
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "{name} streams with packets"
+        );
+        for (stream, list) in &a {
+            assert_eq!(list.len(), b[stream].len(), "{name} stream {stream} count");
+            for (i, (x, y)) in list.iter().zip(&b[stream]).enumerate() {
+                // For MP3, AC-3 and E-AC-3 FFmpeg's parser replaces the stts duration with the codec
+                // frame length (1152, 1536), even where the file trims it (1144, 1008); the container's
+                // value is kept, so only timestamps and data are compared for those codecs.
+                let (mut x, mut y) = (x.clone(), y.clone());
+                let codec = &own
+                    .streams()
+                    .iter()
+                    .find(|t| t.index == *stream)
+                    .unwrap()
+                    .codec;
+                if matches!(
+                    codec,
+                    rpv_core::Codec::Mp3 | rpv_core::Codec::Ac3 | rpv_core::Codec::Eac3
+                ) {
+                    (x.2, y.2) = (None, None);
+                }
+                assert_eq!(x, y, "{name} stream {stream} packet {i}");
+            }
         }
+        let n: usize = a.values().map(Vec::len).sum();
         own.seek(Duration::from_secs(1), SeekMode::Exact).unwrap();
         assert!(own.read_packet().unwrap().is_some());
         println!("{name}: {n} identical packets");

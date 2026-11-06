@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn refresh_falls_back_to_median_interval() {
-        let r = analyze(&rows(&[0, 6944, 13888, 20832], 0)[1..].to_vec());
+        let r = analyze(&rows(&[0, 6944, 13888, 20832], 0)[1..]);
         assert_eq!((r.refresh_ns, r.missed), (6944, 0));
     }
 

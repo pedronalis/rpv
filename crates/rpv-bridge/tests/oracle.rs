@@ -102,7 +102,7 @@ fn multichannel_center_reaches_both_stereo_channels() {
         decoder.send(&packet).unwrap();
         while let Some(frame) = decoder.receive().unwrap() {
             assert_eq!(frame.channels, 2);
-            for pair in frame.samples.chunks_exact(2) {
+            for pair in frame.samples.as_chunks::<2>().0 {
                 energy[0] += pair[0].abs() as f64;
                 energy[1] += pair[1].abs() as f64;
             }
