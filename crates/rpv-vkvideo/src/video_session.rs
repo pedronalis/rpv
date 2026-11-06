@@ -35,6 +35,14 @@ pub(crate) fn profile<T>(caps: &CodecCaps, f: impl FnOnce(&vk::VideoProfileInfoK
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
                 .push(&mut codec))
         }
+        Codec::Av1 => {
+            let mut codec = vk::VideoDecodeAV1ProfileInfoKHR::default()
+                .std_profile(caps.profile)
+                .film_grain_support(false);
+            f(&base
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
+                .push(&mut codec))
+        }
         _ => unreachable!("video session codec must have a native backend"),
     }
 }

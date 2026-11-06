@@ -46,6 +46,22 @@ impl Buffer {
         usage: vk::BufferUsageFlags,
         profile: Option<&vk::VideoProfileInfoKHR<'_>>,
     ) -> Result<Self> {
+        Self::allocate(ctx, size, usage, profile, false)
+    }
+    pub fn device_local(
+        ctx: &Arc<DeviceContext>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
+        Self::allocate(ctx, size, usage, None, true)
+    }
+    fn allocate(
+        ctx: &Arc<DeviceContext>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        profile: Option<&vk::VideoProfileInfoKHR<'_>>,
+        local: bool,
+    ) -> Result<Self> {
         let profiles = profile.map(|p| [*p]);
         let mut list = vk::VideoProfileListInfoKHR::default();
         if let Some(p) = &profiles {
@@ -72,9 +88,13 @@ impl Buffer {
                     .memory_type_index(preferred_memory_type(
                         ctx,
                         req.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        if usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
+                        if local {
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        } else {
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT
+                        },
+                        if !local && usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
                             vk::MemoryPropertyFlags::HOST_CACHED
                         } else {
                             vk::MemoryPropertyFlags::empty()
@@ -147,21 +167,46 @@ impl Image {
         profile: &vk::VideoProfileInfoKHR<'_>,
         layers: u32,
     ) -> Result<Vec<Arc<Self>>> {
-        let profiles = [*profile];
-        let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+        Self::create(ctx, extent, format, Some(profile), layers)
+    }
+    pub fn plain(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Arc<Self>> {
+        Ok(Self::create(ctx, extent, format, None, 1)?.remove(0))
+    }
+    fn create(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        profile: Option<&vk::VideoProfileInfoKHR<'_>>,
+        layers: u32,
+    ) -> Result<Vec<Arc<Self>>> {
+        let profiles = profile.map(|p| [*p]);
+        let mut list = vk::VideoProfileListInfoKHR::default();
+        if let Some(p) = &profiles {
+            list = list.profiles(p);
+        }
         let families = [ctx.decode.0, ctx.compute_family];
         let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-        let usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-            | vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC;
-        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | if profile.is_some() {
+                vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                    | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            } else {
+                vk::ImageUsageFlags::TRANSFER_DST
+            };
+        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(format)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .flags(flags)
-            .push(&mut list);
+            .flags(flags);
+        if profile.is_some() {
+            query = query.push(&mut list);
+        }
         let mut properties = vk::ImageFormatProperties2::default();
         unsafe {
             ctx.instance.get_physical_device_image_format_properties2(
@@ -193,8 +238,10 @@ impl Image {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push(&mut list);
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if profile.is_some() {
+            info = info.push(&mut list);
+        }
         if families[0] != families[1] {
             info = info
                 .sharing_mode(vk::SharingMode::CONCURRENT)
@@ -241,12 +288,14 @@ impl Image {
                 format,
                 initialized: std::sync::atomic::AtomicBool::new(false),
             };
-            i.view = i.create_view(
-                format,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                    | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
-            )?;
+            if profile.is_some() {
+                i.view = i.create_view(
+                    format,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                        | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                )?;
+            }
             let (luma, chroma) = if format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
                 (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
             } else {

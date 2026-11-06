@@ -289,6 +289,7 @@ fn query_profile(
     result.max_level = match result.codec {
         Codec::H264 => Some(h264.max_level_idc),
         Codec::Hevc => Some(h265.max_level_idc),
+        Codec::Av1 => Some(av1.max_level),
         _ => None,
     };
     result.output = choose_output(decode.flags, coincide, distinct)?;
@@ -544,7 +545,12 @@ mod missing;
 
 mod recovery;
 
+mod av1_session;
+mod av1_validate;
 mod hevc_decoder;
 mod hevc_session;
 mod hevc_validate;
 mod video_session;
+
+mod av1_decoder;
+mod grain;

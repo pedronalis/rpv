@@ -37,7 +37,9 @@ for i,name in enumerate(paths):
     prefix.with_suffix(prefix.suffix+'.xid').write_text('\n'.join(after))
     if after:raise SystemExit('Xid after batch; GPU work stopped: '+str(after))
     reason=''
-    if gpu.returncode==77:
+    if 'VUID-' in gpu.stderr or 'Validation Error' in gpu.stderr:
+        result='diferente';reason='erro de validação Vulkan: '+gpu.stderr[-400:].replace('\n',' ')
+    elif gpu.returncode==77:
         result='software';reason=gpu.stderr.strip().splitlines()[-1]
     elif gpu.returncode:
         result='diferente';reason=f'GPU exit {gpu.returncode}: '+gpu.stderr[-400:].replace('\n',' ')
@@ -46,7 +48,7 @@ for i,name in enumerate(paths):
         streams=json.loads(probe.stdout)['streams']
         depth10=any('10' in s.get('pix_fmt','') for s in streams)
         pix='yuv420p10le' if depth10 else 'yuv420p'
-        cmd=['nice','-n','10','ffmpeg','-v','error','-threads','4','-i',name,'-map','0:v:0','-threads','4','-fps_mode','passthrough','-f','framemd5','-pix_fmt',pix,'-']
+        cmd=['nice','-n','10','ffmpeg','-v','error','-threads','4']+(['-c:v','libdav1d','-filmgrain','1'] if codec=='av1' else [])+['-i',name,'-map','0:v:0','-threads','4','-fps_mode','passthrough','-noautoscale','-f','framemd5','-pix_fmt',pix,'-']
         oracle=subprocess.run(cmd,capture_output=True,text=True)
         prefix.with_suffix(prefix.suffix+'.oracle').write_text(oracle.stdout)
         prefix.with_suffix(prefix.suffix+'.oracle-stderr').write_text(oracle.stderr)

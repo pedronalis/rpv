@@ -233,7 +233,7 @@ fn skip_mode(
     });
     let forward = (0..7)
         .filter(|&i| relative(hints[i], h.data.OrderHint, s.order_bits) < 0)
-        .max_by_key(|&i| relative(hints[i], h.data.OrderHint, s.order_bits));
+        .min_by_key(|&i| -relative(hints[i], h.data.OrderHint, s.order_bits));
     if let Some(a) = forward {
         let backward = (0..7)
             .filter(|&i| relative(hints[i], h.data.OrderHint, s.order_bits) > 0)
@@ -241,7 +241,7 @@ fn skip_mode(
         let other = backward.or_else(|| {
             (0..7)
                 .filter(|&i| relative(hints[i], hints[a], s.order_bits) < 0)
-                .max_by_key(|&i| relative(hints[i], hints[a], s.order_bits))
+                .min_by_key(|&i| -relative(hints[i], hints[a], s.order_bits))
         });
         if let Some(b) = other {
             h.data.SkipModeFrame = [a.min(b) as u8 + 1, a.max(b) as u8 + 1];

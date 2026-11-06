@@ -1577,6 +1577,8 @@ name = "rpv-vkvideo"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "naga",
+ "rpv-av1",
  "rpv-bridge",
  "rpv-core",
  "rpv-h264",

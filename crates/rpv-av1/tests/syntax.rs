@@ -173,3 +173,31 @@ fn frame_header_reads_the_fixture_keyframe_and_show_existing_without_tile_decode
     }
     panic!("no AV1 frame OBU");
 }
+
+#[test]
+fn skip_mode_selects_the_first_reference_name_when_order_hints_tie() {
+    use rpv_core::{Demuxer, StreamKind};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut d = rpv_bridge::BridgeDemuxer::open(&root.join("test-data/av1.mkv")).unwrap();
+    let info = d
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut parser = rpv_av1::Parser::new(&info).unwrap();
+    while let Some(pkt) = d.read_packet().unwrap() {
+        if pkt.stream != info.index {
+            continue;
+        }
+        for event in parser.push(&pkt).unwrap() {
+            if let rpv_av1::Event::Decode(p) = event
+                && p.header.data.OrderHint == 8
+            {
+                assert_eq!(p.header.data.SkipModeFrame, [1, 5]);
+                return;
+            }
+        }
+    }
+    panic!("fixture lacks bidirectional frame 8");
+}

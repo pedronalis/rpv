@@ -1,0 +1,323 @@
+//! AV1 native chains; the reconstructed DPB always remains free of film grain.
+use crate::{
+    CodecCaps, DeviceContext, av1_validate,
+    resource::Buffer,
+    session::MAX_BITSTREAM,
+    validate::Limits,
+    video_session::{VideoSession, profile},
+    vk_error,
+};
+use ash::{vk, vk::TaggedStructure};
+use rpv_av1::{Params, Picture};
+use rpv_core::{Codec, ColorInfo, Error, Result};
+use std::sync::Arc;
+pub(crate) fn extent(p: &Params) -> vk::Extent2D {
+    vk::Extent2D {
+        width: p.width,
+        height: p.height,
+    }
+}
+pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
+    av1_validate::parameters(p)?;
+    if !ctx.requirements.unified_layouts {
+        return Err(Error::Unsupported(
+            "shared AV1 images require unifiedImageLayoutsVideo".into(),
+        ));
+    }
+    let c = ctx
+        .requirements
+        .codecs
+        .iter()
+        .find(|c| {
+            c.codec == Codec::Av1
+                && c.profile == p.profile as u32
+                && c.bit_depth == p.depth
+                && c.coincide
+        })
+        .cloned()
+        .ok_or_else(|| Error::Unsupported("AV1 profile or depth unavailable".into()))?;
+    crate::validate::level(p.ops[0].level as u32, c.max_level)?;
+    if p.width < c.min_extent.width
+        || p.height < c.min_extent.height
+        || p.width > c.max_extent.width
+        || p.height > c.max_extent.height
+        || c.max_dpb_slots < 9
+        || c.max_active_refs < 7
+    {
+        return Err(Error::Unsupported(
+            "AV1 extent or DPB exceeds capabilities".into(),
+        ));
+    }
+    Ok(c)
+}
+pub(crate) fn frame_extent(c: &CodecCaps, h: &rpv_av1::header::Header) -> Result<()> {
+    if h.upscaled < c.min_extent.width
+        || h.height < c.min_extent.height
+        || h.upscaled > c.max_extent.width
+        || h.height > c.max_extent.height
+    {
+        return Err(Error::Unsupported(
+            "AV1 frame extent exceeds device capabilities".into(),
+        ));
+    }
+    Ok(())
+}
+pub(crate) struct Session {
+    gpu: VideoSession,
+    pub params: Params,
+}
+impl std::ops::Deref for Session {
+    type Target = VideoSession;
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gpu
+    }
+}
+impl Session {
+    pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
+        let caps = capabilities(ctx, &params)?;
+        let gpu = VideoSession::new(ctx, caps, extent(&params))?;
+        let mut s = Self { gpu, params };
+        s.set_params(s.params.clone())?;
+        Ok(s)
+    }
+    pub fn set_params(&mut self, params: Params) -> Result<()> {
+        let caps = capabilities(&self.ctx, &params)?;
+        if extent(&params) != extent(&self.params)
+            || caps.profile != self.caps.profile
+            || caps.bit_depth != self.caps.bit_depth
+        {
+            if self.slots.iter().any(Option::is_some) {
+                return Err(Error::Invalid(
+                    "AV1 sequence changed with live DPB slots".into(),
+                ));
+            }
+            *self = Self::new(&self.ctx, params)?;
+            return Ok(());
+        }
+        self.gpu.wait()?;
+        let handle = params
+            .with_std(|seq| {
+                let mut seq = *seq;
+                seq.flags.set_film_grain_params_present(0);
+                let mut codec = vk::VideoDecodeAV1SessionParametersCreateInfoKHR::default()
+                    .std_sequence_header(&seq);
+                unsafe {
+                    self.api.create_video_session_parameters(
+                        &vk::VideoSessionParametersCreateInfoKHR::default()
+                            .video_session(self.handle)
+                            .push(&mut codec),
+                        None,
+                    )
+                }
+            })
+            .map_err(vk_error)?;
+        unsafe {
+            self.api
+                .destroy_video_session_parameters(self.parameters, None);
+        }
+        self.parameters = handle;
+        self.params = params;
+        Ok(())
+    }
+    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
+        av1_validate::picture(
+            p,
+            &Limits {
+                bytes: MAX_BITSTREAM,
+                slots: self.caps.max_dpb_slots,
+                refs: self.caps.max_active_refs,
+            },
+            &self.slots.iter().map(Option::is_some).collect::<Vec<_>>(),
+            &self.params,
+        )?;
+        frame_extent(&self.caps, &p.header)?;
+        if p.header.data.flags.apply_grain() != 0 {
+            crate::grain::validate(
+                &self.ctx,
+                p.header.upscaled,
+                p.header.height,
+                self.caps.bit_depth,
+                &p.header.grain,
+            )?;
+        }
+        let image = self.gpu.acquire()?;
+        let dst = image.resource().coded_extent(vk::Extent2D {
+            width: p.header.upscaled,
+            height: p.header.height,
+        });
+        let size =
+            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
+        let buffer = profile(&self.caps, |pr| {
+            Buffer::new(
+                &self.ctx,
+                size,
+                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
+                Some(pr),
+            )
+        })?;
+        buffer.write(&p.bitstream)?;
+        let resources: Vec<_> = p
+            .references
+            .iter()
+            .map(|(i, _)| {
+                let f = self.slots[*i as usize].as_ref().unwrap();
+                f.lease.image.resource().coded_extent(vk::Extent2D {
+                    width: f.width,
+                    height: f.height,
+                })
+            })
+            .collect();
+        let mut infos: Vec<_> = p
+            .references
+            .iter()
+            .map(|(_, r)| vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(r))
+            .collect();
+        let references: Vec<_> = p
+            .references
+            .iter()
+            .zip(&resources)
+            .zip(&mut infos)
+            .map(|(((i, _), r), info)| {
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(*i as i32)
+                    .picture_resource(r)
+                    .push(info)
+            })
+            .collect();
+        let mut bound = references.clone();
+        bound.push(
+            vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(-1)
+                .picture_resource(&dst),
+        );
+        let reference = reference_info(&p.header, self.params.order_bits);
+        let mut dpb = vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&reference);
+        let setup = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(p.slot as i32)
+            .picture_resource(&dst)
+            .push(&mut dpb);
+        let success = with_header(&p.header, |header| {
+            let mut codec = vk::VideoDecodeAV1PictureInfoKHR::default()
+                .std_picture_info(header)
+                .reference_name_slot_indices(p.reference_slots)
+                .frame_header_offset(p.frame_header_offset)
+                .tile_offsets(&p.offsets)
+                .tile_sizes(&p.sizes);
+            let info = vk::VideoDecodeInfoKHR::default()
+                .src_buffer(buffer.handle)
+                .src_buffer_range(size)
+                .dst_picture_resource(dst)
+                .setup_reference_slot(&setup)
+                .reference_slots(&references)
+                .push(&mut codec);
+            self.gpu.submit(&info, &bound, &image, buffer)
+        })?;
+        let c = &self.params.color;
+        let color = ColorInfo {
+            matrix: c.matrix_coefficients as u8,
+            primaries: c.color_primaries as u8,
+            transfer: c.transfer_characteristics as u8,
+            full_range: c.flags.color_range() != 0,
+        };
+        self.gpu.slots[p.slot as usize] = Some(self.gpu.frame(
+            image,
+            p.pts,
+            p.header.upscaled,
+            p.header.height,
+            color,
+            [0; 2],
+        ));
+        Ok(success)
+    }
+    pub fn reset(&mut self) {
+        self.gpu.reset();
+    }
+}
+pub(crate) fn reference_info(
+    h: &rpv_av1::header::Header,
+    bits: u8,
+) -> vk::native::StdVideoDecodeAV1ReferenceInfo {
+    let mut flags = vk::native::StdVideoDecodeAV1ReferenceInfoFlags {
+        _bitfield_align_1: [],
+        _bitfield_1: vk::native::__BindgenBitfieldUnit::new([0; 4]),
+    };
+    flags.set_disable_frame_end_update_cdf(h.data.flags.disable_frame_end_update_cdf());
+    flags.set_segmentation_enabled(h.data.flags.segmentation_enabled());
+    let mut bias = 0;
+    if bits > 0 {
+        let m = 1i32 << (bits - 1);
+        for i in 1..8 {
+            let d = h.data.OrderHints[i] as i32 - h.data.OrderHint as i32;
+            if ((d & (m - 1)) - (d & m)) > 0 {
+                bias |= 1 << i;
+            }
+        }
+    }
+    vk::native::StdVideoDecodeAV1ReferenceInfo {
+        flags,
+        frame_type: h.data.frame_type as u8,
+        RefFrameSignBias: bias,
+        OrderHint: h.data.OrderHint,
+        SavedOrderHints: h.data.OrderHints,
+    }
+}
+
+fn with_header<T>(
+    h: &rpv_av1::header::Header,
+    f: impl FnOnce(&vk::native::StdVideoDecodeAV1PictureInfo) -> T,
+) -> T {
+    h.with_std(|header| {
+        let mut header = *header;
+        header.flags.set_apply_grain(0);
+        header.pFilmGrain = std::ptr::null();
+        let mut cdef = h.cdef;
+        for v in cdef
+            .cdef_y_sec_strength
+            .iter_mut()
+            .chain(&mut cdef.cdef_uv_sec_strength)
+        {
+            if *v == 4 {
+                *v = 3;
+            }
+        }
+        let mut restoration = h.restoration;
+        for v in &mut restoration.LoopRestorationSize {
+            if *v != 0 {
+                *v = (*v).ilog2() as u16 - 5;
+            }
+        }
+        header.pCDEF = &cdef;
+        header.pLoopRestoration = &restoration;
+        f(&header)
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_header_disables_grain_and_encodes_cdef_and_restoration_for_stdvideo() {
+        let mut h = rpv_av1::header::Header::default();
+        h.data.flags.set_apply_grain(1);
+        h.cdef.cdef_y_sec_strength[0] = 4;
+        h.cdef.cdef_uv_sec_strength[0] = 2;
+        h.restoration.LoopRestorationSize = [64, 128, 256];
+        with_header(&h, |native| {
+            assert_eq!(native.flags.apply_grain(), 0);
+            assert!(native.pFilmGrain.is_null());
+            let c = unsafe { &*native.pCDEF };
+            let r = unsafe { &*native.pLoopRestoration };
+            assert_eq!(
+                (c.cdef_y_sec_strength[0], c.cdef_uv_sec_strength[0]),
+                (3, 2)
+            );
+            assert_eq!(r.LoopRestorationSize, [1, 2, 3]);
+        });
+        assert_eq!(h.data.flags.apply_grain(), 1);
+        assert_eq!(h.restoration.LoopRestorationSize, [64, 128, 256]);
+    }
+}

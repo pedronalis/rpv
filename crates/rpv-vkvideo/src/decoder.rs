@@ -219,6 +219,7 @@ impl H264Decoder {
 enum Backend {
     H264(H264Decoder),
     Hevc(crate::hevc_decoder::HevcDecoder),
+    Av1(Box<crate::av1_decoder::Av1Decoder>),
 }
 pub struct VkDecoder {
     backend: Backend,
@@ -228,6 +229,7 @@ impl VkDecoder {
         let backend = match info.codec {
             Codec::H264 => Backend::H264(H264Decoder::new(ctx, info)?),
             Codec::Hevc => Backend::Hevc(crate::hevc_decoder::HevcDecoder::new(ctx, info)?),
+            Codec::Av1 => Backend::Av1(Box::new(crate::av1_decoder::Av1Decoder::new(ctx, info)?)),
             _ => {
                 return Err(Error::Unsupported(
                     "Vulkan codec backend not implemented".into(),
@@ -240,24 +242,28 @@ impl VkDecoder {
         match &mut self.backend {
             Backend::H264(d) => d.send(pkt),
             Backend::Hevc(d) => d.send(pkt),
+            Backend::Av1(d) => d.send(pkt),
         }
     }
     pub fn receive(&mut self) -> Result<Option<GpuFrame>> {
         match &mut self.backend {
             Backend::H264(d) => d.receive(),
             Backend::Hevc(d) => d.receive(),
+            Backend::Av1(d) => d.receive(),
         }
     }
     pub fn finish(&mut self) -> Result<()> {
         match &mut self.backend {
             Backend::H264(d) => d.finish(),
             Backend::Hevc(d) => d.finish(),
+            Backend::Av1(d) => d.finish(),
         }
     }
     pub fn flush(&mut self) {
         match &mut self.backend {
             Backend::H264(d) => d.flush(),
             Backend::Hevc(d) => d.flush(),
+            Backend::Av1(d) => d.flush(),
         }
     }
 }
