@@ -35,6 +35,8 @@ const LEVEL1: [u64; 8] = [
 const MAX_INFLATED: usize = 64 << 20;
 /// Attachment bytes kept in memory; attachments past this budget are skipped.
 const MAX_ATTACHMENTS: usize = 512 << 20;
+/// Block additions kept in memory for one block; past this budget they are dropped.
+const MAX_ADDITIONS: usize = 16 << 20;
 
 enum Encoding {
     Strip(Vec<u8>),
@@ -51,6 +53,17 @@ struct Track {
     pts: Vec<i64>,
     /// Content encodings applied to every frame, in decoding order.
     encodings: Vec<Encoding>,
+}
+/// One `BlockMore` of a `BlockAdditions` element, in file order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockAddition {
+    /// `BlockAddID`; defaults to 1 (opaque data) when the file omits it.
+    pub id: u64,
+    pub data: Vec<u8>,
+}
+struct Queued {
+    packet: Packet,
+    additions: Vec<BlockAddition>,
 }
 #[derive(Clone, Copy)]
 struct Cluster {
@@ -77,7 +90,9 @@ pub struct MkvDemuxer {
     top: u64,
     cluster: Option<Cluster>,
     cursor: u64,
-    pending: VecDeque<Packet>,
+    pending: VecDeque<Queued>,
+    /// Additions of the packet returned by the last `read_packet` call.
+    last_additions: Vec<BlockAddition>,
     /// After a seek without Cues: drop seek-stream packets until its next keyframe.
     need_key: bool,
 }
@@ -113,6 +128,13 @@ impl MkvDemuxer {
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::parse(Input::memory(bytes))
+    }
+    /// `BlockAdditions` of the packet returned by the last `read_packet` call.
+    ///
+    /// The additions travel beside the core `Packet`, whose contract is shared by every container.
+    /// They are empty for a plain `SimpleBlock` and cleared by seeking.
+    pub fn block_additions(&self) -> &[BlockAddition] {
+        &self.last_additions
     }
     fn parse(mut input: Input) -> Result<Self> {
         let len = input.len;
@@ -156,6 +178,7 @@ impl MkvDemuxer {
             cluster: None,
             cursor: 0,
             pending: VecDeque::new(),
+            last_additions: vec![],
             need_key: false,
         };
         let mut meta = Meta::default();
@@ -382,7 +405,14 @@ impl MkvDemuxer {
         }
         Ok(())
     }
-    fn block(&mut self, data: &[u8], time: i64, key: bool, duration: Option<u64>) -> Result<()> {
+    fn block(
+        &mut self,
+        data: &[u8],
+        time: i64,
+        key: bool,
+        duration: Option<u64>,
+        additions: &[BlockAddition],
+    ) -> Result<()> {
         let mut at = 0;
         let (number, _) = vint(data, &mut at, false)?;
         let rel = i16::from_be_bytes(take(data, &mut at, 2)?.try_into().unwrap()) as i64;
@@ -433,13 +463,16 @@ impl MkvDemuxer {
                 }
                 pts => pts,
             };
-            self.pending.push_back(Packet {
-                stream: track.info.index,
-                pts,
-                dts,
-                duration,
-                keyframe: key || flags & 0x80 != 0,
-                data: bytes,
+            self.pending.push_back(Queued {
+                packet: Packet {
+                    stream: track.info.index,
+                    pts,
+                    dts,
+                    duration,
+                    keyframe: key || flags & 0x80 != 0,
+                    data: bytes,
+                },
+                additions: additions.to_vec(),
             });
         }
         Ok(())
@@ -548,17 +581,20 @@ impl Demuxer for MkvDemuxer {
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
-            if let Some(packet) = self.pending.pop_front() {
+            if let Some(queued) = self.pending.pop_front() {
+                let packet = queued.packet;
                 if self.need_key && Some(packet.stream) == self.seek_stream {
                     if !packet.keyframe {
                         continue;
                     }
                     self.need_key = false;
                 }
+                self.last_additions = queued.additions;
                 return Ok(Some(packet));
             }
             let Some(mut cluster) = self.cluster else {
                 if self.top >= self.segment_end {
+                    self.last_additions.clear();
                     return Ok(None);
                 }
                 match header(&mut self.input, self.top, self.segment_end) {
@@ -612,7 +648,7 @@ impl Demuxer for MkvDemuxer {
                     }
                 }
                 0xa3 => {
-                    let _ = self.block(&data, cluster.time, false, None);
+                    let _ = self.block(&data, cluster.time, false, None, &[]);
                 }
                 0xa0 => {
                     let Ok(children) = elements(&data) else {
@@ -624,7 +660,8 @@ impl Demuxer for MkvDemuxer {
                         .find(|(id, _)| *id == 0x9b)
                         .and_then(|(_, v)| uint(v).ok());
                     if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
-                        let _ = self.block(block, cluster.time, key, duration);
+                        let additions = parse_additions(&children);
+                        let _ = self.block(block, cluster.time, key, duration, &additions);
                     }
                 }
                 _ => (),
@@ -657,12 +694,54 @@ impl Demuxer for MkvDemuxer {
         self.top = target;
         self.cluster = None;
         self.pending.clear();
+        self.last_additions.clear();
         self.need_key = need_key && self.seek_stream.is_some();
         for track in &mut self.tracks {
             track.pts.clear();
         }
         Ok(())
     }
+}
+/// Collects the `BlockMore` payloads of one `BlockGroup`; broken additions cost only themselves.
+fn parse_additions(children: &[(u64, &[u8])]) -> Vec<BlockAddition> {
+    let mut additions = vec![];
+    let mut total = 0usize;
+    for (id, data) in children {
+        if *id != 0x75a1 {
+            continue;
+        }
+        let Ok(more) = elements(data) else {
+            continue;
+        };
+        for (id, body) in more {
+            if id != 0xa6 {
+                continue;
+            }
+            let Ok(fields) = elements(body) else {
+                continue;
+            };
+            let mut addition = BlockAddition {
+                id: 1,
+                data: vec![],
+            };
+            for (id, value) in fields {
+                match id {
+                    0xee => addition.id = uint(value).unwrap_or(1),
+                    0xa5 => addition.data = value.to_vec(),
+                    _ => (),
+                }
+            }
+            if addition.data.is_empty() {
+                continue;
+            }
+            total = total.saturating_add(addition.data.len());
+            if total > MAX_ADDITIONS {
+                return additions;
+            }
+            additions.push(addition);
+        }
+    }
+    additions
 }
 fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     let mut info = StreamInfo {

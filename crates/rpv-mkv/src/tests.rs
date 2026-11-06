@@ -564,3 +564,56 @@ fn legacy_codec_ids_resolve_like_ffmpeg() {
     flac.extend([7; 34]);
     assert_eq!(resolve("A_FLAC", &flac, 0, 0, 0, 0).1, Some(vec![7; 34]));
 }
+
+#[test]
+fn block_additions_travel_with_the_packet_and_default_to_opaque() {
+    let tracks = el(TRACKS, &track(1, 17, "S_TEXT/WEBVTT", &[]));
+    let group = |payload: &[u8], extra: &[u8]| {
+        el(
+            0xa0,
+            &[
+                el(
+                    0xa1,
+                    &[&[0x81u8][..], &0i16.to_be_bytes(), &[0x80], payload].concat(),
+                ),
+                u(0x9b, 1000),
+                el(0x75a1, &el(0xa6, extra)),
+            ]
+            .concat(),
+        )
+    };
+    let with_id = [u(0xee, 1), el(0xa5, b"align:start\nfirst note".as_slice())].concat();
+    let without_id = el(0xa5, b"line:0\n".as_slice());
+    let bytes = file(&[
+        info(),
+        tracks,
+        cluster(
+            0,
+            &[
+                group(b"hello", &with_id),
+                group(b"world", &without_id),
+                block(1, 0, 0x80, b"plain"),
+            ],
+        ),
+    ]);
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(demux.block_additions(), []);
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, b"hello");
+    assert_eq!(
+        demux.block_additions(),
+        [BlockAddition {
+            id: 1,
+            data: b"align:start\nfirst note".to_vec()
+        }]
+    );
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, b"world");
+    assert_eq!(
+        demux.block_additions(),
+        [BlockAddition {
+            id: 1,
+            data: b"line:0\n".to_vec()
+        }]
+    );
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, b"plain");
+    assert_eq!(demux.block_additions(), []);
+}
