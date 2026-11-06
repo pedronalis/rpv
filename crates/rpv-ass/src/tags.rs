@@ -246,11 +246,15 @@ pub fn parse_text(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut literal = String::new();
     let mut i = 0usize;
+    // Once no `}` is left, every remaining `{` is literal. Remembering that keeps a long run of
+    // unclosed braces linear instead of searching the whole tail once per brace.
+    let mut no_closing_brace = false;
 
     while i < bytes.len() {
         match bytes[i] {
-            b'{' => {
+            b'{' if !no_closing_brace => {
                 let Some(offset) = text[i + 1..].find('}') else {
+                    no_closing_brace = true;
                     literal.push('{');
                     i += 1;
                     continue;
@@ -263,6 +267,10 @@ pub fn parse_text(text: &str) -> Vec<Span> {
                     spans.push(Span::Tags(tags));
                 }
                 i = end + 1;
+            }
+            b'{' => {
+                literal.push('{');
+                i += 1;
             }
             b'\\' => match bytes.get(i + 1) {
                 Some(b'N') => {
@@ -376,8 +384,14 @@ const TAG_NAMES: &[(&str, bool)] = &[
 ];
 
 const MAX_VALID_ARGS: usize = 7;
+/// `\t(...)` nests through `parse_tags`; a crafted script must not recurse without bound.
+const MAX_TAG_DEPTH: usize = 32;
 
 fn parse_tags(body: &str, out: &mut Vec<Tag>) {
+    parse_tags_at(body, out, 0);
+}
+
+fn parse_tags_at(body: &str, out: &mut Vec<Tag>, depth: usize) {
     let bytes = body.as_bytes();
     let mut p = 0usize;
 
@@ -446,7 +460,7 @@ fn parse_tags(body: &str, out: &mut Vec<Tag>) {
         if !complex {
             push_arg(body, &mut args, after_name, name_end);
         }
-        apply_tag(name, body, &args, backslash_arg, out);
+        apply_tag(name, body, &args, backslash_arg, out, depth);
         p = q;
     }
 }
@@ -475,6 +489,7 @@ fn apply_tag(
     args: &[(usize, usize)],
     backslash_arg: bool,
     out: &mut Vec<Tag>,
+    depth: usize,
 ) {
     let value = arg(body, args, 0);
     let has_arg = !args.is_empty();
@@ -642,7 +657,7 @@ fn apply_tag(
             _ => {}
         },
         "t" => {
-            if let Some(transform) = parse_transform(body, args, backslash_arg) {
+            if let Some(transform) = parse_transform(body, args, backslash_arg, depth) {
                 out.push(Tag::Transform(transform));
             }
         }
@@ -740,8 +755,13 @@ fn karaoke_duration(value: &str, has_arg: bool) -> f64 {
     if has_arg { parse_double(value) } else { 100.0 }
 }
 
-fn parse_transform(body: &str, args: &[(usize, usize)], backslash_arg: bool) -> Option<Transform> {
-    if !backslash_arg || args.is_empty() {
+fn parse_transform(
+    body: &str,
+    args: &[(usize, usize)],
+    backslash_arg: bool,
+    depth: usize,
+) -> Option<Transform> {
+    if !backslash_arg || args.is_empty() || depth >= MAX_TAG_DEPTH {
         return None;
     }
     let count = args.len() - 1;
@@ -764,7 +784,7 @@ fn parse_transform(body: &str, args: &[(usize, usize)], backslash_arg: bool) -> 
     };
     let (start, end) = args[count];
     let mut tags = Vec::new();
-    parse_tags(&body[start..end], &mut tags);
+    parse_tags_at(&body[start..end], &mut tags, depth + 1);
     Some(Transform {
         start_ms,
         end_ms,
