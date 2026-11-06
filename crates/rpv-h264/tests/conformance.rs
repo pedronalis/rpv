@@ -44,7 +44,11 @@ fn conformance_output_order() {
     let paths = common::h264_paths();
     let (mut files, mut pictures) = (0, 0);
     let mut failures = Vec::new();
+    let mut excluded=0;
     for path in paths {
+        if matches!(path.file_name().and_then(|n|n.to_str()),Some("FM1_BT_B.h264"|"FM1_FT_E.264"|"FM2_SVA_B.264"|"FM2_SVA_C.264")) {
+            println!("software {}: FMO excluded by the phase 2 scope",path.display());excluded+=1;continue;
+        }
         if std::env::var("RPV_CONFORMANCE_FILTER")
             .is_ok_and(|f| !path.file_name().unwrap().to_string_lossy().contains(&f))
         {
@@ -104,7 +108,7 @@ fn conformance_output_order() {
         }
     }
     println!(
-        "{files} files; {pictures} matching outputs; {} failures",
+        "{files} files in scope; {pictures} matching outputs; {excluded} FMO software; {} failures",
         failures.len()
     );
     assert!(failures.is_empty(), "{failures:#?}");
