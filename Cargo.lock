@@ -1605,6 +1605,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vobsub"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-vp9"
 version = "0.1.0"
 dependencies = [
