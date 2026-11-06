@@ -143,15 +143,17 @@ Fontes: `target/review-2.7-2.9.md` e `target/review-2.10.md`. Cada correção te
 - [x] AV1 5/6: reciclagem do pool de grão entre resoluções e bits OBU reservados ignorados.
 - [x] Grão: variações overlap desligado, faixa limitada e ar_coeff_lag contra libdav1d.
 - [x] Fuzz AV1: eventos passam pela validação nativa e coerência de slots/referências, inclusive desde estado vazio.
-- [ ] `scripts/vk-conformance.sh h264`, `hevc`, `av1` e `vp9`: zero diferentes; zero Xid.
+- [x] `scripts/vk-conformance.sh h264`, `hevc`, `av1` e `vp9`: zero diferentes; zero Xid.
 
-Resultados parciais da revisão (06/11, ainda falta a conformidade final):
+Resultados finais da revisão (06/11, antes da 2.11):
+- Conformidade final completa após todas as correções: H.264 165 arquivos / 17.863 quadros iguais / 30 software; HEVC 143 / 7.902 / 45; AV1 217 / 668 / 38; VP9 433 / 396.408 / 159. Total 958 arquivos / 422.841 quadros iguais, zero diferentes, validação limpa e zero Xid. Duração 3.641,780 s, sendo VP9 3.191,355 s (`target/review-conformance-four-final.*`, `target/review-conformance-four-results.json`). Kernel inteiro desde 05/11 21h47 também sem Xid. Correções em 5e891e0.
+
 - Recuperação ampliada: oito testes de status/falta de memória injetados nos quatro codecs, sem esgotar VRAM nem enviar entropia inválida. Status ruim expôs estado H.264 obsoleto ao próximo IDR; reset lógico/nativo corrigido com vermelho→verde (`target/review-native-results-green-v2.*`). A política de Unsupported também cobre a drenagem final.
 - HEVC CRA: 84 hashes iguais em cada cenário — início no meio de GOP, busca/flush e emenda sem EOS. H.264: ocultação até SEI não-IDR conferida em pixels e PTS, 72 hashes após retomada (`target/review-regression-all-codecs-final.*`).
 - AV1 recuperação: 80 hashes após key oculto + inter perdido na mesma unidade temporal; intra-only não resiliente retoma com um hash igual. Inter perdido invalida os mapeamentos de refresh que substituiria, sem reviver imagem antiga; regressão CPU vermelho→verde (`target/review-av1-lost-refresh-*`).
 - Redimensionamento independente: H.264 quatro hashes, HEVC oito, AV1 52 e VP9 oito; todos iguais ao software, dimensões corretas e lease antigo válido. VP9 real 319×179: quatro hashes+PTS iguais com validação limpa.
 - Grão: 18 variantes, 72 hashes idênticos ao libdav1d explícito com grão; overlap 0/1, faixa limitada 0/1 e ar_coeff_lag 0/1/2/3 (`target/review-grain-18-variants.*`). Tabelas de teste próprias no formato público documentado pelo libaom: https://aomedia.googlesource.com/aom/+/refs/heads/main/aom_dsp/grain_table.c . Nenhum código externo incorporado.
-- Conformidade final já concluída para H.264 (165 iguais / 17.863 quadros / 30 software) e HEVC (143 iguais / 7.902 quadros / 45 software), zero diferentes e zero Xid. AV1/VP9 ainda em execução. Ordem VP9 repetida: 590 arquivos / 398.372 saídas iguais / duas entradas sem oráculo / zero falhas (`target/review-vp9-order-final.log`).
+- Conformidade final já concluída para H.264 (165 iguais / 17.863 quadros / 30 software) e HEVC (143 iguais / 7.902 quadros / 45 software), zero diferentes e zero Xid. AV1/VP9 também concluídos na rodada final acima. Ordem VP9 repetida: 590 arquivos / 398.372 saídas iguais / duas entradas sem oráculo / zero falhas (`target/review-vp9-order-final.log`).
 - Fuzz finais dos outros parsers: H.264 623.549 mutações / 600,016 s / 197 streams / semente 0x5250564832363432; HEVC 1.212.437 / 600,000 s / 189 / 0x5250564832363531; VP9 63.678.908 / 600,000 s / 593 / 0x5250565650393031. Zero pânico nos três (`target/review-three-parser-fuzz-final.log`). Workspace atual: 161 testes regulares verdes; fmt/clippy e build release verdes.
 - Novo fuzz AV1: primeira rodada 71.129.860 mutações / 600,000 s / zero pânico ou incoerência / 277 streams, com eventos na validação nativa e metade das mutações desde vazio. Segunda rodada após o guard de refresh perdido: 48.499.011 mutações / 600,000 s / 24.249.506 desde vazio / 279 streams / zero pânico ou incoerência (`target/review-av1-native-fuzz-v2.log`), semente 0x5250564156315232.
 
@@ -249,4 +251,4 @@ Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sess
 - [x] Recuperação: repetição com PTS atual até ponto válido, sem referências/contextos inventados. Teste nos quatro codecs.
 - [x] Tamanho: reserva pela necessidade real, recriação em ponto independente, lote inteiro validado antes da GPU, extensão física par. Teste nos quatro codecs.
 - [x] VP9: alinhamento e sobra de superframe ignoráveis, escala de cada referência, cor reservada 6, frame_context_idx normalizado conforme a norma.
-- [ ] Conformidade final H.264/HEVC/AV1/VP9: zero diferentes, zero Xid.
+- [x] Conformidade final H.264/HEVC/AV1/VP9: zero diferentes, zero Xid.
