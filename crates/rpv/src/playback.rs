@@ -1,17 +1,47 @@
-use rpv_bridge::{BridgeAudioDecoder, BridgeDemuxer, BridgeVideoDecoder};
+use rpv_bridge::{BridgeAudioDecoder, BridgeDemuxer};
 use rpv_core::*;
-use std::{collections::VecDeque, path::Path, time::Duration};
+use rpv_vkvideo::{DeviceContext, GpuFrame, VkDecoder};
+use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
+
+#[path = "playback_video.rs"]
+mod video;
+use video::Video;
+
+pub enum Frame {
+    Cpu(VideoFrame),
+    Gpu(GpuFrame),
+}
+impl Frame {
+    pub fn pts(&self) -> i64 {
+        match self {
+            Self::Cpu(f) => f.pts,
+            Self::Gpu(f) => f.pts,
+        }
+    }
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.width,
+            Self::Gpu(f) => f.width,
+        }
+    }
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.height,
+            Self::Gpu(f) => f.height,
+        }
+    }
+}
 
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
 pub struct Playback {
     pub demux: Box<dyn Demuxer>,
-    pub video: BridgeVideoDecoder,
+    video: Video,
     pub video_index: u32,
     pub time_base: Rational,
-    pub current: Option<VideoFrame>,
-    pending: VecDeque<VideoFrame>,
+    pub current: Option<Frame>,
+    pending: VecDeque<Frame>,
     pub eof: bool,
     decoded_end: f64,
     decoded_audio_end: f64,
@@ -44,7 +74,7 @@ impl Playback {
             .iter()
             .find(|s| s.kind == StreamKind::Video)
             .ok_or_else(|| Error::Invalid("no video stream".into()))?;
-        let video = BridgeVideoDecoder::new(info)?;
+        let video = Video::new(info, None)?;
         let prefs = crate::tracks::Preferences::load()?;
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
         let subtitle_index =
@@ -89,13 +119,29 @@ impl Playback {
             frame_step: 1.0 / 24.0,
         })
     }
+    /// Bind before decoding starts; the renderer and decoder must share this device.
+    pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
+        if self.current.is_some() || !self.pending.is_empty() {
+            return Err(Error::Invalid(
+                "cannot replace a running video decoder".into(),
+            ));
+        }
+        let info = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == self.video_index)
+            .unwrap();
+        self.video = Video::new(info, Some(ctx))?;
+        Ok(())
+    }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         loop {
             self.subtitle_cues.retain(|c| c.end > time - 120.0);
             while self
                 .pending
                 .front()
-                .is_some_and(|f| self.current.is_none() || seconds(f.pts, self.time_base) <= time)
+                .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
             {
                 self.current = self.pending.pop_front();
             }
@@ -104,7 +150,7 @@ impl Playback {
                 || self
                     .pending
                     .back()
-                    .is_some_and(|f| seconds(f.pts, self.time_base) > time + 0.25)
+                    .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
             {
                 return Ok(());
             }
@@ -197,8 +243,8 @@ impl Playback {
                 .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
         })
     }
-    fn queue_video(&mut self, frame: VideoFrame) {
-        let pts = seconds(frame.pts, self.time_base);
+    fn queue_video(&mut self, frame: Frame) {
+        let pts = seconds(frame.pts(), self.time_base);
         if let Some(previous) = self.last_video_pts {
             let step = pts - previous;
             if (0.001..=1.0).contains(&step) {
@@ -425,7 +471,7 @@ mod mp4_corruption_tests {
         std::fs::remove_file(path).unwrap();
         result.expect("one corrupt packet must not terminate playback");
         assert!(p.eof);
-        assert!(seconds(p.current.as_ref().unwrap().pts, p.time_base) > 1.9);
+        assert!(seconds(p.current.as_ref().unwrap().pts(), p.time_base) > 1.9);
     }
 }
 

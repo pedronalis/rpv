@@ -1,19 +1,26 @@
-struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, uv_offset: u32 }
+struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, packed: u32, crop_x: u32, crop_y: u32, top: u32, reserved: u32 }
 var<immediate> p: Params;
-@group(0) @binding(0) var<storage, read> samples: array<u32>;
-@group(0) @binding(1) var<storage, read_write> pixels: array<u32>;
-fn chroma(plane: u32, pos: vec2<u32>) -> f32 {
-    let at = min(pos * vec2(p.cw, p.ch) / vec2(p.width, p.height), vec2(p.cw - 1u, p.ch - 1u));
-    return f32(samples[p.width*p.height + plane*p.cw*p.ch + at.y*p.cw + at.x]);
+@group(0) @binding(0) var y_plane: texture_2d<f32>;
+@group(0) @binding(1) var u_plane: texture_2d<f32>;
+@group(0) @binding(2) var v_plane: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read_write> pixels: array<u32>;
+fn chroma(pos: vec2<u32>) -> vec2<f32> {
+    let at = min(pos * vec2(p.cw,p.ch) / vec2(p.width,p.height),vec2(p.cw-1u,p.ch-1u)) + vec2(p.crop_x/2u,p.crop_y/2u);
+    let scale = select(65535.0,255.0,p.depth==8u);
+    var uv=vec2(textureLoad(u_plane,vec2<i32>(at),0).r,textureLoad(v_plane,vec2<i32>(at),0).r);
+    if p.packed!=0u { uv=textureLoad(u_plane,vec2<i32>(at),0).rg; }
+    return round(uv*scale)/select(1.0,64.0,p.depth==10u && p.top!=0u);
 }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= p.width || id.y >= p.height { return; }
     let at = id.y * p.width + id.x;
     let scale = f32(1u << (p.depth - 8u));
-    var y = f32(samples[at]);
-    var u = chroma(0u, id.xy) - 128.0*scale;
-    var v = chroma(1u, id.xy) - 128.0*scale;
+    let sample_scale=select(65535.0,255.0,p.depth==8u);
+    var y=round(textureLoad(y_plane,vec2<i32>(id.xy+vec2(p.crop_x,p.crop_y)),0).r*sample_scale)/select(1.0,64.0,p.depth==10u && p.top!=0u);
+    let uv=chroma(id.xy);
+    var u=uv.x-128.0*scale;
+    var v=uv.y-128.0*scale;
     if p.full == 0u { y = (y - 16.0*scale) / (219.0*scale); u /= 224.0*scale; v /= 224.0*scale; }
     else { let maximum = f32((1u << p.depth) - 1u); y /= maximum; u /= maximum; v /= maximum; }
     var kr = 0.2126; var kb = 0.0722;

@@ -1,5 +1,6 @@
 use super::*;
-use rpv_core::{PixelFormat, VideoFrame};
+use rpv::planar::Upload;
+use rpv::playback::Frame;
 
 pub(super) struct Buffer {
     pub(super) handle: vk::Buffer,
@@ -7,7 +8,8 @@ pub(super) struct Buffer {
     pub(super) size: u64,
 }
 pub(super) struct VideoGpu {
-    input: Buffer,
+    upload: Option<PlanarGpu>,
+    retained: Option<rpv_vkvideo::GpuFrame>,
     output: Buffer,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -18,6 +20,15 @@ pub(super) struct VideoGpu {
     set: vk::DescriptorSet,
     pub(super) width: u32,
     pub(super) height: u32,
+}
+struct PlanarGpu {
+    images: [vk::Image; 3],
+    memories: [vk::DeviceMemory; 3],
+    views: [vk::ImageView; 3],
+    staging: Buffer,
+    widths: [u32; 3],
+    heights: [u32; 3],
+    depth: u32,
 }
 impl Gpu {
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Res<u32> {
@@ -65,7 +76,6 @@ impl Gpu {
     fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
         unsafe {
             let size = width as u64 * height as u64 * 4;
-            let input = self.buffer(size * 3, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let output = self.buffer(
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
@@ -98,11 +108,15 @@ impl Gpu {
                 None,
             )?;
             self.device.bind_image_memory(image, memory, 0)?;
-            let bindings: Vec<_> = (0..2)
+            let bindings: Vec<_> = (0..4)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(i)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_type(if i == 3 {
+                            vk::DescriptorType::STORAGE_BUFFER
+                        } else {
+                            vk::DescriptorType::SAMPLED_IMAGE
+                        })
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 })
@@ -114,7 +128,7 @@ impl Gpu {
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(32)];
+                .size(48)];
             let layout = self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -142,10 +156,16 @@ impl Gpu {
             );
             self.device.destroy_shader_module(shader, None);
             let pipeline = result.map_err(|(_, e)| e)?[0];
-            let sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 2,
-            }];
+            let sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLED_IMAGE,
+                    descriptor_count: 3,
+                },
+            ];
             let pool = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1)
@@ -157,33 +177,22 @@ impl Gpu {
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
             )?[0];
-            let in_info = [vk::DescriptorBufferInfo {
-                buffer: input.handle,
-                offset: 0,
-                range: input.size,
-            }];
             let out_info = [vk::DescriptorBufferInfo {
                 buffer: output.handle,
                 offset: 0,
                 range: output.size,
             }];
             self.device.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&in_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&out_info),
-                ],
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&out_info)],
                 &[],
             );
             Ok(VideoGpu {
-                input,
+                upload: None,
+                retained: None,
                 output,
                 image,
                 memory,
@@ -197,73 +206,203 @@ impl Gpu {
             })
         }
     }
-    pub fn draw_video(&mut self, frame: &VideoFrame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
-        // One upload buffer is reused only after all previous readers have finished.
-        unsafe {
-            self.device.device_wait_idle()?;
+    fn create_planes(&self, u: &Upload) -> Res<PlanarGpu> {
+        let mut p = PlanarGpu {
+            images: [vk::Image::null(); 3],
+            memories: [vk::DeviceMemory::null(); 3],
+            views: [vk::ImageView::null(); 3],
+            staging: self.buffer(u.bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?,
+            widths: u.widths,
+            heights: u.heights,
+            depth: u.depth,
+        };
+        let result = (|| {
+            unsafe {
+                for i in 0..3 {
+                    let format = if u.depth == 8 {
+                        vk::Format::R8_UNORM
+                    } else {
+                        vk::Format::R16_UNORM
+                    };
+                    p.images[i] = self.device.create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(format)
+                            .extent(vk::Extent3D {
+                                width: u.widths[i],
+                                height: u.heights[i],
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )?;
+                    let req = self.device.get_image_memory_requirements(p.images[i]);
+                    p.memories[i] = self.device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(self.memory_type(
+                                req.memory_type_bits,
+                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                            )?),
+                        None,
+                    )?;
+                    self.device
+                        .bind_image_memory(p.images[i], p.memories[i], 0)?;
+                    p.views[i] = self.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(p.images[i])
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(format)
+                            .subresource_range(COLOR_RANGE),
+                        None,
+                    )?;
+                }
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })();
+        if let Err(e) = result {
+            self.destroy_planes(p);
+            return Err(e);
         }
+        Ok(p)
+    }
+    fn destroy_planes(&self, p: PlanarGpu) {
+        unsafe {
+            for i in 0..3 {
+                self.device.destroy_image_view(p.views[i], None);
+                self.device.destroy_image(p.images[i], None);
+                self.device.free_memory(p.memories[i], None);
+            }
+            self.device.destroy_buffer(p.staging.handle, None);
+            self.device.free_memory(p.staging.memory, None);
+        }
+    }
+    pub fn draw_video(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+        // Retained leases, descriptors and uploads can change only after all graphics readers finish.
+        unsafe {
+            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        }
+        let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         if self
             .video
             .as_ref()
-            .is_none_or(|v| v.width != frame.width || v.height != frame.height)
+            .is_none_or(|v| v.width != width || v.height != height)
         {
             self.destroy_video();
-            self.video = Some(self.create_video(frame.width, frame.height)?);
+            self.video = Some(self.create_video(width, height)?);
         }
-        let upload = self.video_pts != Some(frame.pts);
-        let (sx, sy, depth) = match frame.format {
-            PixelFormat::Yuv420p => (2, 2, 8),
-            PixelFormat::Yuv420p10 => (2, 2, 10),
-            PixelFormat::Yuv422p => (2, 1, 8),
-            PixelFormat::Yuv422p10 => (2, 1, 10),
-            PixelFormat::Yuv444p => (1, 1, 8),
-            PixelFormat::Yuv444p10 => (1, 1, 10),
-            _ => return Err("unsupported packed YUV".into()),
+        let upload = self.video_pts != Some(pts);
+        let cpu = if upload {
+            match frame {
+                Frame::Cpu(f) => Some(Upload::new(f)?),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let v = self.video.as_ref().unwrap();
-        let cw = frame.width.div_ceil(sx);
-        let ch = frame.height.div_ceil(sy);
-        let mut values = Vec::with_capacity((frame.width * frame.height + 2 * cw * ch) as usize);
-        if upload {
-            for plane in &frame.planes {
-                if depth == 8 {
-                    values.extend(plane.data.iter().map(|&b| b as u32));
-                } else {
-                    values.extend(
-                        plane
-                            .data
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32),
-                    );
+        if let Some(u) = &cpu {
+            if self
+                .video
+                .as_ref()
+                .unwrap()
+                .upload
+                .as_ref()
+                .is_none_or(|p| {
+                    p.widths != u.widths || p.heights != u.heights || p.depth != u.depth
+                })
+            {
+                if let Some(old) = self.video.as_mut().unwrap().upload.take() {
+                    self.destroy_planes(old);
                 }
+                let p = self.create_planes(u)?;
+                self.video.as_mut().unwrap().upload = Some(p);
             }
-
-            if values.len() as u64 * 4 > v.input.size {
-                return Err("video upload exceeds buffer".into());
+            let p = self.video.as_ref().unwrap().upload.as_ref().unwrap();
+            unsafe {
+                let mapped = self.device.map_memory(
+                    p.staging.memory,
+                    0,
+                    p.staging.size,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                std::ptr::copy_nonoverlapping(u.bytes.as_ptr(), mapped.cast::<u8>(), u.bytes.len());
+                self.device.unmap_memory(p.staging.memory);
             }
+            self.uploaded_bytes += u.payload;
         }
+        let (color, cw, ch, depth, packed, crop, top) = match frame {
+            Frame::Cpu(f) => {
+                let p = self
+                    .video
+                    .as_ref()
+                    .unwrap()
+                    .upload
+                    .as_ref()
+                    .ok_or("missing software planes")?;
+                (f.color, p.widths[1], p.heights[1], p.depth, 0, [0, 0], 0)
+            }
+            Frame::Gpu(f) => (
+                f.color,
+                width.div_ceil(2),
+                height.div_ceil(2),
+                if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                    8
+                } else {
+                    10
+                },
+                1,
+                f.crop,
+                1,
+            ),
+        };
         let params = [
-            frame.width,
-            frame.height,
+            width,
+            height,
             cw,
             ch,
             depth,
-            u32::from(frame.color.full_range),
-            frame.color.matrix as u32,
+            u32::from(color.full_range),
+            color.matrix as u32,
+            packed,
+            crop[0],
+            crop[1],
+            top,
             0,
         ];
         if upload {
+            let v = self.video.as_mut().unwrap();
+            v.retained = match frame {
+                Frame::Gpu(f) => Some(f.clone()),
+                _ => None,
+            };
+            let (views, layout) = match frame {
+                Frame::Gpu(f) => ([f.luma, f.chroma, f.chroma], vk::ImageLayout::GENERAL),
+                Frame::Cpu(_) => (
+                    v.upload.as_ref().unwrap().views,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+            };
+            let infos = views.map(|view| {
+                [vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(layout)]
+            });
+            let writes: Vec<_> = (0..3)
+                .map(|i| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(v.set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&infos[i])
+                })
+                .collect();
             unsafe {
-                let mapped = self.device.map_memory(
-                    v.input.memory,
-                    0,
-                    v.input.size,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-                std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.cast::<u32>(), values.len());
-                self.device.unmap_memory(v.input.memory);
+                self.device.update_descriptor_sets(&writes, &[]);
             }
         }
         self.upload_osd(overlay)?;
@@ -293,6 +432,60 @@ impl Gpu {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if let Some(u) = &cpu {
+                let p = v.upload.as_ref().unwrap();
+                for i in 0..3 {
+                    barrier(
+                        &self.device,
+                        cb,
+                        p.images[i],
+                        (
+                            vk::ImageLayout::UNDEFINED,
+                            vk::PipelineStageFlags2::NONE,
+                            vk::AccessFlags2::NONE,
+                        ),
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    );
+                    let copy = [vk::BufferImageCopy::default()
+                        .buffer_offset(u.offsets[i])
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: u.widths[i],
+                            height: u.heights[i],
+                            depth: 1,
+                        })];
+                    self.device.cmd_copy_buffer_to_image(
+                        cb,
+                        p.staging.handle,
+                        p.images[i],
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copy,
+                    );
+                    barrier(
+                        &self.device,
+                        cb,
+                        p.images[i],
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                        (
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        ),
+                    );
+                }
+            }
             if upload {
                 self.device
                     .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
@@ -309,10 +502,10 @@ impl Gpu {
                     v.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 32),
+                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
                 );
                 self.device
-                    .cmd_dispatch(cb, frame.width.div_ceil(8), frame.height.div_ceil(8), 1);
+                    .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
             }
             let memory = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -345,8 +538,8 @@ impl Gpu {
             let copy = [vk::BufferImageCopy::default()
                 .image_subresource(layers)
                 .image_extent(vk::Extent3D {
-                    width: frame.width,
-                    height: frame.height,
+                    width,
+                    height,
                     depth: 1,
                 })];
             self.device.cmd_copy_buffer_to_image(
@@ -402,10 +595,9 @@ impl Gpu {
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             self.device
                 .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
-            let scale =
-                (e.width as f64 / frame.width as f64).min(e.height as f64 / frame.height as f64);
-            let w = (frame.width as f64 * scale).round() as i32;
-            let h = (frame.height as f64 * scale).round() as i32;
+            let scale = (e.width as f64 / width as f64).min(e.height as f64 / height as f64);
+            let w = (width as f64 * scale).round() as i32;
+            let h = (height as f64 * scale).round() as i32;
             let x = (e.width as i32 - w) / 2;
             let y = (e.height as i32 - h) / 2;
             let blit = [vk::ImageBlit::default()
@@ -413,8 +605,8 @@ impl Gpu {
                 .src_offsets([
                     vk::Offset3D::default(),
                     vk::Offset3D {
-                        x: frame.width as i32,
-                        y: frame.height as i32,
+                        x: width as i32,
+                        y: height as i32,
                         z: 1,
                     },
                 ])
@@ -438,13 +630,27 @@ impl Gpu {
             );
             self.draw_osd(cb, index, overlay.is_some())?;
             self.device.end_command_buffer(cb)?;
-            let waits = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.acquired[f])
-                .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+            let mut waits = vec![
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+            ];
+            if upload && let Frame::Gpu(frame) = frame {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(frame.ready.0)
+                        .value(frame.ready.1)
+                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                );
+            }
             let signals = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.sc.render_done[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.device.queue_submit2(
                 self.queue,
                 &[vk::SubmitInfo2::default()
@@ -454,14 +660,14 @@ impl Gpu {
                 self.fences[f],
             )?;
         }
-        self.video_pts = Some(frame.pts);
+        self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
     }
     pub fn dump_video(&self, path: &std::path::Path) -> Res<()> {
         let v = self.video.as_ref().ok_or("no video frame")?;
         unsafe {
-            self.device.device_wait_idle()?;
+            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
             let mapped = self.device.map_memory(
                 v.output.memory,
                 0,
@@ -488,10 +694,11 @@ impl Gpu {
                     .destroy_descriptor_set_layout(v.descriptor_layout, None);
                 self.device.destroy_image(v.image, None);
                 self.device.free_memory(v.memory, None);
-                for b in [v.input, v.output] {
-                    self.device.destroy_buffer(b.handle, None);
-                    self.device.free_memory(b.memory, None);
+                if let Some(p) = v.upload {
+                    self.destroy_planes(p);
                 }
+                self.device.destroy_buffer(v.output.handle, None);
+                self.device.free_memory(v.output.memory, None);
             }
         }
     }

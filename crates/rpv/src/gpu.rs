@@ -48,6 +48,8 @@ struct Swapchain {
 
 pub struct Gpu {
     video: Option<video::VideoGpu>,
+    decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
+    pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
     pub overlay_dirty: bool,
     pub video_pts: Option<i64>,
@@ -87,6 +89,9 @@ impl Gpu {
             khr::surface::NAME.as_ptr(),
             khr::get_surface_capabilities2::NAME.as_ptr(),
         ];
+        if std::env::var_os("RPV_VKVIDEO_VALIDATION").is_some() {
+            inst_exts.push(ext::debug_utils::NAME.as_ptr());
+        }
         inst_exts.push(match display {
             RawDisplayHandle::Wayland(_) => khr::wayland_surface::NAME.as_ptr(),
             RawDisplayHandle::Xlib(_) => khr::xlib_surface::NAME.as_ptr(),
@@ -127,8 +132,11 @@ impl Gpu {
         let mut q_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
         let mut q_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
+        let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut feats = vk::PhysicalDeviceFeatures2::default().push(&mut q13);
+        let mut feats = vk::PhysicalDeviceFeatures2::default()
+            .push(&mut q13)
+            .push(&mut q12);
         if has(khr::present_id2::NAME) {
             feats = feats.push(&mut q_id2);
         }
@@ -144,6 +152,8 @@ impl Gpu {
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
+        let video_requirements =
+            rpv_vkvideo::probe(&entry, &instance, pdev).filter(|_| q12.timeline_semaphore != 0);
         let has_id2 = q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing =
@@ -162,10 +172,30 @@ impl Gpu {
                 khr::calibrated_timestamps::NAME.as_ptr(),
             ]);
         }
+        if let Some(r) = &video_requirements {
+            dev_exts.extend(r.extensions.iter().map(|e| e.as_ptr()));
+        }
         let prio = [1.0];
-        let qinfo = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&prio)];
+        let mut qinfo = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&prio),
+        ];
+        if let Some(r) = &video_requirements
+            && r.decode_family != family
+        {
+            qinfo.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(r.decode_family)
+                    .queue_priorities(&prio),
+            );
+        }
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(video_requirements.is_some());
+        let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
+        let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
+            .unified_image_layouts(true)
+            .unified_image_layouts_video(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -176,7 +206,8 @@ impl Gpu {
         let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dev_exts)
-            .push(&mut f13);
+            .push(&mut f13)
+            .push(&mut f12);
         if has_id2 {
             dinfo = dinfo.push(&mut f_id2);
         }
@@ -186,7 +217,28 @@ impl Gpu {
         if has_timing {
             dinfo = dinfo.push(&mut f_timing);
         }
+        if let Some(r) = &video_requirements {
+            if r.extensions.contains(&khr::video_decode_vp9::NAME) {
+                dinfo = dinfo.push(&mut vp9);
+            }
+            if r.unified_layouts {
+                dinfo = dinfo.push(&mut unified);
+            }
+        }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
+        let decode_context = video_requirements
+            .map(|r| unsafe {
+                rpv_vkvideo::DeviceContext::adopt(
+                    entry.clone(),
+                    instance.clone(),
+                    pdev,
+                    device.clone(),
+                    family,
+                    r,
+                )
+                .map(std::sync::Arc::new)
+            })
+            .transpose()?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let swapchain_fn = khr::swapchain::Device::load(&instance, &device);
 
@@ -220,6 +272,8 @@ impl Gpu {
         let size = window.inner_size();
         let mut gpu = Gpu {
             video: None,
+            decode_context,
+            uploaded_bytes: 0,
             osd: None,
             overlay_dirty: true,
             video_pts: None,
@@ -262,9 +316,19 @@ impl Gpu {
         Ok(gpu)
     }
 
+    pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
+        self.decode_context.as_ref()
+    }
+
     /// (Re)creates the swapchain for the window size and resets the timing source.
     pub fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
-        unsafe { self.device.device_wait_idle()? };
+        {
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            unsafe { self.device.device_wait_idle()? };
+        }
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
         let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
@@ -557,6 +621,10 @@ impl Gpu {
                 .semaphore(self.sc.render_done[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.device.queue_submit2(
                 self.queue,
                 &[vk::SubmitInfo2::default()
@@ -624,7 +692,14 @@ impl Gpu {
             timings = timings.timing_infos(t);
             info = info.push(&mut timings);
         }
-        match unsafe { self.swapchain_fn.queue_present(self.queue, &info) } {
+        let result = {
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
+        };
+        match result {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 let e = self.sc.extent;
@@ -781,7 +856,18 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            let idle = {
+                let _lock = self
+                    .decode_context
+                    .as_ref()
+                    .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                self.device.device_wait_idle()
+            };
+            if idle.is_err() {
+                std::mem::forget(self.video.take());
+                std::mem::forget(self.decode_context.take());
+                return;
+            }
             self.destroy_osd();
             self.destroy_video();
             self.destroy_swapchain_parts();
@@ -791,9 +877,13 @@ impl Drop for Gpu {
                 self.device.destroy_fence(f, None);
             }
             self.device.destroy_command_pool(self.pool, None);
-            self.device.destroy_device(None);
+            if self.decode_context.is_none() {
+                self.device.destroy_device(None);
+            }
             self.surface_fn.destroy_surface(self.surface, None);
-            self.instance.destroy_instance(None);
+            if self.decode_context.is_none() {
+                self.instance.destroy_instance(None);
+            }
         }
     }
 }
@@ -852,7 +942,7 @@ fn pick_device(
         let family = (0..families.len() as u32).find(|&i| {
             families[i as usize]
                 .queue_flags
-                .contains(vk::QueueFlags::GRAPHICS)
+                .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
                 && unsafe {
                     surface_fn
                         .get_physical_device_surface_support(pdev, i, surface)

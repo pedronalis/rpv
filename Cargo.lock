@@ -1504,6 +1504,7 @@ dependencies = [
  "rpv-mkv",
  "rpv-mp4",
  "rpv-text",
+ "rpv-vkvideo",
  "winit",
 ]
 

@@ -12,6 +12,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 struct Opts {
+    hwdec: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
@@ -23,6 +24,7 @@ struct Opts {
 
 fn parse_args() -> Result<Opts, String> {
     let mut opts = Opts {
+        hwdec: true,
         log_timing: None,
         duration: None,
         monitor: None,
@@ -35,6 +37,15 @@ fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--hwdec=auto" => opts.hwdec = true,
+            "--hwdec=no" => opts.hwdec = false,
+            "--hwdec" => {
+                opts.hwdec = match args.next().as_deref() {
+                    Some("auto") => true,
+                    Some("no") => false,
+                    _ => return Err("--hwdec requires auto or no".into()),
+                }
+            }
             "--text-test" => opts.text_test = Some(args.next().ok_or("missing text")?),
             "--text-font" => opts.text_font = Some(args.next().ok_or("missing font")?.into()),
             "--test-pattern" => test_pattern = true,
@@ -147,6 +158,12 @@ impl App {
         self.save_position();
         match rpv::playback::Playback::open(&next) {
             Ok(mut p) => {
+                if self.opts.hwdec
+                    && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
+                    && let Err(e) = p.use_device(ctx)
+                {
+                    return self.fail(el, e);
+                }
                 p.audio.pause(true);
                 p.audio.reset(0.0);
                 if let Err(e) = p.advance(0.0) {
@@ -179,6 +196,8 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
+        let mut decode_took = Duration::ZERO;
+        let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
         let drawn = if let Some(media) = self.playback.as_mut() {
             let target = gpu.presentation_target_ns();
@@ -199,9 +218,10 @@ impl App {
             ) {
                 return self.fail(el, e);
             }
+            decode_took = t0.elapsed();
             if let Some(frame) = &media.current {
                 gpu.stamp(
-                    (rpv::playback::seconds(frame.pts, media.time_base) * 1e6).round() as i64,
+                    (rpv::playback::seconds(frame.pts(), media.time_base) * 1e6).round() as i64,
                     target,
                     (position * 1e9) as i64,
                     self.paused || self.preroll,
@@ -231,9 +251,9 @@ impl App {
                     screen.height,
                     progress.map(|p| (p * screen.width as f64) as u32)
                 );
-                let video_height = (frame.height as f64
-                    * (screen.width as f64 / frame.width as f64)
-                        .min(screen.height as f64 / frame.height as f64))
+                let video_height = (frame.height() as f64
+                    * (screen.width as f64 / frame.width() as f64)
+                        .min(screen.height as f64 / frame.height() as f64))
                 .round() as u32;
                 if key != self.overlay_key {
                     if text.is_empty() && progress.is_none() {
@@ -278,12 +298,15 @@ impl App {
                 }
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
-                gpu.draw_video(
+                let presentation_start = Instant::now();
+                let result = gpu.draw_video(
                     frame,
                     self.overlay
                         .as_deref()
                         .or_else(|| self.preroll.then_some(warmup.as_slice())),
-                )
+                );
+                presentation_took = presentation_start.elapsed();
+                result
             } else {
                 gpu.draw_test_pattern(self.bar_x)
             }
@@ -297,11 +320,16 @@ impl App {
         }
         let took = t0.elapsed();
         if took > Duration::from_millis(50) {
-            // The app itself blocked (fence/acquire/present), as opposed to the compositor holding the image.
+            // Separate media work from presentation before attributing a stall to the driver.
             eprintln!(
-                "rpv: quadro {} ficou {:.1} ms preso no driver",
+                "rpv: quadro {} levou {:.1} ms (media {:.1}, presentation {:.1}, other {:.1})",
                 gpu.present_id,
-                took.as_secs_f64() * 1e3
+                took.as_secs_f64() * 1e3,
+                decode_took.as_secs_f64() * 1e3,
+                presentation_took.as_secs_f64() * 1e3,
+                took.saturating_sub(decode_took + presentation_took)
+                    .as_secs_f64()
+                    * 1e3
             );
         }
         match drawn {
@@ -394,6 +422,12 @@ impl ApplicationHandler for App {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);
                 if let Some(media) = &mut self.playback {
+                    if self.opts.hwdec
+                        && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
+                        && let Err(e) = media.use_device(ctx)
+                    {
+                        return self.fail(el, e);
+                    }
                     media.audio.pause(true);
                     media.audio.reset(0.0);
                     if let Err(e) = media.advance(0.0) {
@@ -584,6 +618,9 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|el| el.run_app(&mut app).map_err(|e| e.to_string()));
     app.save_position();
+    if let Some(gpu) = &app.gpu {
+        eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
+    }
     app.gpu = None; // drain the GPU before the window goes away
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());
     match (result, app.error, flushed) {

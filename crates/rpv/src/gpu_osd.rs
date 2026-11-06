@@ -24,7 +24,7 @@ impl Gpu {
             )?;
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(16)];
             let layout = self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -244,7 +244,7 @@ impl Gpu {
                 self.device.cmd_push_constants(
                     cb,
                     osd.layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16),
                 );

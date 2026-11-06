@@ -9,6 +9,7 @@ ash.workspace = true
 winit.workspace = true
 rpv-mp4 = { path = "../rpv-mp4" }
 rpv-mkv = { path = "../rpv-mkv" }
+rpv-vkvideo = { path = "../rpv-vkvideo" }
 rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
 

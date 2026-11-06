@@ -338,6 +338,37 @@ pub struct DeviceContext {
 }
 
 impl DeviceContext {
+    /// Takes ownership of the renderer's already-enabled Vulkan device and instance.
+    ///
+    /// # Safety
+    /// The handles must be live and uniquely owned. All reported extensions, timeline
+    /// semaphores, synchronization2, VP9 (when reported), and unified video layouts
+    /// (when reported) must have been enabled; both queue families must be created.
+    pub unsafe fn adopt(
+        entry: ash::Entry,
+        instance: ash::Instance,
+        pdev: vk::PhysicalDevice,
+        device: ash::Device,
+        compute_family: u32,
+        requirements: Requirements,
+    ) -> Result<Self> {
+        let validation = validation_layer::Validation::new(&entry, &instance)?;
+        let decode = (requirements.decode_family, unsafe {
+            device.get_device_queue(requirements.decode_family, 0)
+        });
+        Ok(Self {
+            entry,
+            instance,
+            pdev,
+            device,
+            decode,
+            compute_family,
+            requirements,
+            submit_lock: std::sync::Mutex::new(()),
+            validation,
+        })
+    }
+
     pub fn headless() -> Result<Self> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Unsupported(e.to_string()))?;
         let app = vk::ApplicationInfo::default()
