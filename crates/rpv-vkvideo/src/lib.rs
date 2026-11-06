@@ -1,0 +1,456 @@
+//! Vulkan Video capabilities and owned, windowless device context.
+
+use ash::vk::TaggedStructure;
+use ash::{khr, vk};
+use rpv_core::{Codec, Error, Result};
+use std::ffi::CStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chroma {
+    Yuv420,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    Coincide,
+    Distinct,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodecCaps {
+    pub codec: Codec,
+    pub profile: u32,
+    pub bit_depth: u8,
+    pub chroma: Chroma,
+    pub min_extent: vk::Extent2D,
+    pub max_extent: vk::Extent2D,
+    pub max_dpb_slots: u32,
+    pub max_active_refs: u32,
+    pub output: OutputMode,
+    pub coincide: bool,
+    pub distinct: bool,
+    pub film_grain: bool,
+    pub h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
+    pub format: vk::Format,
+    pub bitstream_offset_alignment: u64,
+    pub bitstream_size_alignment: u64,
+    pub granularity: vk::Extent2D,
+    pub std_header_version: vk::ExtensionProperties,
+}
+
+#[derive(Debug)]
+pub struct Requirements {
+    pub extensions: Vec<&'static CStr>,
+    pub decode_family: u32,
+    pub codecs: Vec<CodecCaps>,
+    pub query_status: bool,
+}
+
+fn choose_output(
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    coincide_format: bool,
+    distinct_format: bool,
+) -> Option<OutputMode> {
+    if distinct_format && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
+    {
+        Some(OutputMode::Distinct)
+    } else if coincide_format
+        && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
+    {
+        Some(OutputMode::Coincide)
+    } else {
+        None
+    }
+}
+
+/// Queries profiles and their actual image formats, without creating a device.
+pub fn probe(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+) -> Option<Requirements> {
+    let exts = unsafe { instance.enumerate_device_extension_properties(pdev).ok()? };
+    let has = |name: &CStr| {
+        exts.iter()
+            .any(|e| e.extension_name_as_c_str().ok() == Some(name))
+    };
+    if !has(khr::video_queue::NAME) || !has(khr::video_decode_queue::NAME) {
+        return None;
+    }
+    let len = unsafe { instance.get_physical_device_queue_family_properties2_len(pdev) };
+    let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); len];
+    let mut status = vec![vk::QueueFamilyQueryResultStatusPropertiesKHR::default(); len];
+    let mut families: Vec<_> = video
+        .iter_mut()
+        .zip(&mut status)
+        .map(|(v, s)| vk::QueueFamilyProperties2::default().push(v).push(s))
+        .collect();
+    unsafe { instance.get_physical_device_queue_family_properties2(pdev, &mut families) };
+    let flags: Vec<_> = families
+        .iter()
+        .map(|p| p.queue_family_properties.queue_flags)
+        .collect();
+    drop(families);
+    let api = khr::video_queue::Instance::load(entry, instance);
+    let mut best = None;
+    for (family, flags) in flags.iter().enumerate() {
+        if !flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR) {
+            continue;
+        }
+        let ops = video[family].video_codec_operations;
+        let mut extensions = vec![khr::video_queue::NAME, khr::video_decode_queue::NAME];
+        let mut codecs = Vec::new();
+        let candidates = [
+            (
+                Codec::H264,
+                khr::video_decode_h264::NAME,
+                vk::VideoCodecOperationFlagsKHR::DECODE_H264,
+                vec![(66, 8), (77, 8), (100, 8)],
+            ),
+            (
+                Codec::Hevc,
+                khr::video_decode_h265::NAME,
+                vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+                vec![(1, 8), (2, 10), (4, 8), (4, 10)],
+            ),
+            (
+                Codec::Av1,
+                khr::video_decode_av1::NAME,
+                vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
+                vec![(0, 8), (0, 10)],
+            ),
+            (
+                Codec::Vp9,
+                khr::video_decode_vp9::NAME,
+                vk::VideoCodecOperationFlagsKHR::DECODE_VP9,
+                vec![(0, 8), (2, 10)],
+            ),
+        ];
+        for (codec, ext, op, profiles) in candidates {
+            if !has(ext) || !ops.contains(op) {
+                continue;
+            }
+            if codec == Codec::Vp9 {
+                let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default();
+                let mut f = vk::PhysicalDeviceFeatures2::default().push(&mut vp9);
+                unsafe { instance.get_physical_device_features2(pdev, &mut f) };
+                if vp9.video_decode_vp9 == 0 {
+                    continue;
+                }
+            }
+            let before = codecs.len();
+            for (profile, depth) in profiles {
+                let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
+                    .std_profile_idc(profile)
+                    .picture_layout(
+                        vk::VideoDecodeH264PictureLayoutFlagsKHR::INTERLACED_INTERLEAVED_LINES,
+                    );
+                let mut h265 =
+                    vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile);
+                let mut av1 = vk::VideoDecodeAV1ProfileInfoKHR::default()
+                    .std_profile(profile)
+                    .film_grain_support(false);
+                let mut vp9 = vk::VideoDecodeVP9ProfileInfoKHR::default().std_profile(profile);
+                let bits = if depth == 8 {
+                    vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+                } else {
+                    vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+                };
+                let mut p = vk::VideoProfileInfoKHR::default()
+                    .video_codec_operation(op)
+                    .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+                    .luma_bit_depth(bits)
+                    .chroma_bit_depth(bits);
+                p = match codec {
+                    Codec::H264 => p.push(&mut h264),
+                    Codec::Hevc => p.push(&mut h265),
+                    Codec::Av1 => p.push(&mut av1),
+                    _ => p.push(&mut vp9),
+                };
+                let mut found = query_profile(&api, pdev, &p, codec.clone(), profile, depth);
+                if codec == Codec::H264 && found.is_none() {
+                    h264.picture_layout = vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE;
+                    let p = vk::VideoProfileInfoKHR::default()
+                        .video_codec_operation(op)
+                        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+                        .luma_bit_depth(bits)
+                        .chroma_bit_depth(bits)
+                        .push(&mut h264);
+                    found = query_profile(&api, pdev, &p, codec.clone(), profile, depth);
+                }
+                if let Some(mut caps) = found {
+                    caps.h264_layout = h264.picture_layout;
+                    // Film grain is a separate AV1 profile capability, requiring distinct output.
+                    if codec == Codec::Av1 {
+                        av1.film_grain_support = vk::TRUE;
+                        let grain = vk::VideoProfileInfoKHR::default()
+                            .video_codec_operation(op)
+                            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+                            .luma_bit_depth(bits)
+                            .chroma_bit_depth(bits)
+                            .push(&mut av1);
+                        caps.film_grain =
+                            query_profile(&api, pdev, &grain, codec.clone(), profile, depth)
+                                .is_some_and(|c| c.distinct);
+                    }
+                    codecs.push(caps);
+                }
+            }
+            if codecs.len() > before {
+                extensions.push(ext);
+            }
+        }
+        if !codecs.is_empty()
+            && best
+                .as_ref()
+                .is_none_or(|r: &Requirements| r.codecs.len() < codecs.len())
+        {
+            best = Some(Requirements {
+                extensions,
+                decode_family: family as u32,
+                codecs,
+                query_status: status[family].query_result_status_support != 0,
+            });
+        }
+    }
+    best
+}
+
+fn query_profile(
+    api: &khr::video_queue::Instance,
+    pdev: vk::PhysicalDevice,
+    profile: &vk::VideoProfileInfoKHR<'_>,
+    codec: Codec,
+    id: u32,
+    depth: u8,
+) -> Option<CodecCaps> {
+    let mut decode = vk::VideoDecodeCapabilitiesKHR::default();
+    let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
+    let mut h265 = vk::VideoDecodeH265CapabilitiesKHR::default();
+    let mut av1 = vk::VideoDecodeAV1CapabilitiesKHR::default();
+    let mut vp9 = vk::VideoDecodeVP9CapabilitiesKHR::default();
+    let mut caps = vk::VideoCapabilitiesKHR::default().push(&mut decode);
+    caps = match codec {
+        Codec::H264 => caps.push(&mut h264),
+        Codec::Hevc => caps.push(&mut h265),
+        Codec::Av1 => caps.push(&mut av1),
+        _ => caps.push(&mut vp9),
+    };
+    unsafe {
+        api.get_physical_device_video_capabilities(pdev, profile, &mut caps)
+            .ok()?
+    };
+    let format = if depth == 8 {
+        vk::Format::G8_B8R8_2PLANE_420_UNORM
+    } else {
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+    };
+    let output_usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC;
+    let dpb_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    let coincide = format_supported(api, pdev, profile, format, output_usage | dpb_usage);
+    let distinct = format_supported(api, pdev, profile, format, output_usage)
+        && format_supported(api, pdev, profile, format, dpb_usage);
+    let mut result = CodecCaps {
+        codec,
+        profile: id,
+        bit_depth: depth,
+        chroma: Chroma::Yuv420,
+        min_extent: caps.min_coded_extent,
+        max_extent: caps.max_coded_extent,
+        max_dpb_slots: caps.max_dpb_slots,
+        max_active_refs: caps.max_active_reference_pictures,
+        output: OutputMode::Distinct,
+        coincide: false,
+        distinct: false,
+        film_grain: false,
+        h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE,
+        format,
+        bitstream_offset_alignment: caps.min_bitstream_buffer_offset_alignment,
+        bitstream_size_alignment: caps.min_bitstream_buffer_size_alignment,
+        granularity: caps.picture_access_granularity,
+        std_header_version: caps.std_header_version,
+    };
+    result.output = choose_output(decode.flags, coincide, distinct)?;
+    result.coincide = coincide
+        && decode
+            .flags
+            .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
+    result.distinct = distinct
+        && decode
+            .flags
+            .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+    Some(result)
+}
+
+fn format_supported(
+    api: &khr::video_queue::Instance,
+    pdev: vk::PhysicalDevice,
+    profile: &vk::VideoProfileInfoKHR<'_>,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> bool {
+    let profiles = [*profile];
+    let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+    let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+        .image_usage(usage)
+        .push(&mut list);
+    unsafe {
+        let Ok(n) = api.get_physical_device_video_format_properties_len(pdev, &info) else {
+            return false;
+        };
+        let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); n];
+        let ok = api
+            .get_physical_device_video_format_properties(pdev, &info, &mut formats)
+            .is_ok();
+        ok && formats.iter().any(|f| {
+            f.format == format
+                && f.image_type == vk::ImageType::TYPE_2D
+                && f.image_tiling == vk::ImageTiling::OPTIMAL
+                && f.image_usage_flags.contains(usage)
+        })
+    }
+}
+
+pub struct DeviceContext {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub decode: (u32, vk::Queue),
+    pub compute_family: u32,
+    pub requirements: Requirements,
+}
+
+impl DeviceContext {
+    pub fn headless() -> Result<Self> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Unsupported(e.to_string()))?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"rpv-vkvideo")
+            .api_version(vk::API_VERSION_1_3);
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&app),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
+        let result = Self::create_headless(entry.clone(), instance.clone());
+        if result.is_err() {
+            unsafe { instance.destroy_instance(None) };
+        }
+        result
+    }
+
+    fn create_headless(entry: ash::Entry, instance: ash::Instance) -> Result<Self> {
+        let devices = unsafe { instance.enumerate_physical_devices() }.map_err(vk_error)?;
+        for pdev in devices {
+            let Some(requirements) = probe(&entry, &instance, pdev) else {
+                continue;
+            };
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            let Some(compute_family) = families
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            else {
+                continue;
+            };
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut supported = vk::PhysicalDeviceFeatures2::default()
+                .push(&mut f12)
+                .push(&mut f13);
+            unsafe { instance.get_physical_device_features2(pdev, &mut supported) };
+            if f12.timeline_semaphore == 0 || f13.synchronization2 == 0 {
+                continue;
+            }
+            let priority = [1.0];
+            let mut queues = vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(requirements.decode_family)
+                    .queue_priorities(&priority),
+            ];
+            if compute_family as u32 != requirements.decode_family {
+                queues.push(
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(compute_family as u32)
+                        .queue_priorities(&priority),
+                );
+            }
+            let extensions: Vec<_> = requirements.extensions.iter().map(|e| e.as_ptr()).collect();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut vp9 =
+                vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&extensions)
+                .push(&mut f12)
+                .push(&mut f13);
+            if requirements
+                .extensions
+                .contains(&khr::video_decode_vp9::NAME)
+            {
+                info = info.push(&mut vp9);
+            }
+            let device = match unsafe { instance.create_device(pdev, &info, None) } {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let decode = (requirements.decode_family, unsafe {
+                device.get_device_queue(requirements.decode_family, 0)
+            });
+            return Ok(Self {
+                entry,
+                instance,
+                pdev,
+                device,
+                decode,
+                compute_family: compute_family as u32,
+                requirements,
+            });
+        }
+        Err(Error::Unsupported(
+            "no Vulkan Video device with a supported planar output".into(),
+        ))
+    }
+}
+
+impl Drop for DeviceContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn vk_error(error: vk::Result) -> Error {
+    Error::Invalid(format!("Vulkan: {error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_requires_both_capability_and_matching_format() {
+        let coincide = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+        let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+        assert_eq!(
+            choose_output(coincide | distinct, true, true),
+            Some(OutputMode::Distinct)
+        );
+        assert_eq!(
+            choose_output(coincide | distinct, true, false),
+            Some(OutputMode::Coincide)
+        );
+        assert_eq!(choose_output(coincide, false, true), None);
+        assert_eq!(choose_output(distinct, true, false), None);
+        assert_eq!(
+            choose_output(coincide, true, true),
+            Some(OutputMode::Coincide)
+        );
+    }
+}

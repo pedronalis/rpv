@@ -9,11 +9,12 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - Lint da toolchain nova (clippy 1.98) e `cargo fmt` aplicados no workspace.
 
 ## Próximo
-0. Fase 2 (Vulkan Video) em execução pelo Codex: plano `docs/plans/2026-11-05-fase2-vulkan-video.md`, pedido `docs/plans/2026-11-05-fase2-codex.md`. Etapa atual: 2.1 (falta `rpv-vkvideo` e `rpv-vkprobe`; leitor de bits e 1.232 vetores conferidos já feitos).
+0. Fase 2 (Vulkan Video) em execução pelo Codex: plano `docs/plans/2026-11-05-fase2-vulkan-video.md`, pedido `docs/plans/2026-11-05-fase2-codex.md`. Etapa atual: 2.2. A 2.1 foi fechada: contexto Vulkan headless e probe dos quatro codecs, 11 perfis/profundidades.
 1. Com Pedro presente e avisado (abre tela e som): comandos da seção final, M32Q e depois XG32V.
 2. Instalar só depois das duas medições verdes.
 
 ## Verificação
+- 2.1: 6 testes core + 1 teste de escolha de saída; 1.232 hashes SHA-256 conferidos; probe com 4 codecs/11 perfis, fila 3, DPB 17/16, alinhamento 256, status query sim; zero Xid desde 21:47:40. `target/vkprobe-full.log`.
 - 1.2: 48 quadros de cada H.264/HEVC10/AV1, total 144 hashes iguais ao FFmpeg. Cinco codecs de áudio e downmix 5.1 com canal central preservado: 3 testes da ponte verdes.
 - 1.3: PSNR 48,713/49,040/48,684 dB; três capturas inspecionadas.
 - 1.4 parcial: isolado 60 s, relógio de teste, `--fps 23.976`: 3.736 apresentações a 62,391 Hz, 0 perdas, 0 sem relatório, cadência incorreta 0, desvio máximo 9,290 ms (antes 19,944).
@@ -28,6 +29,7 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - 1.12 preparada: staging em `target/install-stage/usr`, três binários idênticos por cmp, desktop validado, scripts passam `bash -n`.
 
 ## Estacionamento
+- 2.1: `distinct` não anunciado pela RTX, confirmado por flags diretos e consultas separadas de formatos (`target/vkprobe-debug.log`); a prova dos dois modos e AV1 com grão exigem rota alternativa ou outro driver/placa.
 - Parada de **3,5 s aos 15,85 s da primeira rodada no M32Q**, sem explicação provada; vigiar na 1.12.
 - Travada de 71 ms aos 38,69 s numa rodada isolada; não repetiu. Vigiar na 1.12.
 - O isolado anuncia 165 Hz, mas entrega cerca de 62,4 Hz e não tem som (ALSA Host is down).

@@ -41,12 +41,15 @@ enum Event { Params(Params), Decode(Picture), Output { slot: u8, pts: i64 }, Fre
 **`rpv-vkvideo`** (backend):
 
 ```
-probe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<Requirements>
-Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps> }
+probe(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<Requirements>
+Requirements { extensions: Vec<&'static CStr>, decode_family: u32, codecs: Vec<CodecCaps>, query_status: bool }
 CodecCaps { codec: Codec, bit_depth: u8, chroma: Chroma, max_extent: vk::Extent2D,
             max_dpb_slots: u32, max_active_refs: u32, output: OutputMode /* Coincide | Distinct */,
-            film_grain: bool }
-DeviceContext { instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32 }
+            film_grain: bool, profile: u32, min_extent: vk::Extent2D, format: vk::Format,
+            coincide: bool, distinct: bool, h264_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
+            bitstream_offset_alignment: u64, bitstream_size_alignment: u64,
+            granularity: vk::Extent2D, std_header_version: vk::ExtensionProperties }
+DeviceContext { entry: ash::Entry, instance, pdev, device: ash::Device, decode: (u32, vk::Queue), compute_family: u32, requirements: Requirements }
 DeviceContext::headless() -> Result<DeviceContext>               // testes, sem janela
 VkDecoder::new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<VkDecoder>  // Unsupported: o chamador usa a ponte
 VkDecoder::send(&mut self, pkt: &Packet) -> Result<()>
@@ -80,10 +83,11 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 
 ## Etapas (~1 sessão cada)
 
-- [ ] 2.1 Base: `rpv_core::bits` com testes, `rpv-vkvideo::probe` + `DeviceContext::headless` + `rpv-vkprobe`, download dos vetores. Prova:
+- [x] 2.1 Base: `rpv_core::bits` com testes, `rpv-vkvideo::probe` + `DeviceContext::headless` + `rpv-vkprobe`, download dos vetores. Prova:
   - `quiet-run nice -n 10 cargo test -j 8 -p rpv-core`
   - `cargo run -p rpv-vkvideo --bin rpv-vkprobe` lista os 4 codecs com perfis e limites na 3080 Ti
   - o número de arquivos baixados é igual ao da listagem, e o sha256 confere
+  - **Medido 05/11:** 6 testes do core + 1 de seleção de saída verdes; 1.232/1.232 sha256 conferidos; RTX 3080 Ti: 11 perfis/profundidades nos 4 codecs, fila 3, DPB 17 (H.264) / 16 (demais), alinhamento 256 bytes, consulta de status disponível; zero Xid. `target/vkprobe-full.log`.
 - [ ] 2.2 H.264, sintaxe e referências (`rpv-h264`): Annex B e AVCC; SPS/PPS completos (scaling lists, VUI, recorte); slice header; POC tipos 0/1/2; sliding window e MMCO; lacuna de frame_num; bumping; campos e MBAFF marcados; referência ausente gerada. Prova: em cada stream de `conformance/h264`, a ordem de saída é igual à ordem de pts do `ffprobe -show_frames`; fuzz do parser por 10 min sem pânico.
 - [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB, modos coincide e distinct, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` nos dois modos, o resto listado como `software` e zero Xid.
 - [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
@@ -124,6 +128,9 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- `probe` recebe também `&ash::Entry`; o contexto mantém o loader vivo e as capacidades consultadas, porque as funções de vídeo de instância não são carregáveis só a partir de `ash::Instance`.
+- Capacidades incluem perfil, formato confirmado por consulta, limites mínimos, alinhamentos, granularidade, versão StdVideo, layout H.264 e os dois modos anunciados, para evitar suposições no backend. `Chroma::Yuv420` identifica o único formato planar deste contrato.
+- Medição 2.1: o driver desta RTX só anuncia `DPB_AND_OUTPUT_COINCIDE`, confirmado por consulta direta dos flags e consulta separada dos formatos. `distinct` não pode ser forçado nesta placa; AV1 com grão não tem a saída distinta exigida pelo plano. Não se inventa suporte. Baseline só é aceito no layout progressivo (consulta entrelaçada recusada).
 - Sintaxe e referências ficam num crate por codec, sem GPU; a fase 4 usa os mesmos crates.
 - Parâmetros por `VkVideoSessionParameters`, que funciona em todo driver, recriado quando SPS/PPS muda. Os parâmetros inline do maintenance2 ficam de fora.
 - Saída `distinct` quando a placa oferece (obrigatória para film grain) e `coincide` como alternativa; os dois modos são testados.

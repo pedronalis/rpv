@@ -1545,6 +1545,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vkvideo"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rpv-core",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
