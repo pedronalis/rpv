@@ -1,0 +1,614 @@
+use crate::{
+    Event, Params, Picture, nal_units,
+    syntax::{self, Poc, Pps, Slice, Sps},
+};
+use ash::vk::native as stdv;
+use rpv_core::{Codec, Error, Packet, Result, StreamInfo};
+use std::{collections::BTreeMap, sync::Arc};
+use syntax::invalid;
+
+#[derive(Clone, Debug)]
+struct Entry {
+    slot: u8,
+    frame_num: u16,
+    poc: [i32; 2],
+    pts: i64,
+    reference: bool,
+    long: Option<u32>,
+    pending: bool,
+    fields: [bool; 2],
+    field: bool,
+    missing: bool,
+}
+#[derive(Clone)]
+struct Pending {
+    slice: Slice,
+    params: Params,
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    pts: i64,
+}
+#[derive(Clone)]
+pub struct Parser {
+    sps: BTreeMap<u8, Arc<Sps>>,
+    pps: BTreeMap<u8, Arc<Pps>>,
+    length_size: usize,
+    poc: Poc,
+    dpb: Vec<Entry>,
+    last_ref: Option<u16>,
+    active: Option<(u8, u8, u64)>,
+    generation: u64,
+    pending: Option<Pending>,
+}
+impl Parser {
+    pub fn new(info: &StreamInfo) -> Result<Self> {
+        if info.codec != Codec::H264 {
+            return Err(Error::Unsupported("not H.264".into()));
+        }
+        let mut p = Self {
+            sps: BTreeMap::new(),
+            pps: BTreeMap::new(),
+            length_size: 0,
+            poc: Poc::default(),
+            dpb: Vec::new(),
+            last_ref: None,
+            active: None,
+            generation: 0,
+            pending: None,
+        };
+        let data = &info.extradata;
+        if data.first() == Some(&1) {
+            if data.len() < 7 {
+                return Err(invalid("truncated avcC"));
+            }
+            p.length_size = (data[4] & 3) as usize + 1;
+            if p.length_size == 3 {
+                return Err(invalid("reserved avcC length size"));
+            }
+            let mut at = 6;
+            for _ in 0..data[5] & 31 {
+                let n = rpv_core::container::uint(rpv_core::container::take(data, &mut at, 2)?)?
+                    as usize;
+                p.parameter(rpv_core::container::take(data, &mut at, n)?)?;
+            }
+            let count = rpv_core::container::take(data, &mut at, 1)?[0];
+            for _ in 0..count {
+                let n = rpv_core::container::uint(rpv_core::container::take(data, &mut at, 2)?)?
+                    as usize;
+                p.parameter(rpv_core::container::take(data, &mut at, n)?)?;
+            }
+        } else if !data.is_empty() {
+            for nal in nal_units(data, 0)? {
+                p.parameter(nal)?;
+            }
+        }
+        Ok(p)
+    }
+    pub fn initial_params(&self) -> Option<Params> {
+        let pps = self.pps.values().next()?.clone();
+        let sps = self.sps.get(&pps.sps_id)?.clone();
+        Some(Params { sps, pps })
+    }
+    fn parameter(&mut self, nal: &[u8]) -> Result<()> {
+        match nal.first().map(|n| n & 31) {
+            Some(7) => {
+                let s = syntax::parse_sps(nal)?;
+                self.sps.insert(s.id, Arc::new(s));
+                self.generation += 1;
+            }
+            Some(8) => {
+                let (_, sid) = syntax::pps_ids(nal)?;
+                let s = self
+                    .sps
+                    .get(&sid)
+                    .ok_or_else(|| invalid("PPS without SPS"))?;
+                let p = syntax::parse_pps(nal, s)?;
+                self.pps.insert(p.id, Arc::new(p));
+                self.generation += 1;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn push(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
+        if pkt.data.len() > 64 * 1024 * 1024 {
+            return Err(invalid("H.264 packet too large"));
+        }
+        let mut next = self.clone();
+        let out = next.push_inner(pkt)?;
+        *self = next;
+        Ok(out)
+    }
+    fn finish_pending(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        if let Some(p) = self.pending.take() {
+            self.decode(p.slice, p.params, p.bytes, p.offsets, p.pts, out)?;
+        }
+        Ok(())
+    }
+    fn push_inner(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        for nal in nal_units(&pkt.data, self.length_size)? {
+            match nal[0] & 31 {
+                7 | 8 => {
+                    self.finish_pending(&mut out)?;
+                    self.parameter(nal)?;
+                }
+                1 | 2 | 5 => {
+                    let id = syntax::slice_pps_id(nal)?;
+                    let pps = self
+                        .pps
+                        .get(&id)
+                        .ok_or_else(|| invalid("slice without PPS"))?
+                        .clone();
+                    let sps = self
+                        .sps
+                        .get(&pps.sps_id)
+                        .ok_or_else(|| invalid("slice without SPS"))?
+                        .clone();
+                    let slice = syntax::parse_slice(nal, &sps, &pps)?;
+                    if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| new_picture(&p.slice, &slice))
+                    {
+                        self.finish_pending(&mut out)?;
+                    }
+                    let p = self.pending.get_or_insert_with(|| Pending {
+                        slice,
+                        params: Params { sps, pps },
+                        bytes: Vec::new(),
+                        offsets: Vec::new(),
+                        pts: pkt.pts.unwrap_or(0),
+                    });
+                    if p.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024 || p.offsets.len() >= 65536
+                    {
+                        return Err(invalid("access unit exceeds limit"));
+                    }
+                    p.offsets.push(p.bytes.len() as u32);
+                    p.bytes.extend_from_slice(&[0, 0, 1]);
+                    p.bytes.extend_from_slice(nal);
+                }
+                3 | 4 => return Err(Error::Unsupported("H.264 data partitioning".into())),
+                6 | 9..=11 => {
+                    self.finish_pending(&mut out)?;
+                }
+                14 | 15 | 20 | 21 => {
+                    return Err(Error::Unsupported(
+                        "H.264 scalable or multiview extension".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+    fn decode(
+        &mut self,
+        s: Slice,
+        p: Params,
+        bitstream: Vec<u8>,
+        offsets: Vec<u32>,
+        pts: i64,
+        out: &mut Vec<Event>,
+    ) -> Result<()> {
+        let sps = &p.sps;
+        let complementary = self
+            .dpb
+            .iter()
+            .find(|e| {
+                s.field
+                    && e.frame_num == s.frame_num
+                    && e.fields[usize::from(!s.bottom)]
+                    && !e.fields[usize::from(s.bottom)]
+            })
+            .map(|e| e.slot);
+        if s.idr && complementary.is_none() {
+            if !s.no_prior_output {
+                self.output_all(out);
+            }
+            for e in self.dpb.drain(..) {
+                out.push(Event::Free { slot: e.slot });
+            }
+            self.poc = Poc::default();
+            self.last_ref = None;
+        }
+        if self.active != Some((sps.id, p.pps.id, self.generation)) {
+            self.active = Some((sps.id, p.pps.id, self.generation));
+            out.push(Event::Params(p.clone()));
+        }
+        if let Some(prev) = self.last_ref {
+            let max = 1u32 << sps.log2_frame_num;
+            if !s.idr && s.frame_num != prev && (s.frame_num as u32 != (prev as u32 + 1) % max) {
+                let mut frame = (prev as u32 + 1) % max;
+                while frame != s.frame_num as u32 {
+                    self.sliding(sps.max_refs.max(1), frame as u16, max, out);
+                    let slot = self.allocate(out)?;
+                    let mut inferred = s.clone();
+                    inferred.frame_num = frame as u16;
+                    inferred.field = false;
+                    inferred.reference = true;
+                    inferred.mmco.clear();
+                    inferred.delta = [0; 2];
+                    let poc = if sps.poc_type == 0 {
+                        [0; 2]
+                    } else {
+                        self.poc.compute(sps, &inferred)?
+                    };
+                    let e = Entry {
+                        slot,
+                        frame_num: frame as u16,
+                        poc,
+                        pts: 0,
+                        reference: true,
+                        long: None,
+                        pending: false,
+                        fields: [true; 2],
+                        field: false,
+                        missing: true,
+                    };
+                    let header = picture_header(&inferred, sps.id, p.pps.id, poc);
+                    out.push(Event::Decode(Picture {
+                        header,
+                        bitstream: Vec::new(),
+                        offsets: Vec::new(),
+                        slot,
+                        references: Vec::new(),
+                        pts: 0,
+                        missing: true,
+                    }));
+                    self.dpb.push(e);
+                    frame = (frame + 1) % max;
+                }
+            }
+        }
+        let poc = self.poc.compute(sps, &s)?;
+        let references = self
+            .dpb
+            .iter()
+            .filter(|e| e.reference)
+            .map(|e| (e.slot, reference_info(e)))
+            .collect();
+        let slot = if let Some(slot) = complementary {
+            slot
+        } else {
+            self.allocate(out)?
+        };
+        let mut header = picture_header(&s, sps.id, p.pps.id, poc);
+        header
+            .flags
+            .set_complementary_field_pair(complementary.is_some() as u32);
+        out.push(Event::Decode(Picture {
+            header,
+            bitstream,
+            offsets,
+            slot,
+            references,
+            pts,
+            missing: false,
+        }));
+        if s.mmco.iter().any(|m| m.0 == 5) {
+            self.output_all(out);
+        }
+        let long = self.mark(&s, sps, out);
+        if let Some(i) = self.dpb.iter().position(|e| e.slot == slot) {
+            let e = &mut self.dpb[i];
+            e.fields[usize::from(s.bottom)] = true;
+            e.poc[usize::from(s.bottom)] = poc[usize::from(s.bottom)];
+            e.reference |= s.reference;
+            e.pending = true;
+        } else {
+            self.dpb.push(Entry {
+                slot,
+                frame_num: if s.mmco.iter().any(|m| m.0 == 5) {
+                    0
+                } else {
+                    s.frame_num
+                },
+                poc,
+                pts,
+                reference: s.reference,
+                long,
+                pending: true,
+                field: s.field,
+                fields: if s.field {
+                    if s.bottom {
+                        [false, true]
+                    } else {
+                        [true, false]
+                    }
+                } else {
+                    [true; 2]
+                },
+                missing: false,
+            });
+        }
+        if s.reference {
+            self.last_ref = Some(if s.mmco.iter().any(|m| m.0 == 5) {
+                0
+            } else {
+                s.frame_num
+            });
+        }
+        let reorder = if let Some(v) = &sps.vui {
+            if v.restriction {
+                v.reorder as usize
+            } else {
+                dpb_limit(sps)
+            }
+        } else if sps.constraints & 0x10 != 0 && [44, 86, 100, 110, 122, 244].contains(&sps.profile)
+        {
+            0
+        } else {
+            dpb_limit(sps)
+        };
+        while self
+            .dpb
+            .iter()
+            .filter(|e| e.pending && e.fields == [true; 2])
+            .count()
+            > reorder
+        {
+            if !self.bump(out) {
+                break;
+            }
+        }
+        while self.dpb.len() > dpb_limit(sps) {
+            if !self.bump(out) {
+                break;
+            }
+            self.collect(out);
+            if self.dpb.len() <= dpb_limit(sps) {
+                break;
+            }
+            if self.dpb.iter().all(|e| !e.pending) {
+                break;
+            }
+        }
+        self.collect(out);
+        Ok(())
+    }
+    fn mark(&mut self, s: &Slice, sps: &Sps, out: &mut Vec<Event>) -> Option<u32> {
+        if !s.reference {
+            return None;
+        }
+        if s.idr {
+            return if s.long_term { Some(0) } else { None };
+        }
+        let max = 1u32 << sps.log2_frame_num;
+        if !s.adaptive {
+            // A complementary field pair occupies one frame reference.
+            if !self
+                .dpb
+                .iter()
+                .any(|e| e.frame_num == s.frame_num && s.field && e.reference)
+            {
+                self.sliding(sps.max_refs.max(1), s.frame_num, max, out);
+            }
+            return None;
+        }
+        let mut current_long = None;
+        for &(op, a, b) in &s.mmco {
+            match op {
+                1 | 3 => {
+                    let target = if s.field {
+                        ((2 * s.frame_num as u32 + 1).wrapping_sub(a + 1) / 2) % max
+                    } else {
+                        (s.frame_num as u32 + max - (a + 1) % max) % max
+                    };
+                    if op == 3 {
+                        for e in &mut self.dpb {
+                            if e.long == Some(b) {
+                                e.reference = false;
+                            }
+                        }
+                    }
+                    if let Some(e) = self
+                        .dpb
+                        .iter_mut()
+                        .find(|e| e.reference && e.long.is_none() && e.frame_num as u32 == target)
+                    {
+                        if op == 1 {
+                            e.reference = false;
+                        } else {
+                            e.long = Some(b);
+                        }
+                    }
+                }
+                2 => {
+                    for e in &mut self.dpb {
+                        if e.long == Some(if s.field { a / 2 } else { a }) {
+                            e.reference = false;
+                        }
+                    }
+                }
+                4 => {
+                    for e in &mut self.dpb {
+                        if e.long.is_some_and(|n| n >= a) {
+                            e.reference = false;
+                        }
+                    }
+                }
+                5 => {
+                    for e in &mut self.dpb {
+                        e.reference = false;
+                    }
+                }
+                6 => {
+                    for e in &mut self.dpb {
+                        if e.long == Some(a) {
+                            e.reference = false;
+                        }
+                    }
+                    current_long = Some(a);
+                }
+                _ => {}
+            }
+        }
+        self.collect(out);
+        current_long
+    }
+    fn sliding(&mut self, max_refs: u8, current: u16, max_frame: u32, out: &mut Vec<Event>) {
+        if self.dpb.iter().filter(|e| e.reference).count() >= max_refs as usize
+            && let Some(i) = self
+                .dpb
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.reference && e.long.is_none())
+                .min_by_key(|(_, e)| {
+                    if e.frame_num > current {
+                        e.frame_num as i64 - max_frame as i64
+                    } else {
+                        e.frame_num as i64
+                    }
+                })
+                .map(|(i, _)| i)
+        {
+            self.dpb[i].reference = false;
+        }
+        self.collect(out);
+    }
+    fn collect(&mut self, out: &mut Vec<Event>) {
+        self.dpb.retain(|e| {
+            if !e.reference && !e.pending {
+                out.push(Event::Free { slot: e.slot });
+                false
+            } else {
+                true
+            }
+        });
+    }
+    fn allocate(&mut self, out: &mut Vec<Event>) -> Result<u8> {
+        self.collect(out);
+        loop {
+            if let Some(slot) = (0..17u8).find(|slot| self.dpb.iter().all(|e| e.slot != *slot)) {
+                return Ok(slot);
+            }
+            if !self.bump(out) {
+                return Err(invalid("H.264 DPB exhausted"));
+            }
+            self.collect(out);
+        }
+    }
+    fn bump(&mut self, out: &mut Vec<Event>) -> bool {
+        if let Some(i) = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.pending && e.fields == [true; 2])
+            .min_by_key(|(_, e)| e.poc[0].min(e.poc[1]))
+            .map(|(i, _)| i)
+        {
+            let e = &mut self.dpb[i];
+            e.pending = false;
+            out.push(Event::Output {
+                slot: e.slot,
+                pts: e.pts,
+            });
+            true
+        } else {
+            false
+        }
+    }
+    fn output_all(&mut self, out: &mut Vec<Event>) {
+        while self.bump(out) {}
+    }
+    pub fn flush(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        // A malformed final picture is discarded without emitting partial decode events.
+        let mut final_events = Vec::new();
+        if self.finish_pending(&mut final_events).is_ok() {
+            out.extend(final_events);
+        }
+        self.output_all(&mut out);
+        for e in self.dpb.drain(..) {
+            out.push(Event::Free { slot: e.slot });
+        }
+        out
+    }
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.dpb.clear();
+        self.poc = Poc::default();
+        self.last_ref = None;
+        self.active = None;
+    }
+}
+fn new_picture(a: &Slice, b: &Slice) -> bool {
+    a.frame_num != b.frame_num
+        || a.pps_id != b.pps_id
+        || a.field != b.field
+        || a.bottom != b.bottom
+        || a.reference != b.reference
+        || a.poc_lsb != b.poc_lsb
+        || a.delta_bottom != b.delta_bottom
+        || a.delta != b.delta
+        || a.idr != b.idr
+        || (a.idr && a.idr_id != b.idr_id)
+}
+fn dpb_limit(s: &Sps) -> usize {
+    let max_mbs = match s.level {
+        9 | 10 => 396,
+        11 => 900,
+        12 | 13 | 20 => 2376,
+        21 => 4752,
+        22 | 30 => 8100,
+        31 => 18000,
+        32 => 20480,
+        40 | 41 => 32768,
+        42 => 34816,
+        50 => 110400,
+        51 | 52 => 184320,
+        _ => 696320,
+    };
+    let frames = (max_mbs / (s.width_mbs * s.height_map_units * if s.frame_only { 1 } else { 2 }))
+        .clamp(1, 16) as usize;
+    s.vui
+        .as_ref()
+        .filter(|v| v.restriction)
+        .map(|v| v.max_dpb.max(1) as usize)
+        .unwrap_or(frames)
+}
+fn picture_header(
+    s: &Slice,
+    sps_id: u8,
+    pps_id: u8,
+    poc: [i32; 2],
+) -> stdv::StdVideoDecodeH264PictureInfo {
+    let mut flags = stdv::StdVideoDecodeH264PictureInfoFlags {
+        _bitfield_align_1: [],
+        _bitfield_1: stdv::__BindgenBitfieldUnit::new([0; 1]),
+        __bindgen_padding_0: [0; 3],
+    };
+    flags.set_field_pic_flag(s.field as u32);
+    flags.set_is_intra((s.kind == 2 || s.kind == 4) as u32);
+    flags.set_IdrPicFlag(s.idr as u32);
+    flags.set_bottom_field_flag(s.bottom as u32);
+    flags.set_is_reference(s.reference as u32);
+    stdv::StdVideoDecodeH264PictureInfo {
+        flags,
+        seq_parameter_set_id: sps_id,
+        pic_parameter_set_id: pps_id,
+        reserved1: 0,
+        reserved2: 0,
+        frame_num: s.frame_num,
+        idr_pic_id: s.idr_id,
+        PicOrderCnt: poc,
+    }
+}
+fn reference_info(e: &Entry) -> stdv::StdVideoDecodeH264ReferenceInfo {
+    let mut flags = stdv::StdVideoDecodeH264ReferenceInfoFlags {
+        _bitfield_align_1: [],
+        _bitfield_1: stdv::__BindgenBitfieldUnit::new([0; 1]),
+        __bindgen_padding_0: [0; 3],
+    };
+    flags.set_top_field_flag((e.field && e.fields[0]) as u32);
+    flags.set_bottom_field_flag((e.field && e.fields[1]) as u32);
+    flags.set_used_for_long_term_reference(e.long.is_some() as u32);
+    flags.set_is_non_existing(e.missing as u32);
+    stdv::StdVideoDecodeH264ReferenceInfo {
+        flags,
+        FrameNum: e.long.map(|n| n as u16).unwrap_or(e.frame_num),
+        reserved: 0,
+        PicOrderCnt: e.poc,
+    }
+}

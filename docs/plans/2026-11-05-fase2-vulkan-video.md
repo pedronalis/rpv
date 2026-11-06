@@ -89,6 +89,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - o número de arquivos baixados é igual ao da listagem, e o sha256 confere
   - **Medido 05/11:** 6 testes do core + 1 de seleção de saída verdes; 1.232/1.232 sha256 conferidos; RTX 3080 Ti: 11 perfis/profundidades nos 4 codecs, fila 3, DPB 17 (H.264) / 16 (demais), alinhamento 256 bytes, consulta de status disponível; zero Xid. `target/vkprobe-full.log`.
 - [ ] 2.2 H.264, sintaxe e referências (`rpv-h264`): Annex B e AVCC; SPS/PPS completos (scaling lists, VUI, recorte); slice header; POC tipos 0/1/2; sliding window e MMCO; lacuna de frame_num; bumping; campos e MBAFF marcados; referência ausente gerada. Prova: em cada stream de `conformance/h264`, a ordem de saída é igual à ordem de pts do `ffprobe -show_frames`; fuzz do parser por 10 min sem pânico.
+  - **Parcial 05/11:** 191/195 streams, 19.234 saídas na ordem do ffprobe; quatro FMO sem oráculo confiável nas duas rotas (detalhes em Decisões). 78.203 mutações / 600,034 s / 0 pânicos; nova rodada após os últimos guards em andamento. Native headers, SPS/PPS, POC 0/1/2, bumping, MMCO e lacunas implementados. A prova integral não foi marcada como concluída.
 - [ ] 2.3 🔍 H.264 na placa, progressivo: sessão, parâmetros, buffer de bitstream alinhado, DPB em modo coincide, consulta de status, `download`. Prova: `scripts/vk-conformance.sh h264` com todos os progressivos 8 bits 4:2:0 `igual` no modo coincide, o resto listado como `software` e zero Xid.
 - [ ] 2.4 H.264 entrelaçado (PAFF, MBAFF) e bordas: troca de SPS no meio, referência ausente, fatia corrompida. Prova:
   - os streams entrelaçados dão `igual`
@@ -128,6 +129,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 ## Decisões
 
 **Tomadas**
+- Aplicação da regra 13 do pedido Codex: manter a prova FMO da 2.2 aberta após as duas rotas, e avançar no caminho H.264 progressivo da 2.3, que independe de FMO. O backend deve retornar `Unsupported` para PPS com grupos de fatia, pois as estruturas StdVideo H.264 não os representam.
 - A RTX anuncia e habilita `VK_KHR_unified_image_layouts`, incluindo `unifiedImageLayoutsVideo` (consulta independente em `target/vulkaninfo.txt`). O contexto registra o recurso opcional para permitir leitura simultânea do DPB por vídeo e shader em `GENERAL`, evitando cópia de apresentação e transições conflitantes entre filas.
 - H.264: eventos carregam snapshots imutáveis de SPS/PPS em `Arc`; `Params::with_std` monta cabeçalhos nativos emprestados durante uma chamada, sem ponteiros persistentes em estado Rust. `Parser::initial_params` permite ao backend rejeitar suporte antes de criar a sessão.
 - O teste de ordem percorre os 195 vídeos H.264 do manifesto, incluindo a subpasta FRext; os dois arquivos `md5sum` são metadados. Como os elementares não têm PTS, a posição do pacote identifica o PTS sintético, comparado à ordem de `pkt_pos` de `ffprobe -show_frames`.

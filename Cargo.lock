@@ -1520,6 +1520,15 @@ name = "rpv-core"
 version = "0.1.0"
 
 [[package]]
+name = "rpv-h264"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-mkv"
 version = "0.1.0"
 dependencies = [

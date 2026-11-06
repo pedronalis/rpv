@@ -9,11 +9,12 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - Lint da toolchain nova (clippy 1.98) e `cargo fmt` aplicados no workspace.
 
 ## Próximo
-0. Fase 2 (Vulkan Video) em execução pelo Codex: plano `docs/plans/2026-11-05-fase2-vulkan-video.md`, pedido `docs/plans/2026-11-05-fase2-codex.md`. Etapa atual: 2.2. A 2.1 foi fechada: contexto Vulkan headless e probe dos quatro codecs, 11 perfis/profundidades.
+0. Fase 2 (Vulkan Video) em execução pelo Codex: plano `docs/plans/2026-11-05-fase2-vulkan-video.md`, pedido `docs/plans/2026-11-05-fase2-codex.md`. Etapa atual: 2.2 em validação. `rpv-h264` implementado; 191/195 streams com 19.234 saídas iguais; quatro FMO sem oráculo confiável. Fuzz: 78.203 mutações / 600,034 s / 0 pânicos em `target/h264-fuzz-final.log`; rodada com últimos guards em `target/h264-fuzz-final-v3.log` (início ~22:12). Nenhum bitstream enviado à GPU. A 2.3 começa pelo caminho progressivo suportado, independente da pendência FMO; as demais etapas ainda não foram implementadas.
 1. Com Pedro presente e avisado (abre tela e som): comandos da seção final, M32Q e depois XG32V.
 2. Instalar só depois das duas medições verdes.
 
 ## Verificação
+- 2.2 parcial: todos os 195 vídeos H.264 do manifesto (197 arquivos incluindo dois `md5sum`), inclusive FRext; 191 iguais / 19.234 saídas em ordem idêntica a `ffprobe -show_frames`, usando posição do pacote como PTS sintético porque os elementares não têm PTS. `target/h264-order-v3.log` e log completo `/tmp/quiet-run-39vvdpsw.log`. Slots e fronteiras de fatia conferidos em todos os 195; testes de POC 0/1/2, wrap, MMCO5, fragmentação de fatias, estado após pacote rejeitado, flags de campo e weighted_bipred reservado.
 - 2.1: 6 testes core + 1 teste de escolha de saída; 1.232 hashes SHA-256 conferidos; probe com 4 codecs/11 perfis, fila 3, DPB 17/16, alinhamento 256, status query sim; zero Xid desde 21:47:40. `target/vkprobe-full.log`.
 - 1.2: 48 quadros de cada H.264/HEVC10/AV1, total 144 hashes iguais ao FFmpeg. Cinco codecs de áudio e downmix 5.1 com canal central preservado: 3 testes da ponte verdes.
 - 1.3: PSNR 48,713/49,040/48,684 dB; três capturas inspecionadas.
@@ -29,7 +30,8 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - 1.12 preparada: staging em `target/install-stage/usr`, três binários idênticos por cmp, desktop validado, scripts passam `bash -n`.
 
 ## Estacionamento
-- 2.1: `distinct` não anunciado pela RTX, confirmado por flags diretos e consultas separadas de formatos (`target/vkprobe-debug.log`); a prova dos dois modos e AV1 com grão exigem rota alternativa ou outro driver/placa.
+- 2.2: prova integral ainda não verde. Duas rotas para os quatro FMO: `ffprobe -show_frames` e `BridgeVideoDecoder`. FM1_BT_B: parser 400, oráculo 0 (530 erros na ponte); FM1_FT_E: parser 300, oráculo 305 (FFmpeg avisa FMO não implementado); FM2_SVA_B/C: parser 17/17, oráculo 0/0 (31/48 erros). Evidências `target/h264-order-v3.log`, `target/h264-fmo-bridge.log`. Não ajustar o parser para imitar saída sem FMO da FFmpeg. Esses parâmetros não são representáveis nas StdVideo H.264 e terão de retornar Unsupported no backend.
+- 2.1: `distinct` não anunciado pela RTX, confirmado por flags diretos e consultas separadas de formatos (`target/vkprobe-debug.log`). Orquestrador decidiu: implementar só `coincide`; AV1 sem grão na placa e grão em compute shader próprio. Plano atualizado; sem pendência de `distinct`.
 - Parada de **3,5 s aos 15,85 s da primeira rodada no M32Q**, sem explicação provada; vigiar na 1.12.
 - Travada de 71 ms aos 38,69 s numa rodada isolada; não repetiu. Vigiar na 1.12.
 - O isolado anuncia 165 Hz, mas entrega cerca de 62,4 Hz e não tem som (ALSA Host is down).
