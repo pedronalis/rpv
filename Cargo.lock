@@ -1565,6 +1565,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-pgs"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-text"
 version = "0.1.0"
 dependencies = [
