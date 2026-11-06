@@ -1,0 +1,133 @@
+//! Owned scalar parameter data; borrowed pointers are filled only at the native boundary.
+use ash::vk::native::*;
+macro_rules! owned_params {
+    ($name:ident,$raw:ident,$flags:ty,$zero:expr,{$($field:ident:$ty:ty,)*},[$($ptr:ident),*])=>{
+        #[derive(Clone,Debug)]
+        pub struct $name { pub flags:$flags,$(pub $field:$ty,)* }
+        impl Default for $name { fn default()->Self { Self { flags:$zero,$($field:Default::default(),)* } } }
+        impl $name { pub fn native(&self)->$raw { $raw { flags:self.flags,$($field:self.$field,)*$($ptr:std::ptr::null(),)* } } }
+    };
+}
+
+owned_params!(VpsData,StdVideoH265VideoParameterSet,StdVideoH265VpsFlags,StdVideoH265VpsFlags{_bitfield_align_1:[],_bitfield_1:__BindgenBitfieldUnit::new([0;1]),__bindgen_padding_0:[0;3]},{
+    vps_video_parameter_set_id:u8,
+    vps_max_sub_layers_minus1:u8,
+    reserved1:u8,
+    reserved2:u8,
+    vps_num_units_in_tick:u32,
+    vps_time_scale:u32,
+    vps_num_ticks_poc_diff_one_minus1:u32,
+    reserved3:u32,
+},[pDecPicBufMgr,pHrdParameters,pProfileTierLevel]);
+
+owned_params!(SpsData,StdVideoH265SequenceParameterSet,StdVideoH265SpsFlags,StdVideoH265SpsFlags{_bitfield_align_1:[],_bitfield_1:__BindgenBitfieldUnit::new([0;4])},{
+    chroma_format_idc:StdVideoH265ChromaFormatIdc,
+    pic_width_in_luma_samples:u32,
+    pic_height_in_luma_samples:u32,
+    sps_video_parameter_set_id:u8,
+    sps_max_sub_layers_minus1:u8,
+    sps_seq_parameter_set_id:u8,
+    bit_depth_luma_minus8:u8,
+    bit_depth_chroma_minus8:u8,
+    log2_max_pic_order_cnt_lsb_minus4:u8,
+    log2_min_luma_coding_block_size_minus3:u8,
+    log2_diff_max_min_luma_coding_block_size:u8,
+    log2_min_luma_transform_block_size_minus2:u8,
+    log2_diff_max_min_luma_transform_block_size:u8,
+    max_transform_hierarchy_depth_inter:u8,
+    max_transform_hierarchy_depth_intra:u8,
+    num_short_term_ref_pic_sets:u8,
+    num_long_term_ref_pics_sps:u8,
+    pcm_sample_bit_depth_luma_minus1:u8,
+    pcm_sample_bit_depth_chroma_minus1:u8,
+    log2_min_pcm_luma_coding_block_size_minus3:u8,
+    log2_diff_max_min_pcm_luma_coding_block_size:u8,
+    reserved1:u8,
+    reserved2:u8,
+    palette_max_size:u8,
+    delta_palette_max_predictor_size:u8,
+    motion_vector_resolution_control_idc:u8,
+    sps_num_palette_predictor_initializers_minus1:u8,
+    conf_win_left_offset:u32,
+    conf_win_right_offset:u32,
+    conf_win_top_offset:u32,
+    conf_win_bottom_offset:u32,
+},[pProfileTierLevel,pDecPicBufMgr,pScalingLists,pShortTermRefPicSet,pLongTermRefPicsSps,pSequenceParameterSetVui,pPredictorPaletteEntries]);
+
+owned_params!(PpsData,StdVideoH265PictureParameterSet,StdVideoH265PpsFlags,StdVideoH265PpsFlags{_bitfield_align_1:[],_bitfield_1:__BindgenBitfieldUnit::new([0;4])},{
+    pps_pic_parameter_set_id:u8,
+    pps_seq_parameter_set_id:u8,
+    sps_video_parameter_set_id:u8,
+    num_extra_slice_header_bits:u8,
+    num_ref_idx_l0_default_active_minus1:u8,
+    num_ref_idx_l1_default_active_minus1:u8,
+    init_qp_minus26:i8,
+    diff_cu_qp_delta_depth:u8,
+    pps_cb_qp_offset:i8,
+    pps_cr_qp_offset:i8,
+    pps_beta_offset_div2:i8,
+    pps_tc_offset_div2:i8,
+    log2_parallel_merge_level_minus2:u8,
+    log2_max_transform_skip_block_size_minus2:u8,
+    diff_cu_chroma_qp_offset_depth:u8,
+    chroma_qp_offset_list_len_minus1:u8,
+    cb_qp_offset_list:[i8; 6usize],
+    cr_qp_offset_list:[i8; 6usize],
+    log2_sao_offset_scale_luma:u8,
+    log2_sao_offset_scale_chroma:u8,
+    pps_act_y_qp_offset_plus5:i8,
+    pps_act_cb_qp_offset_plus5:i8,
+    pps_act_cr_qp_offset_plus3:i8,
+    pps_num_palette_predictor_initializers:u8,
+    luma_bit_depth_entry_minus8:u8,
+    chroma_bit_depth_entry_minus8:u8,
+    num_tile_columns_minus1:u8,
+    num_tile_rows_minus1:u8,
+    reserved1:u8,
+    reserved2:u8,
+    column_width_minus1:[u16; 19usize],
+    row_height_minus1:[u16; 21usize],
+    reserved3:u32,
+},[pScalingLists,pPredictorPaletteEntries]);
+
+owned_params!(VuiData,StdVideoH265SequenceParameterSetVui,StdVideoH265SpsVuiFlags,StdVideoH265SpsVuiFlags{_bitfield_align_1:[],_bitfield_1:__BindgenBitfieldUnit::new([0;3]),__bindgen_padding_0:0},{
+    aspect_ratio_idc:StdVideoH265AspectRatioIdc,
+    sar_width:u16,
+    sar_height:u16,
+    video_format:u8,
+    colour_primaries:u8,
+    transfer_characteristics:u8,
+    matrix_coeffs:u8,
+    chroma_sample_loc_type_top_field:u8,
+    chroma_sample_loc_type_bottom_field:u8,
+    reserved1:u8,
+    reserved2:u8,
+    def_disp_win_left_offset:u16,
+    def_disp_win_right_offset:u16,
+    def_disp_win_top_offset:u16,
+    def_disp_win_bottom_offset:u16,
+    vui_num_units_in_tick:u32,
+    vui_time_scale:u32,
+    vui_num_ticks_poc_diff_one_minus1:u32,
+    min_spatial_segmentation_idc:u16,
+    reserved3:u16,
+    max_bytes_per_pic_denom:u8,
+    max_bits_per_min_cu_denom:u8,
+    log2_max_mv_length_horizontal:u8,
+    log2_max_mv_length_vertical:u8,
+},[pHrdParameters]);
+
+owned_params!(HrdData,StdVideoH265HrdParameters,StdVideoH265HrdFlags,StdVideoH265HrdFlags{_bitfield_align_1:[],_bitfield_1:__BindgenBitfieldUnit::new([0;4])},{
+    tick_divisor_minus2:u8,
+    du_cpb_removal_delay_increment_length_minus1:u8,
+    dpb_output_delay_du_length_minus1:u8,
+    bit_rate_scale:u8,
+    cpb_size_scale:u8,
+    cpb_size_du_scale:u8,
+    initial_cpb_removal_delay_length_minus1:u8,
+    au_cpb_removal_delay_length_minus1:u8,
+    dpb_output_delay_length_minus1:u8,
+    cpb_cnt_minus1:[u8; 7usize],
+    elemental_duration_in_tc_minus1:[u16; 7usize],
+    reserved:[u16; 3usize],
+},[pSubLayerHrdParametersNal,pSubLayerHrdParametersVcl]);

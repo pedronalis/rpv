@@ -1,50 +1,8 @@
 #![forbid(unsafe_code)]
 //! H.264 syntax and reference management; no device or decoder dependency.
 
-use rpv_core::{Error, Result};
 pub mod syntax;
-
-pub fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>> {
-    if length_size > 4 {
-        return Err(Error::Invalid("invalid NAL length size".into()));
-    }
-    let mut units = Vec::new();
-    if length_size != 0 {
-        let mut at = 0;
-        while at < data.len() {
-            let size =
-                rpv_core::container::uint(rpv_core::container::take(data, &mut at, length_size)?)?
-                    as usize;
-            let nal = rpv_core::container::take(data, &mut at, size)?;
-            if !nal.is_empty() {
-                units.push(nal);
-            }
-        }
-    } else {
-        let starts: Vec<_> = data
-            .windows(3)
-            .enumerate()
-            .filter(|(_, w)| *w == [0, 0, 1])
-            .map(|(i, _)| i)
-            .collect();
-        if starts.is_empty() || data[..starts[0]].iter().any(|&b| b != 0) {
-            return Err(Error::Invalid("missing Annex B start code".into()));
-        }
-        for (i, &at) in starts.iter().enumerate() {
-            let mut end = starts.get(i + 1).copied().unwrap_or(data.len());
-            while end > at + 3 && data[end - 1] == 0 {
-                end -= 1;
-            }
-            if end > at + 3 {
-                units.push(&data[at + 3..end]);
-            }
-        }
-    }
-    if units.len() > 65536 || units.iter().any(|n| n[0] & 0x80 != 0) {
-        return Err(Error::Invalid("invalid NAL header or count".into()));
-    }
-    Ok(units)
-}
+pub use rpv_core::bits::nal_units;
 
 #[cfg(test)]
 mod tests {

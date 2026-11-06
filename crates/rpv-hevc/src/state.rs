@@ -1,0 +1,545 @@
+//! POC, reference marking and output bumping; no device access.
+use crate::{
+    Event, Params, Picture, nal_units,
+    slice::{self, Slice},
+    syntax::{self, Sps, Vps, invalid},
+};
+use ash::vk::native as n;
+use rpv_core::{Codec, Error, Packet, Result, StreamInfo};
+use std::{collections::BTreeMap, sync::Arc};
+#[derive(Clone, Debug)]
+struct Entry {
+    slot: u8,
+    poc: i32,
+    pts: i64,
+    reference: bool,
+    long: bool,
+    output: bool,
+    age: u64,
+}
+#[derive(Clone)]
+struct Pending {
+    slice: Slice,
+    params: Params,
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    pts: i64,
+}
+#[derive(Clone)]
+pub struct Parser {
+    vps: BTreeMap<u8, Arc<Vps>>,
+    sps: BTreeMap<u8, Arc<Sps>>,
+    pps: BTreeMap<u8, Vec<u8>>,
+    length_size: usize,
+    dpb: Vec<Entry>,
+    prev_poc: i32,
+    first: bool,
+    no_rasl: bool,
+    irap_poc: i32,
+    decode_count: u64,
+    generation: u64,
+    active: Option<u64>,
+    pending: Option<Pending>,
+}
+impl Parser {
+    pub fn new(info: &StreamInfo) -> Result<Self> {
+        if info.codec != Codec::Hevc {
+            return Err(Error::Unsupported("not HEVC".into()));
+        }
+        let mut out = Self {
+            vps: BTreeMap::new(),
+            sps: BTreeMap::new(),
+            pps: BTreeMap::new(),
+            length_size: 0,
+            dpb: Vec::new(),
+            prev_poc: 0,
+            first: true,
+            no_rasl: false,
+            irap_poc: 0,
+            decode_count: 0,
+            generation: 0,
+            active: None,
+            pending: None,
+        };
+        let data = &info.extradata;
+        if data.first() == Some(&1) {
+            if data.len() < 23 {
+                return Err(invalid("truncated hvcC"));
+            }
+            out.length_size = (data[21] & 3) as usize + 1;
+            let mut at = 23;
+            for _ in 0..data[22] {
+                let head = rpv_core::container::take(data, &mut at, 3)?;
+                let count = u16::from_be_bytes([head[1], head[2]]);
+                for _ in 0..count {
+                    let len =
+                        rpv_core::container::uint(rpv_core::container::take(data, &mut at, 2)?)?
+                            as usize;
+                    let nal = rpv_core::container::take(data, &mut at, len)?;
+                    out.parameter(nal)?;
+                }
+            }
+            if at != data.len() {
+                return Err(invalid("trailing hvcC data"));
+            }
+        } else if !data.is_empty() {
+            for nal in nal_units(data, 0)? {
+                out.parameter(nal)?;
+            }
+        }
+        Ok(out)
+    }
+    fn parameter(&mut self, nal: &[u8]) -> Result<()> {
+        if nal.len() >= 2 && (nal[0] & 1 != 0 || nal[1] >> 3 != 0) {
+            return Ok(());
+        }
+        match syntax::nal_header(nal)?.0 {
+            32 => {
+                let v = syntax::vps(nal)?;
+                self.vps
+                    .insert(v.data.vps_video_parameter_set_id, Arc::new(v));
+            }
+            33 => {
+                let s = syntax::sps(nal)?;
+                self.sps.insert(s.id, Arc::new(s));
+            }
+            34 => {
+                if nal.len() > 1024 * 1024 {
+                    return Err(invalid("HEVC PPS exceeds limit"));
+                }
+                let data = rpv_core::bits::unescape(&nal[2..]);
+                let mut r = rpv_core::bits::BitReader::new(&data);
+                let pid = syntax::bounded(&mut r, 63)? as u8;
+                syntax::bounded(&mut r, 15)?;
+                self.pps.insert(pid, nal.to_vec());
+            }
+            _ => return Ok(()),
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+    fn params(&self, pid: u8) -> Result<Params> {
+        let raw = self
+            .pps
+            .get(&pid)
+            .ok_or_else(|| invalid("HEVC PPS is absent"))?;
+        let data = rpv_core::bits::unescape(&raw[2..]);
+        let mut r = rpv_core::bits::BitReader::new(&data);
+        syntax::bounded(&mut r, 63)?;
+        let sid = syntax::bounded(&mut r, 15)? as u8;
+        let sps = self
+            .sps
+            .get(&sid)
+            .ok_or_else(|| invalid("HEVC SPS is absent"))?
+            .clone();
+        let pps = Arc::new(syntax::pps_with_sps(raw, &sps)?);
+        let vps = self
+            .vps
+            .get(&sps.vps_id)
+            .ok_or_else(|| invalid("HEVC VPS is absent"))?
+            .clone();
+        Ok(Params { vps, sps, pps })
+    }
+    pub fn initial_params(&self) -> Option<Params> {
+        self.pps.keys().find_map(|&pid| self.params(pid).ok())
+    }
+    pub fn push(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
+        if pkt.data.len() > 64 * 1024 * 1024 {
+            return Err(invalid("HEVC access unit exceeds 64 MiB"));
+        }
+        let mut next = self.clone();
+        let events = next.push_inner(pkt)?;
+        *self = next;
+        Ok(events)
+    }
+    fn push_inner(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        for nal in nal_units(&pkt.data, self.length_size)? {
+            if nal.len() >= 2 && (nal[0] & 1 != 0 || nal[1] >> 3 != 0) {
+                continue;
+            }
+            let (kind, _) = syntax::nal_header(nal)?;
+            match kind {
+                32..=34 => {
+                    self.finish_picture(&mut out)?;
+                    self.parameter(nal)?;
+                }
+                0..=31 => {
+                    let (first, pid) = slice::ids(nal)?;
+                    if first {
+                        self.finish_picture(&mut out)?;
+                    }
+                    let params = self.params(pid)?;
+                    let parsed = slice::parse(nal, &params.sps, &params.pps)?;
+                    if !first
+                        && !self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| same_picture(&p.slice, &parsed))
+                    {
+                        return Err(invalid("HEVC slices disagree about picture"));
+                    }
+                    if first {
+                        self.pending = Some(Pending {
+                            slice: parsed,
+                            params,
+                            bytes: Vec::new(),
+                            offsets: Vec::new(),
+                            pts: pkt.pts.or(pkt.dts).unwrap_or(0),
+                        });
+                    }
+                    let pending = self
+                        .pending
+                        .as_mut()
+                        .ok_or_else(|| invalid("HEVC slice has no first segment"))?;
+                    if pending.offsets.len() >= 65536
+                        || pending.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024
+                    {
+                        return Err(invalid("HEVC picture bitstream exceeds limit"));
+                    }
+                    pending.offsets.push(pending.bytes.len() as u32);
+                    pending.bytes.extend_from_slice(&[0, 0, 1]);
+                    pending.bytes.extend_from_slice(nal);
+                }
+                36 | 37 => {
+                    self.finish_picture(&mut out)?;
+                    // EOS changes the next IRAP's output decision; it does not drain the DPB.
+                    self.first = true;
+                    self.prev_poc = 0;
+                }
+                _ => {}
+            }
+        }
+        self.finish_picture(&mut out)?;
+        Ok(out)
+    }
+    fn finish_picture(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        let s = &p.params.sps;
+        let h = &p.slice;
+        let idr = matches!(h.kind, 19 | 20);
+        let bla = (16..=18).contains(&h.kind);
+        let irap = (16..=23).contains(&h.kind);
+        let reset = idr || bla || self.first;
+        let max_poc = 1i32 << (s.data.log2_max_pic_order_cnt_lsb_minus4 + 4);
+        let prev_lsb = self.prev_poc.rem_euclid(max_poc);
+        let prev_msb = self.prev_poc - prev_lsb;
+        let lsb = h.poc_lsb as i32;
+        let msb = if reset {
+            0
+        } else if lsb < prev_lsb && prev_lsb - lsb >= max_poc / 2 {
+            prev_msb
+                .checked_add(max_poc)
+                .ok_or_else(|| invalid("HEVC POC overflow"))?
+        } else if lsb > prev_lsb && lsb - prev_lsb > max_poc / 2 {
+            prev_msb
+                .checked_sub(max_poc)
+                .ok_or_else(|| invalid("HEVC POC overflow"))?
+        } else {
+            prev_msb
+        };
+        let poc = if idr {
+            0
+        } else {
+            msb.checked_add(lsb)
+                .ok_or_else(|| invalid("HEVC POC overflow"))?
+        };
+        if irap {
+            self.no_rasl = reset;
+            self.irap_poc = poc;
+            if reset {
+                if !h.no_output_prior && h.kind != 21 {
+                    self.output_all(out);
+                }
+                self.clear(out);
+            }
+        }
+        self.first = false;
+        if matches!(h.kind, 8 | 9) && self.no_rasl && poc < self.irap_poc {
+            return Ok(());
+        }
+        if h.temporal_id == 0 && !matches!(h.kind, 6..=9) && (h.kind >= 16 || h.kind & 1 != 0) {
+            self.prev_poc = poc;
+        }
+        let mut needed = Vec::new();
+        if !idr {
+            if let Some(rps) = &h.rps {
+                for &(delta, used) in &rps.deltas {
+                    let wanted = poc
+                        .checked_add(delta)
+                        .ok_or_else(|| invalid("HEVC reference POC overflow"))?;
+                    needed.push((Some(wanted), None, used, false));
+                }
+            }
+            for long in &h.long {
+                let full = if let Some(cycle) = long.cycle {
+                    let v = poc as i64 - h.poc_lsb as i64 + long.lsb as i64
+                        - cycle as i64 * max_poc as i64;
+                    Some(i32::try_from(v).map_err(|_| invalid("HEVC long-term POC overflow"))?)
+                } else {
+                    None
+                };
+                needed.push((full, Some(long.lsb as i32), long.used, true));
+            }
+        }
+        for e in &mut self.dpb {
+            e.reference = false;
+            e.long = false;
+        }
+        let mut references = Vec::new();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut lt = Vec::new();
+        let mut incomplete = h.rps.as_ref().is_some_and(|r| !r.native_complete);
+        for (wanted, lsb, used, long) in needed {
+            let matched = self.dpb.iter_mut().find(|e| {
+                wanted.map_or_else(|| lsb == Some(e.poc.rem_euclid(max_poc)), |v| e.poc == v)
+            });
+            if let Some(e) = matched {
+                e.reference = true;
+                e.long = long;
+                if used {
+                    if !references.iter().any(|&(slot, _)| slot == e.slot) {
+                        let mut flags = n::StdVideoDecodeH265ReferenceInfoFlags {
+                            _bitfield_align_1: [],
+                            _bitfield_1: n::__BindgenBitfieldUnit::new([0; 1]),
+                            __bindgen_padding_0: [0; 3],
+                        };
+                        flags.set_used_for_long_term_reference(long as u32);
+                        references.push((
+                            e.slot,
+                            n::StdVideoDecodeH265ReferenceInfo {
+                                flags,
+                                PicOrderCntVal: e.poc,
+                            },
+                        ));
+                    }
+                    let list = if long {
+                        &mut lt
+                    } else if e.poc < poc {
+                        &mut before
+                    } else {
+                        &mut after
+                    };
+                    if !list.contains(&e.slot) {
+                        list.push(e.slot);
+                    }
+                }
+            } else if used {
+                incomplete = true;
+            }
+        }
+        self.free_unused(out);
+        while self.dpb.len() >= 16 {
+            if !self.bump(out) {
+                return Err(invalid("HEVC DPB has no free picture slot"));
+            }
+            self.free_unused(out);
+        }
+        let slot = (0..16)
+            .find(|&v| !self.dpb.iter().any(|e| e.slot == v))
+            .ok_or_else(|| invalid("HEVC DPB exhausted"))?;
+        let mut flags = n::StdVideoDecodeH265PictureInfoFlags {
+            _bitfield_align_1: [],
+            _bitfield_1: n::__BindgenBitfieldUnit::new([0; 1]),
+            __bindgen_padding_0: [0; 3],
+        };
+        let is_ref = h.kind >= 16 || h.kind & 1 != 0;
+        flags.set_IrapPicFlag(irap as u32);
+        flags.set_IdrPicFlag(idr as u32);
+        flags.set_IsReference(is_ref as u32);
+        flags.set_short_term_ref_pic_set_sps_flag(h.rps_from_sps as u32);
+        let fill = |v: &[u8]| {
+            let mut a = [255; 8];
+            for (i, &slot) in v.iter().take(8).enumerate() {
+                a[i] = slot;
+            }
+            a
+        };
+        incomplete |= before.len() > 8 || after.len() > 8 || lt.len() > 8;
+        let header = n::StdVideoDecodeH265PictureInfo {
+            flags,
+            sps_video_parameter_set_id: s.vps_id,
+            pps_seq_parameter_set_id: s.id,
+            pps_pic_parameter_set_id: h.pps_id,
+            NumDeltaPocsOfRefRpsIdx: h.rps.as_ref().map_or(0, |v| v.source_count),
+            PicOrderCntVal: poc,
+            NumBitsForSTRefPicSetInSlice: h.rps_bits,
+            reserved: 0,
+            RefPicSetStCurrBefore: fill(&before),
+            RefPicSetStCurrAfter: fill(&after),
+            RefPicSetLtCurr: fill(&lt),
+        };
+        if self.active != Some(self.generation) {
+            out.push(Event::Params(p.params.clone()));
+            self.active = Some(self.generation);
+        }
+        out.push(Event::Decode(Picture {
+            header,
+            bitstream: p.bytes,
+            offsets: p.offsets,
+            slot,
+            references,
+            pts: p.pts,
+            missing: false,
+            incomplete_refs: incomplete,
+        }));
+        self.dpb.push(Entry {
+            slot,
+            poc,
+            pts: p.pts,
+            reference: is_ref,
+            long: false,
+            output: h.output,
+            age: self.decode_count,
+        });
+        self.decode_count = self
+            .decode_count
+            .checked_add(1)
+            .ok_or_else(|| invalid("HEVC decode count overflow"))?;
+        let layer = s.max_sub_layers as usize;
+        let reorder = s.dpb.max_num_reorder_pics[layer] as usize;
+        let capacity = s.dpb.max_dec_pic_buffering_minus1[layer] as usize + 1;
+        let latency = s.dpb.max_latency_increase_plus1[layer];
+        while self.dpb.iter().filter(|e| e.output).count() > reorder
+            || self.dpb.len() > capacity
+            || (latency != 0
+                && self.dpb.iter().any(|e| {
+                    e.output && self.decode_count - 1 - e.age >= reorder as u64 + latency as u64 - 1
+                }))
+        {
+            if !self.bump(out) {
+                break;
+            }
+            self.free_unused(out);
+        }
+        self.free_unused(out);
+        Ok(())
+    }
+    fn free_unused(&mut self, out: &mut Vec<Event>) {
+        self.dpb.retain(|e| {
+            if !e.output && !e.reference {
+                out.push(Event::Free { slot: e.slot });
+                false
+            } else {
+                true
+            }
+        });
+    }
+    fn bump(&mut self, out: &mut Vec<Event>) -> bool {
+        let Some(i) = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.output)
+            .min_by_key(|(_, e)| e.poc)
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        let e = &mut self.dpb[i];
+        out.push(Event::Output {
+            slot: e.slot,
+            pts: e.pts,
+        });
+        e.output = false;
+        true
+    }
+    fn output_all(&mut self, out: &mut Vec<Event>) {
+        while self.bump(out) {}
+    }
+    fn clear(&mut self, out: &mut Vec<Event>) {
+        for e in self.dpb.drain(..) {
+            out.push(Event::Free { slot: e.slot });
+        }
+    }
+    pub fn flush(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.output_all(&mut out);
+        self.clear(&mut out);
+        out
+    }
+    pub fn reset(&mut self) {
+        self.dpb.clear();
+        self.pending = None;
+        self.prev_poc = 0;
+        self.first = true;
+        self.no_rasl = false;
+        self.irap_poc = 0;
+        self.active = None;
+        self.decode_count = 0;
+    }
+}
+fn same_picture(first: &Slice, next: &Slice) -> bool {
+    first.kind == next.kind
+        && first.pps_id == next.pps_id
+        && first.temporal_id == next.temporal_id
+        && (next.dependent
+            || (first.poc_lsb == next.poc_lsb
+                && first.output == next.output
+                && first.no_output_prior == next.no_output_prior
+                && first.rps_from_sps == next.rps_from_sps
+                && first.rps.as_ref().map(|r| &r.deltas) == next.rps.as_ref().map(|r| &r.deltas)
+                && first.long == next.long))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn header() -> Slice {
+        Slice {
+            kind: 1,
+            temporal_id: 0,
+            first: true,
+            dependent: false,
+            address: 0,
+            pps_id: 0,
+            slice_type: 1,
+            output: true,
+            no_output_prior: false,
+            poc_lsb: 10,
+            rps: None,
+            rps_from_sps: false,
+            rps_bits: 0,
+            long: Vec::new(),
+            header_bits: 8,
+        }
+    }
+    #[test]
+    fn independent_slices_must_agree_on_poc_and_reference_marking() {
+        let a = header();
+        let mut b = a.clone();
+        b.first = false;
+        b.address = 1;
+        assert!(same_picture(&a, &b));
+        b.poc_lsb = 11;
+        assert!(!same_picture(&a, &b));
+        b.poc_lsb = 10;
+        b.output = false;
+        assert!(!same_picture(&a, &b));
+        b.output = true;
+        b.temporal_id = 1;
+        assert!(!same_picture(&a, &b));
+        b.temporal_id = 0;
+        b.long.push(slice::LongRef {
+            lsb: 9,
+            used: true,
+            cycle: Some(0),
+        });
+        assert!(!same_picture(&a, &b));
+    }
+    #[test]
+    fn dependent_slice_inherits_the_independent_picture_fields() {
+        let a = header();
+        let mut b = a.clone();
+        b.first = false;
+        b.address = 1;
+        b.dependent = true;
+        b.poc_lsb = 0;
+        b.output = false;
+        assert!(same_picture(&a, &b));
+        b.kind = 0;
+        assert!(!same_picture(&a, &b));
+    }
+}
