@@ -148,6 +148,44 @@ class RefreshTests(unittest.TestCase):
         self.assertAlmostEqual(proof.validate_refresh([0,6_000_000,12_000_000,18_000_000]), 166.6666667, places=4)
 
 
+class OutcomeTests(unittest.TestCase):
+    def test_failed_gate_is_published_to_its_attempt_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = pathlib.Path(path); folder = root/'proof'; folder.mkdir()
+            own = root/'attempt-result.json'
+            with patch.object(proof, 'OUT', root):
+                proof.publish_outcome(folder, {'state':'FAILED','checker_exit':1}, own)
+                proof.save(root/'status.json', {'state':'RUNNING'})  # another writer
+            self.assertTrue(own.exists(), 'attempt lost its terminal timing failure')
+            self.assertEqual(proof.json.loads(own.read_text()), {'state':'FAILED','checker_exit':1})
+
+
+class CleanupOutcomeTests(unittest.TestCase):
+    def check_cleanup_failure(self, kernel_error):
+        with tempfile.TemporaryDirectory() as path:
+            root=pathlib.Path(path); (root/'candidate').mkdir()
+            binary=root/'player'; binary.write_bytes(b'not executable in this CPU test')
+            manifest={'binary':str(binary),'sha256':proof.hashlib.sha256(binary.read_bytes()).hexdigest(),'files':{}}
+            (root/'candidate/manifest.json').write_text(proof.json.dumps(manifest))
+            (root/'media.json').write_text(proof.json.dumps([{'name':'cpu','path':str(root/'media.mkv')}]))
+            own=root/'result.json'
+            with patch.object(proof,'OUT',root), patch.object(proof.sys,'argv',['proof','cpu','--result',str(own)]), \
+                 patch.object(proof,'require_gpu_available'), \
+                 patch.object(proof,'run',side_effect=[proof.GpuUnavailable('display dark'),kernel_error or types.SimpleNamespace(stdout='')]), \
+                 patch.object(proof,'cleanup',side_effect=OSError('cannot preserve isolate logs')):
+                with self.assertRaises(proof.GpuUnavailable if kernel_error else OSError): proof.main()
+            outcome=proof.json.loads(own.read_text())
+            self.assertEqual(outcome['state'],'ERROR','cleanup failure was hidden as an interruption')
+            self.assertIn('cannot preserve isolate logs',outcome['cleanup_error'])
+            self.assertIn('display dark',outcome['error'])
+
+    def test_cleanup_failure_after_interruption_is_terminal(self):
+        self.check_cleanup_failure(None)
+
+    def test_later_availability_error_cannot_mask_cleanup_failure(self):
+        self.check_cleanup_failure(proof.GpuUnavailable('state unreadable in final check'))
+
+
 class CandidateTests(unittest.TestCase):
     def test_changed_frozen_checker_blocks_the_candidate(self):
         with tempfile.TemporaryDirectory() as path:

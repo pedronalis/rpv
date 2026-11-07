@@ -28,12 +28,19 @@ def gpu_allowed(state, now):
         return False
 
 
+class GpuUnavailable(RuntimeError):
+    """The protected proof owns the GPU, or its availability cannot be observed."""
+
+
 def require_gpu_available():
-    state = json.loads((ROOT / 'target/phase2-dpms-supervisor/run/state.json').read_text())
+    try:
+        state = json.loads((ROOT / 'target/phase2-dpms-supervisor/run/state.json').read_text())
+    except (OSError, ValueError) as error:
+        raise GpuUnavailable('GPU availability state unreadable') from error
     if (not gpu_allowed(state, datetime.datetime.now().astimezone())
             or (ROOT / 'target/GPU-XID-STOP').exists()
             or (Path.home() / '.local/share/hypr-isolado/run/XID-ALERT').exists()):
-        raise RuntimeError('GPU unavailable: supervisor active, displays dark, stale state or Xid')
+        raise GpuUnavailable('GPU unavailable: supervisor active, displays dark, stale state or Xid')
 
 
 def run(*args):
@@ -44,6 +51,13 @@ def save(path, value):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(value, indent=2))
     tmp.replace(path)
+
+
+def publish_outcome(folder, outcome, result_path=None):
+    save(folder / 'outcome.json', outcome)
+    if result_path is not None:
+        save(result_path, outcome)
+    save(OUT / 'status.json', outcome)
 
 
 def stop(*_):
@@ -153,6 +167,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('episode')
     parser.add_argument('--baseline', action='store_true')
+    parser.add_argument('--result', type=Path, help='unique per-attempt outcome path')
     args = parser.parse_args()
     require_gpu_available()
     media = next(m for m in json.loads((OUT / 'media.json').read_text()) if m['name'] == args.episode)
@@ -168,7 +183,7 @@ def main():
     outcome = {'state': 'STARTING', 'episode': media, 'baseline': args.baseline,
                'folder': str(folder), 'started': started, 'candidate': manifest,
                'clock_ticks_per_second': os.sysconf('SC_CLK_TCK')}
-    save(folder / 'outcome.json', outcome)
+    publish_outcome(folder, outcome, args.result)
 
     def kernel():
         log = run('journalctl', '-k', '--since', started).stdout
@@ -228,8 +243,7 @@ def main():
         assert len(matches) == 1, matches
         pid = matches[0]
         outcome.update(state='RUNNING', pid=pid)
-        save(folder / 'outcome.json', outcome)
-        save(OUT / 'status.json', outcome)
+        publish_outcome(folder, outcome, args.result)
         deadline = time.monotonic() + (130 if args.baseline else media['duration'] + 100)
         samples = 0
         seen_threads = set()
@@ -274,30 +288,40 @@ def main():
         (folder / 'timing-check.log').write_text(check.stdout + check.stderr)
         outcome.update(state='CHECKED' if check.returncode == 0 else 'FAILED',
                        checker_exit=check.returncode, samples=samples, measured_hz=measured_hz, elapsed_seconds=elapsed, first_pts_us=min(pts), last_pts_us=max(pts))
-        save(folder / 'outcome.json', outcome)
-        save(OUT / 'status.json', outcome)
+        publish_outcome(folder, outcome, args.result)
         print(check.stdout, flush=True)
         assert check.returncode == 0, 'original timing gate failed'
         kernel()
     except BaseException as error:
         if outcome['state'] not in ('PASSED', 'FAILED'):
-            outcome.update(state='INTERRUPTED' if isinstance(error, KeyboardInterrupt) else 'ERROR', error=repr(error))
-        save(folder / 'outcome.json', outcome)
-        save(OUT / 'status.json', outcome)
+            outcome.update(state='INTERRUPTED' if isinstance(error, (KeyboardInterrupt, GpuUnavailable)) else 'ERROR', error=repr(error))
+        publish_outcome(folder, outcome, args.result)
         raise
     finally:
-        marker = folder / 'runtime.txt'
-        if not owned and marker.is_file():
-            runtime = Path(marker.read_text())
-            owned = runtime.is_dir()
+        def final_error(error, key):
+            interrupted = isinstance(error, (KeyboardInterrupt, GpuUnavailable))
+            if outcome['state'] not in ('FAILED', 'ERROR'):
+                outcome['state'] = 'INTERRUPTED' if interrupted else 'ERROR'
+            outcome[key] = repr(error)
+            publish_outcome(folder, outcome, args.result)
         try:
+            marker = folder / 'runtime.txt'
+            if not owned and marker.is_file():
+                runtime = Path(marker.read_text())
+                owned = runtime.is_dir()
             cleanup(owned, runtime, folder)
+        except BaseException as error:
+            final_error(error, 'cleanup_error')
+            raise
         finally:
-            kernel()
+            try:
+                kernel()
+            except BaseException as error:
+                final_error(error, 'final_kernel_error')
+                raise
 
     outcome.update(state='PASSED')
-    save(folder / 'outcome.json', outcome)
-    save(OUT / 'status.json', outcome)
+    publish_outcome(folder, outcome, args.result)
 
 
 if __name__ == '__main__':
