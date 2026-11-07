@@ -192,6 +192,23 @@ fn real_episodes(full: bool) {
             stats.frames.len(),
             stats.worst_ms
         );
+        eprintln!(
+            "  versus libass: worst {:.2}x at {} ms ({:.2} ms ours, {:.2} ms libass), {} frames > 1.5x; frames > 40 ms: {}",
+            stats.worst_ratio,
+            stats.worst_ratio_time,
+            stats.worst_ratio_ms,
+            stats.worst_ratio_libass_ms,
+            stats.max_ratio_frames,
+            stats.over_40_ms
+        );
+        eprintln!(
+            "  versus libass (libass >= 0.5 ms): worst {:.2}x at {} ms ({:.2} ms vs {:.2} ms), {} frames > 1.5x",
+            stats.worst_ratio_slow,
+            stats.worst_ratio_slow_time,
+            stats.worst_ratio_slow_ms,
+            stats.worst_ratio_slow_libass_ms,
+            stats.slow_over_cap
+        );
         if episode_plain.pixels > 0 {
             eprintln!(
                 "  plain dialogue: {:.3}% within 12/255",
@@ -207,6 +224,9 @@ fn real_episodes(full: bool) {
         for frame in stats.worst_frames() {
             eprintln!("  worst frame: {frame}");
         }
+        for frame in stats.slowest_frames() {
+            eprintln!("  slowest frame: {frame}");
+        }
         total.merge(&stats);
         plain.merge(&episode_plain);
         fancy.merge(&episode_fancy);
@@ -221,6 +241,18 @@ fn real_episodes(full: bool) {
         "  plain dialogue: {:.3}% within 12/255 ({} pixels)",
         plain.within_percent(),
         plain.pixels
+    );
+    eprintln!(
+        "  timing: worst {:.2} ms, {} frames > 40 ms; mean {:.3} ms vs libass {:.3} ms ({:.2}x); worst ratio {:.2}x (libass >= 0.5 ms: {:.2}x at {} ms, {} frames > 1.5x)",
+        total.worst_ms,
+        total.over_40_ms,
+        total.total_ms / total.timing_frames.max(1) as f64,
+        total.total_libass_ms / total.timing_frames.max(1) as f64,
+        total.total_ms / total.total_libass_ms.max(f64::MIN_POSITIVE),
+        total.worst_ratio,
+        total.worst_ratio_slow,
+        total.worst_ratio_slow_time,
+        total.slow_over_cap
     );
     if fancy.pixels > 0 {
         eprintln!(
@@ -309,7 +341,7 @@ fn compare_script_at(
     let mut theirs = Canvas::new(width, height);
     let mut ours = Canvas::new(width, height);
     for (index, &time) in times.iter().enumerate() {
-        let oracle_images = read_images(&mut reader);
+        let (oracle_images, oracle_ns) = read_images(&mut reader);
         let started = Instant::now();
         let frame = renderer.render(time);
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -345,7 +377,7 @@ fn compare_script_at(
         };
         stats.add_frame(time, detail, cause);
         if measure {
-            stats.add_timing(time, elapsed);
+            stats.add_timing(time, elapsed, oracle_ns as f64 / 1.0e6);
         }
         if index == 0 {
             eprintln!(
@@ -452,8 +484,9 @@ fn read_u64(reader: &mut impl Read) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-fn read_images(reader: &mut impl Read) -> Vec<Image> {
+fn read_images(reader: &mut impl Read) -> (Vec<Image>, u64) {
     let _time = read_u64(reader) as i64;
+    let render_ns = read_u64(reader);
     let count = read_u32(reader);
     let mut images = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -475,7 +508,7 @@ fn read_images(reader: &mut impl Read) -> Vec<Image> {
             color,
         });
     }
-    images
+    (images, render_ns)
 }
 
 struct Canvas {
@@ -619,6 +652,12 @@ struct FrameDiff {
     coverage: u64,
 }
 
+/// A frame exceeds the task's cap when it takes 1.5x libass or more, unless libass itself is
+/// below a floor where scheduling noise dominates the ratio.
+fn ratio_over_cap(ours_ms: f64, libass_ms: f64) -> bool {
+    libass_ms >= 0.2 && ours_ms > 1.5 * libass_ms
+}
+
 #[derive(Default)]
 struct Stats {
     frames: Vec<FrameRecord>,
@@ -628,7 +667,24 @@ struct Stats {
     total_difference: u64,
     worst_ms: f64,
     total_ms: f64,
+    total_libass_ms: f64,
     timing_frames: usize,
+    /// Worst ratio of our render time to libass's on the same instant.
+    worst_ratio: f64,
+    worst_ratio_time: i64,
+    worst_ratio_ms: f64,
+    worst_ratio_libass_ms: f64,
+    /// Worst ratio per episode, used for the report.
+    max_ratio_frames: usize,
+    /// Frames that took more than the task's absolute 40 ms cap.
+    over_40_ms: usize,
+    /// Worst ratio restricted to frames where libass itself took at least 0.5 ms, so timer
+    /// noise on a 20 us cached frame does not dominate the comparison.
+    worst_ratio_slow: f64,
+    worst_ratio_slow_time: i64,
+    worst_ratio_slow_ms: f64,
+    worst_ratio_slow_libass_ms: f64,
+    slow_over_cap: usize,
 }
 
 struct FrameRecord {
@@ -637,6 +693,7 @@ struct FrameRecord {
     percent: f64,
     mean: f64,
     ms: f64,
+    libass_ms: f64,
     interior: u64,
     partial: u64,
     coverage: u64,
@@ -660,6 +717,7 @@ impl Stats {
             percent,
             mean,
             ms: 0.0,
+            libass_ms: 0.0,
             interior: diff.interior,
             partial: diff.partial,
             coverage: diff.coverage,
@@ -670,12 +728,41 @@ impl Stats {
         self.total_difference += diff.total_difference;
     }
 
-    fn add_timing(&mut self, _time: i64, ms: f64) {
+    fn add_timing(&mut self, time: i64, ms: f64, libass_ms: f64) {
         self.worst_ms = self.worst_ms.max(ms);
         self.total_ms += ms;
+        self.total_libass_ms += libass_ms;
         self.timing_frames += 1;
         if let Some(last) = self.frames.last_mut() {
             last.ms = ms;
+            last.libass_ms = libass_ms;
+        }
+        if libass_ms > 0.0 {
+            let ratio = ms / libass_ms;
+            if ratio > self.worst_ratio {
+                self.worst_ratio = ratio;
+                self.worst_ratio_time = time;
+                self.worst_ratio_ms = ms;
+                self.worst_ratio_libass_ms = libass_ms;
+            }
+        }
+        if ratio_over_cap(ms, libass_ms) {
+            self.max_ratio_frames += 1;
+        }
+        if ms > 40.0 {
+            self.over_40_ms += 1;
+        }
+        if libass_ms >= 0.5 {
+            let ratio = ms / libass_ms;
+            if ratio > self.worst_ratio_slow {
+                self.worst_ratio_slow = ratio;
+                self.worst_ratio_slow_time = time;
+                self.worst_ratio_slow_ms = ms;
+                self.worst_ratio_slow_libass_ms = libass_ms;
+            }
+            if ratio > 1.5 {
+                self.slow_over_cap += 1;
+            }
         }
     }
 
@@ -692,7 +779,23 @@ impl Stats {
         self.total_difference += other.total_difference;
         self.worst_ms = self.worst_ms.max(other.worst_ms);
         self.total_ms += other.total_ms;
+        self.total_libass_ms += other.total_libass_ms;
         self.timing_frames += other.timing_frames;
+        if other.worst_ratio > self.worst_ratio {
+            self.worst_ratio = other.worst_ratio;
+            self.worst_ratio_time = other.worst_ratio_time;
+            self.worst_ratio_ms = other.worst_ratio_ms;
+            self.worst_ratio_libass_ms = other.worst_ratio_libass_ms;
+        }
+        self.max_ratio_frames += other.max_ratio_frames;
+        self.over_40_ms += other.over_40_ms;
+        self.slow_over_cap += other.slow_over_cap;
+        if other.worst_ratio_slow > self.worst_ratio_slow {
+            self.worst_ratio_slow = other.worst_ratio_slow;
+            self.worst_ratio_slow_time = other.worst_ratio_slow_time;
+            self.worst_ratio_slow_ms = other.worst_ratio_slow_ms;
+            self.worst_ratio_slow_libass_ms = other.worst_ratio_slow_libass_ms;
+        }
         self.frames
             .extend(other.frames.iter().map(|frame| FrameRecord {
                 time: frame.time,
@@ -700,6 +803,7 @@ impl Stats {
                 percent: frame.percent,
                 mean: frame.mean,
                 ms: frame.ms,
+                libass_ms: frame.libass_ms,
                 interior: frame.interior,
                 partial: frame.partial,
                 coverage: frame.coverage,
@@ -736,10 +840,32 @@ impl Stats {
                 self.total_ms / self.timing_frames as f64,
                 self.worst_ms
             );
+            eprintln!(
+                "  worst vs libass: {:.2}x at {} ms ({:.2} ms ours, {:.2} ms libass), {} frames > 1.5x",
+                self.worst_ratio,
+                self.worst_ratio_time,
+                self.worst_ratio_ms,
+                self.worst_ratio_libass_ms,
+                self.max_ratio_frames
+            );
         }
         for frame in self.worst_frames() {
             eprintln!("  worst frame: {frame}");
         }
+    }
+
+    fn slowest_frames(&self) -> Vec<String> {
+        let mut slow: Vec<&FrameRecord> = self.frames.iter().collect();
+        slow.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+        slow.into_iter()
+            .take(5)
+            .map(|frame| {
+                format!(
+                    "{}ms {}: {:.2}% within, ours {:.2} ms vs libass {:.2} ms",
+                    frame.time, frame.cause, frame.percent, frame.ms, frame.libass_ms
+                )
+            })
+            .collect()
     }
 
     fn worst_frames(&self) -> Vec<String> {
@@ -750,11 +876,13 @@ impl Stats {
             .take(5)
             .map(|frame| {
                 format!(
-                    "{}ms {}: {:.2}% within (mean {:.2}/255, interior {}, partial {}, coverage {})",
+                    "{}ms {}: {:.2}% within (mean {:.2}/255, ours {:.2} ms vs libass {:.2} ms, interior {}, partial {}, coverage {})",
                     frame.time,
                     frame.cause,
                     frame.percent,
                     frame.mean,
+                    frame.ms,
+                    frame.libass_ms,
                     frame.interior,
                     frame.partial,
                     frame.coverage

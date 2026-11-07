@@ -12,7 +12,7 @@
 use crate::FontSelector;
 use crate::drawing::{Drawing, parse_drawing};
 use crate::state::{ClipState, EffectKind, GlyphStyle, RenderState, StyleData, default_style};
-use rpv_ass::{KaraokeKind, Script, Span};
+use rpv_ass::{KaraokeKind, Script, Span, Tag};
 use rpv_text::catalog::FaceRef;
 use rpv_text::outline::Outline;
 use rpv_text::shape::{FaceShaper, FontMetrics, GlyphBounds};
@@ -109,6 +109,14 @@ impl Default for Karaoke {
 pub struct GlyphLayout {
     pub glyph_id: u32,
     pub font: FaceRef,
+    /// Requested weight after `\b` resolution, and whether italic was requested. The face may
+    /// lack that style, in which case the rasterizer fakes it like libass.
+    pub bold_weight: u16,
+    pub italic: bool,
+    /// libass run index inside the event. Glyphs of a run share one combined bitmap before
+    /// border, `\be` and `\blur`; a new run starts at a style change, a line start, a karaoke
+    /// word or a vector drawing.
+    pub run: u32,
     /// Baseline pen position in output pixels.
     pub x: f64,
     pub y: f64,
@@ -196,6 +204,25 @@ pub struct LayoutEngine {
     border_scale_y: f64,
     blur_scale_x: f64,
     blur_scale_y: f64,
+    last_visible: Vec<usize>,
+    last_layout: Option<LayoutFrame>,
+}
+
+fn dynamic_event(spans: &[Span]) -> bool {
+    spans.iter().any(|span| match span {
+        Span::Tags(tags) => tags.iter().any(|tag| {
+            matches!(
+                tag,
+                Tag::Move { .. }
+                    | Tag::Fade(_)
+                    | Tag::FadeSimple { .. }
+                    | Tag::Transform(_)
+                    | Tag::Karaoke { .. }
+                    | Tag::KaraokeTiming { .. }
+            )
+        }),
+        _ => false,
+    })
 }
 
 struct EventData {
@@ -208,6 +235,8 @@ struct EventData {
     margin_l: i32,
     margin_r: i32,
     margin_v: i32,
+    /// An event whose tags or karaoke change with time must be laid out on every frame.
+    dynamic: bool,
 }
 
 /// Font database plus the caches layout needs per face/glyph/size.
@@ -424,6 +453,7 @@ impl LayoutEngine {
                 margin_l: event.margin_l,
                 margin_r: event.margin_r,
                 margin_v: event.margin_v,
+                dynamic: dynamic_event(&event.spans),
             })
             .collect();
         let mut engine = Self {
@@ -443,6 +473,8 @@ impl LayoutEngine {
             border_scale_y: 1.0,
             blur_scale_x: 1.0,
             blur_scale_y: 1.0,
+            last_visible: Vec::new(),
+            last_layout: None,
         };
         engine.set_frame_size(play_res.0, play_res.1, play_res.0, play_res.1);
         engine
@@ -457,6 +489,8 @@ impl LayoutEngine {
         self.height = frame_h.max(1);
         let video_w = f64::from(video_w.max(1));
         let video_h = f64::from(video_h.max(1));
+        self.last_layout = None;
+        self.last_visible.clear();
         self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
         self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
         self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
@@ -498,17 +532,34 @@ impl LayoutEngine {
     }
 
     /// Lays out every visible event at `time_ms`, resolving collisions within each layer.
-    pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
-        // A crafted script can stack thousands of events on one instant; bound the work per
-        // frame while keeping far more events than any real subtitle track uses.
-        let visible: Vec<usize> = (0..self.events.len())
+    /// Indices of dialogues visible at `time_ms`, bounded so a crafted script cannot force
+    /// unbounded work.
+    fn visible_indices(&self, time_ms: i64) -> Vec<usize> {
+        (0..self.events.len())
             .filter(|&index| {
                 self.events[index].start_ms <= time_ms && time_ms < self.events[index].end_ms
             })
             .take(512)
-            .collect();
+            .collect()
+    }
+
+    /// Whether the next [`LayoutEngine::layout`] call would return exactly the previous frame.
+    ///
+    /// A frame is unchanged when the same events are visible and none of them carries a tag
+    /// whose value depends on time (`\move`, fades, `\t`, karaoke). This lets the renderer
+    /// skip layout and rasterization entirely, matching libass's cached-image fast path.
+    pub fn layout_is_unchanged(&mut self, time_ms: i64) -> bool {
+        let visible = self.visible_indices(time_ms);
+        self.last_layout.is_some()
+            && visible == self.last_visible
+            && visible.iter().all(|&index| !self.events[index].dynamic)
+    }
+
+    pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
+        let visible = self.visible_indices(time_ms);
         let mut events: Vec<EventLayout> = visible
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|index| self.layout_event(index, time_ms))
             .collect();
         events.sort_by_key(|event| (event.layer, event.read_order));
@@ -542,7 +593,10 @@ impl LayoutEngine {
             }
             start = end;
         }
-        LayoutFrame { events }
+        let layout = LayoutFrame { events };
+        self.last_visible = visible;
+        self.last_layout = Some(layout.clone());
+        layout
     }
 
     /// Lays out one dialogue without collision resolution. `index` is its position in the
@@ -798,6 +852,22 @@ impl LayoutEngine {
         let mut fill_ink: Option<Rect> = None;
         let mut outline_ink: Option<Rect> = None;
         let mut shadow_ink: Option<Rect> = None;
+        // Assign runs in visual order. A line start breaks the run just like libass's
+        // `trim_whitespace`, and a karaoke word start is already marked in `starts_new_run`.
+        let mut char_run = vec![0u32; chars.len()];
+        let mut run = 0u32;
+        let mut previous_line: Option<usize> = None;
+        for glyph in &placed {
+            let line = line_of_char.get(&glyph.char_index).copied();
+            let starts = chars
+                .get(glyph.char_index)
+                .is_none_or(|ch| ch.starts_new_run);
+            if previous_line.is_some() && (line != previous_line || starts) {
+                run = run.saturating_add(1);
+            }
+            char_run[glyph.char_index] = run;
+            previous_line = line;
+        }
         let mut glyphs = Vec::with_capacity(placed.len());
         let mut text_indexes = Vec::with_capacity(placed.len());
         for glyph in &placed {
@@ -869,6 +939,9 @@ impl LayoutEngine {
             glyphs.push(GlyphLayout {
                 glyph_id: glyph.glyph_id,
                 font: glyph.face.clone(),
+                bold_weight: glyph_style.weight(),
+                italic: glyph_style.italic(),
+                run: char_run.get(glyph.char_index).copied().unwrap_or(0),
                 x,
                 y,
                 advance: glyph.advance,
@@ -1292,10 +1365,8 @@ fn shape_line(
             // libass rounds the shaped advance to 26.6 first and adds the already-rounded
             // letter spacing afterwards (`info->advance.x` then `cluster_advance.x +=
             // hspacing_scaled`), so both roundings are `lrint` ties-to-even.
-            let advance =
-                (glyph.advance_x * style.scale_x * 64.0).round_ties_even() / 64.0
-                    + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even()
-                        / 64.0;
+            let advance = (glyph.advance_x * style.scale_x * 64.0).round_ties_even() / 64.0
+                + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             let offset_x = (glyph.offset_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             glyphs.push(RunGlyph {

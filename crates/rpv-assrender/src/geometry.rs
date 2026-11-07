@@ -136,6 +136,11 @@ pub fn stroke_signed(
     }
     let x_scale = if border_x > 0.0 { border_x } else { 1e-3 };
     let y_scale = if border_y > 0.0 { border_y } else { 1e-3 };
+    // Chord tolerance for round joins: libass rasterizes in 1/64 px, and a join on a half-pixel
+    // border does not need the 128 segments a ten-pixel border does.
+    const JOIN_TOLERANCE: f64 = 1.0 / 64.0;
+    let radius = border_x.max(border_y).max(JOIN_TOLERANCE);
+    let join_step = 2.0 * (1.0 - JOIN_TOLERANCE / radius).clamp(-1.0, 1.0).acos();
     let mut result = Vec::with_capacity(polylines.len());
     for points in polylines {
         if points.len() < 3 {
@@ -145,7 +150,7 @@ pub fn stroke_signed(
             .iter()
             .map(|p| Point::new(p.x / x_scale, p.y / y_scale))
             .collect();
-        let offset = offset_closed(&normalized, sign);
+        let offset = offset_closed(&normalized, sign, join_step.max(0.02));
         if offset.len() < 3 {
             continue;
         }
@@ -169,7 +174,7 @@ fn right_normal(a: Point, b: Point) -> Point {
     }
 }
 
-fn offset_closed(points: &[Point], sign: f64) -> Vec<Point> {
+fn offset_closed(points: &[Point], sign: f64, join_step: f64) -> Vec<Point> {
     let n = points.len();
     // Offsetting must grow the ink, and the winding direction says which side the ink is on:
     // for a positive contour the interior is left, so the right normal shrinks the enclosed
@@ -209,7 +214,7 @@ fn offset_closed(points: &[Point], sign: f64) -> Vec<Point> {
             while delta < -std::f64::consts::PI {
                 delta += std::f64::consts::TAU;
             }
-            let steps = ((delta.abs() / 0.2).ceil() as usize).min(128);
+            let steps = ((delta.abs() / join_step).ceil() as usize).clamp(1, 128);
             for step in 1..steps {
                 let angle = start + delta * (step as f64 / steps as f64);
                 let vertex = points[(i + 1) % n];

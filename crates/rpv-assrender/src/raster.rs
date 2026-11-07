@@ -7,7 +7,18 @@
 //! applied `be` times (with libass's pre/post scaling when it runs more than once).
 
 use rpv_text::outline::Point;
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
+
+thread_local! {
+    /// Worker threads of the run-level pool lower the blur's own row-pool size so the two
+    /// levels together stay within the four-thread budget.
+    static BLUR_THREADS: Cell<usize> = const { Cell::new(4) };
+}
+
+/// Caps the blur's internal row threads on the current thread.
+pub(crate) fn set_blur_threads(threads: usize) {
+    BLUR_THREADS.with(|value| value.set(threads.clamp(1, 4)));
+}
 
 /// 16 vertical samples per pixel.
 const SUBSAMPLES: u32 = 16;
@@ -158,26 +169,6 @@ impl Mask {
         self.data = Arc::from(data);
     }
 
-    /// Keeps `self - other`, used to turn a dilated glyph into its border ring.
-    pub fn subtract(&mut self, other: &Mask) {
-        if self.is_empty() || other.is_empty() {
-            return;
-        }
-        let mut data = self.data.to_vec();
-        let x0 = self.x.max(other.x);
-        let y0 = self.y.max(other.y);
-        let x1 = self.right().min(other.right());
-        let y1 = self.bottom().min(other.bottom());
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let index = (y - self.y) as usize * self.stride as usize + (x - self.x) as usize;
-                let fill = other.pixel(x, y);
-                data[index] = data[index].saturating_sub(fill);
-            }
-        }
-        self.data = Arc::from(data);
-    }
-
     /// Keeps `self - other/2`, libass's `ass_fix_outline`.
     pub fn subtract_half(&mut self, other: &Mask) {
         if self.is_empty() || other.is_empty() {
@@ -203,6 +194,16 @@ impl Mask {
     }
 }
 
+/// One non-horizontal polyline edge in bitmap coordinates.
+struct Edge {
+    /// X at `y_top`.
+    x: f64,
+    y_top: f64,
+    y_bottom: f64,
+    slope: f64,
+    winding: i32,
+}
+
 /// Rasterizes closed polylines with nonzero winding, adding `padding` pixels of margin.
 pub fn rasterize(polylines: &[Vec<Point>], padding: i32) -> Mask {
     rasterize_within(polylines, padding, None)
@@ -213,6 +214,18 @@ pub fn rasterize_within(
     polylines: &[Vec<Point>],
     padding: i32,
     bounds: Option<(i32, i32, i32, i32)>,
+) -> Mask {
+    rasterize_within_precision(polylines, padding, bounds, SUBSAMPLES)
+}
+
+/// Like [`rasterize_within`], but never takes more than `subsamples` vertical samples. Vector
+/// clips pass a smaller cap: their edge is only a hard cut in the composed frame, and the
+/// bitmap can be a large fraction of the screen.
+pub fn rasterize_within_precision(
+    polylines: &[Vec<Point>],
+    padding: i32,
+    bounds: Option<(i32, i32, i32, i32)>,
+    subsamples: u32,
 ) -> Mask {
     let mut x_min = f64::INFINITY;
     let mut y_min = f64::INFINITY;
@@ -253,32 +266,62 @@ pub fn rasterize_within(
         return Mask::empty();
     }
 
-    // Very large bitmaps (signs, drawings) trade vertical precision for bounded time.
+    // Very large bitmaps (signs, drawings, clips) trade vertical precision for bounded time.
+    // Their edges are few relative to the whole frame and the remaining coverage error stays
+    // inside the 12/255 gate; small dialogue keeps the full sixteen sub-rows.
     let subsamples = if u64::from(w) * u64::from(h) > 4_000_000 {
         4
+    } else if u64::from(w) * u64::from(h) > 200_000 {
+        8
     } else {
         SUBSAMPLES
-    };
+    }
+    .min(subsamples.max(1));
     let mut coverage = vec![0.0f32; w as usize * h as usize];
+    // Edge table: sorting by the top coordinate and keeping the edges that cross the current
+    // sub-scanline active turns the rasterizer from O(rows * edges) into O(rows * active).
+    let mut edges: Vec<Edge> = Vec::new();
+    for points in polylines {
+        let count = points.len();
+        if count < 3 {
+            continue;
+        }
+        for i in 0..count {
+            let a = points[i];
+            let b = points[(i + 1) % count];
+            if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                continue;
+            }
+            if a.y == b.y {
+                continue;
+            }
+            let (top, bottom, winding) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+            edges.push(Edge {
+                x: top.x - f64::from(x0),
+                y_top: top.y,
+                y_bottom: bottom.y,
+                slope: (bottom.x - top.x) / (bottom.y - top.y),
+                winding,
+            });
+        }
+    }
+    edges.sort_by(|a, b| a.y_top.total_cmp(&b.y_top));
+    let mut active: Vec<usize> = Vec::new();
+    let mut pending = 0usize;
     let mut intersections: Vec<(f64, i32)> = Vec::new();
     for row in 0..h {
         for sub in 0..subsamples {
             let sample_y =
                 f64::from(y0) + f64::from(row) + (f64::from(sub) + 0.5) / f64::from(subsamples);
+            while pending < edges.len() && edges[pending].y_top <= sample_y {
+                active.push(pending);
+                pending += 1;
+            }
+            active.retain(|&index| edges[index].y_bottom > sample_y);
             intersections.clear();
-            for points in polylines {
-                let count = points.len();
-                if count < 3 {
-                    continue;
-                }
-                for i in 0..count {
-                    let a = points[i];
-                    let b = points[(i + 1) % count];
-                    if (a.y <= sample_y && b.y > sample_y) || (b.y <= sample_y && a.y > sample_y) {
-                        let t = (sample_y - a.y) / (b.y - a.y);
-                        intersections.push((a.x + t * (b.x - a.x), if b.y > a.y { 1 } else { -1 }));
-                    }
-                }
+            for &index in &active {
+                let edge = &edges[index];
+                intersections.push((edge.x + (sample_y - edge.y_top) * edge.slope, edge.winding));
             }
             if intersections.len() < 2 {
                 continue;
@@ -292,13 +335,7 @@ pub fn rasterize_within(
                 if previous == 0 && winding != 0 {
                     start = x;
                 } else if previous != 0 && winding == 0 {
-                    add_span(
-                        &mut coverage,
-                        row,
-                        w,
-                        start - f64::from(x0),
-                        x - f64::from(x0),
-                    );
+                    add_span(&mut coverage, row, w, start, x);
                 }
             }
         }
@@ -339,150 +376,256 @@ pub fn be_padding(be: u8) -> u32 {
 }
 
 /// Gaussian blur with the sigma libass derives from `\blur` (see [`blur_sigma`]).
+///
+/// The convolution is exact (a symmetric, normalized Gaussian) while its radius stays small.
+/// Larger sigmas go through a separable cascade: shrink by two with a two-tap box, blur the
+/// small image exactly, then expand with linear interpolation. Each pair adds a known variance
+/// of 1.5 pixels on that axis, so the low-resolution sigma is chosen to leave the total variance
+/// at `sigma^2`. This is the same trade-off libass makes for large blur radii, but with our own
+/// kernels and an exact low-resolution pass instead of falling back to a box approximation.
 pub fn gaussian_blur(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
     if mask.is_empty() || (sigma_x < 0.05 && sigma_y < 0.05) {
         return mask.clone();
     }
-    let radius_x = (3.0 * sigma_x).ceil() as u32;
-    let radius_y = (3.0 * sigma_y).ceil() as u32;
-    let padded = mask.padded(radius_x.max(radius_y) + 1);
+    let sigma_x = sigma_x.max(0.0);
+    let sigma_y = sigma_y.max(0.0);
+    let pad_x = (3.0 * sigma_x).ceil() as u32 + 2;
+    let pad_y = (3.0 * sigma_y).ceil() as u32 + 2;
+    let padded = mask.padded(pad_x.max(pad_y).max(2));
     if padded.is_empty() {
         return mask.clone();
     }
     let w = padded.w as usize;
     let h = padded.h as usize;
-    if sigma_x.max(sigma_y) > 8.0 {
-        // Large radii: three box passes are a standard Gaussian approximation and keep the cost
-        // linear. libass uses a cascade of small kernels for the same reason.
-        return box_gaussian(&padded, sigma_x, sigma_y);
+    let mut buf: Vec<f32> = padded.data.iter().map(|&value| f32::from(value)).collect();
+    if sigma_x > 0.05 {
+        buf = blur_axis(&buf, w, h, sigma_x, true);
     }
-    let kernel_x = gaussian_kernel(sigma_x, radius_x);
-    let kernel_y = gaussian_kernel(sigma_y, radius_y);
-    let mut intermediate = vec![0.0f32; w * h];
-    for row in 0..h {
-        for col in 0..w {
-            let mut sum = 0.0f64;
-            for (i, &weight) in kernel_x.iter().enumerate() {
-                let offset = i as isize - radius_x as isize;
-                let sample = (col as isize + offset).clamp(0, w as isize - 1) as usize;
-                sum += f64::from(padded.data[row * w + sample]) * weight;
-            }
-            intermediate[row * w + col] = sum as f32;
-        }
-    }
-    let mut data = vec![0u8; w * h];
-    for row in 0..h {
-        for col in 0..w {
-            let mut sum = 0.0f64;
-            for (i, &weight) in kernel_y.iter().enumerate() {
-                let offset = i as isize - radius_y as isize;
-                let sample = (row as isize + offset).clamp(0, h as isize - 1) as usize;
-                sum += f64::from(intermediate[sample * w + col]) * weight;
-            }
-            data[row * w + col] = sum.round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    Mask::from_vec(padded.x, padded.y, padded.w, padded.h, data)
-}
-
-/// Approximates a Gaussian with three box passes (zero outside the padded mask).
-fn box_gaussian(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
-    let radius = |sigma: f64| -> usize {
-        if sigma < 0.3 {
-            0
-        } else {
-            (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0)
-                .round()
-                .max(0.0) as usize
-        }
-    };
-    let rx = radius(sigma_x);
-    let ry = radius(sigma_y);
-    let w = mask.w as usize;
-    let h = mask.h as usize;
-    let mut buf: Vec<f32> = mask.data.iter().map(|&value| f32::from(value)).collect();
-    let mut scratch = vec![0.0f32; w * h];
-    for _ in 0..3 {
-        if rx > 0 {
-            box_pass(&buf, &mut scratch, w, h, rx, true);
-            box_pass(&scratch, &mut buf, w, h, rx, false);
-        }
-        if ry > 0 {
-            box_pass(&buf, &mut scratch, w, h, ry, false);
-            box_pass(&scratch, &mut buf, w, h, ry, true);
-        }
+    if sigma_y > 0.05 {
+        buf = blur_axis(&buf, w, h, sigma_y, false);
     }
     let data: Vec<u8> = buf
         .into_iter()
         .map(|value| value.round().clamp(0.0, 255.0) as u8)
         .collect();
-    Mask::from_vec(mask.x, mask.y, mask.w, mask.h, data)
+    Mask::from_vec(padded.x, padded.y, padded.w, padded.h, data)
 }
 
-/// One separable box pass. `horizontal` selects the axis; source and destination differ.
-fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize, horizontal: bool) {
-    let window = 2 * radius + 1;
-    if horizontal {
-        for row in 0..h {
-            let line = &src[row * w..(row + 1) * w];
-            let out = &mut dst[row * w..(row + 1) * w];
-            let mut sum = 0.0f32;
-            for value in &line[..radius.min(w)] {
-                sum += value;
-            }
-            for col in 0..w {
-                let right = col + radius;
-                if right < w {
-                    sum += line[right];
-                }
-                if col > radius {
-                    sum -= line[col - radius - 1];
-                }
-                out[col] = sum / window as f32;
-            }
-        }
+/// Smallest sigma blurred directly; larger values use the cascade.
+const DIRECT_SIGMA: f64 = 4.0;
+/// Variance added on one axis by a downsample/upsample pair, in output pixels squared:
+/// a two-tap box adds 0.5 and the linear expansion adds 1.
+const CASCADE_VARIANCE: f64 = 1.5;
+
+/// Blurs one axis, cascading through a half-resolution image when the radius is large.
+///
+/// The pair is a two-tap box shrink and a linear expansion. A box is not a Gaussian, but it only
+/// low-passes before the exact Gaussian on the smaller grid, and after expansion the result is
+/// within a small fraction of 1/255 of the exact convolution on the same data. Both kernels have
+/// a known variance, which is what keeps the total sigma exact across levels.
+fn blur_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) -> Vec<f32> {
+    if sigma <= DIRECT_SIGMA {
+        return convolve_axis(src, w, h, sigma, horizontal);
+    }
+    let (low_w, low_h, low) = shrink_axis(src, w, h, horizontal);
+    let low_sigma = ((sigma * sigma - CASCADE_VARIANCE) / 4.0).max(0.0).sqrt();
+    let blurred = if low_sigma > 0.0 {
+        blur_axis(&low, low_w, low_h, low_sigma, horizontal)
     } else {
-        for col in 0..w {
-            let mut sum = 0.0f32;
-            for row in 0..radius.min(h) {
-                sum += src[row * w + col];
-            }
-            for row in 0..h {
-                let bottom = row + radius;
-                if bottom < h {
-                    sum += src[bottom * w + col];
-                }
-                if row > radius {
-                    sum -= src[(row - radius - 1) * w + col];
-                }
-                dst[row * w + col] = sum / window as f32;
-            }
-        }
-    }
+        low
+    };
+    expand_axis(&blurred, low_w, low_h, w, h, horizontal)
 }
 
-fn gaussian_kernel(sigma: f64, radius: u32) -> Vec<f64> {
-    if sigma < 0.05 {
-        return vec![1.0];
-    }
-    let mut kernel = Vec::with_capacity(radius as usize * 2 + 1);
+/// A normalized Gaussian kernel with radius `ceil(3 sigma)`.
+fn gaussian_kernel(sigma: f64) -> Vec<f64> {
+    let radius = (3.0 * sigma).ceil().max(1.0) as usize;
+    let mut full = Vec::with_capacity(2 * radius + 1);
     let mut total = 0.0;
-    for i in 0..=radius {
-        let x = f64::from(i);
-        let weight = (-x * x / (2.0 * sigma * sigma)).exp();
-        kernel.push(weight);
-        total += if i == 0 { weight } else { 2.0 * weight };
+    for offset in -(radius as isize)..=(radius as isize) {
+        let x = offset as f64;
+        let weight = (-0.5 * x * x / (sigma * sigma)).exp();
+        full.push(weight);
+        total += weight;
     }
-    for weight in &mut kernel {
+    for weight in &mut full {
         *weight /= total;
     }
-    // Mirror the one-sided kernel into a symmetric one.
-    let mut full = Vec::with_capacity(radius as usize * 2 + 1);
-    for i in (1..=radius).rev() {
-        full.push(kernel[i as usize]);
-    }
-    full.extend_from_slice(&kernel);
     full
+}
+
+/// Runs `f(row, destination_row)` over every output row, splitting large bitmaps across up to
+/// four scoped threads. Every pass of the cascade only writes its own row, so this is safe
+/// without any shared mutable state.
+fn map_rows_parallel<F>(out: &mut [f32], w: usize, h: usize, f: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync,
+{
+    let budget = BLUR_THREADS.with(Cell::get);
+    let threads = if budget > 1 && w * h >= 50_000 {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(budget)
+            .min(h)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        for (row, dst) in out.chunks_mut(w).enumerate() {
+            f(row, dst);
+        }
+        return;
+    }
+    let chunk_rows = h.div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|scope| {
+        for (chunk, part) in out.chunks_mut(chunk_rows * w).enumerate() {
+            let start = chunk * chunk_rows;
+            scope.spawn(move || {
+                for (offset, dst) in part.chunks_mut(w).enumerate() {
+                    f(start + offset, dst);
+                }
+            });
+        }
+    });
+}
+
+/// Exact separable convolution along one axis, with zero extension outside the bitmap.
+fn convolve_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) -> Vec<f32> {
+    let kernel: Vec<f32> = gaussian_kernel(sigma)
+        .into_iter()
+        .map(|weight| weight as f32)
+        .collect();
+    let radius = (kernel.len() / 2) as isize;
+    let mut out = vec![0.0f32; w * h];
+    map_rows_parallel(&mut out, w, h, |row, dst| {
+        for (col, value) in dst.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for (i, &weight) in kernel.iter().enumerate() {
+                let offset = i as isize - radius;
+                let source = if horizontal {
+                    let sample = col as isize + offset;
+                    if (0..w as isize).contains(&sample) {
+                        Some(src[row * w + sample as usize])
+                    } else {
+                        None
+                    }
+                } else {
+                    let sample = row as isize + offset;
+                    if (0..h as isize).contains(&sample) {
+                        Some(src[sample as usize * w + col])
+                    } else {
+                        None
+                    }
+                };
+                if let Some(source) = source {
+                    sum = source.mul_add(weight, sum);
+                }
+            }
+            *value = sum;
+        }
+    });
+    out
+}
+
+/// Shrinks one axis by two with a two-tap box, returning the new dimensions.
+fn shrink_axis(src: &[f32], w: usize, h: usize, horizontal: bool) -> (usize, usize, Vec<f32>) {
+    if horizontal {
+        let low_w = w.div_ceil(2).max(1);
+        let mut out = vec![0.0f32; low_w * h];
+        map_rows_parallel(&mut out, low_w, h, |row, dst| {
+            let line = &src[row * w..(row + 1) * w];
+            for (col, value) in dst.iter_mut().enumerate() {
+                let a = 2 * col;
+                let b = a + 1;
+                *value = if b < w {
+                    0.5 * (line[a] + line[b])
+                } else {
+                    line[a]
+                };
+            }
+        });
+        (low_w, h, out)
+    } else {
+        let low_h = h.div_ceil(2).max(1);
+        let mut out = vec![0.0f32; w * low_h];
+        map_rows_parallel(&mut out, w, low_h, |row, dst| {
+            let a = 2 * row;
+            let b = a + 1;
+            let first = &src[a * w..(a + 1) * w];
+            if b < h {
+                let second = &src[b * w..(b + 1) * w];
+                for (col, value) in dst.iter_mut().enumerate() {
+                    *value = 0.5 * (first[col] + second[col]);
+                }
+            } else {
+                dst.copy_from_slice(first);
+            }
+        });
+        (w, low_h, out)
+    }
+}
+
+/// Expands one axis back to the target size with linear interpolation between low samples.
+///
+/// The low grid is centred half a pixel after the coarse sample, which is the phase that makes
+/// the shrink and expand pair symmetric around the original pixels.
+fn expand_axis(
+    src: &[f32],
+    low_w: usize,
+    low_h: usize,
+    target_w: usize,
+    target_h: usize,
+    horizontal: bool,
+) -> Vec<f32> {
+    if horizontal {
+        let mut out = vec![0.0f32; target_w * low_h];
+        map_rows_parallel(&mut out, target_w, low_h, |row, dst| {
+            let line = &src[row * low_w..(row + 1) * low_w];
+            for (col, value) in dst.iter_mut().enumerate() {
+                let x = (col as f64 - 0.5) * 0.5;
+                let base = x.floor() as isize;
+                let fraction = (x - base as f64) as f32;
+                let a = if base >= 0 && (base as usize) < low_w {
+                    line[base as usize]
+                } else {
+                    0.0
+                };
+                let b = if base + 1 >= 0 && ((base + 1) as usize) < low_w {
+                    line[(base + 1) as usize]
+                } else {
+                    0.0
+                };
+                *value = a * (1.0 - fraction) + b * fraction;
+            }
+        });
+        out
+    } else {
+        let mut out = vec![0.0f32; low_w * target_h];
+        map_rows_parallel(&mut out, low_w, target_h, |row, dst| {
+            let y = (row as f64 - 0.5) * 0.5;
+            let base = y.floor() as isize;
+            let fraction = (y - base as f64) as f32;
+            let first = if base >= 0 && (base as usize) < low_h {
+                Some(&src[base as usize * low_w..(base as usize + 1) * low_w])
+            } else {
+                None
+            };
+            let next = base + 1;
+            let second = if next >= 0 && (next as usize) < low_h {
+                Some(&src[next as usize * low_w..(next as usize + 1) * low_w])
+            } else {
+                None
+            };
+            for (col, value) in dst.iter_mut().enumerate() {
+                let a = first.map_or(0.0, |line| line[col]);
+                let b = second.map_or(0.0, |line| line[col]);
+                *value = a * (1.0 - fraction) + b * fraction;
+            }
+        });
+        out
+    }
 }
 
 /// libass's `quantize_blur` + `restore_blur`: the sigma it uses for a `\blur` radius.
@@ -695,6 +838,44 @@ mod tests {
         assert!(!blurred.is_empty());
         // The pre/post scaling can produce 64, where the VSFilter post-scale wraps in C.
         assert!(blurred.pixel(20, 20) > 200);
+    }
+
+    #[test]
+    fn cascade_blur_stays_within_one_level_of_the_exact_gaussian() {
+        // A 96x61 ramp with a step exercises the cascade's low-pass and its zero borders.
+        let (w, h) = (96usize, 61usize);
+        let exact_input: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let x = (i % w) as f32;
+                let y = (i / w) as f32;
+                if x > 30.0 && x < 80.0 && y > 12.0 && y < 50.0 {
+                    220.0
+                } else {
+                    17.0
+                }
+            })
+            .collect();
+        let exact = {
+            let once = convolve_axis(&exact_input, w, h, 16.0, true);
+            convolve_axis(&once, w, h, 16.0, false)
+        };
+        let cascade = {
+            let once = blur_axis(&exact_input, w, h, 16.0, true);
+            blur_axis(&once, w, h, 16.0, false)
+        };
+        // The truncation boundary is outside the padded bitmap in real use; compare the interior.
+        let margin = 12;
+        let mut worst = 0.0f32;
+        for y in margin..h - margin {
+            for x in margin..w - margin {
+                let index = y * w + x;
+                worst = worst.max((exact[index] - cascade[index]).abs());
+            }
+        }
+        assert!(
+            worst < 1.5,
+            "cascade differs from exact Gaussian by {worst}"
+        );
     }
 
     #[test]

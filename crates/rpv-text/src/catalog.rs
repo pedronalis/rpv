@@ -36,6 +36,10 @@ pub struct FaceRef {
     pub weight: u16,
     /// Whether the OS/2 `fsSelection` italic bit is set.
     pub italic: bool,
+    /// Whether the face is flagged bold in `fsSelection` (libass's synthetic-bold test).
+    pub bold: bool,
+    /// Whether the face stores PostScript/CFF outlines (libass shears those by 10 degrees).
+    pub postscript_outlines: bool,
     /// Stable position of the face in the catalog; distinguishes same-named attachments.
     pub order: u32,
 }
@@ -140,6 +144,8 @@ impl Face {
             index: self.index,
             weight: self.tt_weight.clamp(0, u16::MAX as i32) as u16,
             italic: self.italic,
+            bold: self.bold,
+            postscript_outlines: self.postscript_outlines,
             order: self.order as u32,
         }
     }

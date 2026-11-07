@@ -8,7 +8,7 @@
  * libass and writes, to a little-endian binary file:
  *
  *   "RPVR" u32 width u32 height
- *   repeat: i64 time, u32 image_count, then per image:
+ *   repeat: i64 time, u64 render_ns, u32 image_count, then per image:
  *           i32 x, i32 y, u32 w, u32 h, u32 stride, u32 color, stride*h mask bytes
  *
  * That is the ASS_Image list verbatim, so the Rust side can composite it with libass's own
@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_LINE 16384
 
@@ -101,6 +102,13 @@ static int put_u64(FILE *out, uint64_t value)
     return 1;
 }
 
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 7) {
@@ -179,13 +187,16 @@ int main(int argc, char **argv)
         long long time_ms = 0;
         if (sscanf(line, "%lld", &time_ms) != 1)
             continue;
+        uint64_t started = now_ns();
         ASS_Image *images = ass_render_frame(renderer, track, time_ms, NULL);
+        uint64_t elapsed = now_ns() - started;
         uint32_t count = 0;
         for (ASS_Image *image = images; image; image = image->next) {
             if (image->w > 0 && image->h > 0 && image->bitmap)
                 count++;
         }
         put_u64(output, (uint64_t)time_ms);
+        put_u64(output, elapsed);
         put_u32(output, count);
         for (ASS_Image *image = images; image; image = image->next) {
             if (image->w <= 0 || image->h <= 0 || !image->bitmap)
