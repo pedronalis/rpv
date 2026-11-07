@@ -186,6 +186,25 @@ class CleanupOutcomeTests(unittest.TestCase):
         self.check_cleanup_failure(proof.GpuUnavailable('state unreadable in final check'))
 
 
+class BusyIsolateTests(unittest.TestCase):
+    def test_foreign_isolate_is_an_interruption_without_cleanup(self):
+        with tempfile.TemporaryDirectory() as path:
+            root=pathlib.Path(path); (root/'candidate').mkdir()
+            binary=root/'player'; binary.write_bytes(b'CPU fixture')
+            manifest={'binary':str(binary),'sha256':proof.hashlib.sha256(binary.read_bytes()).hexdigest(),'files':{}}
+            (root/'candidate/manifest.json').write_text(proof.json.dumps(manifest))
+            (root/'media.json').write_text(proof.json.dumps([{'name':'cpu','path':str(root/'media.mkv')}]))
+            own=root/'result.json'
+            with patch.object(proof,'OUT',root), patch.object(proof.sys,'argv',['proof','cpu','--result',str(own)]), \
+                 patch.object(proof,'require_gpu_available'), \
+                 patch.object(proof,'run',side_effect=[types.SimpleNamespace(stdout=''),subprocess.CalledProcessError(75,'own-startup'),types.SimpleNamespace(stdout='')]), \
+                 patch.object(proof,'cleanup') as cleanup:
+                with self.assertRaises(Exception) as raised: proof.main()
+            self.assertEqual(proof.json.loads(own.read_text())['state'],'INTERRUPTED')
+            self.assertIsInstance(raised.exception,proof.GpuUnavailable)
+            self.assertFalse(cleanup.call_args.args[0], 'foreign isolate must never be owned')
+
+
 class CandidateTests(unittest.TestCase):
     def test_changed_frozen_checker_blocks_the_candidate(self):
         with tempfile.TemporaryDirectory() as path:

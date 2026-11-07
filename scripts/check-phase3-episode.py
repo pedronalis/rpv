@@ -193,7 +193,12 @@ def main():
 
     try:
         kernel()
-        run(*isolate_command(folder))
+        try:
+            run(*isolate_command(folder))
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 75:
+                raise GpuUnavailable('another isolated session owns the GPU') from error
+            raise
         owned = True
         runtime = Path((folder / 'runtime.txt').read_text())
         assert str(runtime).startswith('/tmp/hypr-isolado-')

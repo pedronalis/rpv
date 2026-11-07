@@ -219,3 +219,5 @@ Nenhuma integral 3.8 iniciada. Runner em preparação usa candidato próprio e g
 - Clippy dos três crates envolvidos e dependências, all-targets/-Dwarnings, e fmt-check passaram. Suíte CPU assrender/WebVTT/DTS passou98testes/0falhas/15ignorados antes do reforço dos três contratos DTS; a contagem atual fica no próximo checkpoint. Nenhuma provaGPU foi rodada enquanto as telas estão apagadas.
 
 - Checkpoint DTS final: 8 testes normais passaram e6 externos ficaram ignorados explicitamente; trace sem consultas FATE ou /media (`/tmp/quiet-run-o7n6vkp1.log`). Os cinco oráculos reforçados passaram com contagem exata. Revisão independente final sem bloqueadores; algoritmo preservado. Clippy all-targets/-Dwarnings dos pacotes rpv/rpv-webvtt/rpv-dts passou.
+
+- Guarda3.8: outro isolado já publicado provoca75 no startup antes de hi_up. Esse caminho agora registraINTERRUPTED sem assumir posse do runtime alheio e espera nova janela; outros códigos continuamERROR terminal. RegressãoERROR→INTERRUPTED observada,19testesCPU passaram (`/tmp/quiet-run-ziovzkrr.log`), revisão independente sem bloqueador. Waiter próprio foi parado antes de editar; fase2 intocada.
