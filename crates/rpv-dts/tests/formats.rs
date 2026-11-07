@@ -41,6 +41,7 @@ fn frames(count: usize) -> Option<Vec<u8>> {
 
 fn decode(data: &[u8]) -> Vec<rpv_core::AudioFrame> {
     let mut decoder = Decoder::new(&stream()).unwrap();
+    decoder.set_core_only(true);
     decoder
         .send(&Packet {
             stream: 0,

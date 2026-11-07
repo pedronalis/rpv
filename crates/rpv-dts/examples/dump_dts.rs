@@ -6,7 +6,19 @@ use std::io::Write;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: dump_dts <file>");
-    let data = std::fs::read(&path).expect("read");
+    let mut data = std::fs::read(&path).expect("read");
+    if data.get(..8) == Some(b"DTSHDHDR") {
+        let mut pos = 0;
+        while pos + 16 <= data.len() {
+            let tag = data[pos..pos + 8].to_vec();
+            let size = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            if tag == b"STRMDATA" {
+                data = data[pos + 16..pos + 16 + size].to_vec();
+                break;
+            }
+            pos += 16 + size;
+        }
+    }
     let stream = StreamInfo {
         index: 0,
         kind: StreamKind::Audio,

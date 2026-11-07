@@ -92,6 +92,7 @@ fn oracle(
 fn decode_raw(path: &Path) -> Option<(Vec<f32>, usize, usize)> {
     let bytes = std::fs::read(path).ok()?;
     let mut decoder = Decoder::new(&stream()).ok()?;
+    decoder.set_core_only(true);
     decoder.send(&packet(bytes)).ok()?;
     let mut samples = Vec::new();
     let mut channels = 0;
@@ -120,6 +121,7 @@ fn decode_demuxed(
         .find(|s| s.index == stream_index)?
         .clone();
     let mut decoder = Decoder::new(&info).ok()?;
+    decoder.set_core_only(true);
     let mut samples = Vec::new();
     let mut channels = 0;
     let mut frames = 0;

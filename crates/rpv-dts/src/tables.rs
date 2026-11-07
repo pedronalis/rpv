@@ -16,6 +16,9 @@ pub const dmix_primary_nch: [u8; 8] = [1, 2, 2, 3, 3, 4, 4, 0];
 
 pub const quant_index_sel_nbits: [u8; 10] = [1, 2, 2, 2, 2, 3, 3, 3, 3, 3];
 
+/// First symbol value of each quantization index code book.
+pub const bitalloc_offsets: [i32; 10] = [-1, -2, -3, -4, -6, -8, -12, -16, -32, -64];
+
 pub const quant_index_group_size: [u8; 10] = [1, 3, 3, 3, 3, 7, 7, 7, 7, 7];
 
 pub const scale_factor_quant6: [u32; 64] = [
