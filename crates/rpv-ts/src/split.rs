@@ -18,6 +18,7 @@ fn header_len(kind: Kind) -> usize {
         Kind::Adts => 7,
         Kind::MpegAudio => 4,
         Kind::Dts => 8,
+        Kind::Latm => 3,
     }
 }
 
@@ -28,6 +29,7 @@ pub enum Kind {
     Adts,
     MpegAudio,
     Dts,
+    Latm,
 }
 
 impl Kind {
@@ -36,7 +38,8 @@ impl Kind {
         match codec {
             Codec::Ac3 => Some(Self::Ac3),
             Codec::Eac3 => Some(Self::Eac3),
-            // LATM/LOAS is not ADTS; keeping the PES whole is safer than splitting it as ADTS.
+            // LATM/LOAS has its own framing; ADTS splitting would misparse it.
+            Codec::Aac if stream_type == 0x11 => Some(Self::Latm),
             Codec::Aac if stream_type != 0x11 => Some(Self::Adts),
             Codec::Mp3 => Some(Self::MpegAudio),
             Codec::Other(name) if name == "mp2" => Some(Self::MpegAudio),
@@ -44,6 +47,32 @@ impl Kind {
             _ => None,
         }
     }
+}
+
+/// Removes the DVB subtitle PES prefix and keeps only complete `0x0f` segments.
+///
+/// FFmpeg's DVB subtitle parser receives the PES payload introduced by
+/// `data_identifier` 0x20 and `subtitle_stream_id` 0x00, drops those two bytes
+/// and emits the concatenated segments. A payload without that prefix is passed
+/// through unchanged, as the reference parser does.
+pub fn dvb_sub(data: &[u8]) -> Vec<u8> {
+    if data.len() < 2 || data[0] != 0x20 || data[1] != 0x00 {
+        return data.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut at = 2;
+    while at + 6 <= data.len() && data[at] == 0x0f {
+        let len = usize::from(u16::from_be_bytes([data[at + 4], data[at + 5]]));
+        let Some(end) = at.checked_add(6 + len) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        out.extend_from_slice(&data[at..end]);
+        at = end;
+    }
+    out
 }
 
 pub struct Splitter {
@@ -56,6 +85,9 @@ pub struct Splitter {
     incoming: Option<(usize, Option<i64>, Option<i64>)>,
     /// Timestamp of the next frame when the parser only stamped the first one of a PES.
     next_ts: Option<i64>,
+    /// Sampling rate learned from the first LATM frame, reused when later frames
+    /// set `useSameStreamMux`.
+    latm_rate: Option<i64>,
 }
 
 impl Splitter {
@@ -66,7 +98,21 @@ impl Splitter {
             ts: (None, None),
             incoming: None,
             next_ts: None,
+            latm_rate: None,
         }
+    }
+
+    fn duration(&mut self, frame: &[u8]) -> Option<i64> {
+        if self.kind == Kind::Latm {
+            if let Some(rate) = latm_sample_rate(frame) {
+                self.latm_rate = Some(rate);
+            }
+            // A capture cut before the first full StreamMuxConfig has no rate to read;
+            // broadcast LATM is 48 kHz, and every later frame with a config corrects it.
+            let rate = self.latm_rate.unwrap_or(48_000);
+            return Some(1024 * 90_000 / rate);
+        }
+        frame_duration(self.kind, frame)
     }
 
     /// Feed one PES payload; returns every frame that becomes complete.
@@ -85,7 +131,7 @@ impl Splitter {
     pub fn finish(&mut self, out: &mut Vec<Frame>) {
         if !self.buf.is_empty() {
             let data = std::mem::take(&mut self.buf);
-            let duration = frame_duration(self.kind, &data);
+            let duration = self.duration(&data);
             let (pts, dts) = match self.ts.0 {
                 Some(pts) => (Some(pts), Some(pts)),
                 None => (self.next_ts, self.next_ts),
@@ -134,7 +180,7 @@ impl Splitter {
                 return;
             }
             let frame: Vec<u8> = self.buf.drain(..size).collect();
-            let duration = frame_duration(self.kind, &frame);
+            let duration = self.duration(&frame);
             let (pts, dts) = match self.ts.0 {
                 Some(pts) => (Some(pts), Some(pts)),
                 None => (self.next_ts, self.next_ts),
@@ -184,6 +230,7 @@ fn sync(kind: Kind, b: &[u8]) -> bool {
         Kind::Adts => b[0] == 0xff && (b[1] & 0xf6) == 0xf0,
         Kind::MpegAudio => b[0] == 0xff && (b[1] & 0xe0) == 0xe0,
         Kind::Dts => dts_sync(&b[..4]),
+        Kind::Latm => latm_sync(b),
     }
 }
 
@@ -209,6 +256,7 @@ fn frame_size(kind: Kind, b: &[u8]) -> Option<usize> {
         Kind::Adts => adts_size(b),
         Kind::MpegAudio => mpeg_audio_size(b),
         Kind::Dts => dca_size(b),
+        Kind::Latm => latm_size(b),
     }
 }
 
@@ -321,6 +369,99 @@ fn dca_size(b: &[u8]) -> Option<usize> {
     None
 }
 
+pub(crate) fn is_latm(b: &[u8]) -> bool {
+    latm_sync(b)
+}
+
+fn latm_sync(b: &[u8]) -> bool {
+    b.len() >= 3
+        && ((u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2])) & 0xffe000
+            == 0x56e000
+}
+
+fn latm_size(b: &[u8]) -> Option<usize> {
+    if !latm_sync(b) {
+        return None;
+    }
+    // AudioMuxLengthBytes is the 13 bits after the 11-bit 0x2b7 sync word.
+    let body = (usize::from(b[1] & 0x1f) << 8) | usize::from(b[2]);
+    Some(body + 3)
+}
+
+struct LatmBits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl LatmBits<'_> {
+    fn read(&mut self, bits: usize) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..bits {
+            let byte = *self.data.get(self.at / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - self.at % 8)) & 1);
+            self.at += 1;
+        }
+        Some(value)
+    }
+}
+
+/// Reads the sampling rate from a LATM `StreamMuxConfig` when the first frame carries it.
+fn latm_sample_rate(b: &[u8]) -> Option<i64> {
+    let mut bits = LatmBits {
+        data: b.get(3..)?,
+        at: 0,
+    };
+    if bits.read(1)? != 0 {
+        return None; // useSameStreamMux: only the first frame carries the config
+    }
+    if bits.read(1)? != 0 {
+        return None; // audioMuxVersion 1 needs an extra config layer
+    }
+    bits.read(1)?; // allStreamsSameTimeBase
+    if bits.read(6)? != 0 {
+        return None; // sub-frames need per-frame payload lengths
+    }
+    let programs = bits.read(4)? as usize;
+    let mut rate = None;
+    for program in 0..=programs {
+        let layers = bits.read(3)? as usize;
+        for layer in 0..=layers {
+            if program > 0 || layer > 0 {
+                let frame_length_type = bits.read(3)?;
+                if frame_length_type == 1 {
+                    bits.read(1)?;
+                }
+            }
+            let mut object_type = bits.read(5)?;
+            if object_type == 31 {
+                object_type = 32 + bits.read(6)?;
+            }
+            let mut index = bits.read(4)?;
+            if index == 15 {
+                index = bits.read(24)?;
+            }
+            bits.read(4)?; // channel configuration
+            if object_type == 5 || object_type == 29 {
+                return None; // SBR/PS changes the effective rate
+            }
+            const RATES: [i64; 13] = [
+                96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
+                11_025, 8_000, 7_350,
+            ];
+            if rate.is_none() {
+                rate = RATES.get(index as usize).copied();
+            }
+            if program == 0 && layer == 0 {
+                break;
+            }
+        }
+        if rate.is_some() {
+            break;
+        }
+    }
+    rate
+}
+
 /// Frame duration in 90 kHz ticks, as FFmpeg's parsers report it.
 fn frame_duration(kind: Kind, b: &[u8]) -> Option<i64> {
     let (samples, rate) = match kind {
@@ -351,6 +492,10 @@ fn frame_duration(kind: Kind, b: &[u8]) -> Option<i64> {
                 11_025, 8_000, 7_350,
             ];
             (1024, *RATES.get(index)?)
+        }
+        Kind::Latm => {
+            let rate = latm_sample_rate(b)?;
+            (1024, rate)
         }
         Kind::MpegAudio => {
             if b.len() < 4 {
@@ -446,6 +591,31 @@ mod tests {
         assert_eq!(mpeg_audio_size(&f), Some(417));
         f[2] = 0x92;
         assert_eq!(mpeg_audio_size(&f), Some(418));
+    }
+
+    #[test]
+    fn latm_frame_length_and_rate_come_from_the_config() {
+        let mut frame = hex_frame(
+            "56e145200011901727f9f108d2a6ec75064409966110accb46222465a081320095115d55bbe2e5ee",
+        );
+        frame.resize(328, 0);
+        assert_eq!(latm_size(&frame), Some(328));
+        assert_eq!(frame_duration(Kind::Latm, &frame), Some(1920));
+        let mut split = Splitter::new(Kind::Latm);
+        let mut out = vec![];
+        let mut payload = frame.clone();
+        payload.extend_from_slice(&frame);
+        split.feed(&payload, Some(90_000), Some(90_000), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0.len(), 328);
+        assert_eq!(out[1].1, Some(91_920));
+    }
+
+    fn hex_frame(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 
     #[test]

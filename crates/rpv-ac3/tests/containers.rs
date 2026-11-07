@@ -151,10 +151,22 @@ fn remux(input: &Path, output: &Path, args: &[&str]) {
 }
 
 #[test]
+fn fate_ts_ac3_descriptor_matches_ffmpeg() {
+    // The FATE TS declares the same PID first as MPEG audio and then as private
+    // data with the AC-3 descriptor; the later declaration must win.
+    let path = workspace().join("target/fate/ac3/mp3ac325-4864-small.ts");
+    if !path.exists() {
+        eprintln!("skipping: FATE sample not present");
+        return;
+    }
+    let demux = TsDemuxer::open(&path).expect("open ts");
+    check(path, Box::new(demux), 0, "fate-ts-ac3-5.1.f32", 6);
+}
+
+#[test]
 fn mpeg_ts_matches_ffmpeg() {
-    // The FATE TS carries AC-3 as stream_type 0x06 with an AC-3 descriptor,
-    // which the demuxer exposes as MPEG audio. Remux with the ATSC stream
-    // type (0x81), which is the layout a broadcast TS uses for AC-3.
+    // Remux with the ATSC stream type (0x81), the layout a broadcast TS uses
+    // for AC-3; this covers the table entry rather than the descriptor path.
     let input = workspace().join("target/fate/ac3/monsters_inc_5.1_448_small.ac3");
     let path = workspace().join("target/ac3-fixtures/ac3-5.1.ts");
     if !input.exists() {

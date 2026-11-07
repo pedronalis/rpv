@@ -257,12 +257,16 @@ struct Track {
     /// MPEG-2 parsers emit one access unit late: keep the previous PES until the next one arrives.
     hold: Option<Held>,
     probe: bool,
+    /// AAC declared as 0x0f is ADTS in ISO streams, but some captures carry LATM.
+    /// The first payload decides, like FFmpeg's request_probe.
+    detect_aac: bool,
     last_pts: Option<i64>,
 }
 
 impl Track {
     fn new(index: u32, kind: StreamKind, codec: Codec, stream_type: u8) -> Self {
         let split = split::Kind::for_codec(&codec, stream_type).map(split::Splitter::new);
+        let detect_aac = codec == Codec::Aac && stream_type == 0x0f;
         let au = match codec {
             Codec::H264 => Some(au::Splitter::new(false)),
             Codec::Hevc => Some(au::Splitter::new(true)),
@@ -279,6 +283,7 @@ impl Track {
             au,
             hold: None,
             probe,
+            detect_aac,
             last_pts: None,
         }
     }
@@ -302,6 +307,25 @@ impl Track {
             self.pes.data.truncate(self.pes.declared);
         }
         let data = std::mem::take(&mut self.pes.data);
+        if self.detect_aac {
+            self.detect_aac = false;
+            self.split = Some(split::Splitter::new(if split::is_latm(&data) {
+                split::Kind::Latm
+            } else {
+                split::Kind::Adts
+            }));
+        }
+        // DVB subtitle PES packets carry a two-byte prefix; the decoder expects the
+        // segments alone, exactly like FFmpeg's dvbsub parser.
+        let data = if self.codec == Codec::DvbSub {
+            split::dvb_sub(&data)
+        } else {
+            data
+        };
+        if data.is_empty() {
+            self.pes = Pes::default();
+            return false;
+        }
         let reached = match (skip, pts, dts) {
             (Some(target), Some(pts), Some(dts)) => pts.max(dts) >= target,
             (Some(_), _, _) => false,
@@ -612,6 +636,7 @@ impl TsDemuxer {
             };
             track.split =
                 split::Kind::for_codec(&track.codec, track.stream_type).map(split::Splitter::new);
+            track.detect_aac = track.codec == Codec::Aac && track.stream_type == 0x0f;
         }
         Ok(this)
     }
@@ -833,16 +858,38 @@ impl TsDemuxer {
         descriptors: &[u8],
         program_registration: Option<[u8; 4]>,
     ) {
-        if self.assigned.contains_key(&pid) {
+        let mapped = stream_map(stream_type, descriptors, program_registration);
+        if let Some(&index) = self.assigned.get(&pid) {
+            // A PMT may declare the same PID twice with different stream types. The FATE
+            // AC-3 sample does exactly that: an MPEG-audio entry followed by a private-data
+            // entry carrying the AC-3 descriptor. FFmpeg reuses the stream and remaps the
+            // codec, so the later declaration must update the existing track.
+            let Some((kind, codec)) = mapped else {
+                return;
+            };
+            if let Some(info) = self.streams.iter_mut().find(|stream| stream.index == index) {
+                if info.language.is_none() {
+                    info.language = language_of(descriptors);
+                }
+                info.kind = kind;
+                info.codec = codec.clone();
+            }
+            let remap = self.tracks.get(&pid).is_none_or(|track| {
+                track.kind != kind || track.codec != codec || track.stream_type != stream_type
+            });
+            if remap {
+                self.tracks
+                    .insert(pid, Track::new(index, kind, codec, stream_type));
+            }
             return;
         }
-        let index = self.next_index;
-        self.next_index += 1;
-        self.assigned.insert(pid, index);
-        let Some((kind, codec)) = stream_map(stream_type, descriptors, program_registration) else {
+        let Some((kind, codec)) = mapped else {
             self.ignored.insert(pid);
             return;
         };
+        let index = self.next_index;
+        self.next_index += 1;
+        self.assigned.insert(pid, index);
         let language = language_of(descriptors);
         self.streams.push(StreamInfo {
             index,
@@ -1322,6 +1369,7 @@ impl Demuxer for TsDemuxer {
             };
             track.split =
                 split::Kind::for_codec(&track.codec, track.stream_type).map(split::Splitter::new);
+            track.detect_aac = track.codec == Codec::Aac && track.stream_type == 0x0f;
         }
         Ok(())
     }
@@ -1371,31 +1419,22 @@ fn language_of(descriptors: &[u8]) -> Option<String> {
         };
         let code = match tag {
             0x0a if body.len() >= 3 => Some(&body[..3]),
-            // DVB subtitling descriptor (0x59) starts with the ISO 639 language.
-            0x59 if body.len() >= 3 => Some(&body[..3]),
+            // DVB subtitling (0x59) and teletext (0x56) descriptors start with the
+            // ISO 639 language.
+            0x59 | 0x56 if body.len() >= 3 => Some(&body[..3]),
             _ => None,
         };
-        if let Some(code) = code
-            && code.iter().all(|b| b.is_ascii_graphic())
-        {
-            return Some(String::from_utf8_lossy(code).into_owned());
+        if let Some(code) = code {
+            // ISO 639 codes are three letters, but a two-letter code is terminated by
+            // NUL in the fourth byte (`es\0\0`); FFmpeg treats it as a C string.
+            let end = code.iter().position(|&b| b == 0).unwrap_or(code.len());
+            if end >= 2 && code[..end].iter().all(u8::is_ascii_alphabetic) {
+                return Some(String::from_utf8_lossy(&code[..end]).into_owned());
+            }
         }
         at += 2 + len;
     }
     None
-}
-
-fn has_descriptor(descriptors: &[u8], wanted: u8) -> bool {
-    let mut at = 0;
-    while at + 2 <= descriptors.len() {
-        let tag = descriptors[at];
-        let len = descriptors[at + 1] as usize;
-        if tag == wanted {
-            return true;
-        }
-        at += 2 + len;
-    }
-    false
 }
 
 fn registration(descriptors: &[u8]) -> Option<[u8; 4]> {
@@ -1407,6 +1446,61 @@ fn registration(descriptors: &[u8]) -> Option<[u8; 4]> {
             && let Some(body) = descriptors.get(at + 2..at + 6)
         {
             return Some([body[0], body[1], body[2], body[3]]);
+        }
+        at += 2 + len;
+    }
+    None
+}
+
+fn registration_codec(tag: [u8; 4]) -> Option<(StreamKind, Codec)> {
+    let mapped = match &tag {
+        b"AC-3" => (StreamKind::Audio, Codec::Ac3),
+        b"AC-4" => (StreamKind::Audio, Codec::Other("ac4".into())),
+        b"EAC3" => (StreamKind::Audio, Codec::Eac3),
+        b"DTS1" | b"DTS2" | b"DTS3" => (StreamKind::Audio, Codec::Dts),
+        b"HEVC" => (StreamKind::Video, Codec::Hevc),
+        b"VVC " => (StreamKind::Video, Codec::Other("vvc".into())),
+        b"VC-1" => (StreamKind::Video, Codec::Vc1),
+        b"drac" => (StreamKind::Video, Codec::Other("dirac".into())),
+        b"Opus" => (StreamKind::Audio, Codec::Opus),
+        b"BSSD" => (StreamKind::Audio, Codec::Other("s302m".into())),
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Codec selected by a private-stream descriptor list, in the order the descriptors appear.
+///
+/// FFmpeg walks the ES descriptor list once and the first descriptor that names a codec
+/// wins, so a registration descriptor appearing before an AC-3 descriptor must take
+/// precedence (and the other way around).
+fn descriptor_codec(descriptors: &[u8]) -> Option<(StreamKind, Codec)> {
+    let mut at = 0;
+    while at + 2 <= descriptors.len() {
+        let tag = descriptors[at];
+        let len = descriptors[at + 1] as usize;
+        let Some(body) = descriptors.get(at + 2..at + 2 + len) else {
+            break;
+        };
+        let mapped = match tag {
+            0x05 if body.len() >= 4 => registration_codec([body[0], body[1], body[2], body[3]]),
+            0x6a => Some((StreamKind::Audio, Codec::Ac3)),
+            0x7a => Some((StreamKind::Audio, Codec::Eac3)),
+            0x7b => Some((StreamKind::Audio, Codec::Dts)),
+            // Teletext is recognised but has no decoder; the track is still marked
+            // as a subtitle so the player can hide it instead of treating it as audio.
+            0x56 => Some((StreamKind::Subtitle, Codec::Other("dvb_teletext".into()))),
+            0x59 => Some((StreamKind::Subtitle, Codec::DvbSub)),
+            // ARIB caption (STD-B24): data_component_id 0x0008 or 0x0012.
+            0xfd if body.len() >= 2
+                && matches!(u16::from_be_bytes([body[0], body[1]]), 0x0008 | 0x0012) =>
+            {
+                Some((StreamKind::Subtitle, Codec::Other("arib_caption".into())))
+            }
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
         }
         at += 2 + len;
     }
@@ -1426,58 +1520,42 @@ fn stream_map(
         program_registration,
         Some([b'H', b'D', b'M', b'V'] | [b'H', b'D', b'P', b'R'])
     );
-    let codec = match stream_type {
-        0x01 | 0x02 => Codec::Mpeg2,
-        0x03 | 0x04 => Codec::Other("mp2".into()),
-        0x0f | 0x1c | 0xcf => Codec::Aac,
-        0x11 => Codec::Aac,
-        0x10 => Codec::Mpeg4Asp,
-        0x1b | 0x20 | 0xdb => Codec::H264,
-        0x24 => Codec::Hevc,
-        0x42 => Codec::Other("cavs".into()),
-        0xea => Codec::Vc1,
-        0x80 if hdmv => Codec::Other("pcm_bluray".into()),
-        0x81 | 0xc1 => Codec::Ac3,
-        0x82 | 0x85 if hdmv => Codec::Dts,
-        0x83 if hdmv => Codec::TrueHd,
-        0x84 | 0xa1 if hdmv => Codec::Eac3,
-        0x86 if hdmv => Codec::Dts,
-        0x87 | 0xc2 => Codec::Eac3,
-        0x8a | 0xa2 => Codec::Dts,
-        0x90 if hdmv => Codec::Pgs,
-        0x92 if hdmv => Codec::Other("hdmv_text_subtitle".into()),
-        0x06 => match registration {
-            Some([b'A', b'C', b'-', b'3']) => Codec::Ac3,
-            Some([b'E', b'A', b'C', b'3']) => Codec::Eac3,
-            Some([b'D', b'T', b'S', _]) => Codec::Dts,
-            Some([b'H', b'E', b'V', b'C']) => Codec::Hevc,
-            Some([b'V', b'C', b'-', b'1']) => Codec::Vc1,
-            Some([b'O', b'p', b'u', b's']) => Codec::Opus,
-            _ if has_descriptor(descriptors, 0x59) => Codec::DvbSub,
-            _ if has_descriptor(descriptors, 0x6a) => Codec::Ac3,
-            _ if has_descriptor(descriptors, 0x7a) => Codec::Eac3,
-            _ if has_descriptor(descriptors, 0x7b) => Codec::Dts,
-            // FFmpeg probes private streams; keep a candidate until the first payload is seen.
-            _ => Codec::Other("bin_data".into()),
-        },
+    let mapped = match stream_type {
+        0x01 | 0x02 => (StreamKind::Video, Codec::Mpeg2),
+        0x03 | 0x04 => (StreamKind::Audio, Codec::Other("mp2".into())),
+        0x0f | 0x1c | 0xcf => (StreamKind::Audio, Codec::Aac),
+        0x11 => (StreamKind::Audio, Codec::Aac),
+        0x10 => (StreamKind::Video, Codec::Mpeg4Asp),
+        0x1b | 0x20 | 0xdb => (StreamKind::Video, Codec::H264),
+        0x24 => (StreamKind::Video, Codec::Hevc),
+        0x42 => (StreamKind::Video, Codec::Other("cavs".into())),
+        0xea => (StreamKind::Video, Codec::Vc1),
+        0x80 if hdmv => (StreamKind::Audio, Codec::Other("pcm_bluray".into())),
+        0x81 | 0xc1 => (StreamKind::Audio, Codec::Ac3),
+        0x82 | 0x85 if hdmv => (StreamKind::Audio, Codec::Dts),
+        0x83 if hdmv => (StreamKind::Audio, Codec::TrueHd),
+        0x84 | 0xa1 if hdmv => (StreamKind::Audio, Codec::Eac3),
+        0x86 if hdmv => (StreamKind::Audio, Codec::Dts),
+        0x87 | 0xc2 => (StreamKind::Audio, Codec::Eac3),
+        0x8a | 0xa2 => (StreamKind::Audio, Codec::Dts),
+        0x90 if hdmv => (StreamKind::Subtitle, Codec::Pgs),
+        0x92 if hdmv => (
+            StreamKind::Subtitle,
+            Codec::Other("hdmv_text_subtitle".into()),
+        ),
+        // Private PES: the codec comes from the descriptor list. FFmpeg probes the
+        // payload when no descriptor names it.
+        0x06 => descriptor_codec(descriptors)
+            .unwrap_or((StreamKind::Audio, Codec::Other("bin_data".into()))),
         // Unregistered Blu-ray private types (some muxers write them in plain TS) are probed.
         _ if matches!(
             stream_type,
             0x80 | 0x82 | 0x83 | 0x84 | 0x85 | 0x90 | 0x92 | 0xa1 | 0xa2
         ) =>
         {
-            Codec::Other("bin_data".into())
+            (StreamKind::Audio, Codec::Other("bin_data".into()))
         }
         _ => return None,
     };
-    let kind = match codec {
-        Codec::Pgs | Codec::DvbSub => StreamKind::Subtitle,
-        Codec::Other(ref name) if name == "hdmv_text_subtitle" => StreamKind::Subtitle,
-        Codec::Mpeg1 | Codec::Mpeg2 | Codec::Mpeg4Asp | Codec::H264 | Codec::Hevc | Codec::Vc1 => {
-            StreamKind::Video
-        }
-        Codec::Other(ref name) if name == "cavs" => StreamKind::Video,
-        _ => StreamKind::Audio,
-    };
-    Some((kind, codec))
+    Some(mapped)
 }

@@ -29,6 +29,26 @@ fn compatible(a: &Codec, b: &Codec) -> bool {
             (Codec::Aac, Codec::Other(name)) | (Codec::Other(name), Codec::Aac)
                 if name == "aac_latm"
         )
+        || matches!(
+            (a, b),
+            (Codec::Mp3, Codec::Other(name)) | (Codec::Other(name), Codec::Mp3)
+                if name == "mp2"
+        )
+}
+
+/// MPEG audio is the same splitter whether FFmpeg calls the probed stream `mp2` or `mp3`.
+fn packets_comparable(a: &Codec, b: &Codec) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (Codec::Mp3, Codec::Other(name)) | (Codec::Other(name), Codec::Mp3)
+                if name == "mp2"
+        )
+        || matches!(
+            (a, b),
+            (Codec::Aac, Codec::Other(name)) | (Codec::Other(name), Codec::Aac)
+                if name == "aac_latm"
+        )
 }
 
 fn compare(name: &str, path: &Path) {
@@ -40,8 +60,10 @@ fn compare(name: &str, path: &Path) {
         bridge.streams().len(),
         "{name}: stream count"
     );
+    // FFmpeg may expose a data stream that the bridge drops; it keeps the raw AVStream
+    // index, so pair the streams by position and translate packet indices.
+    let mut bridge_to_own = std::collections::HashMap::new();
     for (a, b) in own.streams().iter().zip(bridge.streams()) {
-        assert_eq!(a.index, b.index, "{name}: stream index");
         assert_eq!(a.kind, b.kind, "{name}: stream {} kind", a.index);
         assert!(
             compatible(&a.codec, &b.codec),
@@ -62,23 +84,16 @@ fn compare(name: &str, path: &Path) {
         );
         assert_eq!(a.default, b.default, "{name}: stream {} default", a.index);
         assert_eq!(a.forced, b.forced, "{name}: stream {} forced", a.index);
+        bridge_to_own.insert(b.index, a.index);
     }
 
-    let bridge_indices: HashSet<u32> = bridge.streams().iter().map(|s| s.index).collect();
-    let own_indices: HashSet<u32> = own.streams().iter().map(|s| s.index).collect();
     let comparable: HashSet<u32> = own
         .streams()
         .iter()
-        .filter(|a| {
-            bridge
-                .streams()
-                .iter()
-                .find(|b| b.index == a.index)
-                .is_some_and(|b| a.codec == b.codec)
-        })
-        .map(|s| s.index)
+        .zip(bridge.streams())
+        .filter(|(a, b)| packets_comparable(&a.codec, &b.codec))
+        .map(|(a, _)| a.index)
         .collect();
-    let _ = (&bridge_indices, &own_indices);
 
     let mut count = 0usize;
     let mut skipped = 0usize;
@@ -91,11 +106,17 @@ fn compare(name: &str, path: &Path) {
         };
         let bridge_packet = loop {
             match bridge.read_packet().unwrap() {
-                Some(packet) if !comparable.contains(&packet.stream) => {
-                    skipped += 1;
-                    continue;
-                }
-                other => break other,
+                Some(mut packet) => match bridge_to_own.get(&packet.stream) {
+                    Some(&stream) if comparable.contains(&stream) => {
+                        packet.stream = stream;
+                        break Some(packet);
+                    }
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                },
+                None => break None,
             }
         };
         match (own_packet, bridge_packet) {
@@ -128,7 +149,7 @@ fn compare(name: &str, path: &Path) {
             ),
         }
     }
-    println!("{name}: {count} identical packets ({skipped} bridge data packets skipped)");
+    println!("{name}: {count} identical packets ({skipped} bridge packets skipped)");
 }
 
 #[test]
@@ -160,6 +181,12 @@ fn fate_samples_match_ffmpeg() {
         "mpegts/id3.ts",
         "mpegts/loewe.ts",
         "dts/dts.ts",
+        "ac3/mp3ac325-4864-small.ts",
+        "aac/latm_stereo_to_51.ts",
+        "sub/dvbsubtest_filter.ts",
+        "sub/aribcaption_clear.ts",
+        "sub/aribcaption_ruby.ts",
+        "sub/scte20.ts",
     ] {
         if let Some(path) = fate(name) {
             compare(name, &path);

@@ -45,6 +45,13 @@ fn corpus() -> Vec<Vec<u8>> {
         "target/fate/mpegts/pmtchange.ts",
         "target/fate/mpegts/loewe.ts",
         "target/fate/dts/dts.ts",
+        "target/fate/ac3/mp3ac325-4864-small.ts",
+        "target/fate/aac/latm_stereo_to_51.ts",
+        "target/fate/sub/dvbsubtest_filter.ts",
+        "target/fate/sub/aribcaption_clear.ts",
+        "target/fate/sub/aribcaption_ruby.ts",
+        "test-data/ts-pgs.ts",
+        "test-data/ts-truehd.ts",
     ]
     .iter()
     .filter_map(|name| std::fs::read(root.join(name)).ok())

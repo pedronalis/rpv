@@ -525,3 +525,144 @@ fn subtitle_private_streams_keep_their_language() {
     assert_eq!(d.streams()[2].codec, Codec::DvbSub);
     assert_eq!(d.streams()[2].language.as_deref(), Some("por"));
 }
+
+fn mapped(stream_type: u8, descriptors: &[u8]) -> (StreamKind, Codec) {
+    stream_map(stream_type, descriptors, None).expect("stream type is supported")
+}
+
+fn registration_descriptor(tag: &[u8; 4]) -> Vec<u8> {
+    let mut out = vec![0x05, 4];
+    out.extend_from_slice(tag);
+    out
+}
+
+#[test]
+fn private_stream_descriptors_select_the_codec_in_order() {
+    assert_eq!(mapped(0x06, &[0x6a, 1, 0]), (StreamKind::Audio, Codec::Ac3));
+    assert_eq!(
+        mapped(0x06, &[0x7a, 1, 0]),
+        (StreamKind::Audio, Codec::Eac3)
+    );
+    assert_eq!(mapped(0x06, &[0x7b, 1, 0]), (StreamKind::Audio, Codec::Dts));
+    assert_eq!(
+        mapped(0x06, &[0x59, 8, b'p', b'o', b'r', 0x10, 0, 1, 0, 0]),
+        (StreamKind::Subtitle, Codec::DvbSub)
+    );
+    assert_eq!(
+        mapped(0x06, &[0x56, 5, 0, 0, 0, 0, 0]),
+        (StreamKind::Subtitle, Codec::Other("dvb_teletext".into()))
+    );
+    assert_eq!(
+        mapped(0x06, &[0x52, 1, 0x30, 0xfd, 3, 0, 8, 0]),
+        (StreamKind::Subtitle, Codec::Other("arib_caption".into()))
+    );
+    assert_eq!(
+        mapped(0x06, &[0xfd, 3, 0, 0x12, 0]),
+        (StreamKind::Subtitle, Codec::Other("arib_caption".into()))
+    );
+    for (tag, expected) in [
+        (b"AC-3", Codec::Ac3),
+        (b"EAC3", Codec::Eac3),
+        (b"DTS1", Codec::Dts),
+        (b"DTS2", Codec::Dts),
+        (b"DTS3", Codec::Dts),
+        (b"HEVC", Codec::Hevc),
+        (b"Opus", Codec::Opus),
+        (b"VC-1", Codec::Vc1),
+        (b"BSSD", Codec::Other("s302m".into())),
+    ] {
+        assert_eq!(
+            mapped(0x06, &registration_descriptor(tag)).1,
+            expected,
+            "{tag:?}"
+        );
+    }
+    // The first descriptor that names a codec wins, as in FFmpeg.
+    let mut both = vec![0x6a, 1, 0];
+    both.extend_from_slice(&registration_descriptor(b"BSSD"));
+    assert_eq!(mapped(0x06, &both).1, Codec::Ac3);
+    let mut reverse = registration_descriptor(b"BSSD");
+    reverse.extend_from_slice(&[0x6a, 1, 0]);
+    assert_eq!(mapped(0x06, &reverse).1, Codec::Other("s302m".into()));
+}
+
+#[test]
+fn atsc_and_bluray_stream_types_keep_their_codecs() {
+    assert_eq!(mapped(0x81, &[]), (StreamKind::Audio, Codec::Ac3));
+    assert_eq!(mapped(0x87, &[]), (StreamKind::Audio, Codec::Eac3));
+    let hdmv = registration_descriptor(b"HDMV");
+    assert_eq!(
+        mapped(0x80, &hdmv),
+        (StreamKind::Audio, Codec::Other("pcm_bluray".into()))
+    );
+    assert_eq!(mapped(0x82, &hdmv), (StreamKind::Audio, Codec::Dts));
+    assert_eq!(mapped(0x83, &hdmv), (StreamKind::Audio, Codec::TrueHd));
+    assert_eq!(mapped(0x85, &hdmv), (StreamKind::Audio, Codec::Dts));
+    assert_eq!(mapped(0x86, &hdmv), (StreamKind::Audio, Codec::Dts));
+    assert_eq!(mapped(0x90, &hdmv), (StreamKind::Subtitle, Codec::Pgs));
+    assert_eq!(
+        stream_map(0x90, &[], Some(*b"HDMV")).unwrap(),
+        (StreamKind::Subtitle, Codec::Pgs)
+    );
+}
+
+#[test]
+fn a_second_pmt_entry_for_the_same_pid_remaps_the_codec() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(
+            0,
+            &[
+                (0x04, AUDIO_PID, vec![0x0a, 3, b'e', b'n', b'g']),
+                (0x06, AUDIO_PID, vec![0x6a, 1, 0]),
+            ],
+        ),
+    );
+    let frame = ac3_frame();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&frame);
+    payload.extend_from_slice(&frame);
+    payload.extend_from_slice(&frame);
+    b.pes_packet(AUDIO_PID, 0xbd, &payload, Some(90_000), None, true);
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.streams().len(), 1);
+    assert_eq!(d.streams()[0].codec, Codec::Ac3);
+    assert_eq!(d.streams()[0].language.as_deref(), Some("eng"));
+    let mut packets = Vec::new();
+    while let Some(packet) = d.read_packet().unwrap() {
+        packets.push(packet);
+    }
+    assert_eq!(packets.len(), 3);
+    for (i, packet) in packets.iter().enumerate() {
+        assert_eq!(packet.data.len(), 1792);
+        assert_eq!(packet.pts, Some(90_000 + i as i64 * 2880));
+    }
+}
+
+#[test]
+fn dvb_subtitle_pes_prefix_is_removed_and_segments_are_concatenated() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(
+            0,
+            &[(
+                0x06,
+                AUDIO_PID,
+                vec![0x59, 8, b'p', b'o', b'r', 0x10, 0, 1, 0, 0],
+            )],
+        ),
+    );
+    let payload = [
+        0x20, 0x00, 0x0f, 0x10, 0x00, 0x01, 0x00, 0x02, 0x0f, 0x20, 0x0f, 0x80, 0x00, 0x01, 0x00,
+        0x00, 0xff,
+    ];
+    b.pes_packet(AUDIO_PID, 0xbd, &payload, Some(90_000), None, true);
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.streams()[0].codec, Codec::DvbSub);
+    let packet = d.read_packet().unwrap().expect("subtitle packet");
+    assert_eq!(packet.data, payload[2..16]);
+}
