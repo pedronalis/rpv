@@ -19,13 +19,22 @@
 //! The CELT stage is implemented in [`celt`]: coarse and fine energy, bit allocation with
 //! boost, trim, skip, intensity and dual stereo, PVQ with spreading and folding, transients and
 //! short blocks, anti-collapse, the inverse MDCT with overlap, the comb post-filter, de-emphasis
-//! and the `OpusHead` gain. SILK and the hybrid mode that adds it are not implemented yet; a
-//! packet that needs them returns [`Error::Unsupported`].
+//! and the `OpusHead` gain.
+//!
+//! The SILK stage is implemented in [`silk`]: narrow, medium and wide band, LBRR, stereo
+//! prediction with mid-only frames, NLSF prediction and stabilization, pitch and LTP, LPC and
+//! gains, shell-coded excitation, and the resampler that brings 8/12/16 kHz to the 48 kHz API
+//! rate. Hybrid packets run SILK up to 8 kHz and add CELT from band 17, and the transition
+//! redundancy frames of both directions are applied with the reference cross-fade.
 //!
 //! [`Decoder::plan_packet`] keeps reporting the exact frames a decoder would emit without
-//! running synthesis, and [`AudioDecoder::send`] now decodes CELT packets for real. The pure
-//! CELT conformance vectors stay within one 16-bit step of the reference output, and the decoder
-//! is checked against FFmpeg's native Opus decoder on real music files.
+//! running synthesis, and [`AudioDecoder::send`] decodes every mode for real. The twelve
+//! official conformance vectors pass the RFC 8251 `opus_compare` metric, and the decoder is
+//! checked against FFmpeg's native Opus decoder on real and synthetic files.
+//!
+//! A lost packet is not concealed: `rpv-core` only delivers packets the demuxer received, and a
+//! frame with no payload (DTX) is rendered as silence, which matches the reference decoder when
+//! there is no previous frame to extrapolate from.
 
 #![forbid(unsafe_code)]
 
@@ -33,15 +42,18 @@ pub mod celt;
 pub mod head;
 pub mod packet;
 pub mod range;
+pub mod silk;
 
 use head::{SAMPLE_RATE, SILENCE};
 use packet::{check_streams, parse_streams};
+use range::RangeDecoder;
 use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
 pub use celt::CeltDecoder;
 pub use head::{MAGIC, OpusHead, VORBIS_ORDER};
 pub use packet::{Bandwidth, MAX_FRAME_BYTES, MAX_FRAMES, Mode, Parsed, Toc};
+pub use silk::SilkDecoder;
 
 /// One output frame a decoder would emit, with no synthesis applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +77,9 @@ struct Plan {
 pub struct Decoder {
     head: OpusHead,
     celt: Vec<CeltDecoder>,
+    silk: Vec<SilkDecoder>,
+    prev_mode: Option<Mode>,
+    prev_redundancy: bool,
     time_base: Rational,
     /// Pre-skip samples not discarded yet.
     pre_skip_left: u32,
@@ -107,14 +122,20 @@ impl Decoder {
             }
         }
         let mut celt = Vec::with_capacity(usize::from(head.stream_count));
+        let mut silk = Vec::with_capacity(usize::from(head.stream_count));
         for stream in 0..head.stream_count {
-            celt.push(CeltDecoder::new(usize::from(head.stream_channels(stream))));
+            let channels = usize::from(head.stream_channels(stream));
+            celt.push(CeltDecoder::new(channels));
+            silk.push(SilkDecoder::new(channels));
         }
         Ok(Self {
             pre_skip_left: head.pre_skip,
             gain: head.gain(),
             head,
             celt,
+            silk,
+            prev_mode: None,
+            prev_redundancy: false,
             time_base,
             next_pts: None,
             next_discard: None,
@@ -247,6 +268,171 @@ impl Decoder {
         for decoder in &mut self.celt {
             decoder.reset();
         }
+        for decoder in &mut self.silk {
+            decoder.reset();
+        }
+        self.prev_mode = None;
+        self.prev_redundancy = false;
+    }
+
+    /// Decodes one frame of one decoded stream, including its SILK part, the CELT
+    /// part and the transition redundancy that either follows or precedes it.
+    fn decode_stream_frame(&mut self, stream: usize, data: &[u8], toc: &Toc) -> Result<Vec<f32>> {
+        let channels = self.celt[stream].channels();
+        let frame_samples = toc.samples;
+        if data.len() <= 1 {
+            return Ok(vec![0.0; frame_samples * channels]);
+        }
+        let mut range = RangeDecoder::new(data);
+        let mut silk = Vec::new();
+        if toc.mode != Mode::Celt {
+            silk = self.silk[stream].decode(&mut range, frame_samples, toc)?;
+        }
+
+        let mut len = data.len();
+        let mut redundancy = false;
+        let mut celt_to_silk = false;
+        if toc.mode != Mode::Celt
+            && range.tell() as usize + 17 + 20 * usize::from(toc.mode == Mode::Hybrid) <= 8 * len
+        {
+            redundancy = if toc.mode == Mode::Hybrid {
+                range.decode_bit_logp(12)
+            } else {
+                true
+            };
+            if redundancy {
+                celt_to_silk = range.decode_bit_logp(1);
+                let redundant_bytes = if toc.mode == Mode::Hybrid {
+                    range.decode_uint(256) as usize + 2
+                } else {
+                    len - ((range.tell() as usize + 7) >> 3)
+                };
+                if redundant_bytes > len || len - redundant_bytes < (range.tell() as usize + 7) >> 3
+                {
+                    redundancy = false;
+                } else {
+                    len -= redundant_bytes;
+                    range.set_storage(len);
+                }
+            }
+        }
+        let redundant_bytes = data.len() - len;
+        let bandwidth = match toc.bandwidth {
+            Bandwidth::Narrow => Bandwidth::Narrow,
+            Bandwidth::Medium | Bandwidth::Wide => Bandwidth::Wide,
+            Bandwidth::SuperWide => Bandwidth::SuperWide,
+            Bandwidth::Full => Bandwidth::Full,
+        };
+        let redundant_toc = Toc {
+            config: 0,
+            stereo: toc.stereo,
+            code: 0,
+            mode: Mode::Celt,
+            bandwidth,
+            samples: 240,
+        };
+
+        let mut redundant_audio = None;
+        if redundancy && celt_to_silk {
+            redundant_audio = Some(
+                self.celt[stream]
+                    .decode_frame(&data[len..len + redundant_bytes], &redundant_toc)?,
+            );
+        }
+
+        let mut output;
+        if toc.mode == Mode::Silk {
+            output = silk;
+            if output.len() < frame_samples * channels {
+                output.resize(frame_samples * channels, 0.0);
+            }
+        } else {
+            let start = if toc.mode == Mode::Hybrid { 17 } else { 0 };
+            if self.prev_mode.is_some() && self.prev_mode != Some(toc.mode) && !self.prev_redundancy
+            {
+                self.celt[stream].reset();
+            }
+            output = self.celt[stream].decode_frame_with_range(&mut range, toc, start)?;
+            if toc.mode == Mode::Hybrid {
+                for (sample, low) in output.iter_mut().zip(&silk) {
+                    *sample += *low;
+                }
+            }
+        }
+
+        if redundancy && !celt_to_silk {
+            self.celt[stream].reset();
+            redundant_audio = Some(
+                self.celt[stream]
+                    .decode_frame(&data[len..len + redundant_bytes], &redundant_toc)?,
+            );
+        }
+
+        if let Some(redundant) = redundant_audio {
+            let window = celt_window();
+            let fade = 120 * channels;
+            if celt_to_silk
+                && (self.prev_mode != Some(Mode::Silk) || self.prev_redundancy)
+                && output.len() >= 2 * fade
+            {
+                output[..fade].copy_from_slice(&redundant[..fade]);
+                smooth_fade_from_first(
+                    &redundant[fade..2 * fade],
+                    &mut output[fade..2 * fade],
+                    channels,
+                    &window,
+                );
+            } else if output.len() >= fade && redundant.len() >= 2 * fade {
+                let start = output.len() - fade;
+                smooth_fade_to_second(
+                    &redundant[fade..2 * fade],
+                    &mut output[start..],
+                    channels,
+                    &window,
+                );
+            }
+        }
+
+        self.prev_mode = Some(toc.mode);
+        self.prev_redundancy = redundancy && !celt_to_silk;
+        Ok(output)
+    }
+}
+
+fn celt_window() -> [f32; 120] {
+    let mut window = [0.0f32; 120];
+    for (index, value) in window.iter_mut().enumerate() {
+        let phase = 0.5 * std::f32::consts::PI * (index as f32 + 0.5) / 120.0;
+        let shaped = 0.5 * std::f32::consts::PI * phase.sin() * phase.sin();
+        *value = shaped.sin();
+    }
+    window
+}
+
+/// `out = (1 - w) * first + w * out`, used when the redundant frame is the
+/// "second" signal and the decoded frame is written in place.
+fn smooth_fade_from_first(first: &[f32], output: &mut [f32], channels: usize, window: &[f32; 120]) {
+    for (frame, &window_value) in window.iter().enumerate() {
+        let weight = window_value * window_value;
+        for channel in 0..channels {
+            let index = frame * channels + channel;
+            let a = first[index];
+            let b = output[index];
+            output[index] = (1.0 - weight) * a + weight * b;
+        }
+    }
+}
+
+/// `out = (1 - w) * out + w * second`, the redundant frame as the "second" signal.
+fn smooth_fade_to_second(second: &[f32], output: &mut [f32], channels: usize, window: &[f32; 120]) {
+    for (frame, &window_value) in window.iter().enumerate() {
+        let weight = window_value * window_value;
+        for channel in 0..channels {
+            let index = frame * channels + channel;
+            let a = output[index];
+            let b = second[index];
+            output[index] = (1.0 - weight) * a + weight * b;
+        }
     }
 }
 
@@ -258,11 +444,6 @@ impl AudioDecoder for Decoder {
         let frame_samples = parsed[0].toc.samples;
         let total = frames * frame_samples;
         for stream in &parsed {
-            if stream.toc.mode != Mode::Celt {
-                return Err(Error::Unsupported(
-                    "Opus SILK and hybrid modes are not implemented yet".into(),
-                ));
-            }
             if stream.frames.len() * stream.toc.samples != total {
                 return Err(Error::Invalid(
                     "Opus streams in one packet last different durations".into(),
@@ -277,13 +458,16 @@ impl AudioDecoder for Decoder {
         let plan = self.plan_details(&packet.data, packet.pts, packet.duration)?;
         let output_channels = usize::from(self.head.channels);
         let mut audio = Vec::with_capacity(total * output_channels);
-        let mut decoded = Vec::with_capacity(self.celt.len());
+        let stream_count = self.celt.len();
+        let mut decoded = Vec::with_capacity(stream_count);
         for frame in 0..frames {
             decoded.clear();
-            for (stream, decoder) in self.celt.iter_mut().enumerate() {
-                decoded.push(
-                    decoder.decode_frame(parsed[stream].frames[frame].data, &parsed[stream].toc)?,
-                );
+            for (stream, parsed_stream) in parsed.iter().enumerate() {
+                decoded.push(self.decode_stream_frame(
+                    stream,
+                    parsed_stream.frames[frame].data,
+                    &parsed_stream.toc,
+                )?);
             }
             for sample in 0..frame_samples {
                 for position in 0..output_channels {

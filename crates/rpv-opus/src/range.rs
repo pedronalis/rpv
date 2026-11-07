@@ -34,6 +34,9 @@ pub struct RangeDecoder<'a> {
     nbits_total: u32,
     end_window: u32,
     end_bits: u32,
+    /// Bytes of the frame that belong to the range coder. It shrinks when a redundant
+    /// frame is carved from the tail of the packet.
+    storage: usize,
     error: bool,
 }
 
@@ -50,6 +53,7 @@ impl<'a> RangeDecoder<'a> {
             nbits_total: 32 + 1 - ((32 - CODE_EXTRA) / SYM_BITS) * SYM_BITS,
             end_window: 0,
             end_bits: 0,
+            storage: data.len(),
             error: false,
         };
         decoder.rem = decoder.read_byte();
@@ -59,18 +63,20 @@ impl<'a> RangeDecoder<'a> {
     }
 
     fn read_byte(&mut self) -> u32 {
-        let byte = self.data.get(self.offs).copied().unwrap_or(0);
-        if self.offs < self.data.len() {
+        if self.offs < self.storage {
+            let byte = self.data[self.offs];
             self.offs += 1;
+            u32::from(byte)
+        } else {
+            0
         }
-        u32::from(byte)
     }
 
     fn read_byte_from_end(&mut self) -> u32 {
-        let available = self.data.len().saturating_sub(self.end_offs);
+        let available = self.storage.saturating_sub(self.end_offs);
         let byte = if available > 0 {
             self.end_offs += 1;
-            self.data[self.data.len() - self.end_offs]
+            self.data[self.storage - self.end_offs]
         } else {
             0
         };
@@ -228,7 +234,13 @@ impl<'a> RangeDecoder<'a> {
 
     /// Size of the input in bytes, which bounds the bit budget of the frame.
     pub fn storage(&self) -> u32 {
-        self.data.len() as u32
+        self.storage as u32
+    }
+
+    /// Shrinks the bytes the range coder may consume, as when the tail of the packet
+    /// holds a redundant frame that is decoded separately.
+    pub fn set_storage(&mut self, bytes: usize) {
+        self.storage = bytes.min(self.data.len());
     }
 
     pub fn tell_frac(&self) -> u32 {

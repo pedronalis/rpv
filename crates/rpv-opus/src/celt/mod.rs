@@ -117,6 +117,20 @@ impl CeltDecoder {
 
     /// Decodes one CELT frame and returns `samples * channels` interleaved floats.
     pub fn decode_frame(&mut self, data: &[u8], toc: &Toc) -> Result<Vec<f32>> {
+        let mut decoder = RangeDecoder::new(data);
+        self.decode_frame_with_range(&mut decoder, toc, 0)
+    }
+
+    /// Decodes one CELT frame continuing the range decoder of the caller.
+    ///
+    /// In hybrid mode SILK consumes the first part of the frame and CELT starts at band 17
+    /// with the same coder state; `start` selects that first coded band.
+    pub fn decode_frame_with_range(
+        &mut self,
+        decoder: &mut RangeDecoder,
+        toc: &Toc,
+        start: usize,
+    ) -> Result<Vec<f32>> {
         if !(120..=960).contains(&toc.samples) || !toc.samples.is_multiple_of(120) {
             return Err(Error::Invalid("invalid CELT frame size".into()));
         }
@@ -133,13 +147,14 @@ impl CeltDecoder {
         let stream_channels = if toc.stereo { 2 } else { 1 };
         let output_channels = self.channels;
         let frame_size = toc.samples;
+        self.start = start;
         self.end = match toc.bandwidth {
             Bandwidth::Narrow => 13,
             Bandwidth::Wide => 17,
             Bandwidth::SuperWide => 19,
             _ => 21,
         };
-        if data.len() <= 1 {
+        if decoder.storage() <= 1 {
             // A DTX packet carries no frame data. Emitting silence keeps the timeline and the
             // overlap memory intact without pretending to reconstruct a lost packet.
             return Ok(vec![0.0; frame_size * output_channels]);
@@ -148,8 +163,7 @@ impl CeltDecoder {
             let memory = &mut self.decode_mem[channel];
             memory.copy_within(frame_size.., 0);
         }
-        let mut decoder = RangeDecoder::new(data);
-        let total_bits = (data.len() as i32) * 8;
+        let total_bits = (decoder.storage() as i32) * 8;
         let mut tell = decoder.tell() as i32;
         let silence = if tell >= total_bits {
             true
@@ -195,7 +209,7 @@ impl CeltDecoder {
             }
         }
         energy::unquant_coarse(
-            &mut decoder,
+            decoder,
             &mut self.old_band_e,
             self.start,
             self.end,
@@ -204,14 +218,7 @@ impl CeltDecoder {
             lm,
         );
         let mut tf_res = vec![0i32; NB_EBANDS];
-        tf_decode(
-            &mut decoder,
-            self.start,
-            self.end,
-            transient,
-            lm,
-            &mut tf_res,
-        );
+        tf_decode(decoder, self.start, self.end, transient, lm, &mut tf_res);
         tell = decoder.tell() as i32;
         let spread = if tell + 4 <= total_bits {
             decoder.decode_icdf(&SPREAD_ICDF, 5) as i32
@@ -259,7 +266,7 @@ impl CeltDecoder {
         };
         bits -= anti_rsv;
         let allocation = allocation::compute(
-            &mut decoder,
+            decoder,
             self.start,
             self.end,
             &offsets,
@@ -270,7 +277,7 @@ impl CeltDecoder {
             lm,
         );
         energy::unquant_fine(
-            &mut decoder,
+            decoder,
             &mut self.old_band_e,
             &allocation.fine_quant,
             self.start,
@@ -285,7 +292,7 @@ impl CeltDecoder {
             None
         };
         bands::quant_all_bands(
-            &mut decoder,
+            decoder,
             self.start,
             self.end,
             &mut x,
@@ -310,7 +317,7 @@ impl CeltDecoder {
         };
         let bits_left = total_bits - decoder.tell() as i32;
         energy::unquant_final(
-            &mut decoder,
+            decoder,
             &mut self.old_band_e,
             &allocation.fine_quant,
             &allocation.fine_priority,

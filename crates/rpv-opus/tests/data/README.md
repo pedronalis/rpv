@@ -12,3 +12,9 @@
 - `tones51.opus` — 5.1 Opus tone with a different frequency per input channel
   (300/400/500/600/700/800 Hz). Decoding it with FFmpeg returns those frequencies in the native
   FL,FR,FC,LFE,BL,BR order, which pins the channel reordering checked by `tests/channels.rs`.
+
+- `silk.opus` — 2 s of synthetic speech-like noise encoded at 12 kbit/s with
+  `-application voip` (101 SILK frames, narrow band). `tests/silk_ffmpeg.rs` checks it against
+  FFmpeg's native decoder and against libopus through `-c:a libopus`.
+- `hybrid.opus` — the same signal at 32 kbit/s (101 hybrid frames: SILK below 8 kHz plus
+  CELT). Together with `silk.opus` it pins the SILK, hybrid and SILK/CELT transition paths.
