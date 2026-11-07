@@ -1809,6 +1809,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vp8"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-vp9"
 version = "0.1.0"
 dependencies = [
