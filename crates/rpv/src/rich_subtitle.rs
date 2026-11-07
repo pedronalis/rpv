@@ -115,11 +115,17 @@ impl SubtitleWorker {
             self.frames.clear();
             self.scene = Some(scene.clone());
         }
-        let _ = self.jobs.as_ref()?.try_send(Job {
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
             scene,
             time,
             step: step.clamp(1, 50),
-        });
+        }) {
+            // A failed raster worker must neither show stale images nor keep
+            // audio in preroll waiting forever for a subtitle snapshot.
+            self.current = None;
+            self.frames.clear();
+            return Some(Frame::default());
+        }
         while let Ok(ready) = self.ready.try_recv() {
             if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
                 self.frames.insert(ready.time, ready);
@@ -158,6 +164,23 @@ pub fn video_rect(screen: [u32; 2], video: [u32; 2]) -> [i32; 4] {
     [(screen[0] as i32 - w) / 2, (screen[1] as i32 - h) / 2, w, h]
 }
 fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: u32, who: u32, priority: i32) -> i32;
+        }
+        // Linux niceness is per-thread. Do this before first use of assrender:
+        // its lazy raster pool (and scoped blur threads) inherits this niceness.
+        // PRIO_PROCESS=0, who=0 addresses only the calling thread, never the player.
+        // SAFETY: setpriority takes scalar arguments and retains no memory.
+        if unsafe { setpriority(0, 0, 19) } != 0 {
+            eprintln!(
+                "rpv: subtitles disabled; could not lower raster priority: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+    }
     let Ok(mut job) = input.recv() else { return };
     let mut renderer: Option<rpv_assrender::Renderer> = None;
     let mut config = None;

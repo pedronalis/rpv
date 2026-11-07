@@ -69,38 +69,169 @@ struct RunPlan {
     masks: Option<RunMasks>,
 }
 
-/// Applies `f` to every item on up to four scoped threads, preserving order.
-fn parallel_map<T, R>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed pool of raster workers, created on first use. Scoped threads cost about 0.1 ms per
+/// call, which is a large fraction of a small subtitle frame; reusing workers removes that.
+struct PoolState {
+    queue: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    ready: std::sync::Condvar,
+}
+
+struct ThreadPool {
+    state: std::sync::Arc<PoolState>,
+    workers: usize,
+}
+
+impl ThreadPool {
+    fn new(workers: usize) -> ThreadPool {
+        Self::new_with_spawner(workers, |job| {
+            std::thread::Builder::new()
+                .name("rpv-raster".into())
+                .spawn(job)
+                .map(|_| ())
+        })
+    }
+
+    fn new_with_spawner(
+        workers: usize,
+        mut spawn: impl FnMut(Job) -> std::io::Result<()>,
+    ) -> ThreadPool {
+        let state = std::sync::Arc::new(PoolState {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let mut started = 0;
+        for _ in 0..workers {
+            let state = std::sync::Arc::clone(&state);
+            if spawn(Box::new(move || {
+                loop {
+                    let job = {
+                        let mut queue = state.queue.lock().unwrap();
+                        while queue.is_empty() {
+                            queue = state.ready.wait(queue).unwrap();
+                        }
+                        queue.pop_front().unwrap()
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            }))
+            .is_err()
+            {
+                // Keep successful workers in this one global pool. Retrying a
+                // panicked initializer would leak them and exceed the budget.
+                break;
+            }
+            started += 1;
+        }
+        ThreadPool {
+            state,
+            workers: started,
+        }
+    }
+
+    fn submit(&self, job: Job) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
+        self.state.queue.lock().unwrap().push_back(job);
+        self.state.ready.notify_one();
+    }
+}
+
+fn pool() -> &'static ThreadPool {
+    static POOL: std::sync::OnceLock<ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(8);
+        ThreadPool::new(workers)
+    })
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn partial_spawn_failure_keeps_a_working_bounded_pool() {
+        let mut attempts = 0;
+        let pool = ThreadPool::new_with_spawner(8, |job| {
+            attempts += 1;
+            if attempts == 3 {
+                Err(std::io::Error::from_raw_os_error(11))
+            } else {
+                std::thread::Builder::new().spawn(job).map(|_| ())
+            }
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(pool.workers, 2);
+        let (tx, rx) = mpsc::channel();
+        for value in 0..4 {
+            let tx = tx.clone();
+            pool.submit(Box::new(move || {
+                tx.send(value).unwrap();
+            }));
+        }
+        let mut values: Vec<_> = (0..4)
+            .map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn no_workers_executes_jobs_inline_instead_of_waiting_forever() {
+        let pool = ThreadPool::new_with_spawner(8, |_| Err(std::io::Error::from_raw_os_error(11)));
+        assert_eq!(pool.workers, 0);
+        let (tx, rx) = mpsc::channel();
+        pool.submit(Box::new(move || {
+            tx.send(42).unwrap();
+        }));
+        assert_eq!(rx.try_recv().unwrap(), 42);
+    }
+}
+
+/// Applies `f` to every item on the shared pool, preserving index order in the result.
+fn parallel_run<T, R>(items: Vec<T>, f: impl Fn(T) -> R + Send + Sync + 'static) -> Vec<R>
 where
-    T: Send,
-    R: Send,
+    T: Send + 'static,
+    R: Send + 'static,
 {
-    // Eight workers keep big sign frames fast without saturating an interactive machine; libass
-    // itself is single-threaded, so this is headroom, not a requirement.
-    let threads = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .min(8)
-        .min(items.len());
-    if threads <= 1 {
+    let count = items.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
         return items.into_iter().map(f).collect();
     }
-    let chunk_size = items.len().div_ceil(threads);
-    let mut iter = items.into_iter();
-    let chunks: Vec<Vec<T>> = (0..threads)
-        .map(|_| iter.by_ref().take(chunk_size).collect())
-        .collect();
-    let f = &f;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| scope.spawn(move || chunk.into_iter().map(f).collect::<Vec<R>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("raster worker"))
-            .collect()
-    })
+    let f = std::sync::Arc::new(f);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for (index, item) in items.into_iter().enumerate() {
+        let sender = sender.clone();
+        let f = std::sync::Arc::clone(&f);
+        pool().submit(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
+            let _ = sender.send((index, result));
+        }));
+    }
+    drop(sender);
+    let mut slots: Vec<Option<std::thread::Result<R>>> = (0..count).map(|_| None).collect();
+    for (index, result) in receiver {
+        slots[index] = Some(result);
+    }
+    let mut out = Vec::with_capacity(count);
+    for slot in slots {
+        match slot.expect("raster worker result") {
+            Ok(value) => out.push(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    out
 }
 
 /// CPU subtitle renderer: layout plus rasterization.
@@ -190,6 +321,10 @@ impl Renderer {
                 }
                 let first = &event.glyphs[start];
                 let flags = run_flags(first);
+                // Blurred bitmaps are smooth, so a sub-1 px translation can resample the cached
+                // run instead of rasterizing and re-blurring it. Dropping the subpixel phase from
+                // the key is what lets neighbouring frames of a moving sign share one bitmap.
+                let smooth = first.blur >= 4.0;
                 let key = RunKey {
                     glyphs: event.glyphs[start..end]
                         .iter()
@@ -200,8 +335,8 @@ impl Renderer {
                     shadow_y: first.shadow.1.to_bits(),
                     blur: first.blur.to_bits(),
                     bevel: first.bevel,
-                    phase_x: subpixel_phase(first.x),
-                    phase_y: subpixel_phase(first.y),
+                    phase_x: if smooth { 0 } else { subpixel_phase(first.x) },
+                    phase_y: if smooth { 0 } else { subpixel_phase(first.y) },
                 };
                 let masks = self.run_cache.get(&key).map(|cached| {
                     shift_run_masks(
@@ -253,12 +388,14 @@ impl Renderer {
                     }
                 }
             }
-            let jobs: Vec<(GlyphKey, &GlyphLayout, PreparedGlyph)> = prepared
+            let jobs: Vec<(GlyphKey, GlyphLayout, PreparedGlyph)> = prepared
                 .into_iter()
-                .map(|(key, (event, index, value))| (key, &events[event].glyphs[index], value))
+                .map(|(key, (event, index, value))| {
+                    (key, events[event].glyphs[index].clone(), value)
+                })
                 .collect();
-            let rasterized = parallel_map(jobs, |(key, glyph, prepared)| {
-                (key, rasterize_glyph(glyph, scales, &prepared))
+            let rasterized = parallel_run(jobs, move |(key, glyph, prepared)| {
+                (key, rasterize_glyph(&glyph, scales, &prepared))
             });
             // Keep the new pieces locally as well: a cache flush in the insertion loop below
             // must not make the runs we are about to compose lose their glyph bitmaps.
@@ -290,7 +427,7 @@ impl Renderer {
                 pieces.insert(key, empty);
             }
 
-            let builds: Vec<(usize, &GlyphLayout, Vec<RawMasks>, u8)> = misses
+            let builds: Vec<(usize, GlyphLayout, Vec<RawMasks>, u8)> = misses
                 .iter()
                 .map(|&run_index| {
                     let run = &runs[run_index];
@@ -309,13 +446,13 @@ impl Renderer {
                                 })
                         })
                         .collect();
-                    (run_index, &glyphs[0], raw, run.flags)
+                    (run_index, glyphs[0].clone(), raw, run.flags)
                 })
                 .collect();
-            let built = parallel_map(builds, |(run_index, first, raw, flags)| {
+            let built = parallel_run(builds, move |(run_index, first, raw, flags)| {
                 // The run pool uses two workers, so each blur may use two more threads.
                 crate::raster::set_blur_threads(3);
-                (run_index, build_run_masks(first, &raw, scales, flags))
+                (run_index, build_run_masks(&first, &raw, scales, flags))
             });
             for (run_index, masks) in built {
                 let bytes =
@@ -510,16 +647,24 @@ struct GlyphKey {
     drawing_scale: u32,
 }
 
+/// Quantizes a position to 1/64 px, the precision both the rasterizer and libass use. Keying on
+/// the quantized value keeps a translating glyph's key stable: `(x + dx) - (origin + dx)` is not
+/// always bit-identical to `x - origin` in floating point, and the raw bit pattern made moving
+/// signs miss their cache every frame.
+fn position_key(value: f64) -> u64 {
+    (value * 64.0).round().clamp(-1.0e12, 1.0e12) as i64 as u64
+}
+
 impl GlyphKey {
     /// Key of a glyph at a position relative to its run origin. Absolute translation then does
     /// not invalidate the combined run bitmap.
     fn relative(glyph: &GlyphLayout, origin_x: f64, origin_y: f64) -> Self {
         let mut key = GlyphKey::new(glyph);
-        key.x = (glyph.x - origin_x).to_bits();
-        key.y = (glyph.y - origin_y).to_bits();
+        key.x = position_key(glyph.x - origin_x);
+        key.y = position_key(glyph.y - origin_y);
         // The rotation origin moves with the event too; keep it relative for the same reason.
-        key.center_x = (glyph.center_x - origin_x).to_bits();
-        key.center_y = (glyph.center_y - origin_y).to_bits();
+        key.center_x = position_key(glyph.center_x - origin_x);
+        key.center_y = position_key(glyph.center_y - origin_y);
         key
     }
 
@@ -528,10 +673,10 @@ impl GlyphKey {
             font: glyph.font.order,
             glyph: glyph.glyph_id,
             size: glyph.size.to_bits(),
-            x: glyph.x.to_bits(),
-            y: glyph.y.to_bits(),
-            center_x: glyph.center_x.to_bits(),
-            center_y: glyph.center_y.to_bits(),
+            x: position_key(glyph.x),
+            y: position_key(glyph.y),
+            center_x: position_key(glyph.center_x),
+            center_y: position_key(glyph.center_y),
             scale_x: glyph.scale_x.to_bits(),
             scale_y: glyph.scale_y.to_bits(),
             rotate_x: glyph.rotate_x.to_bits(),
@@ -1158,15 +1303,18 @@ impl ClipFilter {
 }
 
 fn zero_rect(mask: &mut Mask, rect: Rect) {
-    let mut data = mask.data.to_vec();
     let x0 = mask.x.max(rect.x);
     let y0 = mask.y.max(rect.y);
     let x1 = mask.right().min(rect.right());
     let y1 = mask.bottom().min(rect.bottom());
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = mask.stride as usize;
+    let mut data = mask.data.to_vec();
     for y in y0..y1 {
-        for x in x0..x1 {
-            data[(y - mask.y) as usize * mask.stride as usize + (x - mask.x) as usize] = 0;
-        }
+        let row = (y - mask.y) as usize * stride + (x0 - mask.x) as usize;
+        data[row..row + (x1 - x0) as usize].fill(0);
     }
     mask.data = Arc::from(data);
 }

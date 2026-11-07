@@ -72,6 +72,7 @@ impl Mask {
         }
     }
 
+    #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> u8 {
         if x < self.x || y < self.y || x >= self.right() || y >= self.bottom() {
             return 0;
@@ -128,16 +129,36 @@ impl Mask {
             return;
         }
         let mut data = self.data.to_vec();
-        for row in 0..self.h as usize {
-            for col in 0..self.w as usize {
-                let x = self.x + col as i32;
-                let y = self.y + row as i32;
-                let coverage = u32::from(clip.pixel(x, y));
+        let stride = self.stride as usize;
+        let w = self.w as i32;
+        let x0 = self.x.max(clip.x);
+        let y0 = self.y.max(clip.y);
+        let x1 = self.right().min(clip.right());
+        let y1 = self.bottom().min(clip.bottom());
+        // Everything outside the clip's bounding box is outside the clip itself, so clear the
+        // full rows above and below and the leftover columns on both sides of the intersection.
+        let clip_stride = clip.stride as usize;
+        for y in self.y..self.bottom() {
+            let row = (y - self.y) as usize * stride;
+            if y < y0 || y >= y1 {
+                data[row..row + self.w as usize].fill(0);
+                continue;
+            }
+            let left = (x0 - self.x).clamp(0, w) as usize;
+            let right = (x1 - self.x).clamp(0, w) as usize;
+            data[row..row + left].fill(0);
+            data[row + right..row + self.w as usize].fill(0);
+            if right <= left {
+                continue;
+            }
+            let clip_row = (y - clip.y) as usize * clip_stride;
+            for x in x0..x1 {
+                let coverage = u32::from(clip.data[clip_row + (x - clip.x) as usize]);
+                let index = row + (x - self.x) as usize;
                 if coverage == 0 {
-                    data[row * self.stride as usize + col] = 0;
+                    data[index] = 0;
                 } else if coverage != 255 {
-                    let value = u32::from(data[row * self.stride as usize + col]);
-                    data[row * self.stride as usize + col] = ((value * coverage + 127) / 255) as u8;
+                    data[index] = ((u32::from(data[index]) * coverage + 127) / 255) as u8;
                 }
             }
         }
@@ -146,21 +167,29 @@ impl Mask {
 
     /// Multiplies by the inverse of a clip: pixels inside the clip are cleared.
     pub fn apply_inverse_clip(&mut self, clip: &Mask) {
-        if self.is_empty() {
+        if self.is_empty() || clip.is_empty() {
+            return;
+        }
+        let x0 = self.x.max(clip.x);
+        let y0 = self.y.max(clip.y);
+        let x1 = self.right().min(clip.right());
+        let y1 = self.bottom().min(clip.bottom());
+        if x1 <= x0 || y1 <= y0 {
             return;
         }
         let mut data = self.data.to_vec();
-        for row in 0..self.h as usize {
-            for col in 0..self.w as usize {
-                let x = self.x + col as i32;
-                let y = self.y + row as i32;
-                let coverage = u32::from(clip.pixel(x, y));
+        let stride = self.stride as usize;
+        let clip_stride = clip.stride as usize;
+        for y in y0..y1 {
+            let row = (y - self.y) as usize * stride;
+            let clip_row = (y - clip.y) as usize * clip_stride;
+            for x in x0..x1 {
+                let coverage = u32::from(clip.data[clip_row + (x - clip.x) as usize]);
+                let index = row + (x - self.x) as usize;
                 if coverage == 255 {
-                    data[row * self.stride as usize + col] = 0;
+                    data[index] = 0;
                 } else if coverage != 0 {
-                    let value = u32::from(data[row * self.stride as usize + col]);
-                    data[row * self.stride as usize + col] =
-                        ((value * (255 - coverage) + 127) / 255) as u8;
+                    data[index] = ((u32::from(data[index]) * (255 - coverage) + 127) / 255) as u8;
                 }
             }
         }
@@ -172,34 +201,26 @@ impl Mask {
         if self.is_empty() || other.is_empty() {
             return;
         }
-        let mut data = self.data.to_vec();
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
         let x1 = self.right().min(other.right());
         let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mut data = self.data.to_vec();
+        let stride = self.stride as usize;
+        let other_stride = other.stride as usize;
         for y in y0..y1 {
-            for x in x0..x1 {
-                let index = (y - self.y) as usize * self.stride as usize + (x - self.x) as usize;
-                let fill = other.pixel(x, y);
-                data[index] = if data[index] > fill {
-                    data[index] - fill / 2
-                } else {
-                    0
-                };
+            let row = (y - self.y) as usize * stride + (x0 - self.x) as usize;
+            let other_row = (y - other.y) as usize * other_stride + (x0 - other.x) as usize;
+            let source = &other.data[other_row..other_row + (x1 - x0) as usize];
+            for (value, &fill) in data[row..row + (x1 - x0) as usize].iter_mut().zip(source) {
+                *value = if *value > fill { *value - fill / 2 } else { 0 };
             }
         }
         self.data = Arc::from(data);
     }
-}
-
-/// One non-horizontal polyline edge in bitmap coordinates.
-struct Edge {
-    /// X at `y_top`.
-    x: f64,
-    y_top: f64,
-    y_bottom: f64,
-    slope: f64,
-    winding: i32,
 }
 
 /// Rasterizes closed polylines with nonzero winding, adding `padding` pixels of margin.
@@ -246,221 +267,223 @@ pub fn rasterize_within(
         x1 = x1.min(bx1);
         y1 = y1.min(by1);
     }
-    let w = (x1 - x0).max(0) as u32;
-    let h = (y1 - y0).max(0) as u32;
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) > MAX_AREA {
+    let w = (x1 - x0).max(0) as usize;
+    let h = (y1 - y0).max(0) as usize;
+    if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
+        return Mask::empty();
+    }
+    if u64::try_from(w).unwrap_or(u64::MAX) * u64::try_from(h).unwrap_or(u64::MAX) > MAX_AREA {
         return Mask::empty();
     }
 
-    // Exact cell coverage. libass rasterizes with 1/64 px coordinates and integrates each
-    // trapezoid per pixel cell; this follows the same model without the 16-sub-row sampling
-    // that left visible coverage differences on karaoke and vector clips. Every edge is split
-    // at row boundaries and edge endpoints, so each span is linear over the integrated
-    // interval and the analytic area below is exact for that span.
-    let mut coverage = vec![0.0f32; w as usize * h as usize];
-    let mut edges: Vec<Edge> = Vec::new();
+    // Cell-coverage rasterizer with analytic area accumulation (no supersampling), following the
+    // classic FreeType model: every non-horizontal edge contributes a signed area to the pixel
+    // cell it crosses and a cover delta to the cells to its right. A per-row prefix sum over the
+    // cover deltas turns those pieces into exact nonzero-winding coverage. Unlike a per-scanline
+    // span sweep, the cost is proportional to the number of cells the outline actually crosses,
+    // so glyphs made of thousands of short flattened segments stay linear.
+    let stride = w + 1;
+    let mut area = vec![0.0f32; w * h];
+    let mut cover = vec![0.0f32; stride * h];
     for points in polylines {
         let count = points.len();
         if count < 3 {
             continue;
         }
-        for i in 0..count {
-            let a = points[i];
-            let b = points[(i + 1) % count];
-            if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        for index in 0..count {
+            let a = points[index];
+            let b = points[(index + 1) % count];
+            if !a.x.is_finite()
+                || !a.y.is_finite()
+                || !b.x.is_finite()
+                || !b.y.is_finite()
+                || a.y == b.y
+            {
                 continue;
             }
-            if a.y == b.y {
-                continue;
-            }
-            let (top, bottom, winding) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
             // libass stores outline points in 1/64 px fixed point before rasterizing.
-            let top_x = (top.x * 64.0).round() / 64.0;
-            let top_y = (top.y * 64.0).round() / 64.0;
-            let bottom_x = (bottom.x * 64.0).round() / 64.0;
-            let bottom_y = (bottom.y * 64.0).round() / 64.0;
-            if top_y == bottom_y {
+            let ax = ((a.x * 64.0).round() / 64.0) - f64::from(x0);
+            let ay = ((a.y * 64.0).round() / 64.0) - f64::from(y0);
+            let bx = ((b.x * 64.0).round() / 64.0) - f64::from(x0);
+            let by = ((b.y * 64.0).round() / 64.0) - f64::from(y0);
+            if ay == by {
                 continue;
             }
-            edges.push(Edge {
-                x: top_x - f64::from(x0),
-                y_top: top_y,
-                y_bottom: bottom_y,
-                slope: (bottom_x - top_x) / (bottom_y - top_y),
-                winding,
-            });
+            // Upward edges carry +1 so a clockwise contour integrates to positive coverage.
+            let direction = if ay > by { 1.0f32 } else { -1.0f32 };
+            let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = if ay < by {
+                (ax, ay, bx, by)
+            } else {
+                (bx, by, ax, ay)
+            };
+            // Clip in y to the bitmap and split into rows.
+            if top_y >= h as f64 || bottom_y <= 0.0 {
+                continue;
+            }
+            if top_y < 0.0 {
+                let t = (0.0 - top_y) / (bottom_y - top_y);
+                top_x += t * (bottom_x - top_x);
+                top_y = 0.0;
+            }
+            if bottom_y > h as f64 {
+                let t = (h as f64 - top_y) / (bottom_y - top_y);
+                bottom_x = top_x + t * (bottom_x - top_x);
+                bottom_y = h as f64;
+            }
+            if top_y >= bottom_y {
+                continue;
+            }
+            let slope = (bottom_x - top_x) / (bottom_y - top_y);
+            let mut y = top_y;
+            while y < bottom_y {
+                let row = (y.floor() as usize).min(h - 1);
+                let row_top = row as f64;
+                let next_y = (row_top + 1.0).min(bottom_y);
+                let ya = y - row_top;
+                let yb = next_y - row_top;
+                add_edge_segment(
+                    &mut area,
+                    &mut cover,
+                    w,
+                    row,
+                    top_x + (y - top_y) * slope,
+                    ya,
+                    top_x + (next_y - top_y) * slope,
+                    yb,
+                    direction,
+                );
+                y = next_y;
+            }
         }
     }
-    edges.sort_by(|a, b| a.y_top.total_cmp(&b.y_top));
-    let mut active: Vec<usize> = Vec::new();
-    let mut pending = 0usize;
-    let mut row_edges: Vec<RowEdge> = Vec::new();
-    let mut breakpoints: Vec<f64> = Vec::new();
-    let mut hits: Vec<(f64, usize, i32)> = Vec::new();
+
+    let mut data = vec![0u8; w * h];
     for row in 0..h {
-        let row_top = f64::from(y0) + f64::from(row);
-        let row_bottom = row_top + 1.0;
-        while pending < edges.len() && edges[pending].y_top < row_bottom {
-            active.push(pending);
-            pending += 1;
-        }
-        active.retain(|&index| edges[index].y_bottom > row_top);
-        row_edges.clear();
-        for &index in &active {
-            let edge = &edges[index];
-            let ta = edge.y_top.max(row_top);
-            let tb = edge.y_bottom.min(row_bottom);
-            if tb <= ta {
-                continue;
-            }
-            let xa = edge.x + (ta - edge.y_top) * edge.slope;
-            row_edges.push(RowEdge {
-                ta: ta - row_top,
-                tb: tb - row_top,
-                x_row: xa - edge.slope * (ta - row_top),
-                slope: edge.slope,
-                winding: edge.winding,
-            });
-        }
-        if row_edges.is_empty() {
-            continue;
-        }
-        breakpoints.clear();
-        breakpoints.push(0.0);
-        breakpoints.push(1.0);
-        for edge in &row_edges {
-            breakpoints.push(edge.ta.clamp(0.0, 1.0));
-            breakpoints.push(edge.tb.clamp(0.0, 1.0));
-        }
-        breakpoints.sort_by(|a, b| a.total_cmp(b));
-        breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1.0e-9);
-        for pair in breakpoints.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if b - a < 1.0e-9 {
-                continue;
-            }
-            let middle = (a + b) * 0.5;
-            hits.clear();
-            for (index, edge) in row_edges.iter().enumerate() {
-                if edge.ta <= middle && middle < edge.tb {
-                    hits.push((edge.x_row + edge.slope * middle, index, edge.winding));
-                }
-            }
-            if hits.len() < 2 {
-                continue;
-            }
-            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut winding = 0i32;
-            let mut left_edge: Option<usize> = None;
-            for &(_, index, delta) in &hits {
-                let previous = winding;
-                winding += delta;
-                if previous == 0 && winding != 0 {
-                    left_edge = Some(index);
-                } else if previous != 0 && winding == 0 {
-                    if let Some(left) = left_edge
-                        && left != index
-                    {
-                        let l = &row_edges[left];
-                        let r = &row_edges[index];
-                        let length = b - a;
-                        let lxa = l.x_row + l.slope * a;
-                        let lxb = l.x_row + l.slope * b;
-                        let rxa = r.x_row + r.slope * a;
-                        let rxb = r.x_row + r.slope * b;
-                        let left_min = lxa.min(lxb);
-                        let left_max = lxa.max(lxb);
-                        let right_min = rxa.min(rxb);
-                        let right_max = rxa.max(rxb);
-                        let first = left_min.floor().max(0.0) as usize;
-                        let last = (right_max.floor().max(0.0) as usize).min(w as usize - 1);
-                        // Columns that the span covers completely for the whole interval need no
-                        // edge integration: their area is exactly the interval length. Vector
-                        // clips are mostly interior, so this turns most of the work into a
-                        // vectorizable slice add.
-                        let full_first = left_max.ceil().max(0.0) as usize;
-                        let full_last = right_min.floor() - 1.0;
-                        let ldx = lxb - lxa;
-                        let rdx = rxb - rxa;
-                        let lfactor = -length / ldx;
-                        let rfactor = -length / rdx;
-                        let row_start = row as usize * w as usize;
-                        if full_last >= 0.0 && full_first < w as usize {
-                            let fill_first = full_first.max(first);
-                            let fill_last = (full_last as usize).min(last);
-                            if fill_first <= fill_last {
-                                let amount = length as f32;
-                                for value in
-                                    &mut coverage[row_start + fill_first..=row_start + fill_last]
-                                {
-                                    *value += amount;
-                                }
-                                for col in first..fill_first {
-                                    let area = edge_area(lxa, ldx, lfactor, length, col as i32)
-                                        - edge_area(rxa, rdx, rfactor, length, col as i32);
-                                    coverage[row_start + col] += area as f32;
-                                }
-                                for col in (fill_last + 1)..=last {
-                                    let area = edge_area(lxa, ldx, lfactor, length, col as i32)
-                                        - edge_area(rxa, rdx, rfactor, length, col as i32);
-                                    coverage[row_start + col] += area as f32;
-                                }
-                                continue;
-                            }
-                        }
-                        for col in first..=last {
-                            let area = edge_area(lxa, ldx, lfactor, length, col as i32)
-                                - edge_area(rxa, rdx, rfactor, length, col as i32);
-                            coverage[row_start + col] += area as f32;
-                        }
-                    }
-                    left_edge = None;
-                }
-            }
+        let cover_row = &cover[row * stride..row * stride + w];
+        let area_row = &area[row * w..row * w + w];
+        let data_row = &mut data[row * w..row * w + w];
+        let mut acc = 0.0f32;
+        for ((&value, &delta), out) in area_row.iter().zip(cover_row).zip(data_row) {
+            acc += delta;
+            *out = (((value + acc).abs().min(1.0)) * 255.0 + 0.5) as u8;
         }
     }
-
-    let data: Vec<u8> = coverage
-        .into_iter()
-        .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
-        .collect();
-    Mask::from_vec(x0, y0, w, h, data)
+    Mask::from_vec(x0, y0, w as u32, h as u32, data)
 }
 
-/// One edge clipped to a single pixel row, with x at the row's interval ends.
-struct RowEdge {
-    /// Vertical interval relative to the row top, in pixels.
-    ta: f64,
-    tb: f64,
-    /// X at the row top; use `x_row + slope * y` for any row-relative `y`.
-    x_row: f64,
-    slope: f64,
-    winding: i32,
-}
-
-/// Integral over a linear edge segment of `clamp(c + 1 - x(t), 0, 1)`.
+/// Accumulates one edge segment, already clipped to a single pixel row.
 ///
-/// A span between two edges covers pixel `c` by the difference of this integral for its right
-/// and left boundaries, which is the exact cell area without vertical supersampling. `dx` is
-/// `xb - xa` and `factor` is `-length / dx`, precomputed once per edge and interval so the
-/// per-column loop has no division.
-#[inline]
-fn edge_area(xa: f64, dx: f64, factor: f64, length: f64, c: i32) -> f64 {
-    let d0 = f64::from(c) + 1.0 - xa;
-    if dx.abs() < 1.0e-12 {
-        return length * d0.clamp(0.0, 1.0);
+/// `xa`/`ya` and `xb`/`yb` are the segment endpoints with `y` relative to the row top and `x`
+/// relative to the bitmap left. The segment is split at every column boundary it crosses, and
+/// each piece adds `direction * (1 - x_mean) * dy` to the cell area and `direction * dy` to the
+/// cover delta one cell to its right.
+#[allow(clippy::too_many_arguments)]
+fn add_edge_segment(
+    area: &mut [f32],
+    cover: &mut [f32],
+    w: usize,
+    row: usize,
+    xa: f64,
+    ya: f64,
+    xb: f64,
+    yb: f64,
+    direction: f32,
+) {
+    if yb <= ya {
+        return;
     }
-    let d1 = d0 - dx;
-    let antiderivative = |u: f64| {
-        if u <= 0.0 {
-            0.0
-        } else if u >= 1.0 {
-            u - 0.5
-        } else {
-            u * u * 0.5
+    let dy = (yb - ya) as f32;
+    let stride = w + 1;
+    let row_start = row * w;
+    let cover_start = row * stride;
+    let width = w as f64;
+    // A vertical edge belongs to the cell on its left when it sits exactly on a boundary, so a
+    // rectangle whose sides fall on integer pixels stays a plain full-coverage block.
+    if (xb - xa).abs() < 1.0e-12 {
+        if xa <= 0.0 {
+            area[row_start] += direction * dy;
+            cover[cover_start + 1] += direction * dy;
+            return;
         }
-    };
-    factor * (antiderivative(d1) - antiderivative(d0))
+        if xa >= width {
+            return;
+        }
+        let mut col = xa.floor() as usize;
+        if xa - xa.floor() < 1.0e-9 && col > 0 {
+            col -= 1;
+        }
+        let partial = (col as f64 + 1.0 - xa) as f32;
+        area[row_start + col] += direction * partial * dy;
+        cover[cover_start + col + 1] += direction * dy;
+        return;
+    }
+    let mut xa = xa;
+    let mut ya = ya;
+    let mut xb = xb;
+    let mut yb = yb;
+    // Clip the segment to x in [0, w]. The part left of the bitmap covers every cell of the row
+    // for its vertical extent, so it becomes a full-width strip at column zero.
+    if xa.max(xb) <= 0.0 {
+        area[row_start] += direction * dy;
+        cover[cover_start + 1] += direction * dy;
+        return;
+    }
+    if xa.min(xb) >= width {
+        return;
+    }
+    if xa.min(xb) < 0.0 {
+        let (left_x, left_y, right_x, right_y) = if xa < xb {
+            (xa, ya, xb, yb)
+        } else {
+            (xb, yb, xa, ya)
+        };
+        let t = (0.0 - left_x) / (right_x - left_x);
+        let cut_y = left_y + t * (right_y - left_y);
+        let left_dy = (cut_y - left_y).abs() as f32;
+        area[row_start] += direction * left_dy;
+        cover[cover_start + 1] += direction * left_dy;
+        if xa < xb {
+            xa = 0.0;
+            ya = cut_y;
+        } else {
+            xb = 0.0;
+            yb = cut_y;
+        }
+    }
+    if xa.max(xb) > width {
+        let (left_x, left_y, right_x, right_y) = if xa < xb {
+            (xa, ya, xb, yb)
+        } else {
+            (xb, yb, xa, ya)
+        };
+        let t = (width - left_x) / (right_x - left_x);
+        let cut_y = left_y + t * (right_y - left_y);
+        if xa < xb {
+            xb = width;
+            yb = cut_y;
+        } else {
+            xa = width;
+            ya = cut_y;
+        }
+    }
+    let (x_lo, x_hi) = if xa < xb { (xa, xb) } else { (xb, xa) };
+    let first = x_lo.floor().max(0.0) as usize;
+    let last = x_hi.floor().min((w - 1) as f64) as usize;
+    let dx = xb - xa;
+    for col in first..=last {
+        let left = x_lo.max(col as f64);
+        let right = x_hi.min((col + 1) as f64);
+        let (left_y, right_y) = {
+            let tl = (left - xa) / dx;
+            let tr = (right - xa) / dx;
+            (ya + tl * (yb - ya), ya + tr * (yb - ya))
+        };
+        let piece = (right_y - left_y).abs() as f32;
+        let x_mean = (left + right) * 0.5;
+        let value = direction * (col as f64 + 1.0 - x_mean) as f32 * piece;
+        area[row_start + col] += value;
+        cover[cover_start + col + 1] += direction * piece;
+    }
 }
 
 /// libass's `ass_be_padding`: how many pixels a `\be` pass can spread.
@@ -501,10 +524,8 @@ pub fn gaussian_blur(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
     if sigma_y > 0.05 {
         buf = blur_axis(&buf, w, h, sigma_y, false);
     }
-    let data: Vec<u8> = buf
-        .into_iter()
-        .map(|value| value.round().clamp(0.0, 255.0) as u8)
-        .collect();
+    // `as u8` saturates in Rust, so one add and one cast replace round plus two clamps.
+    let data: Vec<u8> = buf.iter().map(|&value| (value + 0.5) as u8).collect();
     Mask::from_vec(padded.x, padded.y, padded.w, padded.h, data)
 }
 
@@ -611,8 +632,9 @@ fn convolve_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) 
                     .max(start);
                 let line = &src[row * w..(row + 1) * w];
                 let shifted = (offset + start as isize).max(0) as usize;
-                for (col, value) in dst[start..end].iter_mut().enumerate() {
-                    *value += line[shifted + col] * weight;
+                let samples = &line[shifted..shifted + (end - start)];
+                for (value, sample) in dst[start..end].iter_mut().zip(samples) {
+                    *value += sample * weight;
                 }
             } else {
                 let source = row as isize + offset;
@@ -679,24 +701,34 @@ fn expand_axis(
     horizontal: bool,
 ) -> Vec<f32> {
     if horizontal {
-        let mut out = vec![0.0f32; target_w * low_h];
-        map_rows_parallel(&mut out, target_w, low_h, |row, dst| {
-            let line = &src[row * low_w..(row + 1) * low_w];
-            for (col, value) in dst.iter_mut().enumerate() {
+        // The interpolation weights are identical for every row, so compute them once and keep
+        // the inner loop to one multiply-add per output pixel.
+        let weights: Vec<(usize, usize, f32)> = (0..target_w)
+            .map(|col| {
                 let x = (col as f64 - 0.5) * 0.5;
                 let base = x.floor() as isize;
                 let fraction = (x - base as f64) as f32;
                 let a = if base >= 0 && (base as usize) < low_w {
-                    line[base as usize]
+                    base as usize
                 } else {
-                    0.0
+                    low_w
                 };
-                let b = if base + 1 >= 0 && ((base + 1) as usize) < low_w {
-                    line[(base + 1) as usize]
+                let next = base + 1;
+                let b = if next >= 0 && (next as usize) < low_w {
+                    next as usize
                 } else {
-                    0.0
+                    low_w
                 };
-                *value = a * (1.0 - fraction) + b * fraction;
+                (a, b, fraction)
+            })
+            .collect();
+        let mut out = vec![0.0f32; target_w * low_h];
+        map_rows_parallel(&mut out, target_w, low_h, |row, dst| {
+            let line = &src[row * low_w..(row + 1) * low_w];
+            for (value, &(a, b, fraction)) in dst.iter_mut().zip(&weights) {
+                let first = if a < low_w { line[a] } else { 0.0 };
+                let second = if b < low_w { line[b] } else { 0.0 };
+                *value = first * (1.0 - fraction) + second * fraction;
             }
         });
         out
@@ -816,18 +848,53 @@ pub fn shift_quantized(mask: &Mask, dx: f64, dy: f64) -> Mask {
     let integer_y = yi >> 6;
     let frac_x = (xi & 63) as u8;
     let frac_y = (yi & 63) as u8;
-    let mut shifted = Mask {
+    let shifted = Mask {
         x: mask.x.saturating_add(integer_x),
         y: mask.y.saturating_add(integer_y),
         ..mask.clone()
     };
-    if frac_x != 0 {
-        shifted = subpixel_x(&shifted, frac_x);
+    if frac_x == 0 && frac_y == 0 {
+        return shifted;
     }
-    if frac_y != 0 {
-        shifted = subpixel_y(&shifted, frac_y);
+    if frac_y == 0 {
+        return subpixel_x(&shifted, frac_x);
     }
-    shifted
+    if frac_x == 0 {
+        return subpixel_y(&shifted, frac_y);
+    }
+    subpixel_xy(&shifted, frac_x, frac_y)
+}
+
+/// Bilinear subpixel shift in both axes with one allocation; used for smooth (blurred) run
+/// bitmaps, where resampling a shifted copy is visually identical to re-rasterizing at the new
+/// phase and lets neighbouring frames reuse the whole bitmap.
+fn subpixel_xy(mask: &Mask, fraction_x: u8, fraction_y: u8) -> Mask {
+    let w = mask.w + 1;
+    let h = mask.h + 1;
+    let mut data = vec![0u8; w as usize * h as usize];
+    let fx = u32::from(fraction_x);
+    let fy = u32::from(fraction_y);
+    let inv_x = 64 - fx;
+    let inv_y = 64 - fy;
+    let w_usize = w as usize;
+    for row in 0..mask.h as usize {
+        let src = row * mask.stride as usize;
+        let dst = row * w_usize;
+        let next = (row + 1) * w_usize;
+        for col in 0..mask.w as usize {
+            let value = u32::from(mask.data[src + col]);
+            // The four bilinear weights, each rounded down and therefore never negative.
+            let top_left = (value * inv_x * inv_y) / 4096;
+            let top_right = (value * fx * inv_y) / 4096;
+            let bottom_left = (value * inv_x * fy) / 4096;
+            let bottom_right = (value * fx * fy) / 4096;
+            data[dst + col] = data[dst + col].saturating_add(top_left as u8);
+            data[dst + col + 1] = data[dst + col + 1].saturating_add(top_right as u8);
+            data[next + col] = data[next + col].saturating_add(bottom_left as u8);
+            data[next + col + 1] = data[next + col + 1].saturating_add(bottom_right as u8);
+        }
+    }
+    Mask::from_vec(mask.x, mask.y, w, h, data)
 }
 
 fn subpixel_x(mask: &Mask, fraction: u8) -> Mask {
@@ -908,6 +975,49 @@ mod tests {
         let mask = rasterize(&[outer, inner], 0);
         assert_eq!(mask.pixel(1, 1), 255);
         assert_eq!(mask.pixel(5, 5), 0);
+    }
+
+    #[test]
+    fn a_clip_that_does_not_overlap_the_mask_clears_it() {
+        let mut mask = rasterize(&[rect(10.0, 10.0, 20.0, 20.0)], 0);
+        let clip = rasterize(&[rect(100.0, 100.0, 110.0, 110.0)], 0);
+        mask.apply_clip(&clip);
+        assert!(mask.data.iter().all(|&value| value == 0));
+    }
+
+    #[test]
+    fn a_disjoint_clip_on_each_axis_clears_without_panicking() {
+        for (x, y) in [(100.0, 10.0), (-100.0, 10.0), (10.0, 100.0), (10.0, -100.0)] {
+            let mut mask = rasterize(&[rect(10.0, 10.0, 20.0, 20.0)], 0);
+            let clip = rasterize(&[rect(x, y, x + 10.0, y + 10.0)], 0);
+            mask.apply_clip(&clip);
+            assert!(mask.data.iter().all(|&value| value == 0), "clip at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn bilinear_shift_keeps_the_mask_mass() {
+        let mask = rasterize(&[rect(10.0, 10.0, 30.0, 40.0)], 0);
+        let shifted = shift_quantized(&mask, 0.5, 0.5);
+        let mass = |mask: &Mask| mask.data.iter().map(|&value| u64::from(value)).sum::<u64>();
+        let (before, after) = (mass(&mask), mass(&shifted));
+        let loss = before.saturating_sub(after);
+        assert!(loss * 50 <= before, "{before} -> {after}");
+    }
+
+    #[test]
+    fn a_slanted_triangle_accumulates_exact_area() {
+        let points = vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(0.0, 10.0),
+        ];
+        let mask = rasterize(&[points], 0);
+        assert_eq!(mask.pixel(0, 0), 255);
+        assert_eq!(mask.pixel(9, 9), 0);
+        let mass: u64 = mask.data.iter().map(|&value| u64::from(value)).sum();
+        // A 10x10 right triangle covers 50 square pixels.
+        assert!(mass.abs_diff(50 * 255) <= 255, "{mass}");
     }
 
     #[test]
