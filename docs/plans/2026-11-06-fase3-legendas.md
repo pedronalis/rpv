@@ -12,9 +12,11 @@ Divisão: peças de CPU pelo DeepSeek (dsh, fila em `~/dev/worktrees/rpv-dsh`, b
   ```
   FontSelector::new(attachments, embedded); select(family, weight, italic, ch) -> Option<FaceRef>
   Renderer::new(script, selector); set_frame_size(frame_w, frame_h, video_w, video_h)
-  Renderer::render(t_ms) -> Frame { images: Vec<Image>, changed: bool }
+  Renderer::render(t_ms) -> Frame { images: Arc<Vec<Image>>, changed: bool }
   Image { x, y, w, h, stride, mask: Arc<[u8]>, color: u32 /* 0xRRGGBBAA, AA = transparência, como ASS_Image */ }
   ```
+- Entrada ASS por pacote: `rpv_ass::parse_packet(&rpv_core::Packet, Rational) -> Option<PacketEvent>`; `PacketEvent { read_order: u32, start_ms: i64, end_ms: i64, event: Event }`. Preserva o tempo exato do pacote em ms, separado da projeção de arquivo em centésimos.
+- Streaming do renderer: `Renderer::push_event(&PacketEvent) -> bool` (ignora ReadOrder duplicado); `Renderer::clear_events()` (busca, mantém fontes/caches). Uma instância por faixa; CodecPrivate inicial sem diálogos.
 - Player: máscaras sobem para a placa como textura R8 (1 byte por pixel), com cache por imagem; a passada de overlay existente compõe `color × mask` pré-multiplicado depois da escala do vídeo. Bitmaps (PGS/VobSub/DVB) sobem como RGBA.
 
 ## Etapas
@@ -56,3 +58,10 @@ Divisão: peças de CPU pelo DeepSeek (dsh, fila em `~/dev/worktrees/rpv-dsh`, b
 - `target/dsh-cpu-file-audit.log`: os 18 novos passaram sob strace (50,9 s); zero consultas a `/media/`, `target/fate` ou `test-data/` em 35 MB de acessos registrados. Primeira tentativa de esconder dados com bubblewrap não pôde executar rustc (EACCES); a verificação por syscalls foi a segunda rota, sem mudar política de segurança.
 - Texto 1.7: `scripts/check-text.py` contra FreeType novamente **2,012/6,237/1,623 por 255** (latim/japonês/árabe), iguais à referência anterior. Nenhum rasterizador de UI do player foi alterado nesta integração CPU.
 - Workspace completo interrompido a pedido do orquestrador quando a prova DPMS iniciou; não conta como gate verde. Repetir testes e Clippy completos quando a integral terminar. Capturas, timing do novo player e etapa 3.7 continuam pendentes.
+
+### Preparação CPU da 3.7 (integral 4K ainda em andamento)
+
+- `rpv-ass` passa a fornecer o evento completo de um pacote Matroska, com ordem, layer, estilo, margens, tags e tempos exatos; pacotes sem duração/PTS válidos e aritmética fora de limites não inventam eventos.
+- Renderer recebe eventos em fluxo sem reconstruir o catálogo de fontes, ignora duplicatas e limpa diálogos na busca; repetições estáticas mantêm o mesmo Arc de imagens e `changed=false`.
+- TDD: três testes de pacotes e quatro de streaming falharam antes e passaram depois (logs `target/fase3-{packets,streaming}-{red,green}.log`), somente CPU/nice19/j4. Estes são os primeiros componentes de entrada da integração; **o player ainda não foi conectado**. R8/RGBA, transporte de bitmaps, troca de faixa, capturas e timing seguem pendentes.
+- Ajuste documental do contrato de `Frame.images` para `Arc<Vec<Image>>`: é o formato já entregue pelo dsh e evita copiar a lista de imagens de um instante estático. Nenhuma alteração no candidato 8ba2d5b.

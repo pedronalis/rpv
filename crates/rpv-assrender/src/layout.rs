@@ -2066,6 +2066,45 @@ fn fit_rect(rect: &mut Rect, used: &mut Vec<Rect>, direction: i32) -> i32 {
     shift
 }
 
+impl LayoutEngine {
+    pub(crate) fn push_event(&mut self, packet: &rpv_ass::PacketEvent) -> bool {
+        let event = &packet.event;
+        let read_order = packet.read_order as usize;
+        if event.kind != rpv_ass::EventKind::Dialogue
+            || packet.end_ms <= packet.start_ms
+            || self.events.iter().any(|old| old.read_order == read_order)
+        {
+            return false;
+        }
+        self.events.push(EventData {
+            layer: event.layer,
+            start_ms: packet.start_ms,
+            end_ms: packet.end_ms,
+            read_order,
+            spans: event.spans.clone(),
+            style: self
+                .styles
+                .iter()
+                .position(|style| style.name == event.style)
+                .unwrap_or(usize::MAX),
+            margin_l: event.margin_l,
+            margin_r: event.margin_r,
+            margin_v: event.margin_v,
+            dynamic: dynamic_event(&event.spans),
+        });
+        self.time_index = TimeIndex::new(&self.events);
+        self.last_layout = None;
+        true
+    }
+
+    pub(crate) fn clear_events(&mut self) {
+        self.events.clear();
+        self.time_index = TimeIndex::new(&self.events);
+        self.last_visible.clear();
+        self.last_layout = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

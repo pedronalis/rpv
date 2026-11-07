@@ -497,7 +497,7 @@ fn next_token(value: &str, position: usize) -> Option<(&str, usize)> {
     Some((&value[start..trimmed], next))
 }
 
-fn parse_int_header(value: &str) -> i32 {
+pub(crate) fn parse_int_header(value: &str) -> i32 {
     let value = value.trim_start();
     if let Some(digits) = strip_prefix_ci(value, "&h") {
         parse_int_radix(digits, 16)
