@@ -205,12 +205,36 @@ mod media_tests {
 }
 
 #[derive(Debug)]
+pub struct PhaseExcess {
+    pub seq: u64,
+    pub source_pts_us: i64,
+    pub total_ns: i64,
+    pub jitter_ns: i64,
+    pub residual_ns: i64,
+}
+
+impl PhaseExcess {
+    pub fn explained(&self) -> bool {
+        self.residual_ns.abs() <= 10_000_000
+    }
+}
+
+#[derive(Debug)]
 pub struct MediaReport {
     pub bad_cadence: usize,
     pub transitions: usize,
     pub max_av_error_ns: i64,
     pub min_repeats: usize,
     pub max_repeats: usize,
+    /// Median of measured intervals between consecutive presentation ids (not target_ns).
+    pub vblank_interval_ns: u64,
+    pub vblank_jitter_over_ms: [usize; 3],
+    /// Transition phase after removing only that presentation's measured interval jitter.
+    pub max_residual_phase_ns: i64,
+    /// Every presentation, including repeats: distance outside the selected frame's exposure window.
+    pub max_choice_error_ns: i64,
+    pub choice_presentations: usize,
+    pub total_excesses: Vec<PhaseExcess>,
 }
 pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
     let mut rows: Vec<_> = rows
@@ -218,6 +242,12 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
         .filter(|r| r.source_pts_us >= 0 && r.audio_clock_ns >= 0 && r.actual_ns > 0)
         .collect();
     rows.sort_by_key(|r| r.seq);
+    let vblank_interval_ns = median(
+        rows.windows(2)
+            .filter(|w| w[1].seq == w[0].seq + 1 && w[1].actual_ns > w[0].actual_ns)
+            .map(|w| w[1].actual_ns - w[0].actual_ns),
+    )
+    .unwrap_or(0);
     let refresh = analyze(&rows.iter().map(|r| **r).collect::<Vec<_>>()).refresh_ns;
     let ratio = if refresh > 0 {
         1e9 / refresh as f64 / fps
@@ -230,12 +260,41 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
         max_av_error_ns: 0,
         min_repeats: usize::MAX,
         max_repeats: 0,
+        vblank_interval_ns,
+        vblank_jitter_over_ms: [0; 3],
+        max_residual_phase_ns: 0,
+        max_choice_error_ns: 0,
+        choice_presentations: 0,
+        total_excesses: Vec::new(),
     };
+    let half_refresh = (vblank_interval_ns / 2) as i64;
+    let mut source_pts: Vec<_> = rows.iter().map(|r| r.source_pts_us).collect();
+    source_pts.sort_unstable();
+    source_pts.dedup();
+    for row in &rows {
+        // The player selects the latest PTS <= presentation clock + half a refresh.
+        // Repeated frames legitimately age for a whole source period; their raw phase is not an error.
+        let phase = row.audio_clock_ns - row.source_pts_us * 1000 + half_refresh;
+        let at = source_pts.binary_search(&row.source_pts_us).unwrap();
+        let early = if at > 0 { (-phase).max(0) } else { 0 };
+        // At EOF the final frame has no successor; holding it is the only available choice.
+        let late = source_pts.get(at + 1).map_or(0, |&next| {
+            (row.audio_clock_ns - next * 1000 + half_refresh).max(0)
+        });
+        let error = early.max(late);
+        result.max_choice_error_ns = result.max_choice_error_ns.max(error);
+        result.choice_presentations += 1;
+    }
     let mut run = 1;
     for pair in rows.windows(2) {
         if pair[1].seq != pair[0].seq + 1 {
             run = 1;
             continue;
+        }
+        let predicted = pair[0].actual_ns as i64 + vblank_interval_ns as i64;
+        let jitter = pair[1].actual_ns as i64 - predicted;
+        for (i, count) in result.vblank_jitter_over_ms.iter_mut().enumerate() {
+            *count += usize::from(jitter.abs() > (i as i64 + 1) * 1_000_000);
         }
         if pair[1].source_pts_us == pair[0].source_pts_us {
             run += 1;
@@ -253,7 +312,18 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
             }
         }
         let drift = pair[1].audio_clock_ns - pair[1].source_pts_us * 1000;
+        let residual = drift - jitter;
         result.max_av_error_ns = result.max_av_error_ns.max(drift.abs());
+        result.max_residual_phase_ns = result.max_residual_phase_ns.max(residual.abs());
+        if drift.abs() > 10_000_000 {
+            result.total_excesses.push(PhaseExcess {
+                seq: pair[1].seq,
+                source_pts_us: pair[1].source_pts_us,
+                total_ns: drift,
+                jitter_ns: jitter,
+                residual_ns: residual,
+            });
+        }
         result.transitions += 1;
         run = 1;
     }

@@ -85,6 +85,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - O quadro de software sobe para imagens planares R8/R16 por buffer de staging, sem a expansão para u32 e sem `device_wait_idle` por quadro.
 - Ordem por faixa: `VkDecoder` primeiro, depois `BridgeVideoDecoder`.
 - Flag `--hwdec=auto|no`; o padrão é `auto`.
+- `rpv-timing-check <csv> --fps <fonte> [--isolated]`: sem a opção, exige desvio TOTAL ≤ 10 ms (monitores reais/1.12). `--isolated` separa o erro da escolha e o jitter medido do vblank; exige zero perdas, cadência incorreta e relatórios ausentes, escolha ≤ 10 ms e explicação de todo excesso total pelo jitter da mesma apresentação. CSV de seis colunas preservado; fórmulas e casos medidos em Decisões.
 
 ## Etapas (~1 sessão cada)
 
@@ -124,10 +125,11 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - [x] 2.10 🔍 VP9, sintaxe e placa (`rpv-vp9`): superframes; cabeçalho não comprimido; refresh de refs; troca de resolução; perfis 0 e 2. Prova: `vk-conformance.sh vp9` igual nos suportados; fuzz do parser por 10 min.
   - **Medido 06/11:** 434 arquivos / 396.468 quadros iguais / zero diferentes / 158 software, validação limpa e zero Xid (`target/vp9-gpu-conformance-v1.*`). Perfil 2 público (160×90) abaixo do mínimo da placa; fixture libvpx própria de 320×180/10 bits: 48 hashes+PTS iguais e lease preservado; busca/recusa: 144 hashes+PTS iguais. Perfil 0: mesmas provas de 48 + 144 quadros. Ordem CPU: 590 arquivos válidos / 398.372 saídas iguais / dois vetores corrompidos confirmados por duas rotas. Preflight CPU: 577 arquivos / 422.326 decodes / 15 software / zero erros. Fuzz final: 28.049.864 mutações / 600,000 s / zero pânicos / 593 streams, semente 0x5250565650393031 (`target/vp9-fuzz-full-corpus.log`). Transação e reserva de resolução: vermelho→verde; workspace, clippy e release verdes.
 - [ ] 2.11 Fechamento: os quatro codecs no player, com busca e troca de arquivo. Prova:
-  - um episódio H.264 inteiro e um filme 4K HEVC no Hyprland isolado, com timing verde
+  - um episódio H.264 inteiro e um filme 4K HEVC no Hyprland isolado, com `rpv-timing-check <csv> --fps 23.976 --isolated` verde; reaproveitar as integrais existentes, sem repetir esperando sorte (decisão do orquestrador, 07/11)
   - CPU e memória antes e depois
   - zero Xid
   - a reinstalação fica junto da 1.12, só com o Pedro presente
+  - **Medido 07/11, novo cálculo:** episódio protegido completo/101.076 apresentações e HEVC pinned completo/385.118: zero perdas/relatórios/cadência em ambos. Escolha no instante real: 3,081326/3,478719 ms; fase residual nas trocas: 11,091293/11,488770 ms; dois/seis excessos totais ainda sem explicação. Checkers retornam 1; etapa continua aberta. Todos os 13 excessos, com sinais e fórmula da mediana, estão em Decisões. Oito regressões sintéticas verdes, inclusive jitter conhecido ±3 ms, relatório ausente, quadro repetido e EOF. Nenhuma nova integral disparada; 4K extra interrompido e preservado como parcial, isolado desligado, zero Xid.
   - **Parcial 06/11, 19h15:** nova fila de mídia implementada; seis regressões novas, total 167 testes regulares verdes, fmt/clippy/release verdes. Quatro codecs: 16 buscas/quatro trocas, grão/fallback duas buscas cada, seis capturas refeitas e inspecionadas, upload nativo zero, validação limpa e zero Xid. H.264 60 s: 3.743 apresentações/zero perdas/relatórios/cadência/desvio 8,014 ms, CPU 2,69 s/min/RSS 379.748 KiB. HEVC curto após fila ainda reprovou na apresentação; diagnóstico gráfico 120 s passou com 7.485 apresentações/zero perdas/desvio 8,040 ms. Integrais finais ainda pendentes; nenhuma alteração nos critérios.
 
   - **Rodadas invalidadas 06/11, 18h26 (orquestrador):** player estava com nice, niceness efetiva 6, em máquina compartilhada. Episódio com 11 perdas/desvio 71,952 ms, diagnósticos de 120/300 s e HEVC integral parcial ficam como histórico INVÁLIDO para aceitação, não falha comprovada do player (`target/phase2-player-invalid-nice`). HEVC interrompido por SIGINT, isolado desligado, zero Xid. Repetir episódio inteiro e depois HEVC inteiro SEM nice/niceness 0, conferida no processo, registrando loadavg e /proc/pressure/cpu a cada minuto. Script `target/verify-phase2-normal.py`, wrapper `target/phase2-player-normal.*`; início ~18h29. Critério inalterado. Se perder com prioridade normal, investigar fila/espera bloqueante entre decodificação e apresentação.
@@ -178,6 +180,41 @@ Resultados finais da revisão (06/11, antes da 2.11):
 - Entrelaçado sai em campos tecidos. O desentrelaçamento de qualidade é da fase 7, assim como a cor certa do Dolby Vision perfil 5.
 
 ## Decisões
+
+### Critério do isolado e reaproveitamento das integrais — 07/11
+
+Decisão do orquestrador: não repetir integrais esperando sorte. A 2.11 usa escolha ≤ 10 ms em todas as apresentações, zero perdas/cadência incorreta/relatórios ausentes e cada excesso TOTAL explicado pelo jitter medido na mesma apresentação. A 1.12, com Pedro presente nos monitores reais, continua exigindo TOTAL ≤ 10 ms, sem `--isolated`.
+
+Fórmulas explícitas do checker (ns): R = mediana dos intervalos `actual_ns` entre ids consecutivos; vblank previsto = `actual_anterior + R`; jitter = `actual_atual − vblank_previsto`. Nas trocas de PTS, total = `audio_clock_ns − PTS×1000`, residual = total − jitter. O CSV já registra o áudio extrapolado para `actual_ns`, portanto não se soma novamente actual−target. Um excesso total só fica explicado se |residual| ≤ 10 ms. A decomposição é LOCAL: não pressupõe que a apresentação anterior já tivesse sido reportada quando o player escolheu o quadro; o CSV não grava essa âncora. Jitter acumulado/feedback atrasado não pode ser atribuído à mesma apresentação sem essa evidência. Não trocar a âncora nem ajustar limites para aprovar.
+
+Escolha em TODAS as apresentações, incluindo repetições: distância do relógio no instante REAL à janela do quadro selecionado, [PTS−R/2, próximo PTS−R/2]. Extremos sem quadro anterior/seguinte ficam abertos; manter o último quadro no EOF é uma escolha válida. Isto evita tratar a idade normal de um quadro repetido como erro áudio-vídeo. A fase total histórica nas trocas permanece separada. Escolha máxima: episódio 3,081326 ms; 4K 3,478719 ms (ambos dentro de 10 ms). A explicação de todos os excessos, porém, NÃO passou: dois/seis não explicados; checkers retornaram 1 e 2.11 permanece aberta.
+
+Reaproveitados sem reproduzir: `target/2.11-protected-episode-full.csv` (101.076 apresentações; mediana 16,020083 ms; jitter absoluto >1/2/3 ms: 98/6/1; pior +3,187264 ms) e `target/2.11-pinned-hevc4k-full.csv` (385.118; mediana 16,021010 ms; 297/33/7; pior +7,746738 ms). Ambos têm zero perdas, relatórios ausentes e cadência incorreta; upload nativo zero, prioridade do player/worker 0, zero Xid. A pressão de CPU/memória por minuto já está nos arquivos `target/phase2-player-{protected,pinned}-load.jsonl`. SHA-256 dos CSVs em `target/2.11-jitter-input-sha256.json`; resultados independentes em `target/2.11-jitter-existing-integrals.json`; logs do checker em `target/2.11-jitter-{episode,hevc}-check.log`.
+
+Todos os excessos totais, com sinal, em ms:
+
+| Fonte | Seq | Total | Jitter local | Residual | Explicado |
+|---|---:|---:|---:|---:|---|
+| Episódio | 7657 | 10.053919 | 0.862079 | 9.191840 | sim |
+| Episódio | 7805 | 11.201553 | 0.110260 | 11.091293 | não |
+| Episódio | 90981 | 10.055555 | 1.003017 | 9.052538 | sim |
+| Episódio | 91022 | 10.071757 | 0.003256 | 10.068501 | não |
+| 4K | 31122 | 11.487403 | -0.001367 | 11.488770 | não |
+| 4K | 39997 | 10.361091 | -0.002483 | 10.363574 | não |
+| 4K | 57110 | 10.013756 | 0.184187 | 9.829569 | sim |
+| 4K | 59429 | 10.252658 | 2.134225 | 8.118433 | sim |
+| 4K | 70130 | -10.504486 | -0.002008 | -10.502478 | não |
+| 4K | 78403 | 11.113868 | 0.567682 | 10.546186 | não |
+| 4K | 118106 | 10.886175 | 0.462170 | 10.424005 | não |
+| 4K | 211349 | 10.719043 | 0.001804 | 10.717239 | não |
+| 4K | 226618 | 10.172590 | 7.746738 | 2.425852 | sim |
+
+Fixture versionada `crates/rpv/tests/fixtures/vblank-jitter.csv`: transição com total 11 ms = residual 8 ms + jitter 3 ms; isolado aceita, monitor real recusa. Oito regressões cobrem sinais ±3 ms, limite inclusivo de 10 ms, erro sem explicação, lacuna de relatório, quadro repetido e EOF. Vermelho→verde: `target/2.11-jitter-check-red.log`, `target/2.11-jitter-every-present-red.log`, `target/2.11-jitter-eof-red.log`, `target/2.11-jitter-check-green.log`. O checker antigo aceitava uma lacuna real de relatório (exit 0), registrado em `target/2.11-jitter-missing-old.log`; o novo a recusa nos dois modos.
+
+Verificação final CPU: `quiet-run nice -n 10 cargo test --workspace -j 8` passou com 176 testes/zero falhas; fmt/clippy (`--all-targets`, `-D warnings`) e build release do checker verdes. Logs `target/2.11-jitter-{workspace,fmt,clippy,release}.log`. Checkers dos dois CSVs integrais continuam retornando 1 pelos excessos não explicados, conforme os resultados negativos preservados. Binário do player mantém SHA-256 cea8e8b5b42208c212d922ecf712bade4f2c2a3a1e5d5f8b31a0edb4ca0cf17b; nenhum backend/renderer mudou.
+
+A rodada extra em execução foi interrompida por SIGINT no supervisor após a nova decisão. O finally desligou o isolado, sampler terminou e wrapper confirmou zero Xid. HEVC extra de ~26,6 min preservado em `target/2.11-protected-hevc4k-stopped-partial.csv`, sem contá-lo como integral ou falha de timing; motivo em `target/phase2-player-protected-STOPPED.md`. Nenhum novo experimento de previsão/agendamento entrou no player. As rodadas históricas abaixo mantêm seus resultados sob o critério vigente à época; esta decisão substitui a exigência de repetir as integrais.
+
 - Prova 2.11 de 06/11 22h44 a 07/11 01h00, com previsão original e cage CURRENT|FUTURE: episódio inteiro 1.620,99 s / 100.943 apresentações / 15 perdas / zero relatórios ausentes / cinco cadências incorretas / desvio 47,045 ms; HEVC 4K inteiro 6.174,93 s / 385.118 apresentações / ZERO perdas, relatórios ausentes ou cadência incorreta / desvio 11,487 ms. Ambos reprovados pelos critérios inalterados. Upload nativo zero e zero Xid. As 135 amostras registraram carga 2,27–31,20, pressão CPU avg10 1,05–61,52% e memória 0–6,60%; cage sem swap ou falta grave, mas Hyprland privado chegou a 108.220 KiB de swap. Arquivos completos em target/phase2-player-pinned*, inclusive resultados e resumo; não invalidar nem apagar esta rodada. Recursos CPU/RSS por minuto: H264 12,77 s/465.672 KiB → 4,23 s/385.708 KiB; HEVC 91,20 s/1.147.836 KiB → 3,09 s/436.200 KiB. Remux nativo de 60 s passou, desvio 8,024 ms.
 - Proteção de AMBIENTE da prova final, sem mudar player/checker/previsão: helper privado reconhece SOMENTE executáveis cage e Hyprland, via as duas entradas do laço Wayland; mlockall CURRENT|FUTURE com teto de 1 GiB e 2 GiB, respectivamente (mais de duas vezes os VmPeak medidos, 469.200/928.024 KiB). Oito casos CPU passaram: dois pontos de entrada, duas identidades, alocação futura de 16 MiB, limite privado menor e processo estrangeiro sem lock/sem mudança de limite. Vermelho antigo: Hyprland locked=0; verde: 18.992 KiB e teto correto. Logs target/2.11-both-compositors-pin-{red,green}.log. Cage próprio passa a niceness −12, a mesma usada pelo Hyprland; política de escalonamento não é alterada. Player e worker continuam em niceness 0. Quatro janelas com erro AV não tiveram faltas graves, mas cage esperou 7–14,783 ms por CPU em 150 ms; isto fundamenta testar a prioridade, sem atribuir tudo à paginação. Registros target/2.11-pinned-hevc-jitter-correlations.json. Controles com ambas as proteções: 16 buscas/quatro trocas + duas buscas em grão e fallback; seis PNGs refeitos e inspecionados; zero upload nativo/validação limpa/zero Xid. Amostras 60 s: H264 3.745 apresentações / zero perdas/relatórios/cadência / 8,057 ms; HEVC 3.745 / zeros / 8,027 ms. target/phase2-protected-controls.*. As duas integrais com esta configuração ainda são obrigatórias; script target/verify-phase2-protected.py, custo zero/~135 min. 168 testes, fmt/clippy/release frescos verdes (target/2.11-protected-*-final.log).
 - Outra hipótese de previsão foi apenas analisada offline e REJEITADA: regressão linear de fase com 128 relatórios e atraso de quatro piorou o mesmo trecho HEVC de 11,487 para 17,273 ms e 200 transições acima de 10 ms (target/2.11-phase-analysis.json). Nenhum código dessa hipótese entrou no player. Não usar análise/replay ou proteção de ambiente como substituto de prova integral verde.
@@ -257,7 +294,7 @@ Resultados finais da revisão (06/11, antes da 2.11):
 
 - `scripts/vk-conformance.sh h264|hevc|av1|vp9` sem nenhum `diferente`.
 - `quiet-run nice -n 10 cargo test -j 8 --workspace` e clippy `-D warnings` verdes.
-- No Hyprland isolado, o episódio e o 4K com `rpv-timing-check` verde; contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`.
+- No Hyprland isolado, episódio e 4K com `rpv-timing-check <csv> --fps 23.976 --isolated` verde; contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`. Nos monitores reais, em 1.12 com Pedro, o comando NÃO recebe `--isolated` e mantém desvio TOTAL ≤ 10 ms.
 
 Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sessões. A 1.12 (medição nos monitores reais) continua pendente com o Pedro.
 
