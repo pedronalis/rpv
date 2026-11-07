@@ -1,43 +1,179 @@
-//! Discover system/attached fonts and choose fallback runs using actual cmap coverage.
+//! Discover system/attached fonts, choose fallback runs using actual cmap coverage, and select
+//! faces for ASS with the same name/attribute rules as libass 0.17.
 use super::*;
-use skrifa::{attribute::Style, string::StringId};
+use skrifa::{Tag, attribute::Style, string::StringId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path as FilePath, PathBuf},
     sync::Arc,
 };
+
 enum Source {
     File(PathBuf),
     Attached(Arc<[u8]>),
 }
+
+/// One selectable face, identified by its source and face index inside that source.
+///
+/// A system face has `path = Some(..)` and `attachment = None`; a face that came from Matroska
+/// attachments or from an ASS `[Fonts]` section has `path = None` and the attachment/embedded
+/// name in `attachment`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceRef {
+    /// Primary family name (the English name when the font provides one).
+    pub family: String,
+    /// Primary full name.
+    pub full_name: String,
+    /// Primary PostScript name, when the font has one.
+    pub postscript_name: Option<String>,
+    /// Font file on disk, for system fonts.
+    pub path: Option<PathBuf>,
+    /// Attachment or embedded-file name, for fonts supplied by the user.
+    pub attachment: Option<String>,
+    /// Face index inside a collection (`0` for a plain font file).
+    pub index: u32,
+    /// OS/2 weight class, mapped through libass's legacy 1..9 rules.
+    pub weight: u16,
+    /// Whether the OS/2 `fsSelection` italic bit is set.
+    pub italic: bool,
+}
+
 struct Face {
     source: Source,
     index: u32,
     coverage: Vec<u32>,
+    /// Primary full name, used in the renderer log.
     name: String,
+    families: Vec<String>,
+    fullnames: Vec<String>,
+    postscript_names: Vec<String>,
+    postscript: Option<String>,
+    /// Actual OS/2 weight, as libass sees it.
+    tt_weight: i32,
+    /// Weight used when ranking fonts for the existing raster fallback.
     weight: f32,
+    italic: bool,
+    bold: bool,
+    postscript_outlines: bool,
     variable: bool,
     score: u32,
+    /// Insertion order; attached fonts are inserted before system fonts.
+    order: usize,
     loaded: Option<Font>,
+    attachment_name: Option<String>,
 }
+
+impl Face {
+    fn has_glyph(&self, c: char) -> bool {
+        c == '\0' || self.coverage.binary_search(&(c as u32)).is_ok()
+    }
+
+    fn matches_family(&self, family: &str) -> bool {
+        self.families.iter().any(|name| names_equal(name, family))
+    }
+
+    fn matches_full_or_postscript(&self, name: &str) -> bool {
+        let full = self.fullnames.iter().any(|n| names_equal(n, name));
+        let postscript = self.postscript_names.iter().any(|n| names_equal(n, name));
+        if full == postscript {
+            full
+        } else if self.postscript_outlines {
+            postscript
+        } else {
+            full
+        }
+    }
+
+    /// libass's `font_attributes_similarity`: lower is better.
+    fn similarity(&self, requested_weight: i32, requested_italic: bool) -> u32 {
+        let mut score = 0;
+        if requested_italic && !self.italic {
+            score += 1;
+        } else if !requested_italic && self.italic {
+            score += 4;
+        }
+        let mut weight = self.tt_weight;
+        if requested_weight > weight + 150 && !self.bold {
+            weight += 120;
+        }
+        score + (73 * (weight - requested_weight).unsigned_abs()) / 256
+    }
+
+    fn new(source: Source, index: u32) -> Self {
+        Self {
+            source,
+            index,
+            coverage: vec![],
+            name: String::new(),
+            families: vec![],
+            fullnames: vec![],
+            postscript_names: vec![],
+            postscript: None,
+            tt_weight: 400,
+            weight: 400.0,
+            italic: false,
+            bold: false,
+            postscript_outlines: false,
+            variable: false,
+            score: 0,
+            order: 0,
+            loaded: None,
+            attachment_name: None,
+        }
+    }
+
+    fn face_ref(&self) -> FaceRef {
+        FaceRef {
+            family: self.families.first().cloned().unwrap_or_default(),
+            full_name: self.name.clone(),
+            postscript_name: self.postscript.clone(),
+            path: match &self.source {
+                Source::File(path) => Some(path.clone()),
+                Source::Attached(_) => None,
+            },
+            attachment: match &self.source {
+                Source::File(_) => None,
+                Source::Attached(_) => self.attachment_name.clone(),
+            },
+            index: self.index,
+            weight: self.tt_weight.clamp(0, u16::MAX as i32) as u16,
+            italic: self.italic,
+        }
+    }
+}
+
 pub struct Catalog {
     faces: Vec<Face>,
     pub selected: Vec<String>,
 }
+
 impl Catalog {
+    /// Discovers attached fonts first and then system fonts.
+    ///
+    /// Attachments stay ahead of system fonts in every tie, matching libass's embedded font
+    /// provider. `override_font` is still supported for the renderer's explicit font option.
     pub fn discover(attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) -> Self {
         let mut this = Self {
             faces: vec![],
             selected: vec![],
         };
+        this.add_sources(attachments, override_font);
+        this.add_system_fonts();
+        this.finish()
+    }
+
+    fn add_sources(&mut self, attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) {
         for (name, data) in attachments {
-            this.add(Arc::from(data.as_slice()), None, Some(name), true);
+            self.add(Arc::from(data.as_slice()), None, Some(name), true);
         }
         if let Some(path) = override_font
             && let Ok(data) = std::fs::read(path)
         {
-            this.add(Arc::from(data), Some(path), None, true);
+            self.add(Arc::from(data), Some(path), None, true);
         }
+    }
+
+    fn add_system_fonts(&mut self) {
         let mut roots = vec![];
         #[cfg(windows)]
         if let Some(windir) = std::env::var_os("WINDIR") {
@@ -50,7 +186,11 @@ impl Catalog {
                 PathBuf::from("/usr/local/share/fonts"),
             ]);
             if let Some(home) = std::env::var_os("HOME") {
-                roots.push(PathBuf::from(home).join(".local/share/fonts"));
+                roots.push(PathBuf::from(&home).join(".local/share/fonts"));
+                roots.push(PathBuf::from(home).join(".fonts"));
+            }
+            if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+                roots.push(PathBuf::from(data).join("fonts"));
             }
         }
         let mut files = BTreeSet::new();
@@ -61,16 +201,17 @@ impl Catalog {
             if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
                 && let Ok(data) = std::fs::read(&path)
             {
-                this.add(Arc::from(data), Some(&path), None, false);
+                self.add(Arc::from(data), Some(&path), None, false);
             }
         }
-        this.faces.sort_by_key(|f| f.score);
-        eprintln!(
-            "rpv: {} faces de fonte descobertas pelo cmap",
-            this.faces.len()
-        );
-        this
     }
+
+    fn finish(mut self) -> Self {
+        self.faces.sort_by_key(|f| f.score);
+        eprintln!("rpv: {} font faces discovered by cmap", self.faces.len());
+        self
+    }
+
     fn add(
         &mut self,
         data: Arc<[u8]>,
@@ -82,15 +223,28 @@ impl Catalog {
             let Ok(font) = FontRef::from_index(&data, index) else {
                 break;
             };
-            let name = font
-                .localized_strings(StringId::FULL_NAME)
-                .english_or_first()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    attached_name
-                        .cloned()
-                        .unwrap_or_else(|| "Unnamed font".into())
-                });
+            let mut families = localized_names(&font, StringId::FAMILY_NAME);
+            let fullnames = localized_names(&font, StringId::FULL_NAME);
+            let postscript_names = localized_names(&font, StringId::POSTSCRIPT_NAME);
+            let family = families
+                .first()
+                .cloned()
+                .or_else(|| attached_name.cloned())
+                .unwrap_or_else(|| "Unnamed font".into());
+            if families.is_empty() {
+                families.push(family.clone());
+            }
+            let name = fullnames
+                .first()
+                .cloned()
+                .or_else(|| families.first().cloned())
+                .or_else(|| attached_name.cloned())
+                .unwrap_or_else(|| "Unnamed font".into());
+            let postscript = postscript_names
+                .iter()
+                .find(|s| s.is_ascii())
+                .cloned()
+                .or_else(|| postscript_names.first().cloned());
             let mut coverage: Vec<_> = font
                 .charmap()
                 .mappings()
@@ -99,14 +253,13 @@ impl Catalog {
                 .collect();
             coverage.sort_unstable();
             coverage.dedup();
+            let (tt_weight, italic, bold) = os2_metrics(&font);
             let variable = font.axes().iter().any(|a| a.tag() == "wght");
-            let weight = if variable {
-                650.0
-            } else {
-                font.attributes().weight.value()
-            };
+            // Keep the existing raster fallback ordering: variable fonts are ranked as if they
+            // were at a comfortable subtitle weight.
+            let weight = if variable { 650.0 } else { tt_weight as f32 };
             let lower = name.to_lowercase();
-            let family = if lower.contains("noto sans") && !lower.contains("mono") {
+            let family_group = if lower.contains("noto sans") && !lower.contains("mono") {
                 0
             } else if lower.contains("inter") {
                 1
@@ -117,38 +270,117 @@ impl Catalog {
             } else {
                 4
             };
-            let style = if font.attributes().style == Style::Normal {
-                0
-            } else {
-                500
-            };
+            let style = if italic { 500 } else { 0 };
             let score = if priority {
                 0
             } else {
-                10000 + family * 1000 + style + (weight - 650.0).abs() as u32
+                10000 + family_group * 1000 + style + (weight - 650.0).abs() as u32
             };
             let source = if let Some(path) = file {
                 Source::File(path.into())
             } else {
                 Source::Attached(data.clone())
             };
-            self.faces.push(Face {
-                source,
-                index,
-                coverage,
-                name,
-                weight,
-                variable,
-                score,
-                loaded: None,
-            });
+            let order = self.faces.len();
+            let mut face = Face::new(source, index);
+            face.coverage = coverage;
+            face.name = name;
+            face.families = families;
+            face.fullnames = fullnames;
+            face.postscript_names = postscript_names;
+            face.postscript = postscript;
+            face.tt_weight = tt_weight;
+            face.weight = weight;
+            face.italic = italic;
+            face.bold = bold;
+            face.postscript_outlines = postscript_outlines(&font);
+            face.variable = variable;
+            face.score = score;
+            face.order = order;
+            face.attachment_name = attached_name.cloned();
+            self.faces.push(face);
         }
     }
+
     fn font_for(&self, c: char) -> Option<usize> {
         self.faces
             .iter()
             .position(|f| f.coverage.binary_search(&(c as u32)).is_ok())
     }
+
+    /// Chooses a face for an ASS font request, following libass 0.17's `ass_fontselect.c`.
+    ///
+    /// `family` is matched against every family, full and PostScript name of every face, ignoring
+    /// ASCII case; a leading `@` (ASS vertical layout) is accepted and ignored for the face
+    /// choice. `bold_weight` is the resolved `\b` value: `1` means 700, `0` means 400, and values
+    /// of 100 or more are used verbatim. `ch` is the character that must be covered by the chosen
+    /// face; pass `'\0'` when no glyph requirement applies.
+    ///
+    /// Fonts supplied as attachments/embedded files are tried before system fonts and win ties.
+    /// If no matching family covers `ch`, the best face that covers it is used as fallback.
+    /// Returns `None` when no discovered face covers `ch`.
+    pub fn select(
+        &self,
+        family: &str,
+        bold_weight: u16,
+        italic: bool,
+        ch: char,
+    ) -> Option<FaceRef> {
+        let family = family.strip_prefix('@').unwrap_or(family);
+        let requested_weight = match bold_weight {
+            0 => 400,
+            1 => 700,
+            weight if weight >= 100 => weight as i32,
+            // libass resets other small values to the style weight; without a style here the
+            // regular weight is the only safe choice.
+            _ => 400,
+        };
+        let mut best: Option<(u32, usize)> = None;
+
+        if !family.is_empty() {
+            for face in &self.faces {
+                let score = if face.matches_family(family) {
+                    face.similarity(requested_weight, italic)
+                } else if face.matches_full_or_postscript(family) {
+                    0
+                } else {
+                    continue;
+                };
+                if !face.has_glyph(ch) {
+                    continue;
+                }
+                if best.is_none_or(|(best_score, best_order)| {
+                    (score, face.order) < (best_score, best_order)
+                }) {
+                    best = Some((score, face.order));
+                }
+            }
+        }
+
+        // libass asks fontconfig for a fallback family that covers the glyph. Without a
+        // fontconfig dependency, rank every covering face by the same attributes and keep the
+        // attachment/system priority for equal scores.
+        if best.is_none() {
+            for face in &self.faces {
+                if !face.has_glyph(ch) {
+                    continue;
+                }
+                let score = face.similarity(requested_weight, italic);
+                if best.is_none_or(|(best_score, best_order)| {
+                    (score, face.order) < (best_score, best_order)
+                }) {
+                    best = Some((score, face.order));
+                }
+            }
+        }
+
+        let (_, order) = best?;
+        self.faces
+            .iter()
+            .find(|face| face.order == order)
+            .map(Face::face_ref)
+    }
+
     pub fn pack(
         &mut self,
         text: &str,
@@ -188,9 +420,11 @@ impl Catalog {
                     if face.variable {
                         font.set_weight(650.0);
                     }
-                    let description =
-                        format!("{} · face {} · peso {}", face.name, face.index, face.weight);
-                    eprintln!("rpv: legenda: {description}");
+                    let description = format!(
+                        "{} · face {} · weight {}",
+                        face.name, face.index, face.tt_weight
+                    );
+                    eprintln!("rpv: subtitle: {description}");
                     self.selected.push(description);
                     face.loaded = Some(font);
                 }
@@ -242,6 +476,65 @@ impl Catalog {
         Ok((atlas.pack(&quads), maximum_width.max(0) as u32))
     }
 }
+
+fn names_equal(a: &str, b: &str) -> bool {
+    a == b || a.eq_ignore_ascii_case(b)
+}
+
+/// All localized values of one `name` table ID, preserving table order and dropping duplicates.
+fn localized_names(font: &FontRef, id: StringId) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in font.localized_strings(id) {
+        let name = name.to_string();
+        if !name.is_empty() && !names.iter().any(|seen| names_equal(seen, &name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Reads OS/2 weight and style bits exactly as libass's `ass_face_get_weight` and
+/// `ass_face_get_style_flags`, falling back to `head.macStyle` and then to skrifa's attributes.
+fn os2_metrics(font: &FontRef) -> (i32, bool, bool) {
+    if let Some(data) = font.table_data(Tag::new(b"OS/2")) {
+        let bytes = data.as_bytes();
+        if bytes.len() >= 64 {
+            let class = u16::from_be_bytes([bytes[4], bytes[5]]) as i32;
+            let selection = u16::from_be_bytes([bytes[62], bytes[63]]);
+            let bold = selection & (1 << 5) != 0;
+            let weight = match class {
+                0 => 300 * i32::from(bold) + 400,
+                1 => 100,
+                2 => 200,
+                3 => 300,
+                4 => 350,
+                5 => 400,
+                6 => 600,
+                7 => 700,
+                8 => 800,
+                9 => 900,
+                class => class,
+            };
+            return (weight, selection & 1 != 0, bold);
+        }
+    }
+    if let Some(data) = font.table_data(Tag::new(b"head")) {
+        let bytes = data.as_bytes();
+        if bytes.len() >= 46 {
+            let style = u16::from_be_bytes([bytes[44], bytes[45]]);
+            let bold = style & 1 != 0;
+            return (if bold { 700 } else { 400 }, style & 2 != 0, bold);
+        }
+    }
+    let attributes = font.attributes();
+    let weight = attributes.weight.value() as i32;
+    (weight, attributes.style != Style::Normal, weight >= 700)
+}
+
+fn postscript_outlines(font: &FontRef) -> bool {
+    font.table_data(Tag::new(b"CFF ")).is_some() || font.table_data(Tag::new(b"CFF2")).is_some()
+}
+
 fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
@@ -265,6 +558,44 @@ fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    fn load(path: &str) -> (String, Vec<u8>) {
+        (
+            Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            std::fs::read(path).unwrap(),
+        )
+    }
+
+    fn fonts(paths: &[&str]) -> Vec<(String, Vec<u8>)> {
+        paths.iter().map(|path| load(path)).collect()
+    }
+
+    fn attachment_catalog(paths: &[&str]) -> Catalog {
+        let mut catalog = Catalog {
+            faces: vec![],
+            selected: vec![],
+        };
+        catalog.add_sources(&fonts(paths), None);
+        catalog.finish()
+    }
+
+    const ARIAL: &str = "/usr/share/fonts/msttcore/arial.ttf";
+    const ARIAL_BOLD: &str = "/usr/share/fonts/msttcore/arialbd.ttf";
+    const ARIAL_ITALIC: &str = "/usr/share/fonts/msttcore/ariali.ttf";
+    const ARIAL_BOLD_ITALIC: &str = "/usr/share/fonts/msttcore/arialbi.ttf";
+    const CJK: &str = "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc";
+
+    fn has_arial() -> bool {
+        [ARIAL, ARIAL_BOLD, ARIAL_ITALIC, ARIAL_BOLD_ITALIC]
+            .iter()
+            .all(|path| Path::new(path).exists())
+    }
+
     #[test]
     fn system_discovery_falls_back_by_cmap_for_japanese_and_arabic() {
         let mut catalog = Catalog::discover(&[], None);
@@ -272,5 +603,179 @@ mod tests {
         assert!(width > 100);
         assert!(packed[1] > 3);
         assert!(catalog.selected.len() >= 2, "{:?}", catalog.selected);
+    }
+
+    #[test]
+    fn family_full_name_and_postscript_name_all_match_ignoring_case() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL, ARIAL_BOLD]);
+        for name in ["Arial", "arial", "ARIAL"] {
+            let face = catalog.select(name, 400, false, 'A').unwrap();
+            assert_eq!(face.full_name, "Arial");
+            assert_eq!(face.index, 0);
+        }
+        let by_full = catalog.select("Arial Bold", 400, false, 'A').unwrap();
+        assert_eq!(by_full.full_name, "Arial Bold");
+        let by_postscript = catalog.select("ArialMT", 400, false, 'A').unwrap();
+        assert_eq!(by_postscript.full_name, "Arial");
+    }
+
+    #[test]
+    fn bold_weight_one_means_700_and_exact_weights_are_kept() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL, ARIAL_BOLD]);
+        assert_eq!(
+            catalog.select("Arial", 1, false, 'A').unwrap().full_name,
+            "Arial Bold"
+        );
+        assert_eq!(
+            catalog.select("Arial", 700, false, 'A').unwrap().full_name,
+            "Arial Bold"
+        );
+        assert_eq!(
+            catalog.select("Arial", 400, false, 'A').unwrap().full_name,
+            "Arial"
+        );
+        // Neither face is 500; the closer regular face wins.
+        assert_eq!(
+            catalog.select("Arial", 500, false, 'A').unwrap().full_name,
+            "Arial"
+        );
+        // Values 2..99 are invalid in libass and fall back to the style weight.
+        assert_eq!(
+            catalog.select("Arial", 2, false, 'A').unwrap().full_name,
+            "Arial"
+        );
+    }
+
+    #[test]
+    fn italic_requests_italic_faces_and_upright_requests_avoid_them() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL, ARIAL_ITALIC, ARIAL_BOLD_ITALIC]);
+        assert_eq!(
+            catalog.select("Arial", 400, true, 'A').unwrap().full_name,
+            "Arial Italic"
+        );
+        assert_eq!(
+            catalog.select("Arial", 700, true, 'A').unwrap().full_name,
+            "Arial Bold Italic"
+        );
+        assert_eq!(
+            catalog.select("Arial", 400, false, 'A').unwrap().full_name,
+            "Arial"
+        );
+    }
+
+    #[test]
+    fn leading_at_sign_is_vertical_and_ignored_for_face_choice() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL, ARIAL_BOLD]);
+        let plain = catalog.select("Arial", 400, false, 'A').unwrap();
+        let vertical = catalog.select("@Arial", 400, false, 'A').unwrap();
+        assert_eq!(plain, vertical);
+    }
+
+    #[test]
+    fn attached_faces_win_ties_against_identical_system_faces() {
+        if !has_arial() || !Path::new(CJK).exists() {
+            eprintln!("skipping: test fonts not installed");
+            return;
+        }
+        let catalog = Catalog::discover(&fonts(&[CJK]), None);
+        let face = catalog
+            .select("Noto Sans CJK JP", 400, false, 'あ')
+            .unwrap();
+        assert!(
+            face.attachment.is_some(),
+            "the attached copy must win: {face:?}"
+        );
+        assert_eq!(face.path, None);
+
+        let system = catalog
+            .select("Arial", 400, false, 'A')
+            .expect("system Arial remains available");
+        assert!(system.attachment.is_none());
+        assert!(system.path.is_some());
+    }
+
+    #[test]
+    fn fallback_by_cmap_picks_a_face_that_covers_the_character() {
+        if !has_arial() || !Path::new(CJK).exists() {
+            eprintln!("skipping: test fonts not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL, CJK]);
+        let face = catalog.select("Arial", 400, false, 'あ').unwrap();
+        assert!(face.full_name.contains("Noto Sans CJK"), "{face:?}");
+        assert!(face.index < 10);
+        assert_eq!(catalog.select("Arial", 400, false, '\u{10FFFF}'), None);
+    }
+
+    #[test]
+    fn collection_faces_are_selected_by_their_index() {
+        let cambria = "/usr/share/fonts/msttcore/cambria.ttc";
+        if !Path::new(cambria).exists() {
+            eprintln!("skipping: Cambria collection not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[cambria]);
+        let regular = catalog.select("Cambria", 400, false, 'A').unwrap();
+        assert_eq!((regular.index, regular.full_name.as_str()), (0, "Cambria"));
+        let math = catalog.select("Cambria Math", 400, false, 'A').unwrap();
+        assert_eq!((math.index, math.full_name.as_str()), (1, "Cambria Math"));
+    }
+
+    #[test]
+    fn variable_cjk_face_is_still_found_by_family_and_reports_its_face() {
+        if !Path::new(CJK).exists() {
+            eprintln!("skipping: Noto CJK not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[CJK]);
+        let face = catalog
+            .select("Noto Sans CJK JP", 400, false, 'あ')
+            .unwrap();
+        assert_eq!(face.index, 0, "{face:?}");
+        assert_eq!(face.family, "Noto Sans CJK JP");
+    }
+
+    #[test]
+    fn missing_family_falls_back_to_coverage_and_never_invents_a_face() {
+        if !Path::new(CJK).exists() {
+            eprintln!("skipping: Noto CJK not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[CJK]);
+        let face = catalog
+            .select("Family That Does Not Exist", 400, false, 'あ')
+            .unwrap();
+        assert!(face.full_name.contains("Noto Sans CJK"), "{face:?}");
+        assert_eq!(
+            catalog.select("Family That Does Not Exist", 400, false, '\u{10FFFF}'),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_char_means_no_glyph_requirement() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[ARIAL]);
+        assert!(catalog.select("Arial", 400, false, '\0').is_some());
+        assert_eq!(catalog.select("Arial", 400, false, '\u{10FFFF}'), None);
     }
 }
