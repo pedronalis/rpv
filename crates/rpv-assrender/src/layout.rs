@@ -1,0 +1,2504 @@
+//! Glyph layout for ASS events.
+//!
+//! The renderer turns a parsed [`rpv_ass::Script`] into positioned glyphs at a video timestamp.
+//! It follows libass's pipeline: apply the override tags into a per-glyph state, select fonts by
+//! character coverage, shape with HarfRust, wrap the lines, place them with the style margins and
+//! alignment, and finally push non-positioned events of the same layer apart.
+//!
+//! This stage stops before rasterization. `EventLayout::ink` is the box the event's glyphs (plus
+//! border, shadow and bevel padding) cover, which is what the libass oracle's image list exposes;
+//! `GlyphLayout` carries the state the rasterizer consumes in `render.rs`.
+
+use crate::FontSelector;
+use crate::drawing::{Drawing, parse_drawing};
+use crate::state::{ClipState, EffectKind, GlyphStyle, RenderState, StyleData, default_style};
+use rpv_ass::{KaraokeKind, Script, Span, Tag};
+use rpv_text::catalog::FaceRef;
+use rpv_text::outline::Outline;
+use rpv_text::shape::{FaceShaper, FontMetrics, GlyphBounds};
+use std::{collections::HashMap, sync::Arc};
+
+/// A rectangle in output pixels. `x`/`y` are the top-left corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    pub fn right(&self) -> i32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    fn union(self, other: Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    fn shift_y(mut self, shift: i32) -> Rect {
+        self.y = self.y.saturating_add(shift);
+        self
+    }
+}
+
+/// `\clip`/`\iclip` state, with any rectangle already converted to output pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    pub inverse: bool,
+    /// Rectangle clip in output pixels, clipped to the video area.
+    pub rect: Option<Rect>,
+    /// Vector clip; the drawing commands are in script coordinates and still need outlining.
+    pub drawing: Option<ClipDrawing>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipDrawing {
+    pub scale: u32,
+    pub commands: String,
+}
+
+/// Karaoke state of one glyph. `progress` is how much of its word is already filled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Karaoke {
+    pub kind: Option<KaraokeKind>,
+    pub progress: f64,
+    /// libass fills right-to-left when the event's `\frz` is between 90 and 270 degrees.
+    pub reversed: bool,
+    /// Device-space horizontal extent of this glyph's karaoke word.
+    pub word_left: f64,
+    pub word_right: f64,
+}
+
+impl Default for Karaoke {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            progress: 0.0,
+            reversed: false,
+            word_left: 0.0,
+            word_right: 0.0,
+        }
+    }
+}
+
+/// One positioned glyph, before rasterization.
+#[derive(Clone, Debug)]
+pub struct GlyphLayout {
+    pub glyph_id: u32,
+    pub font: FaceRef,
+    /// Requested weight after `\b` resolution, and whether italic was requested. The face may
+    /// lack that style, in which case the rasterizer fakes it like libass.
+    pub bold_weight: u16,
+    pub italic: bool,
+    /// libass run index inside the event. Glyphs of a run share one combined bitmap before
+    /// border, `\be` and `\blur`; a new run starts at a style change, a line start, a karaoke
+    /// word or a vector drawing.
+    pub run: u32,
+    /// Baseline pen position in output pixels.
+    pub x: f64,
+    pub y: f64,
+    /// Advance used to lay out the next glyph, including `\fsp`.
+    pub advance: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub rotate_x: f64,
+    pub rotate_y: f64,
+    pub rotate_z: f64,
+    pub shear_x: f64,
+    pub shear_y: f64,
+    /// Font pixel size used to extract the outline (0 for drawings).
+    pub size: f64,
+    /// Ascender and descender in output pixels, for shear and border-style 3 boxes.
+    pub asc: f64,
+    pub desc: f64,
+    /// Rotation origin in output pixels (`\org`, or the event's base point).
+    pub center_x: f64,
+    pub center_y: f64,
+    /// `\pbo` baseline offset of drawings, in script pixels.
+    pub pbo: f64,
+    /// `BorderStyle` of the glyph (1 outline, 3 opaque box).
+    pub border_style: i32,
+    /// Vector drawing instead of a font glyph.
+    pub drawing: Option<Arc<Drawing>>,
+    /// `\p` scale of the drawing.
+    pub drawing_scale: u32,
+    /// Primary, secondary, outline and back colours, with `\fad` already applied to alpha.
+    pub colors: [rpv_ass::Color; 4],
+    /// Alpha of each colour before the fade multiplier, as libass keeps for karaoke shadows.
+    pub pre_fade_alpha: [u8; 4],
+    pub border: (f64, f64),
+    pub shadow: (f64, f64),
+    pub blur: f64,
+    pub bevel: u8,
+    /// Outline box of this glyph in output pixels (border and shadow excluded).
+    pub ink: Option<Rect>,
+    pub karaoke: Karaoke,
+}
+
+/// One visible event at a timestamp.
+#[derive(Clone, Debug)]
+pub struct EventLayout {
+    /// Index in the renderer's dialogue list (`Script::events` without comments).
+    pub index: usize,
+    pub layer: i32,
+    pub read_order: usize,
+    /// Box libass uses for collision (`EventImages::left/top/width/height`).
+    pub rect: Rect,
+    /// Box the event's images cover, before clipping.
+    pub ink: Rect,
+    pub clip: Option<Clip>,
+    /// Whether libass would push this event away from earlier events in its layer.
+    pub collides: bool,
+    /// libass internal alignment of the event (`\an`/`\a` applied).
+    pub alignment: i32,
+    /// Vertical shift applied by collision resolution.
+    pub shift_y: i32,
+    pub glyphs: Vec<GlyphLayout>,
+    /// Character index in the event text for each glyph (karaoke and debugging).
+    pub text_indexes: Vec<usize>,
+}
+
+/// All events visible at one timestamp, in layer/read-order order.
+#[derive(Clone, Debug, Default)]
+pub struct LayoutFrame {
+    pub events: Vec<EventLayout>,
+}
+
+pub struct LayoutEngine {
+    fonts: FontManager,
+    styles: Vec<Arc<StyleData>>,
+    events: Vec<EventData>,
+    play_res: (u32, u32),
+    layout_res: (u32, u32),
+    scaled_border_and_shadow: bool,
+    kerning: bool,
+    wrap_style: u8,
+    width: u32,
+    height: u32,
+    screen_scale_x: f64,
+    screen_scale_y: f64,
+    border_scale_x: f64,
+    border_scale_y: f64,
+    blur_scale_x: f64,
+    blur_scale_y: f64,
+    last_visible: Vec<usize>,
+    last_layout: Option<LayoutFrame>,
+    time_index: TimeIndex,
+}
+
+/// Static interval index over event start/end times.
+///
+/// A frame only needs the events whose `[start, end)` contains the timestamp. Scanning the
+/// whole event list on every cached frame is what made the fast path slower than libass's
+/// `detect_change`; the segment tree below visits only matching events plus the path to them.
+struct TimeIndex {
+    /// Event indices ordered by start time.
+    order: Vec<usize>,
+    starts: Vec<i64>,
+    /// Max `end_ms` in each node of a segment tree over `order`.
+    end_max: Vec<i64>,
+    leaves: usize,
+}
+
+impl TimeIndex {
+    fn new(events: &[EventData]) -> Self {
+        let mut order: Vec<usize> = (0..events.len()).collect();
+        order.sort_by_key(|&index| (events[index].start_ms, index));
+        let starts: Vec<i64> = order.iter().map(|&index| events[index].start_ms).collect();
+        let leaves = order.len().next_power_of_two().max(1);
+        let mut end_max = vec![i64::MIN; 2 * leaves];
+        for (slot, &index) in order.iter().enumerate() {
+            end_max[leaves + slot] = events[index].end_ms;
+        }
+        for node in (1..leaves).rev() {
+            end_max[node] = end_max[2 * node].max(end_max[2 * node + 1]);
+        }
+        TimeIndex {
+            order,
+            starts,
+            end_max,
+            leaves,
+        }
+    }
+
+    /// Appends the dialogue indices visible at `time_ms`, at most `cap`, in index order.
+    fn visible(&self, events: &[EventData], time_ms: i64, cap: usize, out: &mut Vec<usize>) {
+        out.clear();
+        let hi = self.starts.partition_point(|&start| start <= time_ms);
+        if hi == 0 {
+            return;
+        }
+        let mut stack = vec![(1usize, 0usize, self.leaves)];
+        while let Some((node, left, right)) = stack.pop() {
+            if left >= hi || self.end_max[node] <= time_ms {
+                continue;
+            }
+            if right - left == 1 {
+                let index = self.order[left];
+                // Recheck: a padded leaf uses `i64::MIN`, but real leaves can end early.
+                if events[index].end_ms > time_ms {
+                    out.push(index);
+                }
+                if out.len() >= cap {
+                    break;
+                }
+                continue;
+            }
+            let middle = (left + right) / 2;
+            stack.push((2 * node + 1, middle, right));
+            stack.push((2 * node, left, middle));
+        }
+        out.sort_unstable();
+    }
+}
+
+fn dynamic_event(spans: &[Span]) -> bool {
+    spans.iter().any(|span| match span {
+        Span::Tags(tags) => tags.iter().any(|tag| {
+            matches!(
+                tag,
+                Tag::Move { .. }
+                    | Tag::Fade(_)
+                    | Tag::FadeSimple { .. }
+                    | Tag::Transform(_)
+                    | Tag::Karaoke { .. }
+                    | Tag::KaraokeTiming { .. }
+            )
+        }),
+        _ => false,
+    })
+}
+
+struct EventData {
+    layer: i32,
+    start_ms: i64,
+    end_ms: i64,
+    read_order: usize,
+    spans: Vec<Span>,
+    style: usize,
+    margin_l: i32,
+    margin_r: i32,
+    margin_v: i32,
+    /// An event whose tags or karaoke change with time must be laid out on every frame.
+    dynamic: bool,
+}
+
+/// Font database plus the caches layout needs per face/glyph/size.
+struct FontManager {
+    selector: FontSelector,
+    /// fontconfig substitutes unknown families with the system sans-serif; without linking
+    /// fontconfig, pick the same common default family when it is installed.
+    default_family: Option<String>,
+    data: HashMap<u32, Arc<[u8]>>,
+    shapers: HashMap<u32, FaceShaper>,
+    primary: HashMap<(String, u16, bool), Option<FaceRef>>,
+    chars: HashMap<(String, u16, bool, char), Option<FaceRef>>,
+    metrics: HashMap<(u32, u64), Option<FontMetrics>>,
+    bounds: HashMap<(u32, u32, u64), Option<GlyphBounds>>,
+    outlines: HashMap<(u32, u32, u64), Option<Arc<Outline>>>,
+    drawings: HashMap<String, Option<Arc<Drawing>>>,
+}
+
+impl FontManager {
+    fn new(selector: FontSelector) -> Self {
+        let default_family = [
+            "Inter",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Arial",
+        ]
+        .into_iter()
+        .find(|family| selector.has_family(family))
+        .map(str::to_string);
+        Self {
+            selector,
+            default_family,
+            data: HashMap::new(),
+            shapers: HashMap::new(),
+            primary: HashMap::new(),
+            chars: HashMap::new(),
+            metrics: HashMap::new(),
+            bounds: HashMap::new(),
+            outlines: HashMap::new(),
+            drawings: HashMap::new(),
+        }
+    }
+
+    fn shaper(&mut self, face: &FaceRef) -> Option<&FaceShaper> {
+        if !self.shapers.contains_key(&face.order) {
+            let data = match self.data.get(&face.order) {
+                Some(data) => data.clone(),
+                None => {
+                    let data = self.selector.face_data(face)?;
+                    self.data.insert(face.order, data.clone());
+                    data
+                }
+            };
+            let shaper = FaceShaper::new(data, face.index).ok()?;
+            self.shapers.insert(face.order, shaper);
+        }
+        self.shapers.get(&face.order)
+    }
+
+    fn face_for(&mut self, style: &GlyphStyle, ch: char) -> Option<FaceRef> {
+        let family = if self.selector.has_family(&style.family) {
+            style.family.clone()
+        } else {
+            self.default_family
+                .clone()
+                .unwrap_or_else(|| style.family.clone())
+        };
+        let key = (family, style.weight(), style.italic());
+        let primary = self
+            .primary
+            .entry(key.clone())
+            .or_insert_with(|| self.selector.select(&key.0, key.1, key.2, '\0'))
+            .clone();
+        let char_key = (key.0.clone(), key.1, key.2, ch);
+        if let Some(cached) = self.chars.get(&char_key) {
+            return cached.clone().or_else(|| primary.clone());
+        }
+        let Some(primary_face) = primary else {
+            let selected = self.selector.select(&key.0, key.1, key.2, ch);
+            self.chars.insert(char_key, selected.clone());
+            return selected;
+        };
+        let covers = self
+            .shaper(&primary_face)
+            .is_some_and(|shaper| shaper.covers(ch));
+        let selected = if covers {
+            Some(primary_face)
+        } else {
+            self.selector
+                .select(&key.0, key.1, key.2, ch)
+                .or(Some(primary_face))
+        };
+        self.chars.insert(char_key, selected.clone());
+        selected
+    }
+
+    fn metrics(&mut self, face: &FaceRef, size: f64) -> Option<FontMetrics> {
+        let key = (face.order, size.to_bits());
+        if let Some(cached) = self.metrics.get(&key) {
+            return *cached;
+        }
+        let metrics = self
+            .shaper(face)
+            .and_then(|shaper| shaper.metrics(size).ok());
+        self.metrics.insert(key, metrics);
+        metrics
+    }
+
+    fn bounds(&mut self, face: &FaceRef, glyph_id: u32, size: f64) -> Option<GlyphBounds> {
+        let key = (face.order, glyph_id, size.to_bits());
+        if let Some(cached) = self.bounds.get(&key) {
+            return *cached;
+        }
+        let bounds = self
+            .shaper(face)
+            .and_then(|shaper| shaper.glyph_bounds(glyph_id, size).ok().flatten());
+        self.bounds.insert(key, bounds);
+        bounds
+    }
+
+    /// Glyph outline in screen orientation (y down), cached per face/glyph/size.
+    fn outline(&mut self, face: &FaceRef, glyph_id: u32, size: f64) -> Option<Arc<Outline>> {
+        let key = (face.order, glyph_id, size.to_bits());
+        if let Some(cached) = self.outlines.get(&key) {
+            return cached.clone();
+        }
+        let outline = self
+            .shaper(face)
+            .and_then(|shaper| shaper.outline(glyph_id, size).ok().flatten())
+            .map(|outline| Arc::new(outline.flip_y()));
+        self.outlines.insert(key, outline.clone());
+        outline
+    }
+
+    fn drawing(&mut self, text: &str) -> Option<Arc<Drawing>> {
+        if let Some(cached) = self.drawings.get(text) {
+            return cached.clone();
+        }
+        let drawing = parse_drawing(text)
+            .filter(|drawing| !drawing.is_empty())
+            .map(Arc::new);
+        self.drawings.insert(text.to_string(), drawing.clone());
+        drawing
+    }
+
+    fn shape(
+        &mut self,
+        face: &FaceRef,
+        text: &str,
+        size: f64,
+        rtl: bool,
+        spacing: bool,
+        kerning: bool,
+    ) -> Vec<rpv_text::shape::ShapedGlyph> {
+        self.shaper(face)
+            .and_then(|shaper| shaper.shape(text, size, rtl, spacing, kerning).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// The output-pixel scales the raster stage needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Scales {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub border_x: f64,
+    pub border_y: f64,
+    pub blur_x: f64,
+    pub blur_y: f64,
+}
+
+impl LayoutEngine {
+    /// Builds a layout engine for one ASS script.
+    ///
+    /// PlayRes (and LayoutRes, when present) come from the script. The output area defaults to
+    /// PlayRes and can be changed with [`LayoutEngine::set_frame_size`]; fonts are looked up
+    /// through `fonts`.
+    pub fn new(script: &Script, fonts: FontSelector) -> Self {
+        let play_res = match (script.info.play_res_x, script.info.play_res_y) {
+            (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
+            (None, None) => (384, 288),
+            (Some(1280), None) => (1280, 1024),
+            (Some(x), None) => (x, ((u64::from(x) * 3) / 4).max(1) as u32),
+            (None, Some(1024)) => (1280, 1024),
+            (None, Some(y)) => (((u64::from(y) * 4) / 3).max(1) as u32, y),
+            _ => (384, 288),
+        };
+        let layout_res = match (script.info.layout_res_x, script.info.layout_res_y) {
+            (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
+            _ => play_res,
+        };
+        let styles: Vec<Arc<StyleData>> = script
+            .styles
+            .iter()
+            .map(|style| Arc::new(StyleData::from_ass(style, script.format)))
+            .collect();
+        let events: Vec<EventData> = script
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.kind == rpv_ass::EventKind::Dialogue)
+            .map(|(read_order, event)| EventData {
+                layer: event.layer,
+                start_ms: i64::from(event.start_cs) * 10,
+                end_ms: i64::from(event.end_cs) * 10,
+                read_order,
+                spans: event.spans.clone(),
+                style: script
+                    .styles
+                    .iter()
+                    .position(|style| style.name == event.style)
+                    .unwrap_or(usize::MAX),
+                margin_l: event.margin_l,
+                margin_r: event.margin_r,
+                margin_v: event.margin_v,
+                dynamic: dynamic_event(&event.spans),
+            })
+            .collect();
+        let time_index = TimeIndex::new(&events);
+        let mut engine = Self {
+            fonts: FontManager::new(fonts),
+            styles,
+            events,
+            play_res,
+            layout_res,
+            scaled_border_and_shadow: script.info.scaled_border_and_shadow.unwrap_or(false),
+            kerning: script.info.kerning.unwrap_or(false),
+            wrap_style: script.info.wrap_style.unwrap_or(0),
+            width: play_res.0,
+            height: play_res.1,
+            screen_scale_x: 1.0,
+            screen_scale_y: 1.0,
+            border_scale_x: 1.0,
+            border_scale_y: 1.0,
+            blur_scale_x: 1.0,
+            blur_scale_y: 1.0,
+            last_visible: Vec::new(),
+            last_layout: None,
+            time_index,
+        };
+        engine.set_frame_size(play_res.0, play_res.1, play_res.0, play_res.1);
+        engine
+    }
+
+    /// Sets the output bitmap area (`frame_w` x `frame_h`) and the video area used to scale the
+    /// script. A zero video size means "same as the frame".
+    pub fn set_frame_size(&mut self, frame_w: u32, frame_h: u32, video_w: u32, video_h: u32) {
+        let video_w = if video_w == 0 { frame_w } else { video_w };
+        let video_h = if video_h == 0 { frame_h } else { video_h };
+        self.width = frame_w.max(1);
+        self.height = frame_h.max(1);
+        let video_w = f64::from(video_w.max(1));
+        let video_h = f64::from(video_h.max(1));
+        self.last_layout = None;
+        self.last_visible.clear();
+        self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
+        self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
+        self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
+        self.blur_scale_y = video_h / f64::from(self.layout_res.1.max(1));
+        if self.scaled_border_and_shadow {
+            self.border_scale_x = self.screen_scale_x;
+            self.border_scale_y = self.screen_scale_y;
+        } else {
+            self.border_scale_x = self.blur_scale_x;
+            self.border_scale_y = self.blur_scale_y;
+        }
+    }
+
+    /// Scales used by the raster stage for this frame size.
+    pub fn scales(&self) -> Scales {
+        Scales {
+            screen_x: self.screen_scale_x,
+            screen_y: self.screen_scale_y,
+            border_x: self.border_scale_x,
+            border_y: self.border_scale_y,
+            blur_x: self.blur_scale_x,
+            blur_y: self.blur_scale_y,
+        }
+    }
+
+    /// Frame area in pixels.
+    pub fn frame_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Glyph outline in screen orientation, for the raster stage.
+    pub fn glyph_outline(
+        &mut self,
+        face: &FaceRef,
+        glyph_id: u32,
+        size: f64,
+    ) -> Option<Arc<Outline>> {
+        self.fonts.outline(face, glyph_id, size)
+    }
+
+    /// Lays out every visible event at `time_ms`, resolving collisions within each layer.
+    /// Indices of dialogues visible at `time_ms`, bounded so a crafted script cannot force
+    /// unbounded work.
+    fn visible_indices(&self, time_ms: i64) -> Vec<usize> {
+        let mut visible = Vec::new();
+        self.time_index
+            .visible(&self.events, time_ms, 512, &mut visible);
+        visible
+    }
+
+    /// Whether the next [`LayoutEngine::layout`] call would return exactly the previous frame.
+    ///
+    /// A frame is unchanged when the same events are visible and none of them carries a tag
+    /// whose value depends on time (`\move`, fades, `\t`, karaoke). This lets the renderer
+    /// skip layout and rasterization entirely, matching libass's cached-image fast path.
+    pub fn layout_is_unchanged(&mut self, time_ms: i64) -> bool {
+        let visible = self.visible_indices(time_ms);
+        self.last_layout.is_some()
+            && visible == self.last_visible
+            && visible.iter().all(|&index| !self.events[index].dynamic)
+    }
+
+    pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
+        let visible = self.visible_indices(time_ms);
+        let mut events: Vec<EventLayout> = visible
+            .iter()
+            .copied()
+            .filter_map(|index| self.layout_event(index, time_ms))
+            .collect();
+        events.sort_by_key(|event| (event.layer, event.read_order));
+
+        let mut start = 0;
+        while start < events.len() {
+            let layer = events[start].layer;
+            let mut end = start + 1;
+            while end < events.len() && events[end].layer == layer {
+                end += 1;
+            }
+            let mut used: Vec<Rect> = Vec::new();
+            for event in &mut events[start..end] {
+                if !event.collides || event.rect.is_empty() {
+                    continue;
+                }
+                let mut rect = event.rect;
+                let direction = if event.alignment & 12 == 0 { -1 } else { 1 };
+                let shift = fit_rect(&mut rect, &mut used, direction);
+                if shift != 0 {
+                    event.shift_y = shift;
+                    event.rect = event.rect.shift_y(shift);
+                    event.ink = event.ink.shift_y(shift);
+                    for glyph in &mut event.glyphs {
+                        glyph.y += f64::from(shift);
+                        if let Some(ink) = &mut glyph.ink {
+                            *ink = ink.shift_y(shift);
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+        let layout = LayoutFrame { events };
+        self.last_visible = visible;
+        self.last_layout = Some(layout.clone());
+        layout
+    }
+
+    /// Lays out one dialogue without collision resolution. `index` is its position in the
+    /// dialogue list (comments skipped), not its index in `Script::events`; that original index is
+    /// returned as [`EventLayout::read_order`]. Returns `None` when the event is not visible, has
+    /// no drawable text, or consists only of a vector drawing.
+    pub fn layout_event(&mut self, index: usize, time_ms: i64) -> Option<EventLayout> {
+        if !self.is_visible(index, time_ms) {
+            return None;
+        }
+        let event = self.events.get(index)?;
+        let style = match self.styles.get(event.style) {
+            Some(style) => style.clone(),
+            None => Arc::new(default_style()),
+        };
+        let duration_ms = event.end_ms.saturating_sub(event.start_ms);
+        let mut state = RenderState::new(
+            style.clone(),
+            self.wrap_style,
+            event.start_ms,
+            duration_ms,
+            time_ms,
+            self.play_res,
+        );
+
+        let chars = build_chars(
+            &mut self.fonts,
+            &mut state,
+            &event.spans,
+            &self.styles,
+            &style,
+            self.screen_scale_y,
+        );
+        if chars
+            .iter()
+            .all(|ch| ch.ch == '\n' || ch.ch.is_whitespace())
+        {
+            return None;
+        }
+        let base_rtl = state.encoding == -1;
+        let alignment = state.alignment;
+
+        let margin_l = if event.margin_l != 0 {
+            event.margin_l
+        } else {
+            style.margin_l
+        };
+        let margin_r = if event.margin_r != 0 {
+            event.margin_r
+        } else {
+            style.margin_r
+        };
+        let margin_v = if event.margin_v != 0 {
+            event.margin_v
+        } else {
+            style.margin_v
+        };
+        let max_text_width =
+            (f64::from(self.play_res.0) - f64::from(margin_l) - f64::from(margin_r))
+                * self.screen_scale_x;
+        let wrap_style = state.wrap_style;
+        let words = karaoke_words(&chars);
+
+        let mut placed: Vec<PlacedGlyph> = Vec::new();
+        let mut line_asc: Vec<f64> = Vec::new();
+        let mut line_desc: Vec<f64> = Vec::new();
+        let mut line_border: Vec<(f64, f64)> = Vec::new();
+        let mut char_x: HashMap<usize, f64> = HashMap::new();
+        let mut char_advance: HashMap<usize, f64> = HashMap::new();
+        let mut line_of_char: HashMap<usize, usize> = HashMap::new();
+
+        for explicit_line in explicit_lines(&chars) {
+            let shape = shape_line(
+                &mut self.fonts,
+                &chars,
+                &explicit_line.content,
+                base_rtl,
+                self.screen_scale_x,
+                self.kerning,
+            );
+            let widths: Vec<f64> = explicit_line
+                .content
+                .iter()
+                .map(|&index| shape.char_widths.get(&index).copied().unwrap_or(0.0))
+                .collect();
+            let ink: Vec<(f64, f64)> = explicit_line
+                .content
+                .iter()
+                .map(|&index| shape.char_ink.get(&index).copied().unwrap_or((0.0, 0.0)))
+                .collect();
+            let mut wraps = wrap_line(
+                &chars,
+                &explicit_line.content,
+                &widths,
+                &ink,
+                max_text_width,
+                wrap_style,
+            );
+            if wraps.is_empty() {
+                wraps.push((0, 0));
+            }
+            for (start, end) in wraps {
+                let segment = &explicit_line.content[start..end];
+                let line_index = line_asc.len();
+                let line = place_line(&shape, &chars, segment);
+                let mut asc = 0.0f64;
+                let mut desc = 0.0f64;
+                let mut max_border_x = 0.0f64;
+                let mut max_border_y = 0.0f64;
+                for glyph in &line.glyphs {
+                    let glyph_style = &chars[glyph.char_index].style;
+                    if let Some(drawing) = &glyph.drawing {
+                        let scale_y = glyph_style.scale_y
+                            * drawing_unit(glyph.drawing_scale)
+                            * self.screen_scale_y;
+                        asc = asc.max((drawing.height - glyph.pbo) * scale_y);
+                        desc = desc.max(glyph.pbo * scale_y);
+                    } else if let Some(metrics) = self.fonts.metrics(&glyph.face, glyph.size) {
+                        asc = asc.max(metrics.ascender * glyph_style.scale_y);
+                        desc = desc.max(metrics.descender * glyph_style.scale_y);
+                    }
+                    max_border_x = max_border_x.max(glyph_style.border_x);
+                    max_border_y = max_border_y.max(glyph_style.border_y);
+                }
+                let empty_line = line.glyphs.is_empty();
+                if let Some(terminator) = explicit_line.terminator {
+                    let style = &chars[terminator].style;
+                    // libass halves the metrics of a line that only contains the `\N` glyph.
+                    let factor = if empty_line { 0.5 } else { 1.0 };
+                    if let Some(face) = &chars[terminator].face
+                        && let Some(metrics) = self.fonts.metrics(face, chars[terminator].size)
+                    {
+                        asc = asc.max(metrics.ascender * style.scale_y * factor);
+                        desc = desc.max(metrics.descender * style.scale_y * factor);
+                    }
+                    max_border_x = max_border_x.max(style.border_x);
+                    max_border_y = max_border_y.max(style.border_y);
+                }
+                line_asc.push(asc);
+                line_desc.push(desc);
+                line_border.push((max_border_x, max_border_y));
+                for glyph in line.glyphs {
+                    char_x
+                        .entry(glyph.char_index)
+                        .or_insert(glyph.x - glyph.offset_x);
+                    *char_advance.entry(glyph.char_index).or_insert(0.0) += glyph.advance;
+                    line_of_char.insert(glyph.char_index, line_index);
+                    placed.push(glyph);
+                }
+            }
+        }
+        if line_asc.is_empty() {
+            return None;
+        }
+
+        // libass's `wrap_lines_measure`: a line's baseline advances by the previous line's
+        // descender plus the next line's ascender.
+        let line_count = line_asc.len();
+        let mut line_y = vec![0.0f64; line_count];
+        for line in 1..line_count {
+            line_y[line] = line_y[line - 1] + line_desc[line - 1] + line_asc[line];
+        }
+        let text_height: f64 = line_asc
+            .iter()
+            .zip(&line_desc)
+            .map(|(asc, desc)| asc + desc)
+            .sum();
+
+        // Horizontal alignment, from advance widths (libass's `cluster_advance`).
+        let halign = alignment & 3;
+        let mut line_widths = vec![0.0f64; line_count];
+        for (&char_index, &x) in &char_x {
+            let Some(&line) = line_of_char.get(&char_index) else {
+                continue;
+            };
+            let advance = char_advance.get(&char_index).copied().unwrap_or(0.0);
+            line_widths[line] = line_widths[line].max(x + advance);
+        }
+        let line_shift: Vec<f64> = line_widths
+            .iter()
+            .map(|width| match halign {
+                3 => max_text_width - width,
+                2 => (max_text_width - width) / 2.0,
+                _ => 0.0,
+            })
+            .collect();
+        for glyph in &mut placed {
+            glyph.x += line_shift[line_of_char[&glyph.char_index]];
+        }
+
+        let mut bbox_min = f64::INFINITY;
+        let mut bbox_max = f64::NEG_INFINITY;
+        for (&char_index, &x) in &char_x {
+            let Some(&line) = line_of_char.get(&char_index) else {
+                continue;
+            };
+            let advance = char_advance.get(&char_index).copied().unwrap_or(0.0);
+            let x = x + line_shift[line];
+            bbox_min = bbox_min.min(x);
+            bbox_max = bbox_max.max(x + advance);
+        }
+        if !bbox_min.is_finite() {
+            return None;
+        }
+        let bbox = BBox {
+            x_min: bbox_min,
+            x_max: bbox_max,
+            y_min: -line_asc[0],
+            y_max: -line_asc[0] + text_height,
+        };
+
+        let valign = alignment & 12;
+        let (device_x, device_y) = if let Some((pos_x, pos_y)) = state.pos {
+            let (base_x, base_y) = base_point(&bbox, alignment);
+            (
+                pos_x * self.screen_scale_x - base_x,
+                pos_y * self.screen_scale_y - base_y,
+            )
+        } else {
+            let device_x = f64::from(margin_l) * self.screen_scale_x;
+            let device_y = match valign {
+                4 => f64::from(margin_v) * self.screen_scale_y + line_asc[0],
+                8 => {
+                    f64::from(self.play_res.1) / 2.0 * self.screen_scale_y
+                        - (bbox.y_max + bbox.y_min) / 2.0
+                }
+                _ => {
+                    (f64::from(self.play_res.1) - f64::from(margin_v)) * self.screen_scale_y
+                        - text_height
+                        + line_asc[0]
+                }
+            };
+            (device_x, device_y)
+        };
+
+        let border_top = (self.border_scale_y * line_border[0].1 + 0.5) as i32;
+        let border_bottom = (self.border_scale_y * line_border[line_count - 1].1 + 0.5) as i32;
+        let border_x = line_border
+            .iter()
+            .map(|&(x, _)| (self.border_scale_x * x + 0.5) as i32)
+            .max()
+            .unwrap_or(0);
+        let rect = Rect {
+            x: (device_x + bbox.x_min - f64::from(border_x) + 0.5) as i32,
+            y: (device_y - line_asc[0] - f64::from(border_top)) as i32,
+            width: (bbox.x_max - bbox.x_min + 2.0 * f64::from(border_x) + 0.5) as i32,
+            height: (text_height + f64::from(border_top) + f64::from(border_bottom)) as i32,
+        };
+
+        let clip = self.device_clip(&state.clip, state.clip_active);
+        let center = match state.origin {
+            Some((x, y)) => (x * self.screen_scale_x, y * self.screen_scale_y),
+            None => {
+                let (bx, by) = base_point(&bbox, alignment);
+                (device_x + bx, device_y + by)
+            }
+        };
+
+        let mut fill_ink: Option<Rect> = None;
+        let mut outline_ink: Option<Rect> = None;
+        let mut shadow_ink: Option<Rect> = None;
+        // Assign runs in visual order. A line start breaks the run just like libass's
+        // `trim_whitespace`, and a karaoke word start is already marked in `starts_new_run`.
+        let mut char_run = vec![0u32; chars.len()];
+        let mut run = 0u32;
+        let mut previous_line: Option<usize> = None;
+        for glyph in &placed {
+            let line = line_of_char.get(&glyph.char_index).copied();
+            let starts = chars
+                .get(glyph.char_index)
+                .is_none_or(|ch| ch.starts_new_run);
+            if previous_line.is_some() && (line != previous_line || starts) {
+                run = run.saturating_add(1);
+            }
+            char_run[glyph.char_index] = run;
+            previous_line = line;
+        }
+        let mut glyphs = Vec::with_capacity(placed.len());
+        let mut text_indexes = Vec::with_capacity(placed.len());
+        for glyph in &placed {
+            let char = &chars[glyph.char_index];
+            if char.ch == '\n' || !line_of_char.contains_key(&glyph.char_index) {
+                continue;
+            }
+            let glyph_style = &char.style;
+            let x = device_x + glyph.x;
+            let y = device_y + line_y[line_of_char[&glyph.char_index]];
+            let unit = drawing_unit(glyph.drawing_scale);
+            let (ink_scale_x, ink_scale_y, asc, desc, bounds) =
+                if let Some(drawing) = &glyph.drawing {
+                    let scale_x = glyph_style.scale_x * unit * self.screen_scale_x;
+                    let scale_y = glyph_style.scale_y * unit * self.screen_scale_y;
+                    let asc_units = drawing.height - glyph.pbo;
+                    (
+                        scale_x,
+                        scale_y,
+                        asc_units * scale_y,
+                        glyph.pbo * scale_y,
+                        Some(GlyphBounds {
+                            x_min: drawing.bbox.0,
+                            x_max: drawing.bbox.2,
+                            y_min: asc_units - drawing.bbox.3,
+                            y_max: asc_units - drawing.bbox.1,
+                        }),
+                    )
+                } else {
+                    let metrics = self.fonts.metrics(&glyph.face, glyph.size);
+                    (
+                        glyph_style.scale_x,
+                        glyph_style.scale_y,
+                        metrics.map_or(0.0, |m| m.ascender * glyph_style.scale_y),
+                        metrics.map_or(0.0, |m| m.descender * glyph_style.scale_y),
+                        self.fonts.bounds(&glyph.face, glyph.glyph_id, glyph.size),
+                    )
+                };
+            let glyph_ink = bounds.map(|bounds| {
+                glyph_ink_rect(bounds, x, y, glyph_style, center, ink_scale_x, ink_scale_y)
+            });
+            if let Some(true_box) = glyph_ink {
+                // libass hands FreeType bitmaps padded to a 16-pixel allocation unit; the
+                // pad grows to the right and bottom only, and the image union inherits it.
+                // `ass_outline_to_bitmap` grows the rasterizer box by up to two pixels of
+                // safety margin before tile-aligning it to 16 pixels.
+                let fill = pad_bitmap(safety_margin(true_box));
+                let has_border = glyph_style.border_x != 0.0 || glyph_style.border_y != 0.0;
+                let outline = if has_border {
+                    pad_bitmap(safety_margin(expand(
+                        true_box,
+                        glyph_style.border_x * self.border_scale_x,
+                        glyph_style.border_y * self.border_scale_y,
+                    )))
+                } else {
+                    fill
+                };
+                fill_ink = Some(fill_ink.map_or(fill, |ink| ink.union(fill)));
+                outline_ink = Some(outline_ink.map_or(outline, |ink| ink.union(outline)));
+                if glyph_style.shadow_x != 0.0 || glyph_style.shadow_y != 0.0 {
+                    let shadow = shift_box(
+                        outline,
+                        glyph_style.shadow_x * self.border_scale_x,
+                        glyph_style.shadow_y * self.border_scale_y,
+                    );
+                    shadow_ink = Some(shadow_ink.map_or(shadow, |ink| ink.union(shadow)));
+                }
+            }
+            glyphs.push(GlyphLayout {
+                glyph_id: glyph.glyph_id,
+                font: glyph.face.clone(),
+                bold_weight: glyph_style.weight(),
+                italic: glyph_style.italic(),
+                run: char_run.get(glyph.char_index).copied().unwrap_or(0),
+                x,
+                y,
+                advance: glyph.advance,
+                scale_x: glyph_style.scale_x,
+                scale_y: glyph_style.scale_y,
+                rotate_x: glyph_style.frx,
+                rotate_y: glyph_style.fry,
+                rotate_z: glyph_style.frz,
+                shear_x: glyph_style.fax,
+                shear_y: glyph_style.fay,
+                size: glyph.size,
+                asc,
+                desc,
+                center_x: center.0,
+                center_y: center.1,
+                pbo: glyph.pbo,
+                border_style: glyph_style.border_style,
+                drawing: glyph.drawing.clone(),
+                drawing_scale: glyph.drawing_scale,
+                colors: glyph_style.colors,
+                pre_fade_alpha: [
+                    glyph_style.pre_fade[0].alpha,
+                    glyph_style.pre_fade[1].alpha,
+                    glyph_style.pre_fade[2].alpha,
+                    glyph_style.pre_fade[3].alpha,
+                ],
+                border: (glyph_style.border_x, glyph_style.border_y),
+                shadow: (glyph_style.shadow_x, glyph_style.shadow_y),
+                blur: glyph_style.blur,
+                bevel: glyph_style.be,
+                ink: glyph_ink,
+                karaoke: Karaoke::default(),
+            });
+            text_indexes.push(glyph.char_index);
+        }
+
+        // Composite bitmaps add the bevel padding to the union of the glyph bitmaps and are
+        // allocated exactly, without a second tile alignment.
+        let mut ink = fill_ink;
+        if let Some(mut outline) = outline_ink {
+            let padding = f64::from(
+                placed
+                    .iter()
+                    .map(|glyph| be_padding(chars[glyph.char_index].style.be))
+                    .max()
+                    .unwrap_or(0),
+            );
+            if padding > 0.0 {
+                outline = expand(outline, padding, padding);
+                if let Some(fill) = fill_ink {
+                    ink = Some(fill.union(outline));
+                }
+            }
+            ink = Some(ink.map_or(outline, |ink| ink.union(outline)));
+        }
+        if let Some(shadow) = shadow_ink {
+            let padding = f64::from(
+                placed
+                    .iter()
+                    .map(|glyph| be_padding(chars[glyph.char_index].style.be))
+                    .max()
+                    .unwrap_or(0),
+            );
+            let shadow = if padding > 0.0 {
+                expand(shadow, padding, padding)
+            } else {
+                shadow
+            };
+            ink = Some(ink.map_or(shadow, |ink| ink.union(shadow)));
+        }
+
+        apply_karaoke(
+            &mut glyphs,
+            &text_indexes,
+            &words,
+            &chars,
+            time_ms - event.start_ms,
+        );
+
+        Some(EventLayout {
+            index,
+            layer: event.layer,
+            read_order: event.read_order,
+            rect,
+            ink: ink.unwrap_or(rect),
+            clip,
+            collides: state.detect_collisions,
+            alignment,
+            shift_y: 0,
+            glyphs,
+            text_indexes,
+        })
+    }
+
+    fn is_visible(&self, index: usize, time_ms: i64) -> bool {
+        self.events
+            .get(index)
+            .is_some_and(|event| event.start_ms <= time_ms && time_ms < event.end_ms)
+    }
+
+    fn device_clip(&self, clip: &ClipState, active: bool) -> Option<Clip> {
+        if !active {
+            return None;
+        }
+        let drawing = clip.drawing.as_ref().map(|drawing| ClipDrawing {
+            scale: drawing.scale,
+            commands: drawing.commands.clone(),
+        });
+        let rect = clip.drawing.is_none().then(|| {
+            let x0 = (f64::from(clip.x0) * self.screen_scale_x).round() as i32;
+            let y0 = (f64::from(clip.y0) * self.screen_scale_y).round() as i32;
+            let x1 = (f64::from(clip.x1) * self.screen_scale_x).round() as i32;
+            let y1 = (f64::from(clip.y1) * self.screen_scale_y).round() as i32;
+            let x0 = x0.clamp(0, self.width as i32);
+            let y0 = y0.clamp(0, self.height as i32);
+            let x1 = x1.clamp(0, self.width as i32);
+            let y1 = y1.clamp(0, self.height as i32);
+            Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0),
+                height: (y1 - y0).max(0),
+            }
+        });
+        let inverse = clip
+            .drawing
+            .as_ref()
+            .map_or(clip.inverse, |drawing| drawing.inverse);
+        Some(Clip {
+            inverse,
+            rect,
+            drawing,
+        })
+    }
+}
+
+struct StyledChar {
+    ch: char,
+    style: GlyphStyle,
+    starts_new_run: bool,
+    face: Option<FaceRef>,
+    /// Pixel size used for shaping.
+    size: f64,
+    /// Vector drawing carried by this glyph (`\p`).
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
+}
+
+fn build_chars(
+    fonts: &mut FontManager,
+    state: &mut RenderState,
+    spans: &[Span],
+    styles: &[Arc<StyleData>],
+    event_style: &Arc<StyleData>,
+    screen_scale_y: f64,
+) -> Vec<StyledChar> {
+    let mut chars: Vec<StyledChar> = Vec::new();
+    let mut last: Option<GlyphStyle> = None;
+    for span in spans {
+        // Crafted scripts can carry megabytes of text; bound the per-event glyph list.
+        if chars.len() >= 2048 {
+            break;
+        }
+        let mut emit = |ch: char, chars: &mut Vec<StyledChar>, state: &mut RenderState| {
+            let style = state.snapshot();
+            let starts_new_run = last.as_ref().is_none_or(|last| style.starts_new_run(last));
+            last = Some(style.clone());
+            let size = style.font_size.abs() * screen_scale_y;
+            // libass carries a font for the `\N` glyph too; it contributes line metrics even
+            // though it never gets a bitmap.
+            let face = fonts.face_for(&style, if ch == '\n' { ' ' } else { ch });
+            chars.push(StyledChar {
+                ch,
+                style,
+                starts_new_run,
+                face,
+                size,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            });
+            // libass clears the karaoke marker after emitting the glyph that carries it.
+            state.effect_kind = EffectKind::None;
+            state.effect_timing = 0;
+            state.effect_skip_timing = 0;
+            state.reset_effect = false;
+        };
+        // `\p` switches to vector drawing text: the literal run is one object that occupies the
+        // width of its control box, exactly like libass's object-replacement glyph.
+        if state.drawing_scale > 0 {
+            match span {
+                Span::Text(text) => {
+                    if let Some(drawing) = fonts.drawing(text) {
+                        let style = state.snapshot();
+                        let starts_new_run =
+                            last.as_ref().is_none_or(|last| style.starts_new_run(last));
+                        last = Some(style.clone());
+                        let face = fonts.face_for(&style, ' ');
+                        chars.push(StyledChar {
+                            ch: '\u{fffc}',
+                            style,
+                            starts_new_run,
+                            face,
+                            size: 0.0,
+                            drawing: Some(drawing),
+                            drawing_scale: state.drawing_scale,
+                            pbo: state.pbo,
+                        });
+                        state.effect_kind = EffectKind::None;
+                        state.effect_timing = 0;
+                        state.effect_skip_timing = 0;
+                        state.reset_effect = false;
+                    }
+                }
+                Span::Tags(tags) => state.apply_tags(tags, 1.0, styles, event_style),
+                Span::Break(_) | Span::HardSpace => {}
+            }
+            continue;
+        }
+        match span {
+            Span::Text(text) => {
+                for ch in text.chars() {
+                    emit(ch, &mut chars, state);
+                }
+            }
+            Span::HardSpace => emit('\u{00a0}', &mut chars, state),
+            Span::Break(rpv_ass::LineBreak::Hard) => emit('\n', &mut chars, state),
+            Span::Break(rpv_ass::LineBreak::Soft) => {
+                if state.wrap_style == 2 {
+                    emit('\n', &mut chars, state);
+                } else {
+                    emit(' ', &mut chars, state);
+                }
+            }
+            Span::Tags(tags) => state.apply_tags(tags, 1.0, styles, event_style),
+        }
+    }
+    chars
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BBox {
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+}
+
+fn base_point(bbox: &BBox, alignment: i32) -> (f64, f64) {
+    let x = match alignment & 3 {
+        1 => bbox.x_min,
+        3 => bbox.x_max,
+        _ => (bbox.x_max + bbox.x_min) / 2.0,
+    };
+    let y = match alignment & 12 {
+        4 => bbox.y_min,
+        8 => (bbox.y_max + bbox.y_min) / 2.0,
+        _ => bbox.y_max,
+    };
+    (x, y)
+}
+
+struct LineShape {
+    runs: Vec<ShapedRun>,
+    /// Per-character advance including `\fsp`, keyed by the event's character index.
+    char_widths: HashMap<usize, f64>,
+    /// Per-character ink extent, relative to the character's pen, keyed by character index.
+    char_ink: HashMap<usize, (f64, f64)>,
+}
+
+struct ShapedRun {
+    level: u8,
+    start_char: usize,
+    end_char: usize,
+    glyphs: Vec<RunGlyph>,
+}
+
+struct RunGlyph {
+    char_index: usize,
+    glyph_id: u32,
+    face: FaceRef,
+    size: f64,
+    offset_x: f64,
+    advance: f64,
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
+}
+
+#[derive(Clone)]
+struct PlacedGlyph {
+    char_index: usize,
+    glyph_id: u32,
+    face: FaceRef,
+    size: f64,
+    x: f64,
+    offset_x: f64,
+    advance: f64,
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
+}
+
+/// libass divides drawing coordinates by `2^(\p - 1)`.
+fn drawing_unit(scale: u32) -> f64 {
+    let shift = scale.saturating_sub(1).min(60);
+    1.0 / (1u64 << shift) as f64
+}
+
+struct ExplicitLine {
+    /// Indexes of drawable characters, excluding the terminating `\N`.
+    content: Vec<usize>,
+    /// The `\N` that ends this line. libass keeps it as glyph whose metrics belong to the line.
+    terminator: Option<usize>,
+}
+
+fn explicit_lines(chars: &[StyledChar]) -> Vec<ExplicitLine> {
+    let mut lines = Vec::new();
+    let mut content = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if ch.ch == '\n' {
+            lines.push(ExplicitLine {
+                content: std::mem::take(&mut content),
+                terminator: Some(index),
+            });
+        } else {
+            content.push(index);
+        }
+    }
+    lines.push(ExplicitLine {
+        content,
+        terminator: None,
+    });
+    lines
+}
+
+fn shape_line(
+    fonts: &mut FontManager,
+    chars: &[StyledChar],
+    indexes: &[usize],
+    base_rtl: bool,
+    screen_scale_x: f64,
+    kerning: bool,
+) -> LineShape {
+    let levels = bidi_levels(chars, indexes, base_rtl);
+    let mut runs: Vec<ShapedRun> = Vec::new();
+    let mut char_widths: HashMap<usize, f64> = HashMap::new();
+    // libass wraps with the glyph ink box (`bbox.x_min/x_max + pos.x`), not the pen advance.
+    // Offsets here are relative to the character's first pen position, so the wrap stage can
+    // add them to the running pen it already computes from `char_widths`.
+    let mut char_ink: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut char_first_pen: HashMap<usize, f64> = HashMap::new();
+    let mut pen = 0.0f64;
+    let mut i = 0;
+    while i < indexes.len() {
+        let start = i;
+        let first = &chars[indexes[i]];
+        let level = levels[i];
+        i += 1;
+        while i < indexes.len() {
+            let previous = &chars[indexes[i - 1]];
+            let current = &chars[indexes[i]];
+            if levels[i] != level
+                || current.starts_new_run
+                || current.face != previous.face
+                || current.size != previous.size
+                || current.drawing.is_some()
+                || previous.drawing.is_some()
+                || script_of(current.ch) != script_of(previous.ch)
+                || current.style.spacing != 0.0
+            {
+                break;
+            }
+            i += 1;
+        }
+        let run_chars = &indexes[start..i];
+        let Some(face) = first.face.clone() else {
+            continue;
+        };
+        let mut glyphs = Vec::with_capacity(run_chars.len());
+        if let Some(drawing) = &first.drawing {
+            let style = &first.style;
+            let unit = drawing_unit(first.drawing_scale);
+            let advance = (drawing.advance * style.scale_x * unit * screen_scale_x * 64.0)
+                .round_ties_even()
+                / 64.0;
+            let char_index = run_chars[0];
+            *char_widths.entry(char_index).or_insert(0.0) += advance;
+            let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
+            let scale = style.scale_x * unit * screen_scale_x;
+            let ink_left = drawing.bbox.0 * scale;
+            let ink_right = drawing.bbox.2 * scale;
+            let relative = pen - first_pen;
+            let (left, right) = (
+                relative + ink_left.min(ink_right),
+                relative + ink_left.max(ink_right),
+            );
+            let entry = char_ink.entry(char_index).or_insert((left, right));
+            entry.0 = entry.0.min(left);
+            entry.1 = entry.1.max(right);
+            pen += advance;
+            glyphs.push(RunGlyph {
+                char_index,
+                glyph_id: 0,
+                face,
+                size: 0.0,
+                offset_x: 0.0,
+                advance,
+                drawing: Some(drawing.clone()),
+                drawing_scale: first.drawing_scale,
+                pbo: first.pbo,
+            });
+            runs.push(ShapedRun {
+                level,
+                start_char: run_chars[0],
+                end_char: *run_chars.last().unwrap(),
+                glyphs,
+            });
+            continue;
+        }
+        let text: String = run_chars.iter().map(|&index| chars[index].ch).collect();
+        let size = first.size;
+        let rtl = level % 2 == 1;
+        let spacing_enabled = first.style.spacing != 0.0;
+        let shaped = fonts.shape(&face, &text, size, rtl, spacing_enabled, kerning);
+        // Byte offsets in `text` back to character indexes (HarfRust clusters are byte offsets).
+        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
+        let mut byte = 0;
+        for &index in run_chars {
+            cluster_starts.push((byte, index));
+            byte += chars[index].ch.len_utf8();
+        }
+        for glyph in shaped {
+            let char_index = cluster_starts
+                .iter()
+                .rev()
+                .find(|(byte, _)| *byte <= glyph.cluster as usize)
+                .map(|&(_, index)| index)
+                .unwrap_or(run_chars[0]);
+            let style = &chars[char_index].style;
+            // libass rounds the shaped advance to 26.6 first and adds the already-rounded
+            // letter spacing afterwards (`info->advance.x` then `cluster_advance.x +=
+            // hspacing_scaled`), so both roundings are `lrint` ties-to-even.
+            let advance = (glyph.advance_x * style.scale_x * 64.0).round_ties_even() / 64.0
+                + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even() / 64.0;
+            let offset_x = (glyph.offset_x * style.scale_x * 64.0).round_ties_even() / 64.0;
+            *char_widths.entry(char_index).or_insert(0.0) += advance;
+            let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
+            let (mut ink_left, mut ink_right) = (0.0, 0.0);
+            if let Some(bounds) = fonts.bounds(&face, glyph.glyph_id, size) {
+                let a = offset_x + bounds.x_min * style.scale_x;
+                let b = offset_x + bounds.x_max * style.scale_x;
+                ink_left = a.min(b);
+                ink_right = a.max(b);
+            }
+            let relative = pen - first_pen;
+            let (left, right) = (relative + ink_left, relative + ink_right);
+            let entry = char_ink.entry(char_index).or_insert((left, right));
+            entry.0 = entry.0.min(left);
+            entry.1 = entry.1.max(right);
+            pen += advance;
+            glyphs.push(RunGlyph {
+                char_index,
+                glyph_id: glyph.glyph_id,
+                face: face.clone(),
+                size,
+                offset_x,
+                advance,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            });
+        }
+        runs.push(ShapedRun {
+            level,
+            start_char: run_chars[0],
+            end_char: *run_chars.last().unwrap(),
+            glyphs,
+        });
+    }
+    LineShape {
+        runs,
+        char_widths,
+        char_ink,
+    }
+}
+
+/// Wraps one explicit line into `(start, end)` positions of `indexes`.
+fn wrap_line(
+    chars: &[StyledChar],
+    indexes: &[usize],
+    widths: &[f64],
+    ink: &[(f64, f64)],
+    max_width: f64,
+    wrap_style: u8,
+) -> Vec<(usize, usize)> {
+    if indexes.is_empty() {
+        return vec![];
+    }
+    if wrap_style == 2 {
+        return vec![(0, indexes.len())];
+    }
+    // Absolute pen positions; `ink[i]` is the glyph box relative to that pen, like libass's
+    // `bbox.x_min/x_max + pos.x`.
+    let mut pens = vec![0.0f64; indexes.len() + 1];
+    for i in 0..indexes.len() {
+        pens[i + 1] = pens[i] + widths[i];
+    }
+    let left = |i: usize| pens[i] + ink[i].0;
+    let right = |i: usize| pens[i] + ink[i].1;
+
+    let mut breaks = vec![false; indexes.len()];
+    let mut last_breakable: Option<usize> = None;
+    let mut line_start = 0usize;
+    for i in 0..indexes.len() {
+        let breakable = chars[indexes[i]].ch == ' ';
+        let at = if right(i) - left(line_start) >= max_width
+            && !breakable
+            && wrap_style != 2
+            && last_breakable.is_some()
+        {
+            last_breakable
+        } else {
+            None
+        };
+        if breakable {
+            last_breakable = Some(i);
+        }
+        if let Some(at) = at {
+            breaks[at + 1] = true;
+            last_breakable = None;
+            line_start = at + 1;
+        }
+    }
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, &linebreak) in breaks.iter().enumerate() {
+        if linebreak {
+            lines.push((start, i));
+            start = i;
+        }
+    }
+    if start < indexes.len() {
+        lines.push((start, indexes.len()));
+    }
+    if wrap_style != 1 {
+        rebalance_lines(&mut lines, chars, indexes, ink, &pens);
+    }
+    lines
+}
+
+/// Port of libass's `wrap_lines_rebalance`: move the last word of a line down while that makes
+/// the two lines more even. Applies to every wrap style except 1.
+fn rebalance_lines(
+    lines: &mut [(usize, usize)],
+    chars: &[StyledChar],
+    indexes: &[usize],
+    ink: &[(f64, f64)],
+    pens: &[f64],
+) {
+    let left = |i: usize| pens[i] + ink[i].0;
+    let right = |i: usize| pens[i] + ink[i].1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..lines.len().saturating_sub(1) {
+            let (start1, end1) = lines[i];
+            let (start2, end2) = lines[i + 1];
+            // libass rewinds the trailing spaces first and then finds the space that starts the
+            // last word, so this is the *previous* space, not the one the naive wrap broke at.
+            let mut content_end = end1;
+            while content_end > start1 && chars[indexes[content_end - 1]].ch == ' ' {
+                content_end -= 1;
+            }
+            let e1_old = content_end.saturating_sub(1).max(start1);
+            let Some(at) = (start1..content_end)
+                .rev()
+                .find(|&i| chars[indexes[i]].ch == ' ')
+            else {
+                continue;
+            };
+            let word = at + 1;
+            if word >= content_end {
+                continue;
+            }
+            // libass trims spaces before the break (`e1`), so the new first-line extent ends at
+            // the last non-space glyph.
+            let mut e1 = at.saturating_sub(1).max(start1);
+            while e1 > start1 && chars[indexes[e1]].ch == ' ' {
+                e1 -= 1;
+            }
+            let mut content_end2 = end2;
+            while content_end2 > start2 && chars[indexes[content_end2 - 1]].ch == ' ' {
+                content_end2 -= 1;
+            }
+            let e2 = content_end2.saturating_sub(1).max(start2);
+            let l1 = right(e1_old) - left(start1);
+            let l2 = right(e2) - left(start2);
+            let l1_new = right(e1) - left(start1);
+            let l2_new = right(e2) - left(word);
+            let diff = |a: f64, b: f64| (a - b).abs();
+            if diff(l1_new, l2_new) < diff(l1, l2) {
+                lines[i] = (start1, at);
+                lines[i + 1] = (word, end2);
+                changed = true;
+                break;
+            }
+        }
+    }
+}
+
+struct PlacedLine {
+    glyphs: Vec<PlacedGlyph>,
+}
+
+/// Reorders runs into visual order and places the glyphs of one wrapped line.
+fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> PlacedLine {
+    if segment.is_empty() {
+        return PlacedLine { glyphs: vec![] };
+    }
+    let segment_start = segment[0];
+    let segment_end = *segment.last().unwrap();
+    let mut skipped = Vec::new();
+    let mut first = 0;
+    while first < segment.len() && chars[segment[first]].ch == ' ' {
+        skipped.push(segment[first]);
+        first += 1;
+    }
+    let mut last = segment.len();
+    while last > first && chars[segment[last - 1]].ch == ' ' {
+        skipped.push(segment[last - 1]);
+        last -= 1;
+    }
+    let mut runs: Vec<&ShapedRun> = shape
+        .runs
+        .iter()
+        .filter(|run| run.end_char >= segment_start && run.start_char <= segment_end)
+        .collect();
+    let max_level = runs.iter().map(|run| run.level).max().unwrap_or(0);
+    for level in (1..=max_level).rev() {
+        let mut i = 0;
+        while i < runs.len() {
+            if runs[i].level >= level {
+                let start = i;
+                while i < runs.len() && runs[i].level >= level {
+                    i += 1;
+                }
+                runs[start..i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let mut pen = 0.0f64;
+    let mut glyphs = Vec::new();
+    for run in runs {
+        for glyph in &run.glyphs {
+            if glyph.char_index < segment_start || glyph.char_index > segment_end {
+                continue;
+            }
+            if skipped.contains(&glyph.char_index) {
+                continue;
+            }
+            glyphs.push(PlacedGlyph {
+                char_index: glyph.char_index,
+                glyph_id: glyph.glyph_id,
+                face: glyph.face.clone(),
+                size: glyph.size,
+                x: pen + glyph.offset_x,
+                offset_x: glyph.offset_x,
+                advance: glyph.advance,
+                drawing: glyph.drawing.clone(),
+                drawing_scale: glyph.drawing_scale,
+                pbo: glyph.pbo,
+            });
+            pen += glyph.advance;
+        }
+    }
+    PlacedLine { glyphs }
+}
+
+fn script_of(ch: char) -> u8 {
+    match ch as u32 {
+        0x0041..=0x024F => 1,                                        // Latin
+        0x0370..=0x03FF => 2,                                        // Greek
+        0x0400..=0x04FF => 3,                                        // Cyrillic
+        0x0590..=0x05FF => 4,                                        // Hebrew
+        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5,    // Arabic
+        0x0900..=0x0DFF => 6,                                        // Indic
+        0x0E00..=0x0E7F => 7,                                        // Thai/Lao
+        0x1100..=0x11FF | 0xAC00..=0xD7AF => 8,                      // Hangul
+        0x3040..=0x30FF => 9,                                        // Hiragana/Katakana
+        0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => 10, // Han
+        _ => 0,
+    }
+}
+
+fn bidi_levels(chars: &[StyledChar], indexes: &[usize], base_rtl: bool) -> Vec<u8> {
+    let base: u8 = if base_rtl { 1 } else { 0 };
+    let mut levels: Vec<Option<u8>> = Vec::with_capacity(indexes.len());
+    for &index in indexes {
+        levels.push(match bidi_class(chars[index].ch) {
+            BidiClass::L => Some(base),
+            BidiClass::R | BidiClass::Al => Some(if base.is_multiple_of(2) {
+                base + 1
+            } else {
+                base
+            }),
+            BidiClass::En | BidiClass::An => Some(2),
+            BidiClass::Nsm => None,
+            BidiClass::B => Some(base),
+            BidiClass::On | BidiClass::Ws => None,
+        });
+    }
+    // Combining marks take the previous character's level.
+    let mut previous = base;
+    for (level, &index) in levels.iter_mut().zip(indexes) {
+        if bidi_class(chars[index].ch) == BidiClass::Nsm {
+            *level = Some(previous);
+        }
+        previous = level.unwrap_or(previous);
+    }
+    // Resolve neutral runs: equal neighbours keep their level, an odd pair stays odd (a space
+    // between Arabic and digits belongs to the Arabic run), everything else is paragraph level.
+    let mut i = 0;
+    while i < levels.len() {
+        if levels[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < levels.len() && levels[i].is_none() {
+            i += 1;
+        }
+        let before = if start == 0 {
+            base
+        } else {
+            levels[start - 1].unwrap_or(base)
+        };
+        let after = if i == levels.len() {
+            base
+        } else {
+            levels[i].unwrap_or(base)
+        };
+        let level = if before == after {
+            before
+        } else if before % 2 == 1 && after % 2 == 1 {
+            1
+        } else {
+            base
+        };
+        for slot in &mut levels[start..i] {
+            *slot = Some(level);
+        }
+    }
+    levels
+        .into_iter()
+        .map(|level| level.unwrap_or(base))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BidiClass {
+    L,
+    R,
+    Al,
+    En,
+    An,
+    Nsm,
+    On,
+    Ws,
+    B,
+}
+
+fn bidi_class(ch: char) -> BidiClass {
+    let c = ch as u32;
+    match c {
+        0x0A | 0x0D | 0x2029 => BidiClass::B,
+        0x09
+        | 0x0B
+        | 0x0C
+        | 0x20
+        | 0x00A0
+        | 0x1680
+        | 0x2000..=0x200A
+        | 0x202F
+        | 0x205F
+        | 0x3000 => BidiClass::Ws,
+        0x30..=0x39 | 0x00B2 | 0x00B3 | 0x00B9 => BidiClass::En,
+        0x0660..=0x0669 | 0x066B | 0x066C | 0x06F0..=0x06F9 => BidiClass::An,
+        0x0300..=0x036F
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1
+        | 0x05C2
+        | 0x05C4
+        | 0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7
+        | 0x06E8
+        | 0x06EA..=0x06ED => BidiClass::Nsm,
+        0x0590..=0x05FF | 0x07C0..=0x085F | 0xFB1D..=0xFB4F => BidiClass::R,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            BidiClass::Al
+        }
+        _ if ch.is_alphabetic() => BidiClass::L,
+        _ => BidiClass::On,
+    }
+}
+
+fn karaoke_words(chars: &[StyledChar]) -> Vec<Option<KaraokeWord>> {
+    let mut words = vec![None; chars.len()];
+    let mut timing = 0i64;
+    let mut skip = 0i64;
+    let mut effect = EffectKind::None;
+    let mut last_boundary: Option<usize> = None;
+    let mut has_reset = false;
+    for i in 0..=chars.len() {
+        if i < chars.len() && !chars[i].starts_new_run {
+            if chars[i].style.reset_effect {
+                has_reset = true;
+                skip = 0;
+            }
+            skip += i64::from(chars[i].style.effect_skip_timing);
+            continue;
+        }
+        let Some(start) = last_boundary else {
+            last_boundary = Some(i);
+            continue;
+        };
+        let end = i;
+        last_boundary = Some(i);
+        if chars[start].style.effect_kind != EffectKind::None {
+            effect = chars[start].style.effect_kind;
+        }
+        if effect == EffectKind::None {
+            continue;
+        }
+        if chars[start].style.reset_effect {
+            timing = 0;
+        }
+        let start_ms = timing + i64::from(chars[start].style.effect_skip_timing);
+        let mut end_ms = start_ms + i64::from(chars[start].style.effect_timing);
+        timing = if has_reset { 0 } else { end_ms } + skip;
+        skip = 0;
+        has_reset = false;
+        if effect != EffectKind::KaraokeFill {
+            end_ms = start_ms;
+        }
+        let word = KaraokeWord {
+            index: start,
+            start_ms,
+            end_ms,
+            effect_kind: effect,
+            frz: chars[start].style.frz,
+        };
+        for slot in &mut words[start..end] {
+            *slot = Some(word.clone());
+        }
+    }
+    words
+}
+
+#[derive(Clone)]
+struct KaraokeWord {
+    index: usize,
+    start_ms: i64,
+    end_ms: i64,
+    effect_kind: EffectKind,
+    frz: f64,
+}
+
+fn apply_karaoke(
+    glyphs: &mut [GlyphLayout],
+    text_indexes: &[usize],
+    words: &[Option<KaraokeWord>],
+    chars: &[StyledChar],
+    now_ms: i64,
+) {
+    let mut bounds: HashMap<usize, (f64, f64)> = HashMap::new();
+    for (index, glyph) in glyphs.iter().enumerate() {
+        let Some(word) = words.get(text_indexes[index]).and_then(Option::as_ref) else {
+            continue;
+        };
+        let entry = bounds
+            .entry(word.index)
+            .or_insert((f64::INFINITY, f64::NEG_INFINITY));
+        entry.0 = entry.0.min(glyph.x);
+        entry.1 = entry.1.max(glyph.x + glyph.advance);
+    }
+    for (index, glyph) in glyphs.iter_mut().enumerate() {
+        let Some(word) = words.get(text_indexes[index]).and_then(Option::as_ref) else {
+            continue;
+        };
+        let kind = match word.effect_kind {
+            EffectKind::Karaoke => KaraokeKind::Instant,
+            EffectKind::KaraokeFill => KaraokeKind::Sweep,
+            EffectKind::KaraokeOutline => KaraokeKind::Outline,
+            EffectKind::None => continue,
+        };
+        let progress = if word.end_ms > word.start_ms {
+            ((now_ms - word.start_ms) as f64 / (word.end_ms - word.start_ms) as f64).clamp(0.0, 1.0)
+        } else if now_ms >= word.start_ms {
+            1.0
+        } else {
+            0.0
+        };
+        let frz = word.frz.rem_euclid(360.0);
+        let (word_left, word_right) = bounds
+            .get(&word.index)
+            .copied()
+            .unwrap_or((glyph.x, glyph.x + glyph.advance));
+        glyph.karaoke = Karaoke {
+            kind: Some(kind),
+            progress,
+            reversed: frz > 90.0 && frz < 270.0,
+            word_left,
+            word_right,
+        };
+        let _ = chars;
+    }
+}
+
+fn glyph_ink_rect(
+    bounds: GlyphBounds,
+    x: f64,
+    y: f64,
+    style: &GlyphStyle,
+    center: (f64, f64),
+    scale_x: f64,
+    scale_y: f64,
+) -> Rect {
+    let corners = [
+        (bounds.x_min, bounds.y_min),
+        (bounds.x_min, bounds.y_max),
+        (bounds.x_max, bounds.y_min),
+        (bounds.x_max, bounds.y_max),
+    ];
+    // libass projects frx/fry with a perspective camera; for an axis-aligned box the outline
+    // extents follow cos() closely, and the report lists the exact 3D cases we do not match.
+    let flatten_x = style.fry.to_radians().cos().abs().max(0.01);
+    let flatten_y = style.frx.to_radians().cos().abs().max(0.01);
+    let cos_z = style.frz.to_radians().cos();
+    let sin_z = style.frz.to_radians().sin();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (gx, gy) in corners {
+        let local_x = gx * scale_x * flatten_x + style.fax * gy * scale_y;
+        let local_y = -gy * scale_y * flatten_y + style.fay * gx * scale_x;
+        let px = x + local_x;
+        let py = y + local_y;
+        let (px, py) = if style.frz == 0.0 {
+            (px, py)
+        } else {
+            (
+                center.0 + cos_z * (px - center.0) - sin_z * (py - center.1),
+                center.1 + sin_z * (px - center.0) + cos_z * (py - center.1),
+            )
+        };
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    Rect {
+        x: min_x.floor() as i32,
+        y: min_y.floor() as i32,
+        width: (max_x.ceil() - min_x.floor()) as i32,
+        height: (max_y.ceil() - min_y.floor()) as i32,
+    }
+}
+
+/// Adds the one-pixel rasterizer safety margin on the far sides before tile alignment.
+fn safety_margin(rect: Rect) -> Rect {
+    Rect {
+        width: rect.width + 2,
+        height: rect.height + 2,
+        ..rect
+    }
+}
+
+/// Rounds a bitmap box up to libass's 16-pixel allocation unit, growing right and down.
+fn pad_bitmap(rect: Rect) -> Rect {
+    Rect {
+        width: (rect.width + 15) / 16 * 16,
+        height: (rect.height + 15) / 16 * 16,
+        ..rect
+    }
+}
+
+/// libass quantizes shadow offsets to half pixels and shifts the bitmap by whole pixels.
+fn shift_box(rect: Rect, dx: f64, dy: f64) -> Rect {
+    let quantize = |value: f64| ((value * 2.0).round() / 2.0).floor() as i32;
+    Rect {
+        x: rect.x + quantize(dx),
+        y: rect.y + quantize(dy),
+        ..rect
+    }
+}
+
+fn expand(rect: Rect, x: f64, y: f64) -> Rect {
+    let x0 = rect.x as f64 - x;
+    let y0 = rect.y as f64 - y;
+    let x1 = rect.x as f64 + rect.width as f64 + x;
+    let y1 = rect.y as f64 + rect.height as f64 + y;
+    Rect {
+        x: x0.floor() as i32,
+        y: y0.floor() as i32,
+        width: (x1.ceil() - x0.floor()) as i32,
+        height: (y1.ceil() - y0.floor()) as i32,
+    }
+}
+
+fn be_padding(be: u8) -> u8 {
+    match be {
+        0..=3 => be,
+        4..=7 => 4,
+        _ => 5,
+    }
+}
+
+fn fit_rect(rect: &mut Rect, used: &mut Vec<Rect>, direction: i32) -> i32 {
+    let mut shift = 0;
+    if direction > 0 {
+        for fixed in used.iter() {
+            if !rect.shift_y(shift).intersects(fixed) {
+                continue;
+            }
+            shift = (fixed.y + fixed.height).saturating_sub(rect.y);
+        }
+    } else {
+        for fixed in used.iter().rev() {
+            if !rect.shift_y(shift).intersects(fixed) {
+                continue;
+            }
+            shift = fixed.y.saturating_sub(rect.y + rect.height);
+        }
+    }
+    used.push(rect.shift_y(shift));
+    used.sort_by_key(|rect| rect.y);
+    shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\nScaledBorderAndShadow: yes\nWrapStyle: {wrap}\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\nStyle: Other,Arial,20,&H000000FF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    fn has_arial() -> bool {
+        Path::new("/usr/share/fonts/msttcore/arial.ttf").exists()
+    }
+
+    fn renderer(text: &str, wrap: u8) -> LayoutEngine {
+        let script = rpv_ass::parse_script(&text.replace("{wrap}", &wrap.to_string()));
+        let mut engine = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        engine.set_frame_size(384, 288, 384, 288);
+        engine
+    }
+
+    fn event(text: &str, wrap: u8) -> LayoutEngine {
+        let script = format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{text}");
+        renderer(&script, wrap)
+    }
+
+    fn one(renderer: &mut LayoutEngine, time: i64) -> EventLayout {
+        renderer.layout(time).events.into_iter().next().unwrap()
+    }
+
+    fn line_count(event: &EventLayout) -> usize {
+        let mut ys: Vec<i32> = event
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.y.round() as i32)
+            .collect();
+        ys.sort_unstable();
+        ys.dedup();
+        ys.len()
+    }
+
+    #[test]
+    fn wrap_styles_zero_and_three_wrap_and_two_does_not() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let text = "word word word word word word word word word word word";
+        for style in [0u8, 3] {
+            let mut renderer = event(text, style);
+            let layout = one(&mut renderer, 1500);
+            assert!(line_count(&layout) > 1, "style {style}: {layout:?}");
+        }
+        let mut renderer = event(text, 2);
+        let layout = one(&mut renderer, 1500);
+        assert_eq!(line_count(&layout), 1);
+    }
+
+    #[test]
+    fn wrap_style_one_keeps_the_naive_break_while_zero_rebalances() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        // A short last word makes the naive first line overflow badly; rebalancing moves it.
+        let text = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd x";
+        let mut naive = event(text, 1);
+        let mut smart = event(text, 0);
+        let naive = one(&mut naive, 1500);
+        let smart = one(&mut smart, 1500);
+        let width = |event: &EventLayout| event.rect.width;
+        assert_ne!(
+            width(&naive),
+            width(&smart),
+            "naive {:?} smart {:?}",
+            naive.rect,
+            smart.rect
+        );
+    }
+
+    #[test]
+    fn soft_break_is_a_break_only_with_wrap_style_two() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut two = event(r"first\nsecond", 2);
+        assert_eq!(line_count(&one(&mut two, 1500)), 2);
+        let mut zero = event(r"first\nsecond", 0);
+        assert_eq!(line_count(&one(&mut zero, 1500)), 1);
+        let mut hard = event(r"first\Nsecond", 0);
+        assert_eq!(line_count(&one(&mut hard, 1500)), 2);
+    }
+
+    fn event_with_info(text: &str, info: &str) -> LayoutEngine {
+        let script = format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{text}")
+            .replace(
+                "ScaledBorderAndShadow: yes",
+                &format!("ScaledBorderAndShadow: yes\n{info}"),
+            )
+            .replace("{wrap}", "0");
+        let script = rpv_ass::parse_script(&script);
+        let mut engine = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        engine.set_frame_size(384, 288, 384, 288);
+        engine
+    }
+
+    #[test]
+    fn kerning_header_controls_advances_like_libass() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        // libass defaults `Kerning` to off when the header is absent (track->Kerning is zero);
+        // `Kerning: yes` enables the GPOS `kern` feature and Arial's AV pair tightens.
+        let mut off = event_with_info("AV", "");
+        let off = one(&mut off, 1500);
+        let mut on = event_with_info("AV", "Kerning: yes");
+        let on = one(&mut on, 1500);
+        assert_eq!((off.glyphs.len(), on.glyphs.len()), (2, 2));
+        let gap = |layout: &EventLayout| layout.glyphs[1].x - layout.glyphs[0].x;
+        assert!(
+            gap(&on) < gap(&off) - 0.1,
+            "kerning off {} should be wider than on {}",
+            gap(&off),
+            gap(&on)
+        );
+    }
+
+    #[test]
+    fn q_tag_overrides_the_track_wrap_style() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let text = r"{\q2}word word word word word word word word word word";
+        let mut renderer = event(text, 0);
+        assert_eq!(line_count(&one(&mut renderer, 1500)), 1);
+        let text = r"{\q0}word word word word word word word word word word";
+        let mut renderer = event(text, 2);
+        assert!(line_count(&one(&mut renderer, 1500)) > 1);
+    }
+
+    #[test]
+    fn an8_is_top_centred_and_positions_the_top_left_corner() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = event(r"{\an8}hello", 0);
+        let layout = one(&mut renderer, 1500);
+        assert!(layout.rect.y < 50, "{:?}", layout.rect);
+        assert_eq!(layout.alignment, 6);
+
+        let mut renderer = event(r"{\an7\pos(100,50)}hello", 0);
+        let layout = one(&mut renderer, 1500);
+        assert!((layout.rect.x - 100).abs() <= 2, "{:?}", layout.rect);
+        assert!((layout.rect.y - 50).abs() <= 2, "{:?}", layout.rect);
+    }
+
+    #[test]
+    fn move_interpolates_and_later_pos_is_ignored() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = event(r"{\an7\move(100,100,200,100,0,1000)\pos(300,300)}x", 0);
+        let at_start = one(&mut renderer, 1000);
+        let halfway = one(&mut renderer, 1500);
+        assert!((at_start.rect.x - 100).abs() <= 2, "{:?}", at_start.rect);
+        assert!((halfway.rect.x - 150).abs() <= 2, "{:?}", halfway.rect);
+        assert!(!halfway.collides);
+    }
+
+    #[test]
+    fn transform_animates_font_size_and_first_fade_wins() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let plain = {
+            let mut renderer = event(r"{\an7\pos(10,10)\fs20}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        let animated = {
+            let mut renderer = event(r"{\an7\pos(10,10)\fs20\t(0,1000,\fs40)}wide", 0);
+            one(&mut renderer, 2000).glyphs[0].advance
+        };
+        assert!(animated > plain * 1.3, "{animated} vs {plain}");
+
+        let mut renderer = event(r"{\an7\pos(10,10)\fad(1000,0)}x", 0);
+        let layout = one(&mut renderer, 1500);
+        let alpha = layout.glyphs[0].colors[0].alpha;
+        assert!((100..=160).contains(&alpha), "{alpha}");
+    }
+
+    #[test]
+    fn reset_restores_the_named_style_colour() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let text = r"{\1c&H0000FF&\rOther}x";
+        let mut renderer = event(text, 0);
+        let layout = one(&mut renderer, 1500);
+        assert_eq!(layout.glyphs[0].colors[0].red, 255);
+        assert_eq!(layout.glyphs[0].colors[0].green, 0);
+        assert_eq!(layout.glyphs[0].colors[0].blue, 0);
+    }
+
+    #[test]
+    fn karaoke_reports_half_filled_after_half_the_word() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = event(r"{\an7\pos(10,10)\kf100}abc", 0);
+        let at_start = one(&mut renderer, 1000);
+        assert!(at_start.glyphs[0].karaoke.progress < 0.01);
+        let half = one(&mut renderer, 1500);
+        assert!((half.glyphs[0].karaoke.progress - 0.5).abs() < 0.01);
+        assert_eq!(half.glyphs[0].karaoke.kind, Some(KaraokeKind::Sweep));
+
+        // `\k` swaps the colour instantly at the word start.
+        let mut renderer = event(r"{\an7\pos(10,10)\k100}abc", 0);
+        let instant = one(&mut renderer, 1000);
+        assert_eq!(instant.glyphs[0].karaoke.kind, Some(KaraokeKind::Instant));
+        assert_eq!(instant.glyphs[0].karaoke.progress, 1.0);
+    }
+
+    #[test]
+    fn rectangle_clip_is_converted_to_output_pixels() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = event(r"{\an7\pos(10,10)\clip(10,20,100,120)}x", 0);
+        let layout = one(&mut renderer, 1500);
+        let clip = layout.clip.expect("clip state");
+        assert_eq!(
+            clip.rect,
+            Some(Rect {
+                x: 10,
+                y: 20,
+                width: 90,
+                height: 100,
+            })
+        );
+        assert!(!clip.inverse);
+    }
+
+    #[test]
+    fn non_positioned_events_in_the_same_layer_are_pushed_apart() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let text = format!(
+            "{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,same\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,same"
+        );
+        let mut renderer = renderer(&text, 0);
+        let frame = renderer.layout(1500);
+        assert_eq!(frame.events.len(), 2);
+        assert_eq!(frame.events[0].shift_y, 0);
+        assert!(frame.events[1].shift_y < 0, "{:?}", frame.events[1]);
+        assert!(frame.events[1].rect.y < frame.events[0].rect.y);
+    }
+
+    #[test]
+    fn scale_spacing_and_rotation_tags_reach_the_glyphs() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let base = {
+            let mut renderer = event(r"{\an7\pos(10,10)}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        let scaled = {
+            let mut renderer = event(r"{\an7\pos(10,10)\fscx200}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        assert!((scaled - base * 2.0).abs() < 1.0, "{scaled} vs {base}");
+        let spaced = {
+            let mut renderer = event(r"{\an7\pos(10,10)\fsp5}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        assert!(spaced > base + 4.0, "{spaced} vs {base}");
+
+        let mut renderer = event(r"{\an7\pos(10,10)\frz90}wide", 0);
+        let rotated = one(&mut renderer, 1500);
+        assert!((rotated.glyphs[0].rotate_z - 90.0).abs() < 1e-9);
+        let plain = {
+            let mut renderer = event(r"{\an7\pos(10,10)}wide", 0);
+            one(&mut renderer, 1500)
+        };
+        assert_ne!(rotated.ink, plain.ink, "rotation must change the ink box");
+    }
+
+    #[test]
+    fn relative_font_size_and_edge_tags_change_state() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let plain = {
+            let mut renderer = event(r"{\an7\pos(10,10)}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        let bigger = {
+            let mut renderer = event(r"{\an7\pos(10,10)\fs+10}wide", 0);
+            one(&mut renderer, 1500).glyphs[0].advance
+        };
+        assert!(bigger > plain * 1.05, "{bigger} vs {plain}");
+
+        let mut renderer = event(r"{\an7\pos(10,10)\bord4\shad2\blur3\be2\fax0.2}wide", 0);
+        let layout = one(&mut renderer, 1500);
+        let glyph = &layout.glyphs[0];
+        assert_eq!(glyph.border, (4.0, 4.0));
+        assert_eq!(glyph.shadow, (2.0, 2.0));
+        assert_eq!(glyph.blur, 3.0);
+        assert_eq!(glyph.bevel, 2);
+        assert_eq!(glyph.shear_x, 0.2);
+    }
+
+    #[test]
+    fn scaled_border_and_shadow_and_layout_res_change_the_border_scale() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let scaled = "[Script Info]\nScriptType: v4.00+\nPlayResX: 100\nPlayResY: 100\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,10,0,2,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,x";
+        let unscaled = scaled.replace(
+            "ScaledBorderAndShadow: yes",
+            "ScaledBorderAndShadow: no\nLayoutResX: 200\nLayoutResY: 200",
+        );
+        let script = rpv_ass::parse_script(scaled);
+        let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        renderer.set_frame_size(100, 100, 100, 100);
+        let with_sbas = one(&mut renderer, 1500);
+        let script = rpv_ass::parse_script(&unscaled);
+        let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        renderer.set_frame_size(100, 100, 100, 100);
+        let without = one(&mut renderer, 1500);
+        assert!(
+            with_sbas.rect.width > without.rect.width + 5,
+            "{:?} vs {:?}",
+            with_sbas.rect,
+            without.rect
+        );
+    }
+
+    #[test]
+    fn bidi_levels_put_a_pure_arabic_line_in_one_rtl_run() {
+        let style = GlyphStyle {
+            family: "Arial".into(),
+            font_size: 20.0,
+            bold: 400,
+            italic: 0,
+            colors: [rpv_ass::Color::default(); 4],
+            pre_fade: [rpv_ass::Color::default(); 4],
+            flags: crate::state::Flags::default(),
+            border_style: 1,
+            border_x: 0.0,
+            border_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            spacing: 0.0,
+            be: 0,
+            blur: 0.0,
+            shadow_x: 0.0,
+            shadow_y: 0.0,
+            frx: 0.0,
+            fry: 0.0,
+            frz: 0.0,
+            fax: 0.0,
+            fay: 0.0,
+            encoding: 0,
+            effect_kind: EffectKind::None,
+            effect_timing: 0,
+            effect_skip_timing: 0,
+            reset_effect: false,
+        };
+        let chars: Vec<StyledChar> = "مرحبا"
+            .chars()
+            .map(|ch| StyledChar {
+                ch,
+                style: style.clone(),
+                starts_new_run: false,
+                face: None,
+                size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            })
+            .collect();
+        let indexes: Vec<usize> = (0..chars.len()).collect();
+        let levels = bidi_levels(&chars, &indexes, false);
+        assert!(levels.iter().all(|level| *level == 1), "{levels:?}");
+        let latin = "abc"
+            .chars()
+            .map(|ch| StyledChar {
+                ch,
+                style: style.clone(),
+                starts_new_run: false,
+                face: None,
+                size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            })
+            .collect::<Vec<_>>();
+        let levels = bidi_levels(&latin, &[0, 1, 2], false);
+        assert!(levels.iter().all(|level| *level == 0), "{levels:?}");
+    }
+
+    #[test]
+    fn time_index_matches_the_linear_scan() {
+        let script = format!(
+            "{HEADER}\
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,a
+Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,b
+Dialogue: 0,0:00:03.00,0:00:03.50,Default,,0,0,0,,c
+Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,d
+Dialogue: 0,0:00:09.00,0:00:09.00,Default,,0,0,0,,never
+"
+        );
+        let engine = renderer(&script, 0);
+        for time in (-200..=10_000).step_by(37) {
+            let want: Vec<usize> = (0..engine.events.len())
+                .filter(|&index| {
+                    engine.events[index].start_ms <= time && time < engine.events[index].end_ms
+                })
+                .take(512)
+                .collect();
+            assert_eq!(engine.visible_indices(time), want, "at {time} ms");
+        }
+    }
+}

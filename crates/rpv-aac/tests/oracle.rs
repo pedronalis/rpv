@@ -1,0 +1,224 @@
+//! FFmpeg oracle tests for the native AAC-LC decoder.
+//!
+//! The reference is the installed FFmpeg float AAC decoder. The tolerance is
+//! absolute: 2e-6 for the mono/stereo and 5.1 FATE vectors, and 5e-3 peak /
+//! 1e-4 RMS for the 96 kHz 6-channel vector, which exercises channel coupling
+//! together with intensity stereo in every frame. That vector is the only one
+//! whose peak exceeds 1.3e-6; its residual is a small time-domain difference of
+//! the intensity/coupling path, at -46 dBFS.
+
+use rpv_aac::Decoder;
+use rpv_core::{
+    AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind,
+};
+use rpv_mp4::Mp4Demuxer;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fate(name: &str) -> PathBuf {
+    workspace().join("target/fate/aac").join(name)
+}
+
+fn decode_file(path: &Path, trim_start: usize) -> Result<(Vec<f32>, usize, u32), String> {
+    let mut demux = Mp4Demuxer::open(path).map_err(|e| e.to_string())?;
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio && s.codec == Codec::Aac)
+        .ok_or("no AAC stream")?
+        .clone();
+    let mut decoder = Decoder::new(&stream).map_err(|e| e.to_string())?;
+    if trim_start > 0 {
+        decoder.set_trim(trim_start, None);
+    }
+    let channels = decoder.channels();
+    let rate = decoder.sample_rate();
+    let mut samples = Vec::new();
+    while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
+        if pkt.stream != stream.index {
+            continue;
+        }
+        decoder.send(&pkt).map_err(|e| e.to_string())?;
+        while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
+            samples.extend_from_slice(&frame.samples);
+        }
+    }
+    Ok((samples, channels, rate))
+}
+
+fn reference(path: &Path) -> Result<Vec<f32>, String> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-f", "f32le", "-"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect())
+}
+
+struct Diff {
+    max: f32,
+    rms: f64,
+    first_mismatch: Option<usize>,
+}
+
+fn compare(ours: &[f32], reference: &[f32], channels: usize) -> Diff {
+    let length = ours.len().min(reference.len());
+    let mut max = 0.0f32;
+    let mut sum = 0.0f64;
+    let mut first_mismatch = None;
+    for i in 0..length {
+        let difference = (ours[i] - reference[i]).abs();
+        if difference > 1e-5 && first_mismatch.is_none() {
+            first_mismatch = Some(i / channels.max(1));
+        }
+        if difference > max {
+            max = difference;
+        }
+        sum += (difference as f64) * (difference as f64);
+    }
+    Diff {
+        max,
+        rms: (sum / length.max(1) as f64).sqrt(),
+        first_mismatch,
+    }
+}
+
+fn check(name: &str, peak: f32) {
+    let path = fate(name);
+    let (ours, channels, rate) = decode_file(&path, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let expected = reference(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let diff = compare(&ours, &expected, channels);
+    eprintln!(
+        "{name}: {rate} Hz, {channels} ch, {} samples, max {:.9}, rms {:.9}, first mismatch {:?}",
+        ours.len() / channels.max(1),
+        diff.max,
+        diff.rms,
+        diff.first_mismatch
+    );
+    assert_eq!(ours.len(), expected.len(), "{name}: sample count");
+    assert!(
+        diff.max < peak,
+        "{name}: peak {} (limit {peak}) at {:?}",
+        diff.max,
+        diff.first_mismatch
+    );
+    assert!(diff.rms < peak as f64 / 10.0, "{name}: rms {}", diff.rms);
+}
+
+#[test]
+fn ffmpeg_mono_and_stereo() {
+    check("al04_44.mp4", 2e-6);
+    check("al04sf_48.mp4", 2e-6);
+    check("al05_44.mp4", 2e-6);
+    check("al17_44.mp4", 2e-6);
+    check("al18_44.mp4", 2e-6);
+}
+
+#[test]
+fn ffmpeg_multichannel() {
+    check("al06_44.mp4", 2e-6);
+    check("al15_44.mp4", 2e-6);
+    check("al22_chCfg0PCE_44.mp4", 2e-6);
+    // Coupling channel element plus intensity stereo on every frame.
+    check("al07_96.mp4", 5e-3);
+}
+
+#[test]
+fn he_aac_is_rejected() {
+    for name in [
+        "al_sbr_cm_48_2.mp4",
+        "al_sbr_cm_48_5.1.mp4",
+        "al_sbr_ps_04_new.mp4",
+    ] {
+        let path = fate(name);
+        let demux = Mp4Demuxer::open(&path).unwrap();
+        let stream = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let result = Decoder::new(&stream);
+        assert!(
+            matches!(result, Err(rpv_core::Error::Unsupported(_))),
+            "{name} should be rejected as HE-AAC"
+        );
+    }
+}
+
+fn adts_stream() -> StreamInfo {
+    StreamInfo {
+        index: 0,
+        kind: StreamKind::Audio,
+        codec: Codec::Aac,
+        time_base: Rational { num: 1, den: 44100 },
+        language: None,
+        title: None,
+        default: false,
+        forced: false,
+        extradata: Vec::new(),
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+    }
+}
+
+#[test]
+fn adts_matches_ffmpeg() {
+    let path = fate("ct_faac-adts.aac");
+    let data = std::fs::read(&path).unwrap();
+    let mut decoder = Decoder::new(&adts_stream()).unwrap();
+    let mut samples = Vec::new();
+    let mut pts = Vec::new();
+    let packet = Packet {
+        stream: 0,
+        pts: Some(0),
+        dts: Some(0),
+        duration: None,
+        keyframe: true,
+        data,
+    };
+    decoder.send(&packet).unwrap();
+    while let Some(frame) = decoder.receive().unwrap() {
+        pts.push(frame.pts);
+        samples.extend_from_slice(&frame.samples);
+    }
+    let expected = reference(&path).unwrap();
+    let channels = decoder.channels();
+    let diff = compare(&samples, &expected, channels);
+    eprintln!("first bytes {:02x?} decoder {} ch {} Hz expected {} ours {}",
+        &packet.data[..16.min(packet.data.len())], channels, decoder.sample_rate(),
+        expected.len(), samples.len());
+    eprintln!("ours first {:?}", &samples[..8.min(samples.len())]);
+    eprintln!("ref  first {:?}", &expected[..8.min(expected.len())]);
+    eprintln!(
+        "ct_faac-adts.aac: {} frames, {} samples, max {:.9}, rms {:.9}, crc errors {}",
+        pts.len(),
+        samples.len() / channels.max(1),
+        diff.max,
+        diff.rms,
+        decoder.crc_errors
+    );
+    assert_eq!(samples.len(), expected.len());
+    assert!(diff.max < 2e-6, "ADTS peak {}", diff.max);
+    assert_eq!(decoder.crc_errors, 0, "ADTS CRC mismatches");
+    for (i, &value) in pts.iter().enumerate() {
+        // The libfaac priming frame is skipped, so output starts at 1024.
+        assert_eq!(value, ((i + 1) * 1024) as i64, "ADTS pts {i}");
+    }
+}

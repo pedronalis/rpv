@@ -1,0 +1,1351 @@
+//! CPU rasterization of laid-out ASS events into libass-shaped `Image` lists.
+//!
+//! Each glyph becomes up to three masks (shadow, outline, fill) that follow libass's pipeline:
+//! the outline is transformed with the 3D matrix, the border is stroked, both bitmaps get
+//! `\blur` (Gaussian) and `\be` (box blur), the shadow is a shifted copy of the border, and the
+//! border is finally thinned by half the fill coverage (`ass_fix_outline`). Mask creation is
+//! cached by every transform parameter, so a static subtitle only rasterizes once; the glyphs of
+//! one event are emitted shadow first, outline second and fill last, like `render_text`.
+
+use crate::FontSelector;
+use crate::drawing::parse_drawing;
+use crate::geometry::{Transform, stroke_signed};
+use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, Rect, Scales};
+use crate::raster::{Mask, be_blur, blur_sigma, gaussian_blur, rasterize, shift_quantized};
+use rpv_ass::{Color, Script};
+use rpv_text::outline::{Outline, Point, Segment};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+/// libass turns `\blur` into a Gaussian radius with this factor (`2 / sqrt(log(256))`).
+const BLUR_RADIUS_SCALE: f64 = 0.849_321_462_650_157;
+
+/// One libass `ASS_Image`: a mask and a colour, positioned in output pixels.
+///
+/// `color` is `0xRRGGBBAA`, where the alpha byte is ASS transparency (`0` opaque, `255`
+/// transparent), exactly like `ASS_Image.color`.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub stride: u32,
+    pub mask: Arc<[u8]>,
+    pub color: u32,
+}
+
+impl Image {
+    fn same(&self, other: &Image) -> bool {
+        self.x == other.x
+            && self.y == other.y
+            && self.w == other.w
+            && self.h == other.h
+            && self.stride == other.stride
+            && self.color == other.color
+            && (Arc::ptr_eq(&self.mask, &other.mask) || self.mask == other.mask)
+    }
+}
+
+/// All images of one rendered instant, in blend order.
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    /// Shared image list. A cached frame clones only this handle, like libass returning its
+    /// previous `ASS_Image` list when `detect_change` reports no change.
+    pub images: Arc<Vec<Image>>,
+    /// `true` when the image list differs from the previous call (libass's `detect_change`).
+    pub changed: bool,
+}
+
+/// One run of one event, planned before any bitmap is built.
+struct RunPlan {
+    event: usize,
+    start: usize,
+    end: usize,
+    flags: u8,
+    key: RunKey,
+    masks: Option<RunMasks>,
+}
+
+/// Applies `f` to every item on up to four scoped threads, preserving order.
+fn parallel_map<T, R>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+{
+    let threads = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(items.len());
+    if threads <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let mut iter = items.into_iter();
+    let chunks: Vec<Vec<T>> = (0..threads)
+        .map(|_| iter.by_ref().take(chunk_size).collect())
+        .collect();
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| scope.spawn(move || chunk.into_iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("raster worker"))
+            .collect()
+    })
+}
+
+/// CPU subtitle renderer: layout plus rasterization.
+pub struct Renderer {
+    engine: LayoutEngine,
+    cache: HashMap<GlyphKey, RawMasks>,
+    cache_bytes: usize,
+    run_cache: HashMap<RunKey, CachedRun>,
+    run_cache_bytes: usize,
+    clip_cache: HashMap<ClipKey, Option<Mask>>,
+    previous: Arc<Vec<Image>>,
+}
+
+impl Renderer {
+    /// Builds a renderer for one ASS script.
+    pub fn new(script: &Script, fonts: FontSelector) -> Self {
+        Renderer {
+            engine: LayoutEngine::new(script, fonts),
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            run_cache: HashMap::new(),
+            run_cache_bytes: 0,
+            clip_cache: HashMap::new(),
+            previous: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Sets the output bitmap area and the video area used to scale the script.
+    pub fn set_frame_size(&mut self, frame_w: u32, frame_h: u32, video_w: u32, video_h: u32) {
+        self.engine
+            .set_frame_size(frame_w, frame_h, video_w, video_h);
+        self.cache.clear();
+        self.cache_bytes = 0;
+        self.run_cache.clear();
+        self.run_cache_bytes = 0;
+        self.clip_cache.clear();
+    }
+
+    /// Renders every visible event at `time_ms`.
+    pub fn render(&mut self, time_ms: i64) -> Frame {
+        self.render_frame(time_ms)
+    }
+
+    /// Whether the last frame had visible images (useful for sampling).
+    pub fn has_visible_events(&mut self, time_ms: i64) -> bool {
+        !self.engine.layout(time_ms).events.is_empty()
+    }
+
+    fn render_frame(&mut self, time_ms: i64) -> Frame {
+        if self.engine.layout_is_unchanged(time_ms) {
+            return Frame {
+                images: Arc::clone(&self.previous),
+                changed: false,
+            };
+        }
+        let layout = self.engine.layout(time_ms);
+        let scales = self.engine.scales();
+        let (frame_w, frame_h) = self.engine.frame_size();
+        let events = &layout.events;
+        let mut clips: Vec<ClipFilter> = Vec::with_capacity(events.len());
+        for event in events {
+            clips.push(self.build_clip(event, scales, frame_w, frame_h));
+        }
+
+        let mut runs: Vec<RunPlan> = Vec::new();
+        let mut glyphs_done = 0usize;
+        'plan: for (event_index, event) in events.iter().enumerate() {
+            let mut start = 0usize;
+            while start < event.glyphs.len() {
+                let mut end = start + 1;
+                while end < event.glyphs.len() && event.glyphs[end].run == event.glyphs[start].run {
+                    end += 1;
+                }
+                glyphs_done += end - start;
+                if glyphs_done > MAX_GLYPHS_PER_FRAME {
+                    break 'plan;
+                }
+                let first = &event.glyphs[start];
+                let flags = run_flags(first);
+                let key = RunKey {
+                    glyphs: event.glyphs[start..end]
+                        .iter()
+                        .map(|glyph| GlyphKey::relative(glyph, first.x, first.y))
+                        .collect(),
+                    flags,
+                    phase_x: subpixel_phase(first.x),
+                    phase_y: subpixel_phase(first.y),
+                };
+                let masks = self.run_cache.get(&key).map(|cached| {
+                    shift_run_masks(
+                        &cached.masks,
+                        first.x - cached.origin_x,
+                        first.y - cached.origin_y,
+                    )
+                });
+                runs.push(RunPlan {
+                    event: event_index,
+                    start,
+                    end,
+                    flags,
+                    key,
+                    masks,
+                });
+                start = end;
+            }
+        }
+
+        let misses: Vec<usize> = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.masks.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        if !misses.is_empty() {
+            // Outlines come from the layout engine's cache and must be fetched serially.
+            let mut prepared: HashMap<GlyphKey, (usize, usize, PreparedGlyph)> = HashMap::new();
+            let mut failed: HashSet<GlyphKey> = HashSet::new();
+            for &run_index in &misses {
+                let run = &runs[run_index];
+                let glyphs = &events[run.event].glyphs[run.start..run.end];
+                for (offset, glyph) in glyphs.iter().enumerate() {
+                    let key = GlyphKey::new(glyph);
+                    if self.cache.contains_key(&key)
+                        || prepared.contains_key(&key)
+                        || failed.contains(&key)
+                    {
+                        continue;
+                    }
+                    match prepare_glyph(&mut self.engine, glyph, scales) {
+                        Some(value) => {
+                            prepared.insert(key, (run.event, run.start + offset, value));
+                        }
+                        None => {
+                            failed.insert(key);
+                        }
+                    }
+                }
+            }
+            let jobs: Vec<(GlyphKey, &GlyphLayout, PreparedGlyph)> = prepared
+                .into_iter()
+                .map(|(key, (event, index, value))| (key, &events[event].glyphs[index], value))
+                .collect();
+            let rasterized = parallel_map(jobs, |(key, glyph, prepared)| {
+                (key, rasterize_glyph(glyph, scales, &prepared))
+            });
+            // Keep the new pieces locally as well: a cache flush in the insertion loop below
+            // must not make the runs we are about to compose lose their glyph bitmaps.
+            let mut pieces: HashMap<GlyphKey, RawMasks> = HashMap::new();
+
+            let new_bytes: usize = rasterized
+                .iter()
+                .map(|(_, piece)| piece.fill.data.len() + piece.outline.data.len())
+                .sum();
+            if self.cache.len() + rasterized.len() > CACHE_LIMIT
+                || self.cache_bytes.saturating_add(new_bytes) > CACHE_BYTES
+            {
+                self.cache.clear();
+                self.cache_bytes = 0;
+            }
+            for (key, piece) in rasterized {
+                self.cache_bytes = self
+                    .cache_bytes
+                    .saturating_add(piece.fill.data.len() + piece.outline.data.len());
+                self.cache.insert(key.clone(), piece.clone());
+                pieces.insert(key, piece);
+            }
+            for key in failed {
+                let empty = RawMasks {
+                    fill: Mask::empty(),
+                    outline: Mask::empty(),
+                };
+                self.cache.insert(key.clone(), empty.clone());
+                pieces.insert(key, empty);
+            }
+
+            let builds: Vec<(usize, &GlyphLayout, Vec<RawMasks>, u8)> = misses
+                .iter()
+                .map(|&run_index| {
+                    let run = &runs[run_index];
+                    let glyphs = &events[run.event].glyphs[run.start..run.end];
+                    let raw: Vec<RawMasks> = glyphs
+                        .iter()
+                        .map(|glyph| {
+                            let key = GlyphKey::new(glyph);
+                            pieces
+                                .get(&key)
+                                .or_else(|| self.cache.get(&key))
+                                .cloned()
+                                .unwrap_or_else(|| RawMasks {
+                                    fill: Mask::empty(),
+                                    outline: Mask::empty(),
+                                })
+                        })
+                        .collect();
+                    (run_index, &glyphs[0], raw, run.flags)
+                })
+                .collect();
+            let built = parallel_map(builds, |(run_index, first, raw, flags)| {
+                // The run pool uses two workers, so each blur may use two more threads.
+                crate::raster::set_blur_threads(3);
+                (run_index, build_run_masks(first, &raw, scales, flags))
+            });
+            for (run_index, masks) in built {
+                let bytes =
+                    masks.fill.data.len() + masks.outline.data.len() + masks.shadow.data.len();
+                if self.run_cache.len() >= CACHE_LIMIT
+                    || self.run_cache_bytes.saturating_add(bytes) > CACHE_BYTES
+                {
+                    self.run_cache.clear();
+                    self.run_cache_bytes = 0;
+                }
+                let run = &mut runs[run_index];
+                let key = run.key.clone();
+                let first = &events[run.event].glyphs[run.start];
+                self.run_cache.insert(
+                    key,
+                    CachedRun {
+                        masks: masks.clone(),
+                        origin_x: first.x,
+                        origin_y: first.y,
+                    },
+                );
+                self.run_cache_bytes = self.run_cache_bytes.saturating_add(bytes);
+                run.masks = Some(masks);
+            }
+        }
+
+        let mut images = Vec::new();
+        let mut frame_bytes = 0usize;
+        for run in &runs {
+            let Some(masks) = &run.masks else {
+                continue;
+            };
+            let first = &events[run.event].glyphs[run.start];
+            emit_run(
+                first,
+                masks,
+                &clips[run.event],
+                &mut images,
+                &mut frame_bytes,
+                frame_w,
+                frame_h,
+            );
+            if frame_bytes >= MAX_FRAME_MASK_BYTES || images.len() >= MAX_IMAGES {
+                break;
+            }
+        }
+        let changed = images.len() != self.previous.len()
+            || images
+                .iter()
+                .zip(self.previous.iter())
+                .any(|(new, old)| !new.same(old));
+        let images = Arc::new(images);
+        self.previous = Arc::clone(&images);
+        Frame { images, changed }
+    }
+
+    fn build_clip(
+        &mut self,
+        event: &EventLayout,
+        scales: Scales,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> ClipFilter {
+        let Some(clip) = &event.clip else {
+            return ClipFilter::None;
+        };
+        if let Some(drawing) = &clip.drawing {
+            // The clip drawing lives in screen coordinates and does not move with its event
+            // (only `\move`/`\t` move the ink box). Rasterize it once against the frame:
+            // keying the cache by the event's ink box would rebuild an identical mask every
+            // frame of a moving subtitle.
+            let key = ClipKey {
+                commands: drawing.commands.clone(),
+                scale: drawing.scale,
+                frame_w,
+                frame_h,
+            };
+            let mask = if let Some(mask) = self.clip_cache.get(&key) {
+                mask.clone()
+            } else {
+                let mask = rasterize_clip(drawing, scales, frame_w, frame_h);
+                if self.clip_cache.len() >= CACHE_LIMIT {
+                    self.clip_cache.clear();
+                }
+                self.clip_cache.insert(key, mask.clone());
+                mask
+            };
+            return match mask {
+                Some(mask) => ClipFilter::Vector {
+                    mask,
+                    inverse: clip.inverse,
+                },
+                None => ClipFilter::None,
+            };
+        }
+        match clip.rect {
+            Some(rect) if clip.inverse => ClipFilter::InverseRect(rect),
+            Some(rect) => ClipFilter::Rect(rect),
+            None => ClipFilter::None,
+        }
+    }
+}
+
+const CACHE_LIMIT: usize = 1024;
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FRAME_MASK_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IMAGES: usize = 8192;
+const MAX_GLYPHS_PER_FRAME: usize = 2048;
+
+#[derive(Clone)]
+struct RawMasks {
+    fill: Mask,
+    outline: Mask,
+}
+
+#[derive(Clone)]
+struct RunMasks {
+    fill: Mask,
+    outline: Mask,
+    shadow: Mask,
+}
+
+/// A cached run bitmap plus the position it was rasterized at. Moving text reuses the shape and
+/// shifts it by the difference in 1/64 px, like libass shifts its shadow bitmaps.
+#[derive(Clone)]
+struct CachedRun {
+    masks: RunMasks,
+    origin_x: f64,
+    origin_y: f64,
+}
+
+fn subpixel_phase(value: f64) -> u8 {
+    ((value * 64.0).round() as i64).rem_euclid(64) as u8
+}
+
+fn shift_run_masks(masks: &RunMasks, dx: f64, dy: f64) -> RunMasks {
+    if dx == 0.0 && dy == 0.0 {
+        return masks.clone();
+    }
+    RunMasks {
+        fill: shift_quantized(&masks.fill, dx, dy),
+        outline: shift_quantized(&masks.outline, dx, dy),
+        shadow: shift_quantized(&masks.shadow, dx, dy),
+    }
+}
+
+/// Key of a combined run bitmap. Glyph keys already carry every transform parameter, so the
+/// vector plus the two boolean flags libass derives from colours identifies the bitmap exactly.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunKey {
+    glyphs: Vec<GlyphKey>,
+    flags: u8,
+    /// Subpixel phase of the run origin, in 1/64 px. Glyph keys are relative, but coverage
+    /// depends on where the outlines land inside the pixel grid. Keeping the phase in the key
+    /// means a cached bitmap is only ever reused at the same phase, and then the remaining
+    /// translation is a whole number of pixels: no subpixel resampling of cached content.
+    phase_x: u8,
+    phase_y: u8,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    font: u32,
+    glyph: u32,
+    size: u64,
+    x: u64,
+    y: u64,
+    center_x: u64,
+    center_y: u64,
+    scale_x: u64,
+    scale_y: u64,
+    rotate_x: u64,
+    rotate_y: u64,
+    rotate_z: u64,
+    shear_x: u64,
+    shear_y: u64,
+    asc: u64,
+    border_x: u64,
+    border_y: u64,
+    shadow_x: u64,
+    shadow_y: u64,
+    blur: u64,
+    bevel: u8,
+    border_style: i32,
+    pbo: u64,
+    drawing: u64,
+    drawing_scale: u32,
+}
+
+impl GlyphKey {
+    /// Key of a glyph at a position relative to its run origin. Absolute translation then does
+    /// not invalidate the combined run bitmap.
+    fn relative(glyph: &GlyphLayout, origin_x: f64, origin_y: f64) -> Self {
+        let mut key = GlyphKey::new(glyph);
+        key.x = (glyph.x - origin_x).to_bits();
+        key.y = (glyph.y - origin_y).to_bits();
+        // The rotation origin moves with the event too; keep it relative for the same reason.
+        key.center_x = (glyph.center_x - origin_x).to_bits();
+        key.center_y = (glyph.center_y - origin_y).to_bits();
+        key
+    }
+
+    fn new(glyph: &GlyphLayout) -> Self {
+        GlyphKey {
+            font: glyph.font.order,
+            glyph: glyph.glyph_id,
+            size: glyph.size.to_bits(),
+            x: glyph.x.to_bits(),
+            y: glyph.y.to_bits(),
+            center_x: glyph.center_x.to_bits(),
+            center_y: glyph.center_y.to_bits(),
+            scale_x: glyph.scale_x.to_bits(),
+            scale_y: glyph.scale_y.to_bits(),
+            rotate_x: glyph.rotate_x.to_bits(),
+            rotate_y: glyph.rotate_y.to_bits(),
+            rotate_z: glyph.rotate_z.to_bits(),
+            shear_x: glyph.shear_x.to_bits(),
+            shear_y: glyph.shear_y.to_bits(),
+            asc: glyph.asc.to_bits(),
+            border_x: glyph.border.0.to_bits(),
+            border_y: glyph.border.1.to_bits(),
+            shadow_x: glyph.shadow.0.to_bits(),
+            shadow_y: glyph.shadow.1.to_bits(),
+            blur: glyph.blur.to_bits(),
+            bevel: glyph.bevel,
+            border_style: glyph.border_style,
+            pbo: glyph.pbo.to_bits(),
+            drawing: glyph
+                .drawing
+                .as_ref()
+                .map_or(0, |drawing| Arc::as_ptr(drawing) as usize as u64),
+            drawing_scale: glyph.drawing_scale,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClipKey {
+    commands: String,
+    scale: u32,
+    frame_w: u32,
+    frame_h: u32,
+}
+
+fn synthetic_bold(glyph: &GlyphLayout) -> bool {
+    !glyph.font.bold && i32::from(glyph.bold_weight) > i32::from(glyph.font.weight) + 150
+}
+
+fn synthetic_italic(glyph: &GlyphLayout) -> bool {
+    glyph.italic && !glyph.font.italic
+}
+
+fn shear_outline(outline: &mut Outline, slant: f64) {
+    let shift = |point: &mut Point| point.x += slant * point.y;
+    for contour in &mut outline.contours {
+        shift(&mut contour.start);
+        for segment in &mut contour.segments {
+            match segment {
+                Segment::Line { to } => shift(to),
+                Segment::Quad { control, to } => {
+                    shift(control);
+                    shift(to);
+                }
+                Segment::Cubic {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    shift(control1);
+                    shift(control2);
+                    shift(to);
+                }
+            }
+        }
+    }
+}
+
+/// Outline plus transform of one glyph, fetched serially because the layout engine owns the
+/// outline cache. The rasterization below is independent and can run on worker threads.
+struct PreparedGlyph {
+    outline: Outline,
+    transform: Transform,
+}
+
+fn prepare_glyph(
+    engine: &mut LayoutEngine,
+    glyph: &GlyphLayout,
+    scales: Scales,
+) -> Option<PreparedGlyph> {
+    if !glyph.size.is_finite() || glyph.size > 1024.0 {
+        return None;
+    }
+    let distance = 20000.0 * scales.blur_y;
+    let (mut outline, transform) = glyph_outline(engine, glyph, scales, distance)?;
+    if glyph.drawing.is_none() && synthetic_italic(glyph) {
+        // libass shears a face without an italic style: 10 degrees for PostScript outlines and
+        // the GDI-matching 18.77 degrees otherwise.
+        let slant = if glyph.font.postscript_outlines {
+            0.176_326_97
+        } else {
+            0.339_292_6
+        };
+        shear_outline(&mut outline, slant);
+    }
+    if transform
+        .matrix()
+        .iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    Some(PreparedGlyph { outline, transform })
+}
+
+fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph) -> RawMasks {
+    let empty = RawMasks {
+        fill: Mask::empty(),
+        outline: Mask::empty(),
+    };
+    let transformed = prepared.outline.transform(&prepared.transform.matrix());
+    // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
+    // tessellation. Finer points only added edges and made the exact area pass slower.
+    let mut polylines = transformed.flatten(0.25);
+    if polylines.is_empty() {
+        return empty;
+    }
+    if glyph.drawing.is_none() && synthetic_bold(glyph) {
+        // FreeType's embolden widens the outline by one font-size unit per 64 px, so each side
+        // moves by size/128 output pixels before the glyph's own scale.
+        let ex = (glyph.size / 128.0 * glyph.scale_x.abs()).max(0.01);
+        let ey = (glyph.size / 128.0 * glyph.scale_y.abs()).max(0.01);
+        polylines = crate::geometry::stroke_signed(&polylines, ex, ey, 1.0);
+    }
+    let border_x = glyph.border.0.max(0.0) * scales.border_x;
+    let border_y = glyph.border.1.max(0.0) * scales.border_y;
+    let has_border = border_x > 0.0 || border_y > 0.0;
+    let has_shadow = glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0;
+    if glyph.border_style == 3 {
+        let x0 = glyph.x;
+        let x1 = glyph.x + glyph.advance.max(1.0);
+        let y0 = glyph.y - glyph.asc;
+        let y1 = glyph.y + glyph.desc;
+        let fill = rect_mask(x0, y0, x1, y1);
+        // VSFilter double-scales the opaque box border and never lets it fall below 1 px.
+        let bx = if has_border || has_shadow {
+            (border_x * glyph.scale_x).max(1.0)
+        } else {
+            0.0
+        };
+        let by = if has_border || has_shadow {
+            (border_y * glyph.scale_y).max(1.0)
+        } else {
+            0.0
+        };
+        let outline = if bx > 0.0 || by > 0.0 {
+            rect_mask(x0 - bx, y0 - by, x1 + bx, y1 + by)
+        } else {
+            Mask::empty()
+        };
+        return RawMasks { fill, outline };
+    }
+    let fill = rasterize(&polylines, 0);
+    let outline = if has_border {
+        // libass rasterizes the outward and inward stroke in one nonzero-winding pass. The
+        // inward contour has the same winding and lies inside the outward one, so the result is
+        // the solid dilated glyph; `ass_fix_outline` later removes the half of the border that
+        // overlaps the fill when the fill is not already part of the border.
+        rasterize(&stroke_signed(&polylines, border_x, border_y, 1.0), 0)
+    } else {
+        fill.clone()
+    };
+    RawMasks { fill, outline }
+}
+
+/// Bit 0: the border already contains the fill (`FILL_IN_BORDER`). Bit 1: the shadow contains
+/// the fill (`FILL_IN_SHADOW`). Both come from libass's `render_and_combine_glyphs` flags.
+fn run_flags(glyph: &GlyphLayout) -> u8 {
+    let has_border = glyph.border.0 > 0.0 || glyph.border.1 > 0.0;
+    let fill_in_border = glyph.border_style == 3
+        || (has_border && glyph.colors[0].alpha == 0 && glyph.colors[1].alpha == 0);
+    let has_shadow = glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0;
+    let karaoke = matches!(
+        glyph.karaoke.kind,
+        Some(rpv_ass::KaraokeKind::Sweep) | Some(rpv_ass::KaraokeKind::Outline)
+    );
+    let fill_in_shadow =
+        has_shadow && (karaoke || glyph.pre_fade_alpha[0] != 0xFF || glyph.border_style == 3);
+    u8::from(fill_in_border) | (u8::from(fill_in_shadow) << 1)
+}
+
+/// Adds same-position masks with saturation, like libass's `ass_add_bitmaps`.
+fn combine_masks(masks: &[&Mask]) -> Mask {
+    let mut x0 = i32::MAX;
+    let mut y0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut y1 = i32::MIN;
+    for mask in masks {
+        if mask.is_empty() {
+            continue;
+        }
+        x0 = x0.min(mask.x);
+        y0 = y0.min(mask.y);
+        x1 = x1.max(mask.right());
+        y1 = y1.max(mask.bottom());
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return Mask::empty();
+    }
+    let w = (x1 - x0) as u32;
+    let h = (y1 - y0) as u32;
+    if u64::from(w) * u64::from(h) > 4 * 1024 * 1024 {
+        return Mask::empty();
+    }
+    let mut data = vec![0u8; w as usize * h as usize];
+    for mask in masks {
+        if mask.is_empty() {
+            continue;
+        }
+        for row in 0..mask.h as usize {
+            let dst = (mask.y + row as i32 - y0) as usize * w as usize + (mask.x - x0) as usize;
+            let src = row * mask.stride as usize;
+            for col in 0..mask.w as usize {
+                let value = data[dst + col].saturating_add(mask.data[src + col]);
+                data[dst + col] = value;
+            }
+        }
+    }
+    Mask::from_vec(x0, y0, w, h, data)
+}
+
+/// Combines every glyph of a run into one fill and one outline bitmap, then applies `\blur`,
+/// `\be`, the shadow and `ass_fix_outline` once, exactly where libass does it.
+fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags: u8) -> RunMasks {
+    let fills: Vec<&Mask> = raw.iter().map(|piece| &piece.fill).collect();
+    let outlines: Vec<&Mask> = raw.iter().map(|piece| &piece.outline).collect();
+    let mut fill = combine_masks(&fills);
+    let mut outline = combine_masks(&outlines);
+
+    let has_border = first.border.0 > 0.0 || first.border.1 > 0.0;
+    let blur_fill = !has_border || first.border_style == 3;
+    // Without a border libass sets the outline bitmap to the fill bitmap. Blurring and beveling
+    // are deterministic, so one pass produces both. Running the second pass over an identical
+    // copy was pure duplicate work on every borderless sign and dialogue line.
+    let shared_masks = !has_border && first.border_style != 3;
+    let blur = first.blur.min(64.0);
+    if blur > 0.0 {
+        let radius_x = blur * scales.blur_x * BLUR_RADIUS_SCALE;
+        let radius_y = blur * scales.blur_y * BLUR_RADIUS_SCALE;
+        let sigma_x = blur_sigma(radius_x);
+        let sigma_y = blur_sigma(radius_y);
+        // libass blurs the border bitmap always but the fill only when there is no border
+        // (or the opaque box already replaced it). A border provides the soft edge; blurring
+        // the fill too would fatten and dim every glyph.
+        if blur_fill {
+            fill = gaussian_blur(&fill, sigma_x, sigma_y);
+        }
+        outline = if shared_masks {
+            fill.clone()
+        } else {
+            gaussian_blur(&outline, sigma_x, sigma_y)
+        };
+    }
+    let bevel = first.bevel.min(8);
+    if bevel > 0 {
+        if blur_fill {
+            fill = be_blur(&fill, bevel);
+        }
+        outline = if shared_masks {
+            fill.clone()
+        } else {
+            be_blur(&outline, bevel)
+        };
+    }
+
+    let fill_in_border = flags & 1 != 0;
+    let fill_in_shadow = flags & 2 != 0;
+    let has_shadow = first.shadow.0 != 0.0 || first.shadow.1 != 0.0;
+    let mut shadow = Mask::empty();
+    if has_shadow {
+        let base = if has_border { &outline } else { &fill };
+        shadow = shift_quantized(
+            base,
+            first.shadow.0 * scales.border_x,
+            first.shadow.1 * scales.border_y,
+        );
+    }
+    // libass runs `ass_fix_outline` whenever neither bitmap already contains the fill. With a
+    // zero-width border the outline bitmap is the fill bitmap, so it still becomes half of it;
+    // skipping this left a dark halo exactly one fill wide behind borderless text.
+    if first.border_style != 3 && !fill_in_border && !fill_in_shadow {
+        outline.subtract_half(&fill);
+    }
+    if first.border_style == 3 {
+        // libass moves the opaque box outline to the shadow and leaves no outline image.
+        shadow = std::mem::replace(&mut outline, Mask::empty());
+    }
+    RunMasks {
+        fill,
+        outline,
+        shadow,
+    }
+}
+
+fn glyph_outline(
+    engine: &mut LayoutEngine,
+    glyph: &GlyphLayout,
+    scales: Scales,
+    distance: f64,
+) -> Option<(Outline, Transform)> {
+    if let Some(drawing) = &glyph.drawing {
+        let shift = glyph.drawing_scale.saturating_sub(1).min(60);
+        let unit = 1.0 / (1u64 << shift) as f64;
+        let scale_x = glyph.scale_x * unit * scales.screen_x;
+        let scale_y = glyph.scale_y * unit * scales.screen_y;
+        let asc_units = drawing.height - glyph.pbo;
+        let transform = Transform {
+            scale_x,
+            scale_y,
+            offset_y: -asc_units * scale_y,
+            x: glyph.x,
+            y: glyph.y,
+            center_x: glyph.center_x,
+            center_y: glyph.center_y,
+            ascender: glyph.asc,
+            frx: glyph.rotate_x,
+            fry: glyph.rotate_y,
+            frz: glyph.rotate_z,
+            fax: glyph.shear_x,
+            fay: glyph.shear_y,
+            distance,
+        };
+        return Some((drawing.outline.clone(), transform));
+    }
+    if glyph.size <= 0.0 {
+        return None;
+    }
+    let outline = engine.glyph_outline(&glyph.font, glyph.glyph_id, glyph.size)?;
+    let transform = Transform {
+        scale_x: glyph.scale_x,
+        scale_y: glyph.scale_y,
+        offset_y: 0.0,
+        x: glyph.x,
+        y: glyph.y,
+        center_x: glyph.center_x,
+        center_y: glyph.center_y,
+        ascender: glyph.asc,
+        frx: glyph.rotate_x,
+        fry: glyph.rotate_y,
+        frz: glyph.rotate_z,
+        fax: glyph.shear_x,
+        fay: glyph.shear_y,
+        distance,
+    };
+    Some(((*outline).clone(), transform))
+}
+
+fn rect_mask(x0: f64, y0: f64, x1: f64, y1: f64) -> Mask {
+    let points = vec![
+        Point::new(x0, y0),
+        Point::new(x1, y0),
+        Point::new(x1, y1),
+        Point::new(x0, y1),
+    ];
+    rasterize(&[points], 0)
+}
+
+#[derive(Clone)]
+enum ClipFilter {
+    None,
+    Rect(Rect),
+    InverseRect(Rect),
+    Vector { mask: Mask, inverse: bool },
+}
+
+impl ClipFilter {
+    fn apply(&self, mask: &mut Mask, frame_w: u32, frame_h: u32) -> bool {
+        if mask.is_empty() {
+            return false;
+        }
+        let inside_frame = mask.x >= 0
+            && mask.y >= 0
+            && mask.right() <= frame_w as i32
+            && mask.bottom() <= frame_h as i32;
+        // Most subtitle bitmaps are already inside the frame and carry no clip. Copying every
+        // one of them only to discover that was the common case dominated dynamic frames.
+        match self {
+            ClipFilter::None => {
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
+            }
+            ClipFilter::Rect(rect) => {
+                if inside_frame
+                    && mask.x >= rect.x
+                    && mask.y >= rect.y
+                    && mask.right() <= rect.right()
+                    && mask.bottom() <= rect.bottom()
+                {
+                    return true;
+                }
+                let Some(cropped) = mask.crop(
+                    rect.x.max(0),
+                    rect.y.max(0),
+                    rect.right().min(frame_w as i32),
+                    rect.bottom().min(frame_h as i32),
+                ) else {
+                    return false;
+                };
+                *mask = cropped;
+            }
+            ClipFilter::InverseRect(rect) => {
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
+                zero_rect(mask, *rect);
+            }
+            ClipFilter::Vector {
+                mask: clip,
+                inverse,
+            } => {
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
+                if *inverse {
+                    mask.apply_inverse_clip(clip);
+                } else {
+                    mask.apply_clip(clip);
+                }
+            }
+        }
+        !mask.is_empty()
+    }
+}
+
+fn zero_rect(mask: &mut Mask, rect: Rect) {
+    let mut data = mask.data.to_vec();
+    let x0 = mask.x.max(rect.x);
+    let y0 = mask.y.max(rect.y);
+    let x1 = mask.right().min(rect.right());
+    let y1 = mask.bottom().min(rect.bottom());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            data[(y - mask.y) as usize * mask.stride as usize + (x - mask.x) as usize] = 0;
+        }
+    }
+    mask.data = Arc::from(data);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_run(
+    glyph: &GlyphLayout,
+    masks: &RunMasks,
+    clip: &ClipFilter,
+    images: &mut Vec<Image>,
+    frame_bytes: &mut usize,
+    frame_w: u32,
+    frame_h: u32,
+) {
+    let karaoke = glyph.karaoke;
+    let started = karaoke.progress >= 0.5;
+
+    if !masks.shadow.is_empty() {
+        let color = color_value(&glyph.colors[3]);
+        push_image(
+            &masks.shadow,
+            color,
+            clip,
+            images,
+            frame_bytes,
+            frame_w,
+            frame_h,
+        );
+    }
+    let outline_visible = match karaoke.kind {
+        Some(rpv_ass::KaraokeKind::Outline) => started,
+        _ => true,
+    };
+    if outline_visible && !masks.outline.is_empty() {
+        let color = color_value(&glyph.colors[2]);
+        push_image(
+            &masks.outline,
+            color,
+            clip,
+            images,
+            frame_bytes,
+            frame_w,
+            frame_h,
+        );
+    }
+    if masks.fill.is_empty() {
+        return;
+    }
+    match karaoke.kind {
+        Some(rpv_ass::KaraokeKind::Sweep) => {
+            let width = karaoke.word_right - karaoke.word_left;
+            let fraction = if karaoke.reversed {
+                1.0 - karaoke.progress
+            } else {
+                karaoke.progress
+            };
+            let break_x = (karaoke.word_left + width * fraction).round() as i32;
+            let (left_color, right_color) = if karaoke.reversed {
+                (&glyph.colors[1], &glyph.colors[0])
+            } else {
+                (&glyph.colors[0], &glyph.colors[1])
+            };
+            if let Some(left) = masks.fill.crop(i32::MIN, i32::MIN, break_x, i32::MAX) {
+                push_image(
+                    &left,
+                    color_value(left_color),
+                    clip,
+                    images,
+                    frame_bytes,
+                    frame_w,
+                    frame_h,
+                );
+            }
+            if let Some(right) = masks.fill.crop(break_x, i32::MIN, i32::MAX, i32::MAX) {
+                push_image(
+                    &right,
+                    color_value(right_color),
+                    clip,
+                    images,
+                    frame_bytes,
+                    frame_w,
+                    frame_h,
+                );
+            }
+        }
+        Some(rpv_ass::KaraokeKind::Instant) | Some(rpv_ass::KaraokeKind::Outline) => {
+            let color = if started {
+                &glyph.colors[0]
+            } else {
+                &glyph.colors[1]
+            };
+            push_image(
+                &masks.fill,
+                color_value(color),
+                clip,
+                images,
+                frame_bytes,
+                frame_w,
+                frame_h,
+            );
+        }
+        None => {
+            push_image(
+                &masks.fill,
+                color_value(&glyph.colors[0]),
+                clip,
+                images,
+                frame_bytes,
+                frame_w,
+                frame_h,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_image(
+    mask: &Mask,
+    color: u32,
+    clip: &ClipFilter,
+    images: &mut Vec<Image>,
+    frame_bytes: &mut usize,
+    frame_w: u32,
+    frame_h: u32,
+) {
+    if mask.is_empty()
+        || color & 0xff == 0xff
+        || *frame_bytes >= MAX_FRAME_MASK_BYTES
+        || images.len() >= MAX_IMAGES
+    {
+        return;
+    }
+    let mut clipped = mask.clone();
+    if !clip.apply(&mut clipped, frame_w, frame_h) {
+        return;
+    }
+    *frame_bytes = frame_bytes.saturating_add(clipped.stride as usize * clipped.h as usize);
+    images.push(Image {
+        x: clipped.x,
+        y: clipped.y,
+        w: clipped.w,
+        h: clipped.h,
+        stride: clipped.stride,
+        mask: clipped.data.clone(),
+        color,
+    });
+}
+
+fn color_value(color: &Color) -> u32 {
+    (u32::from(color.red) << 24)
+        | (u32::from(color.green) << 16)
+        | (u32::from(color.blue) << 8)
+        | u32::from(color.alpha)
+}
+
+fn rasterize_clip(
+    drawing: &crate::layout::ClipDrawing,
+    scales: Scales,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<Mask> {
+    let parsed = parse_drawing(&drawing.commands)?;
+    let shift = drawing.scale.saturating_sub(1).min(60);
+    let unit = 1.0 / (1u64 << shift) as f64;
+    let matrix = [
+        [scales.screen_x * unit, 0.0, 0.0],
+        [0.0, scales.screen_y * unit, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let transformed = parsed.outline.transform(&matrix);
+    // Same 1/64 px spline tolerance as glyph outlines and libass.
+    let mut polylines = transformed.flatten(0.25);
+    polylines.retain(|points| points.len() >= 3);
+    if polylines.is_empty() {
+        return None;
+    }
+    // Clamp the rasterizer to the frame; the drawing's own control box bounds the rest.
+    let mask = crate::raster::rasterize_within(
+        &polylines,
+        0,
+        Some((0, 0, frame_w as i32, frame_h as i32)),
+    );
+    // libass clips the raster to the frame; crop here so the clip lookup below is cheap.
+    mask.crop(0, 0, frame_w as i32, frame_h as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FontSelector;
+    use rpv_ass::parse_script;
+    use std::path::Path;
+
+    const ARIAL: &str = "/usr/share/fonts/msttcore/arial.ttf";
+
+    fn renderer(ass: &str, width: u32, height: u32) -> Renderer {
+        let script = parse_script(ass);
+        let mut renderer = Renderer::new(&script, FontSelector::new(&[], &script.fonts));
+        renderer.set_frame_size(width, height, width, height);
+        renderer
+    }
+
+    const HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    fn has_arial() -> bool {
+        Path::new(ARIAL).exists()
+    }
+
+    #[test]
+    fn a_white_glyph_produces_a_white_fill_image() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,A"),
+            384,
+            288,
+        );
+        let frame = renderer.render(1500);
+        assert!(!frame.images.is_empty());
+        let fill = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0xffff_ff00)
+            .expect("white fill image");
+        assert!(fill.w > 4 && fill.h > 4);
+        assert!(fill.mask.contains(&255));
+    }
+
+    #[test]
+    fn the_border_adds_a_black_image_behind_the_fill() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,A"),
+            384,
+            288,
+        );
+        let frame = renderer.render(1500);
+        assert!(
+            frame.images.iter().any(|image| image.color == 0),
+            "expected the black outline image"
+        );
+    }
+
+    #[test]
+    fn a_shadow_is_a_shifted_copy_of_the_border() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\shad5}}A"),
+            384,
+            288,
+        );
+        let frame = renderer.render(1500);
+        let shadow = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0x0000_0080)
+            .expect("shadow image");
+        let outline = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0)
+            .expect("outline image");
+        assert!(shadow.x > outline.x && shadow.y > outline.y);
+    }
+
+    #[test]
+    fn a_vector_drawing_renders_without_a_font_glyph() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!(
+                "{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\p1\\an7\\pos(10,10)}}m 0 0 l 60 0 60 40 0 40"
+            ),
+            384,
+            288,
+        );
+        let frame = renderer.render(1500);
+        assert!(!frame.images.is_empty(), "the rectangle must be drawn");
+        let fill = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0xffff_ff00)
+            .unwrap();
+        assert!(fill.w > 40 && fill.h > 20, "{fill:?}");
+    }
+
+    #[test]
+    fn karaoke_sweep_splits_the_fill_and_changes_colour() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{{\\kf200}}ab"),
+            384,
+            288,
+        );
+        let at_start = renderer.render(1000);
+        assert!(
+            at_start
+                .images
+                .iter()
+                .all(|image| image.color != 0xffff_ff00)
+        );
+        let half = renderer.render(2000);
+        let primary = half
+            .images
+            .iter()
+            .filter(|image| image.color == 0xffff_ff00)
+            .count();
+        let secondary = half
+            .images
+            .iter()
+            .filter(|image| image.color == 0xff00_0000)
+            .count();
+        assert_eq!(primary, 1, "{:?}", half.images);
+        assert_eq!(secondary, 1, "{:?}", half.images);
+    }
+
+    #[test]
+    fn changed_is_false_for_a_repeated_instant_and_true_for_a_new_one() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let mut renderer = renderer(
+            &format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,A"),
+            384,
+            288,
+        );
+        let first = renderer.render(1500);
+        assert!(first.changed);
+        let second = renderer.render(1500);
+        assert!(!second.changed);
+        let third = renderer.render(4000);
+        assert!(third.changed);
+        assert!(third.images.is_empty());
+    }
+
+    #[test]
+    fn border_style_three_draws_a_box_around_the_glyph() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let script = HEADER.replace(
+            "100,100,0,0,1,2,0,2,10,10,10,1",
+            "100,100,0,0,3,4,0,2,10,10,10,1",
+        ) + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,A";
+        let mut renderer = renderer(&script, 384, 288);
+        let frame = renderer.render(1500);
+        let fill = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0xffff_ff00)
+            .expect("box fill");
+        // libass moves the BorderStyle 3 box to the shadow image and draws no outline.
+        let box_border = frame
+            .images
+            .iter()
+            .find(|image| image.color == 0x0000_0080)
+            .expect("box shadow");
+        assert!(
+            box_border.w > fill.w + 2 && box_border.h > fill.h + 2,
+            "the box border must surround the fill: {box_border:?} vs {fill:?}"
+        );
+    }
+
+    #[test]
+    fn a_rectangle_clip_removes_pixels_outside_it() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        let script = format!(
+            "{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)\\clip(20,20,40,60)}}MMMM"
+        );
+        let mut renderer = renderer(&script, 384, 288);
+        let frame = renderer.render(1500);
+        for image in frame.images.iter() {
+            assert!(image.x >= 20 && image.x + image.w as i32 <= 40, "{image:?}");
+            assert!(image.y >= 20 && image.y + image.h as i32 <= 60, "{image:?}");
+        }
+    }
+}

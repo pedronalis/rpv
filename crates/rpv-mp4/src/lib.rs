@@ -533,6 +533,20 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
     let a = *list
         .first()
         .ok_or_else(|| invalid("no sample description"))?;
+    // PCM sample entries keep the real depth in the sample entry itself; `lpcm` also carries
+    // the signed/float/endianness flags in the QuickTime v2 extension.
+    let mut audio_version = 0u16;
+    let mut audio_depth = 0u16;
+    let mut audio_flags = 0u32;
+    if info.kind == StreamKind::Audio {
+        audio_version = be(a.data, 8, 2)? as u16;
+        if audio_version == 2 {
+            audio_depth = be(a.data, 48, 4)? as u16;
+            audio_flags = u32at(a.data, 52)?;
+        } else {
+            audio_depth = be(a.data, 18, 2)? as u16;
+        }
+    }
     info.codec = match &a.kind {
         b"avc1" | b"avc3" => Codec::H264,
         b"hev1" | b"hvc1" => Codec::Hevc,
@@ -545,6 +559,20 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
         b"Opus" => Codec::Opus,
         b"fLaC" => Codec::Flac,
         b"alac" => Codec::Alac,
+        b"twos" => pcm_by_depth(audio_depth, true)?,
+        b"sowt" => pcm_by_depth(audio_depth, false)?,
+        b"in24" => Codec::Other("pcm_s24be".into()),
+        b"in32" => Codec::Other("pcm_s32be".into()),
+        b"fl32" => Codec::Other("pcm_f32be".into()),
+        b"fl64" => Codec::Other("pcm_f64be".into()),
+        b"raw " => {
+            if audio_depth == 16 {
+                Codec::Other("pcm_s16be".into())
+            } else {
+                Codec::Other("pcm_u8".into())
+            }
+        }
+        b"lpcm" => lpcm_codec(audio_depth, audio_flags)?,
         b"tx3g" => return Err(Error::Unsupported("timed text sample entry".into())),
         _ => return Err(Error::Unsupported("sample entry codec".into())),
     };
@@ -555,8 +583,7 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
             78
         }
         StreamKind::Audio => {
-            let version = be(a.data, 8, 2)?;
-            if version == 2 {
+            if audio_version == 2 {
                 // QuickTime v2 keeps placeholders in the v0 fields: the real rate is a float64.
                 info.sample_rate = f64::from_bits(be(a.data, 32, 8)?) as u32;
                 info.channels = u32at(a.data, 40)? as u16;
@@ -564,7 +591,7 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
                 info.channels = be(a.data, 16, 2)? as u16;
                 info.sample_rate = u32at(a.data, 24)? >> 16;
             }
-            match version {
+            match audio_version {
                 0 => 28,
                 1 => 44,
                 2 => 64,
@@ -675,6 +702,63 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
     }
     Ok(())
 }
+/// Maps the PCM depth stored in a QuickTime sample entry to the decoder's sample format.
+fn pcm_by_depth(depth: u16, big_endian: bool) -> Result<Codec> {
+    let name = match (depth, big_endian) {
+        (8, _) => "pcm_s8",
+        (0 | 16, true) => "pcm_s16be",
+        (0 | 16, false) => return Ok(Codec::Pcm),
+        (24, true) => "pcm_s24be",
+        (24, false) => "pcm_s24le",
+        (32, true) => "pcm_s32be",
+        (32, false) => "pcm_s32le",
+        _ => {
+            return Err(Error::Unsupported(format!("PCM sample depth {depth}")));
+        }
+    };
+    Ok(Codec::Other(name.into()))
+}
+
+/// QuickTime `lpcm` flags: 0x1 float, 0x2 big-endian, 0x4 signed.
+fn lpcm_codec(depth: u16, flags: u32) -> Result<Codec> {
+    let depth = if depth == 0 { 16 } else { depth };
+    let bytes = (depth as u32).div_ceil(8);
+    let big_endian = flags & 0x2 != 0;
+    let signed = flags & 0x4 != 0;
+    let name = if flags & 0x1 != 0 {
+        match (bytes, big_endian) {
+            (4, true) => "pcm_f32be",
+            (4, false) => "pcm_f32le",
+            (8, true) => "pcm_f64be",
+            (8, false) => "pcm_f64le",
+            _ => {
+                return Err(Error::Unsupported(format!("lpcm float depth {depth}")));
+            }
+        }
+    } else {
+        match (bytes, signed, big_endian) {
+            (1, true, _) => "pcm_s8",
+            (1, false, _) => "pcm_u8",
+            (2, true, true) => "pcm_s16be",
+            (2, true, false) => return Ok(Codec::Pcm),
+            (2, false, true) => "pcm_u16be",
+            (2, false, false) => "pcm_u16le",
+            (3, true, true) => "pcm_s24be",
+            (3, true, false) => "pcm_s24le",
+            (3, false, true) => "pcm_u24be",
+            (3, false, false) => "pcm_u24le",
+            (4, true, true) => "pcm_s32be",
+            (4, true, false) => "pcm_s32le",
+            (4, false, true) => "pcm_u32be",
+            (4, false, false) => "pcm_u32le",
+            _ => {
+                return Err(Error::Unsupported(format!("lpcm sample depth {depth}")));
+            }
+        }
+    };
+    Ok(Codec::Other(name.into()))
+}
+
 fn decoder_config(
     mut data: &[u8],
     depth: usize,

@@ -1,0 +1,29 @@
+[Script Info]
+Title: rpv-ass sample
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+WrapStyle: 2
+YCbCr Matrix: TV.709
+Timer: 100.0000
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,48,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,20,20,30,1
+Style: Signs,DejaVu Sans,64,&H0000FFFF,&H00FF0000,&H00000000,&H00000000,700,0,0,0,90,110,1.5,0,3,2,0.5,8,10,10,10,1
+
+[Fonts]
+fontname: sample.ttf
+16.4)1
+
+[Graphics]
+filename: sample.gif
+2UF'/!
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.25,Default,,0,0,0,,Hello, world\NSecond line
+Dialogue: 3,0:00:04.50,0:00:06.00,Signs,Narrator,10,20,30,Fade,{\pos(960,540)\fad(200,300)}Tagged \h text
+Comment: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,ignored,\Ncomment
+Dialogue: 0,1:02:03.45,1:02:04.00,Default,,0,0,0,,{\t(0,1000,\fs24\t(0,500,\b1))}Nested

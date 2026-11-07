@@ -1499,13 +1499,63 @@ dependencies = [
  "ash",
  "cpal",
  "naga",
+ "rpv-avi",
  "rpv-bridge",
  "rpv-core",
  "rpv-mkv",
  "rpv-mp4",
+ "rpv-ogg",
+ "rpv-ps",
  "rpv-text",
+ "rpv-ts",
  "rpv-vkvideo",
  "winit",
+]
+
+[[package]]
+name = "rpv-aac"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+]
+
+[[package]]
+name = "rpv-ac3"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+ "rpv-ts",
+]
+
+[[package]]
+name = "rpv-alac"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+]
+
+[[package]]
+name = "rpv-ass"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-assrender"
+version = "0.1.0"
+dependencies = [
+ "rpv-ass",
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-text",
 ]
 
 [[package]]
@@ -1513,6 +1563,14 @@ name = "rpv-av1"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-avi"
+version = "0.1.0"
+dependencies = [
  "rpv-bridge",
  "rpv-core",
 ]
@@ -1528,6 +1586,21 @@ dependencies = [
 [[package]]
 name = "rpv-core"
 version = "0.1.0"
+
+[[package]]
+name = "rpv-dvbsub"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-flac"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
 
 [[package]]
 name = "rpv-h264"
@@ -1557,6 +1630,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-mp3"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-mp4"
 version = "0.1.0"
 dependencies = [
@@ -1565,11 +1646,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-ogg"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-opus"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ogg",
+]
+
+[[package]]
+name = "rpv-pcm"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+ "rpv-ts",
+]
+
+[[package]]
+name = "rpv-pgs"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-ps"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-vobsub",
+]
+
+[[package]]
 name = "rpv-text"
 version = "0.1.0"
 dependencies = [
  "harfrust",
  "skrifa",
+]
+
+[[package]]
+name = "rpv-ts"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
 ]
 
 [[package]]
@@ -1589,12 +1722,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vobsub"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-vorbis"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ogg",
+]
+
+[[package]]
 name = "rpv-vp9"
 version = "0.1.0"
 dependencies = [
  "ash",
  "rpv-bridge",
  "rpv-core",
+]
+
+[[package]]
+name = "rpv-webvtt"
+version = "0.1.0"
+dependencies = [
+ "rpv-ass",
+ "rpv-core",
+ "rpv-mkv",
 ]
 
 [[package]]
