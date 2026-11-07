@@ -8,6 +8,7 @@ publish.workspace = true
 ash.workspace = true
 winit.workspace = true
 rpv-mp4 = { path = "../rpv-mp4" }
+rpv-avi = { path = "../rpv-avi" }
 rpv-mkv = { path = "../rpv-mkv" }
 rpv-ogg = { path = "../rpv-ogg" }
 rpv-ts = { path = "../rpv-ts" }

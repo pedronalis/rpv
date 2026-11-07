@@ -21,6 +21,7 @@ fn compare(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
+        Some("avi" | "divx") => Box::new(rpv_avi::AviDemuxer::open(path)?),
         Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
         Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
         Some("ogg" | "oga" | "ogv" | "opus" | "spx") => Box::new(rpv_ogg::OggDemuxer::open(path)?),

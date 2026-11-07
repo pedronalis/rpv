@@ -1499,6 +1499,7 @@ dependencies = [
  "ash",
  "cpal",
  "naga",
+ "rpv-avi",
  "rpv-bridge",
  "rpv-core",
  "rpv-mkv",
@@ -1561,6 +1562,14 @@ name = "rpv-av1"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-avi"
+version = "0.1.0"
+dependencies = [
  "rpv-bridge",
  "rpv-core",
 ]
