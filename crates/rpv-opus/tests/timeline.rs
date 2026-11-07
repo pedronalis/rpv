@@ -80,12 +80,14 @@ fn matroska_discard_padding_and_codec_delay_match_ffmpeg() {
         .cloned()
         .expect("one audio stream");
     let mut decoder = Decoder::new(&stream).expect("decoder");
+    assert_eq!(demux.codec_delay_ns(stream.index), Some(6_500_000));
+    assert_eq!(demux.seek_pre_roll_ns(stream.index), Some(80_000_000));
     let mut got = Vec::new();
     while let Some(packet) = demux.read_packet().expect("packet") {
         if packet.stream != stream.index {
             continue;
         }
-        if let Some(nanoseconds) = demux.discard_padding_ns() {
+        if let Some(nanoseconds) = Demuxer::packet_discard_padding(&demux) {
             decoder.set_discard_padding_ns(nanoseconds);
         }
         for frame in decoder
@@ -188,7 +190,7 @@ fn matroska_discard_padding_is_applied_to_real_audio() {
         if packet.stream != stream.index {
             continue;
         }
-        if let Some(nanoseconds) = demux.discard_padding_ns() {
+        if let Some(nanoseconds) = Demuxer::packet_discard_padding(&demux) {
             decoder.set_discard_padding_ns(nanoseconds);
         }
         rpv_core::AudioDecoder::send(&mut decoder, &packet).expect("decode");

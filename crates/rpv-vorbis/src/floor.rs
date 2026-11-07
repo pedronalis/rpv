@@ -5,24 +5,21 @@ use crate::floor_table::INVERSE_DB;
 use crate::setup::{Floor, Floor0, Floor1, Setup};
 use rpv_core::{Error, Result};
 
-/// The spectral envelope of one channel for one packet.
-pub struct FloorCurve {
-    /// False when the packet declared the channel unused in this frame.
-    pub active: bool,
-    /// Multiplicative envelope of `n/2` spectral lines.
-    pub curve: Vec<f32>,
-}
-
-pub fn decode(
+/// Decodes the spectral envelope of one channel into `curve[..half]`.
+///
+/// Returns `false` when the packet declared the channel unused in this frame; the curve is
+/// zeroed in that case. The caller owns the buffer, so a packet does not allocate it again.
+pub fn decode_into(
     setup: &Setup,
     floor_index: usize,
     bits: &mut Bits,
     blockflag: bool,
     half: usize,
-) -> Result<FloorCurve> {
+    curve: &mut [f32],
+) -> Result<bool> {
     match setup.floors.get(floor_index) {
-        Some(Floor::Type0(floor)) => floor0(floor, setup, bits, blockflag, half),
-        Some(Floor::Type1(floor)) => floor1(floor, setup, bits, half),
+        Some(Floor::Type0(floor)) => floor0(floor, setup, bits, blockflag, half, curve),
+        Some(Floor::Type1(floor)) => floor1(floor, setup, bits, half, curve),
         None => Err(Error::Invalid("Vorbis floor index out of range".into())),
     }
 }
@@ -33,19 +30,16 @@ fn floor0(
     bits: &mut Bits,
     blockflag: bool,
     half: usize,
-) -> Result<FloorCurve> {
+    curve: &mut [f32],
+) -> Result<bool> {
     if floor.amplitude_bits == 0 {
-        return Ok(FloorCurve {
-            active: false,
-            curve: vec![0.0; half],
-        });
+        curve[..half].fill(0.0);
+        return Ok(false);
     }
     let amplitude = bits.read_u64(floor.amplitude_bits)?;
     if amplitude == 0 {
-        return Ok(FloorCurve {
-            active: false,
-            curve: vec![0.0; half],
-        });
+        curve[..half].fill(0.0);
+        return Ok(false);
     }
     let book_number = bits.read(ilog(floor.books.len() as u32))? as usize;
     let book_index = floor
@@ -87,7 +81,6 @@ fn floor0(
         .ok_or_else(|| Error::Invalid("Vorbis floor 0 map not prepared".into()))?;
     let wstep = std::f32::consts::PI / floor.bark_map_size as f32;
     let denominator = ((1u64 << floor.amplitude_bits) - 1) as f64;
-    let mut curve = vec![0.0f32; half];
     let mut index = 0usize;
     while index < half {
         let iter_condition = map[index];
@@ -134,18 +127,19 @@ fn floor0(
         curve[index..end].fill(value);
         index = end;
     }
-    Ok(FloorCurve {
-        active: true,
-        curve,
-    })
+    Ok(true)
 }
 
-fn floor1(floor: &Floor1, setup: &Setup, bits: &mut Bits, half: usize) -> Result<FloorCurve> {
+fn floor1(
+    floor: &Floor1,
+    setup: &Setup,
+    bits: &mut Bits,
+    half: usize,
+    curve: &mut [f32],
+) -> Result<bool> {
     if !bits.read_bit()? {
-        return Ok(FloorCurve {
-            active: false,
-            curve: vec![0.0; half],
-        });
+        curve[..half].fill(0.0);
+        return Ok(false);
     }
     const RANGE: [i32; 4] = [256, 128, 86, 64];
     let range = RANGE[floor.multiplier - 1];
@@ -216,7 +210,7 @@ fn floor1(floor: &Floor1, setup: &Setup, bits: &mut Bits, half: usize) -> Result
         }
     }
 
-    let mut curve = vec![1.0f32; half];
+    curve[..half].fill(1.0);
     let mut lx = 0usize;
     let mut ly = (y[0] * floor.multiplier as i32) as i64;
     for point in floor.sorted.iter().skip(1) {
@@ -226,7 +220,7 @@ fn floor1(floor: &Floor1, setup: &Setup, bits: &mut Bits, half: usize) -> Result
         let hx = floor.x[*point] as usize;
         let hy = (y[*point] * floor.multiplier as i32) as i64;
         if lx != hx {
-            draw_line(&mut curve, lx, ly, hx, hy, half);
+            draw_line(curve, lx, ly, hx, hy, half);
         }
         lx = hx;
         ly = hy;
@@ -237,10 +231,7 @@ fn floor1(floor: &Floor1, setup: &Setup, bits: &mut Bits, half: usize) -> Result
             *sample *= value;
         }
     }
-    Ok(FloorCurve {
-        active: true,
-        curve,
-    })
+    Ok(true)
 }
 
 fn predict_point(x: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> i32 {

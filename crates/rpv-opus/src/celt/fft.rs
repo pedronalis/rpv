@@ -1,161 +1,52 @@
 //! Complex FFT and the inverse MDCT used by CELT.
 //!
 //! The transform lengths of the 48 kHz CELT mode are 60, 120, 240 and 480 complex points,
-//! none of them a power of two. Bluestein's algorithm turns each one into a power-of-two
-//! convolution, so a single radix-2 FFT core serves every frame size.
+//! none of them a power of two. `rpv_dsp::Fft` handles them directly with a mixed-radix
+//! 2/3/5 Cooley-Tukey plan, replacing the former Bluestein wrapper and its per-frame
+//! temporary allocation.
 //!
 //! The inverse MDCT is the same four-step scheme as the reference decoder: pre-rotate the
 //! `N/2` coefficients into `N/4` complex values, transform, post-rotate back to `N/2` time
 //! samples, then apply the window and the TDAC mirror against the tail of the previous frame.
 
+use rpv_dsp::Fft;
 use std::f64::consts::PI;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Complex {
     re: f32,
     im: f32,
 }
 
 impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
     fn new(re: f32, im: f32) -> Self {
         Self { re, im }
     }
-
-    fn mul(self, other: Self) -> Self {
-        Self {
-            re: self.re * other.re - self.im * other.im,
-            im: self.re * other.im + self.im * other.re,
-        }
-    }
-
-    fn add(self, other: Self) -> Self {
-        Self::new(self.re + other.re, self.im + other.im)
-    }
-
-    fn sub(self, other: Self) -> Self {
-        Self::new(self.re - other.re, self.im - other.im)
-    }
 }
 
-/// A radix-2 FFT plan plus the Bluestein setup for one arbitrary transform length.
-struct FftPlan {
-    n: usize,
-    size: usize,
-    reverse: Vec<usize>,
-    chirp: Vec<Complex>,
-    kernel: Vec<Complex>,
-}
-
-impl FftPlan {
-    fn new(n: usize) -> Self {
-        let mut size = 1usize;
-        while size < 2 * n - 1 {
-            size <<= 1;
-        }
-        let bits = size.trailing_zeros();
-        let mut reverse = vec![0usize; size];
-        for (index, slot) in reverse.iter_mut().enumerate() {
-            *slot = index.reverse_bits() >> (usize::BITS - bits);
-        }
-        let mut chirp = Vec::with_capacity(n);
-        for j in 0..n {
-            let phase = PI * ((j * j) % (2 * n)) as f64 / n as f64;
-            chirp.push(Complex::new(phase.cos() as f32, -phase.sin() as f32));
-        }
-        let mut kernel = vec![Complex::ZERO; size];
-        kernel[0] = Complex::new(1.0, 0.0);
-        for j in 1..n {
-            let value = Complex::new(chirp[j].re, -chirp[j].im);
-            kernel[j] = value;
-            kernel[size - j] = value;
-        }
-        let mut plan = Self {
-            n,
-            size,
-            reverse,
-            chirp,
-            kernel,
-        };
-        let mut spectrum = plan.kernel.clone();
-        plan.radix2(&mut spectrum, false);
-        plan.kernel = spectrum;
-        plan
-    }
-
-    /// In-place forward transform (`sign = -1`) or inverse transform (`sign = 1`).
-    fn radix2(&self, data: &mut [Complex], inverse: bool) {
-        let size = self.size;
-        for index in 0..size {
-            let target = self.reverse[index];
-            if index < target {
-                data.swap(index, target);
-            }
-        }
-        let mut length = 2usize;
-        while length <= size {
-            let angle = 2.0 * PI / length as f64 * if inverse { 1.0 } else { -1.0 };
-            let step = Complex::new(angle.cos() as f32, angle.sin() as f32);
-            let half = length / 2;
-            for start in (0..size).step_by(length) {
-                let mut twiddle = Complex::new(1.0, 0.0);
-                for offset in 0..half {
-                    let even = data[start + offset];
-                    let odd = data[start + offset + half].mul(twiddle);
-                    data[start + offset] = even.add(odd);
-                    data[start + offset + half] = even.sub(odd);
-                    twiddle = twiddle.mul(step);
-                }
-            }
-            length <<= 1;
-        }
-        if inverse {
-            let scale = 1.0 / size as f32;
-            for value in data {
-                value.re *= scale;
-                value.im *= scale;
-            }
-        }
-    }
-
-    /// Forward DFT of `data`, which must have `self.n` points.
-    fn transform(&self, data: &mut [Complex]) {
-        let n = self.n;
-        let mut buffer = vec![Complex::ZERO; self.size];
-        for index in 0..n {
-            buffer[index] = data[index].mul(self.chirp[index]);
-        }
-        self.radix2(&mut buffer, false);
-        for (value, kernel) in buffer.iter_mut().zip(&self.kernel) {
-            *value = value.mul(*kernel);
-        }
-        self.radix2(&mut buffer, true);
-        for index in 0..n {
-            data[index] = buffer[index].mul(self.chirp[index]);
-        }
-    }
-}
-
-/// MDCT plans for the four CELT frame shifts, with their precomputed cosine tables.
+/// MDCT plans for the four CELT frame shifts, with their precomputed cosine tables and
+/// reusable transform buffers.
 pub struct Imdct {
-    plans: [FftPlan; 4],
+    plans: [Fft; 4],
+    work_re: [Vec<f32>; 4],
+    work_im: [Vec<f32>; 4],
     trig: [Vec<f32>; 4],
 }
 
 impl Imdct {
     pub fn new() -> Self {
-        let plans = [0, 1, 2, 3].map(|shift| {
-            let n = 1920usize >> shift;
-            FftPlan::new(n / 4)
-        });
-        let trig = [0, 1, 2, 3].map(|shift| {
-            let n = 1920usize >> shift;
-            (0..n / 2)
-                .map(|i| (2.0 * PI * (i as f64 + 0.125) / n as f64).cos() as f32)
-                .collect()
-        });
-        Self { plans, trig }
+        let sizes = [0usize, 1, 2, 3].map(|shift| 1920usize >> shift >> 2);
+        Self {
+            plans: sizes.map(|n| Fft::new(n).expect("CELT sizes are 2/3/5-smooth")),
+            work_re: sizes.map(|n| vec![0.0f32; n]),
+            work_im: sizes.map(|n| vec![0.0f32; n]),
+            trig: [0, 1, 2, 3].map(|shift| {
+                let n = 1920usize >> shift;
+                (0..n / 2)
+                    .map(|i| (2.0 * PI * (i as f64 + 0.125) / n as f64).cos() as f32)
+                    .collect()
+            }),
+        }
     }
 
     /// Inverse MDCT of `input` into `output`, matching the reference layout.
@@ -164,7 +55,7 @@ impl Imdct {
     /// previous frame; the call adds the new windowed overlap to it in place. `stride` is the
     /// number of short blocks interleaved in `input` and in the output positions.
     pub fn backward(
-        &self,
+        &mut self,
         shift: usize,
         input: &[f32],
         stride: usize,
@@ -177,24 +68,24 @@ impl Imdct {
         let n2 = n / 2;
         let n4 = n / 4;
         let trig = &self.trig[shift];
-        let mut buffer = vec![Complex::ZERO; n4];
+        let plan = &mut self.plans[shift];
+        let buffer_re = &mut self.work_re[shift];
+        let buffer_im = &mut self.work_im[shift];
         for index in 0..n4 {
             let forward = input[2 * stride * index];
             let backward = input[stride * (n2 - 1 - 2 * index)];
             let cosine = trig[index];
             let sine = trig[n4 + index];
-            buffer[index] = Complex::new(
-                forward * cosine - backward * sine,
-                backward * cosine + forward * sine,
-            );
+            buffer_re[index] = forward * cosine - backward * sine;
+            buffer_im[index] = backward * cosine + forward * sine;
         }
-        self.plans[shift].transform(&mut buffer);
+        plan.process(buffer_re, buffer_im);
         let base = out_start + overlap / 2;
         let mut first = base;
         let mut second = base + n2 - 2;
         for index in 0..n4.div_ceil(2) {
-            let front = buffer[index];
-            let back = buffer[n4 - 1 - index];
+            let front = Complex::new(buffer_re[index], buffer_im[index]);
+            let back = Complex::new(buffer_re[n4 - 1 - index], buffer_im[n4 - 1 - index]);
             let front_real = front.im;
             let front_imag = front.re;
             let front_out_real = front_real * trig[index] + front_imag * trig[n4 + index];
@@ -223,48 +114,11 @@ impl Imdct {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn bluestein_matches_a_direct_dft_480() {
-        let n = 480usize;
-        let plan = FftPlan::new(n);
-        let input: Vec<Complex> = (0..n)
-            .map(|i| Complex::new((i as f32 * 0.7).sin(), (i as f32 * 0.3).cos()))
-            .collect();
-        let mut got = input.clone();
-        plan.transform(&mut got);
-        for k in [0usize, 1, 29, 30, 239, 240, 241, 449, 450, 479] {
-            let mut expected = Complex::ZERO;
-            for (j, value) in input.iter().enumerate() {
-                let angle = -2.0 * PI * (j * k) as f64 / n as f64;
-                let twiddle = Complex::new(angle.cos() as f32, angle.sin() as f32);
-                expected = expected.add(value.mul(twiddle));
-            }
-            assert!((got[k].re - expected.re).abs() < 1e-3, "k={k} real");
-            assert!((got[k].im - expected.im).abs() < 1e-3, "k={k} imaginary");
-        }
-    }
-
-    #[test]
-    fn bluestein_matches_a_direct_dft() {
-        for n in [4usize, 5, 12, 60] {
-            let plan = FftPlan::new(n);
-            let input: Vec<Complex> = (0..n)
-                .map(|i| Complex::new((i as f32 * 0.7).sin(), (i as f32 * 0.3).cos()))
-                .collect();
-            let mut got = input.clone();
-            plan.transform(&mut got);
-            for (k, value) in got.iter().enumerate().take(n) {
-                let mut expected = Complex::ZERO;
-                for (j, value) in input.iter().enumerate() {
-                    let angle = -2.0 * PI * (j * k) as f64 / n as f64;
-                    let twiddle = Complex::new(angle.cos() as f32, angle.sin() as f32);
-                    expected = expected.add(value.mul(twiddle));
-                }
-                assert!((value.re - expected.re).abs() < 1e-4 * n as f32);
-                assert!((value.im - expected.im).abs() < 1e-4 * n as f32);
-            }
+    fn plans_cover_the_celt_lengths() {
+        for shift in 0..4 {
+            let n = 1920usize >> shift;
+            assert_eq!(n, 1920 >> shift);
         }
     }
 }

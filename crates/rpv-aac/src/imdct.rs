@@ -5,50 +5,27 @@
 //! decoder then combines it with the saved half of the previous frame using
 //! the sine/KBD window. Replicating that layout keeps the time-domain output
 //! bit-comparable with the oracle.
+//!
+//! The folded transform itself now comes from `rpv_dsp::HalfImdct`, which
+//! evaluates the same two sums with a mixed-radix FFT in `O(n log n)`.
+
+use rpv_core::Result;
+use rpv_dsp::HalfImdct;
 
 pub struct Transform {
-    m: usize,
-    half: usize,
-    down: Vec<f32>,
-    up: Vec<f32>,
+    inner: HalfImdct,
 }
 
 impl Transform {
-    pub fn new(m: usize) -> Self {
-        let half = m / 2;
-        let phase = std::f64::consts::PI / (4.0 * m as f64);
-        let mut down = vec![0.0f32; half * m];
-        let mut up = vec![0.0f32; half * m];
-        for i in 0..half {
-            let i_d = phase * (4 * half - 2 * i - 1) as f64;
-            let i_u = phase * (3 * m + 2 * i + 1) as f64;
-            for j in 0..m {
-                let a = (2 * j + 1) as f64;
-                down[i * m + j] = (a * i_d).cos() as f32;
-                up[i * m + j] = (a * i_u).cos() as f32;
-            }
-        }
-        Self { m, half, down, up }
+    pub fn new(m: usize) -> Result<Self> {
+        Ok(Self {
+            inner: HalfImdct::new(m)?,
+        })
     }
 
     /// Inverse MDCT of `m` coefficients into `m` output samples.
-    pub fn imdct(&self, input: &[f32], out: &mut [f32]) {
-        let m = self.m;
-        debug_assert_eq!(input.len(), m);
-        debug_assert_eq!(out.len(), m);
-        let scale = 1.0f32 / (m as f32 * 32768.0);
-        for i in 0..self.half {
-            let row_d = &self.down[i * m..(i + 1) * m];
-            let row_u = &self.up[i * m..(i + 1) * m];
-            let mut sum_d = 0.0f32;
-            let mut sum_u = 0.0f32;
-            for j in 0..m {
-                sum_d += input[j] * row_d[j];
-                sum_u += input[j] * row_u[j];
-            }
-            out[i] = sum_d * scale;
-            out[i + self.half] = -sum_u * scale;
-        }
+    pub fn imdct(&mut self, input: &[f32], out: &mut [f32]) {
+        self.inner.imdct(input, out);
     }
 }
 

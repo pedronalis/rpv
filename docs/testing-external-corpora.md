@@ -77,6 +77,16 @@ CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --relea
 
 Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC usa `mutation_fuzz` sem `--ignored`; ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
 
+Provas de desempenho e priming do áudio (tarefa 19), sempre release e um núcleo. Os testes de desempenho leem os pacotes para a memória antes de cronometrar; os de trim geram os MP4 sob `target/19-audio/` e precisam de FFmpeg/ffprobe.
+
+```sh
+RPV_AAC_BENCH=/caminho/episodio.mkv quiet-run nice -n 19 cargo test -j 4 -p rpv-aac --release --test performance -- --ignored --nocapture
+RPV_VORBIS_BENCH=/caminho/faixa.ogg quiet-run nice -n 19 cargo test -j 4 -p rpv-vorbis --release --test performance -- --ignored --nocapture
+RPV_OPUS_BENCH=/caminho/faixa.opus quiet-run nice -n 19 cargo test -j 4 -p rpv-opus --release --test performance -- --ignored --nocapture
+RPV_AC3_BENCH=/caminho/episodio.mkv quiet-run nice -n 19 cargo test -j 4 -p rpv-ac3 --release --test performance -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-aac --release --test trim -- --ignored --nocapture
+```
+
 ## Manifesto das fixtures adicionadas
 
 | Arquivo | Bytes | SHA-256 |

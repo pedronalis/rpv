@@ -562,6 +562,8 @@ pub struct Decoder {
     configured: bool,
     elements: Vec<Option<Element>>,
     transforms: (Transform, Transform),
+    synthesis_buf: Vec<f32>,
+    synthesis_out: Vec<f32>,
     windows: WindowSet,
     random_state: u32,
     queue: VecDeque<AudioFrame>,
@@ -618,7 +620,9 @@ impl Decoder {
             layout,
             configured: config.is_some(),
             elements: Vec::new(),
-            transforms: (Transform::new(m), Transform::new(m / 8)),
+            transforms: (Transform::new(m)?, Transform::new(m / 8)?),
+            synthesis_buf: vec![0.0; m],
+            synthesis_out: vec![0.0; m],
             windows: WindowSet::new(m),
             random_state: 0x1f2e_3d4c,
             queue: VecDeque::new(),
@@ -671,7 +675,9 @@ impl Decoder {
         self.sampling_index = config.sampling_index;
         self.frame_length_short = config.frame_length_short;
         self.m = if self.frame_length_short { 960 } else { 1024 };
-        self.transforms = (Transform::new(self.m), Transform::new(self.m / 8));
+        self.transforms = (Transform::new(self.m)?, Transform::new(self.m / 8)?);
+        self.synthesis_buf = vec![0.0; self.m];
+        self.synthesis_out = vec![0.0; self.m];
         self.windows = WindowSet::new(self.m);
         self.layout = build_layout(&config.layout)?;
         self.configured = true;
@@ -838,14 +844,15 @@ impl Decoder {
                 if kind <= CPE {
                     self.apply_coupling(index, kind, id, 0);
                 }
-                if let Some(Some(element)) = self.elements.get_mut(index) {
+                let elements = &mut self.elements;
+                let transforms = &mut self.transforms;
+                let windows = &self.windows;
+                let buf = &mut self.synthesis_buf;
+                let out = &mut self.synthesis_out;
+                if let Some(Some(element)) = elements.get_mut(index) {
                     let do_imdct = kind != CCE || point == 3;
                     decode::synthesize_element(
-                        element,
-                        &self.transforms,
-                        &self.windows,
-                        self.m,
-                        do_imdct,
+                        element, transforms, windows, self.m, do_imdct, buf, out,
                     );
                 }
                 if kind <= CCE {
@@ -1105,7 +1112,7 @@ mod asc_tests {
 
     #[test]
     fn imdct_matches_direct_definition() {
-        let transform = imdct::Transform::new(16);
+        let mut transform = imdct::Transform::new(16).expect("folded MDCT plan");
         let mut input = vec![0.0f32; 16];
         input[0] = 1.0;
         input[3] = -2.0;
