@@ -1134,6 +1134,7 @@ fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
     let (samples, rate) = match track.info.codec {
         Codec::Aac => (1024, track.core_rate),
         Codec::Ac3 | Codec::Eac3 => (1536, track.info.sample_rate),
+        Codec::Mp2 => (1152, track.info.sample_rate),
         Codec::Mp3 => {
             // MPEG-1 Layer III frames hold 1152 samples; MPEG-2 and 2.5 hold 576.
             let version = (*data.get(1)? >> 3) & 3;

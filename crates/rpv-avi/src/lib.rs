@@ -610,13 +610,16 @@ impl AviDemuxer {
         let sample_size = self.tracks[track].sample_size;
         let frame_sized = matches!(
             (&codec, block_align, sample_size),
-            (Codec::Mp3, 1152, 1152) | (Codec::Aac, 1024, 1024) | (Codec::Aac, 4096, 4096)
+            (Codec::Mp3, 1152, 1152)
+                | (Codec::Mp2, 1152, 1152)
+                | (Codec::Aac, 1024, 1024)
+                | (Codec::Aac, 4096, 4096)
         );
         if frame_sized {
             self.tracks[track].sample_size = 0;
             self.tracks[track].block_align = 0;
-        } else if (matches!(codec, Codec::Aac | Codec::Flac)
-            || matches!(&codec, Codec::Other(name) if name == "ftr" || name == "mp2"))
+        } else if (matches!(codec, Codec::Aac | Codec::Flac | Codec::Mp2)
+            || matches!(&codec, Codec::Other(name) if name == "ftr"))
             && block_align <= 4
             && block_align != 0
         {

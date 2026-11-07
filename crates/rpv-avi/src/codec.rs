@@ -36,6 +36,7 @@ fn by_name(name: &str) -> Codec {
         "flac" => Codec::Flac,
         "opus" => Codec::Opus,
         "vorbis" => Codec::Vorbis,
+        "mp2" => Codec::Mp2,
         "mp3" => Codec::Mp3,
         "alac" => Codec::Alac,
         "pcm_s16le" => Codec::Pcm,
@@ -398,7 +399,7 @@ pub fn guid(subformat: &[u8; 16]) -> Option<Codec> {
     } else if *subformat == AC3 {
         Some(Codec::Ac3)
     } else if *subformat == MP2 {
-        Some(Codec::Mp3)
+        Some(Codec::Mp2)
     } else if subformat[4..]
         == [
             0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,

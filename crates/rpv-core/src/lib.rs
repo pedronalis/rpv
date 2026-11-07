@@ -42,6 +42,7 @@ pub enum Codec {
     Flac,
     Opus,
     Vorbis,
+    Mp2,
     Mp3,
     Alac,
     Pcm,

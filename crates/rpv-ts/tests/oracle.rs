@@ -1,8 +1,9 @@
 //! Packet-level comparison against the FFmpeg bridge and the FATE transport-stream samples.
 //!
-//! Stream dimensions and audio parameters are deliberately not compared: in MPEG-TS they are not
-//! carried by the container, FFmpeg derives them by probing the elementary stream. Codec, kind,
-//! time base, language and every packet (stream, PTS, DTS, size, hash) are compared.
+//! Stream dimensions and audio parameters are compared too: MPEG-TS does not carry them, so both
+//! sides have to derive them from the elementary-stream headers. Codec, kind, time base, language,
+//! width, height, sample rate, channels and every packet (stream, PTS, DTS, size, hash) are
+//! compared.
 use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Codec, Demuxer};
 use rpv_ts::TsDemuxer;
@@ -29,9 +30,11 @@ fn compatible(a: &Codec, b: &Codec) -> bool {
             (Codec::Aac, Codec::Other(name)) | (Codec::Other(name), Codec::Aac)
                 if name == "aac_latm"
         )
+        || matches!((a, b), (Codec::Mp2 | Codec::Mp3, Codec::Mp2 | Codec::Mp3))
         || matches!(
             (a, b),
-            (Codec::Mp3, Codec::Other(name)) | (Codec::Other(name), Codec::Mp3)
+            (Codec::Mp2 | Codec::Mp3, Codec::Other(name))
+                | (Codec::Other(name), Codec::Mp2 | Codec::Mp3)
                 if name == "mp2"
         )
 }
@@ -39,9 +42,11 @@ fn compatible(a: &Codec, b: &Codec) -> bool {
 /// MPEG audio is the same splitter whether FFmpeg calls the probed stream `mp2` or `mp3`.
 fn packets_comparable(a: &Codec, b: &Codec) -> bool {
     a == b
+        || matches!((a, b), (Codec::Mp2 | Codec::Mp3, Codec::Mp2 | Codec::Mp3))
         || matches!(
             (a, b),
-            (Codec::Mp3, Codec::Other(name)) | (Codec::Other(name), Codec::Mp3)
+            (Codec::Mp2 | Codec::Mp3, Codec::Other(name))
+                | (Codec::Other(name), Codec::Mp2 | Codec::Mp3)
                 if name == "mp2"
         )
         || matches!(
@@ -84,6 +89,12 @@ fn compare(name: &str, path: &Path) {
         );
         assert_eq!(a.default, b.default, "{name}: stream {} default", a.index);
         assert_eq!(a.forced, b.forced, "{name}: stream {} forced", a.index);
+        assert_eq!(
+            (a.width, a.height, a.sample_rate, a.channels),
+            (b.width, b.height, b.sample_rate, b.channels),
+            "{name}: stream {} probed size/audio parameters",
+            a.index
+        );
         bridge_to_own.insert(b.index, a.index);
     }
 
@@ -150,6 +161,54 @@ fn compare(name: &str, path: &Path) {
         }
     }
     println!("{name}: {count} identical packets ({skipped} bridge packets skipped)");
+}
+
+#[test]
+fn repo_fixtures_probe_picture_size_and_audio_parameters() {
+    // Values reported by ffprobe for the checked-in transport streams.
+    for name in [
+        "ts-h264-aac.ts",
+        "ts-h264-aac.m2ts",
+        "ts-hevc-ac3.ts",
+        "ts-mpeg2-mp2.ts",
+        "ts-eac3.ts",
+        "ts-dts.ts",
+    ] {
+        let Some(path) = fixture(name) else {
+            continue;
+        };
+        let demux = TsDemuxer::open(&path).unwrap();
+        let video = demux
+            .streams()
+            .iter()
+            .find(|stream| stream.kind == rpv_core::StreamKind::Video)
+            .unwrap_or_else(|| panic!("{name}: no video stream"));
+        assert_eq!(
+            (video.width, video.height),
+            (320, 180),
+            "{name}: video size"
+        );
+        let audio = demux
+            .streams()
+            .iter()
+            .find(|stream| stream.kind == rpv_core::StreamKind::Audio)
+            .unwrap_or_else(|| panic!("{name}: no audio stream"));
+        assert_eq!(
+            (audio.sample_rate, audio.channels),
+            (48_000, 1),
+            "{name}: audio parameters"
+        );
+    }
+    if let Some(path) = fixture("ts-mpeg2-mp2.ts") {
+        let demux = TsDemuxer::open(&path).unwrap();
+        assert!(
+            demux
+                .streams()
+                .iter()
+                .any(|stream| stream.codec == Codec::Mp2),
+            "MPEG-1/2 audio in a TS is MP2, not MP3"
+        );
+    }
 }
 
 #[test]

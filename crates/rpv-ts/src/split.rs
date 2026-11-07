@@ -41,8 +41,8 @@ impl Kind {
             // LATM/LOAS has its own framing; ADTS splitting would misparse it.
             Codec::Aac if stream_type == 0x11 => Some(Self::Latm),
             Codec::Aac if stream_type != 0x11 => Some(Self::Adts),
-            Codec::Mp3 => Some(Self::MpegAudio),
-            Codec::Other(name) if name == "mp2" => Some(Self::MpegAudio),
+            Codec::Mp3 | Codec::Mp2 => Some(Self::MpegAudio),
+            Codec::Other(name) if name == "mp1" || name == "mp2" => Some(Self::MpegAudio),
             Codec::Dts => Some(Self::Dts),
             _ => None,
         }

@@ -1284,7 +1284,7 @@ fn wav_codec(tag: u16, bits: u16) -> Codec {
         0x0006 => Codec::Other("pcm_alaw".into()),
         0x0007 => Codec::Other("pcm_mulaw".into()),
         0x000a => Codec::Other("wmavoice".into()),
-        0x0050 => Codec::Other("mp2".into()),
+        0x0050 => Codec::Mp2,
         0x0055 => Codec::Mp3,
         0x00ff | 0x1600 | 0x706d | 0x4143 => Codec::Aac,
         0x1602 => Codec::Other("aac_latm".into()),

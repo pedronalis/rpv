@@ -1,15 +1,17 @@
-//! MPEG-1/2/2.5 Layer III (`MP3`) decoder.
+//! MPEG-1/2/2.5 audio decoder for Layers I, II and III (`MP1`, `MP2`, `MP3`).
 //!
-//! The decoder implements the complete Layer III path used by Matroska `A_MPEG/L3` tracks and
-//! native `.mp3` streams: frame headers with CRC protection, side information, the bit
-//! reservoir, scalefactors for both MPEG-1 and LSF streams, Huffman decoding with the big-value
-//! and count1 tables, requantization, mid/side and intensity stereo, short-block reordering,
+//! Layer III is the complete path used by Matroska `A_MPEG/L3` tracks and native `.mp3`
+//! streams: frame headers with CRC protection, side information, the bit reservoir,
+//! scalefactors for both MPEG-1 and LSF streams, Huffman decoding with the big-value and
+//! count1 tables, requantization, mid/side and intensity stereo, short-block reordering,
 //! alias reduction, long/short/mixed inverse MDCT with overlap-add, and the 512-tap polyphase
 //! synthesis bank. Gapless playback follows the Xing/Info and LAME/Lavc encoder-delay header,
 //! trimming the same samples FFmpeg's MP3 demuxer trims.
 //!
-//! Layer I and Layer II are not implemented; a stream that declares them is rejected with
-//! [`rpv_core::Error::Unsupported`].
+//! Layers I and II (MPEG-1 and MPEG-2 LSF) decode every allocation table, uniform and grouped
+//! quantizer, joint/intensity stereo and the protected header; Layer I and II share the same
+//! synthesis bank. Free-format streams (bitrate index zero) get their frame size from the next
+//! sync word, bounded by [`FREE_FORMAT_LIMIT`], for every layer.
 //!
 //! `#[forbid(unsafe_code)]`, no external dependencies.
 
@@ -30,6 +32,7 @@ use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
 mod decode;
+pub mod layer12;
 mod tables;
 
 use decode::{Bits, Granule};
@@ -40,6 +43,25 @@ use decode::dsp;
 /// Number of decoded samples the synthesis bank delays at the start of a Layer III stream.
 pub const DECODER_DELAY: u64 = 529;
 
+/// Largest frame accepted for a free-format stream: the longest standardized MPEG audio frame
+/// is 5760 bytes (Layer III at 320 kbit/s and 8 kHz), so this leaves headroom without ever
+/// allocating from an untrusted length.
+pub const FREE_FORMAT_LIMIT: usize = 8192;
+
+/// Output gain of the synthesis bank for Layer I/II subband samples, which are already in the
+/// reference decoder's 23-bit fixed-point scale.
+const LAYER12_OUTPUT_GAIN: f32 = 1.0;
+
+const BITRATES_V1_L1: [u32; 15] = [
+    0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+];
+const BITRATES_V1_L2: [u32; 15] = [
+    0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+];
+const BITRATES_V2_L1: [u32; 15] = [
+    0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+];
+const BITRATES_V2_L2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 const BITRATES_V1_L3: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
@@ -54,7 +76,7 @@ pub enum Mode {
     Mono,
 }
 
-/// Parsed Layer III frame header.
+/// Parsed MPEG audio frame header (Layers I, II and III).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     /// MPEG version as `1`, `2` or `25`.
@@ -64,6 +86,7 @@ pub struct Header {
     pub bitrate: u32,
     pub sample_rate: u32,
     /// Index into the nine-entry scalefactor band tables (0-2 MPEG-1, 3-5 MPEG-2, 6-8 2.5).
+    /// Layer I/II only use it to report the stream parameters.
     pub sample_rate_index: usize,
     pub channels: u16,
     pub mode: Mode,
@@ -82,14 +105,16 @@ impl Header {
             return None;
         }
         let version_bits = (word >> 19) & 3;
-        let layer_bits = (word >> 17) & 3;
-        if layer_bits != 1 {
-            return None;
-        }
+        let layer = match (word >> 17) & 3 {
+            3 => 1u8,
+            2 => 2u8,
+            1 => 3u8,
+            _ => return None,
+        };
         let crc = (word >> 16) & 1 == 0;
         let bitrate_index = ((word >> 12) & 15) as usize;
         let sample_rate_index = ((word >> 10) & 3) as usize;
-        if bitrate_index == 0 || bitrate_index == 15 || sample_rate_index == 3 {
+        if bitrate_index == 15 || sample_rate_index == 3 {
             return None;
         }
         let padding = ((word >> 9) & 1) as usize;
@@ -103,14 +128,50 @@ impl Header {
         };
         let sample_rate = SAMPLE_RATES[offset + sample_rate_index];
         let lsf = version != 1;
-        let bitrate = if lsf {
-            BITRATES_V2_L3[bitrate_index]
+        let (bitrate, frame_size, samples_per_frame) = if bitrate_index == 0 {
+            // Free format: the frame size comes from the distance to the next sync word.
+            let samples = match layer {
+                1 => 384,
+                2 => 1152,
+                _ => {
+                    if lsf {
+                        576
+                    } else {
+                        1152
+                    }
+                }
+            };
+            (0, 0, samples)
         } else {
-            BITRATES_V1_L3[bitrate_index]
+            let bitrate = match (layer, lsf) {
+                (1, false) => BITRATES_V1_L1[bitrate_index],
+                (1, true) => BITRATES_V2_L1[bitrate_index],
+                (2, false) => BITRATES_V1_L2[bitrate_index],
+                (2, true) => BITRATES_V2_L2[bitrate_index],
+                (_, false) => BITRATES_V1_L3[bitrate_index],
+                (_, true) => BITRATES_V2_L3[bitrate_index],
+            };
+            let frame_size = match layer {
+                1 => (12 * bitrate as usize * 1000 / sample_rate as usize + padding) * 4,
+                2 => 144 * bitrate as usize * 1000 / sample_rate as usize + padding,
+                _ => {
+                    (if lsf { 72 } else { 144 }) * bitrate as usize * 1000 / sample_rate as usize
+                        + padding
+                }
+            };
+            let samples = match layer {
+                1 => 384,
+                2 => 1152,
+                _ => {
+                    if lsf {
+                        576
+                    } else {
+                        1152
+                    }
+                }
+            };
+            (bitrate, frame_size, samples)
         };
-        let frame_size =
-            (if lsf { 72 } else { 144 }) * bitrate as usize * 1000 / sample_rate as usize + padding;
-        let samples_per_frame = if lsf { 576 } else { 1152 };
         let channels = if mode_bits == 3 { 1 } else { 2 };
         let mode = match mode_bits {
             0 => Mode::Stereo,
@@ -120,7 +181,7 @@ impl Header {
         };
         Some(Self {
             version,
-            layer: 3,
+            layer,
             crc,
             bitrate,
             sample_rate,
@@ -131,6 +192,12 @@ impl Header {
             frame_size,
             samples_per_frame,
         })
+    }
+
+    /// True when the header uses the free-format bitrate index and the frame length must be
+    /// found from the next sync word.
+    pub fn is_free(&self) -> bool {
+        self.bitrate == 0
     }
 
     pub fn lsf(&self) -> bool {
@@ -178,6 +245,7 @@ pub struct Decoder {
     dither: [f32; 2],
     pending: VecDeque<AudioFrame>,
     started: bool,
+    layer: u8,
     skip: u64,
     limit: Option<u64>,
     emitted: u64,
@@ -209,6 +277,7 @@ impl Decoder {
             dither: [0.0; 2],
             pending: VecDeque::new(),
             started: false,
+            layer: 0,
             skip: 0,
             limit: None,
             emitted: 0,
@@ -244,7 +313,7 @@ impl Decoder {
         }
         let mut packet_pts = pts;
         while offset + 4 <= data.len() {
-            let Some(header) = Header::parse(&data[offset..]) else {
+            let Some(mut header) = Header::parse(&data[offset..]) else {
                 // Like the MP3 demuxer, resynchronize on the next valid header instead of
                 // giving up on a corrupt or tagged tail.
                 offset += 1;
@@ -253,19 +322,37 @@ impl Decoder {
             // A packet may end in a partial frame: the reference decoder decodes the bytes it
             // has and treats the missing main data as zeros, so the final frame is not lost.
             let available = data.len() - offset;
-            let size = header.frame_size.min(available);
-            if size < 4 + usize::from(header.crc) * 2 + header.side_info_len() {
+            let size = if header.is_free() {
+                free_frame_size(&data[offset..], &header).min(available)
+            } else {
+                header.frame_size.min(available)
+            };
+            let side_info = if header.layer == 3 {
+                header.side_info_len()
+            } else {
+                0
+            };
+            if size < 4 + usize::from(header.crc) * 2 + side_info {
                 // Too short even for the side information: nothing decodable is left.
                 break;
             }
+            if header.is_free() {
+                header.bitrate = free_bitrate(header.layer, size, header.sample_rate);
+            }
             let frame = &data[offset..offset + size];
             offset += size;
+
+            if self.layer != 0 && self.layer != header.layer {
+                self.reset_layer_state();
+            }
+            self.layer = header.layer;
 
             if !self.started {
                 self.started = true;
                 self.sample_rate = header.sample_rate;
                 self.channels = header.channels;
-                if self.enabled
+                if header.layer == 3
+                    && self.enabled
                     && let Some(xing) = parse_xing(frame, &header)
                 {
                     if xing.lame {
@@ -291,7 +378,10 @@ impl Decoder {
             }
 
             let frame_pts = packet_pts.or(self.next_pts).unwrap_or(0);
-            let samples = self.decode_frame(frame, &header)?;
+            let samples = match header.layer {
+                1 | 2 => self.decode_layer12_frame(frame, &header)?,
+                _ => self.decode_frame(frame, &header)?,
+            };
             packet_pts = None;
             let decoded = (samples.len() / self.channels as usize) as u64;
 
@@ -329,6 +419,75 @@ impl Decoder {
             ));
         }
         Ok(())
+    }
+
+    /// Decodes one Layer I or Layer II frame and interleaves the synthesis output.
+    fn decode_layer12_frame(&mut self, frame: &[u8], header: &Header) -> Result<Vec<f32>> {
+        let header_len = 4 + usize::from(header.crc) * 2;
+        if header_len > frame.len() {
+            return Err(Error::Invalid("short MPEG audio frame".into()));
+        }
+        let mut bits = Bits::new(frame, header_len * 8);
+        let channels = self.channels as usize;
+        let blocks = if header.layer == 1 { 12 } else { 36 };
+        let mut subbands = [[[0.0f32; 32]; 36]; 2];
+        if header.layer == 1 {
+            layer12::decode_layer1(&mut bits, header, &mut subbands);
+        } else {
+            layer12::decode_layer2(&mut bits, header, &mut subbands);
+        }
+        let dsp = dsp();
+        let mut pcm: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for channel in 0..channels {
+            pcm[channel].reserve(blocks * 32);
+            for block in 0..blocks {
+                let mut out = [0.0f32; 32];
+                dsp.synthesize_gain(
+                    &mut self.synth[channel],
+                    &mut self.synth_offset[channel],
+                    &mut self.dither[channel],
+                    &subbands[channel][block],
+                    &mut out,
+                    LAYER12_OUTPUT_GAIN,
+                );
+                pcm[channel].extend_from_slice(&out);
+            }
+        }
+        let mut samples = Vec::with_capacity(blocks * 32 * channels);
+        if channels == 1 {
+            samples.extend_from_slice(&pcm[0]);
+        } else {
+            for index in 0..blocks * 32 {
+                samples.push(pcm[0][index]);
+                samples.push(pcm[1][index]);
+            }
+        }
+        Ok(samples)
+    }
+
+    /// Drops decoder state when a stream switches between audio layers. A pure Layer III
+    /// stream never reaches this path.
+    fn reset_layer_state(&mut self) {
+        self.reservoir.clear();
+        self.main_data_begin = 0;
+        self.granules = [
+            [Granule::default(), Granule::default()],
+            [Granule::default(), Granule::default()],
+        ];
+        for channel in &mut self.overlap {
+            for band in channel {
+                band.fill(0.0);
+            }
+        }
+        for channel in &mut self.synth {
+            channel.fill(0.0);
+        }
+        self.synth_offset = [0; 2];
+        self.dither = [0.0; 2];
+        self.skip = 0;
+        self.limit = None;
+        self.emitted = 0;
+        self.gapless = None;
     }
 
     fn decode_frame(&mut self, frame: &[u8], header: &Header) -> Result<Vec<f32>> {
@@ -593,6 +752,7 @@ impl Decoder {
         self.pending.clear();
         self.next_pts = None;
         self.started = false;
+        self.layer = 0;
         self.skip = 0;
         self.limit = None;
         self.emitted = 0;
@@ -612,6 +772,52 @@ impl AudioDecoder for Decoder {
     fn flush(&mut self) {
         self.reset();
     }
+}
+
+/// Finds the end of a free-format frame from the next header with the same stream parameters.
+/// The scan is bounded by [`FREE_FORMAT_LIMIT`]; a packet that ends before the next sync is
+/// treated as a final (possibly partial) frame, exactly like the reference decoder tolerates a
+/// truncated tail.
+fn free_frame_size(data: &[u8], header: &Header) -> usize {
+    let minimum = 4 + usize::from(header.crc) * 2;
+    let limit = data.len().min(FREE_FORMAT_LIMIT);
+    let mut position = minimum;
+    while position + 4 <= limit {
+        if let Some(candidate) = Header::parse(&data[position..])
+            && candidate.version == header.version
+            && candidate.layer == header.layer
+            && candidate.sample_rate == header.sample_rate
+            && candidate.mode == header.mode
+            && candidate.mode_ext == header.mode_ext
+            && candidate.is_free() == header.is_free()
+        {
+            // Reject a false sync inside the payload by requiring that the candidate header
+            // can carry its own side information and that it fits in the remaining bytes.
+            let side_info = if candidate.layer == 3 {
+                candidate.side_info_len()
+            } else {
+                0
+            };
+            if position + 4 + side_info <= data.len()
+                && (candidate.is_free() || position + candidate.frame_size <= data.len())
+            {
+                return position;
+            }
+        }
+        position += 1;
+    }
+    limit
+}
+
+/// Nominal bitrate in kbit/s implied by a free-format frame length, used to select the Layer II
+/// allocation table.
+fn free_bitrate(layer: u8, frame_size: usize, sample_rate: u32) -> u32 {
+    let divisor = match layer {
+        1 => 48_000u64,
+        2 => 144_000,
+        _ => 144_000,
+    };
+    (frame_size as u64 * sample_rate as u64 / divisor) as u32
 }
 
 fn advance_pts(pts: i64, samples: usize, sample_rate: u32, time_base: Rational) -> i64 {
@@ -893,5 +1099,93 @@ mod tests {
             decoded += 1;
         }
         assert_eq!(decoded, 3, "two full frames plus the partial final frame");
+    }
+
+    fn header_word(
+        version_bits: u8,
+        layer_bits: u8,
+        bitrate_index: u8,
+        sample_rate_index: u8,
+        padding: u8,
+        mode: u8,
+        mode_ext: u8,
+        protection: bool,
+    ) -> [u8; 4] {
+        let word = (0x7ffu32 << 21)
+            | ((version_bits as u32) << 19)
+            | ((layer_bits as u32) << 17)
+            | ((!protection as u32) << 16)
+            | ((bitrate_index as u32) << 12)
+            | ((sample_rate_index as u32) << 10)
+            | ((padding as u32) << 9)
+            | ((mode as u32) << 6)
+            | ((mode_ext as u32) << 4);
+        word.to_be_bytes()
+    }
+
+    #[test]
+    fn header_parses_all_three_layers() {
+        let layer1 = Header::parse(&header_word(3, 3, 14, 0, 0, 3, 0, true)).expect("Layer I");
+        assert_eq!((layer1.layer, layer1.version), (1, 1));
+        assert_eq!(layer1.bitrate, 448);
+        assert_eq!(layer1.frame_size, 484);
+        assert_eq!(layer1.samples_per_frame, 384);
+        assert_eq!(layer1.channels, 1);
+
+        let layer2 = Header::parse(&header_word(3, 2, 14, 1, 0, 0, 0, true)).expect("Layer II");
+        assert_eq!((layer2.layer, layer2.version), (2, 1));
+        assert_eq!(layer2.bitrate, 384);
+        assert_eq!(layer2.sample_rate, 48000);
+        assert_eq!(layer2.frame_size, 1152);
+        assert_eq!(layer2.samples_per_frame, 1152);
+
+        let lsf = Header::parse(&header_word(2, 2, 8, 0, 0, 0, 0, true)).expect("LSF Layer II");
+        assert_eq!((lsf.layer, lsf.version), (2, 2));
+        assert_eq!(lsf.bitrate, 64);
+        assert_eq!(lsf.sample_rate, 22050);
+        assert_eq!(lsf.frame_size, 417);
+
+        let quarter = Header::parse(&header_word(0, 3, 1, 2, 0, 3, 0, true)).expect("2.5 Layer I");
+        assert_eq!(quarter.layer, 1);
+        assert_eq!(quarter.version, 25);
+        assert_eq!(quarter.sample_rate, 8000);
+        assert_eq!(quarter.frame_size, 192);
+    }
+
+    #[test]
+    fn free_format_frame_size_is_bounded_and_uses_the_next_sync() {
+        let header = Header::parse(&header_word(3, 1, 0, 0, 0, 0, 0, true)).expect("free MP3");
+        assert!(header.is_free());
+        assert_eq!(header.frame_size, 0);
+        assert_eq!(header.samples_per_frame, 1152);
+
+        let mut pair = vec![0u8; 200];
+        pair[..4].copy_from_slice(&header_word(3, 1, 0, 0, 0, 0, 0, true));
+        pair[100..104].copy_from_slice(&header_word(3, 1, 0, 0, 0, 0, 0, true));
+        assert_eq!(free_frame_size(&pair, &header), 100);
+
+        let tail = vec![0u8; 54];
+        assert_eq!(free_frame_size(&tail, &header), 54);
+
+        let mut far = vec![0u8; FREE_FORMAT_LIMIT + 900];
+        far[..4].copy_from_slice(&header_word(3, 1, 0, 0, 0, 0, 0, true));
+        far[FREE_FORMAT_LIMIT + 100..FREE_FORMAT_LIMIT + 104]
+            .copy_from_slice(&header_word(3, 1, 0, 0, 0, 0, 0, true));
+        assert_eq!(free_frame_size(&far, &header), FREE_FORMAT_LIMIT);
+    }
+
+    #[test]
+    fn crc_covers_header_and_layer_one_allocation() {
+        let mut frame = vec![0u8; 6 + 16];
+        frame[..4].copy_from_slice(&header_word(3, 3, 14, 0, 0, 3, 0, false));
+        for (index, byte) in frame.iter_mut().enumerate().skip(6) {
+            *byte = (index as u8).wrapping_mul(37);
+        }
+        let protected_bits = 16 * 8;
+        let crc = layer12::crc16(&frame, protected_bits);
+        frame[4..6].copy_from_slice(&crc.to_be_bytes());
+        assert!(layer12::crc_ok(&frame, protected_bits));
+        frame[8] ^= 0x40;
+        assert!(!layer12::crc_ok(&frame, protected_bits));
     }
 }

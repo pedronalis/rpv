@@ -1,9 +1,9 @@
 //! Packet-level comparison against the FFmpeg bridge on FATE program streams.
 //!
-//! Stream dimensions and audio parameters are not compared: in MPEG-PS they
-//! are not carried by the container (FFmpeg probes the elementary stream).
-//! Codec, kind, time base, language and every packet (stream, PTS, DTS, size,
-//! hash and keyframe flag) are compared.
+//! Stream dimensions and audio parameters are compared too: MPEG-PS does not
+//! carry them, so both sides derive them by probing the elementary stream.
+//! Codec, kind, time base, language, width, height, sample rate, channels and
+//! every packet (stream, PTS, DTS, size, hash and keyframe flag) are compared.
 use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Codec, Demuxer, SeekMode};
 use rpv_ps::PsDemuxer;
@@ -166,9 +166,11 @@ fn root() -> PathBuf {
 
 fn compatible(a: &Codec, b: &Codec) -> bool {
     a == b
+        || matches!((a, b), (Codec::Mp2 | Codec::Mp3, Codec::Mp2 | Codec::Mp3))
         || matches!(
             (a, b),
-            (Codec::Mp3, Codec::Other(name)) | (Codec::Other(name), Codec::Mp3)
+            (Codec::Mp2 | Codec::Mp3, Codec::Other(name))
+                | (Codec::Other(name), Codec::Mp2 | Codec::Mp3)
                 if name == "mp2"
         )
 }
@@ -232,6 +234,12 @@ fn compare(path: &Path) {
         assert_eq!(
             a.language, b.language,
             "{name}: stream {} language",
+            a.index
+        );
+        assert_eq!(
+            (a.width, a.height, a.sample_rate, a.channels),
+            (b.width, b.height, b.sample_rate, b.channels),
+            "{name}: stream {} probed size/audio parameters",
             a.index
         );
     }

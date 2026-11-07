@@ -1,3 +1,8 @@
+## Merges20/21 verificados — próximo: prova3.8 e WebVTT
+
+- Seis correções3.7 commit59daa8c; origem20/21fixada44b50f9cc79b000d1a0413ad8114787d1bdf2102 após revisão. Merge em andamento agora só aguardava commit:634testesworkspace/0falhas/142ignorados,Clippy-Dwarnings/fmt/release separado verdes. Só conflito Markdown resolvido preservando instruçõesAAC. Sem push/instalação.
+- Release novo emtarget/fase3-build/release/rpv. Ainda não copiado ao candidato3.8 nem medido integralmente. Runner autoguardado quase revisado:8testesCPUverdes, posse própria no startup/cleanup, publicação atômica, coberturaPTS+monotônico e gate de legendas presentes/semdegradação. Nenhuma integral3.8iniciou; próximaação é finalizar review, identificar candidato/copiar e baseline90s seguido3integrais, com CPU/mem comparados. Correções avançadasWebVTT e diferenças na tinta ainda pendentes.
+
 ## Trabalho em andamento — seis correções 3.7 verificadas, merges20/21 a seguir
 
 - Branchmain; seis defeitos da revisão3.7 corrigidos com vermelho→verde, revisão independente sem bloqueadores. Worker não perde fronteira com canal cheio, usa PTS selecionado, resize sem fontes novas, Drop sem join. Sync de eventos em lote/pruning resolve crescimento:10mil9,99s→0,32s; OrangeTown2169eventos502ms→43ms.

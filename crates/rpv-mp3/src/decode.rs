@@ -857,6 +857,21 @@ impl Dsp {
         subband: &[f32],
         out: &mut [f32; 32],
     ) {
+        self.synthesize_gain(state, offset, dither, subband, out, OUTPUT_GAIN);
+    }
+
+    /// Same filter bank with an explicit output gain. Layer I/II feed subband samples already
+    /// in the reference 23-bit fixed-point scale, so they use a different gain from Layer III.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_gain(
+        &self,
+        state: &mut [f32; 1024],
+        offset: &mut usize,
+        dither: &mut f32,
+        subband: &[f32],
+        out: &mut [f32; 32],
+        gain: f32,
+    ) {
         let mut transformed = [0.0f32; 32];
         for (i, value) in transformed.iter_mut().enumerate() {
             let mut sum = 0.0f32;
@@ -912,7 +927,7 @@ impl Dsp {
         *dither = 0.0;
         *offset = (*offset + 512 - 32) & 511;
         for value in &mut result {
-            *value *= OUTPUT_GAIN;
+            *value *= gain;
         }
         out.copy_from_slice(&result);
     }
