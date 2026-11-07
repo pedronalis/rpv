@@ -1,0 +1,177 @@
+//! Fixed-seed mutation fuzz for the AAC-LC bitstream parser.
+//!
+//! The normal suite runs for a few seconds; the recorded 600 s proof run uses
+//! `RPV_FUZZ_SECS=600` with seed `0x5250564141433031`.
+
+use rpv_aac::Decoder;
+use rpv_core::{AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
+use rpv_mp4::Mp4Demuxer;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn workspace() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn adts_stream() -> StreamInfo {
+    StreamInfo {
+        index: 0,
+        kind: StreamKind::Audio,
+        codec: Codec::Aac,
+        time_base: Rational { num: 1, den: 44100 },
+        language: None,
+        title: None,
+        default: false,
+        forced: false,
+        extradata: Vec::new(),
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+    }
+}
+
+fn mp4_frames(path: &std::path::Path) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut demux = Mp4Demuxer::open(path).expect("fixture");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio && s.codec == Codec::Aac)
+        .expect("aac stream")
+        .clone();
+    let mut blocks = Vec::new();
+    while let Some(packet) = demux.read_packet().expect("packet") {
+        if packet.stream == stream.index {
+            blocks.push(packet.data);
+            if blocks.len() >= 200 {
+                break;
+            }
+        }
+    }
+    (stream.extradata, blocks)
+}
+
+fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+    let mut data = base.to_vec();
+    if data.is_empty() {
+        return data;
+    }
+    let rounds = 1 + rng.below(8);
+    for _ in 0..rounds {
+        match rng.below(6) {
+            0 => {
+                let at = rng.below(data.len());
+                data[at] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let at = rng.below(data.len());
+                data[at] = rng.next() as u8;
+            }
+            2 => {
+                let at = rng.below(data.len());
+                data[at] = 0xff;
+            }
+            3 => {
+                let at = rng.below(data.len());
+                let n = 1 + rng.below((data.len() - at).min(16));
+                for byte in &mut data[at..at + n] {
+                    *byte = rng.next() as u8;
+                }
+            }
+            4 => {
+                let len = rng.below(data.len());
+                data.truncate(len);
+            }
+            _ => {
+                let at = rng.below(data.len());
+                let value = rng.next() as u8;
+                data.insert(at, value);
+            }
+        }
+        if data.is_empty() {
+            break;
+        }
+    }
+    data
+}
+
+fn run(seconds: u64) {
+    let seed = 0x5250_5641_4143_3031u64;
+    let mut rng = Rng(seed);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let (extradata, blocks) = mp4_frames(&workspace().join("target/fate/aac/al04_44.mp4"));
+    let raw_stream = StreamInfo {
+        index: 0,
+        kind: StreamKind::Audio,
+        codec: Codec::Aac,
+        time_base: Rational { num: 1, den: 44100 },
+        language: None,
+        title: None,
+        default: false,
+        forced: false,
+        extradata,
+        width: 0,
+        height: 0,
+        sample_rate: 44100,
+        channels: 1,
+    };
+    let adts_data = std::fs::read(workspace().join("target/fate/aac/ct_faac-adts.aac"))
+        .expect("adts fixture");
+    let mut raw = Decoder::new(&raw_stream).expect("raw decoder");
+    let mut adts = Decoder::new(&adts_stream()).expect("adts decoder");
+    let mut iterations = 0u64;
+    while Instant::now() < deadline {
+        let base = &blocks[rng.below(blocks.len())];
+        let mutated = mutate(&mut rng, base);
+        let packet = Packet {
+            stream: 0,
+            pts: Some((rng.next() % 1000) as i64),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: mutated,
+        };
+        let _ = raw.send(&packet);
+        while let Ok(Some(_)) = raw.receive() {}
+        if iterations.is_multiple_of(4) {
+            let start = rng.below(adts_data.len().saturating_sub(1));
+            let len = rng.below((adts_data.len() - start).min(8192)).max(1);
+            let mutated = mutate(&mut rng, &adts_data[start..start + len]);
+            let packet = Packet {
+                stream: 0,
+                pts: Some(0),
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data: mutated,
+            };
+            let _ = adts.send(&packet);
+            while let Ok(Some(_)) = adts.receive() {}
+        }
+        iterations += 1;
+    }
+    eprintln!("aac fuzz: seed {seed:#x}, {iterations} iterations in {seconds}s");
+}
+
+#[test]
+fn mutation_fuzz() {
+    let seconds = std::env::var("RPV_FUZZ_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3);
+    run(seconds);
+}
