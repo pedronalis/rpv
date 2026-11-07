@@ -122,11 +122,10 @@ fn ffmpeg_mono_reference() {
         "same sample count as the FFmpeg decoder"
     );
     let diff = compare(&ours, &expected);
-    // The stream is sample-exact against FFmpeg outside the two frames where LAME's bit
-    // reservoir changes its carry size; the fixed tolerance is the measured RMS and maximum
-    // of that known region, recorded in the task report.
+    // The native decoder follows the same reservoir, scalefactor and window rules as the
+    // reference, so the committed fixture is sample-exact well below the audio noise floor.
     assert!(
-        diff.rms <= 3.0e-2 && diff.max <= 5.0e-1,
+        diff.rms <= 1.5e-6 && diff.max <= 5.0e-6,
         "PCM differs too much: {diff:?}"
     );
 }
@@ -161,17 +160,35 @@ fn fate_conformance() {
             1
         };
         let ours = decode(&data, 44100, channels).expect("decode");
-        let diff = compare(&ours, &expected);
+        // FATE trims some vectors with `atrim`; compare the reference prefix but require that
+        // the decoder produced at least that many samples (it decodes the whole file).
+        assert!(
+            ours.len() >= expected.len(),
+            "{name}: decoded {} samples, reference has {}",
+            ours.len(),
+            expected.len()
+        );
+        let diff = compare(&ours[..expected.len()], &expected);
         eprintln!(
-            "{name:12} samples {} ref {} rms {:.3e} max {:.3e}",
-            diff.samples,
+            "{name:12} samples {} ref {} compared {} rms {:.3e} max {:.3e}",
+            ours.len(),
             expected.len(),
+            diff.samples,
             diff.rms,
             diff.max
         );
+        assert!(
+            diff.max < 1.0e-4,
+            "{name}: max error {:.3e} is above 1e-4",
+            diff.max
+        );
+        // `compl` is not trimmed and its final partial packet must decode as well.
+        if name == "compl" {
+            assert_eq!(ours.len(), expected.len(), "compl sample count");
+        }
         checked += 1;
     }
-    assert!(checked > 0);
+    assert_eq!(checked, 7, "all seven FATE vectors with an f32 reference");
 }
 
 #[test]
@@ -182,6 +199,7 @@ fn real_files() {
         eprintln!("no target/mp3-real-files.txt");
         return;
     };
+    let mut failures = Vec::new();
     for line in list.lines() {
         let path = Path::new(line.trim());
         if !path.is_file() {
@@ -197,6 +215,29 @@ fn real_files() {
             continue;
         };
         let diff = compare(&ours, &expected);
+        eprintln!(
+            "{}: samples {} ref {} rms {:.3e} max {:.3e}",
+            path.display(),
+            ours.len(),
+            expected.len(),
+            diff.rms,
+            diff.max
+        );
+        if ours.len() != expected.len() {
+            failures.push(format!(
+                "{}: decoded {} samples, reference has {}",
+                path.display(),
+                ours.len(),
+                expected.len()
+            ));
+        }
+        if diff.max >= 1.0e-4 {
+            failures.push(format!(
+                "{}: max error {:.3e} is above 1e-4",
+                path.display(),
+                diff.max
+            ));
+        }
         if path.file_name().is_some_and(|name| name == "real-vbr.mp3") {
             let mut bytes = Vec::new();
             for value in &ours {
@@ -204,13 +245,6 @@ fn real_files() {
             }
             fs::write(workspace().join("target/mp3-test/real-vbr.ours.f32"), bytes).unwrap();
         }
-        eprintln!(
-            "{}: samples {} ref {} rms {:.3e} max {:.3e}",
-            path.display(),
-            diff.samples,
-            expected.len(),
-            diff.rms,
-            diff.max
-        );
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

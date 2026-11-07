@@ -208,7 +208,7 @@ impl QuadVlc {
                 sym: -1,
             }],
         };
-        for (&code, &len) in codes.iter().zip(lengths) {
+        for (symbol, (&code, &len)) in codes.iter().zip(lengths).enumerate() {
             let mut node = 0usize;
             for depth in 0..len as u32 {
                 let bit = ((code as u32 >> (len as u32 - 1 - depth)) & 1) as usize;
@@ -225,7 +225,9 @@ impl QuadVlc {
                     node = child as usize;
                 }
             }
-            vlc.nodes[node].sym = code as i16;
+            // The symbol is the four-bit count1 pattern (the table index), not the code word:
+            // the decoder later uses it as the mask of the four coefficients.
+            vlc.nodes[node].sym = symbol as i16;
         }
         vlc.lut = vec![0; 1 << 6];
         for prefix in 0..(1u32 << 6) {
@@ -773,7 +775,6 @@ impl Dsp {
         overlap: &mut [[f32; 18]; 32],
         out: &mut [[f32; 32]; 18],
     ) {
-        let mixed = g.block_type == 2 && g.switch_point;
         let long_end = if g.block_type == 2 {
             if g.switch_point { 2 } else { 0 }
         } else {
@@ -784,7 +785,9 @@ impl Dsp {
             let parity = band & 1 == 1;
             let mut result = [0.0f32; 18];
             if band < long_end {
-                let window = if mixed {
+                // In a window-switched frame the first two long subbands always use the
+                // normal window, whatever the block type of the granule.
+                let window = if g.switch_point && band < 2 {
                     &self.window_long[0]
                 } else {
                     &self.window_long[g.block_type as usize & 3]
@@ -1044,9 +1047,11 @@ pub fn stereo(
                 k -= 3;
             }
             let length = BAND_SIZE_SHORT[sample_rate_index][band] as usize;
-            tab0 -= length as isize;
-            tab1 -= length as isize;
             for window in (0..3).rev() {
+                // The three short windows are laid out one after the other; each window is
+                // stepped back by one band length.
+                tab0 -= length as isize;
+                tab1 -= length as isize;
                 let start0 = tab0 as usize;
                 let start1 = tab1 as usize;
                 if !found_short[window] {
@@ -1138,6 +1143,104 @@ mod tests {
             }
         }
         crossings as f64 * 44100.0 / (2.0 * samples.len() as f64)
+    }
+
+    /// Regression: count1 VLC symbols are the four-bit coefficient patterns (the table index),
+    /// not the code words stored in `QUAD_CODES`.
+    #[test]
+    fn count1_symbols_are_patterns() {
+        let dsp = dsp();
+        for (table, (&codes, &lengths)) in QUAD_CODES.iter().zip(QUAD_BITS.iter()).enumerate() {
+            for pattern in 0..16usize {
+                let length = lengths[pattern] as usize;
+                let code = codes[pattern];
+                let mut bytes = [0u8; 2];
+                for bit in 0..length {
+                    if (code >> (length - 1 - bit)) & 1 != 0 {
+                        bytes[bit / 8] |= 1 << (7 - bit % 8);
+                    }
+                }
+                let mut bits = Bits::new(&bytes, 0);
+                assert_eq!(
+                    dsp.quad[table].decode(&mut bits),
+                    Some(pattern as u16),
+                    "table {table} code {code:#06b} must decode to pattern {pattern:#06b}"
+                );
+                assert_eq!(bits.pos, length, "table {table} code length");
+            }
+        }
+    }
+
+    /// Regression: intensity stereo must walk all three short windows of every band. A common
+    /// mistake steps the band pointer once per band instead of once per window, leaving two
+    /// thirds of the short-block spectrum unscaled.
+    #[test]
+    fn intensity_stereo_covers_all_short_windows() {
+        let dsp = dsp();
+        let granule = Granule {
+            block_type: 2,
+            short_start: 0,
+            long_end: 0,
+            ..Granule::default()
+        };
+        let mut left = [0.0f32; 576];
+        let mut right = [0.0f32; 576];
+        for (index, value) in left.iter_mut().enumerate() {
+            *value = (index + 1) as f32;
+        }
+        stereo(
+            dsp,
+            &mut left,
+            &mut right,
+            &granule,
+            &granule,
+            1, // intensity stereo only
+            false,
+            0,
+        );
+        // `IS_TABLE[0][0] == 0` and `IS_TABLE[1][0] == 1`, so the left channel is muted and
+        // the right channel must receive every original left sample.
+        for index in 0..576 {
+            assert_eq!(left[index], 0.0, "left line {index}");
+            assert_eq!(
+                right[index],
+                (index + 1) as f32,
+                "short window line {index} was not intensity scaled"
+            );
+        }
+    }
+
+    /// Regression: a window-switched granule uses the normal window for its first two long
+    /// subbands and the block-type window for the rest, even for start (1) and stop (3) blocks.
+    #[test]
+    fn switched_long_blocks_use_normal_window_for_first_bands() {
+        let dsp = dsp();
+        for block_type in [1u8, 3u8] {
+            let mut g = Granule {
+                block_type,
+                switch_point: true,
+                ..Granule::default()
+            };
+            g.sb_hybrid[0] = 1.0;
+            g.sb_hybrid[2 * 18] = 1.0;
+            let mut overlap = [[0.0f32; 18]; 32];
+            let mut out = [[0.0f32; 32]; 18];
+            dsp.imdct(&g, &mut overlap, &mut out);
+
+            for i in 0..18 {
+                let expected = dsp.imdct36[18 + i][0] * dsp.window_long[0][18 + i];
+                assert!(
+                    (overlap[0][i] - expected).abs() < 1e-6,
+                    "block type {block_type}: band 0 must use the normal window"
+                );
+                let expected =
+                    dsp.imdct36[18 + i][0] * dsp.window_long[block_type as usize][18 + i];
+                assert!(
+                    (overlap[2][i] - expected).abs() < 1e-6,
+                    "block type {block_type}: band 2 must use the block-type window"
+                );
+            }
+        }
     }
 
     #[test]

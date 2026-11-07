@@ -237,17 +237,21 @@ impl Decoder {
         let mut packet_pts = pts;
         while offset + 4 <= data.len() {
             let Some(header) = Header::parse(&data[offset..]) else {
-                if !self.started {
-                    offset += 1;
-                    continue;
-                }
-                break;
+                // Like the MP3 demuxer, resynchronize on the next valid header instead of
+                // giving up on a corrupt or tagged tail.
+                offset += 1;
+                continue;
             };
-            if offset + header.frame_size > data.len() {
+            // A packet may end in a partial frame: the reference decoder decodes the bytes it
+            // has and treats the missing main data as zeros, so the final frame is not lost.
+            let available = data.len() - offset;
+            let size = header.frame_size.min(available);
+            if size < 4 + usize::from(header.crc) * 2 + header.side_info_len() {
+                // Too short even for the side information: nothing decodable is left.
                 break;
             }
-            let frame = &data[offset..offset + header.frame_size];
-            offset += header.frame_size;
+            let frame = &data[offset..offset + size];
+            offset += size;
 
             if !self.started {
                 self.started = true;
@@ -256,10 +260,17 @@ impl Decoder {
                 if self.enabled
                     && let Some(xing) = parse_xing(frame, &header)
                 {
-                    self.skip = DECODER_DELAY + xing.delay;
-                    if xing.frames > 0 {
-                        let total = xing.frames * header.samples_per_frame as u64;
-                        self.limit = Some(total.saturating_sub(xing.padding));
+                    if xing.lame {
+                        self.skip = DECODER_DELAY + xing.delay;
+                        if xing.frames > 0 {
+                            // The Xing frame itself is dropped, so the audio timeline is
+                            // `frames * samples_per_frame`. The start delay is skipped and the
+                            // end padding is cut, exactly like the FFmpeg MP3 demuxer.
+                            let total = xing.frames * header.samples_per_frame as u64;
+                            self.limit = Some(
+                                total.saturating_sub(xing.padding.saturating_add(xing.delay)),
+                            );
+                        }
                     }
                     self.gapless = Some(Gapless {
                         delay: xing.delay,
@@ -468,7 +479,12 @@ impl Decoder {
         }
         for gr in 0..header.granules() {
             for ch in 0..channels {
-                let mut g = Granule::default();
+                // `scfsi` was parsed before this loop; keep it when the rest of the fields are
+                // rebuilt.
+                let mut g = Granule {
+                    scfsi: self.granules[ch][gr].scfsi,
+                    ..Granule::default()
+                };
                 g.part2_3_length = bits.read(12) as u16;
                 g.big_values = bits.read(9) as u16;
                 if g.big_values > 288 {
@@ -614,6 +630,9 @@ struct Xing {
     frames: u64,
     delay: u64,
     padding: u64,
+    /// True when the tag carries the LAME/Lavf/Lavc encoder delay; only those tags make the
+    /// reference demuxer trim the stream.
+    lame: bool,
 }
 
 fn parse_xing(frame: &[u8], header: &Header) -> Option<Xing> {
@@ -660,6 +679,7 @@ fn parse_xing(frame: &[u8], header: &Header) -> Option<Xing> {
                 frames,
                 delay: 0,
                 padding: 0,
+                lame: false,
             });
         }
         let version = &frame[position..position + 9];
@@ -678,7 +698,187 @@ fn parse_xing(frame: &[u8], header: &Header) -> Option<Xing> {
             frames,
             delay,
             padding,
+            lame,
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn stream(sample_rate: u32, channels: u16) -> rpv_core::StreamInfo {
+        rpv_core::StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Audio,
+            codec: rpv_core::Codec::Mp3,
+            time_base: Rational {
+                num: 1,
+                den: sample_rate as i64,
+            },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: Vec::new(),
+            width: 0,
+            height: 0,
+            sample_rate,
+            channels,
+        }
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit: 0,
+            }
+        }
+
+        fn put(&mut self, value: u32, count: u32) {
+            for index in (0..count).rev() {
+                if self.bit.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= (((value >> index) & 1) as u8) << (7 - self.bit % 8);
+                self.bit += 1;
+            }
+        }
+    }
+
+    /// Regression: `scfsi` is parsed before the granule fields and must survive the rebuild of
+    /// the granule structs; otherwise granule 1 loses its scale-factor reuse flags.
+    #[test]
+    fn scfsi_survives_side_info() {
+        let header = Header::parse(&[0xff, 0xfb, 0x90, 0x00]).expect("MPEG-1 stereo header");
+        assert_eq!(header.channels, 2);
+        let mut writer = BitWriter::new();
+        writer.put(0, 9); // main_data_begin
+        writer.put(0, 3); // private bits
+        writer.put(0b1001, 4); // scfsi, channel 0
+        writer.put(0b0110, 4); // scfsi, channel 1
+        for _ in 0..2 {
+            for _ in 0..2 {
+                writer.put(0, 12); // part2_3_length
+                writer.put(0, 9); // big_values
+                writer.put(0, 8); // global_gain
+                writer.put(0, 4); // scalefac_compress
+                writer.put(0, 1); // window switching
+                writer.put(0, 15); // table_select
+                writer.put(0, 4); // region0
+                writer.put(0, 3); // region1
+                writer.put(0, 1); // preflag
+                writer.put(0, 1); // scalefac_scale
+                writer.put(0, 1); // count1table_select
+            }
+        }
+        let mut decoder = Decoder::new(&stream(44100, 2)).expect("decoder");
+        let mut bits = Bits::new(&writer.bytes, 0);
+        decoder
+            .parse_side_info(&mut bits, &header)
+            .expect("side info");
+        assert_eq!(decoder.granules[0][0].scfsi, 0);
+        assert_eq!(decoder.granules[1][0].scfsi, 0);
+        assert_eq!(decoder.granules[0][1].scfsi, 0b1001);
+        assert_eq!(decoder.granules[1][1].scfsi, 0b0110);
+    }
+
+    /// Regression: the LAME end padding and the start delay both shorten the output; the
+    /// Xing frame itself is dropped, so the timeline is `frames * samples_per_frame`.
+    #[test]
+    fn lame_tag_trims_delay_and_padding() {
+        let data = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3"))
+            .expect("fixture");
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset + 4 <= data.len() {
+            let Some(header) = Header::parse(&data[offset..]) else {
+                offset += 1;
+                continue;
+            };
+            if offset + header.frame_size > data.len() {
+                break;
+            }
+            frames.push((offset, header.frame_size));
+            offset += header.frame_size;
+        }
+        assert!(frames.len() >= 6, "fixture has enough frames");
+        let header = Header::parse(&data[frames[0].0..]).expect("first header");
+        let audio_frames = 4u64;
+        let delay = 100u64;
+        let padding = 1000u64;
+
+        // Turn the first frame into a Xing/Info frame with a LAME encoder-delay field.
+        let mut packet = data[frames[0].0..frames[0].0 + frames[0].1].to_vec();
+        let tag = 4 + header.side_info_len();
+        assert!(tag + 36 <= packet.len(), "frame has room for the tag");
+        packet[tag..tag + 4].copy_from_slice(b"Info");
+        packet[tag + 4..tag + 8].copy_from_slice(&1u32.to_be_bytes());
+        packet[tag + 8..tag + 12].copy_from_slice(&(audio_frames as u32).to_be_bytes());
+        packet[tag + 12..tag + 16].copy_from_slice(b"LAME");
+        let value = ((delay as u32) << 12) | padding as u32;
+        let at = tag + 12 + 9 + 12;
+        packet[at..at + 3].copy_from_slice(&value.to_be_bytes()[1..]);
+        for &(start, size) in &frames[1..1 + audio_frames as usize] {
+            packet.extend_from_slice(&data[start..start + size]);
+        }
+
+        let mut decoder = Decoder::new(&stream(44100, header.channels)).expect("decoder");
+        decoder.decode_packet(&packet, Some(0)).expect("decode");
+        let mut samples = 0usize;
+        while let Some(frame) = decoder.receive().expect("receive") {
+            samples += frame.samples.len();
+        }
+        let expected = (audio_frames * 1152 - delay - padding) as usize * header.channels as usize;
+        assert_eq!(samples, expected);
+    }
+
+    /// Regression: a trailing byte before the last sync must not stop the scan, and a partial
+    /// final frame must still be decoded (FFmpeg decodes the 23-byte tail packet of `compl`).
+    #[test]
+    fn resynchronizes_and_decodes_partial_final_frame() {
+        let data = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3"))
+            .expect("fixture");
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset + 4 <= data.len() {
+            let Some(header) = Header::parse(&data[offset..]) else {
+                offset += 1;
+                continue;
+            };
+            if offset + header.frame_size > data.len() {
+                break;
+            }
+            frames.push((offset, header.frame_size));
+            offset += header.frame_size;
+        }
+        assert!(frames.len() >= 2, "fixture has at least two frames");
+        let header = Header::parse(&data[frames[0].0..]).expect("first header");
+        let partial = 4 + header.side_info_len() + 2;
+
+        let mut packet = Vec::new();
+        for &(start, size) in &frames[..2] {
+            packet.extend_from_slice(&data[start..start + size]);
+        }
+        packet.push(0x45); // stray byte before the next sync, as in the FATE tail packet
+        packet.extend_from_slice(&data[frames[0].0..frames[0].0 + partial]);
+
+        let mut decoder = Decoder::new(&stream(44100, header.channels)).expect("decoder");
+        decoder.set_gapless(false);
+        decoder.decode_packet(&packet, Some(0)).expect("decode");
+        let mut decoded = 0;
+        while decoder.receive().expect("receive").is_some() {
+            decoded += 1;
+        }
+        assert_eq!(decoded, 3, "two full frames plus the partial final frame");
+    }
 }
