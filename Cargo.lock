@@ -1505,6 +1505,7 @@ dependencies = [
  "rpv-mkv",
  "rpv-mp4",
  "rpv-ogg",
+ "rpv-ps",
  "rpv-text",
  "rpv-ts",
  "rpv-vkvideo",
@@ -1677,6 +1678,15 @@ version = "0.1.0"
 dependencies = [
  "rpv-core",
  "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-ps"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-vobsub",
 ]
 
 [[package]]
