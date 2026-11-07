@@ -35,13 +35,22 @@ class SupervisorTests(unittest.TestCase):
     def test_missing_extra_unknown_disabled_and_duplicate_monitors_reset_wait(self):
         bad=[None,[],displays()[:1],displays()+[{'name':'HEADLESS-1','dpmsStatus':False}],
              [dict(displays()[0],dpmsStatus=None),displays()[1]],
-             [dict(displays()[0],disabled=True),displays()[1]],
+             [dict(displays()[0],disabled=None),displays()[1]],
              [displays()[0],displays()[0]]]
         for monitors in bad:
             with self.subTest(monitors=monitors):
                 gate=M.DpmsGate(NAMES);qualify(gate)
                 self.assertFalse(gate.observe(121,monitors))
                 self.assertFalse(gate.observe(122,displays()))
+
+    def test_disabled_output_counts_as_dark(self):
+        gate=M.DpmsGate(NAMES)
+        rows=displays();rows[1]=dict(rows[1],disabled=True,dpmsStatus=True)
+        self.assertFalse(any(gate.observe(tick,rows) for tick in range(120)))
+        self.assertTrue(gate.observe(120,rows))
+        lit=displays();lit[0]['dpmsStatus']=True;lit[1]=dict(lit[1],disabled=True)
+        gate=M.DpmsGate(NAMES)
+        self.assertFalse(any(gate.observe(tick,lit) for tick in range(200)))
 
     def test_false_must_be_a_json_boolean_not_zero_or_missing(self):
         for value in [0,'false',None]:

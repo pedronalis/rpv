@@ -25,8 +25,10 @@ class DpmsGate:
     def observe(self, now, monitors):
         dark = (isinstance(monitors, list) and len(monitors) == len(self.names) == 2
                 and {m.get('name') for m in monitors if isinstance(m, dict)} == set(self.names)
-                and all(isinstance(m, dict) and m.get('dpmsStatus') is False
-                        and m.get('disabled') is False for m in monitors))
+                # A disabled output is not scanned out, so it counts as dark like DPMS off.
+                and all(isinstance(m, dict) and (m.get('disabled') is True
+                        or (m.get('disabled') is False and m.get('dpmsStatus') is False))
+                        for m in monitors))
         gap = self.last_seen is not None and not 0 <= now - self.last_seen <= 5
         if self.running and (not dark or gap):
             self.contaminated = True
@@ -90,9 +92,16 @@ def append(path, value):
         output.write(json.dumps(value, ensure_ascii=False) + '\n')
 
 
+def isolated_busy():
+    try:
+        return subprocess.run(['hypr-isolado', 'status'], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def probe(environment):
     try:
-        result = subprocess.run(['hyprctl', '-j', 'monitors'], env=environment,
+        result = subprocess.run(['hyprctl', '-j', 'monitors', 'all'], env=environment,
                                 text=True, capture_output=True, check=True, timeout=4)
         monitors = json.loads(result.stdout)
         if not isinstance(monitors, list):
@@ -200,6 +209,9 @@ def supervise(config, state_dir):
         while not stopped:
             check_xid(config, started)
             monitors, error = probe(environment)
+            if child is None and isolated_busy():
+                # Another session owns the isolated Hyprland (and the GPU): restart the wait.
+                monitors, error = None, 'isolated Hyprland in use by another session'
             now = time.monotonic()
             ready = gate.observe(now, monitors)
             snapshot = json.dumps([monitors, error], sort_keys=True)
