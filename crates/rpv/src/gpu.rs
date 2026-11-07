@@ -1,5 +1,7 @@
 #[path = "gpu_osd.rs"]
 mod osd;
+#[path = "gpu_profile.rs"]
+mod profile;
 #[path = "gpu_video.rs"]
 mod video;
 // Vulkan device, swapchain and presentation with measured timing.
@@ -47,6 +49,7 @@ struct Swapchain {
 }
 
 pub struct Gpu {
+    profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
     pub uploaded_bytes: u64,
@@ -270,7 +273,9 @@ impl Gpu {
         }
 
         let size = window.inner_size();
+        let profile = profile::Profile::new(&instance, &device, pdev, family)?;
         let mut gpu = Gpu {
+            profile,
             video: None,
             decode_context,
             uploaded_bytes: 0,
@@ -883,6 +888,9 @@ impl Drop for Gpu {
                 return;
             }
             self.destroy_osd();
+            if let Some(profile) = self.profile.take() {
+                profile.destroy(&self.device);
+            }
             self.destroy_video();
             self.destroy_swapchain_parts();
             self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
