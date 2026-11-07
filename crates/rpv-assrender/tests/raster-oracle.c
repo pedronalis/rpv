@@ -205,9 +205,11 @@ int main(int argc, char **argv)
             put_i32(output, image->dst_y);
             put_u32(output, image->w);
             put_u32(output, image->h);
-            put_u32(output, image->stride);
+            put_u32(output, image->w);
             put_u32(output, image->color);
-            fwrite(image->bitmap, 1, (size_t)image->stride * image->h, output);
+            /* libass guarantees only w bytes in the final row, not stride bytes. */
+            for (int row = 0; row < image->h; row++)
+                fwrite(image->bitmap + (size_t)row * image->stride, 1, (size_t)image->w, output);
         }
     }
 

@@ -410,17 +410,30 @@ impl Renderer {
                 .iter()
                 .map(|(_, piece)| piece.fill.data.len() + piece.outline.data.len())
                 .sum();
-            if self.cache.len() + rasterized.len() > CACHE_LIMIT
+            if self.cache.len() + rasterized.len() + failed.len() > CACHE_LIMIT
                 || self.cache_bytes.saturating_add(new_bytes) > CACHE_BYTES
             {
+                // Hits were omitted from rasterized; retain those needed by this frame too.
+                for &run_index in &misses {
+                    let run = &runs[run_index];
+                    for glyph in &events[run.event].glyphs[run.start..run.end] {
+                        let key = GlyphKey::new(glyph);
+                        if let Some(piece) = self.cache.get(&key) {
+                            pieces.insert(key, piece.clone());
+                        }
+                    }
+                }
                 self.cache.clear();
                 self.cache_bytes = 0;
             }
             for (key, piece) in rasterized {
-                self.cache_bytes = self
-                    .cache_bytes
-                    .saturating_add(piece.fill.data.len() + piece.outline.data.len());
-                self.cache.insert(key.clone(), piece.clone());
+                let bytes = piece.fill.data.len() + piece.outline.data.len();
+                if self.cache.len() < CACHE_LIMIT
+                    && bytes <= CACHE_BYTES.saturating_sub(self.cache_bytes)
+                {
+                    self.cache_bytes += bytes;
+                    self.cache.insert(key.clone(), piece.clone());
+                }
                 pieces.insert(key, piece);
             }
             for key in failed {
@@ -428,7 +441,9 @@ impl Renderer {
                     fill: Mask::empty(),
                     outline: Mask::empty(),
                 };
-                self.cache.insert(key.clone(), empty.clone());
+                if self.cache.len() < CACHE_LIMIT {
+                    self.cache.insert(key.clone(), empty.clone());
+                }
                 pieces.insert(key, empty);
             }
 
@@ -471,15 +486,17 @@ impl Renderer {
                 let run = &mut runs[run_index];
                 let key = run.key.clone();
                 let first = &events[run.event].glyphs[run.start];
-                self.run_cache.insert(
-                    key,
-                    CachedRun {
-                        masks: masks.clone(),
-                        origin_x: first.x,
-                        origin_y: first.y,
-                    },
-                );
-                self.run_cache_bytes = self.run_cache_bytes.saturating_add(bytes);
+                if bytes <= CACHE_BYTES {
+                    self.run_cache.insert(
+                        key,
+                        CachedRun {
+                            masks: masks.clone(),
+                            origin_x: first.x,
+                            origin_y: first.y,
+                        },
+                    );
+                    self.run_cache_bytes += bytes;
+                }
                 run.masks = Some(masks);
             }
         }
@@ -1526,6 +1543,70 @@ mod tests {
 
     fn has_arial() -> bool {
         Path::new(ARIAL).exists()
+    }
+
+    fn assert_cache_flush_preserves_resident_glyphs(byte_limit: bool) {
+        let ass = format!(
+            "{HEADER}Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{{\\an7\\pos(10,10)}}A\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{{\\an7\\pos(10,10)}}AB\n"
+        );
+        let mut warm = renderer(&ass, 384, 288);
+        assert!(!warm.render(100).images.is_empty());
+        if byte_limit {
+            // Model other cached glyphs filling the budget without allocating 256 MiB in a test.
+            warm.cache_bytes = CACHE_BYTES;
+        } else {
+            let mut key = warm.cache.keys().next().unwrap().clone();
+            for glyph in 10000..10000 + CACHE_LIMIT as u32 {
+                key.glyph = glyph;
+                if warm.cache.len() == CACHE_LIMIT {
+                    break;
+                }
+                warm.cache.insert(
+                    key.clone(),
+                    RawMasks {
+                        fill: Mask::empty(),
+                        outline: Mask::empty(),
+                    },
+                );
+            }
+        }
+        let expected = renderer(&ass, 384, 288).render(1100);
+        let actual = warm.render(1100);
+        assert_eq!(actual.images.len(), expected.images.len());
+        assert!(
+            actual
+                .images
+                .iter()
+                .zip(expected.images.iter())
+                .all(|(a, b)| a.same(b)),
+            "a resident glyph disappeared when the cache was flushed"
+        );
+        assert!(warm.cache.len() <= CACHE_LIMIT);
+        assert!(warm.cache_bytes <= CACHE_BYTES);
+    }
+    #[test]
+    fn cache_byte_eviction_preserves_glyphs_needed_by_the_current_run() {
+        assert_cache_flush_preserves_resident_glyphs(true);
+    }
+    #[test]
+    fn cache_count_eviction_preserves_glyphs_needed_by_the_current_run() {
+        assert_cache_flush_preserves_resident_glyphs(false);
+    }
+
+    #[test]
+    fn one_large_frame_cannot_overfill_the_raw_glyph_cache() {
+        let ass = format!(
+            "{HEADER}Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{{\\an7\\q2\\pos(10,10)}}{}\n",
+            "A".repeat(2048)
+        );
+        let mut r = renderer(&ass, 384, 288);
+        assert!(!r.render(100).images.is_empty());
+        assert!(
+            r.cache.len() <= CACHE_LIMIT,
+            "{} cached glyphs",
+            r.cache.len()
+        );
+        assert!(r.cache_bytes <= CACHE_BYTES);
     }
 
     #[test]

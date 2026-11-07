@@ -137,3 +137,13 @@ CARGO_TARGET_DIR=target/fase3-build PATH=/usr/bin:$PATH quiet-run nice -n 19 car
 ## ASF e FLV (ancestralidade da tarefa 18)
 
 Os oráculos e o mutation smoke leem `test-data/flv-asf`, `target/fate/{asf,flv}` e um WMV real. São opt-in, sem silêncio por corpus ausente na suíte normal. Os testes sintéticos internos continuam normais. Preparação: `nice -n 19 bash scripts/generate-flv-asf.sh`; execução: `quiet-run nice -n 19 cargo test -j 4 -p rpv-asf -p rpv-flv --test oracle -- --ignored`. As campanhas de 600 s são separadas do smoke pelo nome do teste.
+
+### Phase 3.8 subtitle ink (CPU only)
+
+`subtitle_ink` uses the three real episode paths in its source, the system `libass` development package and a C compiler. Normal tests use a synthetic ink metric only. The external probe retains original Matroska ASS bytes, ReadOrder and millisecond timing; renders at the player's video area on a 2560×1440 output; and checks every event's start/end ±1 ms, midpoint, FX thirds and a 500 ms grid. It reports sampled ink differences, without treating a diagnostic run as visual conformance.
+
+```sh
+RPV_INK_OUTPUT="$PWD/target/phase3-8/ink-final" CARGO_TARGET_DIR=target/fase3-build PATH=/usr/bin:$PATH quiet-run nice -n 19 taskset -c 0-3 cargo test --release -j 4 -p rpv --test subtitle_ink -- --include-ignored --nocapture
+```
+
+The AddressSanitizer guard additionally needs `clang` and its ASan runtime. It supplies a 1×2 mask with stride 8 and only 9 allocated bytes, exercising the shared oracle serializer's unpadded final row. `RPV_INK_EPISODE=bokurano18 RPV_INK_CAPTURE_MS=1315500` narrows a diagnostic run and exports that instant in addition to the worst frame. Accepted episode names are `bokurano18`, `guin14` and `orangetown03`. Artifacts include original chunks, fonts, per-instant CSV and PPM previews; they stay under ignored `target/`.
