@@ -36,6 +36,7 @@ fn frames(count: usize) -> Option<Vec<u8>> {
 
 fn decode(data: &[u8]) -> Vec<rpv_core::AudioFrame> {
     let mut decoder = Decoder::new(&stream()).unwrap();
+    decoder.set_core_only(true);
     decoder
         .send(&Packet {
             stream: 0,
@@ -124,4 +125,27 @@ fn fourteen_bit_repacking_is_lossless() {
         }
         assert_eq!(got, *value, "word {i}");
     }
+}
+
+#[test]
+fn decoder_constructs_and_decodes_on_a_standard_worker_stack() {
+    fn decode_from_worker() -> Option<Vec<rpv_core::AudioFrame>> {
+        let mut decoder = Decoder::new(&stream()).ok()?;
+        decoder
+            .decode_packet(include_bytes!("data/surround.dts"), Some(0))
+            .ok()
+    }
+    let output = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(decode_from_worker)
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("generated core fixture must decode");
+    assert_eq!(output.len(), 6);
+    assert!(
+        output
+            .iter()
+            .all(|f| f.channels == 6 && f.samples.len() == 3072)
+    );
 }

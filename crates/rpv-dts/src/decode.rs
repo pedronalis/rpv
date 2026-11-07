@@ -8,13 +8,17 @@
 //! evaluated in float exactly like the oracle's default output format.
 
 use crate::bits::Bits;
+use crate::exss::Asset;
+use crate::fixed::{FixedQmf, mul17, mul31};
 use crate::huff::Huffman;
 use crate::imdct::Imdct32;
 use crate::tables as t;
+use crate::xll::CoreOutput;
 use rpv_core::{Error, Result};
 
 const CHANNELS: usize = 7;
 const SUBBANDS: usize = 32;
+const SUBBANDS_X96: usize = 64;
 const SUBBAND_SAMPLES: usize = 8;
 const PCMBLOCK_SAMPLES: usize = 32;
 const ADPCM_COEFFS: usize = 4;
@@ -26,6 +30,24 @@ const CORE_SYNC_LE: u32 = 0xFE7F_0180;
 const CORE_14B_BE: u32 = 0x1FFF_E800;
 const CORE_14B_LE: u32 = 0xFF1F_00E8;
 const SUBSTREAM_SYNC: u32 = 0x6458_2025;
+const CORE_EXT_XCH: u32 = 0x001;
+const CORE_EXT_XXCH: u32 = 0x002;
+const CORE_EXT_X96: u32 = 0x004;
+const EXSS_EXT_X96: u32 = 0x080;
+const EXSS_EXT_XXCH: u32 = 0x040;
+const SYNC_XCH: u32 = 0x5A5A_5A5A;
+const SYNC_XXCH: u32 = 0x4700_4A03;
+const SYNC_X96: u32 = 0x1D95_F262;
+const EXT_AUDIO_XCH: u8 = 0;
+const EXT_AUDIO_X96: u8 = 2;
+const EXT_AUDIO_XXCH: u8 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderType {
+    Core,
+    Xch,
+    Xxch,
+}
 
 /// Core frame header fields (ETSI TS 102 114 section 5.3.1).
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,10 +96,10 @@ const CHANNEL_MASKS: [u32; 10] = [
     0x06, // sum/difference: L R
     0x06, // stereo total: L R
     0x07, // 3F: C L R
-    0x16, // 2F1R: L R Cs
-    0x17, // 3F1R: C L R Cs
-    0x1c, // 2F2R: L R Ls Rs
-    0x1d, // 3F2R: C L R Ls Rs
+    0x46, // 2F1R: L R Cs
+    0x47, // 3F1R: C L R Cs
+    0x1e, // 2F2R: L R Ls Rs
+    0x1f, // 3F2R: C L R Ls Rs
 ];
 
 // Primary channel to loudspeaker index, per audio mode.
@@ -156,14 +178,14 @@ pub struct CoreDecoder {
     quant_index_sel: [[usize; 10]; CHANNELS],
     scale_factor_adj: [[i32; 10]; CHANNELS],
     nsubsubframes: [usize; 16],
-    prediction_mode: [[bool; SUBBANDS]; CHANNELS],
-    prediction_vq_index: [[i32; SUBBANDS]; CHANNELS],
-    bit_allocation: [[i32; SUBBANDS]; CHANNELS],
+    prediction_mode: [[bool; SUBBANDS_X96]; CHANNELS],
+    prediction_vq_index: [[i32; SUBBANDS_X96]; CHANNELS],
+    bit_allocation: [[i32; SUBBANDS_X96]; CHANNELS],
     transition_mode: [[[i32; SUBBANDS]; CHANNELS]; 16],
     scale_factors: [[[i32; 2]; SUBBANDS]; CHANNELS],
     joint_scale_sel: [usize; CHANNELS],
-    joint_scale_factors: [[i32; SUBBANDS]; CHANNELS],
-    subband: [[[i32; CAP]; SUBBANDS]; CHANNELS],
+    joint_scale_factors: [[i32; SUBBANDS_X96]; CHANNELS],
+    subband: Box<[[[i32; CAP]; SUBBANDS]; CHANNELS]>,
     lfe: [i32; LFE_HISTORY + 64],
     qmf: [Qmf; CHANNELS],
     imdct: Imdct32,
@@ -173,6 +195,30 @@ pub struct CoreDecoder {
     tmode_vlc: Vec<Huffman>,
     /// Downmix coefficients declared in the core auxiliary data, if any.
     pub downmix: Option<Downmix>,
+
+    // Core extension state.
+    ext_audio_mask: u32,
+    xch_pos: usize,
+    xxch_pos: usize,
+    x96_pos: usize,
+    xxch_crc_present: bool,
+    xxch_mask_nbits: usize,
+    xxch_core_mask: u32,
+    xxch_spkr_mask: u32,
+    xxch_dmix_embedded: bool,
+    xxch_dmix_scale_inv: i32,
+    xxch_dmix_mask: [u32; 2],
+    xxch_dmix_coeff: [i32; 2 * 6],
+    x96_rev_no: usize,
+    x96_crc_present: bool,
+    x96_nchannels: usize,
+    x96_high_res: usize,
+    x96_subband_start: usize,
+    x96_rand: u32,
+    x96_subband: Box<[[[i32; CAP]; SUBBANDS_X96]; CHANNELS]>,
+    fixed_qmf: [FixedQmf; CHANNELS],
+    filter_mode: Option<(bool, bool)>,
+    output_history_lfe_fixed: i32,
 }
 
 impl CoreDecoder {
@@ -195,14 +241,19 @@ impl CoreDecoder {
             quant_index_sel: [[0; 10]; CHANNELS],
             scale_factor_adj: [[0; 10]; CHANNELS],
             nsubsubframes: [0; 16],
-            prediction_mode: [[false; SUBBANDS]; CHANNELS],
-            prediction_vq_index: [[0; SUBBANDS]; CHANNELS],
-            bit_allocation: [[0; SUBBANDS]; CHANNELS],
+            prediction_mode: [[false; SUBBANDS_X96]; CHANNELS],
+            prediction_vq_index: [[0; SUBBANDS_X96]; CHANNELS],
+            bit_allocation: [[0; SUBBANDS_X96]; CHANNELS],
             transition_mode: [[[0; SUBBANDS]; CHANNELS]; 16],
             scale_factors: [[[0; 2]; SUBBANDS]; CHANNELS],
             joint_scale_sel: [0; CHANNELS],
-            joint_scale_factors: [[0; SUBBANDS]; CHANNELS],
-            subband: [[[0; CAP]; SUBBANDS]; CHANNELS],
+            joint_scale_factors: [[0; SUBBANDS_X96]; CHANNELS],
+            // Allocate large histories directly on the heap: Box::new(array)
+            // still builds a full temporary on the worker's stack in debug.
+            subband: vec![[[0; CAP]; SUBBANDS]; CHANNELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             lfe: [0; LFE_HISTORY + 64],
             qmf: std::array::from_fn(|_| Qmf::new()),
             imdct: Imdct32::new(),
@@ -211,6 +262,31 @@ impl CoreDecoder {
             scale_vlc: huff_set(&t::SCALE_FACTOR_VLC),
             tmode_vlc: huff_set(&t::TRANSITION_MODE_VLC),
             downmix: None,
+            ext_audio_mask: 0,
+            xch_pos: 0,
+            xxch_pos: 0,
+            x96_pos: 0,
+            xxch_crc_present: false,
+            xxch_mask_nbits: 0,
+            xxch_core_mask: 0,
+            xxch_spkr_mask: 0,
+            xxch_dmix_embedded: false,
+            xxch_dmix_scale_inv: 0,
+            xxch_dmix_mask: [0; 2],
+            xxch_dmix_coeff: [0; 2 * 6],
+            x96_rev_no: 0,
+            x96_crc_present: false,
+            x96_nchannels: 0,
+            x96_high_res: 0,
+            x96_subband_start: 0,
+            x96_rand: 0,
+            x96_subband: vec![[[0; CAP]; SUBBANDS_X96]; CHANNELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            fixed_qmf: std::array::from_fn(|_| FixedQmf::new()),
+            filter_mode: None,
+            output_history_lfe_fixed: 0,
         }
     }
 
@@ -244,6 +320,13 @@ impl CoreDecoder {
     /// Parse and decode one complete core frame at the start of `data`.
     /// Returns the decoded interleaved float samples and the samples per channel.
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<(Vec<f32>, usize, usize)> {
+        self.parse_core_frame(data)?;
+        self.filter_frame()
+    }
+
+    /// Parse the core frame and its extension sync positions, leaving the
+    /// subband samples ready for either the float or the fixed synthesis bank.
+    pub fn parse_core_frame(&mut self, data: &[u8]) -> Result<()> {
         let header = parse_header(data)?;
         self.npcmblocks = header.npcmblocks as usize;
         self.nsubframes = 0;
@@ -255,20 +338,34 @@ impl CoreDecoder {
         if header.lfe_present != 0 {
             self.ch_mask |= 1 << 5;
         }
+        self.ext_audio_mask = 0;
+        self.xch_pos = 0;
+        self.xxch_pos = 0;
+        self.x96_pos = 0;
 
         if !header.predictor_history {
             self.erase_adpcm_history();
+            self.erase_x96_adpcm_history();
         }
 
         let mut bits = Bits::new(data);
         bits.skip(104 + if header.crc_present { 16 } else { 0 })?;
-        self.parse_frame_data(&mut bits, 0)?;
-        self.parse_optional_info(&mut bits)?;
+        self.parse_frame_data(&mut bits, HeaderType::Core, 0)?;
+        self.parse_optional_info(&mut bits, data)?;
 
         let size = (header.frame_size as usize).min(data.len());
         let _ = bits.seek(size * 8);
+        Ok(())
+    }
 
-        self.filter_frame()
+    /// Speaker layout mask including LFE and decoded core extensions.
+    pub fn channel_mask(&self) -> u32 {
+        self.ch_mask
+    }
+
+    /// Number of core channels including decoded extensions.
+    pub fn core_channels(&self) -> usize {
+        self.nchannels
     }
 
     fn erase_adpcm_history(&mut self) {
@@ -281,11 +378,87 @@ impl CoreDecoder {
         }
     }
 
-    fn parse_coding_header(&mut self, bits: &mut Bits, xch_base: usize) -> Result<()> {
-        self.nsubframes = bits.read(4)? as usize + 1;
-        self.nchannels = bits.read(3)? as usize + 1;
-        if self.nchannels != t::channels[self.audio_mode] as usize {
-            return Err(Error::Invalid("dts: invalid primary channel count".into()));
+    fn parse_coding_header(
+        &mut self,
+        bits: &mut Bits,
+        header: HeaderType,
+        xch_base: usize,
+    ) -> Result<()> {
+        let header_pos = bits.pos();
+        let mut header_size = 0usize;
+        match header {
+            HeaderType::Core => {
+                self.nsubframes = bits.read(4)? as usize + 1;
+                self.nchannels = bits.read(3)? as usize + 1;
+                if self.nchannels != t::channels[self.audio_mode] as usize {
+                    return Err(Error::Invalid("dts: invalid primary channel count".into()));
+                }
+                self.ch_mask = CHANNEL_MASKS[self.audio_mode];
+                if self.header.lfe_present != 0 {
+                    self.ch_mask |= 1 << 5;
+                }
+            }
+            HeaderType::Xch => {
+                self.nchannels = t::channels[self.audio_mode] as usize + 1;
+                self.ch_mask |= 1 << 6;
+            }
+            HeaderType::Xxch => {
+                header_size = bits.read(7)? as usize + 1;
+                let nchannels = bits.read(3)? as usize + 1;
+                if nchannels > 2 {
+                    return Err(Error::Unsupported("dts: XXCH channel count".into()));
+                }
+                self.nchannels = t::channels[self.audio_mode] as usize + nchannels;
+                let mask = bits.read(self.xxch_mask_nbits as u32 - 6)? << 6;
+                self.xxch_spkr_mask = mask;
+                if mask.count_ones() as usize != nchannels {
+                    return Err(Error::Invalid("dts: XXCH speaker mask".into()));
+                }
+                if self.xxch_core_mask & mask != 0 {
+                    return Err(Error::Invalid("dts: XXCH mask overlap".into()));
+                }
+                self.ch_mask = self.xxch_core_mask | mask;
+                if bits.read(1)? != 0 {
+                    self.xxch_dmix_embedded = bits.read(1)? != 0;
+                    let code = bits.read(6)? as i32 * 4 - 41 - 3;
+                    if code < 0 || code as usize >= 201 {
+                        return Err(Error::Invalid("dts: XXCH downmix scale".into()));
+                    }
+                    self.xxch_dmix_scale_inv = crate::fixed_tables::INV_DMIXTABLE[code as usize];
+                    for ch in 0..nchannels {
+                        let mm = bits.read(self.xxch_mask_nbits as u32)?;
+                        if mm & self.xxch_core_mask != mm {
+                            return Err(Error::Invalid("dts: XXCH downmix map".into()));
+                        }
+                        self.xxch_dmix_mask[ch] = mm;
+                    }
+                    let mut coeff_ptr = 0usize;
+                    for ch in 0..nchannels {
+                        for n in 0..self.xxch_mask_nbits {
+                            if self.xxch_dmix_mask[ch] & (1 << n) != 0 {
+                                let code = bits.read(7)? as i32;
+                                let sign = (code >> 6) - 1;
+                                let index_code = code & 63;
+                                if index_code != 0 {
+                                    let index = (index_code * 4 - 3) as usize;
+                                    if index >= 242 {
+                                        return Err(Error::Invalid(
+                                            "dts: XXCH downmix coefficient".into(),
+                                        ));
+                                    }
+                                    self.xxch_dmix_coeff[coeff_ptr] =
+                                        (crate::fixed_tables::DMIXTABLE[index] ^ sign) - sign;
+                                } else {
+                                    self.xxch_dmix_coeff[coeff_ptr] = 0;
+                                }
+                                coeff_ptr += 1;
+                            }
+                        }
+                    }
+                } else {
+                    self.xxch_dmix_embedded = false;
+                }
+            }
         }
         for ch in xch_base..self.nchannels {
             self.nsubbands[ch] = bits.read(5)? as usize + 2;
@@ -297,7 +470,10 @@ impl CoreDecoder {
             self.subband_vq_start[ch] = bits.read(5)? as usize + 1;
         }
         for ch in xch_base..self.nchannels {
-            let n = bits.read(3)? as usize;
+            let mut n = bits.read(3)? as usize;
+            if n != 0 && header == HeaderType::Xxch {
+                n += xch_base - 1;
+            }
             if n > self.nchannels {
                 return Err(Error::Invalid("dts: invalid joint intensity index".into()));
             }
@@ -334,7 +510,12 @@ impl CoreDecoder {
                 }
             }
         }
-        if self.header.crc_present {
+        if header == HeaderType::Xxch {
+            if bits.pos() > header_pos + header_size * 8 {
+                return Err(Error::Invalid("dts: XXCH header overflow".into()));
+            }
+            bits.seek(header_pos + header_size * 8)?;
+        } else if self.header.crc_present {
             bits.skip(16)?;
         }
         Ok(())
@@ -372,23 +553,31 @@ impl CoreDecoder {
         Ok(t::joint_scale_factors[index as usize] as i32)
     }
 
-    fn parse_subframe_header(&mut self, bits: &mut Bits, sf: usize) -> Result<()> {
-        self.nsubsubframes[sf] = bits.read(2)? as usize + 1;
-        bits.skip(3)?;
+    fn parse_subframe_header(
+        &mut self,
+        bits: &mut Bits,
+        sf: usize,
+        header: HeaderType,
+        xch_base: usize,
+    ) -> Result<()> {
+        if header == HeaderType::Core {
+            self.nsubsubframes[sf] = bits.read(2)? as usize + 1;
+            bits.skip(3)?;
+        }
 
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             for band in 0..self.nsubbands[ch] {
                 self.prediction_mode[ch][band] = bits.read(1)? != 0;
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             for band in 0..self.nsubbands[ch] {
                 if self.prediction_mode[ch][band] {
                     self.prediction_vq_index[ch][band] = bits.read(12)? as i32;
                 }
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             let sel = self.bit_allocation_sel[ch];
             for band in 0..self.subband_vq_start[ch] {
                 let abits = if sel < 5 {
@@ -402,7 +591,7 @@ impl CoreDecoder {
                 self.bit_allocation[ch][band] = abits;
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             self.transition_mode[sf][ch] = [0; SUBBANDS];
             if self.nsubsubframes[sf] > 1 {
                 let sel = self.transition_mode_sel[ch];
@@ -413,7 +602,7 @@ impl CoreDecoder {
                 }
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             let sel = self.scale_factor_sel[ch];
             let mut scale_index = 0i32;
             for band in 0..self.subband_vq_start[ch] {
@@ -432,7 +621,7 @@ impl CoreDecoder {
                 self.scale_factors[ch][band][0] = self.parse_scale(bits, &mut scale_index, sel)?;
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             if self.joint_intensity_index[ch] != 0 {
                 let sel = bits.read(3)? as usize;
                 if sel == 7 {
@@ -441,7 +630,7 @@ impl CoreDecoder {
                 self.joint_scale_sel[ch] = sel;
             }
         }
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             let src_ch = self.joint_intensity_index[ch] as i32 - 1;
             if src_ch >= 0 {
                 let src_ch = src_ch as usize;
@@ -451,7 +640,7 @@ impl CoreDecoder {
                 }
             }
         }
-        if self.header.drc_present {
+        if self.header.drc_present && header == HeaderType::Core {
             bits.skip(8)?;
         }
         if self.header.crc_present {
@@ -476,7 +665,8 @@ impl CoreDecoder {
             if sel < t::quant_index_group_size[abits as usize - 1] as usize {
                 let table = t::QUANT_INDEX_OFFSETS[abits as usize - 1] + sel;
                 for value in audio.iter_mut().take(SUBBAND_SAMPLES) {
-                    *value = self.quant_vlc[table].decode(bits, 0)?;
+                    *value = self.quant_vlc[table]
+                        .decode(bits, t::bitalloc_offsets[abits as usize - 1])?;
                 }
                 return Ok(1);
             }
@@ -513,6 +703,8 @@ impl CoreDecoder {
         &mut self,
         bits: &mut Bits,
         sf: usize,
+        header: HeaderType,
+        xch_base: usize,
         sub_pos: &mut usize,
         lfe_pos: &mut usize,
     ) -> Result<()> {
@@ -522,7 +714,7 @@ impl CoreDecoder {
         }
         let mut vq_index = [[0i32; SUBBANDS]; CHANNELS];
 
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             for band in self.subband_vq_start[ch]..self.nsubbands[ch] {
                 vq_index[ch][band] = bits.read(10)? as i32;
             }
@@ -539,7 +731,7 @@ impl CoreDecoder {
             }
         }
 
-        if self.header.lfe_present != 0 {
+        if self.header.lfe_present != 0 && header == HeaderType::Core {
             let nlfe = 2 * self.header.lfe_present as usize * self.nsubsubframes[sf];
             let mut audio = [0i32; 16];
             for value in audio.iter_mut().take(nlfe) {
@@ -561,7 +753,7 @@ impl CoreDecoder {
         let mut ofs = *sub_pos;
         for ssf in 0..self.nsubsubframes[sf] {
             let mut audio = [0i32; 16];
-            for ch in 0..self.nchannels {
+            for ch in xch_base..self.nchannels {
                 for band in 0..self.subband_vq_start[ch] {
                     let abits = self.bit_allocation[ch][band];
                     let ret = self.extract_audio(bits, &mut audio, abits, ch)?;
@@ -596,7 +788,7 @@ impl CoreDecoder {
             ofs += SUBBAND_SAMPLES;
         }
 
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             inverse_adpcm(
                 &mut self.subband[ch],
                 &self.prediction_vq_index[ch],
@@ -606,7 +798,7 @@ impl CoreDecoder {
             );
         }
 
-        for ch in 0..self.nchannels {
+        for ch in xch_base..self.nchannels {
             let src_ch = self.joint_intensity_index[ch] as i32 - 1;
             if src_ch >= 0 {
                 let src_ch = src_ch as usize;
@@ -626,13 +818,18 @@ impl CoreDecoder {
         Ok(())
     }
 
-    fn parse_frame_data(&mut self, bits: &mut Bits, xch_base: usize) -> Result<()> {
-        self.parse_coding_header(bits, xch_base)?;
+    fn parse_frame_data(
+        &mut self,
+        bits: &mut Bits,
+        header: HeaderType,
+        xch_base: usize,
+    ) -> Result<()> {
+        self.parse_coding_header(bits, header, xch_base)?;
         let mut sub_pos = 0usize;
         let mut lfe_pos = LFE_HISTORY;
         for sf in 0..self.nsubframes {
-            self.parse_subframe_header(bits, sf)?;
-            self.parse_subframe_audio(bits, sf, &mut sub_pos, &mut lfe_pos)?;
+            self.parse_subframe_header(bits, sf, header, xch_base)?;
+            self.parse_subframe_audio(bits, sf, header, xch_base, &mut sub_pos, &mut lfe_pos)?;
         }
         for ch in xch_base..self.nchannels {
             let mut active = self.nsubbands[ch];
@@ -652,7 +849,7 @@ impl CoreDecoder {
         Ok(())
     }
 
-    fn parse_optional_info(&mut self, bits: &mut Bits) -> Result<()> {
+    fn parse_optional_info(&mut self, bits: &mut Bits, data: &[u8]) -> Result<()> {
         if self.header.ts_present {
             bits.skip(32)?;
         }
@@ -663,10 +860,55 @@ impl CoreDecoder {
                 Err(_) => self.downmix = None,
             }
         }
-        // Core extensions (XCh, XXCH, X96) are validated by the header but
-        // intentionally not decoded: this decoder exposes the core channel
-        // set, and DTS-HD extension sub-streams after the core frame are
-        // ignored by the caller.
+        if !self.header.ext_audio_present {
+            return Ok(());
+        }
+        let words = (data.len() / 4).min(self.header.frame_size as usize / 4);
+        if words < 2 {
+            return Ok(());
+        }
+        let last_pos = bits.pos() / 32;
+        let mut w2 = 0u32;
+        let mut sync_pos = words - 1;
+        while sync_pos >= last_pos {
+            let base = sync_pos * 4;
+            let w1 =
+                u32::from_be_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]);
+            match self.header.ext_audio_type {
+                EXT_AUDIO_XCH => {
+                    if w1 == SYNC_XCH {
+                        let size = (w2 >> 22) as usize + 1;
+                        let dist = self.header.frame_size as usize - base;
+                        if size >= 96
+                            && (size == dist || size - 1 == dist)
+                            && (w2 >> 15) & 0x7f == 8
+                        {
+                            self.xch_pos = base * 8 + 49;
+                            break;
+                        }
+                    }
+                }
+                EXT_AUDIO_X96 => {
+                    let size = (w2 >> 20) as usize + 1;
+                    let dist = self.header.frame_size as usize - base;
+                    if w1 == SYNC_X96 && size >= 96 && size == dist {
+                        self.x96_pos = base * 8 + 44;
+                        break;
+                    }
+                }
+                EXT_AUDIO_XXCH => {
+                    let size = (w2 >> 26) as usize + 1;
+                    let dist = data.len() - base;
+                    if w1 == SYNC_XXCH && size >= 11 && size <= dist {
+                        self.xxch_pos = base * 8;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            w2 = w1;
+            sync_pos -= 1;
+        }
         Ok(())
     }
 
@@ -709,10 +951,576 @@ impl CoreDecoder {
         Ok(downmix)
     }
 
-    fn filter_frame(&mut self) -> Result<(Vec<f32>, usize, usize)> {
+    fn erase_x96_adpcm_history(&mut self) {
+        for ch in 0..CHANNELS {
+            for band in 0..SUBBANDS_X96 {
+                for i in 0..ADPCM_COEFFS {
+                    self.x96_subband[ch][band][i] = 0;
+                }
+            }
+        }
+    }
+
+    /// Map a coded channel to its DTS speaker index, including extensions.
+    fn map_prm_ch_to_spkr(&self, ch: usize) -> Option<usize> {
+        let primary = t::channels[self.audio_mode] as usize;
+        if ch < primary {
+            let spkr = CH_TO_SPKR[self.audio_mode][ch];
+            if spkr < 0 {
+                return None;
+            }
+            let spkr = spkr as usize;
+            if self.ext_audio_mask & (CORE_EXT_XXCH | EXSS_EXT_XXCH) != 0 {
+                if self.xxch_core_mask & (1 << spkr) != 0 {
+                    return Some(spkr);
+                }
+                if spkr == 3 && self.xxch_core_mask & (1 << 9) != 0 {
+                    return Some(9);
+                }
+                if spkr == 4 && self.xxch_core_mask & (1 << 10) != 0 {
+                    return Some(10);
+                }
+                return None;
+            }
+            return Some(spkr);
+        }
+        if self.ext_audio_mask & CORE_EXT_XCH != 0 && ch == primary {
+            return Some(6);
+        }
+        if self.ext_audio_mask & (CORE_EXT_XXCH | EXSS_EXT_XXCH) != 0 {
+            let mut pos = primary;
+            for spkr in 6..self.xxch_mask_nbits {
+                if self.xxch_spkr_mask & (1 << spkr) != 0 {
+                    if pos == ch {
+                        return Some(spkr);
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Decode the core extensions carried either in the core substream or in
+    /// the extension substream. X96 is only decoded when no XLL frame is
+    /// present, matching the reference decoder.
+    pub fn parse_core_extensions(
+        &mut self,
+        core_data: &[u8],
+        exss_data: Option<&[u8]>,
+        asset: &Asset,
+        xll_present: bool,
+    ) -> Result<()> {
+        let exss_mask = if exss_data.is_some() {
+            asset.extension_mask
+        } else {
+            0
+        };
+        if exss_mask & EXSS_EXT_XXCH != 0 {
+            let exss = exss_data.unwrap();
+            if asset.xxch_offset + asset.xxch_size <= exss.len() {
+                let slice = &exss[asset.xxch_offset..asset.xxch_offset + asset.xxch_size];
+                match self.parse_xxch_frame(slice) {
+                    Ok(()) => self.ext_audio_mask |= EXSS_EXT_XXCH,
+                    Err(e) => {
+                        self.reset_to_primary();
+                        return Err(e);
+                    }
+                }
+            }
+        } else if self.xxch_pos != 0 {
+            let start = self.xxch_pos / 8;
+            if start < core_data.len() {
+                match self.parse_xxch_frame(&core_data[start..]) {
+                    Ok(()) => self.ext_audio_mask |= CORE_EXT_XXCH,
+                    Err(_) => self.reset_to_primary(),
+                }
+            }
+        } else if self.xch_pos != 0 {
+            match self.parse_xch_frame(core_data) {
+                Ok(()) => self.ext_audio_mask |= CORE_EXT_XCH,
+                Err(_) => self.reset_to_primary(),
+            }
+        }
+
+        if !xll_present {
+            if exss_mask & EXSS_EXT_X96 != 0 {
+                let exss = exss_data.unwrap();
+                if asset.x96_offset + asset.x96_size <= exss.len() {
+                    let slice = &exss[asset.x96_offset..asset.x96_offset + asset.x96_size];
+                    match self.parse_x96_frame_exss(slice) {
+                        Ok(()) => self.ext_audio_mask |= EXSS_EXT_X96,
+                        Err(_) => self.ext_audio_mask &= !EXSS_EXT_X96,
+                    }
+                }
+            } else if self.x96_pos != 0 && self.x96_pos / 8 < core_data.len() {
+                match self.parse_x96_frame(core_data) {
+                    Ok(()) => self.ext_audio_mask |= CORE_EXT_X96,
+                    Err(_) => self.ext_audio_mask &= !CORE_EXT_X96,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a 96 kHz core extension was decoded for this frame.
+    pub fn has_x96(&self) -> bool {
+        self.ext_audio_mask & (CORE_EXT_X96 | EXSS_EXT_X96) != 0
+    }
+
+    fn reset_to_primary(&mut self) {
+        self.nchannels = t::channels[self.audio_mode] as usize;
+        self.ch_mask = CHANNEL_MASKS[self.audio_mode];
+        if self.header.lfe_present != 0 {
+            self.ch_mask |= 1 << 5;
+        }
+    }
+
+    fn parse_xch_frame(&mut self, data: &[u8]) -> Result<()> {
+        if self.ch_mask & (1 << 6) != 0 {
+            return Err(Error::Invalid("dts: XCH over existing Cs".into()));
+        }
+        let primary = t::channels[self.audio_mode] as usize;
+        let mut bits = Bits::new(data);
+        bits.seek(self.xch_pos)?;
+        self.parse_frame_data(&mut bits, HeaderType::Xch, primary)?;
+        bits.seek(self.header.frame_size as usize * 8)?;
+        Ok(())
+    }
+
+    fn parse_xxch_frame(&mut self, data: &[u8]) -> Result<()> {
+        let mut bits = Bits::new(data);
+        let header_pos = bits.pos();
+        if bits.read(32)? != SYNC_XXCH {
+            return Err(Error::Invalid("dts: XXCH sync".into()));
+        }
+        let header_size = bits.read(6)? as usize + 1;
+        self.xxch_crc_present = bits.read(1)? != 0;
+        self.xxch_mask_nbits = bits.read(5)? as usize + 1;
+        if self.xxch_mask_nbits <= 6 {
+            return Err(Error::Invalid("dts: XXCH mask width".into()));
+        }
+        let nchsets = bits.read(2)? as usize + 1;
+        if nchsets != 1 {
+            return Err(Error::Unsupported("dts: XXCH channel sets".into()));
+        }
+        let frame_size = bits.read(14)? as usize + 1;
+        self.xxch_core_mask = bits.read(self.xxch_mask_nbits as u32)?;
+        let mut mask = self.ch_mask;
+        if mask & (1 << 3) != 0 && self.xxch_core_mask & (1 << 9) != 0 {
+            mask = (mask & !(1 << 3)) | (1 << 9);
+        }
+        if mask & (1 << 4) != 0 && self.xxch_core_mask & (1 << 10) != 0 {
+            mask = (mask & !(1 << 4)) | (1 << 10);
+        }
+        if mask != self.xxch_core_mask {
+            return Err(Error::Invalid("dts: XXCH core mask".into()));
+        }
+        bits.seek(header_pos + header_size * 8)?;
+        let primary = t::channels[self.audio_mode] as usize;
+        self.parse_frame_data(&mut bits, HeaderType::Xxch, primary)?;
+        bits.seek(header_pos + (header_size + frame_size) * 8)?;
+        Ok(())
+    }
+
+    fn parse_x96_frame(&mut self, data: &[u8]) -> Result<()> {
+        let mut bits = Bits::new(data);
+        bits.seek(self.x96_pos)?;
+        self.x96_rev_no = bits.read(4)? as usize;
+        if !(1..=8).contains(&self.x96_rev_no) {
+            return Err(Error::Invalid("dts: X96 revision".into()));
+        }
+        self.x96_crc_present = false;
+        self.x96_nchannels = self.nchannels;
+        self.parse_x96_frame_data(&mut bits, false, 0)?;
+        bits.seek(self.header.frame_size as usize * 8)?;
+        Ok(())
+    }
+
+    fn parse_x96_frame_exss(&mut self, data: &[u8]) -> Result<()> {
+        let mut bits = Bits::new(data);
+        let header_pos = bits.pos();
+        if bits.read(32)? != SYNC_X96 {
+            return Err(Error::Invalid("dts: X96 sync".into()));
+        }
+        let header_size = bits.read(6)? as usize + 1;
+        self.x96_rev_no = bits.read(4)? as usize;
+        if !(1..=8).contains(&self.x96_rev_no) {
+            return Err(Error::Invalid("dts: X96 revision".into()));
+        }
+        self.x96_crc_present = bits.read(1)? != 0;
+        let nchsets = bits.read(2)? as usize + 1;
+        let mut sizes = [0usize; 4];
+        let mut nchannels = [0usize; 4];
+        for size in sizes.iter_mut().take(nchsets) {
+            *size = bits.read(12)? as usize + 1;
+        }
+        for count in nchannels.iter_mut().take(nchsets) {
+            *count = bits.read(3)? as usize + 1;
+        }
+        bits.seek(header_pos + header_size * 8)?;
+        self.x96_nchannels = 0;
+        let mut base = 0usize;
+        for i in 0..nchsets {
+            let set_pos = bits.pos();
+            if base + nchannels[i] <= self.nchannels {
+                self.x96_nchannels = base + nchannels[i];
+                self.parse_x96_frame_data(&mut bits, true, base)?;
+            }
+            base += nchannels[i];
+            bits.seek(set_pos + sizes[i] * 8)?;
+        }
+        Ok(())
+    }
+
+    fn parse_x96_coding_header(
+        &mut self,
+        bits: &mut Bits,
+        exss: bool,
+        xch_base: usize,
+    ) -> Result<()> {
+        let header_pos = bits.pos();
+        let mut header_size = 0usize;
+        if exss {
+            header_size = bits.read(7)? as usize + 1;
+        }
+        self.x96_high_res = bits.read(1)? as usize;
+        if self.x96_rev_no < 8 {
+            self.x96_subband_start = bits.read(5)? as usize;
+            if self.x96_subband_start > 27 {
+                return Err(Error::Invalid("dts: X96 subband start".into()));
+            }
+        } else {
+            self.x96_subband_start = SUBBANDS;
+        }
+        for ch in xch_base..self.x96_nchannels {
+            self.nsubbands[ch] = bits.read(6)? as usize + 1;
+            if self.nsubbands[ch] < SUBBANDS {
+                return Err(Error::Invalid("dts: X96 subband count".into()));
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let mut n = bits.read(3)? as usize;
+            if n != 0 && xch_base > 0 {
+                n += xch_base - 1;
+            }
+            if n > self.x96_nchannels {
+                return Err(Error::Invalid("dts: X96 joint index".into()));
+            }
+            self.joint_intensity_index[ch] = n;
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let sel = bits.read(3)? as usize;
+            if sel >= 6 {
+                return Err(Error::Invalid("dts: X96 scale book".into()));
+            }
+            self.scale_factor_sel[ch] = sel;
+        }
+        for ch in xch_base..self.x96_nchannels {
+            self.bit_allocation_sel[ch] = bits.read(3)? as usize;
+        }
+        for n in 0..6 + 4 * self.x96_high_res {
+            let nbits = t::quant_index_sel_nbits[n] as u32;
+            for ch in xch_base..self.x96_nchannels {
+                self.quant_index_sel[ch][n] = bits.read(nbits)? as usize;
+            }
+        }
+        if exss {
+            if bits.pos() > header_pos + header_size * 8 {
+                return Err(Error::Invalid("dts: X96 header overflow".into()));
+            }
+            bits.seek(header_pos + header_size * 8)?;
+        } else if self.header.crc_present {
+            bits.skip(16)?;
+        }
+        Ok(())
+    }
+
+    fn parse_x96_subframe_header(&mut self, bits: &mut Bits, xch_base: usize) -> Result<()> {
+        for ch in xch_base..self.x96_nchannels {
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                self.prediction_mode[ch][band] = bits.read(1)? != 0;
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                if self.prediction_mode[ch][band] {
+                    self.prediction_vq_index[ch][band] = bits.read(12)? as i32;
+                }
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let sel = self.bit_allocation_sel[ch];
+            let mut abits = 0i32;
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                if sel < 7 {
+                    let table = t::QUANT_INDEX_OFFSETS[5 + 2 * self.x96_high_res] + sel;
+                    abits += self.quant_vlc[table]
+                        .decode(bits, t::bitalloc_offsets[5 + 2 * self.x96_high_res])?;
+                } else {
+                    abits = bits.read(3 + self.x96_high_res as u32)? as i32;
+                }
+                if abits < 0 || abits > 7 + 8 * self.x96_high_res as i32 {
+                    return Err(Error::Invalid("dts: X96 bit allocation".into()));
+                }
+                self.bit_allocation[ch][band] = abits;
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let sel = self.scale_factor_sel[ch];
+            let mut scale_index = 0i32;
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                self.scale_factors[ch][band >> 1][band & 1] =
+                    self.parse_scale(bits, &mut scale_index, sel)?;
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            if self.joint_intensity_index[ch] != 0 {
+                let sel = bits.read(3)? as usize;
+                if sel == 7 {
+                    return Err(Error::Invalid("dts: X96 joint scale".into()));
+                }
+                self.joint_scale_sel[ch] = sel;
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let src = self.joint_intensity_index[ch] as i32 - 1;
+            if src >= 0 {
+                let sel = self.joint_scale_sel[ch];
+                for band in self.nsubbands[ch]..self.nsubbands[src as usize] {
+                    self.joint_scale_factors[ch][band] = self.parse_joint_scale(bits, sel)?;
+                }
+            }
+        }
+        if self.header.crc_present {
+            bits.skip(16)?;
+        }
+        Ok(())
+    }
+
+    fn rand_x96(&mut self) -> i32 {
+        self.x96_rand = 1_103_515_245u32
+            .wrapping_mul(self.x96_rand)
+            .wrapping_add(12_345);
+        (self.x96_rand & 0x7fff_ffff) as i32 - 0x4000_0000
+    }
+
+    fn parse_x96_subframe_audio(
+        &mut self,
+        bits: &mut Bits,
+        sf: usize,
+        xch_base: usize,
+        sub_pos: &mut usize,
+    ) -> Result<()> {
+        let nsamples = self.nsubsubframes[sf] * SUBBAND_SAMPLES;
+        if *sub_pos + nsamples > self.npcmblocks {
+            return Err(Error::Invalid("dts: X96 subband overflow".into()));
+        }
+        for ch in xch_base..self.x96_nchannels {
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                let scale = self.scale_factors[ch][band >> 1][band & 1];
+                let alloc = self.bit_allocation[ch][band];
+                let start = ADPCM_COEFFS + *sub_pos;
+                match alloc {
+                    0 => {
+                        if scale <= 1 {
+                            self.x96_subband[ch][band][start..start + nsamples].fill(0);
+                        } else {
+                            for n in 0..nsamples {
+                                let r = self.rand_x96();
+                                self.x96_subband[ch][band][start + n] = mul31(r, scale);
+                            }
+                        }
+                    }
+                    1 => {
+                        let mut written = 0usize;
+                        for ssf in 0..self.nsubsubframes[sf].div_ceil(2) {
+                            let vq = t::high_freq_vq[bits.read(10)? as usize];
+                            let count = (nsamples - ssf * 16).min(16);
+                            for n in 0..count {
+                                self.x96_subband[ch][band][start + written] =
+                                    clip23((vq[n] as i32 * scale + (1 << 3)) >> 4);
+                                written += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut ofs = *sub_pos;
+        for ssf in 0..self.nsubsubframes[sf] {
+            for ch in xch_base..self.x96_nchannels {
+                for band in self.x96_subband_start..self.nsubbands[ch] {
+                    let abits = self.bit_allocation[ch][band] - 1;
+                    if abits < 1 {
+                        continue;
+                    }
+                    let mut audio = [0i32; 16];
+                    self.extract_audio(bits, &mut audio, abits, ch)?;
+                    let step_size = if self.bit_rate == 3 {
+                        t::lossless_quant[abits as usize] as i32
+                    } else {
+                        t::lossy_quant[abits as usize] as i32
+                    };
+                    let scale = self.scale_factors[ch][band >> 1][band & 1];
+                    dequantize(
+                        &mut self.x96_subband[ch][band][ADPCM_COEFFS + ofs..][..SUBBAND_SAMPLES],
+                        &audio[..SUBBAND_SAMPLES],
+                        step_size,
+                        scale,
+                    );
+                }
+            }
+            if (ssf == self.nsubsubframes[sf] - 1 || self.header.sync_ssf)
+                && bits.read(16)? != 0xffff
+            {
+                return Err(Error::Invalid("dts: X96 DSYNC".into()));
+            }
+            ofs += SUBBAND_SAMPLES;
+        }
+        for ch in xch_base..self.x96_nchannels {
+            for band in self.x96_subband_start..self.nsubbands[ch] {
+                if !self.prediction_mode[ch][band] {
+                    continue;
+                }
+                let coeff = &t::adpcm_vb[self.prediction_vq_index[ch][band] as usize];
+                for j in 0..nsamples {
+                    let pos = ADPCM_COEFFS + *sub_pos + j;
+                    let mut pred = 0i64;
+                    for i in 0..ADPCM_COEFFS {
+                        pred += self.x96_subband[ch][band][pos - 1 - i] as i64 * coeff[i] as i64;
+                    }
+                    let x = clip23(norm(pred, 13));
+                    self.x96_subband[ch][band][pos] = clip23(self.x96_subband[ch][band][pos] + x);
+                }
+            }
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let src = self.joint_intensity_index[ch] as i32 - 1;
+            if src >= 0 {
+                let src = src as usize;
+                for band in self.nsubbands[ch]..self.nsubbands[src] {
+                    let scale = self.joint_scale_factors[ch][band];
+                    for j in 0..nsamples {
+                        let idx = ADPCM_COEFFS + *sub_pos + j;
+                        self.x96_subband[ch][band][idx] =
+                            clip23(mul17(self.x96_subband[src][band][idx], scale));
+                    }
+                }
+            }
+        }
+        *sub_pos = ofs;
+        Ok(())
+    }
+
+    fn parse_x96_frame_data(&mut self, bits: &mut Bits, exss: bool, xch_base: usize) -> Result<()> {
+        self.parse_x96_coding_header(bits, exss, xch_base)?;
+        let mut sub_pos = 0usize;
+        for sf in 0..self.nsubframes {
+            self.parse_x96_subframe_header(bits, xch_base)?;
+            self.parse_x96_subframe_audio(bits, sf, xch_base, &mut sub_pos)?;
+        }
+        for ch in xch_base..self.x96_nchannels {
+            let mut active = self.nsubbands[ch];
+            if self.joint_intensity_index[ch] != 0 {
+                active = active.max(self.nsubbands[self.joint_intensity_index[ch] - 1]);
+            }
+            for band in 0..SUBBANDS_X96 {
+                if band >= self.x96_subband_start && band < active {
+                    for i in 0..ADPCM_COEFFS {
+                        self.x96_subband[ch][band][i] =
+                            self.x96_subband[ch][band][self.npcmblocks + i];
+                    }
+                } else {
+                    self.x96_subband[ch][band].fill(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fixed-point synthesis of the core (with optional X96 high band) into
+    /// the PCM used for residual combination with XLL.
+    pub fn filter_core_fixed(&mut self, x96_synth: bool) -> Result<CoreOutput> {
+        let nsamples = (self.npcmblocks * PCMBLOCK_SAMPLES) << usize::from(x96_synth);
+        let rate = self.sample_rate << usize::from(x96_synth);
+        let mut output = CoreOutput::new();
+        output.sample_rate = rate;
+        output.nsamples = nsamples;
+        output.ch_mask = self.ch_mask;
+        if self.filter_mode != Some((x96_synth, true)) {
+            for qmf in self.fixed_qmf.iter_mut() {
+                qmf.reset();
+            }
+            self.output_history_lfe_fixed = 0;
+            self.filter_mode = Some((x96_synth, true));
+        }
+        let window: &[i32] = if x96_synth {
+            &crate::fixed_tables::fir_64bands
+        } else if self.header.filter_perfect {
+            &crate::fixed_tables::fir_32bands_perfect
+        } else {
+            &crate::fixed_tables::fir_32bands_nonperfect
+        };
+        for ch in 0..self.nchannels {
+            let spkr = self
+                .map_prm_ch_to_spkr(ch)
+                .ok_or_else(|| Error::Invalid("dts: unmapped channel".into()))?;
+            let mut out = vec![0i32; nsamples];
+            let qmf = &mut self.fixed_qmf[ch];
+            if x96_synth {
+                for j in 0..self.npcmblocks {
+                    let mut input = [0i32; 64];
+                    for i in 0..32 {
+                        input[i] = self.subband[ch][i][ADPCM_COEFFS + j];
+                    }
+                    if ch < self.x96_nchannels {
+                        for i in 0..32 {
+                            input[i] += self.x96_subband[ch][i][ADPCM_COEFFS + j];
+                        }
+                        for i in 32..64 {
+                            input[i] = self.x96_subband[ch][i][ADPCM_COEFFS + j];
+                        }
+                    }
+                    crate::fixed::synth64(qmf, window, &input, &mut out[j * 64..]);
+                }
+            } else {
+                for j in 0..self.npcmblocks {
+                    let mut input = [0i32; 32];
+                    for i in 0..32 {
+                        input[i] = self.subband[ch][i][ADPCM_COEFFS + j];
+                    }
+                    crate::fixed::synth32(qmf, window, &input, &mut out[j * 32..]);
+                }
+            }
+            output.samples[spkr] = Some(out);
+        }
+        if self.header.lfe_present != 0 {
+            let mut out = vec![0i32; nsamples];
+            let nlfesamples = self.npcmblocks >> 1;
+            if x96_synth {
+                let start = nsamples / 2;
+                crate::fixed::lfe_fir(&mut out[start..], &self.lfe, self.npcmblocks);
+                let mut hist = self.output_history_lfe_fixed;
+                let src = out[start..].to_vec();
+                crate::fixed::lfe_x96(&mut out, &src, &mut hist, nsamples / 2);
+                self.output_history_lfe_fixed = hist;
+            } else {
+                crate::fixed::lfe_fir(&mut out, &self.lfe, self.npcmblocks);
+            }
+            for n in 0..LFE_HISTORY {
+                self.lfe[n] = self.lfe[nlfesamples + n];
+            }
+            output.samples[5] = Some(out);
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn filter_frame(&mut self) -> Result<(Vec<f32>, usize, usize)> {
         let nsamples = self.npcmblocks * PCMBLOCK_SAMPLES;
-        let mut planes: [[f32; 128 * 32]; 8] = [[0.0; 128 * 32]; 8];
-        let mut present = [false; 8];
+        let mut planes: Vec<Vec<f32>> = vec![vec![0.0; nsamples]; 28];
+        let mut present = [false; 28];
         let window = if self.header.filter_perfect {
             &t::fir_32bands_perfect[..]
         } else {
@@ -720,12 +1528,10 @@ impl CoreDecoder {
         };
 
         for ch in 0..self.nchannels {
-            let spkr = CH_TO_SPKR[self.audio_mode][ch];
-            if spkr < 0 {
-                return Err(Error::Invalid("dts: unmapped channel".into()));
-            }
-            let plane = spkr as usize;
-            if plane >= 8 {
+            let plane = self
+                .map_prm_ch_to_spkr(ch)
+                .ok_or_else(|| Error::Invalid("dts: unmapped channel".into()))?;
+            if plane >= 28 {
                 return Err(Error::Invalid("dts: unsupported speaker".into()));
             }
             present[plane] = true;
@@ -769,22 +1575,65 @@ impl CoreDecoder {
             present[5] = true;
         }
 
-        if (self.header.sumdiff_front && self.audio_mode > 0) || self.audio_mode == 3 {
-            let (lo, hi) = planes.split_at_mut(2);
-            butterflies(&mut lo[1][..nsamples], &mut hi[0][..nsamples]);
+        // Undo embedded XCH downmix.
+        if self.header.es_format && self.ext_audio_mask & CORE_EXT_XCH != 0 && self.audio_mode >= 8
+        {
+            let cs = planes[6].clone();
+            for n in 0..nsamples {
+                planes[3][n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
+                planes[4][n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
+            }
         }
-        if self.header.sumdiff_surround && self.audio_mode >= 8 {
-            let (lo, hi) = planes.split_at_mut(4);
-            butterflies(&mut lo[3][..nsamples], &mut hi[0][..nsamples]);
+        // Undo embedded XXCH downmix.
+        if self.ext_audio_mask & (CORE_EXT_XXCH | EXSS_EXT_XXCH) != 0 && self.xxch_dmix_embedded {
+            let scale_inv = self.xxch_dmix_scale_inv as f32 * (1.0 / (1 << 16) as f32);
+            let xch_base = t::channels[self.audio_mode] as usize;
+            let mut coeff_ptr = 0usize;
+            for ch in xch_base..self.nchannels {
+                let src = self
+                    .map_prm_ch_to_spkr(ch)
+                    .ok_or_else(|| Error::Invalid("dts: unmapped XXCH channel".into()))?;
+                for spkr in 0..self.xxch_mask_nbits {
+                    if self.xxch_dmix_mask[ch - xch_base] & (1 << spkr) != 0 {
+                        let coeff = self.xxch_dmix_coeff[coeff_ptr];
+                        coeff_ptr += 1;
+                        if coeff != 0 {
+                            let gain = coeff as f32 * (-1.0 / (1 << 15) as f32);
+                            let source = planes[src].clone();
+                            for n in 0..nsamples {
+                                planes[spkr][n] += source[n] * gain;
+                            }
+                        }
+                    }
+                }
+            }
+            for spkr in 0..self.xxch_mask_nbits {
+                if self.xxch_core_mask & (1 << spkr) != 0 {
+                    for n in 0..nsamples {
+                        planes[spkr][n] *= scale_inv;
+                    }
+                }
+            }
         }
 
-        // WAV channel order for the core layouts: walk the WAV speaker
-        // indices in ascending order and take the DTS speaker mapped to each.
+        if self.ext_audio_mask & (CORE_EXT_XXCH | CORE_EXT_XCH | EXSS_EXT_XXCH) == 0 {
+            if (self.header.sumdiff_front && self.audio_mode > 0) || self.audio_mode == 3 {
+                let (lo, hi) = planes.split_at_mut(2);
+                butterflies(&mut lo[1][..nsamples], &mut hi[0][..nsamples]);
+            }
+            if self.header.sumdiff_surround && self.audio_mode >= 8 {
+                let (lo, hi) = planes.split_at_mut(4);
+                butterflies(&mut lo[3][..nsamples], &mut hi[0][..nsamples]);
+            }
+        }
+
+        // WAV channel order: walk the WAV speaker indices in ascending order
+        // and take the DTS speaker mapped to each.
         let out_channels = present.iter().filter(|&&p| p).count();
         let mut out = vec![0.0f32; nsamples * out_channels];
         let mut c = 0;
         for wav_ch in 0..18 {
-            let Some(spkr) = (0..8).find(|&s| DCA2WAV[s] == wav_ch && present[s]) else {
+            let Some(spkr) = (0..28).find(|&s| DCA2WAV[s] == wav_ch && present[s]) else {
                 continue;
             };
             for n in 0..nsamples {
@@ -815,14 +1664,14 @@ fn dequantize(out: &mut [i32], audio: &[i32], step_size: i32, scale: i32) {
     }
 }
 
-fn inverse_adpcm(
-    samples: &mut [[i32; CAP]; SUBBANDS],
-    vq_index: &[i32; SUBBANDS],
-    prediction_mode: &[bool; SUBBANDS],
+fn inverse_adpcm<const N: usize>(
+    samples: &mut [[i32; CAP]; N],
+    vq_index: &[i32],
+    prediction_mode: &[bool],
     ofs: usize,
     len: usize,
 ) {
-    for band in 0..SUBBANDS {
+    for band in 0..N {
         if !prediction_mode[band] {
             continue;
         }

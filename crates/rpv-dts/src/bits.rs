@@ -17,6 +17,31 @@ impl<'a> Bits<'a> {
         (self.data.len() * 8) as i64 - self.pos as i64
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn total_bits(&self) -> usize {
+        self.data.len() * 8
+    }
+
+    /// Number of zero bits before the next one bit, as used by Rice codes.
+    pub fn unary(&mut self) -> Result<u32> {
+        let mut count = 0u32;
+        loop {
+            if self.left() <= 0 {
+                return Err(Error::Invalid("dts: unterminated unary code".into()));
+            }
+            if self.read(1)? != 0 {
+                return Ok(count);
+            }
+            count += 1;
+            if count > 1 << 24 {
+                return Err(Error::Invalid("dts: unary code too long".into()));
+            }
+        }
+    }
+
     pub fn read(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
