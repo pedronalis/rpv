@@ -85,7 +85,7 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
 - O quadro de software sobe para imagens planares R8/R16 por buffer de staging, sem a expansão para u32 e sem `device_wait_idle` por quadro.
 - Ordem por faixa: `VkDecoder` primeiro, depois `BridgeVideoDecoder`.
 - Flag `--hwdec=auto|no`; o padrão é `auto`.
-- `rpv-timing-check <csv> --fps <fonte> [--isolated]`: sem a opção, exige desvio TOTAL ≤ 10 ms (monitores reais/1.12). `--isolated` separa o erro da escolha e o jitter medido do vblank; exige zero perdas, cadência incorreta e relatórios ausentes, escolha ≤ 10 ms e explicação de todo excesso total pelo jitter da mesma apresentação. CSV de seis colunas preservado; fórmulas e casos medidos em Decisões.
+- `rpv-timing-check <csv> --fps <fonte> [--isolated]`: nos DOIS modos exige desvio TOTAL ≤ 10 ms, zero perdas/cadência incorreta/relatórios ausentes. A opção `--isolated` é preservada por compatibilidade; escolha/jitter/residual são somente diagnósticos e nunca dispensam o limite total (correção do orquestrador, 07/11). CSV de seis colunas preservado.
 
 ## Etapas (~1 sessão cada)
 
@@ -124,8 +124,8 @@ GpuFrame::download(&self) -> VideoFrame                           // só teste: 
   - **Medido 06/11:** conformidade AV1: 217 arquivos / 668 quadros idênticos / zero diferentes / 38 software (36 abaixo do limite de extensão e dois monocromáticos), todos os logs de validação limpos e zero Xid (`target/av1-gpu-conformance-final.*`). SVT-AV1 4K10/grão, 60 s: 1.439/1.439 hashes e tamanhos iguais ao libdav1d em 42,19 s / 578.832 KiB (`target/av1-4k-grain-gpu-full.result.txt`); taxa sem download: 100 quadros / 3,210 s / 31,157 quadros/s. Fixture AV1: 48 hashes+PTS iguais e lease preservado; busca/recusa: 144 hashes+PTS iguais. Oito testes regulares do parser; ordem repetida 255/255 / 760 saídas; fuzz após a correção do empate: 14.398.866 mutações / 600,000 s / zero pânicos / semente `0x5250564156313031` (`target/av1-fuzz-skip-tie-final.log`). Workspace, clippy e build release verdes.
 - [x] 2.10 🔍 VP9, sintaxe e placa (`rpv-vp9`): superframes; cabeçalho não comprimido; refresh de refs; troca de resolução; perfis 0 e 2. Prova: `vk-conformance.sh vp9` igual nos suportados; fuzz do parser por 10 min.
   - **Medido 06/11:** 434 arquivos / 396.468 quadros iguais / zero diferentes / 158 software, validação limpa e zero Xid (`target/vp9-gpu-conformance-v1.*`). Perfil 2 público (160×90) abaixo do mínimo da placa; fixture libvpx própria de 320×180/10 bits: 48 hashes+PTS iguais e lease preservado; busca/recusa: 144 hashes+PTS iguais. Perfil 0: mesmas provas de 48 + 144 quadros. Ordem CPU: 590 arquivos válidos / 398.372 saídas iguais / dois vetores corrompidos confirmados por duas rotas. Preflight CPU: 577 arquivos / 422.326 decodes / 15 software / zero erros. Fuzz final: 28.049.864 mutações / 600,000 s / zero pânicos / 593 streams, semente 0x5250565650393031 (`target/vp9-fuzz-full-corpus.log`). Transação e reserva de resolução: vermelho→verde; workspace, clippy e release verdes.
-- [ ] 2.11 Fechamento: os quatro codecs no player, com busca e troca de arquivo. Prova:
-  - um episódio H.264 inteiro e um filme 4K HEVC no Hyprland isolado, com `rpv-timing-check <csv> --fps 23.976 --isolated` verde; reaproveitar as integrais existentes, sem repetir esperando sorte (decisão do orquestrador, 07/11)
+- [ ] 2.11 Fechamento: os quatro codecs no player, com busca e troca de arquivo. **Estado atual07/11:** gate TOTAL original restaurado; amostras144 aproximada/165 verdes e frequência efetiva medida; duas integrais novas em2560×1440/mode165 são a próxima prova, sem mudar o candidato. Prova:
+  - um episódio H.264 inteiro e um filme 4K HEVC no Hyprland isolado 2560×1440 a 165 Hz (amostra a 144 Hz); confirmar a taxa efetiva por actual_ns. Se 165 Hz não for aceito, registrar a tentativa e usar a maior taxa efetiva aceita. Gate ORIGINAL: `rpv-timing-check <csv> --fps 23.976` verde, TOTAL ≤ 10 ms e zero perdas/cadência/relatórios ausentes (nova decisão do orquestrador, 07/11)
   - CPU e memória antes e depois
   - zero Xid
   - a reinstalação fica junto da 1.12, só com o Pedro presente
@@ -181,7 +181,26 @@ Resultados finais da revisão (06/11, antes da 2.11):
 
 ## Decisões
 
-### Critério do isolado e reaproveitamento das integrais — 07/11
+### Gate original restaurado e frequência real do isolado — 07/11
+
+Correção do orquestrador: “explicado por jitter” deixa de ser gate. `--isolated` mantém os diagnósticos, mas nos dois modos o checker exige TOTAL ≤ 10 ms e zero perdas, cadência incorreta e relatórios ausentes. TDD: testes antigos aceitavam ±11 ms quando o jitter explicava; as duas regressões falharam antes da correção e passaram depois, preservando os cálculos. `target/2.11-original-gate-{red,green}.log`.
+
+Ruído do áudio medido SEM repetir integrais: para cada linha ativa, erro = (audio_clock_ns − actual_ns) − (audio_primeira_linha_ativa − actual_primeira_linha_ativa). Só se remove a origem dos relógios, sem ajustar inclinação nem esconder deriva. Quatro/duas linhas iniciais de preroll pausado excluídas; todas as outras entram. Desvio padrão populacional; pior = maior valor absoluto em relação à primeira amostra ativa.
+
+| Integral existente | Amostras ativas | Média (ms) | Desvio padrão (ms) | Pior absoluto (ms) |
+|---|---:|---:|---:|---:|
+| Episódio protegido | 101.072 | -0,000146714 | 0,000333222 | 0,025545 |
+| 4K pinned | 385.116 | 0,000402806 | 0,000810017 | 0,461191 |
+
+Evidência `target/2.11-audio-clock-noise.json`, com SHA-256, fórmula, linha pior e estatísticas também dos incrementos locais (Δáudio − Δactual). Atenção à inferência: estas integrais usam `RPV_TEST_AUDIO_CLOCK=1`, relógio silencioso simulado por Instant, não um dispositivo de áudio físico. O campo CSV já extrapola o relógio para actual_ns; estas estatísticas medem a consistência do relógio registrado. O ruído MEDIDO não confirma a hipótese de vários ms vindos do relógio; não atribuir a ele os excessos de 11 ms. A prova com áudio físico continua na 1.12 com Pedro.
+
+Achado da configuração: o helper externo força `${size}@60Hz` no cage, mesmo que a saída aninhada anuncie outra taxa. A nova tentativa configura tanto o cage privado via wlr-randr quanto o Hyprland privado via `hypr-isolado monitor`; mede frequência por actual_ns antes das integrais. Não altera o helper instalado, a sessão real, o player ou sua previsão. Mesmo compositor protegido CURRENT|FUTURE, player/worker NI0 e registro por minuto de carga/pressões CPU e memória. Probes/amostra a 144 Hz antes das integrais; previsão ~130 min de mídia mais amostras, custo de ferramentas US$0. Primeiro Xid para tudo permanentemente. Etapa permanece aberta até os dois checkers originais verdes.
+
+Probe encerrado, `target/phase2-highrate-probe.*`, zero Xid: modo2560×1440@165 aceito em ambas as camadas;20s/3326 apresentações/166,4016Hz REAIS. Pedido144 aceito,20s/3327/166,4066Hz: anúncio144 não comprova144 real. Controles medem a alternativa configurável pai142,857/filho144 para se aproximar da taxa solicitada, sem alterar bibliotecas/timers. O modo165 aceito será usado nas integrais, registrando166,4Hz efetivos em vez de fingir165 exatos. Os seis PNGs highrate foram abertos e inspecionados, imagens/recorte/cores corretos; quatro codecs16buscas/quatro trocas e grão/fallback já passaram na validação.
+
+Controles/amostras antes da integral, `target/phase2-highrate-controls.*`, lote encerrado0/zeroXid: amostra144 aproximada usa pai142,857/filho144, entrega142,596Hz efetivos (não144 exatos);8543 apresentações/zero perdas/relatórios/cadência/desvio total4,093ms. Modo165: episódio60s/9965 apresentações/166,176Hz/zeros/desvio3,028ms. HEVC60s:9958 apresentações/166,180Hz/zeros/desvio total3,391ms. As seis capturas em2560×1440 foram inspecionadas; validação limpa e upload nativo zero. Oito regressões e176 testes workspace, fmt/clippy/release verdes. As integrais seguem SEM alterar o player, helper ou checker; o modo configurado165 entrega aproximadamente166,2Hz e é declarado assim nos resultados. A diferença para144 decorre da taxa efetiva observada; não se conta a amostra como prova exata do monitor físico144Hz, que continua na1.12.
+
+### Histórico do critério local — 07/11 (substituído pela correção abaixo)
 
 Decisão do orquestrador: não repetir integrais esperando sorte. A 2.11 usa escolha ≤ 10 ms em todas as apresentações, zero perdas/cadência incorreta/relatórios ausentes e cada excesso TOTAL explicado pelo jitter medido na mesma apresentação. A 1.12, com Pedro presente nos monitores reais, continua exigindo TOTAL ≤ 10 ms, sem `--isolated`.
 
@@ -294,7 +313,7 @@ A rodada extra em execução foi interrompida por SIGINT no supervisor após a n
 
 - `scripts/vk-conformance.sh h264|hevc|av1|vp9` sem nenhum `diferente`.
 - `quiet-run nice -n 10 cargo test -j 8 --workspace` e clippy `-D warnings` verdes.
-- No Hyprland isolado, episódio e 4K com `rpv-timing-check <csv> --fps 23.976 --isolated` verde; contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`. Nos monitores reais, em 1.12 com Pedro, o comando NÃO recebe `--isolated` e mantém desvio TOTAL ≤ 10 ms.
+- No Hyprland isolado, episódio e 4K com `rpv-timing-check <csv> --fps 23.976` verde (gate TOTAL original); contador de upload zero no caminho da placa; zero Xid novo em `journalctl -k`. Nos monitores reais, em 1.12 com Pedro, o comando NÃO recebe `--isolated` e mantém desvio TOTAL ≤ 10 ms.
 
 Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sessões. A 1.12 (medição nos monitores reais) continua pendente com o Pedro.
 

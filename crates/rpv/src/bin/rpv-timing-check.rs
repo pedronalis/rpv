@@ -74,16 +74,8 @@ fn main() -> ExitCode {
                 e.explained()
             );
         }
-        media_ok = media.transitions > 1
-            && media.bad_cadence == 0
-            && if isolated {
-                media.vblank_interval_ns > 0
-                    && media.max_choice_error_ns <= 10_000_000
-                    && media.choice_presentations == r.frames
-                    && media.total_excesses.iter().all(|e| e.explained())
-            } else {
-                media.max_av_error_ns <= 10_000_000
-            };
+        media_ok =
+            media.transitions > 1 && media.bad_cadence == 0 && media.max_av_error_ns <= 10_000_000;
     }
     if r.frames < 2 || r.missed > 0 || r.unreported > 0 || !media_ok {
         ExitCode::FAILURE

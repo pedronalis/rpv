@@ -27,12 +27,12 @@ fn check(csv: &str, isolated: bool) -> std::process::Output {
 }
 
 #[test]
-fn isolated_accepts_measured_jitter_but_real_monitor_keeps_total_limit() {
+fn measured_jitter_never_exempts_the_total_limit_in_either_mode() {
     // First transition at seq 4: total 11 ms = choice 8 ms + jitter 3 ms.
     assert!(!check(CSV, false).status.success());
     let isolated = check(CSV, true);
     assert!(
-        isolated.status.success(),
+        !isolated.status.success(),
         "{}",
         String::from_utf8_lossy(&isolated.stdout)
     );
@@ -49,11 +49,12 @@ fn isolated_rejects_unexplained_phase_error() {
 
 #[test]
 fn isolated_limit_includes_exactly_ten_milliseconds() {
-    let csv = CSV.replace("16000000,51000000", "16000000,53000000");
+    let csv = CSV.replace("16000000,51000000", "16000000,50000000");
     let rows = rpv::timing::read(csv.as_bytes()).unwrap();
     let r = rpv::timing::analyze_media(&rows, 25.0);
-    assert_eq!(r.total_excesses[0].residual_ns, 10_000_000);
+    assert_eq!(r.max_av_error_ns, 10_000_000);
     assert!(check(&csv, true).status.success());
+    assert!(check(&csv, false).status.success());
 }
 
 #[test]
@@ -109,7 +110,7 @@ fn early_vblank_keeps_negative_jitter_sign() {
         (e.seq, e.total_ns, e.jitter_ns, e.residual_ns),
         (3, -11_000_000, -3_000_000, -8_000_000)
     );
-    assert!(check(&csv, true).status.success());
+    assert!(!check(&csv, true).status.success());
     assert!(!check(&csv, false).status.success());
 }
 
@@ -130,10 +131,15 @@ fn repeated_frame_is_checked_at_its_actual_presentation_time() {
 #[test]
 fn final_frame_can_remain_visible_after_source_eof() {
     // No later source frame exists, so displaying the last frame is still the right choice.
-    let csv = CSV.replace(
-        "1176000000,16000000,176000000",
-        "1176000000,16000000,276000000",
-    );
+    let csv = CSV
+        .replace(
+            "1176000000,16000000,176000000",
+            "1176000000,16000000,276000000",
+        )
+        .replace(
+            "1051000000,16000000,51000000",
+            "1048000000,16000000,48000000",
+        );
     let rows = rpv::timing::read(csv.as_bytes()).unwrap();
     let r = rpv::timing::analyze_media(&rows, 25.0);
     assert_eq!(r.max_choice_error_ns, 0);
