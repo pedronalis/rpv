@@ -86,3 +86,7 @@ Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build qu
 | `crates/rpv-aac/tests/data/mono.aac` | 1286 | `1cb7a9df12b0079b2c2346c5589a3de3318fa0136023323baca4f0ecd44c73af` |
 | `crates/rpv-assrender/tests/fixtures/sample.ass` | 562 | `0e49a835c4e1f9548e69c6b05ba919260bac57739b7c03c8938fa89c5e56b6e1` |
 | `crates/rpv-ps/tests/data/tiny.vob` | 30720 | `74fff2ddd06c9ef47be2eae2c8e1d02f75167534bc60bea51470c1c08cc63f23` |
+
+## ASF e FLV (ancestralidade da tarefa 18)
+
+Os oráculos e o mutation smoke leem `test-data/flv-asf`, `target/fate/{asf,flv}` e um WMV real. São opt-in, sem silêncio por corpus ausente na suíte normal. Os testes sintéticos internos continuam normais. Preparação: `nice -n 19 bash scripts/generate-flv-asf.sh`; execução: `quiet-run nice -n 19 cargo test -j 4 -p rpv-asf -p rpv-flv --test oracle -- --ignored`. As campanhas de 600 s são separadas do smoke pelo nome do teste.

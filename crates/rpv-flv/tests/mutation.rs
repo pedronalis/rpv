@@ -63,6 +63,7 @@ fn run(data: Vec<u8>) {
 }
 
 #[test]
+#[ignore = "external FLV/ASF corpus; see docs/testing-external-corpora.md"]
 fn mutation_smoke() {
     let corpus = corpus();
     if corpus.is_empty() {

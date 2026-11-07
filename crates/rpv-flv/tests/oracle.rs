@@ -156,6 +156,7 @@ fn assert_packet(name: &str, count: usize, a: &Packet, b: &Packet) {
 }
 
 #[test]
+#[ignore = "external FLV/ASF corpus; see docs/testing-external-corpora.md"]
 fn packets_match_the_bridge() {
     let corpus = corpus();
     if corpus.is_empty() {

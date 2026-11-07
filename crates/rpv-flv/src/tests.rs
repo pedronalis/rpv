@@ -134,10 +134,7 @@ fn hevc_enhanced_sequence_header_and_coded_frame() {
     coded.extend_from_slice(&[0xde, 0xad]);
     let data = file(
         0x01,
-        &[
-            tag(TAG_VIDEO, 0, &sequence),
-            tag(TAG_VIDEO, 100, &coded),
-        ],
+        &[tag(TAG_VIDEO, 0, &sequence), tag(TAG_VIDEO, 100, &coded)],
     );
     let mut demux = open(data);
     assert_eq!(demux.streams()[0].codec, Codec::Hevc);
@@ -196,11 +193,15 @@ fn metadata_keyframe_index_drives_seeking() {
         (demux.streams()[0].width, demux.streams()[0].height),
         (320, 240)
     );
-    demux.seek(Duration::from_millis(1500), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1500), SeekMode::Keyframe)
+        .unwrap();
     let packet = demux.read_packet().unwrap().unwrap();
     assert_eq!(packet.pts, Some(1000));
     assert_eq!(packet.data, vec![2]);
-    demux.seek(Duration::from_millis(2500), SeekMode::Exact).unwrap();
+    demux
+        .seek(Duration::from_millis(2500), SeekMode::Exact)
+        .unwrap();
     assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(2000));
     demux.seek(Duration::ZERO, SeekMode::Keyframe).unwrap();
     assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(0));
@@ -219,18 +220,26 @@ fn seeking_scans_keyframes_when_metadata_has_none() {
         ],
     );
     let mut demux = open(data);
-    demux.seek(Duration::from_millis(1500), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1500), SeekMode::Keyframe)
+        .unwrap();
     let packet = demux.read_packet().unwrap().unwrap();
     assert_eq!(packet.pts, Some(1000));
     assert_eq!(packet.data, vec![2]);
-    demux.seek(Duration::from_millis(9000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(9000), SeekMode::Keyframe)
+        .unwrap();
     assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(2000));
 }
 
 #[test]
 fn truncated_tag_delivers_present_bytes_then_ends() {
     let first = tag(TAG_AUDIO, 0, &[0x2f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    let second = tag(TAG_AUDIO, 100, &[0x2f, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+    let second = tag(
+        TAG_AUDIO,
+        100,
+        &[0x2f, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    );
     let mut data = file(0x04, &[first, second]);
     // Keep only four payload bytes of the second tag.
     data.truncate(data.len() - 10);

@@ -20,11 +20,7 @@ use rpv_core::{
     container::{Input, invalid},
     *,
 };
-use std::{
-    collections::VecDeque,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::VecDeque, path::Path, time::Duration};
 
 const TAG_HEADER: u64 = 11;
 const PREVIOUS_TAG_SIZE: u64 = 4;
@@ -196,14 +192,16 @@ impl FlvDemuxer {
         while self.position < self.input.len && steps < 100_000 {
             self.read_tag()?;
             steps += 1;
-            let has_video = self
-                .queue
-                .iter()
-                .any(|p| self.streams.get(p.stream as usize).is_some_and(|s| s.kind == StreamKind::Video));
-            let has_audio = self
-                .queue
-                .iter()
-                .any(|p| self.streams.get(p.stream as usize).is_some_and(|s| s.kind == StreamKind::Audio));
+            let has_video = self.queue.iter().any(|p| {
+                self.streams
+                    .get(p.stream as usize)
+                    .is_some_and(|s| s.kind == StreamKind::Video)
+            });
+            let has_audio = self.queue.iter().any(|p| {
+                self.streams
+                    .get(p.stream as usize)
+                    .is_some_and(|s| s.kind == StreamKind::Audio)
+            });
             let all_have_packets = !self.streams.is_empty()
                 && self
                     .streams
@@ -299,9 +297,7 @@ impl FlvDemuxer {
         if self.truncated {
             return Ok(());
         }
-        if self.position >= self.input.len
-            || self.input.len - self.position < TAG_HEADER
-        {
+        if self.position >= self.input.len || self.input.len - self.position < TAG_HEADER {
             self.position = self.input.len;
             return Ok(());
         }
@@ -312,7 +308,9 @@ impl FlvDemuxer {
         let dts = u24(&header[4..7]) as i64 | ((header[7] as i64) << 24);
         let body_at = self.position + TAG_HEADER;
         let available = size.min(self.input.len - body_at);
-        self.position = body_at.saturating_add(size).saturating_add(PREVIOUS_TAG_SIZE);
+        self.position = body_at
+            .saturating_add(size)
+            .saturating_add(PREVIOUS_TAG_SIZE);
         if size == 0 {
             return Ok(());
         }
@@ -363,9 +361,7 @@ impl FlvDemuxer {
         };
         let (Some(times), Some(positions)) = (
             keyframes.get("times").and_then(amf::Value::numbers),
-            keyframes
-                .get("filepositions")
-                .and_then(amf::Value::numbers),
+            keyframes.get("filepositions").and_then(amf::Value::numbers),
         ) else {
             return;
         };
@@ -564,10 +560,7 @@ impl FlvDemuxer {
             }) {
                 break;
             }
-            if kind == StreamKind::Video
-                && keyframe
-                && self.keyframes.len() < 4_000_000
-            {
+            if kind == StreamKind::Video && keyframe && self.keyframes.len() < 4_000_000 {
                 self.keyframes.push(Keyframe {
                     time: dts,
                     position: tag_pos,
@@ -616,8 +609,9 @@ impl FlvDemuxer {
             if ex_type & 0xf0 == 0 {
                 // TimestampOffsetNano: three bytes, only its millisecond part survives.
                 if ex_data.len() == 3 {
-                    let nanos =
-                        ((ex_data[0] as u32) << 16) | ((ex_data[1] as u32) << 8) | ex_data[2] as u32;
+                    let nanos = ((ex_data[0] as u32) << 16)
+                        | ((ex_data[1] as u32) << 8)
+                        | ex_data[2] as u32;
                     *dts = dts.saturating_add((nanos / 1_000_000) as i64);
                 }
             }
@@ -709,9 +703,7 @@ impl FlvDemuxer {
             reader.at = reader.data.len();
             return false;
         };
-        let end = track_start
-            .saturating_add(3)
-            .saturating_add(size);
+        let end = track_start.saturating_add(3).saturating_add(size);
         if end <= reader.at {
             reader.at = reader.data.len();
             return false;
@@ -743,9 +735,7 @@ struct AudioHeader {
 impl AudioHeader {
     fn from_flags(flags: u8) -> Self {
         let channels = if flags & 0x01 != 0 { 2 } else { 1 };
-        let sample_rate = 44100u32
-            << ((flags & 0x0c) >> 2)
-            >> 3;
+        let sample_rate = 44100u32 << ((flags & 0x0c) >> 2) >> 3;
         Self {
             sample_rate,
             channels,

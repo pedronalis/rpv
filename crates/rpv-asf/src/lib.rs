@@ -20,10 +20,7 @@ use rpv_core::{
     container::{Input, invalid},
     *,
 };
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 const TIME_BASE: Rational = Rational { num: 1, den: 1000 };
 const MAX_STREAMS: usize = 127;
@@ -562,9 +559,7 @@ impl AsfDemuxer {
             track.ds_span = ds.0;
             track.ds_packet_size = ds.1;
             track.ds_chunk_size = ds.2;
-            if ds.0 > 1
-                && (ds.2 == 0 || ds.1 / ds.2 <= 1 || !ds.1.is_multiple_of(ds.2))
-            {
+            if ds.0 > 1 && (ds.2 == 0 || ds.1 / ds.2 <= 1 || !ds.1.is_multiple_of(ds.2)) {
                 track.ds_span = 0;
             }
             self.asf_to_stream[asf_id] = stream;
@@ -803,11 +798,7 @@ impl AsfDemuxer {
                     rsize += (c & 0x0f) as u64;
                 }
                 if self.uses_std_ecc == 0 {
-                    self.uses_std_ecc = if c == 0x82 && d == 0 && e == 0 {
-                        1
-                    } else {
-                        -1
-                    };
+                    self.uses_std_ecc = if c == 0x82 && d == 0 && e == 0 { 1 } else { -1 };
                 }
                 first = self.reader.u8()?;
             } else {
@@ -819,7 +810,8 @@ impl AsfDemuxer {
         self.packet_flags = first;
         self.packet_property = second;
 
-        let (packet_length, used) = self.two_bits(self.packet_flags >> 5, self.packet_size as u32)?;
+        let (packet_length, used) =
+            self.two_bits(self.packet_flags >> 5, self.packet_size as u32)?;
         rsize += used;
         let (_sequence, used) = self.two_bits(self.packet_flags >> 1, 0)?;
         rsize += used;
@@ -966,9 +958,7 @@ impl AsfDemuxer {
                 let _ = self.reader.skip(skip);
                 self.packet_pos = self.reader.position();
                 if self.data_object_size != NO_SIZE
-                    && self
-                        .packet_pos
-                        .saturating_sub(self.data_object_offset)
+                    && self.packet_pos.saturating_sub(self.data_object_offset)
                         >= self.data_object_size
                 {
                     return Ok(Step::End);
