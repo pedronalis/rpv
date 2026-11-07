@@ -30,6 +30,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn sample_dir() -> PathBuf {
     workspace().join("target/fate/sub")
 }
@@ -64,17 +68,9 @@ fn oracle_path(path: &Path) -> PathBuf {
 fn ffmpeg_events(path: &Path) -> Vec<(u64, u64, String)> {
     let path = &oracle_path(path);
     let output = Command::new("nice")
-        .args([
-            "-n",
-            "19",
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-i",
-        ])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-f", "ass", "-"])
         .output()
@@ -144,10 +140,9 @@ fn remux(source: &Path, name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).expect("target is writable");
     let output = dir.join(format!("{name}.webm"));
     let status = Command::new("nice")
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
         .args([
-            "-n",
-            "19",
-            "ffmpeg",
             "-hide_banner",
             "-loglevel",
             "error",

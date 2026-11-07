@@ -26,6 +26,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn decode_ours(path: &Path) -> Vec<f32> {
     let bytes = std::fs::read(path).expect("read");
     let mut demux = OggDemuxer::from_bytes(bytes).expect("ogg");
@@ -51,7 +55,9 @@ fn decode_ours(path: &Path) -> Vec<f32> {
 
 fn decode_ffmpeg(path: &Path) -> Vec<f32> {
     let output = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "2"])
         .args(["-c:a", "opus", "-i"])
         .arg(path)
         .args(["-f", "f32le", "-ac", "2", "-ar", "48000", "-"])

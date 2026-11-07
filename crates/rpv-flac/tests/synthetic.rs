@@ -15,6 +15,10 @@ use std::{
 const RATE: u32 = 44100;
 const BITS: u32 = 16;
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for byte in data {
@@ -509,7 +513,7 @@ fn oracle(path: &Path, bits: u32) -> Vec<(i64, String)> {
         20 | 24 => "pcm_s24le",
         _ => "pcm_s32le",
     };
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-c:a", codec, "-f", "framemd5", "-"])

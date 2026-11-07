@@ -7,7 +7,8 @@
 //! data, scalefactors, the eleven spectral Huffman codebooks with escapes,
 //! mid/side and intensity stereo, perceptual noise substitution, TNS, pulse
 //! data, long/start/short/stop window sequences with sine and KBD shapes,
-//! IMDCT and overlap-add, and FFmpeg's channel order for layouts up to 7.1.
+//! IMDCT and overlap-add, and FFmpeg's channel order for layouts up to 7.1
+//! plus PCE height-extension layers (top and bottom).
 //!
 //! SBR and PS (HE-AAC) are detected and rejected with
 //! [`rpv_core::Error::Unsupported`]; no input is allowed to panic. Channel
@@ -54,52 +55,55 @@ pub const LFE_POS: u8 = 3;
 pub const CC_POS: u8 = 4;
 pub const OFF: u8 = 5;
 
-/// Element type/id/position triplets describing a channel layout.
-type LayoutMap = Vec<(u8, u8, u8)>;
+/// Element type/id/position/height-layer quads describing a channel layout.
+/// Height layer 0 is the base plane, 1 is top and 2 is bottom (ISO 14496-3
+/// `height_extension_element`).
+type LayoutMap = Vec<(u8, u8, u8, u8)>;
 
-/// Default channel layouts, as element type/id/position triplets (ISO table 1.17).
+/// Default channel layouts, as element type/id/position/height quads
+/// (ISO table 1.17; every default layout sits on the base plane).
 fn default_layout(config: u8) -> Result<LayoutMap> {
-    let map: &[(u8, u8, u8)] = match config {
-        1 => &[(SCE, 0, FRONT)],
-        2 => &[(CPE, 0, FRONT)],
-        3 => &[(SCE, 0, FRONT), (CPE, 0, FRONT)],
-        4 => &[(SCE, 0, FRONT), (CPE, 0, FRONT), (SCE, 1, BACK)],
-        5 => &[(SCE, 0, FRONT), (CPE, 0, FRONT), (CPE, 1, BACK)],
+    let map: &[(u8, u8, u8, u8)] = match config {
+        1 => &[(SCE, 0, FRONT, 0)],
+        2 => &[(CPE, 0, FRONT, 0)],
+        3 => &[(SCE, 0, FRONT, 0), (CPE, 0, FRONT, 0)],
+        4 => &[(SCE, 0, FRONT, 0), (CPE, 0, FRONT, 0), (SCE, 1, BACK, 0)],
+        5 => &[(SCE, 0, FRONT, 0), (CPE, 0, FRONT, 0), (CPE, 1, BACK, 0)],
         6 => &[
-            (SCE, 0, FRONT),
-            (CPE, 0, FRONT),
-            (CPE, 1, BACK),
-            (LFE, 0, LFE_POS),
+            (SCE, 0, FRONT, 0),
+            (CPE, 0, FRONT, 0),
+            (CPE, 1, BACK, 0),
+            (LFE, 0, LFE_POS, 0),
         ],
         // FFmpeg assumes the common (mis-signalled) 7.1 layout: the second
         // front pair is treated as back channels.
         7 => &[
-            (SCE, 0, FRONT),
-            (CPE, 0, FRONT),
-            (CPE, 1, BACK),
-            (CPE, 2, BACK),
-            (LFE, 0, LFE_POS),
+            (SCE, 0, FRONT, 0),
+            (CPE, 0, FRONT, 0),
+            (CPE, 1, BACK, 0),
+            (CPE, 2, BACK, 0),
+            (LFE, 0, LFE_POS, 0),
         ],
         11 => &[
-            (SCE, 0, FRONT),
-            (CPE, 0, FRONT),
-            (CPE, 1, BACK),
-            (SCE, 1, BACK),
-            (LFE, 0, LFE_POS),
+            (SCE, 0, FRONT, 0),
+            (CPE, 0, FRONT, 0),
+            (CPE, 1, BACK, 0),
+            (SCE, 1, BACK, 0),
+            (LFE, 0, LFE_POS, 0),
         ],
         12 => &[
-            (SCE, 0, FRONT),
-            (CPE, 0, FRONT),
-            (CPE, 1, BACK),
-            (CPE, 2, BACK),
-            (LFE, 0, LFE_POS),
+            (SCE, 0, FRONT, 0),
+            (CPE, 0, FRONT, 0),
+            (CPE, 1, BACK, 0),
+            (CPE, 2, BACK, 0),
+            (LFE, 0, LFE_POS, 0),
         ],
         14 => &[
-            (SCE, 0, FRONT),
-            (CPE, 0, FRONT),
-            (CPE, 1, BACK),
-            (LFE, 0, LFE_POS),
-            (CPE, 2, FRONT),
+            (SCE, 0, FRONT, 0),
+            (CPE, 0, FRONT, 0),
+            (CPE, 1, BACK, 0),
+            (LFE, 0, LFE_POS, 0),
+            (CPE, 2, FRONT, 0),
         ],
         _ => {
             return Err(Error::Unsupported(format!(
@@ -115,7 +119,7 @@ struct AudioConfig {
     sampling_index: usize,
     sample_rate: u32,
     frame_length_short: bool,
-    layout: Vec<(u8, u8, u8)>,
+    layout: LayoutMap,
 }
 
 fn read_aot(bits: &mut Bits) -> Result<u8> {
@@ -218,6 +222,71 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     })
 }
 
+/// Read the height extension carried by the PCE comment field.
+///
+/// ISO/IEC 14496-3 puts a `height_extension_element` in `comment_field_data`
+/// when the comment starts with the 0xAC sync byte and is long enough for the
+/// two-bit height of every front/side/back element. Height 0 is the base
+/// plane, 1 is top and 2 is bottom. The extension groups the elements by
+/// height layer, with LFE and coupling elements belonging to the base layer;
+/// that is the order the channel allocator expects.
+fn read_height_extension(
+    bits: &mut Bits,
+    comment_bits: usize,
+    num_front: usize,
+    num_side: usize,
+    num_back: usize,
+    front: &[(u8, u8, u8, u8)],
+    side: &[(u8, u8, u8, u8)],
+    back: &[(u8, u8, u8, u8)],
+    lfe: &[(u8, u8, u8, u8)],
+    cc: &[(u8, u8, u8, u8)],
+) -> Result<(Option<LayoutMap>, usize)> {
+    let height_bits = 2 * (num_front + num_side + num_back);
+    if comment_bits < 16 + height_bits || bits.peek(8)? != 0xAC {
+        return Ok((None, 0));
+    }
+    bits.skip(8)?;
+    let mut heights = Vec::with_capacity(num_front + num_side + num_back);
+    let mut valid = true;
+    for _ in 0..num_front + num_side + num_back {
+        let height = bits.read(2)? as u8;
+        valid &= height <= 2;
+        heights.push(height);
+    }
+    let consumed = 8 + height_bits;
+    if !valid {
+        // FFmpeg still consumes the extension bits but keeps the declaration
+        // order when a height tag is outside 0..=2.
+        return Ok((None, consumed));
+    }
+    let front_heights = &heights[..num_front];
+    let side_heights = &heights[num_front..num_front + num_side];
+    let back_heights = &heights[num_front + num_side..];
+    let mut layout =
+        Vec::with_capacity(front.len() + side.len() + back.len() + lfe.len() + cc.len());
+    for layer in 0..3u8 {
+        for (elements, layer_heights) in [
+            (front, front_heights),
+            (side, side_heights),
+            (back, back_heights),
+        ] {
+            for (element, &height) in elements.iter().zip(layer_heights) {
+                if height == layer {
+                    layout.push((element.0, element.1, element.2, layer));
+                }
+            }
+        }
+        if layer == 0 {
+            // LFE and coupling elements only exist on the base plane.
+            for element in lfe.iter().chain(cc.iter()) {
+                layout.push((element.0, element.1, element.2, 0));
+            }
+        }
+    }
+    Ok((Some(layout), consumed))
+}
+
 /// Parse a program config element. Returns the layout map and its sampling index.
 fn parse_pce(bits: &mut Bits, align_ref: usize) -> Result<(LayoutMap, usize)> {
     bits.skip(2)?; // object_type
@@ -242,12 +311,16 @@ fn parse_pce(bits: &mut Bits, align_ref: usize) -> Result<(LayoutMap, usize)> {
     if bits.bits_left() < needed as isize {
         return Err(Error::Invalid("aac: PCE overread".into()));
     }
-    let mut layout = Vec::with_capacity(num_front + num_side + num_back + num_lfe);
-    for (count, pos) in [
-        (num_front, FRONT),
-        (num_side, SIDE),
-        (num_back, BACK),
-        (num_lfe, LFE_POS),
+    let mut front = Vec::with_capacity(num_front);
+    let mut side = Vec::with_capacity(num_side);
+    let mut back = Vec::with_capacity(num_back);
+    let mut lfe = Vec::with_capacity(num_lfe);
+    let mut cc = Vec::with_capacity(num_cc);
+    for (count, pos, elements) in [
+        (num_front, FRONT, &mut front),
+        (num_side, SIDE, &mut side),
+        (num_back, BACK, &mut back),
+        (num_lfe, LFE_POS, &mut lfe),
     ] {
         for _ in 0..count {
             let kind = match pos {
@@ -261,18 +334,47 @@ fn parse_pce(bits: &mut Bits, align_ref: usize) -> Result<(LayoutMap, usize)> {
                 }
             };
             let id = bits.read(4)? as u8;
-            layout.push((kind, id, pos));
+            elements.push((kind, id, pos, 0));
         }
     }
     bits.skip(4 * num_assoc)?;
     for _ in 0..num_cc {
         bits.bit()?;
         let id = bits.read(4)? as u8;
-        layout.push((CCE, id, CC_POS));
+        cc.push((CCE, id, CC_POS, 0));
     }
     bits.align(align_ref)?;
     let comment = bits.read(8)? as usize;
-    bits.skip(comment * 8)?;
+    let comment_bits = comment * 8;
+    if bits.bits_left() < comment_bits as isize {
+        return Err(Error::Invalid("aac: PCE comment overread".into()));
+    }
+    let mut layout: LayoutMap = front
+        .iter()
+        .chain(side.iter())
+        .chain(back.iter())
+        .chain(lfe.iter())
+        .chain(cc.iter())
+        .copied()
+        .collect();
+    let mut remaining = comment_bits;
+    let (reordered, consumed) = read_height_extension(
+        bits,
+        comment_bits,
+        num_front,
+        num_side,
+        num_back,
+        &front,
+        &side,
+        &back,
+        &lfe,
+        &cc,
+    )?;
+    if let Some(reordered) = reordered {
+        layout = reordered;
+    }
+    remaining -= consumed;
+    bits.skip(remaining)?;
     Ok((layout, sampling_index))
 }
 
@@ -354,7 +456,7 @@ struct Layout {
     elements: Vec<(u8, u8)>,
 }
 
-/// AVChannel indices used by FFmpeg's AAC channel map (layer 0).
+/// AVChannel indices used by FFmpeg's AAC channel map, per height layer.
 const AV_FRONT_LEFT: i32 = 0;
 const AV_FRONT_RIGHT: i32 = 1;
 const AV_FRONT_CENTER: i32 = 2;
@@ -366,13 +468,26 @@ const AV_FRONT_RIGHT_OF_CENTER: i32 = 7;
 const AV_BACK_CENTER: i32 = 8;
 const AV_SIDE_LEFT: i32 = 9;
 const AV_SIDE_RIGHT: i32 = 10;
+const AV_TOP_CENTER: i32 = 12;
+const AV_TOP_FRONT_LEFT: i32 = 13;
+const AV_TOP_FRONT_CENTER: i32 = 14;
+const AV_TOP_FRONT_RIGHT: i32 = 15;
+const AV_TOP_BACK_LEFT: i32 = 16;
+const AV_TOP_BACK_CENTER: i32 = 17;
+const AV_TOP_BACK_RIGHT: i32 = 18;
 const AV_LOW_FREQUENCY_2: i32 = 35;
+const AV_TOP_SIDE_LEFT: i32 = 36;
+const AV_TOP_SIDE_RIGHT: i32 = 37;
+const AV_BOTTOM_FRONT_CENTER: i32 = 38;
+const AV_BOTTOM_FRONT_LEFT: i32 = 39;
+const AV_BOTTOM_FRONT_RIGHT: i32 = 40;
 const AV_NONE: i32 = -1;
 const AV_UNUSED: i32 = -2;
 
-fn channel_map(pos: u8) -> [i32; 6] {
-    match pos {
-        FRONT => [
+/// FFmpeg's channel tables: [height layer][position - 1][channel in run].
+fn channel_map(layer: u8, pos: u8) -> [i32; 6] {
+    match (layer, pos) {
+        (0, FRONT) => [
             AV_FRONT_CENTER,
             AV_FRONT_LEFT_OF_CENTER,
             AV_FRONT_RIGHT_OF_CENTER,
@@ -380,7 +495,7 @@ fn channel_map(pos: u8) -> [i32; 6] {
             AV_FRONT_RIGHT,
             AV_NONE,
         ],
-        SIDE | BACK => [
+        (0, SIDE) | (0, BACK) => [
             AV_UNUSED,
             AV_SIDE_LEFT,
             AV_SIDE_RIGHT,
@@ -388,12 +503,44 @@ fn channel_map(pos: u8) -> [i32; 6] {
             AV_BACK_RIGHT,
             AV_BACK_CENTER,
         ],
-        LFE_POS => [
+        (0, LFE_POS) => [
             AV_LOW_FREQUENCY,
             AV_LOW_FREQUENCY_2,
             AV_NONE,
             AV_NONE,
             AV_NONE,
+            AV_NONE,
+        ],
+        (1, FRONT) => [
+            AV_TOP_FRONT_CENTER,
+            AV_NONE,
+            AV_NONE,
+            AV_TOP_FRONT_LEFT,
+            AV_TOP_FRONT_RIGHT,
+            AV_NONE,
+        ],
+        (1, SIDE) => [
+            AV_UNUSED,
+            AV_TOP_SIDE_LEFT,
+            AV_TOP_SIDE_RIGHT,
+            AV_NONE,
+            AV_NONE,
+            AV_TOP_CENTER,
+        ],
+        (1, BACK) => [
+            AV_UNUSED,
+            AV_NONE,
+            AV_NONE,
+            AV_TOP_BACK_LEFT,
+            AV_TOP_BACK_RIGHT,
+            AV_TOP_BACK_CENTER,
+        ],
+        (2, FRONT) => [
+            AV_BOTTOM_FRONT_CENTER,
+            AV_NONE,
+            AV_NONE,
+            AV_BOTTOM_FRONT_LEFT,
+            AV_BOTTOM_FRONT_RIGHT,
             AV_NONE,
         ],
         _ => [AV_NONE; 6],
@@ -410,108 +557,160 @@ fn bit(position: i32) -> u64 {
     if position < 0 { 0 } else { 1u64 << position }
 }
 
+fn count_paired_channels(
+    map: &[(u8, u8, u8, u8)],
+    layer: u8,
+    pos: u8,
+    start: usize,
+) -> Option<usize> {
+    let mut channels = 0usize;
+    let mut first_cpe = false;
+    let mut sce_parity = false;
+    for &(kind, _, element_pos, element_layer) in &map[start..] {
+        if element_pos != pos || element_layer != layer {
+            break;
+        }
+        if kind == CPE {
+            if sce_parity {
+                if pos == FRONT && !first_cpe {
+                    sce_parity = false;
+                } else {
+                    return None;
+                }
+            }
+            channels += 2;
+            first_cpe = true;
+        } else {
+            channels += 1;
+            if pos != LFE_POS {
+                sce_parity = !sce_parity;
+            }
+        }
+    }
+    if sce_parity && pos == FRONT && first_cpe {
+        return None;
+    }
+    Some(channels)
+}
+
+/// Consume one position run of the current height layer, exactly like FFmpeg's
+/// `assign_channels`. Returns false when the run is malformed or empty.
+fn assign_channels(
+    map: &[(u8, u8, u8, u8)],
+    mapped: &mut Vec<Mapped>,
+    layer: u8,
+    pos: u8,
+    cursor: &mut usize,
+) -> bool {
+    let Some(mut channels) = count_paired_channels(map, layer, pos, *cursor) else {
+        return false;
+    };
+    if channels > 5 {
+        return false;
+    }
+    let positions = channel_map(layer, pos);
+    if pos == LFE_POS {
+        let mut j = 0;
+        while channels > 0 {
+            if positions[j] == AV_NONE {
+                return false;
+            }
+            mapped.push(Mapped {
+                av: bit(positions[j]),
+                kind: map[*cursor].0,
+                id: map[*cursor].1,
+            });
+            *cursor += 1;
+            channels -= 1;
+            j += 1;
+        }
+        return true;
+    }
+    while channels & 1 == 1 {
+        if positions[0] == AV_NONE {
+            return false;
+        }
+        if positions[0] == AV_UNUSED {
+            break;
+        }
+        mapped.push(Mapped {
+            av: bit(positions[0]),
+            kind: map[*cursor].0,
+            id: map[*cursor].1,
+        });
+        *cursor += 1;
+        channels -= 1;
+    }
+    let mut j = if pos != SIDE && channels <= 3 { 3 } else { 1 };
+    while channels >= 2 {
+        if positions[j] == AV_NONE || positions[j + 1] == AV_NONE {
+            return false;
+        }
+        let kind = map[*cursor].0;
+        if kind == CPE {
+            mapped.push(Mapped {
+                av: bit(positions[j]) | bit(positions[j + 1]),
+                kind: CPE,
+                id: map[*cursor].1,
+            });
+            *cursor += 1;
+        } else {
+            mapped.push(Mapped {
+                av: bit(positions[j]),
+                kind: SCE,
+                id: map[*cursor].1,
+            });
+            mapped.push(Mapped {
+                av: bit(positions[j + 1]),
+                kind: SCE,
+                id: map[*cursor + 1].1,
+            });
+            *cursor += 2;
+        }
+        channels -= 2;
+        j += 2;
+    }
+    while channels & 1 == 1 {
+        if positions[5] == AV_NONE {
+            return false;
+        }
+        mapped.push(Mapped {
+            av: bit(positions[5]),
+            kind: map[*cursor].0,
+            id: map[*cursor].1,
+        });
+        *cursor += 1;
+        channels -= 1;
+    }
+    true
+}
+
 /// Rewrite the layout in FFmpeg's native channel order (`sniff_channel_order`
 /// with the normal channel map). Output channels then follow the AVChannel
 /// enum order rather than the order elements appear in the bitstream.
-fn sniff_order(map: &[(u8, u8, u8)]) -> Vec<(u8, u8, u8)> {
+fn sniff_order(map: &[(u8, u8, u8, u8)]) -> Vec<(u8, u8, u8)> {
     let mut mapped: Vec<Mapped> = Vec::new();
-    let mut i = 0;
-    for pos in [FRONT, SIDE, BACK, LFE_POS] {
-        while i < map.len() && map[i].2 == pos {
-            let start = i;
-            while i < map.len() && map[i].2 == pos {
-                i += 1;
+    let mut cursor = 0usize;
+    for layer in 0..3u8 {
+        for pos in [FRONT, SIDE, BACK, LFE_POS] {
+            if !assign_channels(map, &mut mapped, layer, pos, &mut cursor) {
+                // Malformed layout: keep the declaration order with an unknown
+                // position instead of dropping channels. Coupling elements do
+                // not produce an output channel.
+                return map
+                    .iter()
+                    .filter(|&&(_, _, pos, _)| pos != CC_POS && pos != OFF)
+                    .map(|&(kind, id, _, _)| (kind, id, 0))
+                    .collect();
             }
-            let run = &map[start..i];
-            let positions = channel_map(pos);
-            let mut nb: usize = run
-                .iter()
-                .map(|&(k, _, _)| if k == CPE { 2 } else { 1 })
-                .sum();
-            let mut at = 0usize;
-            if pos == LFE_POS {
-                let mut j = 0;
-                while nb > 0 && j < positions.len() {
-                    mapped.push(Mapped {
-                        av: bit(positions[j]),
-                        kind: run[at].0,
-                        id: run[at].1,
-                    });
-                    at += 1;
-                    nb -= 1;
-                    j += 1;
-                }
-            } else {
-                while nb & 1 == 1 {
-                    if positions[0] < 0 || at >= run.len() {
-                        break;
-                    }
-                    mapped.push(Mapped {
-                        av: bit(positions[0]),
-                        kind: run[at].0,
-                        id: run[at].1,
-                    });
-                    at += 1;
-                    nb -= 1;
-                }
-                let mut j = if pos != SIDE && nb <= 3 { 3 } else { 1 };
-                while nb >= 2 {
-                    if at >= run.len()
-                        || j + 1 >= positions.len()
-                        || positions[j] < 0
-                        || positions[j + 1] < 0
-                        || (run[at].0 != CPE && at + 1 >= run.len())
-                    {
-                        // Malformed layout: keep the remaining channels in
-                        // declaration order with an unknown position.
-                        while at < run.len() {
-                            mapped.push(Mapped {
-                                av: 0,
-                                kind: run[at].0,
-                                id: run[at].1,
-                            });
-                            at += 1;
-                        }
-                        break;
-                    }
-                    let left = positions[j];
-                    let right = positions[j + 1];
-                    if run[at].0 == CPE {
-                        mapped.push(Mapped {
-                            av: bit(left) | bit(right),
-                            kind: CPE,
-                            id: run[at].1,
-                        });
-                        at += 1;
-                    } else {
-                        mapped.push(Mapped {
-                            av: bit(left),
-                            kind: SCE,
-                            id: run[at].1,
-                        });
-                        mapped.push(Mapped {
-                            av: bit(right),
-                            kind: SCE,
-                            id: run[at + 1].1,
-                        });
-                        at += 2;
-                    }
-                    nb -= 2;
-                    j += 2;
-                }
-                while nb & 1 == 1 {
-                    if at >= run.len() {
-                        break;
-                    }
-                    mapped.push(Mapped {
-                        av: bit(positions[5]),
-                        kind: run[at].0,
-                        id: run[at].1,
-                    });
-                    at += 1;
-                    nb -= 1;
-                }
-            }
+        }
+        // PCE coupling elements belong to the base layer but have no output
+        // channels. Allocation below still retains them for CCE decoding.
+        while map
+            .get(cursor)
+            .is_some_and(|&(_, _, pos, height)| pos == CC_POS && height == layer)
+        {
+            cursor += 1;
         }
     }
     // Stable sort by channel position, exactly like FFmpeg's bubble pass.
@@ -522,13 +721,13 @@ fn sniff_order(map: &[(u8, u8, u8)]) -> Vec<(u8, u8, u8)> {
         .collect()
 }
 
-fn build_layout(map: &[(u8, u8, u8)]) -> Result<Layout> {
+fn build_layout(map: &[(u8, u8, u8, u8)]) -> Result<Layout> {
     let ordered = sniff_order(map);
     let mut channels = Vec::new();
     let mut elements: Vec<(u8, u8)> = Vec::new();
     // Coupling elements produce no output channel but must be allocated so the
     // CCE payload can be decoded and applied to its targets.
-    for &(kind, id, pos) in map {
+    for &(kind, id, pos, _) in map {
         if pos != OFF && !elements.contains(&(kind, id)) {
             elements.push((kind, id));
         }
@@ -609,7 +808,7 @@ impl Decoder {
         let m = if frame_length_short { 960 } else { 1024 };
         let layout = match &config {
             Some(c) => build_layout(&c.layout)?,
-            None => build_layout(&[(SCE, 0, FRONT)])?,
+            None => build_layout(&[(SCE, 0, FRONT, 0)])?,
         };
         let mut decoder = Self {
             sample_rate,
@@ -797,7 +996,7 @@ impl Decoder {
                     let (layout, sampling_index) = parse_pce(&mut bits, 0)?;
                     let layout: Vec<_> = layout
                         .into_iter()
-                        .filter(|&(_, _, pos)| pos != OFF)
+                        .filter(|&(_, _, pos, _)| pos != OFF)
                         .collect();
                     let sample_rate = if sampling_index < 13 {
                         SAMPLE_RATES[sampling_index]
@@ -1078,7 +1277,64 @@ mod asc_tests {
         let data = [0x12, 0x00, 0x05, 0x04, 0x00, 0x20, 0x01, 0xe0, 0x00];
         let config = parse_audio_specific_config(&data).unwrap();
         assert_eq!(config.sample_rate, 44100);
-        assert_eq!(config.layout, vec![(SCE, 0, FRONT)]);
+        assert_eq!(config.layout, vec![(SCE, 0, FRONT, 0)]);
+    }
+
+    #[test]
+    fn al22_pce_height_extension_moves_the_third_front_pair_to_top() {
+        // AudioSpecificConfig of FATE al22_chCfg0PCE_44.mp4: a base 5.1 layout
+        // plus a top front pair signalled by the PCE height extension.
+        let data = [
+            0x12, 0x00, 0x05, 0x0c, 0x05, 0x20, 0x01, 0x09, 0x44, 0x00, 0x03, 0xac, 0x04, 0x2f,
+        ];
+        let config = parse_audio_specific_config(&data).unwrap();
+        assert_eq!(config.layout.len(), 5);
+        assert_eq!(config.layout[4], (CPE, 2, FRONT, 1));
+        let layout = build_layout(&config.layout).unwrap();
+        assert_eq!(
+            layout.channels,
+            vec![
+                (CPE, 0, 0),
+                (CPE, 0, 1),
+                (SCE, 0, 0),
+                (LFE, 0, 0),
+                (CPE, 1, 0),
+                (CPE, 1, 1),
+                (CPE, 2, 0),
+                (CPE, 2, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_height_layers_keep_their_channel_pairs_in_layer_order() {
+        for pos in [FRONT, SIDE, BACK] {
+            let layout = build_layout(&[(CPE, 0, pos, 0), (CPE, 1, pos, 1)]).unwrap();
+            assert_eq!(
+                layout.channels,
+                [(CPE, 0, 0), (CPE, 0, 1), (CPE, 1, 0), (CPE, 1, 1)],
+                "position {pos}"
+            );
+        }
+        let layout = build_layout(&[(CPE, 0, FRONT, 1), (CPE, 1, FRONT, 2)]).unwrap();
+        assert_eq!(
+            layout.channels,
+            [(CPE, 0, 0), (CPE, 0, 1), (CPE, 1, 0), (CPE, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn coupling_at_the_base_layer_does_not_hide_height_channels() {
+        let layout =
+            build_layout(&[(CPE, 0, FRONT, 0), (CCE, 0, CC_POS, 0), (CPE, 1, FRONT, 1)]).unwrap();
+        assert_eq!(
+            layout.channels,
+            [(CPE, 0, 0), (CPE, 0, 1), (CPE, 1, 0), (CPE, 1, 1)]
+        );
+        assert!(
+            layout.elements.contains(&(CCE, 0)),
+            "coupling must still be decoded"
+        );
     }
 
     #[test]

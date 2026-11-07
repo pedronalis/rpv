@@ -20,6 +20,14 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 fn audio_stream(demux: &Mp4Demuxer) -> rpv_core::StreamInfo {
     demux
         .streams()
@@ -55,7 +63,7 @@ fn decode(path: &Path) -> (Vec<(i64, usize)>, AudioTrim, u32) {
 }
 
 fn reference_frames(path: &Path) -> Vec<(i64, usize)> {
-    let output = Command::new("ffprobe")
+    let output = Command::new(ffprobe_bin())
         .args([
             "-v",
             "error",
@@ -183,7 +191,7 @@ fn itunsmpb_priming_matches_ffmpeg() {
 fn edit_list_priming_matches_ffmpeg() {
     let generated = workspace().join("target/19-audio/editlist-rs.m4a");
     std::fs::create_dir_all(generated.parent().unwrap()).expect("target dir");
-    let status = Command::new("ffmpeg")
+    let status = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
         .arg("sine=frequency=997:sample_rate=44100:duration=3")
         .args(["-af", "atrim=end_sample=120000", "-ac", "2"])

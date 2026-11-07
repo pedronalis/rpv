@@ -12,12 +12,18 @@ use rpv_mkv::MkvDemuxer;
 use rpv_vobsub::{Decoder, Idx};
 use std::{fs, path::Path, process::Command};
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn ensure_matroska(idx: &Path, mkv: &Path) {
     if mkv.is_file() {
         return;
     }
     let status = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-y", "-threads", "2"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-threads", "2"])
         .arg("-i")
         .arg(idx)
         .args(["-map", "0:s:0", "-c:s", "copy"])

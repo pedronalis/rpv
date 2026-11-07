@@ -4,6 +4,28 @@ A suíte normal dos crates integrados do DeepSeek não exige `target/fate`, `tes
 
 Durante uma prova de timing, não rode o workspace nem testes de `rpv`/Vulkan/janela. Use somente os pacotes CPU explícitos, com `quiet-run nice -n 19 cargo test -j 4 -p <crate>`. Não sobrescreva `target/release/rpv` nem `rpv-timing-check`: o supervisor confere os hashes desses arquivos. Para qualquer build release novo use `CARGO_TARGET_DIR=target/fase3-build`.
 
+## Versão dos oráculos
+
+Os testes que chamam a CLI leem `RPV_FFMPEG` e `RPV_FFPROBE` quando definidos
+(caminho absoluto ou nome no `PATH`); sem as variáveis, continuam usando
+`ffmpeg`/`ffprobe` do `PATH`, como antes. Registre a versão real de cada prova
+com `"${RPV_FFMPEG:-ffmpeg}" -version` e `"${RPV_FFPROBE:-ffprobe}" -version`.
+
+| Prova | Oráculo e versão usada no fecho |
+| --- | --- |
+| FATE AAC, ADTS e fixtures AAC (`rpv-aac --test oracle`) | `/usr/bin/ffmpeg` 8.1.3 e `/home/linuxbrew/.linuxbrew/bin/ffmpeg` 9.0.2, ambos verdes |
+| Demais oráculos de linha de comando (`ffmpeg`/`ffprobe`) | `/usr/bin/ffmpeg` e `/usr/bin/ffprobe` 8.1.3, o `PATH` do fecho |
+| Oráculos C `pgs-oracle`, `vobsub-oracle` e `dvbsub-oracle` | libavformat/libavcodec/libavutil 8.1.3 instalados |
+| Layout e raster ASS contra libass | libass do sistema, a mesma dos testes `layout_libass`/`raster_libass` |
+
+O vetor `al22_chCfg0PCE_44.mp4` tem um `height_extension_element` no comentário
+do PCE. A FFmpeg 9 lê o layout como `5.1.2(back)` (par frontal de altura) e é a
+leitura que o `rpv-aac` segue. A FFmpeg 8 lê o mesmo vetor como `7.1(wide)`,
+com o primeiro par frontal em FLC/FRC e o segundo em FL/FR. O teste do `rpv-aac`
+detecta o layout que a referência anuncia e, só quando ela diz `7.1(wide)`,
+permuta os canais para a ordem antiga antes de comparar; nenhum outro teste ou
+caminho do decodificador muda por causa disso.
+
 ## Inventário dos 18 crates novos
 
 | Crate | Suíte normal | Provas externas opt-in |

@@ -7,6 +7,10 @@ use rpv_mkv::MkvDemuxer;
 use std::path::Path;
 use std::process::Command;
 
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 const EPISODES: &[&str] = &[
     "/media/SSD/Animes/GNOSIA.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22/GNOSIA.S01E01.Starting.Point.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22.mkv",
     "/media/SSD/Animes/Guin.Saga.S01.1080p.Bluray.FLAC.2.0.10bit.x265-gc7/Guin.Saga.S01E01.1080p.Bluray.FLAC.2.0.10bit.x265-gc7.mkv",
@@ -25,7 +29,11 @@ fn real_episode_dialogue_counts_match_ffprobe() {
         eprintln!("skipping: real episodes not present under /media/SSD/Animes");
         return;
     }
-    if Command::new("ffprobe").arg("-version").output().is_err() {
+    if Command::new(ffprobe_bin())
+        .arg("-version")
+        .output()
+        .is_err()
+    {
         eprintln!("skipping: ffprobe not available");
         return;
     }
@@ -106,7 +114,7 @@ fn timecode(milliseconds: i64) -> String {
 }
 
 fn ffprobe_packets(path: &Path) -> u32 {
-    let output = Command::new("ffprobe")
+    let output = Command::new(ffprobe_bin())
         .args([
             "-v",
             "error",

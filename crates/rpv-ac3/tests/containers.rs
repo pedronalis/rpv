@@ -14,6 +14,10 @@ use rpv_ts::TsDemuxer;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn workspace() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -32,7 +36,9 @@ fn reference(path: &Path, ordinal: usize, cache_name: &str) -> Option<Vec<f32>> 
         );
     }
     let output = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2", "-i"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", &format!("0:a:{ordinal}"), "-f", "f32le", "-"])
         .output()
@@ -140,7 +146,9 @@ fn remux(input: &Path, output: &Path, args: &[&str]) {
     }
     std::fs::create_dir_all(output.parent().unwrap()).expect("create fixture dir");
     let status = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-y", "-i"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-i"])
         .arg(input)
         .args(["-c", "copy"])
         .args(args)

@@ -17,6 +17,10 @@ use std::{
 
 static FIXTURES: Once = Once::new();
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 /// Small program streams with the codecs a DVD carries. Generated with the
 /// oracle itself so the corpus exists on any machine with FFmpeg.
 fn ensure_fixtures(root: &Path) {
@@ -133,7 +137,9 @@ fn ensure_fixtures(root: &Path) {
                 continue;
             }
             let status = Command::new("nice")
-                .args(["-n", "19", "ffmpeg", "-v", "error", "-y", "-threads", "2"])
+                .args(["-n", "19"])
+                .arg(ffmpeg_bin())
+                .args(["-v", "error", "-y", "-threads", "2"])
                 .args(args)
                 .arg(&path)
                 .status();

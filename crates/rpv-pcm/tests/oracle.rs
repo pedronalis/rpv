@@ -19,6 +19,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 struct Case {
     name: &'static str,
     codec: &'static str,
@@ -191,10 +195,9 @@ fn generate(case: &Case) -> bool {
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let status = Command::new("nice")
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
         .args([
-            "-n",
-            "19",
-            "ffmpeg",
             "-v",
             "error",
             "-y",
@@ -232,10 +235,7 @@ fn reference(case: &Case, path: &Path) -> Vec<u8> {
         ("pcm_s32le", "s32le")
     };
     let mut command = Command::new("nice");
-    command.args([
-        "-n",
-        "19",
-        "ffmpeg",
+    command.args(["-n", "19"]).arg(ffmpeg_bin()).args([
         "-v",
         "error",
         "-threads",
