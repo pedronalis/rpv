@@ -2,25 +2,35 @@
 #[derive(Default)]
 pub struct SelectionClock {
     previous: Option<(u64, i64, u64)>,
+    reanchors: u64,
 }
 
 impl SelectionClock {
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
+    pub fn reanchors(&self) -> u64 {
+        self.reanchors
+    }
+
     pub fn at(&mut self, seq: u64, clock_ns: i64, refresh_ns: u64) -> i64 {
-        let selected = self
-            .previous
-            .and_then(|(previous_seq, phase, period)| {
-                if seq != previous_seq.checked_add(1)?
-                    || refresh_ns == 0
-                    || refresh_ns > i64::MAX as u64
-                    || period.abs_diff(refresh_ns) > period / 10
-                {
-                    return None;
-                }
-                let predicted = phase.checked_add(refresh_ns as i64)?;
-                // Keep the vblank lattice at a midpoint tie; reanchor only on a real phase change.
-                (clock_ns.abs_diff(predicted) <= refresh_ns / 2 + 500_000).then_some(predicted)
-            })
-            .unwrap_or(clock_ns);
+        let predicted = self.previous.and_then(|(previous_seq, phase, period)| {
+            if seq != previous_seq.checked_add(1)?
+                || refresh_ns == 0
+                || refresh_ns > i64::MAX as u64
+                || period.abs_diff(refresh_ns) > period / 10
+            {
+                return None;
+            }
+            let predicted = phase.checked_add(refresh_ns as i64)?;
+            // Keep the vblank lattice at a midpoint tie; reanchor only on a real phase change.
+            (clock_ns.abs_diff(predicted) <= refresh_ns / 2 + 500_000).then_some(predicted)
+        });
+        if self.previous.is_some() && predicted.is_none() {
+            self.reanchors = self.reanchors.saturating_add(1);
+        }
+        let selected = predicted.unwrap_or(clock_ns);
         self.previous = Some((seq, selected, refresh_ns));
         selected
     }
@@ -77,5 +87,20 @@ mod tests {
         assert_eq!(phase.at(7, 106_000_000, 16_000_000), 106_000_000);
         phase = SelectionClock::default();
         assert_eq!(phase.at(8, 0, 16_000_000), 0);
+    }
+
+    #[test]
+    fn reanchor_count_excludes_initialization_noise_and_explicit_resets() {
+        let mut phase = SelectionClock::default();
+        phase.at(1, 0, 6_000_000);
+        phase.at(2, 6_040_000, 6_000_000);
+        assert_eq!(phase.reanchors(), 0);
+        phase.at(3, 15_500_001, 6_000_000);
+        assert_eq!(phase.reanchors(), 1);
+        phase.reset();
+        phase.at(90, 5_000_000_000, 16_000_000);
+        assert_eq!(phase.reanchors(), 1);
+        phase.at(92, 6_000_000_000, 16_000_000);
+        assert_eq!(phase.reanchors(), 2);
     }
 }
