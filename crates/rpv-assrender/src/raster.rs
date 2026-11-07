@@ -1,10 +1,10 @@
 //! Coverage rasterizer, bitmap masks and the two blurs libass applies.
 //!
-//! The rasterizer samples 16 vertical sub-rows per pixel and integrates each span exactly in x,
-//! with nonzero winding. That is enough precision for the 12/255 comparison gate while staying
-//! simple and dependency-free. Blur follows libass: `\blur` is a Gaussian with the quantized
-//! sigma from `quantize_blur`, `\be` is libass's integer `[[1,2,1],[2,4,2],[1,2,1]]/16` box blur
-//! applied `be` times (with libass's pre/post scaling when it runs more than once).
+//! Coordinates are quantized to 1/64 px like libass, and each span is integrated analytically
+//! over one pixel row. That gives exact cell coverage with nonzero winding instead of sampling
+//! 16 vertical sub-rows. Blur follows libass: `\blur` is a Gaussian with the quantized sigma from
+//! `quantize_blur`, `\be` is libass's integer `[[1,2,1],[2,4,2],[1,2,1]]/16` box blur applied
+//! `be` times (with libass's pre/post scaling when it runs more than once).
 
 use rpv_text::outline::Point;
 use std::{cell::Cell, sync::Arc};
@@ -20,8 +20,6 @@ pub(crate) fn set_blur_threads(threads: usize) {
     BLUR_THREADS.with(|value| value.set(threads.clamp(1, 4)));
 }
 
-/// 16 vertical samples per pixel.
-const SUBSAMPLES: u32 = 16;
 /// Largest bitmap side, matching the limit the text crate uses.
 const MAX_SIDE: u32 = 8192;
 /// Largest bitmap area (16 megapixels); larger outlines are dropped instead of allocating them.
@@ -215,18 +213,6 @@ pub fn rasterize_within(
     padding: i32,
     bounds: Option<(i32, i32, i32, i32)>,
 ) -> Mask {
-    rasterize_within_precision(polylines, padding, bounds, SUBSAMPLES)
-}
-
-/// Like [`rasterize_within`], but never takes more than `subsamples` vertical samples. Vector
-/// clips pass a smaller cap: their edge is only a hard cut in the composed frame, and the
-/// bitmap can be a large fraction of the screen.
-pub fn rasterize_within_precision(
-    polylines: &[Vec<Point>],
-    padding: i32,
-    bounds: Option<(i32, i32, i32, i32)>,
-    subsamples: u32,
-) -> Mask {
     let mut x_min = f64::INFINITY;
     let mut y_min = f64::INFINITY;
     let mut x_max = f64::NEG_INFINITY;
@@ -266,20 +252,12 @@ pub fn rasterize_within_precision(
         return Mask::empty();
     }
 
-    // Very large bitmaps (signs, drawings, clips) trade vertical precision for bounded time.
-    // Their edges are few relative to the whole frame and the remaining coverage error stays
-    // inside the 12/255 gate; small dialogue keeps the full sixteen sub-rows.
-    let subsamples = if u64::from(w) * u64::from(h) > 4_000_000 {
-        4
-    } else if u64::from(w) * u64::from(h) > 200_000 {
-        8
-    } else {
-        SUBSAMPLES
-    }
-    .min(subsamples.max(1));
+    // Exact cell coverage. libass rasterizes with 1/64 px coordinates and integrates each
+    // trapezoid per pixel cell; this follows the same model without the 16-sub-row sampling
+    // that left visible coverage differences on karaoke and vector clips. Every edge is split
+    // at row boundaries and edge endpoints, so each span is linear over the integrated
+    // interval and the analytic area below is exact for that span.
     let mut coverage = vec![0.0f32; w as usize * h as usize];
-    // Edge table: sorting by the top coordinate and keeping the edges that cross the current
-    // sub-scanline active turns the rasterizer from O(rows * edges) into O(rows * active).
     let mut edges: Vec<Edge> = Vec::new();
     for points in polylines {
         let count = points.len();
@@ -296,11 +274,19 @@ pub fn rasterize_within_precision(
                 continue;
             }
             let (top, bottom, winding) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+            // libass stores outline points in 1/64 px fixed point before rasterizing.
+            let top_x = (top.x * 64.0).round() / 64.0;
+            let top_y = (top.y * 64.0).round() / 64.0;
+            let bottom_x = (bottom.x * 64.0).round() / 64.0;
+            let bottom_y = (bottom.y * 64.0).round() / 64.0;
+            if top_y == bottom_y {
+                continue;
+            }
             edges.push(Edge {
-                x: top.x - f64::from(x0),
-                y_top: top.y,
-                y_bottom: bottom.y,
-                slope: (bottom.x - top.x) / (bottom.y - top.y),
+                x: top_x - f64::from(x0),
+                y_top: top_y,
+                y_bottom: bottom_y,
+                slope: (bottom_x - top_x) / (bottom_y - top_y),
                 winding,
             });
         }
@@ -308,62 +294,173 @@ pub fn rasterize_within_precision(
     edges.sort_by(|a, b| a.y_top.total_cmp(&b.y_top));
     let mut active: Vec<usize> = Vec::new();
     let mut pending = 0usize;
-    let mut intersections: Vec<(f64, i32)> = Vec::new();
+    let mut row_edges: Vec<RowEdge> = Vec::new();
+    let mut breakpoints: Vec<f64> = Vec::new();
+    let mut hits: Vec<(f64, usize, i32)> = Vec::new();
     for row in 0..h {
-        for sub in 0..subsamples {
-            let sample_y =
-                f64::from(y0) + f64::from(row) + (f64::from(sub) + 0.5) / f64::from(subsamples);
-            while pending < edges.len() && edges[pending].y_top <= sample_y {
-                active.push(pending);
-                pending += 1;
-            }
-            active.retain(|&index| edges[index].y_bottom > sample_y);
-            intersections.clear();
-            for &index in &active {
-                let edge = &edges[index];
-                intersections.push((edge.x + (sample_y - edge.y_top) * edge.slope, edge.winding));
-            }
-            if intersections.len() < 2 {
+        let row_top = f64::from(y0) + f64::from(row);
+        let row_bottom = row_top + 1.0;
+        while pending < edges.len() && edges[pending].y_top < row_bottom {
+            active.push(pending);
+            pending += 1;
+        }
+        active.retain(|&index| edges[index].y_bottom > row_top);
+        row_edges.clear();
+        for &index in &active {
+            let edge = &edges[index];
+            let ta = edge.y_top.max(row_top);
+            let tb = edge.y_bottom.min(row_bottom);
+            if tb <= ta {
                 continue;
             }
-            intersections.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let xa = edge.x + (ta - edge.y_top) * edge.slope;
+            row_edges.push(RowEdge {
+                ta: ta - row_top,
+                tb: tb - row_top,
+                x_row: xa - edge.slope * (ta - row_top),
+                slope: edge.slope,
+                winding: edge.winding,
+            });
+        }
+        if row_edges.is_empty() {
+            continue;
+        }
+        breakpoints.clear();
+        breakpoints.push(0.0);
+        breakpoints.push(1.0);
+        for edge in &row_edges {
+            breakpoints.push(edge.ta.clamp(0.0, 1.0));
+            breakpoints.push(edge.tb.clamp(0.0, 1.0));
+        }
+        breakpoints.sort_by(|a, b| a.total_cmp(b));
+        breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1.0e-9);
+        for pair in breakpoints.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b - a < 1.0e-9 {
+                continue;
+            }
+            let middle = (a + b) * 0.5;
+            hits.clear();
+            for (index, edge) in row_edges.iter().enumerate() {
+                if edge.ta <= middle && middle < edge.tb {
+                    hits.push((edge.x_row + edge.slope * middle, index, edge.winding));
+                }
+            }
+            if hits.len() < 2 {
+                continue;
+            }
+            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut winding = 0i32;
-            let mut start = 0.0f64;
-            for &(x, delta) in &intersections {
+            let mut left_edge: Option<usize> = None;
+            for &(_, index, delta) in &hits {
                 let previous = winding;
                 winding += delta;
                 if previous == 0 && winding != 0 {
-                    start = x;
+                    left_edge = Some(index);
                 } else if previous != 0 && winding == 0 {
-                    add_span(&mut coverage, row, w, start, x);
+                    if let Some(left) = left_edge
+                        && left != index
+                    {
+                        let l = &row_edges[left];
+                        let r = &row_edges[index];
+                        let length = b - a;
+                        let lxa = l.x_row + l.slope * a;
+                        let lxb = l.x_row + l.slope * b;
+                        let rxa = r.x_row + r.slope * a;
+                        let rxb = r.x_row + r.slope * b;
+                        let left_min = lxa.min(lxb);
+                        let left_max = lxa.max(lxb);
+                        let right_min = rxa.min(rxb);
+                        let right_max = rxa.max(rxb);
+                        let first = left_min.floor().max(0.0) as usize;
+                        let last = (right_max.floor().max(0.0) as usize).min(w as usize - 1);
+                        // Columns that the span covers completely for the whole interval need no
+                        // edge integration: their area is exactly the interval length. Vector
+                        // clips are mostly interior, so this turns most of the work into a
+                        // vectorizable slice add.
+                        let full_first = left_max.ceil().max(0.0) as usize;
+                        let full_last = right_min.floor() - 1.0;
+                        let ldx = lxb - lxa;
+                        let rdx = rxb - rxa;
+                        let lfactor = -length / ldx;
+                        let rfactor = -length / rdx;
+                        let row_start = row as usize * w as usize;
+                        if full_last >= 0.0 && full_first < w as usize {
+                            let fill_first = full_first.max(first);
+                            let fill_last = (full_last as usize).min(last);
+                            if fill_first <= fill_last {
+                                let amount = length as f32;
+                                for value in
+                                    &mut coverage[row_start + fill_first..=row_start + fill_last]
+                                {
+                                    *value += amount;
+                                }
+                                for col in first..fill_first {
+                                    let area = edge_area(lxa, ldx, lfactor, length, col as i32)
+                                        - edge_area(rxa, rdx, rfactor, length, col as i32);
+                                    coverage[row_start + col] += area as f32;
+                                }
+                                for col in (fill_last + 1)..=last {
+                                    let area = edge_area(lxa, ldx, lfactor, length, col as i32)
+                                        - edge_area(rxa, rdx, rfactor, length, col as i32);
+                                    coverage[row_start + col] += area as f32;
+                                }
+                                continue;
+                            }
+                        }
+                        for col in first..=last {
+                            let area = edge_area(lxa, ldx, lfactor, length, col as i32)
+                                - edge_area(rxa, rdx, rfactor, length, col as i32);
+                            coverage[row_start + col] += area as f32;
+                        }
+                    }
+                    left_edge = None;
                 }
             }
         }
     }
 
-    let scale = 255.0 / subsamples as f32;
     let data: Vec<u8> = coverage
         .into_iter()
-        .map(|value| (value * scale).round().clamp(0.0, 255.0) as u8)
+        .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
         .collect();
     Mask::from_vec(x0, y0, w, h, data)
 }
 
-fn add_span(coverage: &mut [f32], row: u32, width: u32, start: f64, end: f64) {
-    let a = start.max(0.0);
-    let b = end.min(f64::from(width));
-    if b <= a {
-        return;
+/// One edge clipped to a single pixel row, with x at the row's interval ends.
+struct RowEdge {
+    /// Vertical interval relative to the row top, in pixels.
+    ta: f64,
+    tb: f64,
+    /// X at the row top; use `x_row + slope * y` for any row-relative `y`.
+    x_row: f64,
+    slope: f64,
+    winding: i32,
+}
+
+/// Integral over a linear edge segment of `clamp(c + 1 - x(t), 0, 1)`.
+///
+/// A span between two edges covers pixel `c` by the difference of this integral for its right
+/// and left boundaries, which is the exact cell area without vertical supersampling. `dx` is
+/// `xb - xa` and `factor` is `-length / dx`, precomputed once per edge and interval so the
+/// per-column loop has no division.
+#[inline]
+fn edge_area(xa: f64, dx: f64, factor: f64, length: f64, c: i32) -> f64 {
+    let d0 = f64::from(c) + 1.0 - xa;
+    if dx.abs() < 1.0e-12 {
+        return length * d0.clamp(0.0, 1.0);
     }
-    let first = a.floor() as u32;
-    let last = (b.ceil() as u32).min(width);
-    for col in first..last {
-        let left = a.max(f64::from(col));
-        let right = b.min(f64::from(col) + 1.0);
-        if right > left {
-            coverage[row as usize * width as usize + col as usize] += (right - left) as f32;
+    let d1 = d0 - dx;
+    let antiderivative = |u: f64| {
+        if u <= 0.0 {
+            0.0
+        } else if u >= 1.0 {
+            u - 0.5
+        } else {
+            u * u * 0.5
         }
-    }
+    };
+    factor * (antiderivative(d1) - antiderivative(d0))
 }
 
 /// libass's `ass_be_padding`: how many pixels a `\be` pass can spread.

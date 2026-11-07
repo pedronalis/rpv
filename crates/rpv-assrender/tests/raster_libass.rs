@@ -209,6 +209,14 @@ fn real_episodes(full: bool) {
             stats.worst_ratio_slow_libass_ms,
             stats.slow_over_cap
         );
+        eprintln!(
+            "  cached path: {} frames, mean {:.4} ms vs libass {:.4} ms, worst {:.2}x, {} frames > 2x (libass >= 0.5 ms)",
+            stats.cached_frames,
+            stats.cached_ms / stats.cached_frames.max(1) as f64,
+            stats.cached_libass_ms / stats.cached_frames.max(1) as f64,
+            stats.cached_worst_ratio,
+            stats.cached_over_2x
+        );
         if episode_plain.pixels > 0 {
             eprintln!(
                 "  plain dialogue: {:.3}% within 12/255",
@@ -253,6 +261,14 @@ fn real_episodes(full: bool) {
         total.worst_ratio_slow,
         total.worst_ratio_slow_time,
         total.slow_over_cap
+    );
+    eprintln!(
+        "  cached path: {} frames, mean {:.4} ms vs libass {:.4} ms, worst {:.2}x, {} frames > 2x (libass >= 0.5 ms)",
+        total.cached_frames,
+        total.cached_ms / total.cached_frames.max(1) as f64,
+        total.cached_libass_ms / total.cached_frames.max(1) as f64,
+        total.cached_worst_ratio,
+        total.cached_over_2x
     );
     if fancy.pixels > 0 {
         eprintln!(
@@ -358,7 +374,7 @@ fn compare_script_at(
             );
         }
         ours.clear();
-        for image in &frame.images {
+        for image in frame.images.iter() {
             ours.blend(
                 image.x,
                 image.y,
@@ -376,6 +392,9 @@ fn compare_script_at(
             "identical"
         };
         stats.add_frame(time, detail, cause);
+        if measure && !frame.changed {
+            stats.add_cached_timing(elapsed, oracle_ns as f64 / 1.0e6);
+        }
         if measure {
             stats.add_timing(time, elapsed, oracle_ns as f64 / 1.0e6);
         }
@@ -685,6 +704,12 @@ struct Stats {
     worst_ratio_slow_ms: f64,
     worst_ratio_slow_libass_ms: f64,
     slow_over_cap: usize,
+    /// Frames where the renderer returned its previous image list unchanged.
+    cached_frames: usize,
+    cached_ms: f64,
+    cached_libass_ms: f64,
+    cached_worst_ratio: f64,
+    cached_over_2x: usize,
 }
 
 struct FrameRecord {
@@ -726,6 +751,19 @@ impl Stats {
         self.pixels += diff.checked;
         self.differing += diff.differing;
         self.total_difference += diff.total_difference;
+    }
+
+    fn add_cached_timing(&mut self, ms: f64, libass_ms: f64) {
+        self.cached_frames += 1;
+        self.cached_ms += ms;
+        self.cached_libass_ms += libass_ms;
+        if libass_ms > 0.0 {
+            let ratio = ms / libass_ms;
+            self.cached_worst_ratio = self.cached_worst_ratio.max(ratio);
+            if libass_ms >= 0.5 && ratio > 2.0 {
+                self.cached_over_2x += 1;
+            }
+        }
     }
 
     fn add_timing(&mut self, time: i64, ms: f64, libass_ms: f64) {
@@ -790,6 +828,11 @@ impl Stats {
         self.max_ratio_frames += other.max_ratio_frames;
         self.over_40_ms += other.over_40_ms;
         self.slow_over_cap += other.slow_over_cap;
+        self.cached_frames += other.cached_frames;
+        self.cached_ms += other.cached_ms;
+        self.cached_libass_ms += other.cached_libass_ms;
+        self.cached_worst_ratio = self.cached_worst_ratio.max(other.cached_worst_ratio);
+        self.cached_over_2x += other.cached_over_2x;
         if other.worst_ratio_slow > self.worst_ratio_slow {
             self.worst_ratio_slow = other.worst_ratio_slow;
             self.worst_ratio_slow_time = other.worst_ratio_slow_time;

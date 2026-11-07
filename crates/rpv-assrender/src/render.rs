@@ -52,7 +52,9 @@ impl Image {
 /// All images of one rendered instant, in blend order.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
-    pub images: Vec<Image>,
+    /// Shared image list. A cached frame clones only this handle, like libass returning its
+    /// previous `ASS_Image` list when `detect_change` reports no change.
+    pub images: Arc<Vec<Image>>,
     /// `true` when the image list differs from the previous call (libass's `detect_change`).
     pub changed: bool,
 }
@@ -107,7 +109,7 @@ pub struct Renderer {
     run_cache: HashMap<RunKey, CachedRun>,
     run_cache_bytes: usize,
     clip_cache: HashMap<ClipKey, Option<Mask>>,
-    previous: Vec<Image>,
+    previous: Arc<Vec<Image>>,
 }
 
 impl Renderer {
@@ -120,7 +122,7 @@ impl Renderer {
             run_cache: HashMap::new(),
             run_cache_bytes: 0,
             clip_cache: HashMap::new(),
-            previous: Vec::new(),
+            previous: Arc::new(Vec::new()),
         }
     }
 
@@ -148,7 +150,7 @@ impl Renderer {
     fn render_frame(&mut self, time_ms: i64) -> Frame {
         if self.engine.layout_is_unchanged(time_ms) {
             return Frame {
-                images: self.previous.clone(),
+                images: Arc::clone(&self.previous),
                 changed: false,
             };
         }
@@ -182,6 +184,8 @@ impl Renderer {
                         .map(|glyph| GlyphKey::relative(glyph, first.x, first.y))
                         .collect(),
                     flags,
+                    phase_x: subpixel_phase(first.x),
+                    phase_y: subpixel_phase(first.y),
                 };
                 let masks = self.run_cache.get(&key).map(|cached| {
                     shift_run_masks(
@@ -345,9 +349,10 @@ impl Renderer {
         let changed = images.len() != self.previous.len()
             || images
                 .iter()
-                .zip(&self.previous)
+                .zip(self.previous.iter())
                 .any(|(new, old)| !new.same(old));
-        self.previous = images.clone();
+        let images = Arc::new(images);
+        self.previous = Arc::clone(&images);
         Frame { images, changed }
     }
 
@@ -426,6 +431,10 @@ struct CachedRun {
     origin_y: f64,
 }
 
+fn subpixel_phase(value: f64) -> u8 {
+    ((value * 64.0).round() as i64).rem_euclid(64) as u8
+}
+
 fn shift_run_masks(masks: &RunMasks, dx: f64, dy: f64) -> RunMasks {
     if dx == 0.0 && dy == 0.0 {
         return masks.clone();
@@ -443,6 +452,12 @@ fn shift_run_masks(masks: &RunMasks, dx: f64, dy: f64) -> RunMasks {
 struct RunKey {
     glyphs: Vec<GlyphKey>,
     flags: u8,
+    /// Subpixel phase of the run origin, in 1/64 px. Glyph keys are relative, but coverage
+    /// depends on where the outlines land inside the pixel grid. Keeping the phase in the key
+    /// means a cached bitmap is only ever reused at the same phase, and then the remaining
+    /// translation is a whole number of pixels: no subpixel resampling of cached content.
+    phase_x: u8,
+    phase_y: u8,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -606,7 +621,9 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
         outline: Mask::empty(),
     };
     let transformed = prepared.outline.transform(&prepared.transform.matrix());
-    let mut polylines = transformed.flatten(0.12);
+    // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
+    // tessellation. Finer points only added edges and made the exact area pass slower.
+    let mut polylines = transformed.flatten(0.25);
     if polylines.is_empty() {
         return empty;
     }
@@ -724,6 +741,10 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
 
     let has_border = first.border.0 > 0.0 || first.border.1 > 0.0;
     let blur_fill = !has_border || first.border_style == 3;
+    // Without a border libass sets the outline bitmap to the fill bitmap. Blurring and beveling
+    // are deterministic, so one pass produces both. Running the second pass over an identical
+    // copy was pure duplicate work on every borderless sign and dialogue line.
+    let shared_masks = !has_border && first.border_style != 3;
     let blur = first.blur.min(64.0);
     if blur > 0.0 {
         let radius_x = blur * scales.blur_x * BLUR_RADIUS_SCALE;
@@ -736,14 +757,22 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
         if blur_fill {
             fill = gaussian_blur(&fill, sigma_x, sigma_y);
         }
-        outline = gaussian_blur(&outline, sigma_x, sigma_y);
+        outline = if shared_masks {
+            fill.clone()
+        } else {
+            gaussian_blur(&outline, sigma_x, sigma_y)
+        };
     }
     let bevel = first.bevel.min(8);
     if bevel > 0 {
         if blur_fill {
             fill = be_blur(&fill, bevel);
         }
-        outline = be_blur(&outline, bevel);
+        outline = if shared_masks {
+            fill.clone()
+        } else {
+            be_blur(&outline, bevel)
+        };
     }
 
     let fill_in_border = flags & 1 != 0;
@@ -758,7 +787,10 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
             first.shadow.1 * scales.border_y,
         );
     }
-    if has_border && first.border_style != 3 && !fill_in_border && !fill_in_shadow {
+    // libass runs `ass_fix_outline` whenever neither bitmap already contains the fill. With a
+    // zero-width border the outline bitmap is the fill bitmap, so it still becomes half of it;
+    // skipping this left a dark halo exactly one fill wide behind borderless text.
+    if first.border_style != 3 && !fill_in_border && !fill_in_shadow {
         outline.subtract_half(&fill);
     }
     if first.border_style == 3 {
@@ -845,33 +877,69 @@ enum ClipFilter {
 
 impl ClipFilter {
     fn apply(&self, mask: &mut Mask, frame_w: u32, frame_h: u32) -> bool {
-        let Some(mut clipped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+        if mask.is_empty() {
             return false;
-        };
+        }
+        let inside_frame = mask.x >= 0
+            && mask.y >= 0
+            && mask.right() <= frame_w as i32
+            && mask.bottom() <= frame_h as i32;
+        // Most subtitle bitmaps are already inside the frame and carry no clip. Copying every
+        // one of them only to discover that was the common case dominated dynamic frames.
         match self {
-            ClipFilter::None => {}
+            ClipFilter::None => {
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
+            }
             ClipFilter::Rect(rect) => {
-                let Some(cropped) = clipped.crop(rect.x, rect.y, rect.right(), rect.bottom())
-                else {
+                if inside_frame
+                    && mask.x >= rect.x
+                    && mask.y >= rect.y
+                    && mask.right() <= rect.right()
+                    && mask.bottom() <= rect.bottom()
+                {
+                    return true;
+                }
+                let Some(cropped) = mask.crop(
+                    rect.x.max(0),
+                    rect.y.max(0),
+                    rect.right().min(frame_w as i32),
+                    rect.bottom().min(frame_h as i32),
+                ) else {
                     return false;
                 };
-                clipped = cropped;
+                *mask = cropped;
             }
             ClipFilter::InverseRect(rect) => {
-                zero_rect(&mut clipped, *rect);
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
+                zero_rect(mask, *rect);
             }
             ClipFilter::Vector {
                 mask: clip,
                 inverse,
             } => {
+                if !inside_frame {
+                    let Some(cropped) = mask.crop(0, 0, frame_w as i32, frame_h as i32) else {
+                        return false;
+                    };
+                    *mask = cropped;
+                }
                 if *inverse {
-                    clipped.apply_inverse_clip(clip);
+                    mask.apply_inverse_clip(clip);
                 } else {
-                    clipped.apply_clip(clip);
+                    mask.apply_clip(clip);
                 }
             }
         }
-        *mask = clipped;
         !mask.is_empty()
     }
 }
@@ -1056,17 +1124,17 @@ fn rasterize_clip(
         [0.0, 0.0, 1.0],
     ];
     let transformed = parsed.outline.transform(&matrix);
-    let mut polylines = transformed.flatten(0.15);
+    // Same 1/64 px spline tolerance as glyph outlines and libass.
+    let mut polylines = transformed.flatten(0.25);
     polylines.retain(|points| points.len() >= 3);
     if polylines.is_empty() {
         return None;
     }
     // Clamp the rasterizer to the frame; the drawing's own control box bounds the rest.
-    let mask = crate::raster::rasterize_within_precision(
+    let mask = crate::raster::rasterize_within(
         &polylines,
         0,
         Some((0, 0, frame_w as i32, frame_h as i32)),
-        4,
     );
     // libass clips the raster to the frame; crop here so the clip lookup below is cheap.
     mask.crop(0, 0, frame_w as i32, frame_h as i32)
@@ -1275,7 +1343,7 @@ mod tests {
         );
         let mut renderer = renderer(&script, 384, 288);
         let frame = renderer.render(1500);
-        for image in &frame.images {
+        for image in frame.images.iter() {
             assert!(image.x >= 20 && image.x + image.w as i32 <= 40, "{image:?}");
             assert!(image.y >= 20 && image.y + image.h as i32 <= 60, "{image:?}");
         }

@@ -206,6 +206,73 @@ pub struct LayoutEngine {
     blur_scale_y: f64,
     last_visible: Vec<usize>,
     last_layout: Option<LayoutFrame>,
+    time_index: TimeIndex,
+}
+
+/// Static interval index over event start/end times.
+///
+/// A frame only needs the events whose `[start, end)` contains the timestamp. Scanning the
+/// whole event list on every cached frame is what made the fast path slower than libass's
+/// `detect_change`; the segment tree below visits only matching events plus the path to them.
+struct TimeIndex {
+    /// Event indices ordered by start time.
+    order: Vec<usize>,
+    starts: Vec<i64>,
+    /// Max `end_ms` in each node of a segment tree over `order`.
+    end_max: Vec<i64>,
+    leaves: usize,
+}
+
+impl TimeIndex {
+    fn new(events: &[EventData]) -> Self {
+        let mut order: Vec<usize> = (0..events.len()).collect();
+        order.sort_by_key(|&index| (events[index].start_ms, index));
+        let starts: Vec<i64> = order.iter().map(|&index| events[index].start_ms).collect();
+        let leaves = order.len().next_power_of_two().max(1);
+        let mut end_max = vec![i64::MIN; 2 * leaves];
+        for (slot, &index) in order.iter().enumerate() {
+            end_max[leaves + slot] = events[index].end_ms;
+        }
+        for node in (1..leaves).rev() {
+            end_max[node] = end_max[2 * node].max(end_max[2 * node + 1]);
+        }
+        TimeIndex {
+            order,
+            starts,
+            end_max,
+            leaves,
+        }
+    }
+
+    /// Appends the dialogue indices visible at `time_ms`, at most `cap`, in index order.
+    fn visible(&self, events: &[EventData], time_ms: i64, cap: usize, out: &mut Vec<usize>) {
+        out.clear();
+        let hi = self.starts.partition_point(|&start| start <= time_ms);
+        if hi == 0 {
+            return;
+        }
+        let mut stack = vec![(1usize, 0usize, self.leaves)];
+        while let Some((node, left, right)) = stack.pop() {
+            if left >= hi || self.end_max[node] <= time_ms {
+                continue;
+            }
+            if right - left == 1 {
+                let index = self.order[left];
+                // Recheck: a padded leaf uses `i64::MIN`, but real leaves can end early.
+                if events[index].end_ms > time_ms {
+                    out.push(index);
+                }
+                if out.len() >= cap {
+                    break;
+                }
+                continue;
+            }
+            let middle = (left + right) / 2;
+            stack.push((2 * node + 1, middle, right));
+            stack.push((2 * node, left, middle));
+        }
+        out.sort_unstable();
+    }
 }
 
 fn dynamic_event(spans: &[Span]) -> bool {
@@ -434,7 +501,7 @@ impl LayoutEngine {
             .iter()
             .map(|style| Arc::new(StyleData::from_ass(style, script.format)))
             .collect();
-        let events = script
+        let events: Vec<EventData> = script
             .events
             .iter()
             .enumerate()
@@ -456,6 +523,7 @@ impl LayoutEngine {
                 dynamic: dynamic_event(&event.spans),
             })
             .collect();
+        let time_index = TimeIndex::new(&events);
         let mut engine = Self {
             fonts: FontManager::new(fonts),
             styles,
@@ -475,6 +543,7 @@ impl LayoutEngine {
             blur_scale_y: 1.0,
             last_visible: Vec::new(),
             last_layout: None,
+            time_index,
         };
         engine.set_frame_size(play_res.0, play_res.1, play_res.0, play_res.1);
         engine
@@ -535,12 +604,10 @@ impl LayoutEngine {
     /// Indices of dialogues visible at `time_ms`, bounded so a crafted script cannot force
     /// unbounded work.
     fn visible_indices(&self, time_ms: i64) -> Vec<usize> {
-        (0..self.events.len())
-            .filter(|&index| {
-                self.events[index].start_ms <= time_ms && time_ms < self.events[index].end_ms
-            })
-            .take(512)
-            .collect()
+        let mut visible = Vec::new();
+        self.time_index
+            .visible(&self.events, time_ms, 512, &mut visible);
+        visible
     }
 
     /// Whether the next [`LayoutEngine::layout`] call would return exactly the previous frame.
@@ -682,10 +749,16 @@ impl LayoutEngine {
                 .iter()
                 .map(|&index| shape.char_widths.get(&index).copied().unwrap_or(0.0))
                 .collect();
+            let ink: Vec<(f64, f64)> = explicit_line
+                .content
+                .iter()
+                .map(|&index| shape.char_ink.get(&index).copied().unwrap_or((0.0, 0.0)))
+                .collect();
             let mut wraps = wrap_line(
                 &chars,
                 &explicit_line.content,
                 &widths,
+                &ink,
                 max_text_width,
                 wrap_style,
             );
@@ -1209,6 +1282,8 @@ struct LineShape {
     runs: Vec<ShapedRun>,
     /// Per-character advance including `\fsp`, keyed by the event's character index.
     char_widths: HashMap<usize, f64>,
+    /// Per-character ink extent, relative to the character's pen, keyed by character index.
+    char_ink: HashMap<usize, (f64, f64)>,
 }
 
 struct ShapedRun {
@@ -1288,6 +1363,12 @@ fn shape_line(
     let levels = bidi_levels(chars, indexes, base_rtl);
     let mut runs: Vec<ShapedRun> = Vec::new();
     let mut char_widths: HashMap<usize, f64> = HashMap::new();
+    // libass wraps with the glyph ink box (`bbox.x_min/x_max + pos.x`), not the pen advance.
+    // Offsets here are relative to the character's first pen position, so the wrap stage can
+    // add them to the running pen it already computes from `char_widths`.
+    let mut char_ink: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut char_first_pen: HashMap<usize, f64> = HashMap::new();
+    let mut pen = 0.0f64;
     let mut i = 0;
     while i < indexes.len() {
         let start = i;
@@ -1323,6 +1404,19 @@ fn shape_line(
                 / 64.0;
             let char_index = run_chars[0];
             *char_widths.entry(char_index).or_insert(0.0) += advance;
+            let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
+            let scale = style.scale_x * unit * screen_scale_x;
+            let ink_left = drawing.bbox.0 * scale;
+            let ink_right = drawing.bbox.2 * scale;
+            let relative = pen - first_pen;
+            let (left, right) = (
+                relative + ink_left.min(ink_right),
+                relative + ink_left.max(ink_right),
+            );
+            let entry = char_ink.entry(char_index).or_insert((left, right));
+            entry.0 = entry.0.min(left);
+            entry.1 = entry.1.max(right);
+            pen += advance;
             glyphs.push(RunGlyph {
                 char_index,
                 glyph_id: 0,
@@ -1369,6 +1463,20 @@ fn shape_line(
                 + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             let offset_x = (glyph.offset_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
+            let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
+            let (mut ink_left, mut ink_right) = (0.0, 0.0);
+            if let Some(bounds) = fonts.bounds(&face, glyph.glyph_id, size) {
+                let a = offset_x + bounds.x_min * style.scale_x;
+                let b = offset_x + bounds.x_max * style.scale_x;
+                ink_left = a.min(b);
+                ink_right = a.max(b);
+            }
+            let relative = pen - first_pen;
+            let (left, right) = (relative + ink_left, relative + ink_right);
+            let entry = char_ink.entry(char_index).or_insert((left, right));
+            entry.0 = entry.0.min(left);
+            entry.1 = entry.1.max(right);
+            pen += advance;
             glyphs.push(RunGlyph {
                 char_index,
                 glyph_id: glyph.glyph_id,
@@ -1388,7 +1496,11 @@ fn shape_line(
             glyphs,
         });
     }
-    LineShape { runs, char_widths }
+    LineShape {
+        runs,
+        char_widths,
+        char_ink,
+    }
 }
 
 /// Wraps one explicit line into `(start, end)` positions of `indexes`.
@@ -1396,6 +1508,7 @@ fn wrap_line(
     chars: &[StyledChar],
     indexes: &[usize],
     widths: &[f64],
+    ink: &[(f64, f64)],
     max_width: f64,
     wrap_style: u8,
 ) -> Vec<(usize, usize)> {
@@ -1405,26 +1518,36 @@ fn wrap_line(
     if wrap_style == 2 {
         return vec![(0, indexes.len())];
     }
+    // Absolute pen positions; `ink[i]` is the glyph box relative to that pen, like libass's
+    // `bbox.x_min/x_max + pos.x`.
+    let mut pens = vec![0.0f64; indexes.len() + 1];
+    for i in 0..indexes.len() {
+        pens[i + 1] = pens[i] + widths[i];
+    }
+    let left = |i: usize| pens[i] + ink[i].0;
+    let right = |i: usize| pens[i] + ink[i].1;
+
     let mut breaks = vec![false; indexes.len()];
     let mut last_breakable: Option<usize> = None;
-    let mut line_width = 0.0f64;
+    let mut line_start = 0usize;
     for i in 0..indexes.len() {
-        line_width += widths[i];
         let breakable = chars[indexes[i]].ch == ' ';
-        let at =
-            if line_width >= max_width && !breakable && wrap_style != 2 && last_breakable.is_some()
-            {
-                last_breakable
-            } else {
-                None
-            };
+        let at = if right(i) - left(line_start) >= max_width
+            && !breakable
+            && wrap_style != 2
+            && last_breakable.is_some()
+        {
+            last_breakable
+        } else {
+            None
+        };
         if breakable {
             last_breakable = Some(i);
         }
         if let Some(at) = at {
             breaks[at + 1] = true;
             last_breakable = None;
-            line_width = widths[at + 1..=i].iter().sum();
+            line_start = at + 1;
         }
     }
     let mut lines = Vec::new();
@@ -1439,27 +1562,9 @@ fn wrap_line(
         lines.push((start, indexes.len()));
     }
     if wrap_style != 1 {
-        rebalance_lines(&mut lines, chars, indexes, widths);
+        rebalance_lines(&mut lines, chars, indexes, ink, &pens);
     }
     lines
-}
-
-fn trimmed_width(
-    chars: &[StyledChar],
-    indexes: &[usize],
-    widths: &[f64],
-    start: usize,
-    end: usize,
-) -> f64 {
-    let mut start = start;
-    let mut end = end;
-    while start < end && chars[indexes[start]].ch == ' ' {
-        start += 1;
-    }
-    while end > start && chars[indexes[end - 1]].ch == ' ' {
-        end -= 1;
-    }
-    widths[start..end].iter().sum()
 }
 
 /// Port of libass's `wrap_lines_rebalance`: move the last word of a line down while that makes
@@ -1468,8 +1573,11 @@ fn rebalance_lines(
     lines: &mut [(usize, usize)],
     chars: &[StyledChar],
     indexes: &[usize],
-    widths: &[f64],
+    ink: &[(f64, f64)],
+    pens: &[f64],
 ) {
+    let left = |i: usize| pens[i] + ink[i].0;
+    let right = |i: usize| pens[i] + ink[i].1;
     let mut changed = true;
     while changed {
         changed = false;
@@ -1482,6 +1590,7 @@ fn rebalance_lines(
             while content_end > start1 && chars[indexes[content_end - 1]].ch == ' ' {
                 content_end -= 1;
             }
+            let e1_old = content_end.saturating_sub(1).max(start1);
             let Some(at) = (start1..content_end)
                 .rev()
                 .find(|&i| chars[indexes[i]].ch == ' ')
@@ -1492,11 +1601,21 @@ fn rebalance_lines(
             if word >= content_end {
                 continue;
             }
-            let l1 = trimmed_width(chars, indexes, widths, start1, end1);
-            let l2 = trimmed_width(chars, indexes, widths, start2, end2);
-            let l1_new = trimmed_width(chars, indexes, widths, start1, at);
-            let l2_new = widths[word..content_end].iter().sum::<f64>()
-                + trimmed_width(chars, indexes, widths, start2, end2);
+            // libass trims spaces before the break (`e1`), so the new first-line extent ends at
+            // the last non-space glyph.
+            let mut e1 = at.saturating_sub(1).max(start1);
+            while e1 > start1 && chars[indexes[e1]].ch == ' ' {
+                e1 -= 1;
+            }
+            let mut content_end2 = end2;
+            while content_end2 > start2 && chars[indexes[content_end2 - 1]].ch == ' ' {
+                content_end2 -= 1;
+            }
+            let e2 = content_end2.saturating_sub(1).max(start2);
+            let l1 = right(e1_old) - left(start1);
+            let l2 = right(e2) - left(start2);
+            let l1_new = right(e1) - left(start1);
+            let l2_new = right(e2) - left(word);
             let diff = |a: f64, b: f64| (a - b).abs();
             if diff(l1_new, l2_new) < diff(l1, l2) {
                 lines[i] = (start1, at);
@@ -2358,5 +2477,28 @@ mod tests {
             .collect::<Vec<_>>();
         let levels = bidi_levels(&latin, &[0, 1, 2], false);
         assert!(levels.iter().all(|level| *level == 0), "{levels:?}");
+    }
+
+    #[test]
+    fn time_index_matches_the_linear_scan() {
+        let script = format!(
+            "{HEADER}\
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,a
+Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,b
+Dialogue: 0,0:00:03.00,0:00:03.50,Default,,0,0,0,,c
+Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,d
+Dialogue: 0,0:00:09.00,0:00:09.00,Default,,0,0,0,,never
+"
+        );
+        let engine = renderer(&script, 0);
+        for time in (-200..=10_000).step_by(37) {
+            let want: Vec<usize> = (0..engine.events.len())
+                .filter(|&index| {
+                    engine.events[index].start_ms <= time && time < engine.events[index].end_ms
+                })
+                .take(512)
+                .collect();
+            assert_eq!(engine.visible_indices(time), want, "at {time} ms");
+        }
     }
 }
