@@ -119,6 +119,109 @@ impl Huffman {
     }
 }
 
+/// Canonical Huffman decoder for codebooks given as `(value, length)` pairs.
+/// SBR and PS tables list the values directly, including negative deltas.
+pub struct Canonical {
+    nodes: Vec<[i32; 2]>,
+    values: Vec<i32>,
+    fast: Vec<(i32, u8)>,
+}
+
+impl Canonical {
+    pub fn from_pairs(pairs: &[(i16, u8)], offset: i16) -> Result<Self> {
+        let max_len = pairs
+            .iter()
+            .map(|&(_, len)| len as usize)
+            .max()
+            .unwrap_or(0);
+        if max_len == 0 || max_len > 24 {
+            return Err(Error::Invalid("aac: bad canonical code length".into()));
+        }
+        // The PS/SBR tables list their `(value, length)` pairs in the code
+        // order of the specification, so codes are assigned sequentially with
+        // a 32-bit fixed-point cursor (the same rule FFmpeg's
+        // `ff_vlc_init_from_lengths` uses), not by grouping lengths first.
+        let mut nodes: Vec<[i32; 2]> = vec![[0; 2]];
+        let mut values: Vec<i32> = Vec::new();
+        let mut fast = vec![(0i32, 0u8); 512];
+        let mut cursor = 0u64;
+        for &(value, len) in pairs {
+            let len = len as usize;
+            if len == 0 {
+                return Err(Error::Invalid("aac: bad canonical code length".into()));
+            }
+            let shift = 32 - len;
+            if cursor & ((1u64 << shift) - 1) != 0 {
+                return Err(Error::Invalid("aac: canonical code overflow".into()));
+            }
+            let code = (cursor >> shift) as u32;
+            cursor += 1u64 << shift;
+            if cursor > u32::MAX as u64 + 1 {
+                return Err(Error::Invalid("aac: overdetermined canonical tree".into()));
+            }
+            let mut node = 0usize;
+            for shift in (0..len).rev() {
+                let bit = ((code >> shift) & 1) as usize;
+                if shift == 0 {
+                    if nodes[node][bit] != 0 {
+                        return Err(Error::Invalid("aac: duplicate canonical code".into()));
+                    }
+                    nodes[node][bit] = -(values.len() as i32) - 1;
+                    values.push(value as i32 + offset as i32);
+                } else {
+                    if nodes[node][bit] <= 0 {
+                        if nodes[node][bit] < 0 {
+                            return Err(Error::Invalid("aac: canonical prefix clash".into()));
+                        }
+                        nodes.push([0; 2]);
+                        let next_node = nodes.len() as i32;
+                        nodes[node][bit] = next_node;
+                    }
+                    node = nodes[node][bit] as usize - 1;
+                }
+            }
+            if len <= 9 {
+                let shift = 9 - len;
+                let start = ((code as usize) & ((1 << len) - 1)) << shift;
+                let count = 1usize << shift;
+                for entry in &mut fast[start..start + count] {
+                    if entry.1 == 0 || (len as u8) < entry.1 {
+                        *entry = (value as i32 + offset as i32, len as u8);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            nodes,
+            values,
+            fast,
+        })
+    }
+
+    #[inline]
+    pub fn decode(&self, bits: &mut Bits) -> Result<i32> {
+        if let Some(prefix) = bits.peek9() {
+            let entry = self.fast[prefix as usize];
+            if entry.1 != 0 {
+                bits.skip(entry.1 as usize)?;
+                return Ok(entry.0);
+            }
+        }
+        let mut node = 0usize;
+        loop {
+            let bit = usize::from(bits.bit()?);
+            let child = self.nodes[node][bit];
+            if child < 0 {
+                return Ok(self.values[(-child - 1) as usize]);
+            }
+            if child == 0 {
+                return Err(Error::Invalid("aac: invalid canonical code".into()));
+            }
+            node = child as usize - 1;
+        }
+    }
+}
+
 pub struct Tree<'a> {
     nodes: &'a [[i32; 2]],
     fast: &'a [[u16; 2]],

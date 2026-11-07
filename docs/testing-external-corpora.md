@@ -15,9 +15,15 @@ com `"${RPV_FFMPEG:-ffmpeg}" -version` e `"${RPV_FFPROBE:-ffprobe}" -version`.
 | --- | --- |
 | FATE AAC, ADTS e fixtures AAC (`rpv-aac --test oracle`) | `/usr/bin/ffmpeg` 8.1.3 e `/home/linuxbrew/.linuxbrew/bin/ffmpeg` 9.0.2, ambos verdes |
 | Priming AAC (`rpv-aac --test trim`) | 8.1.3: dois verdes. 9.0.2: iTunSMPB verde; edit-list difere no recorte final, ainda ignorado pelo MP4 nativo. Ver plano fase3/tarefa111. |
+| HE-AAC (`he_aac_matches_ffmpeg`) | 22+221: FFmpeg8.1.3 e9.0.2 verdes em repetição local; cinco vetores, pico máximo1,1735e-5. Cinco referênciasISO.s16 com pior1,5LSB. |
 | Demais oráculos de linha de comando (`ffmpeg`/`ffprobe`) | `/usr/bin/ffmpeg` e `/usr/bin/ffprobe` 8.1.3, o `PATH` do fecho |
 | Oráculos C `pgs-oracle`, `vobsub-oracle` e `dvbsub-oracle` | libavformat/libavcodec/libavutil 8.1.3 instalados |
 | Layout e raster ASS contra libass | libass do sistema, a mesma dos testes `layout_libass`/`raster_libass` |
+
+Os vetores HE-AAC (`al_sbr_cm_48_2`, `al_sbr_cm_48_5.1`,
+`al_sbr_sr_48_2_fsaac48`, `al_sbr_ps_04_new`, `al_sbr_ps_06_new`) usam o mesmo
+oráculo `-f f32le`; cada um tem limites de pico/RMS próprios no teste
+`he_aac_matches_ffmpeg`, medidos e justificados no comentário do teste.
 
 O vetor `al22_chCfg0PCE_44.mp4` tem um `height_extension_element` no comentário
 do PCE. A FFmpeg 9 lê o layout como `5.1.2(back)` (par frontal de altura) e é a
@@ -53,7 +59,7 @@ reproduz a diferença conhecida no recorte final de edit-list; não está verde.
 | rpv-vorbis | Ogg/MKV versionados e mutação | Corpus FATE e álbuns reais |
 | rpv-mp3 | Fixture `tests/data/sine.mp3` contra FFmpeg e mutação curta | FATE, arquivos reais, mutação longa |
 | rpv-opus | Fixtures e vetores versionados em `tests/data`; timeline, canais, mutações | Métricas espectrais pesadas já ignoradas, referências completas e arquivos reais |
-| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC rejeitado, ADTS); episódios reais |
+| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC v1/v2 e ADTS); episódios reais |
 | rpv-ac3 | Sintéticos/header e pacote vazio | FATE AC-3/E-AC-3, quatro testes de containers e arquivos reais |
 | rpv-pcm | Layouts sintéticos, raw gerado de seno e containers gerados pelo teste | Mutação longa também pode usar corpus raw local |
 | rpv-alac | Fixtures versionadas 20/32 bits, oráculo multicanal gerado pelo teste e mutação curta | Mutação longa também inclui corpus 16/24 bits gerado |
@@ -62,7 +68,12 @@ reproduz a diferença conhecida no recorte final de edit-list; não está verde.
 | rpv-ps | MPEG-PS/VOB gerados automaticamente; mutação em `tests/data/tiny.vob` | FATE e VobSub, campanha longa |
 | rpv-probe | Headers sintéticos de MPEG vídeo/áudio, ADTS e corte | Exercitado pelos oráculos de `rpv-ts`/`rpv-ps` e pelo `rpv-pktcmp` |
 
-As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com dados locais. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
+As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As
+campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com
+dados locais. A campanha normal `mutation_fuzz` do `rpv-aac` usa só AAC-LC
+versionado. A campanha HE-AAC `he_aac_mutation_fuzz` é separada e ignorada por
+padrão; quando invocada, exige `target/fate/aac/al_sbr_ps_06_new.mp4` (SBR+PS),
+sem sucesso silencioso se faltar o vetor. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
 
 ## Fixtures novas versionadas
 
@@ -110,9 +121,9 @@ quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test layout_libass real_
 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass real_episodes_match_libass -- --ignored --nocapture
 ```
 
-Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC usa `mutation_fuzz` sem `--ignored`; ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
+Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC normal usa `mutation_fuzz` sem `--ignored`; HE-AAC usa campanha separada `he_aac_mutation_fuzz -- --ignored --nocapture` (mesmo `RPV_FUZZ_SECS`, semente `0x5250564141433032`, arquivo `target/fate/aac/al_sbr_ps_06_new.mp4` obrigatório); ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
 
-Nos oráculos AAC, use `PATH=/usr/bin:$PATH`: a referência aprovada é `/usr/bin/ffmpeg` 8.1.3; a FFmpeg 9.0.2 do linuxbrew muda a ordem de canais do vetor al22/PCE. A correção independente da ordem está na tarefa111 do dsh. Isso não é uma falha do transformador DSP.
+Os oráculos AAC aceitam `RPV_FFMPEG`/`RPV_FFPROBE` e passaram com FFmpeg 8.1.3 e 9.0.2. A tarefa111 já está integrada: o vetor al22/PCE é comparado na ordem correspondente à versão do oráculo. Para priming, continua a diferença de recorte final da edit-list na FFmpeg9, registrada na tabela acima.
 
 Provas de desempenho e priming do áudio (tarefa 19), sempre release e um núcleo. Os testes de desempenho leem os pacotes para a memória antes de cronometrar; os de trim geram os MP4 sob `target/19-audio/` e precisam de FFmpeg/ffprobe.
 

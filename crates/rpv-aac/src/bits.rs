@@ -6,21 +6,41 @@ use rpv_core::{Error, Result};
 pub struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Exclusive bit limit, used to bound extension payloads.
+    limit: usize,
 }
 
 impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            limit: data.len() * 8,
+        }
+    }
+
+    /// A reader over the next `n` bits of this reader, without consuming them.
+    pub fn sub(&self, n: usize) -> Self {
+        let limit = self.pos.saturating_add(n).min(self.limit);
+        Self {
+            data: self.data,
+            pos: self.pos,
+            limit,
+        }
+    }
+
+    pub fn bit_pos(&self) -> usize {
+        self.pos
     }
 
     pub fn bits_left(&self) -> isize {
-        (self.data.len() * 8) as isize - self.pos as isize
+        self.limit as isize - self.pos as isize
     }
 
     #[inline]
     pub fn read(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);
-        if self.pos + n as usize > self.data.len() * 8 {
+        if self.pos + n as usize > self.limit {
             return Err(Error::Invalid("aac: bitstream overread".into()));
         }
         let mut value = 0u32;
@@ -47,7 +67,7 @@ impl<'a> Bits<'a> {
 
     #[inline]
     pub fn bit(&mut self) -> Result<bool> {
-        if self.pos >= self.data.len() * 8 {
+        if self.pos >= self.limit {
             return Err(Error::Invalid("aac: bitstream overread".into()));
         }
         let byte = self.data[self.pos >> 3];
@@ -61,7 +81,7 @@ impl<'a> Bits<'a> {
     pub fn peek9(&self) -> Option<u32> {
         let shift = self.pos & 7;
         let count = (shift + 9).div_ceil(8);
-        if self.pos + 9 > self.data.len() * 8 {
+        if self.pos + 9 > self.limit {
             return None;
         }
         let byte = self.pos >> 3;
@@ -72,6 +92,7 @@ impl<'a> Bits<'a> {
         Some((value >> (count * 8 - shift - 9)) & 0x1ff)
     }
 
+    /// Byte slice starting at the current bit position (diagnostics only).
     pub fn skip(&mut self, n: usize) -> Result<()> {
         if self.bits_left() < n as isize {
             return Err(Error::Invalid("aac: bitstream overread".into()));

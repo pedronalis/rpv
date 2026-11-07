@@ -169,6 +169,8 @@ pub struct Element {
     pub ms_mask: Vec<bool>,
     pub max_sfb_ste: usize,
     pub coupling: Option<Coupling>,
+    /// SBR (and, for a mono SCE, PS) state when HE-AAC is signalled.
+    pub sbr: Option<crate::sbr::Sbr>,
 }
 
 impl Element {
@@ -181,15 +183,12 @@ impl Element {
             ms_mask: Vec::new(),
             max_sfb_ste: 0,
             coupling: None,
+            sbr: None,
         }
     }
 
     pub fn channel(&mut self, index: usize) -> &mut Channel {
         &mut self.channels[index]
-    }
-
-    pub fn channel_ref(&self, index: usize) -> &Channel {
-        &self.channels[index]
     }
 }
 
@@ -1104,35 +1103,4 @@ pub fn skip_dse(bits: &mut Bits) -> Result<()> {
         return Err(Error::Invalid("aac: data stream element overread".into()));
     }
     bits.skip(count * 8)
-}
-
-/// Skip a fill element, rejecting SBR/PS extension payloads. Returns `true`
-/// when the payload carries the libfaac encoder signature, which signals a
-/// 1024-sample encoder delay exactly like FFmpeg's decoder does.
-pub fn skip_fill(bits: &mut Bits, count: usize) -> Result<bool> {
-    if count == 0 {
-        return Ok(false);
-    }
-    let total = count * 8 - 4;
-    let extension = bits.read(4)?;
-    if extension == 13 || extension == 14 {
-        return Err(Error::Unsupported(
-            "aac: SBR extension payload (HE-AAC) is not supported".into(),
-        ));
-    }
-    let mut libfaac = false;
-    if extension == 0 && total >= 13 + 7 * 8 {
-        bits.skip(13)?;
-        let bytes = ((total - 13) / 8).min(255);
-        let mut signature = Vec::with_capacity(bytes);
-        for _ in 0..bytes {
-            signature.push(bits.read(8)? as u8);
-        }
-        libfaac = signature.windows(7).any(|window| window == b"libfaac");
-
-        bits.skip(total - 13 - bytes * 8)?;
-    } else {
-        bits.skip(total)?;
-    }
-    Ok(libfaac)
 }

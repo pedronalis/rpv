@@ -167,10 +167,59 @@ fn run(seconds: u64) {
 }
 
 #[test]
-fn mutation_fuzz() {
-    let seconds = std::env::var("RPV_FUZZ_SECS")
+#[ignore = "external HE-AAC corpus; see docs/testing-external-corpora.md"]
+fn he_aac_mutation_fuzz() {
+    let seconds = fuzz_seconds();
+    assert!(seconds > 0, "HE-AAC fuzz duration must be positive");
+    let he_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fate/aac/al_sbr_ps_06_new.mp4");
+    let mut demux = Mp4Demuxer::open(&he_path).expect("external HE-AAC fixture");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio && s.codec == Codec::Aac)
+        .expect("HE-AAC stream")
+        .clone();
+    let mut blocks = Vec::new();
+    while let Some(packet) = demux.read_packet().expect("HE-AAC packet") {
+        if packet.stream == stream.index {
+            blocks.push(packet.data);
+        }
+    }
+    assert!(!blocks.is_empty(), "HE-AAC corpus has no packets");
+    let mut decoder = Decoder::new(&stream).expect("HE-AAC decoder");
+    let seed = 0x5250_5641_4143_3032u64;
+    let mut rng = Rng(seed);
+    // Start this campaign's clock after setup; the normal LC campaign must not
+    // consume its entire budget before SBR/PS get their first mutation.
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut iterations = 0;
+    while Instant::now() < deadline {
+        let base = &blocks[rng.below(blocks.len())];
+        let packet = Packet {
+            stream: 0,
+            pts: Some(0),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: mutate(&mut rng, base),
+        };
+        let _ = decoder.send(&packet);
+        while let Ok(Some(_)) = decoder.receive() {}
+        iterations += 1;
+    }
+    assert!(iterations > 0, "HE-AAC campaign did not execute");
+    eprintln!("he-aac fuzz: seed {seed:#x}, {iterations} iterations in {seconds}s");
+}
+fn fuzz_seconds() -> u64 {
+    std::env::var("RPV_FUZZ_SECS")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(3);
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+}
+
+#[test]
+fn mutation_fuzz() {
+    let seconds = fuzz_seconds();
     run(seconds);
 }
