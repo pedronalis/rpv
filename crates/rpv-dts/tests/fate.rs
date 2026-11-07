@@ -146,11 +146,13 @@ fn decode_demuxed(
 }
 
 fn compare(ours: &[f32], reference: &[f32], channels: usize) -> (f32, f32, usize) {
-    let n = ours.len().min(reference.len());
+    assert_eq!(ours.len(), reference.len(), "DTS oracle sample count");
+    let n = ours.len();
     assert!(n > channels * 256, "too few samples compared");
     let mut peak = 0.0f32;
     let mut sum = 0.0f64;
     for (a, b) in ours[..n].iter().zip(&reference[..n]) {
+        assert!(a.is_finite() && b.is_finite(), "non-finite DTS sample");
         let d = a - b;
         peak = peak.max(d.abs());
         sum += (d * d) as f64;
@@ -160,28 +162,24 @@ fn compare(ours: &[f32], reference: &[f32], channels: usize) -> (f32, f32, usize
 
 fn check_raw(name: &str, expected_channels: usize, tolerance: f32) {
     let path = workspace().join("target/fate/dts").join(name);
-    let Some((ours, channels, frames)) = decode_raw(&path) else {
-        eprintln!("skipping {name}: sample not present");
-        return;
-    };
+    let (ours, channels, frames) = decode_raw(&path).expect("prepare target/fate/dts corpus first");
     assert!(frames > 0);
     assert_eq!(channels, expected_channels, "{name}: channels");
-    let Some(reference) = oracle(&path, &[], &[], &format!("{name}.f32")) else {
-        eprintln!("skipping {name}: oracle unavailable");
-        return;
-    };
+    let reference = oracle(&path, &[], &[], &format!("{name}.f32")).expect("DTS FFmpeg oracle");
     let (peak, rms, n) = compare(&ours, &reference, channels);
     eprintln!("{name}: {frames} frames, {n} samples, peak {peak:.2e}, rms {rms:.2e}");
     assert!(peak <= tolerance, "{name}: peak error {peak} > {tolerance}");
 }
 
 #[test]
+#[ignore = "external DTS corpus; see docs/testing-external-corpora.md"]
 fn fate_dts_es_core() {
     // DTS-ES 6.1: the core is 5.1; XCh lives behind the core and is skipped.
     check_raw("dts_es.dts", 6, 1e-6);
 }
 
 #[test]
+#[ignore = "external DTS corpus; see docs/testing-external-corpora.md"]
 fn fate_dts_x_core() {
     // DTS:X 7.1: the 5.1 core is decoded; the DTS-HD/DTS:X extensions are
     // skipped.
@@ -189,18 +187,17 @@ fn fate_dts_x_core() {
 }
 
 #[test]
+#[ignore = "external DTS corpus; see docs/testing-external-corpora.md"]
 fn fate_dts_hd_core() {
     // DTS-HD MA 7.1: decode the 5.1 core and ignore XLL.
     check_raw("master_audio_7.1_24bit.dts", 6, 1e-6);
 }
 
 #[test]
+#[ignore = "external DTS corpus; see docs/testing-external-corpora.md"]
 fn fate_dts_in_transport_stream() {
     let path = workspace().join("target/fate/dts/dts.ts");
-    if !path.exists() {
-        eprintln!("skipping dts.ts: sample not present");
-        return;
-    }
+    assert!(path.exists(), "prepare target/fate/dts/dts.ts first");
     let Some((ours, channels, frames)) = decode_demuxed(&path, 0, None) else {
         panic!("decode dts.ts");
     };
@@ -213,27 +210,42 @@ fn fate_dts_in_transport_stream() {
 }
 
 #[test]
+#[ignore = "external DTS corpus; see docs/testing-external-corpora.md"]
 fn real_remux_60s() {
     let path = PathBuf::from(
         "/media/SSD/Filmes/Shaun.of.the.Dead.2004.1080p.BluRay.DTS.x264-Dual-ByJames.mkv",
     );
-    if !path.exists() {
-        eprintln!("skipping real remux: file not present");
-        return;
-    }
+    assert!(path.exists(), "real DTS-HD remux required");
     // Track 3 is the DTS-HD MA 5.1 stream.
     let limit = 60 * 48000;
     let (ours, channels, frames) = decode_demuxed(&path, 3, Some(limit)).expect("decode remux");
     assert_eq!(channels, 6);
     assert!(frames > 0);
+    // Timestamp quantization makes -t 60 clip 32 samples/channel from the last frame.
+    // Compare the same complete access units; compare() requires an exact sample count.
     let reference = oracle(
         &path,
-        &["-t", "60"],
-        &["-map", "0:a:2"],
-        "shaun-dts-hd-60s.f32",
+        &[],
+        &["-map", "0:a:2", "-frames:a", "5625"],
+        "shaun-dts-hd-5625frames.f32",
     )
     .expect("oracle remux");
     let (peak, rms, n) = compare(&ours, &reference, channels);
     eprintln!("remux 60s: {frames} frames, {n} samples, peak {peak:.2e}, rms {rms:.2e}");
     assert!(peak <= 1e-6);
+}
+
+#[test]
+fn oracle_rejects_a_short_matching_prefix() {
+    assert!(std::panic::catch_unwind(|| compare(&[0.0; 512], &[0.0; 8192], 1)).is_err());
+}
+
+#[test]
+fn oracle_rejects_non_finite_samples_on_either_side() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut invalid = vec![0.0; 1024];
+        invalid[0] = value;
+        assert!(std::panic::catch_unwind(|| compare(&invalid, &[0.0; 1024], 1)).is_err());
+        assert!(std::panic::catch_unwind(|| compare(&[0.0; 1024], &invalid, 1)).is_err());
+    }
 }

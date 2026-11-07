@@ -2,11 +2,6 @@
 
 use rpv_core::{AudioDecoder, Codec, Packet, Rational, StreamInfo, StreamKind};
 use rpv_dts::{Decoder, normalize};
-use std::path::PathBuf;
-
-fn workspace() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
 
 fn stream() -> StreamInfo {
     StreamInfo {
@@ -27,7 +22,7 @@ fn stream() -> StreamInfo {
 }
 
 fn frames(count: usize) -> Option<Vec<u8>> {
-    let data = std::fs::read(workspace().join("target/fate/dts/dts_es.dts")).ok()?;
+    let data = include_bytes!("data/surround.dts");
     let mut out = Vec::new();
     let mut pos = 0;
     for _ in 0..count {
@@ -60,10 +55,7 @@ fn decode(data: &[u8]) -> Vec<rpv_core::AudioFrame> {
 
 #[test]
 fn header_fields_and_declared_downmix() {
-    let Some(data) = frames(1) else {
-        eprintln!("skipping: FATE sample not present");
-        return;
-    };
+    let data = frames(1).expect("generated DTS fixture");
     let header = rpv_dts::parse_header(&data).unwrap();
     assert_eq!(header.audio_mode, 9);
     assert_eq!(header.sample_rate, 48000);
@@ -76,10 +68,7 @@ fn header_fields_and_declared_downmix() {
 
 #[test]
 fn concatenated_frames_advance_pts() {
-    let Some(data) = frames(3) else {
-        eprintln!("skipping: FATE sample not present");
-        return;
-    };
+    let data = frames(3).expect("generated DTS fixture");
     let decoded = decode(&data);
     assert_eq!(decoded.len(), 3);
     for (i, frame) in decoded.iter().enumerate() {
@@ -92,10 +81,7 @@ fn concatenated_frames_advance_pts() {
 
 #[test]
 fn little_endian_core_decodes_identically() {
-    let Some(data) = frames(2) else {
-        eprintln!("skipping: FATE sample not present");
-        return;
-    };
+    let data = frames(2).expect("generated DTS fixture");
     let mut swapped = data.clone();
     let (words, _) = swapped.as_chunks_mut::<2>();
     for word in words {

@@ -147,3 +147,26 @@ RPV_INK_OUTPUT="$PWD/target/phase3-8/ink-final" CARGO_TARGET_DIR=target/fase3-bu
 ```
 
 The AddressSanitizer guard additionally needs `clang` and its ASan runtime. It supplies a 1×2 mask with stride 8 and only 9 allocated bytes, exercising the shared oracle serializer's unpadded final row. `RPV_INK_EPISODE=bokurano18 RPV_INK_CAPTURE_MS=1315500` narrows a diagnostic run and exports that instant in addition to the worst frame. Accepted episode names are `bokurano18`, `guin14` and `orangetown03`. Artifacts include original chunks, fonts, per-instant CSV and PPM previews; they stay under ignored `target/`.
+
+### DTS core (task 23)
+
+The normal suite uses only `crates/rpv-dts/tests/data/surround.dts` (6,144 bytes), generated here with FFmpeg 8.1.3. It exercises a six-channel core, concatenated PTS, little-endian decoding and deterministic mutations. It does not inspect FATE or `/media`; a file-access trace verifies that separation. The 14-bit repacking test is synthetic.
+
+Fixture generation (run only when deliberately replacing it):
+
+```sh
+quiet-run nice -n 19 /usr/bin/ffmpeg -hide_banner -loglevel error -threads 2 -f lavfi -i 'aevalsrc=sin(440*2*PI*t)|sin(550*2*PI*t)|sin(660*2*PI*t)|sin(80*2*PI*t)|sin(770*2*PI*t)|sin(880*2*PI*t):s=48000:d=0.06:c=5.1' -c:a dca -strict -2 -b:a 768k -f dts crates/rpv-dts/tests/data/surround.dts
+```
+
+The five external oracles are explicitly ignored; an opted-in test fails if its input or oracle is absent. FATE inputs: `target/fate/dts/{dts_es.dts,dtsx_7.1.4_24bit.dts,master_audio_7.1_24bit.dts,dts.ts}`. The fifth input is the Shaun of the Dead remux path in `tests/fate.rs`, track 3, first 5,625 complete audio frames (60 seconds at 48 kHz). FFmpeg uses `-frames:a 5625`, not a timestamp cut: Matroska rounds the last packet to 59.990 s and `-t 60` clips 32 samples per channel. All five comparisons require exactly equal sample counts and finite values on both sides; the remux compares 17,280,000 interleaved samples. Here the local corpus is shared read-only from the approved DeepSeek checkout:
+
+```sh
+mkdir -p target/fate
+ln -s "$HOME/dev/worktrees/rpv-dsh/target/fate/dts" target/fate/dts
+CARGO_TARGET_DIR=target/fase3-build RPV_FFMPEG=/usr/bin/ffmpeg quiet-run nice -n 19 cargo test -j 4 -p rpv-dts --test fate -- --ignored --nocapture
+CARGO_TARGET_DIR=target/fase3-build RPV_FUZZ_SECS=600 quiet-run nice -n 19 cargo test -j 4 -p rpv-dts --test fuzz external_mutation_fuzz -- --ignored --nocapture
+```
+
+The external fuzz is separate from the normal fixture-only fuzz. FFmpeg float references are cached under `target/dts-oracle`; preserve or rename that directory before deliberately regenerating references. This implements the backward-compatible core, not DTS-HD lossless extensions.
+
+Fixture SHA-256: `01830915398acab7bc86dcefb731dfe79c36137ce2288fc0e9157ddd37a4eaeb`.

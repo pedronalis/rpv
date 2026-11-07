@@ -52,15 +52,20 @@ fn workspace() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn external_corpus() -> Vec<Vec<u8>> {
+    corpus_from(&workspace().join("target/fate/dts"))
+}
+
+fn corpus_from(directory: &std::path::Path) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for name in ["dts_es.dts", "master_audio_7.1_24bit.dts"] {
-        let path = workspace().join("target/fate/dts").join(name);
+        let path = directory.join(name);
         let Ok(data) = std::fs::read(&path) else {
             continue;
         };
         let mut pos = 0;
-        while pos + 18 <= data.len() && frames.len() < 8 {
+        let start = frames.len();
+        while pos + 18 <= data.len() && frames.len() - start < 8 {
             let Ok(header) = rpv_dts::parse_header(&data[pos..]) else {
                 break;
             };
@@ -105,12 +110,24 @@ fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
 
 #[test]
 fn mutation_fuzz_has_no_panics() {
+    mutation_fuzz(vec![include_bytes!("data/surround.dts").to_vec()]);
+}
+
+#[test]
+#[ignore = "external DTS corpus; RPV_FUZZ_SECS=600, see docs/testing-external-corpora.md"]
+fn external_mutation_fuzz_has_no_panics() {
+    let frames = external_corpus();
+    assert!(!frames.is_empty(), "prepare target/fate/dts first");
+    mutation_fuzz(frames);
+}
+
+fn mutation_fuzz(frames: Vec<Vec<u8>>) {
     let seconds = std::env::var("RPV_FUZZ_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5u64);
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let frames = corpus();
+
     let mut rng = Rng(SEED);
     let mut decoder = Decoder::new(&stream()).expect("decoder");
     let mut iterations = 0u64;
@@ -152,4 +169,23 @@ fn mutation_fuzz_has_no_panics() {
     }
     eprintln!("dts fuzz: {iterations} iterations, {decoded} frames decoded");
     assert!(iterations > 0);
+}
+
+#[test]
+fn external_corpus_keeps_frames_from_both_sources() {
+    let folder = std::env::temp_dir().join(format!(
+        "rpv-dts-corpus-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["dts_es.dts", "master_audio_7.1_24bit.dts"] {
+        std::fs::write(folder.join(name), include_bytes!("data/surround.dts")).unwrap();
+    }
+    let frames = corpus_from(&folder);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(frames.len(), 12, "six frames from each source must survive");
 }
