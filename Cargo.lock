@@ -1503,6 +1503,7 @@ dependencies = [
  "rpv-core",
  "rpv-mkv",
  "rpv-mp4",
+ "rpv-ogg",
  "rpv-text",
  "rpv-vkvideo",
  "winit",
@@ -1591,6 +1592,14 @@ dependencies = [
 
 [[package]]
 name = "rpv-mp4"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-ogg"
 version = "0.1.0"
 dependencies = [
  "rpv-bridge",
