@@ -181,6 +181,52 @@ def highrate_mode(folder):
     namespace['set_highrate_mode'](165)
 
 
+def configure_compositors(sid, folder):
+    targets = {}
+    for line in run('ps', '--sid', sid, '-o', 'pid=,comm=').stdout.splitlines():
+        pid, name = line.split()
+        if name in ('cage', 'Hyprland'):
+            assert os.getsid(int(pid)) == int(sid), 'compositor left the owned session'
+            targets[name] = pid
+    before = {name: run('chrt', '-p', pid).stdout for name, pid in targets.items()}
+    save(folder / 'policies-before.json', before)
+    assert targets.keys() >= {'cage', 'Hyprland'}, before
+    deadline = time.monotonic() + 5
+    while True:
+        for pid in targets.values():
+            assert os.getsid(int(pid)) == int(sid), 'compositor left the owned session'
+            for task in (Path('/proc') / pid / 'task').iterdir():
+                try:
+                    tid = int(task.name)
+                    if (os.sched_getscheduler(tid) != os.SCHED_RR
+                            or os.sched_getparam(tid).sched_priority != 1):
+                        try:
+                            run('chrt', '-r', '-p', '1', tid)
+                        except subprocess.CalledProcessError:
+                            if task.exists():
+                                raise  # Live-thread failures, including EPERM, are fatal.
+                except ProcessLookupError:
+                    continue  # A thread may exit during compositor startup.
+        # A thread created by an unconfigured parent after the first snapshot
+        # must also be fixed. Once all parents have RR1, new threads inherit it.
+        threads = {}
+        for name, pid in targets.items():
+            for task in (Path('/proc') / pid / 'task').iterdir():
+                try:
+                    tid = int(task.name)
+                    threads[str(tid)] = {'name': name, 'policy': os.sched_getscheduler(tid),
+                                         'priority': os.sched_getparam(tid).sched_priority}
+                except ProcessLookupError:
+                    continue
+        save(folder / 'policies-threads.json', threads)
+        if threads and all(t['policy'] == os.SCHED_RR and t['priority'] == 1
+                           for t in threads.values()):
+            break
+        assert time.monotonic() < deadline, threads
+    policies = {name: run('chrt', '-p', pid).stdout for name, pid in targets.items()}
+    save(folder / 'policies.json', policies)
+
+
 def verify_candidate(manifest):
     binary = Path(manifest['binary'])
     assert hashlib.sha256(binary.read_bytes()).hexdigest() == manifest['sha256']
@@ -232,17 +278,7 @@ def main():
         runtime = Path((folder / 'runtime.txt').read_text())
         assert str(runtime).startswith('/tmp/hypr-isolado-')
         sid = (runtime / 'host.pid').read_text().strip()
-        policies = {}
-        for line in run('ps', '--sid', sid, '-o', 'pid=,comm=').stdout.splitlines():
-            pid, name = line.split()
-            if name in ('cage', 'Hyprland'):
-                if name == 'cage':
-                    for task in (Path('/proc') / pid / 'task').iterdir():
-                        run('chrt', '-r', '-p', '1', task.name)
-                policies[name] = run('chrt', '-p', pid).stdout
-                assert 'SCHED_RR' in policies[name] and 'priority: 1' in policies[name]
-        assert policies.keys() >= {'cage', 'Hyprland'}
-        save(folder / 'policies.json', policies)
+        configure_compositors(sid, folder)
         highrate_mode(folder)
         require_gpu_available(owns_isolate=True)
         state = folder / 'state'

@@ -109,6 +109,131 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(proof.json.loads((folder/'display-modes.jsonl').read_text()), {'rate':165, 'probe':42})
 
 
+class CompositorPolicyTests(unittest.TestCase):
+    def test_both_owned_compositors_get_rr1_even_without_rtkit(self):
+        # A real CPU-only session reproduces Hyprland starting in SCHED_OTHER.
+        child_code = "import ctypes,time; ctypes.CDLL(None).prctl(15,b'Hyprland',0,0,0); time.sleep(30)"
+        leader_code = ("import ctypes,os,subprocess,sys,time; "
+                       "ctypes.CDLL(None).prctl(15,b'cage',0,0,0); "
+                       "p=subprocess.Popen([sys.executable,'-c',sys.argv[1]]); "
+                       "time.sleep(.1); print(p.pid,flush=True); time.sleep(30)")
+        child = subprocess.Popen([proof.sys.executable,'-c',leader_code,child_code],
+                                 stdout=subprocess.PIPE,text=True,start_new_session=True)
+        try:
+            nested = int(child.stdout.readline())
+            self.assertEqual(os.sched_getscheduler(nested),os.SCHED_OTHER)
+            with tempfile.TemporaryDirectory() as path:
+                folder=pathlib.Path(path)
+                proof.configure_compositors(str(child.pid),folder)
+                for pid in [child.pid,nested]:
+                    self.assertEqual(os.sched_getscheduler(pid),os.SCHED_RR)
+                    self.assertEqual(os.sched_getparam(pid).sched_priority,1)
+                report=proof.json.loads((folder/'policies.json').read_text())
+                self.assertEqual(set(report),{'cage','Hyprland'})
+                # A failed operation on a live TID must not be mistaken for exit.
+                os.sched_setscheduler(nested,os.SCHED_OTHER,os.sched_param(0))
+                real_run=proof.run
+                def denied(*args):
+                    if args[:2]==('chrt','-r'):
+                        raise subprocess.CalledProcessError(1,args,stderr='Operation not permitted')
+                    return real_run(*args)
+                with patch.object(proof,'run',side_effect=denied):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        proof.configure_compositors(str(child.pid),folder)
+        finally:
+            os.killpg(child.pid,signal.SIGKILL)
+            child.communicate(timeout=5)
+
+    def test_thread_created_during_rr_setup_is_also_configured(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path)
+            nested_code = "import ctypes,time; ctypes.CDLL(None).prctl(15,b'Hyprland',0,0,0); time.sleep(30)"
+            leader_code = r"""
+import ctypes, pathlib, subprocess, sys, threading, time
+ctypes.CDLL(None).prctl(15,b'cage',0,0,0)
+folder=pathlib.Path(sys.argv[1])
+subprocess.Popen([sys.executable,'-c',sys.argv[2]])
+def worker():
+    while not (folder/'create-thread').exists(): time.sleep(.001)
+    def late():
+        (folder/'late-tid').write_text(str(threading.get_native_id()))
+        time.sleep(30)
+    threading.Thread(target=late).start()
+    time.sleep(30)
+threading.Thread(target=worker).start()
+time.sleep(.1)
+print('ready',flush=True)
+time.sleep(30)
+"""
+            child=subprocess.Popen([proof.sys.executable,'-c',leader_code,str(folder),nested_code],
+                                   stdout=subprocess.PIPE,text=True,start_new_session=True)
+            try:
+                self.assertEqual(child.stdout.readline().strip(),'ready')
+                real_run=proof.run
+                triggered=False
+                def concurrent_spawn(*args):
+                    nonlocal triggered
+                    if args[:2]==('chrt','-r') and not triggered:
+                        triggered=True
+                        (folder/'create-thread').touch()
+                        deadline=time.monotonic()+5
+                        while not (folder/'late-tid').exists():
+                            if time.monotonic()>deadline: self.fail('thread did not start')
+                            time.sleep(.001)
+                    return real_run(*args)
+                with patch.object(proof,'run',side_effect=concurrent_spawn):
+                    proof.configure_compositors(str(child.pid),folder)
+                late=int((folder/'late-tid').read_text())
+                self.assertEqual(os.sched_getscheduler(late),os.SCHED_RR)
+                self.assertEqual(os.sched_getparam(late).sched_priority,1)
+            finally:
+                os.killpg(child.pid,signal.SIGKILL)
+                child.communicate(timeout=5)
+
+    def test_thread_exiting_just_before_chrt_does_not_invalidate_setup(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path)
+            nested_code = "import ctypes,time; ctypes.CDLL(None).prctl(15,b'Hyprland',0,0,0); time.sleep(30)"
+            leader_code = r"""
+import ctypes, pathlib, subprocess, sys, threading, time
+ctypes.CDLL(None).prctl(15,b'cage',0,0,0)
+folder=pathlib.Path(sys.argv[1])
+subprocess.Popen([sys.executable,'-c',sys.argv[2]])
+def worker():
+    (folder/'worker-tid').write_text(str(threading.get_native_id()))
+    while not (folder/'exit-thread').exists(): time.sleep(.001)
+threading.Thread(target=worker).start()
+time.sleep(.1)
+print('ready',flush=True)
+time.sleep(30)
+"""
+            child=subprocess.Popen([proof.sys.executable,'-c',leader_code,str(folder),nested_code],
+                                   stdout=subprocess.PIPE,text=True,start_new_session=True)
+            try:
+                self.assertEqual(child.stdout.readline().strip(),'ready')
+                tid=int((folder/'worker-tid').read_text())
+                real_run=proof.run
+                exited=False
+                def concurrent_exit(*args):
+                    nonlocal exited
+                    if args[:2]==('chrt','-r') and args[-1]==tid:
+                        exited=True
+                        (folder/'exit-thread').touch()
+                        deadline=time.monotonic()+5
+                        while pathlib.Path(f'/proc/{tid}').exists():
+                            if time.monotonic()>deadline: self.fail('thread did not exit')
+                            time.sleep(.001)
+                    return real_run(*args)
+                with patch.object(proof,'run',side_effect=concurrent_exit):
+                    proof.configure_compositors(str(child.pid),folder)
+                self.assertTrue(exited)
+                self.assertEqual(os.sched_getscheduler(child.pid),os.SCHED_RR)
+                self.assertTrue((folder/'policies.json').exists())
+            finally:
+                os.killpg(child.pid,signal.SIGKILL)
+                child.communicate(timeout=5)
+
+
 class ProofAcceptanceTests(unittest.TestCase):
     def test_full_episode_rejects_disabled_or_degraded_subtitles(self):
         healthy = 'rpv: subtitle degraded_frames=0 dropped_images=0\nrpv: subtitle uploaded_bytes=1234\n'
