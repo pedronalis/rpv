@@ -27,6 +27,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn pcm(frame: &DecodedFrame) -> Vec<u8> {
     let mut out = Vec::with_capacity(frame.samples.len() * (frame.bits_per_sample as usize / 8));
     for sample in &frame.samples {
@@ -60,7 +64,7 @@ fn codec(bits: u32) -> String {
 }
 
 fn oracle(path: &Path, bits: u32) -> Vec<OracleFrame> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-c:a", &codec(bits), "-f", "framemd5", "-"])
@@ -235,7 +239,7 @@ fn fate_corpus() -> Vec<PathBuf> {
         }
         let stale = !path.is_file();
         if stale {
-            let status = Command::new("ffmpeg")
+            let status = Command::new(ffmpeg_bin())
                 .args(["-v", "error", "-y", "-i"])
                 .arg(&source_path)
                 .args(["-c:a", "flac"])
@@ -273,7 +277,7 @@ fn fate_corpus() -> Vec<PathBuf> {
     let surround = directory.join("24-51.flac");
     if !surround.is_file() {
         let wav = directory.join("51.wav");
-        let status = Command::new("ffmpeg")
+        let status = Command::new(ffmpeg_bin())
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("aevalsrc=0.2*sin(2*PI*440*t)|0.2*sin(2*PI*550*t)|0.2*sin(2*PI*660*t)|0.2*sin(2*PI*770*t)|0.2*sin(2*PI*880*t)|0.2*sin(2*PI*990*t):s=48000:d=3:c=5.1")
             .args(["-c:a", "pcm_s24le"])
@@ -281,7 +285,7 @@ fn fate_corpus() -> Vec<PathBuf> {
             .status()
             .expect("ffmpeg surround");
         assert!(status.success());
-        let status = Command::new("ffmpeg")
+        let status = Command::new(ffmpeg_bin())
             .args(["-v", "error", "-y", "-i"])
             .arg(&wav)
             .args(["-c:a", "flac"])

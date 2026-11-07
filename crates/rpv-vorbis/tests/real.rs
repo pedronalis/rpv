@@ -16,6 +16,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn default_file() -> PathBuf {
     let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vorbis-real-files.txt");
     let text = std::fs::read_to_string(list).expect("scan target/vorbis-real-files.txt first");
@@ -51,7 +55,7 @@ fn real_track_matches_ffmpeg() {
         .unwrap_or(0);
     let map = format!("0:a:{audio_ordinal}");
     let mut decoder = Decoder::new(&stream).expect("decoder");
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(&path)
         .args(["-map", &map, "-f", "f32le", "-"])

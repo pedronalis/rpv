@@ -10,6 +10,10 @@ use rpv_mkv::MkvDemuxer;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 const EPISODES: [&str; 3] = [
     "/media/SSD/Animes/Star.Blazers.2199.S01E/Star.Blazers.2199.S01E21.Prison.Planet.17.1080p.CR.WEB-DL.AAC2.0.H.264.JPN-Levaculik.mkv",
     "/media/SSD/Animes/Black Clover/Black Clover - 001 [BD JAP 1080p x265 AAC][DUAL][Mattmurdock].mkv",
@@ -17,7 +21,7 @@ const EPISODES: [&str; 3] = [
 ];
 
 fn reference(path: &Path, ordinal: usize) -> Result<Vec<f32>, String> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", &format!("0:a:{ordinal}"), "-f", "f32le", "-"])

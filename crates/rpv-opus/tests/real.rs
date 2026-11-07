@@ -20,17 +20,15 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 fn ffmpeg_frames(path: &Path) -> Vec<(i64, usize)> {
     let output = Command::new("nice")
-        .args([
-            "-n",
-            "19",
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-        ])
+        .args(["-n", "19"])
+        .arg(ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "a:0"])
         .args([
             "-show_frames",
             "-show_entries",

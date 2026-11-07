@@ -19,6 +19,14 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 struct Decoded {
     channels: u16,
     sample_rate: u32,
@@ -94,7 +102,7 @@ fn decode_mkv(path: &Path) -> Result<Decoded, String> {
 }
 
 fn reference(path: &Path) -> Result<Vec<f32>, String> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-f", "f32le", "-"])
@@ -113,7 +121,7 @@ fn reference(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 fn reference_frames(path: &Path) -> Result<Vec<(i64, usize)>, String> {
-    let output = Command::new("ffprobe")
+    let output = Command::new(ffprobe_bin())
         .args([
             "-v",
             "error",

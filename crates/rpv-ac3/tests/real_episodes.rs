@@ -14,6 +14,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 const EPISODES: [&str; 2] = [
     "/media/SSD/Animes/The.Summer.Hikaru.Died.S01.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS/The.Summer.Hikaru.Died.S01E01.Replacement.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS.mkv",
     "/media/SSD/Animes/The.Summer.Hikaru.Died.S01.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS/The.Summer.Hikaru.Died.S01E02.Suspicion.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS.mkv",
@@ -31,7 +35,9 @@ struct Oracle {
 impl Oracle {
     fn new(path: &Path, ordinal: usize) -> Self {
         let mut child = Command::new("nice")
-            .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2", "-i"])
+            .args(["-n", "19"])
+            .arg(ffmpeg_bin())
+            .args(["-v", "error", "-threads", "2", "-i"])
             .arg(path)
             .args(["-map", &format!("0:a:{ordinal}"), "-f", "f32le", "-"])
             .stdout(Stdio::piped())

@@ -15,6 +15,14 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 fn is_pcm(codec: &Codec) -> bool {
     matches!(codec, Codec::Pcm) || matches!(codec, Codec::Other(name) if name.starts_with("pcm_"))
 }
@@ -100,7 +108,9 @@ fn reference(path: &Path, bits: u32, float: Option<u32>) -> (Vec<u8>, Vec<(i64, 
         None => ("pcm_s32le", "s32le"),
     };
     let output = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2", "-i"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-c:a", codec, "-f", format, "-"])
         .output()
@@ -112,10 +122,9 @@ fn reference(path: &Path, bits: u32, float: Option<u32>) -> (Vec<u8>, Vec<(i64, 
         String::from_utf8_lossy(&output.stderr)
     );
     let frames = Command::new("nice")
+        .args(["-n", "19"])
+        .arg(ffprobe_bin())
         .args([
-            "-n",
-            "19",
-            "ffprobe",
             "-v",
             "error",
             "-select_streams",
@@ -192,7 +201,9 @@ fn check(path: &Path) {
 
 fn ffmpeg(args: &[&str]) {
     let status = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-y"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-y"])
         .args(args)
         .status()
         .expect("ffmpeg");

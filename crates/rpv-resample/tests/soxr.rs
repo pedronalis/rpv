@@ -17,6 +17,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn signal(rate: u32) -> Vec<f32> {
     let frames = rate as usize * 2;
     let mut samples = Vec::with_capacity(frames);
@@ -110,7 +114,7 @@ fn compare(in_rate: u32, out_rate: u32, tag: &str) {
     let status = Command::new("nice")
         .arg("-n")
         .arg("19")
-        .arg("ffmpeg")
+        .arg(ffmpeg_bin())
         .args(["-v", "error", "-y", "-f", "f32le", "-ar"])
         .arg(in_rate.to_string())
         .args(["-ac", "1", "-i"])

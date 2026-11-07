@@ -30,6 +30,14 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
+fn ffprobe_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "ffprobe".into())
+}
+
 type Decoded = (Vec<f32>, [usize; 3], u16, Vec<(i64, usize)>);
 
 fn decode_ours(path: &Path) -> Decoded {
@@ -67,15 +75,9 @@ fn decode_ours(path: &Path) -> Decoded {
 
 fn ffmpeg_timeline(path: &Path) -> Vec<(i64, usize)> {
     let output = Command::new("nice")
-        .args([
-            "-n",
-            "19",
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-        ])
+        .args(["-n", "19"])
+        .arg(ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "a:0"])
         .args([
             "-show_frames",
             "-show_entries",
@@ -103,7 +105,9 @@ fn ffmpeg_timeline(path: &Path) -> Vec<(i64, usize)> {
 
 fn decode_ffmpeg(path: &Path, channels: u16, decoder: &str) -> Vec<f32> {
     let output = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "2"])
         .args(["-c:a", decoder, "-i"])
         .arg(path)
         .args([

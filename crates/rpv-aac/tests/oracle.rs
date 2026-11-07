@@ -13,6 +13,10 @@ use rpv_mp4::Mp4Demuxer;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -49,7 +53,7 @@ fn decode_file(path: &Path, trim_start: usize) -> Result<(Vec<f32>, usize, u32),
 }
 
 fn reference(path: &Path) -> Result<Vec<f32>, String> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-f", "f32le", "-"])
@@ -65,6 +69,35 @@ fn reference(path: &Path) -> Result<Vec<f32>, String> {
         .iter()
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect())
+}
+
+/// Channel layout name that FFmpeg assigns to the first audio stream. FFmpeg
+/// 8 reports the PCE height extension as 7.1(wide) while FFmpeg 9 reports
+/// 5.1.2(back); the probe only copies packets, so it does not decode again.
+fn reference_layout(path: &Path) -> Option<String> {
+    let output = Command::new(ffmpeg_bin())
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "null", "-"])
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("Audio:") && line.contains(" Hz, "))?;
+    Some(line.split(" Hz, ").nth(1)?.split(',').next()?.to_string())
+}
+
+/// FFmpeg before the PCE height extension assigned the second declared front
+/// pair to FL/FR and the first pair to FLC/FRC. Our decoder now follows the
+/// standard/FFmpeg 9 order (first base pair FL/FR, height pair TFL/TFR), so
+/// the legacy 7.1(wide) reference needs this channel permutation.
+fn legacy_height_order(samples: &[f32], channels: usize) -> Vec<f32> {
+    let order = [6usize, 7, 2, 3, 4, 5, 0, 1];
+    samples
+        .chunks_exact(channels)
+        .flat_map(|frame| order.iter().map(|&channel| frame[channel]))
+        .collect()
 }
 
 struct Diff {
@@ -96,9 +129,21 @@ fn compare(ours: &[f32], reference: &[f32], channels: usize) -> Diff {
 }
 
 fn check(name: &str, peak: f32) {
+    check_ordered(name, peak, false);
+}
+
+fn check_ordered(name: &str, peak: f32, height_layout: bool) {
     let path = fate(name);
     let (ours, channels, rate) = decode_file(&path, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
     let expected = reference(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let ours = if height_layout
+        && channels == 8
+        && reference_layout(&path).as_deref() == Some("7.1(wide)")
+    {
+        legacy_height_order(&ours, channels)
+    } else {
+        ours
+    };
     let diff = compare(&ours, &expected, channels);
     eprintln!(
         "{name}: {rate} Hz, {channels} ch, {} samples, max {:.9}, rms {:.9}, first mismatch {:?}",
@@ -132,7 +177,9 @@ fn ffmpeg_mono_and_stereo() {
 fn ffmpeg_multichannel() {
     check("al06_44.mp4", 2e-6);
     check("al15_44.mp4", 2e-6);
-    check("al22_chCfg0PCE_44.mp4", 2e-6);
+    // FFmpeg 8 reads the PCE height extension as 7.1(wide); this vector is
+    // compared in that legacy order when the reference is older than FFmpeg 9.
+    check_ordered("al22_chCfg0PCE_44.mp4", 2e-6, true);
     // Coupling channel element plus intensity stereo on every frame.
     check("al07_96.mp4", 5e-3);
 }

@@ -20,6 +20,10 @@ use rpv_core::{AudioDecoder, Codec, Error, Packet, Rational, StreamInfo, StreamK
 use std::path::PathBuf;
 use std::process::Command;
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 const AC3_FILES: [&str; 3] = [
     "millers_crossing_4.0.ac3",
     "monsters_inc_5.1_448_small.ac3",
@@ -136,7 +140,9 @@ fn reference_f32(name: &str) -> Option<Vec<f32>> {
         );
     }
     let output = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-threads", "2", "-i"])
+        .args(["-n", "19"])
+        .arg(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "2", "-i"])
         .arg(&path)
         .args(["-f", "f32le", "-"])
         .output()

@@ -19,6 +19,10 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn ffmpeg_bin() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn stream(sample_rate: u32, channels: u16) -> StreamInfo {
     StreamInfo {
         index: 0,
@@ -59,7 +63,7 @@ fn decode(data: &[u8], sample_rate: u32, channels: u16) -> Result<Vec<f32>, Stri
 }
 
 fn reference(path: &Path) -> Result<Vec<f32>, String> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-f", "f32le", "-"])
