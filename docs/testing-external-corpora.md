@@ -181,3 +181,19 @@ CARGO_TARGET_DIR=target/fase3-build RPV_FUZZ_SECS=600 quiet-run nice -n 19 cargo
 The external fuzz is separate from the normal fixture-only fuzz. FFmpeg float references are cached under `target/dts-oracle`; preserve or rename that directory before deliberately regenerating references. This implements the backward-compatible core, not DTS-HD lossless extensions.
 
 Fixture SHA-256: `01830915398acab7bc86dcefb731dfe79c36137ce2288fc0e9157ddd37a4eaeb`.
+
+## TrueHD/MLP — tarefa 24
+
+A suíte normal `rpv-truehd` usa as duas fixtures geradas e versionadas em `crates/rpv-truehd/tests/data/` (13.472 bytes no total). API, timestamps, escala, flush e fuzz curto não consultam FATE nem `/media`; o oráculo normal compara as duas fixtures integralmente com FFmpeg. Comandos de geração e SHA-256 no README da pasta. A decodificação corresponde à apresentação PCM até 7.1; renderização de objetos Atmos não faz parte deste núcleo.
+
+Os testes externos são explicitamente ignorados. Para repetir as provas CPU, com `CARGO_TARGET_DIR=target/fase3-build`, `RPV_FFMPEG=/usr/bin/ffmpeg`, `RUST_TEST_THREADS=4`, `quiet-run`, NI19 absoluto, afinidade0–3 e `-j4`:
+
+```sh
+cargo test -j 4 --release -p rpv-truehd --test oracle -- --ignored --nocapture
+cargo test -j 4 --release -p rpv-truehd --test remux -- --ignored --nocapture
+RPV_FUZZ_SECS=600 cargo test -j 4 --release -p rpv-truehd --test fuzz external_mutation_campaign -- --ignored --nocapture
+```
+
+Entradas externas obrigatórias: `target/fate/truehd/atmos.thd`, `target/fate/lossless-audio/luckynight-partial.mlp`, `target/truehd-real-60s.thd` e o remux somente leitura `/media/SSD/Filmes/Dragonslayer.1981.1080p.BluRay.Remux.AVC.TrueHD.7.1.Atmos-oldtime.Dual-CM.mkv`. Aqui os três primeiros são referências por symlink ao clone DSH, usados apenas para leitura. O remux raw foi extraído pelo DSH com `ffmpeg -ss 300 -t 60 -i <remux> -map 0:3 -c:a copy -f truehd target/truehd-real-60s.thd`. O oráculo raw exige oito canais e pelo menos60s de PCM, além da igualdade exata; o teste MKV exige60s desde o início e compara a mesma janela bruta contra FFmpeg.
+
+O fuzz usa semente `0x5250565448443234`, valida que cada seed decodifica PCM e aquece o prefixo de major sync antes de mutar minor AUs. A operação de reparo escreve o comprimento nos12bits baixos, preservando os4bits altos; limita a8190bytes e tamanho par. O log inclui contagem por fonte e rejeita corpus vazio/ilegível. O teste normal usa só as duas fixtures; a campanha externa exige os três arquivos, sem omitir fontes ausentes.

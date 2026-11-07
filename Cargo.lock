@@ -1758,6 +1758,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-truehd"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-ts"
 version = "0.1.0"
 dependencies = [

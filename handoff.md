@@ -1,3 +1,10 @@
+## Tarefa24 verificada; atualização das guardas em fechamento
+
+- TrueHD/MLP aprovado `5c10675` em merge local fixado; motor intacto, player não recebe dependência nova. Normal25verdes/6ignorados, trace sem FATE/media; seis opt-in verdes, raw65,44s e MKV60s Atmos7.1 bit-idênticos àFFmpeg. Fuzz fortalecido67.881casos/5s,22.627por fonte, sem pânico. Docs e fixture13.472bytes versionadas. Portabilidade do teste em worktree limpa/CARGO_TARGET_DIR externo reproduzida em vermelho→verde.
+- Nota do Claude19h45 autoriza commit das mudanças em `scripts/phase2-dpms-supervisor.py` e teste: `monitors all`, disabled conta escura, outro isolado reseta espera. Fonte e frozen têm hash exato5e154b5aaae69f191a5a3b2256984afa2b3ffcd5592fb59f57ffaba26757d47d; outros8pins fase2 preservados.14testesCPU verdes. Não alterei a versão instalada da fase2.
+- Supervisor3.8 PAUSADO enquanto atualizo pins/guarda. Nova guarda canônica compartilhada `scripts/phase3-screen-guard.py`: isolado ocupado impede startup; disabled não conta ligada; DPMS real por leitura quando fase2 oculta monitores pelo isolado próprio. Continua WAITING/fresh/sem filho/zeroXid; consulta real só com ownership. Race inicial retorna75; sinais deferidos desde antes do spawn recolhem runner em outro grupo.29testesCPU verdes; SIGTERM e SIGINTdurantespawn foram vermelhos→verdes. Fase2 permanece ativa, sob gestão do orquestrador.
+- Próximo imediato: fechar revisão, commits separados (merge24 e guardas), atualizar apenas pins autorizados (novo hashfase2+helpers próprios, incluindo guard e teste) e rearmar3.8. Candidato9af75b7/SHAe848c327... e binários congelados intactos. Nenhuma integral3.8 iniciada; diferençasWebVTT ainda abertas. Nunca push/instalação/GPU concorrente.
+
 ## Estado ativo — 07/11, 19h22: 23 e 22+221 integradas; prova3.8 armada
 
 - Branch `main`, merge local `9af75b7` fixado em `97f2339817309e462537323f48ae3f0608a6276e`. A nova autorização APROVA 22+221 e revoga o bloqueio histórico da22. Tarefa23 já veio por cherry-pick `5611aab`→`561f827`; conflitos dos três testesDTS preservaram os reforços autocontidos de `c5c413b`. NúcleoDTS idêntico ao branch aprovado. Sem push ou instalação.
