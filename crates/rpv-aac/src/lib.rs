@@ -224,10 +224,16 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
             "aac: audio object type {object_type} (only AAC-LC)"
         )));
     }
-    if ps == -1 && layout.len() > 1 {
+    // Parametric Stereo only exists for a one-channel core; a CPE or any
+    // multichannel layout carries real stereo and must not be folded into PS.
+    let core_channels: usize = layout
+        .iter()
+        .map(|&(kind, _, _, _)| if kind == CPE { 2 } else { 1 })
+        .sum();
+    if ps == -1 && core_channels > 1 {
         ps = 0;
     }
-    if ps == -1 && sbr == 1 {
+    if ps == -1 && sbr == 1 && core_channels == 1 {
         ps = 1;
     }
     if sbr == 0 {

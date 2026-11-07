@@ -753,8 +753,8 @@ impl Ps {
             }
             for k in 5..64 {
                 for slot in 0..len {
-                    lb[k * SLOTS * 2 + slot * 2] = x[slot * 64 + k];
-                    lb[k * SLOTS * 2 + slot * 2 + 1] = x[38 * 64 + slot * 64 + k];
+                    lb[(k + 27) * SLOTS * 2 + slot * 2] = x[slot * 64 + k];
+                    lb[(k + 27) * SLOTS * 2 + slot * 2 + 1] = x[38 * 64 + slot * 64 + k];
                 }
             }
         } else {
@@ -768,8 +768,8 @@ impl Ps {
             }
             for k in 3..64 {
                 for slot in 0..len {
-                    lb[k * SLOTS * 2 + slot * 2] = x[slot * 64 + k];
-                    lb[k * SLOTS * 2 + slot * 2 + 1] = x[38 * 64 + slot * 64 + k];
+                    lb[(k + 7) * SLOTS * 2 + slot * 2] = x[slot * 64 + k];
+                    lb[(k + 7) * SLOTS * 2 + slot * 2 + 1] = x[38 * 64 + slot * 64 + k];
                 }
             }
         }
@@ -1020,8 +1020,10 @@ impl Ps {
                     let ipd_im = self.tables.pd_im[(ipd_idx & 0x1ff) as usize];
                     self.opd_hist[b] = (opd_idx & 0x3f) as i8;
                     self.ipd_hist[b] = (ipd_idx & 0x3f) as i8;
-                    let adj_re = opd_re * ipd_re - opd_im * ipd_im;
-                    let adj_im = opd_im * ipd_re + opd_re * ipd_im;
+                    // FFmpeg's MADD30/MSUB30 give opd * conj(ipd) here: the
+                    // imaginary cross term subtracts.
+                    let adj_re = opd_re * ipd_re + opd_im * ipd_im;
+                    let adj_im = opd_im * ipd_re - opd_re * ipd_im;
                     let h11i = h11 * opd_im;
                     h11 *= opd_re;
                     let h12i = h12 * adj_im;
@@ -1453,10 +1455,12 @@ fn hybrid_synth_one(input: &[f32], x: &mut [f32], ch: usize, is34: bool) {
                 x[base1 + n * 64 + 4] += input[(28 + i) * SLOTS * 2 + n * 2 + 1];
             }
         }
+        // QMF bands 5..63 take hybrid bands 32..90 (the 27 lower hybrid
+        // bands fold into QMF 0..4).
         for k in 5..64 {
             for n in 0..SLOTS {
-                x[base0 + n * 64 + k] = input[k * SLOTS * 2 + n * 2];
-                x[base1 + n * 64 + k] = input[k * SLOTS * 2 + n * 2 + 1];
+                x[base0 + n * 64 + k] = input[(k + 27) * SLOTS * 2 + n * 2];
+                x[base1 + n * 64 + k] = input[(k + 27) * SLOTS * 2 + n * 2 + 1];
             }
         }
     } else {
@@ -1476,10 +1480,12 @@ fn hybrid_synth_one(input: &[f32], x: &mut [f32], ch: usize, is34: bool) {
                 x[base1 + n * 64 + 2] += input[(8 + i) * SLOTS * 2 + n * 2 + 1];
             }
         }
+        // QMF bands 3..63 take hybrid bands 10..70 (the 10 lower hybrid
+        // bands fold into QMF 0..2).
         for k in 3..64 {
             for n in 0..SLOTS {
-                x[base0 + n * 64 + k] = input[k * SLOTS * 2 + n * 2];
-                x[base1 + n * 64 + k] = input[k * SLOTS * 2 + n * 2 + 1];
+                x[base0 + n * 64 + k] = input[(k + 7) * SLOTS * 2 + n * 2];
+                x[base1 + n * 64 + k] = input[(k + 7) * SLOTS * 2 + n * 2 + 1];
             }
         }
     }

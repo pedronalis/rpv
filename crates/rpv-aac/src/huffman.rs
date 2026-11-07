@@ -137,28 +137,27 @@ impl Canonical {
         if max_len == 0 || max_len > 24 {
             return Err(Error::Invalid("aac: bad canonical code length".into()));
         }
-        let mut counts = vec![0usize; max_len + 1];
-        for &(_, len) in pairs {
-            if len == 0 || len as usize > max_len {
-                return Err(Error::Invalid("aac: bad canonical code length".into()));
-            }
-            counts[len as usize] += 1;
-        }
-        let mut next = vec![0u32; max_len + 1];
-        let mut code = 0u32;
-        for len in 1..=max_len {
-            code = (code + counts[len - 1] as u32) << 1;
-            next[len] = code;
-        }
+        // The PS/SBR tables list their `(value, length)` pairs in the code
+        // order of the specification, so codes are assigned sequentially with
+        // a 32-bit fixed-point cursor (the same rule FFmpeg's
+        // `ff_vlc_init_from_lengths` uses), not by grouping lengths first.
         let mut nodes: Vec<[i32; 2]> = vec![[0; 2]];
         let mut values: Vec<i32> = Vec::new();
         let mut fast = vec![(0i32, 0u8); 512];
+        let mut cursor = 0u64;
         for &(value, len) in pairs {
             let len = len as usize;
-            let code = next[len];
-            next[len] += 1;
-            if len < max_len && code >= 1u32 << len {
+            if len == 0 {
+                return Err(Error::Invalid("aac: bad canonical code length".into()));
+            }
+            let shift = 32 - len;
+            if cursor & ((1u64 << shift) - 1) != 0 {
                 return Err(Error::Invalid("aac: canonical code overflow".into()));
+            }
+            let code = (cursor >> shift) as u32;
+            cursor += 1u64 << shift;
+            if cursor > u32::MAX as u64 + 1 {
+                return Err(Error::Invalid("aac: overdetermined canonical tree".into()));
             }
             let mut node = 0usize;
             for shift in (0..len).rev() {

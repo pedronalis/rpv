@@ -3,9 +3,10 @@
 //! The reference is the installed FFmpeg float AAC decoder. AAC-LC tolerance is
 //! absolute: 2e-6 for the mono/stereo and 5.1 vectors, and 5e-3 peak / 1e-4 RMS
 //! for the 96 kHz 6-channel vector (coupling plus intensity stereo every frame).
-//! HE-AAC vectors use the per-file peak/RMS limits recorded in
-//! `he_aac_matches_ffmpeg`; that residual is the f32 SBR/PS path (QMF prototype,
-//! patch gains and PS mixing) against FFmpeg's SIMD kernels.
+//! HE-AAC vectors are held to 2e-4 peak and 5e-5 RMS against the installed
+//! FFmpeg float decoder: the remaining residual is f32 evaluation order in the
+//! QMF/PS path, not a structural difference (the fixed and float FFmpeg
+//! decoders themselves differ by up to 6.4e-5 peak on these vectors).
 
 use rpv_aac::Decoder;
 use rpv_core::{AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
@@ -187,16 +188,14 @@ fn ffmpeg_multichannel() {
 #[test]
 #[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn he_aac_matches_ffmpeg() {
-    // HE-AAC residual comes from the float SBR/PS path: the QMF prototype,
-    // patch gains and PS mixing are evaluated in f32 while FFmpeg's SIMD
-    // kernels reorder some sums. The limits below are the measured envelopes
-    // of each vector plus ~25% headroom, per file.
+    // Every HE-AAC vector must stay within 2e-4 peak and 5e-5 RMS of the
+    // FFmpeg float decoder. Measured residuals are below 1.2e-5 peak.
     for (name, peak, rms) in [
-        ("al_sbr_cm_48_2.mp4", 0.25, 0.030),
-        ("al_sbr_cm_48_5.1.mp4", 0.45, 0.020),
-        ("al_sbr_sr_48_2_fsaac48.mp4", 0.30, 0.020),
-        ("al_sbr_ps_04_new.mp4", 0.30, 0.030),
-        ("al_sbr_ps_06_new.mp4", 0.35, 0.040),
+        ("al_sbr_cm_48_2.mp4", 2e-4, 5e-5),
+        ("al_sbr_cm_48_5.1.mp4", 2e-4, 5e-5),
+        ("al_sbr_sr_48_2_fsaac48.mp4", 2e-4, 5e-5),
+        ("al_sbr_ps_04_new.mp4", 2e-4, 5e-5),
+        ("al_sbr_ps_06_new.mp4", 2e-4, 5e-5),
     ] {
         let path = fate(name);
         let (ours, channels, rate) =
@@ -328,4 +327,46 @@ fn adts_noise_before_first_header_preserves_the_timeline() {
         })
         .unwrap();
     assert_eq!(decoder.receive().unwrap().unwrap().pts, 123);
+}
+
+/// Second oracle: the ISO 16-bit reference decoders shipped with the test
+/// vectors. Formats are comparable sample-for-sample, so the error is held to
+/// 2 LSB (2/32768). The FFmpeg float and fixed decoders themselves differ by
+/// up to 1.5 LSB on these files.
+#[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
+fn he_aac_matches_iso_reference() {
+    for (name, reference) in [
+        ("al_sbr_cm_48_2.mp4", "al_sbr_hq_cm_48_2.s16"),
+        ("al_sbr_cm_48_5.1.mp4", "al_sbr_hq_cm_48_5.1_reorder.s16"),
+        (
+            "al_sbr_sr_48_2_fsaac48.mp4",
+            "al_sbr_hq_sr_48_2_fsaac48.s16",
+        ),
+        ("al_sbr_ps_04_new.mp4", "al_sbr_ps_04_ur.s16"),
+        ("al_sbr_ps_06_new.mp4", "al_sbr_ps_06_ur.s16"),
+    ] {
+        let path = fate(name);
+        let (ours, channels, rate) =
+            decode_file(&path, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let bytes =
+            std::fs::read(fate(reference)).unwrap_or_else(|e| panic!("{reference}: {e}"));
+        let iso: Vec<f32> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair) as f32 / 32768.0)
+            .collect();
+        assert_eq!(ours.len(), iso.len(), "{name}: sample count");
+        let diff = compare(&ours, &iso, channels);
+        let peak_lsb = diff.max * 32768.0;
+        let rms_lsb = diff.rms * 32768.0;
+        eprintln!(
+            "{name}: {rate} Hz, {channels} ch vs {reference}: peak {peak_lsb:.1} LSB, rms {rms_lsb:.2} LSB"
+        );
+        assert!(
+            peak_lsb <= 2.0,
+            "{name}: ISO peak {peak_lsb} LSB (limit 2)"
+        );
+    }
 }

@@ -1518,6 +1518,10 @@ impl Sbr {
         let mut indexsine = d.f_indexsine;
         for e in 0..d.bs_num_env {
             for i in 2 * d.t_env[e] as usize..2 * d.t_env[e + 1] as usize {
+                // The noise table index advances once per subband; the
+                // per-slot base advances by m_max after the slot, as FFmpeg's
+                // local `noise` copy does.
+                let mut noise_index = indexnoise;
                 let mut g_filtered = [0.0f32; MAX_M];
                 let mut q_filtered = [0.0f32; MAX_M];
                 let smooth = h_sl != 0 && e as i32 != d.e_a[0] && e as i32 != d.e_a[1];
@@ -1555,14 +1559,14 @@ impl Sbr {
                         _ => (0.0f32, -(1.0 - 2.0 * (kx as i32 & 1) as f32)),
                     };
                     for m in 0..m_max {
-                        indexnoise = (indexnoise + 1) & 0x1ff;
+                        noise_index = (noise_index + 1) & 0x1ff;
                         let idx = ((ypos * 38 + i) * 64 + kx + m) * 2;
                         if s_m[ev(e, m)] != 0.0 {
                             d.y[idx] += s_m[ev(e, m)] * p0;
                             d.y[idx + 1] += s_m[ev(e, m)] * p1;
                         } else {
-                            d.y[idx] += q_filt[m] * t::NOISE_TABLE[indexnoise][0];
-                            d.y[idx + 1] += q_filt[m] * t::NOISE_TABLE[indexnoise][1];
+                            d.y[idx] += q_filt[m] * t::NOISE_TABLE[noise_index][0];
+                            d.y[idx + 1] += q_filt[m] * t::NOISE_TABLE[noise_index][1];
                         }
                         p1 = -p1;
                     }
