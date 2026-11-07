@@ -1530,6 +1530,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-alac"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+]
+
+[[package]]
 name = "rpv-ass"
 version = "0.1.0"
 dependencies = [
@@ -1641,6 +1650,16 @@ dependencies = [
  "rpv-core",
  "rpv-mkv",
  "rpv-ogg",
+]
+
+[[package]]
+name = "rpv-pcm"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-mp4",
+ "rpv-ts",
 ]
 
 [[package]]
