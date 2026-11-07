@@ -218,6 +218,19 @@ impl<'a> RangeDecoder<'a> {
         self.nbits_total - ilog(self.rng)
     }
 
+    /// Forces `tell` to report `bits`, as the specification does after a silence flag.
+    pub fn force_tell(&mut self, bits: u32) {
+        let current = self.tell();
+        if bits > current {
+            self.nbits_total += bits - current;
+        }
+    }
+
+    /// Size of the input in bytes, which bounds the bit budget of the frame.
+    pub fn storage(&self) -> u32 {
+        self.data.len() as u32
+    }
+
     pub fn tell_frac(&self) -> u32 {
         let nbits = self.nbits_total << 3;
         let mut leading = ilog(self.rng);

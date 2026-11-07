@@ -69,3 +69,50 @@ fn family_255_keeps_the_mapping_order_and_pads_silence() {
     );
     assert_eq!(decoder.head().pre_skip, 312);
 }
+
+#[test]
+fn five_one_decodes_each_input_frequency_in_the_right_channel() {
+    let bytes = fixture("tones51.opus");
+    let mut demux = OggDemuxer::from_bytes(bytes).expect("open");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|info| info.kind == StreamKind::Audio)
+        .cloned()
+        .expect("audio");
+    let mut decoder = Decoder::new(&stream).expect("decoder");
+    let mut channels = vec![Vec::new(); 6];
+    while let Some(packet) = demux.read_packet().expect("packet") {
+        if packet.stream != stream.index {
+            continue;
+        }
+        rpv_core::AudioDecoder::send(&mut decoder, &packet).expect("decode");
+        while let Some(frame) = rpv_core::AudioDecoder::receive(&mut decoder).expect("frame") {
+            for (position, channel) in channels.iter_mut().enumerate() {
+                for sample in frame.samples.as_chunks::<6>().0 {
+                    channel.push(sample[position]);
+                }
+            }
+        }
+    }
+    let expected = [300.0, 400.0, 500.0, 600.0, 700.0, 800.0];
+    for (position, channel) in channels.iter().enumerate() {
+        let start = channel.len() / 4;
+        let slice = &channel[start..start + 9600.min(channel.len() - start)];
+        let mut best = (0.0f64, 0.0f64);
+        for frequency in [300.0, 400.0, 500.0, 600.0, 700.0, 800.0] {
+            let mut real = 0.0f64;
+            let mut imaginary = 0.0f64;
+            for (index, sample) in slice.iter().enumerate() {
+                let angle = 2.0 * std::f64::consts::PI * frequency * index as f64 / 48_000.0;
+                real += f64::from(*sample) * angle.cos();
+                imaginary -= f64::from(*sample) * angle.sin();
+            }
+            let power = real * real + imaginary * imaginary;
+            if power > best.0 {
+                best = (power, frequency);
+            }
+        }
+        assert_eq!(best.1, expected[position], "channel {position}");
+    }
+}

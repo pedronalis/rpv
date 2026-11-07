@@ -102,3 +102,107 @@ fn matroska_discard_padding_and_codec_delay_match_ffmpeg() {
         "codec delay and discard padding cancel exactly"
     );
 }
+
+#[test]
+fn real_decode_returns_the_same_frames_as_the_timeline() {
+    let bytes = std::fs::read(fixture("trim.opus")).expect("trim.opus");
+    let mut demux = OggDemuxer::from_bytes(bytes).expect("open ogg");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|info| info.kind == StreamKind::Audio)
+        .cloned()
+        .expect("one audio stream");
+    let mut decoder = Decoder::new(&stream).expect("decoder");
+    let mut got = Vec::new();
+    let mut energy = 0.0f64;
+    while let Some(packet) = demux.read_packet().expect("packet") {
+        if packet.stream != stream.index {
+            continue;
+        }
+        rpv_core::AudioDecoder::send(&mut decoder, &packet).expect("decode");
+        while let Some(frame) = rpv_core::AudioDecoder::receive(&mut decoder).expect("frame") {
+            assert_eq!(frame.channels, 2);
+            assert_eq!(frame.sample_rate, 48_000);
+            assert_eq!(frame.samples.len() % frame.channels as usize, 0);
+            energy += frame
+                .samples
+                .iter()
+                .map(|value| f64::from(*value) * f64::from(*value))
+                .sum::<f64>();
+            got.push((frame.pts, frame.samples.len() / 2));
+        }
+    }
+    compare(&got, &expected("trim-ogg-frames.txt"));
+    let total: usize = got.iter().map(|frame| frame.1).sum();
+    assert_eq!(total, 48_240);
+    assert!(energy > 1.0, "decoded audio must not be silent");
+}
+
+#[test]
+fn output_gain_from_opus_head_is_applied() {
+    let bytes = std::fs::read(fixture("trim.opus")).expect("trim.opus");
+    let open = |gain: i16| {
+        let mut demux = OggDemuxer::from_bytes(bytes.clone()).expect("open ogg");
+        let mut stream = demux
+            .streams()
+            .iter()
+            .find(|info| info.kind == StreamKind::Audio)
+            .cloned()
+            .expect("one audio stream");
+        stream.extradata[16..18].copy_from_slice(&gain.to_le_bytes());
+        let mut decoder = Decoder::new(&stream).expect("decoder");
+        let packet = demux.read_packet().expect("packet").expect("one packet");
+        rpv_core::AudioDecoder::send(&mut decoder, &packet).expect("decode");
+        rpv_core::AudioDecoder::receive(&mut decoder)
+            .expect("frame")
+            .expect("one frame")
+            .samples
+    };
+    let plain = open(0);
+    let boosted = open(256);
+    assert_eq!(plain.len(), boosted.len());
+    let ratio = 10f32.powf(1.0 / 20.0);
+    for (base, loud) in plain.iter().zip(&boosted) {
+        assert!(
+            (base * ratio - loud).abs() < 1e-6,
+            "{base} * {ratio} != {loud}"
+        );
+    }
+}
+
+#[test]
+fn matroska_discard_padding_is_applied_to_real_audio() {
+    let bytes = std::fs::read(fixture("trim.mkv")).expect("trim.mkv");
+    let mut demux = MkvDemuxer::from_bytes(bytes).expect("open mkv");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|info| info.kind == StreamKind::Audio)
+        .cloned()
+        .expect("one audio stream");
+    let mut decoder = Decoder::new(&stream).expect("decoder");
+    let mut got = Vec::new();
+    let mut energy = 0.0f64;
+    while let Some(packet) = demux.read_packet().expect("packet") {
+        if packet.stream != stream.index {
+            continue;
+        }
+        if let Some(nanoseconds) = demux.discard_padding_ns() {
+            decoder.set_discard_padding_ns(nanoseconds);
+        }
+        rpv_core::AudioDecoder::send(&mut decoder, &packet).expect("decode");
+        while let Some(frame) = rpv_core::AudioDecoder::receive(&mut decoder).expect("frame") {
+            energy += frame
+                .samples
+                .iter()
+                .map(|value| f64::from(*value) * f64::from(*value))
+                .sum::<f64>();
+            got.push((frame.pts, frame.samples.len() / 2));
+        }
+    }
+    compare(&got, &expected("trim-mkv-frames.txt"));
+    let total: usize = got.iter().map(|frame| frame.1).sum();
+    assert_eq!(total, 48_240);
+    assert!(energy > 1.0, "decoded audio must not be silent");
+}

@@ -14,17 +14,22 @@
 //!   timestamp advances by exactly the samples actually emitted, and a packet is cut to its
 //!   container duration (Ogg granule or Matroska `DiscardPadding` as forwarded by the demuxer).
 //!
-//! # What is not implemented yet
+//! # Synthesis
 //!
-//! The SILK and CELT synthesis stages (and the hybrid mode that adds them) are not written
-//! yet. [`Decoder::plan_packet`] therefore reports the exact frames a decoder would emit —
-//! timestamps and sample counts — while [`AudioDecoder::send`] returns
-//! [`Error::Unsupported`] for any packet that would need synthesis instead of playing silence.
-//! The parsing, mapping and range-decoding layers are the parts a synthesis stage consumes,
-//! and they are exercised against the official conformance vectors and against FFmpeg.
+//! The CELT stage is implemented in [`celt`]: coarse and fine energy, bit allocation with
+//! boost, trim, skip, intensity and dual stereo, PVQ with spreading and folding, transients and
+//! short blocks, anti-collapse, the inverse MDCT with overlap, the comb post-filter, de-emphasis
+//! and the `OpusHead` gain. SILK and the hybrid mode that adds it are not implemented yet; a
+//! packet that needs them returns [`Error::Unsupported`].
+//!
+//! [`Decoder::plan_packet`] keeps reporting the exact frames a decoder would emit without
+//! running synthesis, and [`AudioDecoder::send`] now decodes CELT packets for real. The pure
+//! CELT conformance vectors stay within one 16-bit step of the reference output, and the decoder
+//! is checked against FFmpeg's native Opus decoder on real music files.
 
 #![forbid(unsafe_code)]
 
+pub mod celt;
 pub mod head;
 pub mod packet;
 pub mod range;
@@ -34,6 +39,7 @@ use packet::{check_streams, parse_streams};
 use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
+pub use celt::CeltDecoder;
 pub use head::{MAGIC, OpusHead, VORBIS_ORDER};
 pub use packet::{Bandwidth, MAX_FRAME_BYTES, MAX_FRAMES, Mode, Parsed, Toc};
 
@@ -49,8 +55,16 @@ pub struct PlannedFrame {
 /// Which decoded stream and channel each output channel comes from.
 pub type ChannelSource = Option<(u8, u8)>;
 
+/// Gapless plan of one packet, shared by the timeline query and the real decode.
+struct Plan {
+    start_skip: usize,
+    keep: usize,
+    first_pts: i64,
+}
+
 pub struct Decoder {
     head: OpusHead,
+    celt: Vec<CeltDecoder>,
     time_base: Rational,
     /// Pre-skip samples not discarded yet.
     pre_skip_left: u32,
@@ -92,10 +106,15 @@ impl Decoder {
                 channels.push(Some(head.decoded_source(index)?));
             }
         }
+        let mut celt = Vec::with_capacity(usize::from(head.stream_count));
+        for stream in 0..head.stream_count {
+            celt.push(CeltDecoder::new(usize::from(head.stream_channels(stream))));
+        }
         Ok(Self {
             pre_skip_left: head.pre_skip,
             gain: head.gain(),
             head,
+            celt,
             time_base,
             next_pts: None,
             next_discard: None,
@@ -160,6 +179,23 @@ impl Decoder {
         pts: Option<i64>,
         duration: Option<i64>,
     ) -> Result<Vec<PlannedFrame>> {
+        let plan = self.plan_details(data, pts, duration)?;
+        if plan.keep == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(vec![PlannedFrame {
+            pts: plan.first_pts,
+            samples: plan.keep,
+        }])
+    }
+
+    /// Shared gapless plan for both the pure timeline query and the real decoder.
+    fn plan_details(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+        duration: Option<i64>,
+    ) -> Result<Plan> {
         let parsed = parse_streams(&self.head, data)?;
         check_streams(&self.head, &parsed)?;
         let total = parsed[0].frames.len() * parsed[0].toc.samples;
@@ -195,13 +231,11 @@ impl Decoder {
         // The fallback timestamp advances by the whole packet, not by the emitted part.
         let packet_ticks = self.samples_to_ticks(total as u64);
         self.next_pts = Some(base.saturating_add(packet_ticks));
-        if keep == 0 {
-            return Ok(Vec::new());
-        }
-        Ok(vec![PlannedFrame {
-            pts: first_pts,
-            samples: keep,
-        }])
+        Ok(Plan {
+            start_skip,
+            keep,
+            first_pts,
+        })
     }
 
     /// Resets the stream state, as after a seek.
@@ -210,17 +244,71 @@ impl Decoder {
         self.next_pts = None;
         self.next_discard = None;
         self.pending.clear();
+        for decoder in &mut self.celt {
+            decoder.reset();
+        }
     }
 }
 
 impl AudioDecoder for Decoder {
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        // Validate the packet and advance the gapless state, then refuse to fake audio. A
-        // decoder that emitted silence here would hide the missing SILK and CELT stages.
-        self.plan_packet(&packet.data, packet.pts, packet.duration)?;
-        Err(Error::Unsupported(
-            "Opus SILK/CELT synthesis is not implemented".into(),
-        ))
+        let parsed = parse_streams(&self.head, &packet.data)?;
+        check_streams(&self.head, &parsed)?;
+        let frames = parsed[0].frames.len();
+        let frame_samples = parsed[0].toc.samples;
+        let total = frames * frame_samples;
+        for stream in &parsed {
+            if stream.toc.mode != Mode::Celt {
+                return Err(Error::Unsupported(
+                    "Opus SILK and hybrid modes are not implemented yet".into(),
+                ));
+            }
+            if stream.frames.len() * stream.toc.samples != total {
+                return Err(Error::Invalid(
+                    "Opus streams in one packet last different durations".into(),
+                ));
+            }
+            if stream.frames.len() != frames {
+                return Err(Error::Invalid(
+                    "Opus streams in one packet have different frame counts".into(),
+                ));
+            }
+        }
+        let plan = self.plan_details(&packet.data, packet.pts, packet.duration)?;
+        let output_channels = usize::from(self.head.channels);
+        let mut audio = Vec::with_capacity(total * output_channels);
+        let mut decoded = Vec::with_capacity(self.celt.len());
+        for frame in 0..frames {
+            decoded.clear();
+            for (stream, decoder) in self.celt.iter_mut().enumerate() {
+                decoded.push(
+                    decoder.decode_frame(parsed[stream].frames[frame].data, &parsed[stream].toc)?,
+                );
+            }
+            for sample in 0..frame_samples {
+                for position in 0..output_channels {
+                    let value = match self.channels[position] {
+                        None => 0.0,
+                        Some((stream, channel)) => {
+                            let channels = self.celt[usize::from(stream)].channels();
+                            decoded[usize::from(stream)][sample * channels + usize::from(channel)]
+                        }
+                    };
+                    audio.push(value * self.gain);
+                }
+            }
+        }
+        if plan.keep > 0 {
+            let start = plan.start_skip * output_channels;
+            let end = start + plan.keep * output_channels;
+            self.pending.push_back(AudioFrame {
+                pts: plan.first_pts,
+                sample_rate: SAMPLE_RATE,
+                channels: self.head.channels,
+                samples: audio[start..end].to_vec(),
+            });
+        }
+        Ok(())
     }
 
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
