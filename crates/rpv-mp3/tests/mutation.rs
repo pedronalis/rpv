@@ -41,19 +41,44 @@ fn corpus(include_external: bool) -> Vec<Vec<u8>> {
     if let Ok(data) = fs::read(fixture) {
         corpus.push(data);
     }
-    if !include_external {
-        return corpus;
-    }
-    let folder = workspace().join("target/fate/mp3-conformance");
-    if let Ok(entries) = fs::read_dir(folder) {
+    // Layer I and Layer II fixtures: every allocation table and joint/intensity stereo.
+    let layer12 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/layer12");
+    if let Ok(entries) = fs::read_dir(layer12) {
         let mut paths: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().is_some_and(|extension| extension == "bit"))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "mp1" || extension == "mp2")
+            })
             .collect();
         paths.sort();
         for path in paths {
             if let Ok(data) = fs::read(path) {
                 corpus.push(data);
+            }
+        }
+    }
+    if !include_external {
+        return corpus;
+    }
+    for folder in [
+        workspace().join("target/fate/mp3-conformance"),
+        workspace().join("target/mp12"),
+    ] {
+        if let Ok(entries) = fs::read_dir(folder) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.extension().is_some_and(|extension| {
+                        extension == "bit" || extension == "mp1" || extension == "mp2"
+                    })
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(data) = fs::read(path) {
+                    corpus.push(data);
+                }
             }
         }
     }
