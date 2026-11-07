@@ -190,6 +190,8 @@ fn parse_info(line: &str, script: &mut Script) {
         script.info.layout_res_y = parse_resolution(value);
     } else if key.eq_ignore_ascii_case("ScaledBorderAndShadow") {
         script.info.scaled_border_and_shadow = Some(parse_bool(value));
+    } else if key.eq_ignore_ascii_case("Kerning") {
+        script.info.kerning = Some(parse_bool(value));
     } else if key.eq_ignore_ascii_case("WrapStyle") {
         script.info.wrap_style = u8::try_from(parse_int_header(value)).ok();
     } else if key.eq_ignore_ascii_case("YCbCr Matrix") {

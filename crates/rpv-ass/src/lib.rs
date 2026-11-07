@@ -42,6 +42,8 @@ pub struct ScriptInfo {
     pub layout_res_x: Option<u32>,
     pub layout_res_y: Option<u32>,
     pub scaled_border_and_shadow: Option<bool>,
+    /// `Kerning:` from `[Script Info]`. libass defaults to off when the line is absent.
+    pub kerning: Option<bool>,
     pub wrap_style: Option<u8>,
     pub ycbcr_matrix: Option<YcbcrMatrix>,
     /// Value of `Timer:`, the karaoke speed percentage (100.0 is normal speed).

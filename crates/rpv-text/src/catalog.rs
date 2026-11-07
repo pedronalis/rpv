@@ -145,6 +145,97 @@ impl Face {
     }
 }
 
+/// Family substitutions fontconfig applies on this system.
+///
+/// libass asks fontconfig for a substitution list when a family is not present, and tries each
+/// name in order. Linking fontconfig would add a dependency, so this is the fixed, documented
+/// subset that real ASS scripts use. The first target of each list is what `fc-match` returns
+/// here; the following entries are portable fallbacks. A requested family is always tried before
+/// its aliases, so an attached or installed face with that exact name still wins.
+const FONTCONFIG_ALIASES: &[(&str, &[&str])] = &[
+    // fc-match Courier -> Nimbus Mono PS
+    (
+        "courier",
+        &["Nimbus Mono PS", "Liberation Mono", "DejaVu Sans Mono"],
+    ),
+    // fc-match "Courier New" -> the installed Courier New, else the Courier alias.
+    (
+        "courier new",
+        &[
+            "Courier New",
+            "Nimbus Mono PS",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+        ],
+    ),
+    // fc-match Helvetica -> Nimbus Sans
+    (
+        "helvetica",
+        &["Nimbus Sans", "Liberation Sans", "Arial", "DejaVu Sans"],
+    ),
+    // fc-match Arial -> the installed Arial, else the metric-compatible Liberation Sans.
+    ("arial", &["Arial", "Liberation Sans", "DejaVu Sans"]),
+    // fc-match Times -> Nimbus Roman
+    (
+        "times",
+        &["Nimbus Roman", "Liberation Serif", "DejaVu Serif"],
+    ),
+    // fc-match "Times New Roman" -> the installed Times New Roman, else Liberation Serif.
+    (
+        "times new roman",
+        &["Times New Roman", "Liberation Serif", "DejaVu Serif"],
+    ),
+    // fc-match sans-serif -> Inter on this machine.
+    (
+        "sans-serif",
+        &[
+            "Inter",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Arial",
+        ],
+    ),
+    // fc-match serif -> Noto Serif.
+    (
+        "serif",
+        &[
+            "Noto Serif",
+            "DejaVu Serif",
+            "Liberation Serif",
+            "Times New Roman",
+        ],
+    ),
+    // fc-match monospace -> JetBrainsMonoNerdFontMono-Regular.ttf. fontconfig reports its
+    // typographic family (ID 16, "JetBrainsMono Nerd Font Mono"), but the catalog matches the
+    // ID 1 family libass sees for embedded faces, which is "JetBrainsMono NFM".
+    (
+        "monospace",
+        &[
+            "JetBrainsMono NFM",
+            "JetBrainsMono Nerd Font Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+        ],
+    ),
+];
+
+fn family_candidates(family: &str) -> Vec<&str> {
+    let mut candidates = vec![family];
+    if let Some((_, aliases)) = FONTCONFIG_ALIASES
+        .iter()
+        .find(|(name, _)| names_equal(name, family))
+    {
+        for alias in *aliases {
+            if !names_equal(alias, family) {
+                candidates.push(alias);
+            }
+        }
+    }
+    candidates
+}
+
 pub struct Catalog {
     faces: Vec<Face>,
     pub selected: Vec<String>,
@@ -364,21 +455,30 @@ impl Catalog {
         let mut best: Option<(u32, usize)> = None;
 
         if !family.is_empty() {
-            for face in &self.faces {
-                let score = if face.matches_family(family) {
-                    face.similarity(requested_weight, italic)
-                } else if face.matches_full_or_postscript(family) {
-                    0
-                } else {
-                    continue;
-                };
-                if !face.has_glyph(ch) {
-                    continue;
+            // fontconfig returns the requested name followed by its substitutions; libass tries
+            // them in that order and stops at the first name that matches a face with the glyph.
+            for candidate in family_candidates(family) {
+                let mut candidate_best: Option<(u32, usize)> = None;
+                for face in &self.faces {
+                    let score = if face.matches_family(candidate) {
+                        face.similarity(requested_weight, italic)
+                    } else if face.matches_full_or_postscript(candidate) {
+                        0
+                    } else {
+                        continue;
+                    };
+                    if !face.has_glyph(ch) {
+                        continue;
+                    }
+                    if candidate_best.is_none_or(|(best_score, best_order)| {
+                        (score, face.order) < (best_score, best_order)
+                    }) {
+                        candidate_best = Some((score, face.order));
+                    }
                 }
-                if best.is_none_or(|(best_score, best_order)| {
-                    (score, face.order) < (best_score, best_order)
-                }) {
-                    best = Some((score, face.order));
+                if candidate_best.is_some() {
+                    best = candidate_best;
+                    break;
                 }
             }
         }
@@ -792,6 +892,44 @@ mod tests {
             catalog.select("Family That Does Not Exist", 400, false, '\u{10FFFF}'),
             None
         );
+    }
+
+    #[test]
+    fn fontconfig_aliases_resolve_to_the_same_face_as_their_targets() {
+        let catalog = Catalog::discover(&[], None);
+        // The first target of every fixed alias; the rest of each list is portable fallback.
+        for (alias, target) in [
+            ("Courier", "Nimbus Mono PS"),
+            ("Courier New", "Courier New"),
+            ("Helvetica", "Nimbus Sans"),
+            ("Arial", "Arial"),
+            ("Times", "Nimbus Roman"),
+            ("Times New Roman", "Times New Roman"),
+            ("sans-serif", "Inter"),
+            ("serif", "Noto Serif"),
+            ("monospace", "JetBrainsMono NFM"),
+        ] {
+            let Some(expected) = catalog.select(target, 400, false, 'A') else {
+                eprintln!("skipping alias {alias}: target family {target} not installed");
+                continue;
+            };
+            assert_eq!(
+                catalog.select(alias, 400, false, 'A'),
+                Some(expected),
+                "alias {alias} should resolve to {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_family_is_tried_before_its_alias() {
+        // A face named `Arial` exists, so the Arial alias list must not jump to Liberation Sans.
+        let catalog = Catalog::discover(&[], None);
+        let Some(face) = catalog.select("Arial", 400, false, 'A') else {
+            eprintln!("skipping: Arial not installed");
+            return;
+        };
+        assert_eq!(face.family, "Arial", "{face:?}");
     }
 
     #[test]

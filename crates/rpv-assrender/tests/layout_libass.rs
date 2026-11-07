@@ -698,12 +698,95 @@ fn event_boxes_match_patched_libass() {
         eprintln!("difference: {difference}");
     }
     assert!(checked > 0, "no event boxes compared");
-    // The remaining misses are 3-10 px on very long lines, from HarfRust/HarfBuzz kerning
-    // differences; keep a regression gate at 90% while the report lists the measured rate.
+    // The remaining misses are line-break choices in libass's rebalancer (it measures ink
+    // bboxes, this layout measures advances), which shift the longest line by 4-5 px. Keep the
+    // task's 99% gate; the report lists every remaining case and its cause.
     assert!(
-        matched * 100 >= checked * 90,
+        matched * 100 >= checked * 99,
         "only {matched} of {checked} event boxes are within 2 px"
     );
+}
+
+#[test]
+#[ignore]
+fn sample_event_boxes_match_patched_libass() {
+    let Some(patched) = build_patched_oracle() else {
+        eprintln!("skipping: patched libass is not available under target/libass-build");
+        return;
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        eprintln!("skipping: {path:?} is not present");
+        return;
+    };
+    let script = parse_script(&text);
+    let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &script.fonts));
+    renderer.set_frame_size(FRAME_WIDTH, FRAME_HEIGHT, FRAME_WIDTH, FRAME_HEIGHT);
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/layout-oracle/sample-eventbox");
+    fs::create_dir_all(&root).unwrap();
+    let ass_path = root.join("sample.ass");
+    fs::write(&ass_path, &text).unwrap();
+    let fonts_path = root.join("fonts.txt");
+    fs::write(&fonts_path, "").unwrap();
+    let mut plan = String::new();
+    let mut requests = Vec::new();
+    for time in (0..2200).step_by(250) {
+        for index in 0..script.events.len() {
+            if script.events[index].kind != rpv_ass::EventKind::Dialogue {
+                continue;
+            }
+            let ordinal = dialogue_ordinal(&script, index);
+            if let Some(layout) = renderer.layout_event(ordinal, time) {
+                requests.push((time, ordinal, layout.rect));
+                writeln!(plan, "{time}\t{ordinal}").unwrap();
+            }
+        }
+    }
+    let plan_path = root.join("plan.txt");
+    fs::write(&plan_path, plan).unwrap();
+    let boxes_path = root.join("boxes.txt");
+    let _ = fs::remove_file(&boxes_path);
+    let output = root.join("oracle.txt");
+    let status = Command::new(&patched)
+        .arg(&ass_path)
+        .arg(&fonts_path)
+        .arg(&plan_path)
+        .arg(FRAME_WIDTH.to_string())
+        .arg(FRAME_HEIGHT.to_string())
+        .arg(&output)
+        .env("LIBASS_EVENTBOX_FILE", &boxes_path)
+        .status()
+        .expect("patched oracle runs");
+    assert!(status.success());
+    let boxes = read_event_boxes(&boxes_path);
+    let mut matched = 0usize;
+    for (time, ordinal, rect) in &requests {
+        let Some(&(x, y, width, height)) = boxes.get(&(*time, *ordinal as i32)) else {
+            continue;
+        };
+        let theirs = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let delta = (rect.x - theirs.x)
+            .abs()
+            .max((rect.y - theirs.y).abs())
+            .max((rect.width - theirs.width).abs())
+            .max((rect.height - theirs.height).abs());
+        if delta <= 2 {
+            matched += 1;
+        } else {
+            eprintln!("event {ordinal} at {time}ms: ours {rect:?}, libass {theirs:?}");
+        }
+    }
+    eprintln!(
+        "sample event boxes: {matched}/{} within 2 px",
+        requests.len()
+    );
+    assert_eq!(matched, requests.len());
 }
 
 fn build_patched_oracle() -> Option<PathBuf> {

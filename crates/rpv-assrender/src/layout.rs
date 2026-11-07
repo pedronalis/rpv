@@ -186,6 +186,7 @@ pub struct LayoutEngine {
     play_res: (u32, u32),
     layout_res: (u32, u32),
     scaled_border_and_shadow: bool,
+    kerning: bool,
     wrap_style: u8,
     width: u32,
     height: u32,
@@ -360,9 +361,10 @@ impl FontManager {
         size: f64,
         rtl: bool,
         spacing: bool,
+        kerning: bool,
     ) -> Vec<rpv_text::shape::ShapedGlyph> {
         self.shaper(face)
-            .and_then(|shaper| shaper.shape(text, size, rtl, spacing).ok())
+            .and_then(|shaper| shaper.shape(text, size, rtl, spacing, kerning).ok())
             .unwrap_or_default()
     }
 }
@@ -431,6 +433,7 @@ impl LayoutEngine {
             play_res,
             layout_res,
             scaled_border_and_shadow: script.info.scaled_border_and_shadow.unwrap_or(false),
+            kerning: script.info.kerning.unwrap_or(false),
             wrap_style: script.info.wrap_style.unwrap_or(0),
             width: play_res.0,
             height: play_res.1,
@@ -618,6 +621,7 @@ impl LayoutEngine {
                 &explicit_line.content,
                 base_rtl,
                 self.screen_scale_x,
+                self.kerning,
             );
             let widths: Vec<f64> = explicit_line
                 .content
@@ -1206,6 +1210,7 @@ fn shape_line(
     indexes: &[usize],
     base_rtl: bool,
     screen_scale_x: f64,
+    kerning: bool,
 ) -> LineShape {
     let levels = bidi_levels(chars, indexes, base_rtl);
     let mut runs: Vec<ShapedRun> = Vec::new();
@@ -1240,8 +1245,9 @@ fn shape_line(
         if let Some(drawing) = &first.drawing {
             let style = &first.style;
             let unit = drawing_unit(first.drawing_scale);
-            let advance =
-                (drawing.advance * style.scale_x * unit * screen_scale_x * 64.0).round() / 64.0;
+            let advance = (drawing.advance * style.scale_x * unit * screen_scale_x * 64.0)
+                .round_ties_even()
+                / 64.0;
             let char_index = run_chars[0];
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             glyphs.push(RunGlyph {
@@ -1267,7 +1273,7 @@ fn shape_line(
         let size = first.size;
         let rtl = level % 2 == 1;
         let spacing_enabled = first.style.spacing != 0.0;
-        let shaped = fonts.shape(&face, &text, size, rtl, spacing_enabled);
+        let shaped = fonts.shape(&face, &text, size, rtl, spacing_enabled, kerning);
         // Byte offsets in `text` back to character indexes (HarfRust clusters are byte offsets).
         let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
         let mut byte = 0;
@@ -1283,10 +1289,14 @@ fn shape_line(
                 .map(|&(_, index)| index)
                 .unwrap_or(run_chars[0]);
             let style = &chars[char_index].style;
-            let spacing = style.spacing * screen_scale_x * style.scale_x;
-            // libass stores advances as 26.6 integers (`ass_lrint` on every shaped advance).
-            let advance = ((glyph.advance_x * style.scale_x + spacing) * 64.0).round() / 64.0;
-            let offset_x = (glyph.offset_x * style.scale_x * 64.0).round() / 64.0;
+            // libass rounds the shaped advance to 26.6 first and adds the already-rounded
+            // letter spacing afterwards (`info->advance.x` then `cluster_advance.x +=
+            // hspacing_scaled`), so both roundings are `lrint` ties-to-even.
+            let advance =
+                (glyph.advance_x * style.scale_x * 64.0).round_ties_even() / 64.0
+                    + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even()
+                        / 64.0;
+            let offset_x = (glyph.offset_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             glyphs.push(RunGlyph {
                 char_index,
@@ -1955,6 +1965,41 @@ mod tests {
         assert_eq!(line_count(&one(&mut zero, 1500)), 1);
         let mut hard = event(r"first\Nsecond", 0);
         assert_eq!(line_count(&one(&mut hard, 1500)), 2);
+    }
+
+    fn event_with_info(text: &str, info: &str) -> LayoutEngine {
+        let script = format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{text}")
+            .replace(
+                "ScaledBorderAndShadow: yes",
+                &format!("ScaledBorderAndShadow: yes\n{info}"),
+            )
+            .replace("{wrap}", "0");
+        let script = rpv_ass::parse_script(&script);
+        let mut engine = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        engine.set_frame_size(384, 288, 384, 288);
+        engine
+    }
+
+    #[test]
+    fn kerning_header_controls_advances_like_libass() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        // libass defaults `Kerning` to off when the header is absent (track->Kerning is zero);
+        // `Kerning: yes` enables the GPOS `kern` feature and Arial's AV pair tightens.
+        let mut off = event_with_info("AV", "");
+        let off = one(&mut off, 1500);
+        let mut on = event_with_info("AV", "Kerning: yes");
+        let on = one(&mut on, 1500);
+        assert_eq!((off.glyphs.len(), on.glyphs.len()), (2, 2));
+        let gap = |layout: &EventLayout| layout.glyphs[1].x - layout.glyphs[0].x;
+        assert!(
+            gap(&on) < gap(&off) - 0.1,
+            "kerning off {} should be wider than on {}",
+            gap(&off),
+            gap(&on)
+        );
     }
 
     #[test]

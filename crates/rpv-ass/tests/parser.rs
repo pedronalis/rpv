@@ -37,6 +37,7 @@ fn script_info_headers_and_bom_crlf() {
         PlayResX: 1280\r\n\
         PlayResY: 720\r\n\
         ScaledBorderAndShadow: yes\r\n\
+        Kerning: yes\r\n\
         WrapStyle: 3\r\n\
         YCbCr Matrix: PC.709\r\n\
         Timer: 50.5\r\n";
@@ -44,6 +45,7 @@ fn script_info_headers_and_bom_crlf() {
     assert_eq!(script.info.play_res_x, Some(1280));
     assert_eq!(script.info.play_res_y, Some(720));
     assert_eq!(script.info.scaled_border_and_shadow, Some(true));
+    assert_eq!(script.info.kerning, Some(true));
     assert_eq!(script.info.wrap_style, Some(3));
     assert_eq!(script.info.ycbcr_matrix, Some(YcbcrMatrix::Pc709));
     assert_eq!(script.info.timer, Some(50.5));
@@ -54,6 +56,8 @@ fn script_info_headers_and_bom_crlf() {
     );
     assert_eq!(matrix.info.ycbcr_matrix, Some(YcbcrMatrix::Tv601));
     assert_eq!(matrix.info.scaled_border_and_shadow, Some(false));
+    // libass leaves Kerning at zero when the header is absent, so the default is not "on".
+    assert_eq!(matrix.info.kerning, None);
     assert_eq!(matrix.format, ScriptFormat::Ssa);
 
     let hdr = parse_script("[Script Info]\nYCbCr Matrix: TV.2020\n");

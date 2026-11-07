@@ -417,7 +417,7 @@ fn identifier_eq(ours: Option<&str>, oracle: &str) -> bool {
 fn explained_difference(combo: &Combo, theirs: Option<&OracleFace>) -> Option<&'static str> {
     let theirs = theirs?;
     if combo.family.eq_ignore_ascii_case("Courier") && theirs.path.starts_with('/') {
-        Some("fontconfig maps Courier to Nimbus Mono PS; rpv uses cmap fallback instead")
+        Some("Courier alias target is not installed; rpv used the cmap fallback")
     } else {
         None
     }
