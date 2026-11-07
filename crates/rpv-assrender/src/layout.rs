@@ -5,19 +5,18 @@
 //! character coverage, shape with HarfRust, wrap the lines, place them with the style margins and
 //! alignment, and finally push non-positioned events of the same layer apart.
 //!
-//! This slice stops before rasterization. `EventLayout::ink` is the box the event's glyphs (plus
+//! This stage stops before rasterization. `EventLayout::ink` is the box the event's glyphs (plus
 //! border, shadow and bevel padding) cover, which is what the libass oracle's image list exposes;
-//! `GlyphLayout` carries the rest of the state the rasterizer will need.
+//! `GlyphLayout` carries the state the rasterizer consumes in `render.rs`.
 
-use crate::state::{ClipState, EffectKind, GlyphStyle, RenderState, StyleData, default_style};
 use crate::FontSelector;
+use crate::drawing::{Drawing, parse_drawing};
+use crate::state::{ClipState, EffectKind, GlyphStyle, RenderState, StyleData, default_style};
 use rpv_ass::{KaraokeKind, Script, Span};
 use rpv_text::catalog::FaceRef;
+use rpv_text::outline::Outline;
 use rpv_text::shape::{FaceShaper, FontMetrics, GlyphBounds};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 /// A rectangle in output pixels. `x`/`y` are the top-left corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +87,9 @@ pub struct Karaoke {
     pub progress: f64,
     /// libass fills right-to-left when the event's `\frz` is between 90 and 270 degrees.
     pub reversed: bool,
+    /// Device-space horizontal extent of this glyph's karaoke word.
+    pub word_left: f64,
+    pub word_right: f64,
 }
 
 impl Default for Karaoke {
@@ -96,6 +98,8 @@ impl Default for Karaoke {
             kind: None,
             progress: 0.0,
             reversed: false,
+            word_left: 0.0,
+            word_right: 0.0,
         }
     }
 }
@@ -117,6 +121,22 @@ pub struct GlyphLayout {
     pub rotate_z: f64,
     pub shear_x: f64,
     pub shear_y: f64,
+    /// Font pixel size used to extract the outline (0 for drawings).
+    pub size: f64,
+    /// Ascender and descender in output pixels, for shear and border-style 3 boxes.
+    pub asc: f64,
+    pub desc: f64,
+    /// Rotation origin in output pixels (`\org`, or the event's base point).
+    pub center_x: f64,
+    pub center_y: f64,
+    /// `\pbo` baseline offset of drawings, in script pixels.
+    pub pbo: f64,
+    /// `BorderStyle` of the glyph (1 outline, 3 opaque box).
+    pub border_style: i32,
+    /// Vector drawing instead of a font glyph.
+    pub drawing: Option<Arc<Drawing>>,
+    /// `\p` scale of the drawing.
+    pub drawing_scale: u32,
     /// Primary, secondary, outline and back colours, with `\fad` already applied to alpha.
     pub colors: [rpv_ass::Color; 4],
     /// Alpha of each colour before the fade multiplier, as libass keeps for karaoke shadows.
@@ -155,15 +175,17 @@ pub struct EventLayout {
 
 /// All events visible at one timestamp, in layer/read-order order.
 #[derive(Clone, Debug, Default)]
-pub struct Frame {
+pub struct LayoutFrame {
     pub events: Vec<EventLayout>,
 }
 
-pub struct Renderer {
+pub struct LayoutEngine {
     fonts: FontManager,
     styles: Vec<Arc<StyleData>>,
     events: Vec<EventData>,
     play_res: (u32, u32),
+    layout_res: (u32, u32),
+    scaled_border_and_shadow: bool,
     wrap_style: u8,
     width: u32,
     height: u32,
@@ -171,6 +193,8 @@ pub struct Renderer {
     screen_scale_y: f64,
     border_scale_x: f64,
     border_scale_y: f64,
+    blur_scale_x: f64,
+    blur_scale_y: f64,
 }
 
 struct EventData {
@@ -197,14 +221,22 @@ struct FontManager {
     chars: HashMap<(String, u16, bool, char), Option<FaceRef>>,
     metrics: HashMap<(u32, u64), Option<FontMetrics>>,
     bounds: HashMap<(u32, u32, u64), Option<GlyphBounds>>,
+    outlines: HashMap<(u32, u32, u64), Option<Arc<Outline>>>,
+    drawings: HashMap<String, Option<Arc<Drawing>>>,
 }
 
 impl FontManager {
     fn new(selector: FontSelector) -> Self {
-        let default_family = ["Inter", "DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial"]
-            .into_iter()
-            .find(|family| selector.has_family(family))
-            .map(str::to_string);
+        let default_family = [
+            "Inter",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Arial",
+        ]
+        .into_iter()
+        .find(|family| selector.has_family(family))
+        .map(str::to_string);
         Self {
             selector,
             default_family,
@@ -214,6 +246,8 @@ impl FontManager {
             chars: HashMap::new(),
             metrics: HashMap::new(),
             bounds: HashMap::new(),
+            outlines: HashMap::new(),
+            drawings: HashMap::new(),
         }
     }
 
@@ -294,6 +328,31 @@ impl FontManager {
         bounds
     }
 
+    /// Glyph outline in screen orientation (y down), cached per face/glyph/size.
+    fn outline(&mut self, face: &FaceRef, glyph_id: u32, size: f64) -> Option<Arc<Outline>> {
+        let key = (face.order, glyph_id, size.to_bits());
+        if let Some(cached) = self.outlines.get(&key) {
+            return cached.clone();
+        }
+        let outline = self
+            .shaper(face)
+            .and_then(|shaper| shaper.outline(glyph_id, size).ok().flatten())
+            .map(|outline| Arc::new(outline.flip_y()));
+        self.outlines.insert(key, outline.clone());
+        outline
+    }
+
+    fn drawing(&mut self, text: &str) -> Option<Arc<Drawing>> {
+        if let Some(cached) = self.drawings.get(text) {
+            return cached.clone();
+        }
+        let drawing = parse_drawing(text)
+            .filter(|drawing| !drawing.is_empty())
+            .map(Arc::new);
+        self.drawings.insert(text.to_string(), drawing.clone());
+        drawing
+    }
+
     fn shape(
         &mut self,
         face: &FaceRef,
@@ -308,20 +367,24 @@ impl FontManager {
     }
 }
 
-impl Renderer {
+/// The output-pixel scales the raster stage needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Scales {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub border_x: f64,
+    pub border_y: f64,
+    pub blur_x: f64,
+    pub blur_y: f64,
+}
+
+impl LayoutEngine {
     /// Builds a layout engine for one ASS script.
     ///
-    /// `width`/`height` are the video area in pixels; PlayRes (and LayoutRes, when present) come
-    /// from the script. Fonts are looked up through `fonts`.
-    pub fn new(
-        script: &Script,
-        fonts: FontSelector,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, String> {
-        if width == 0 || height == 0 {
-            return Err("video area must be non-empty".into());
-        }
+    /// PlayRes (and LayoutRes, when present) come from the script. The output area defaults to
+    /// PlayRes and can be changed with [`LayoutEngine::set_frame_size`]; fonts are looked up
+    /// through `fonts`.
+    pub fn new(script: &Script, fonts: FontSelector) -> Self {
         let play_res = match (script.info.play_res_x, script.info.play_res_y) {
             (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
             (None, None) => (384, 288),
@@ -335,17 +398,6 @@ impl Renderer {
             (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
             _ => play_res,
         };
-        let screen_scale_x = f64::from(width) / f64::from(play_res.0);
-        let screen_scale_y = f64::from(height) / f64::from(play_res.1);
-        let blur_scale_x = f64::from(width) / f64::from(layout_res.0);
-        let blur_scale_y = f64::from(height) / f64::from(layout_res.1);
-        let (border_scale_x, border_scale_y) =
-            if script.info.scaled_border_and_shadow.unwrap_or(false) {
-                (screen_scale_x, screen_scale_y)
-            } else {
-                (blur_scale_x, blur_scale_y)
-            };
-
         let styles: Vec<Arc<StyleData>> = script
             .styles
             .iter()
@@ -372,26 +424,85 @@ impl Renderer {
                 margin_v: event.margin_v,
             })
             .collect();
-
-        Ok(Self {
+        let mut engine = Self {
             fonts: FontManager::new(fonts),
             styles,
             events,
             play_res,
+            layout_res,
+            scaled_border_and_shadow: script.info.scaled_border_and_shadow.unwrap_or(false),
             wrap_style: script.info.wrap_style.unwrap_or(0),
-            width,
-            height,
-            screen_scale_x,
-            screen_scale_y,
-            border_scale_x,
-            border_scale_y,
-        })
+            width: play_res.0,
+            height: play_res.1,
+            screen_scale_x: 1.0,
+            screen_scale_y: 1.0,
+            border_scale_x: 1.0,
+            border_scale_y: 1.0,
+            blur_scale_x: 1.0,
+            blur_scale_y: 1.0,
+        };
+        engine.set_frame_size(play_res.0, play_res.1, play_res.0, play_res.1);
+        engine
+    }
+
+    /// Sets the output bitmap area (`frame_w` x `frame_h`) and the video area used to scale the
+    /// script. A zero video size means "same as the frame".
+    pub fn set_frame_size(&mut self, frame_w: u32, frame_h: u32, video_w: u32, video_h: u32) {
+        let video_w = if video_w == 0 { frame_w } else { video_w };
+        let video_h = if video_h == 0 { frame_h } else { video_h };
+        self.width = frame_w.max(1);
+        self.height = frame_h.max(1);
+        let video_w = f64::from(video_w.max(1));
+        let video_h = f64::from(video_h.max(1));
+        self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
+        self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
+        self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
+        self.blur_scale_y = video_h / f64::from(self.layout_res.1.max(1));
+        if self.scaled_border_and_shadow {
+            self.border_scale_x = self.screen_scale_x;
+            self.border_scale_y = self.screen_scale_y;
+        } else {
+            self.border_scale_x = self.blur_scale_x;
+            self.border_scale_y = self.blur_scale_y;
+        }
+    }
+
+    /// Scales used by the raster stage for this frame size.
+    pub fn scales(&self) -> Scales {
+        Scales {
+            screen_x: self.screen_scale_x,
+            screen_y: self.screen_scale_y,
+            border_x: self.border_scale_x,
+            border_y: self.border_scale_y,
+            blur_x: self.blur_scale_x,
+            blur_y: self.blur_scale_y,
+        }
+    }
+
+    /// Frame area in pixels.
+    pub fn frame_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Glyph outline in screen orientation, for the raster stage.
+    pub fn glyph_outline(
+        &mut self,
+        face: &FaceRef,
+        glyph_id: u32,
+        size: f64,
+    ) -> Option<Arc<Outline>> {
+        self.fonts.outline(face, glyph_id, size)
     }
 
     /// Lays out every visible event at `time_ms`, resolving collisions within each layer.
-    pub fn layout(&mut self, time_ms: i64) -> Frame {
+    pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
+        // A crafted script can stack thousands of events on one instant; bound the work per
+        // frame while keeping far more events than any real subtitle track uses.
         let visible: Vec<usize> = (0..self.events.len())
-            .filter(|&index| self.events[index].start_ms <= time_ms && time_ms < self.events[index].end_ms)
+            .filter(|&index| {
+                self.events[index].start_ms <= time_ms && time_ms < self.events[index].end_ms
+            })
+            .take(512)
             .collect();
         let mut events: Vec<EventLayout> = visible
             .into_iter()
@@ -428,7 +539,7 @@ impl Renderer {
             }
             start = end;
         }
-        Frame { events }
+        LayoutFrame { events }
     }
 
     /// Lays out one dialogue without collision resolution. `index` is its position in the
@@ -486,10 +597,9 @@ impl Renderer {
         } else {
             style.margin_v
         };
-        let max_text_width = (f64::from(self.play_res.0)
-            - f64::from(margin_l)
-            - f64::from(margin_r))
-            * self.screen_scale_x;
+        let max_text_width =
+            (f64::from(self.play_res.0) - f64::from(margin_l) - f64::from(margin_r))
+                * self.screen_scale_x;
         let wrap_style = state.wrap_style;
         let words = karaoke_words(&chars);
 
@@ -534,7 +644,13 @@ impl Renderer {
                 let mut max_border_y = 0.0f64;
                 for glyph in &line.glyphs {
                     let glyph_style = &chars[glyph.char_index].style;
-                    if let Some(metrics) = self.fonts.metrics(&glyph.face, glyph.size) {
+                    if let Some(drawing) = &glyph.drawing {
+                        let scale_y = glyph_style.scale_y
+                            * drawing_unit(glyph.drawing_scale)
+                            * self.screen_scale_y;
+                        asc = asc.max((drawing.height - glyph.pbo) * scale_y);
+                        desc = desc.max(glyph.pbo * scale_y);
+                    } else if let Some(metrics) = self.fonts.metrics(&glyph.face, glyph.size) {
                         asc = asc.max(metrics.ascender * glyph_style.scale_y);
                         desc = desc.max(metrics.descender * glyph_style.scale_y);
                     }
@@ -688,9 +804,36 @@ impl Renderer {
             let glyph_style = &char.style;
             let x = device_x + glyph.x;
             let y = device_y + line_y[line_of_char[&glyph.char_index]];
-            let bounds = self.fonts.bounds(&glyph.face, glyph.glyph_id, glyph.size);
+            let unit = drawing_unit(glyph.drawing_scale);
+            let (ink_scale_x, ink_scale_y, asc, desc, bounds) =
+                if let Some(drawing) = &glyph.drawing {
+                    let scale_x = glyph_style.scale_x * unit * self.screen_scale_x;
+                    let scale_y = glyph_style.scale_y * unit * self.screen_scale_y;
+                    let asc_units = drawing.height - glyph.pbo;
+                    (
+                        scale_x,
+                        scale_y,
+                        asc_units * scale_y,
+                        glyph.pbo * scale_y,
+                        Some(GlyphBounds {
+                            x_min: drawing.bbox.0,
+                            x_max: drawing.bbox.2,
+                            y_min: asc_units - drawing.bbox.3,
+                            y_max: asc_units - drawing.bbox.1,
+                        }),
+                    )
+                } else {
+                    let metrics = self.fonts.metrics(&glyph.face, glyph.size);
+                    (
+                        glyph_style.scale_x,
+                        glyph_style.scale_y,
+                        metrics.map_or(0.0, |m| m.ascender * glyph_style.scale_y),
+                        metrics.map_or(0.0, |m| m.descender * glyph_style.scale_y),
+                        self.fonts.bounds(&glyph.face, glyph.glyph_id, glyph.size),
+                    )
+                };
             let glyph_ink = bounds.map(|bounds| {
-                glyph_ink_rect(bounds, x, y, glyph_style, center)
+                glyph_ink_rect(bounds, x, y, glyph_style, center, ink_scale_x, ink_scale_y)
             });
             if let Some(true_box) = glyph_ink {
                 // libass hands FreeType bitmaps padded to a 16-pixel allocation unit; the
@@ -732,6 +875,15 @@ impl Renderer {
                 rotate_z: glyph_style.frz,
                 shear_x: glyph_style.fax,
                 shear_y: glyph_style.fay,
+                size: glyph.size,
+                asc,
+                desc,
+                center_x: center.0,
+                center_y: center.1,
+                pbo: glyph.pbo,
+                border_style: glyph_style.border_style,
+                drawing: glyph.drawing.clone(),
+                drawing_scale: glyph.drawing_scale,
                 colors: glyph_style.colors,
                 pre_fade_alpha: [
                     glyph_style.pre_fade[0].alpha,
@@ -856,6 +1008,10 @@ struct StyledChar {
     face: Option<FaceRef>,
     /// Pixel size used for shaping.
     size: f64,
+    /// Vector drawing carried by this glyph (`\p`).
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
 }
 
 fn build_chars(
@@ -869,11 +1025,13 @@ fn build_chars(
     let mut chars: Vec<StyledChar> = Vec::new();
     let mut last: Option<GlyphStyle> = None;
     for span in spans {
+        // Crafted scripts can carry megabytes of text; bound the per-event glyph list.
+        if chars.len() >= 2048 {
+            break;
+        }
         let mut emit = |ch: char, chars: &mut Vec<StyledChar>, state: &mut RenderState| {
             let style = state.snapshot();
-            let starts_new_run = last
-                .as_ref()
-                .is_none_or(|last| style.starts_new_run(last));
+            let starts_new_run = last.as_ref().is_none_or(|last| style.starts_new_run(last));
             last = Some(style.clone());
             let size = style.font_size.abs() * screen_scale_y;
             // libass carries a font for the `\N` glyph too; it contributes line metrics even
@@ -885,6 +1043,9 @@ fn build_chars(
                 starts_new_run,
                 face,
                 size,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
             });
             // libass clears the karaoke marker after emitting the glyph that carries it.
             state.effect_kind = EffectKind::None;
@@ -892,11 +1053,35 @@ fn build_chars(
             state.effect_skip_timing = 0;
             state.reset_effect = false;
         };
-        // `\p` switches to vector drawing text; its bytes are path commands, not glyphs. Vector
-        // shape layout belongs to the raster stage, so consume the run without emitting glyphs.
+        // `\p` switches to vector drawing text: the literal run is one object that occupies the
+        // width of its control box, exactly like libass's object-replacement glyph.
         if state.drawing_scale > 0 {
-            if let Span::Tags(tags) = span {
-                state.apply_tags(tags, 1.0, styles, event_style);
+            match span {
+                Span::Text(text) => {
+                    if let Some(drawing) = fonts.drawing(text) {
+                        let style = state.snapshot();
+                        let starts_new_run =
+                            last.as_ref().is_none_or(|last| style.starts_new_run(last));
+                        last = Some(style.clone());
+                        let face = fonts.face_for(&style, ' ');
+                        chars.push(StyledChar {
+                            ch: '\u{fffc}',
+                            style,
+                            starts_new_run,
+                            face,
+                            size: 0.0,
+                            drawing: Some(drawing),
+                            drawing_scale: state.drawing_scale,
+                            pbo: state.pbo,
+                        });
+                        state.effect_kind = EffectKind::None;
+                        state.effect_timing = 0;
+                        state.effect_skip_timing = 0;
+                        state.reset_effect = false;
+                    }
+                }
+                Span::Tags(tags) => state.apply_tags(tags, 1.0, styles, event_style),
+                Span::Break(_) | Span::HardSpace => {}
             }
             continue;
         }
@@ -963,6 +1148,9 @@ struct RunGlyph {
     size: f64,
     offset_x: f64,
     advance: f64,
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
 }
 
 #[derive(Clone)]
@@ -974,6 +1162,15 @@ struct PlacedGlyph {
     x: f64,
     offset_x: f64,
     advance: f64,
+    drawing: Option<Arc<Drawing>>,
+    drawing_scale: u32,
+    pbo: f64,
+}
+
+/// libass divides drawing coordinates by `2^(\p - 1)`.
+fn drawing_unit(scale: u32) -> f64 {
+    let shift = scale.saturating_sub(1).min(60);
+    1.0 / (1u64 << shift) as f64
 }
 
 struct ExplicitLine {
@@ -1026,6 +1223,8 @@ fn shape_line(
                 || current.starts_new_run
                 || current.face != previous.face
                 || current.size != previous.size
+                || current.drawing.is_some()
+                || previous.drawing.is_some()
                 || script_of(current.ch) != script_of(previous.ch)
                 || current.style.spacing != 0.0
             {
@@ -1037,6 +1236,33 @@ fn shape_line(
         let Some(face) = first.face.clone() else {
             continue;
         };
+        let mut glyphs = Vec::with_capacity(run_chars.len());
+        if let Some(drawing) = &first.drawing {
+            let style = &first.style;
+            let unit = drawing_unit(first.drawing_scale);
+            let advance =
+                (drawing.advance * style.scale_x * unit * screen_scale_x * 64.0).round() / 64.0;
+            let char_index = run_chars[0];
+            *char_widths.entry(char_index).or_insert(0.0) += advance;
+            glyphs.push(RunGlyph {
+                char_index,
+                glyph_id: 0,
+                face,
+                size: 0.0,
+                offset_x: 0.0,
+                advance,
+                drawing: Some(drawing.clone()),
+                drawing_scale: first.drawing_scale,
+                pbo: first.pbo,
+            });
+            runs.push(ShapedRun {
+                level,
+                start_char: run_chars[0],
+                end_char: *run_chars.last().unwrap(),
+                glyphs,
+            });
+            continue;
+        }
         let text: String = run_chars.iter().map(|&index| chars[index].ch).collect();
         let size = first.size;
         let rtl = level % 2 == 1;
@@ -1049,7 +1275,6 @@ fn shape_line(
             cluster_starts.push((byte, index));
             byte += chars[index].ch.len_utf8();
         }
-        let mut glyphs = Vec::with_capacity(shaped.len());
         for glyph in shaped {
             let char_index = cluster_starts
                 .iter()
@@ -1060,8 +1285,7 @@ fn shape_line(
             let style = &chars[char_index].style;
             let spacing = style.spacing * screen_scale_x * style.scale_x;
             // libass stores advances as 26.6 integers (`ass_lrint` on every shaped advance).
-            let advance =
-                ((glyph.advance_x * style.scale_x + spacing) * 64.0).round() / 64.0;
+            let advance = ((glyph.advance_x * style.scale_x + spacing) * 64.0).round() / 64.0;
             let offset_x = (glyph.offset_x * style.scale_x * 64.0).round() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             glyphs.push(RunGlyph {
@@ -1071,6 +1295,9 @@ fn shape_line(
                 size,
                 offset_x,
                 advance,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
             });
         }
         runs.push(ShapedRun {
@@ -1103,15 +1330,13 @@ fn wrap_line(
     for i in 0..indexes.len() {
         line_width += widths[i];
         let breakable = chars[indexes[i]].ch == ' ';
-        let at = if line_width >= max_width
-            && !breakable
-            && wrap_style != 2
-            && last_breakable.is_some()
-        {
-            last_breakable
-        } else {
-            None
-        };
+        let at =
+            if line_width >= max_width && !breakable && wrap_style != 2 && last_breakable.is_some()
+            {
+                last_breakable
+            } else {
+                None
+            };
         if breakable {
             last_breakable = Some(i);
         }
@@ -1138,7 +1363,13 @@ fn wrap_line(
     lines
 }
 
-fn trimmed_width(chars: &[StyledChar], indexes: &[usize], widths: &[f64], start: usize, end: usize) -> f64 {
+fn trimmed_width(
+    chars: &[StyledChar],
+    indexes: &[usize],
+    widths: &[f64],
+    start: usize,
+    end: usize,
+) -> f64 {
     let mut start = start;
     let mut end = end;
     while start < end && chars[indexes[start]].ch == ' ' {
@@ -1256,6 +1487,9 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
                 x: pen + glyph.offset_x,
                 offset_x: glyph.offset_x,
                 advance: glyph.advance,
+                drawing: glyph.drawing.clone(),
+                drawing_scale: glyph.drawing_scale,
+                pbo: glyph.pbo,
             });
             pen += glyph.advance;
         }
@@ -1265,15 +1499,15 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
 
 fn script_of(ch: char) -> u8 {
     match ch as u32 {
-        0x0041..=0x024F => 1,       // Latin
-        0x0370..=0x03FF => 2,       // Greek
-        0x0400..=0x04FF => 3,       // Cyrillic
-        0x0590..=0x05FF => 4,       // Hebrew
-        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5, // Arabic
-        0x0900..=0x0DFF => 6,       // Indic
-        0x0E00..=0x0E7F => 7,       // Thai/Lao
-        0x1100..=0x11FF | 0xAC00..=0xD7AF => 8, // Hangul
-        0x3040..=0x30FF => 9,       // Hiragana/Katakana
+        0x0041..=0x024F => 1,                                        // Latin
+        0x0370..=0x03FF => 2,                                        // Greek
+        0x0400..=0x04FF => 3,                                        // Cyrillic
+        0x0590..=0x05FF => 4,                                        // Hebrew
+        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5,    // Arabic
+        0x0900..=0x0DFF => 6,                                        // Indic
+        0x0E00..=0x0E7F => 7,                                        // Thai/Lao
+        0x1100..=0x11FF | 0xAC00..=0xD7AF => 8,                      // Hangul
+        0x3040..=0x30FF => 9,                                        // Hiragana/Katakana
         0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => 10, // Han
         _ => 0,
     }
@@ -1285,7 +1519,11 @@ fn bidi_levels(chars: &[StyledChar], indexes: &[usize], base_rtl: bool) -> Vec<u
     for &index in indexes {
         levels.push(match bidi_class(chars[index].ch) {
             BidiClass::L => Some(base),
-            BidiClass::R | BidiClass::Al => Some(if base.is_multiple_of(2) { base + 1 } else { base }),
+            BidiClass::R | BidiClass::Al => Some(if base.is_multiple_of(2) {
+                base + 1
+            } else {
+                base
+            }),
             BidiClass::En | BidiClass::An => Some(2),
             BidiClass::Nsm => None,
             BidiClass::B => Some(base),
@@ -1333,7 +1571,10 @@ fn bidi_levels(chars: &[StyledChar], indexes: &[usize], base_rtl: bool) -> Vec<u
             *slot = Some(level);
         }
     }
-    levels.into_iter().map(|level| level.unwrap_or(base)).collect()
+    levels
+        .into_iter()
+        .map(|level| level.unwrap_or(base))
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1353,16 +1594,38 @@ fn bidi_class(ch: char) -> BidiClass {
     let c = ch as u32;
     match c {
         0x0A | 0x0D | 0x2029 => BidiClass::B,
-        0x09 | 0x0B | 0x0C | 0x20 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F
+        0x09
+        | 0x0B
+        | 0x0C
+        | 0x20
+        | 0x00A0
+        | 0x1680
+        | 0x2000..=0x200A
+        | 0x202F
+        | 0x205F
         | 0x3000 => BidiClass::Ws,
         0x30..=0x39 | 0x00B2 | 0x00B3 | 0x00B9 => BidiClass::En,
         0x0660..=0x0669 | 0x066B | 0x066C | 0x06F0..=0x06F9 => BidiClass::An,
-        0x0300..=0x036F | 0x0591..=0x05BD | 0x05BF | 0x05C1 | 0x05C2 | 0x05C4 | 0x05C5
-        | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC
-        | 0x06DF..=0x06E4 | 0x06E7 | 0x06E8 | 0x06EA..=0x06ED => BidiClass::Nsm,
+        0x0300..=0x036F
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1
+        | 0x05C2
+        | 0x05C4
+        | 0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7
+        | 0x06E8
+        | 0x06EA..=0x06ED => BidiClass::Nsm,
         0x0590..=0x05FF | 0x07C0..=0x085F | 0xFB1D..=0xFB4F => BidiClass::R,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF => BidiClass::Al,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            BidiClass::Al
+        }
         _ if ch.is_alphabetic() => BidiClass::L,
         _ => BidiClass::On,
     }
@@ -1442,7 +1705,9 @@ fn apply_karaoke(
         let Some(word) = words.get(text_indexes[index]).and_then(Option::as_ref) else {
             continue;
         };
-        let entry = bounds.entry(word.index).or_insert((f64::INFINITY, f64::NEG_INFINITY));
+        let entry = bounds
+            .entry(word.index)
+            .or_insert((f64::INFINITY, f64::NEG_INFINITY));
         entry.0 = entry.0.min(glyph.x);
         entry.1 = entry.1.max(glyph.x + glyph.advance);
     }
@@ -1457,18 +1722,23 @@ fn apply_karaoke(
             EffectKind::None => continue,
         };
         let progress = if word.end_ms > word.start_ms {
-            ((now_ms - word.start_ms) as f64 / (word.end_ms - word.start_ms) as f64)
-                .clamp(0.0, 1.0)
+            ((now_ms - word.start_ms) as f64 / (word.end_ms - word.start_ms) as f64).clamp(0.0, 1.0)
         } else if now_ms >= word.start_ms {
             1.0
         } else {
             0.0
         };
         let frz = word.frz.rem_euclid(360.0);
+        let (word_left, word_right) = bounds
+            .get(&word.index)
+            .copied()
+            .unwrap_or((glyph.x, glyph.x + glyph.advance));
         glyph.karaoke = Karaoke {
             kind: Some(kind),
             progress,
             reversed: frz > 90.0 && frz < 270.0,
+            word_left,
+            word_right,
         };
         let _ = chars;
     }
@@ -1480,6 +1750,8 @@ fn glyph_ink_rect(
     y: f64,
     style: &GlyphStyle,
     center: (f64, f64),
+    scale_x: f64,
+    scale_y: f64,
 ) -> Rect {
     let corners = [
         (bounds.x_min, bounds.y_min),
@@ -1498,8 +1770,8 @@ fn glyph_ink_rect(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for (gx, gy) in corners {
-        let local_x = gx * style.scale_x * flatten_x + style.fax * gy * style.scale_y;
-        let local_y = -gy * style.scale_y * flatten_y + style.fay * gx * style.scale_x;
+        let local_x = gx * scale_x * flatten_x + style.fax * gy * scale_y;
+        let local_y = -gy * scale_y * flatten_y + style.fay * gx * scale_x;
         let px = x + local_x;
         let py = y + local_y;
         let (px, py) = if style.frz == 0.0 {
@@ -1605,22 +1877,28 @@ mod tests {
         Path::new("/usr/share/fonts/msttcore/arial.ttf").exists()
     }
 
-    fn renderer(text: &str, wrap: u8) -> Renderer {
+    fn renderer(text: &str, wrap: u8) -> LayoutEngine {
         let script = rpv_ass::parse_script(&text.replace("{wrap}", &wrap.to_string()));
-        Renderer::new(&script, FontSelector::new(&[], &[]), 384, 288).unwrap()
+        let mut engine = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        engine.set_frame_size(384, 288, 384, 288);
+        engine
     }
 
-    fn event(text: &str, wrap: u8) -> Renderer {
+    fn event(text: &str, wrap: u8) -> LayoutEngine {
         let script = format!("{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{text}");
         renderer(&script, wrap)
     }
 
-    fn one(renderer: &mut Renderer, time: i64) -> EventLayout {
+    fn one(renderer: &mut LayoutEngine, time: i64) -> EventLayout {
         renderer.layout(time).events.into_iter().next().unwrap()
     }
 
     fn line_count(event: &EventLayout) -> usize {
-        let mut ys: Vec<i32> = event.glyphs.iter().map(|glyph| glyph.y.round() as i32).collect();
+        let mut ys: Vec<i32> = event
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.y.round() as i32)
+            .collect();
         ys.sort_unstable();
         ys.dedup();
         ys.len()
@@ -1656,7 +1934,13 @@ mod tests {
         let naive = one(&mut naive, 1500);
         let smart = one(&mut smart, 1500);
         let width = |event: &EventLayout| event.rect.width;
-        assert_ne!(width(&naive), width(&smart), "naive {:?} smart {:?}", naive.rect, smart.rect);
+        assert_ne!(
+            width(&naive),
+            width(&smart),
+            "naive {:?} smart {:?}",
+            naive.rect,
+            smart.rect
+        );
     }
 
     #[test]
@@ -1710,10 +1994,7 @@ mod tests {
             eprintln!("skipping: Arial not installed");
             return;
         }
-        let mut renderer = event(
-            r"{\an7\move(100,100,200,100,0,1000)\pos(300,300)}x",
-            0,
-        );
+        let mut renderer = event(r"{\an7\move(100,100,200,100,0,1000)\pos(300,300)}x", 0);
         let at_start = one(&mut renderer, 1000);
         let halfway = one(&mut renderer, 1500);
         assert!((at_start.rect.x - 100).abs() <= 2, "{:?}", at_start.rect);
@@ -1815,7 +2096,6 @@ mod tests {
         assert!(frame.events[1].rect.y < frame.events[0].rect.y);
     }
 
-
     #[test]
     fn scale_spacing_and_rotation_tags_reach_the_glyphs() {
         if !has_arial() {
@@ -1863,10 +2143,7 @@ mod tests {
         };
         assert!(bigger > plain * 1.05, "{bigger} vs {plain}");
 
-        let mut renderer = event(
-            r"{\an7\pos(10,10)\bord4\shad2\blur3\be2\fax0.2}wide",
-            0,
-        );
+        let mut renderer = event(r"{\an7\pos(10,10)\bord4\shad2\blur3\be2\fax0.2}wide", 0);
         let layout = one(&mut renderer, 1500);
         let glyph = &layout.glyphs[0];
         assert_eq!(glyph.border, (4.0, 4.0));
@@ -1888,12 +2165,19 @@ mod tests {
             "ScaledBorderAndShadow: no\nLayoutResX: 200\nLayoutResY: 200",
         );
         let script = rpv_ass::parse_script(scaled);
-        let mut renderer = Renderer::new(&script, FontSelector::new(&[], &[]), 100, 100).unwrap();
+        let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        renderer.set_frame_size(100, 100, 100, 100);
         let with_sbas = one(&mut renderer, 1500);
         let script = rpv_ass::parse_script(&unscaled);
-        let mut renderer = Renderer::new(&script, FontSelector::new(&[], &[]), 100, 100).unwrap();
+        let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        renderer.set_frame_size(100, 100, 100, 100);
         let without = one(&mut renderer, 1500);
-        assert!(with_sbas.rect.width > without.rect.width + 5, "{:?} vs {:?}", with_sbas.rect, without.rect);
+        assert!(
+            with_sbas.rect.width > without.rect.width + 5,
+            "{:?} vs {:?}",
+            with_sbas.rect,
+            without.rect
+        );
     }
 
     #[test]
@@ -1935,6 +2219,9 @@ mod tests {
                 starts_new_run: false,
                 face: None,
                 size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
             })
             .collect();
         let indexes: Vec<usize> = (0..chars.len()).collect();
@@ -1948,6 +2235,9 @@ mod tests {
                 starts_new_run: false,
                 face: None,
                 size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
             })
             .collect::<Vec<_>>();
         let levels = bidi_levels(&latin, &[0, 1, 2], false);

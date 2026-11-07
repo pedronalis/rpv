@@ -1,11 +1,15 @@
-//! CPU subtitle pipeline for the rpv player: font selection and ASS glyph layout.
+//! CPU subtitle pipeline for the rpv player: font selection, ASS layout and rasterization.
 //!
 //! `rpv-assrender` is the CPU-side companion to `rpv-ass` (parsing) and `rpv-text` (shaping and
-//! rasterization). It selects fonts like libass 0.17, resolves the ASS override state, and lays
-//! out positioned glyphs for a video timestamp. Rasterization is the next slice.
+//! outlines). It selects fonts like libass 0.17, resolves the ASS override state, lays out
+//! positioned glyphs and draws them into libass-shaped `Image` masks for a video timestamp.
 #![forbid(unsafe_code)]
 
+mod drawing;
+mod geometry;
 mod layout;
+mod raster;
+mod render;
 mod state;
 
 use rpv_ass::Font as EmbeddedFont;
@@ -14,8 +18,9 @@ use rpv_text::catalog::Catalog;
 pub use rpv_text::catalog::FaceRef;
 
 pub use layout::{
-    Clip, ClipDrawing, EventLayout, Frame, GlyphLayout, Karaoke, Rect, Renderer,
+    Clip, ClipDrawing, EventLayout, GlyphLayout, Karaoke, LayoutEngine, LayoutFrame, Rect, Scales,
 };
+pub use render::{Frame, Image, Renderer};
 pub use rpv_ass::{Color, KaraokeKind};
 
 /// A font database built from Matroska attachments, ASS `[Fonts]` data and system fonts.

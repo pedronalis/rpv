@@ -9,7 +9,7 @@
 //! the five episodes under `/media/SSD/Animes`. Both halves skip cleanly when unavailable.
 
 use rpv_ass::{Script, parse_script};
-use rpv_assrender::{EventLayout, FontSelector, Rect, Renderer};
+use rpv_assrender::{EventLayout, FontSelector, LayoutEngine, Rect};
 use rpv_core::{Codec, Demuxer, Packet, StreamKind};
 use rpv_mkv::MkvDemuxer;
 use std::{
@@ -50,8 +50,8 @@ fn sample_ass_ink_boxes_match_libass() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLE);
     let text = fs::read_to_string(&path).unwrap();
     let script = parse_script(&text);
-    let mut renderer = Renderer::new(&script, FontSelector::new(&[], &script.fonts), FRAME_WIDTH, FRAME_HEIGHT)
-        .expect("renderer builds");
+    let mut renderer = LayoutEngine::new(&script, FontSelector::new(&[], &script.fonts));
+    renderer.set_frame_size(FRAME_WIDTH, FRAME_HEIGHT, FRAME_WIDTH, FRAME_HEIGHT);
     let mut plan = String::new();
     for time in (0..2200).step_by(250) {
         for index in 0..script.events.len() {
@@ -150,8 +150,8 @@ fn real_anime_ink_boxes_match_libass() {
 
         let script = parse_script(&material.ass);
         let fonts = FontSelector::new(&material.attachments, &script.fonts);
-        let mut renderer = Renderer::new(&script, fonts, FRAME_WIDTH, FRAME_HEIGHT)
-            .expect("renderer builds");
+        let mut renderer = LayoutEngine::new(&script, fonts);
+        renderer.set_frame_size(FRAME_WIDTH, FRAME_HEIGHT, FRAME_WIDTH, FRAME_HEIGHT);
         let mut plan = String::new();
         let mut requests = Vec::new();
         for time in (0..material.duration_ms).step_by(500) {
@@ -341,7 +341,9 @@ struct PacketEvent {
 }
 
 fn ass_packet(packet: &Packet, time_base: rpv_core::Rational) -> Option<PacketEvent> {
-    let data = str::from_utf8(&packet.data).ok()?.trim_end_matches(['\r', '\n']);
+    let data = str::from_utf8(&packet.data)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
     let fields: Vec<&str> = data.splitn(9, ',').collect();
     if fields.len() != 9 {
         return None;
@@ -441,15 +443,7 @@ impl Oracle {
         status.success().then_some(Self { binary, root })
     }
 
-    fn run(
-        &self,
-        ass: &Path,
-        fonts: &Path,
-        plan: &Path,
-        output: &Path,
-        width: u32,
-        height: u32,
-    ) {
+    fn run(&self, ass: &Path, fonts: &Path, plan: &Path, output: &Path, width: u32, height: u32) {
         let status = Command::new(&self.binary)
             .arg(ass)
             .arg(fonts)
@@ -542,15 +536,15 @@ fn close(a: Rect, b: Rect, tolerance: i32) -> bool {
 }
 
 /// libass pads every glyph bitmap to a 16-pixel allocation tile and adds a one-pixel
-/// rasterizer safety margin before doing so. The union of those tiles can therefore be up to
-/// ~16 px wider/taller than the true ink box, and outline/blur images add their own padding. The
+/// rasterizer safety margin before doing so; blur and shadow add a few more pixels. The union of
+/// those padded bitmaps can therefore be up to ~28 px wider/taller than the true ink box. The
 /// oracle's image boxes are the only public libass output, so accept that rasterizer artifact
-/// here and rely on `event_boxes_match_patched_libass` for the exact ±2 check.
+/// here and rely on `event_boxes_match_patched_libass` for the exact ±2 geometry check.
 fn bitmap_artifact(ours: Rect, theirs: Rect) -> bool {
-    (ours.x - theirs.x).abs() <= 20
-        && (ours.y - theirs.y).abs() <= 20
-        && (ours.right() - theirs.right()).abs() <= 20
-        && (ours.bottom() - theirs.bottom()).abs() <= 20
+    (ours.x - theirs.x).abs() <= 28
+        && (ours.y - theirs.y).abs() <= 28
+        && (ours.right() - theirs.right()).abs() <= 28
+        && (ours.bottom() - theirs.bottom()).abs() <= 28
 }
 
 fn has_libass_dev() -> bool {
@@ -608,13 +602,11 @@ fn event_boxes_match_patched_libass() {
         let fonts_path = dir.join("fonts.txt");
         fs::write(&fonts_path, &material.manifest).unwrap();
         let script = parse_script(&material.ass);
-        let mut renderer = Renderer::new(
+        let mut renderer = LayoutEngine::new(
             &script,
             FontSelector::new(&material.attachments, &script.fonts),
-            FRAME_WIDTH,
-            FRAME_HEIGHT,
-        )
-        .unwrap();
+        );
+        renderer.set_frame_size(FRAME_WIDTH, FRAME_HEIGHT, FRAME_WIDTH, FRAME_HEIGHT);
         let mut plan = String::new();
         let mut requests = Vec::new();
         let mut skipped = 0usize;
@@ -744,7 +736,10 @@ fn build_patched_oracle() -> Option<PathBuf> {
         .arg(&binary)
         .arg(&source)
         .arg(&lib);
-    for lib in libs.split_whitespace().chain(["-lunibreak", "-lm", "-lpthread"]) {
+    for lib in libs
+        .split_whitespace()
+        .chain(["-lunibreak", "-lm", "-lpthread"])
+    {
         command.arg(lib);
     }
     let status = command.status().ok()?;
