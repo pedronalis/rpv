@@ -435,3 +435,4 @@ impl Font {
     }
 }
 pub mod catalog;
+pub mod shape;

@@ -1,13 +1,22 @@
-//! ASS renderer foundation: font selection for libass-compatible subtitle layout.
+//! CPU subtitle pipeline for the rpv player: font selection and ASS glyph layout.
 //!
-//! This first slice only selects faces; shaping and rasterization stay in `rpv-text` and the
-//! renderer itself arrives in the next tasks.
+//! `rpv-assrender` is the CPU-side companion to `rpv-ass` (parsing) and `rpv-text` (shaping and
+//! rasterization). It selects fonts like libass 0.17, resolves the ASS override state, and lays
+//! out positioned glyphs for a video timestamp. Rasterization is the next slice.
 #![forbid(unsafe_code)]
+
+mod layout;
+mod state;
 
 use rpv_ass::Font as EmbeddedFont;
 use rpv_core::Attachment;
 use rpv_text::catalog::Catalog;
 pub use rpv_text::catalog::FaceRef;
+
+pub use layout::{
+    Clip, ClipDrawing, EventLayout, Frame, GlyphLayout, Karaoke, Rect, Renderer,
+};
+pub use rpv_ass::{Color, KaraokeKind};
 
 /// A font database built from Matroska attachments, ASS `[Fonts]` data and system fonts.
 ///
@@ -63,6 +72,16 @@ impl FontSelector {
         ch: char,
     ) -> Option<FaceRef> {
         self.catalog.select(family, bold_weight, italic, ch)
+    }
+
+    /// Font bytes behind a selected face, shared with the catalog.
+    pub fn face_data(&self, face: &FaceRef) -> Option<std::sync::Arc<[u8]>> {
+        self.catalog.face_data(face)
+    }
+
+    /// Whether the requested family (or one of its full/PostScript names) exists.
+    pub fn has_family(&self, family: &str) -> bool {
+        self.catalog.has_family(family)
     }
 }
 

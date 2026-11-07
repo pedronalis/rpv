@@ -184,6 +184,10 @@ fn parse_info(line: &str, script: &mut Script) {
         script.info.play_res_x = parse_resolution(value);
     } else if key.eq_ignore_ascii_case("PlayResY") {
         script.info.play_res_y = parse_resolution(value);
+    } else if key.eq_ignore_ascii_case("LayoutResX") {
+        script.info.layout_res_x = parse_resolution(value);
+    } else if key.eq_ignore_ascii_case("LayoutResY") {
+        script.info.layout_res_y = parse_resolution(value);
     } else if key.eq_ignore_ascii_case("ScaledBorderAndShadow") {
         script.info.scaled_border_and_shadow = Some(parse_bool(value));
     } else if key.eq_ignore_ascii_case("WrapStyle") {

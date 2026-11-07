@@ -38,6 +38,9 @@ pub enum ScriptFormat {
 pub struct ScriptInfo {
     pub play_res_x: Option<u32>,
     pub play_res_y: Option<u32>,
+    /// Canvas the ASS was authored on, when it differs from `PlayResX/Y`.
+    pub layout_res_x: Option<u32>,
+    pub layout_res_y: Option<u32>,
     pub scaled_border_and_shadow: Option<bool>,
     pub wrap_style: Option<u8>,
     pub ycbcr_matrix: Option<YcbcrMatrix>,

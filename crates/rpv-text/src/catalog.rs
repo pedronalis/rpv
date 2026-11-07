@@ -36,6 +36,8 @@ pub struct FaceRef {
     pub weight: u16,
     /// Whether the OS/2 `fsSelection` italic bit is set.
     pub italic: bool,
+    /// Stable position of the face in the catalog; distinguishes same-named attachments.
+    pub order: u32,
 }
 
 struct Face {
@@ -138,6 +140,7 @@ impl Face {
             index: self.index,
             weight: self.tt_weight.clamp(0, u16::MAX as i32) as u16,
             italic: self.italic,
+            order: self.order as u32,
         }
     }
 }
@@ -299,6 +302,29 @@ impl Catalog {
             face.order = order;
             face.attachment_name = attached_name.cloned();
             self.faces.push(face);
+        }
+    }
+
+    /// Whether a family, full name or PostScript name matches any discovered face.
+    pub fn has_family(&self, family: &str) -> bool {
+        let family = family.strip_prefix('@').unwrap_or(family);
+        self.faces
+            .iter()
+            .any(|face| face.matches_family(family) || face.matches_full_or_postscript(family))
+    }
+
+    /// Font bytes behind a selected face, for shaping and outline extraction.
+    ///
+    /// Attached faces are identified by their attachment name and face index; system faces by
+    /// their path and index. The returned bytes are shared with the catalog, not copied.
+    pub fn face_data(&self, face: &FaceRef) -> Option<Arc<[u8]>> {
+        let found = self
+            .faces
+            .iter()
+            .find(|candidate| candidate.order as u32 == face.order)?;
+        match &found.source {
+            Source::File(path) => std::fs::read(path).ok().map(Arc::from),
+            Source::Attached(data) => Some(data.clone()),
         }
     }
 

@@ -4,13 +4,9 @@ use rpv_ass::{
 use std::path::{Path, PathBuf};
 
 fn sample_path() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let generated = root.join("../../test-data/sample.ass");
-    if generated.exists() {
-        generated
-    } else {
-        root.join("tests/fixtures/sample.ass")
-    }
+    // `test-data/` is a git-ignored scratch directory; a leftover file there must not shadow the
+    // tracked fixture this test asserts against.
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.ass")
 }
 
 #[test]
