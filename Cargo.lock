@@ -1647,6 +1647,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vorbis"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ogg",
+]
+
+[[package]]
 name = "rpv-vp9"
 version = "0.1.0"
 dependencies = [
