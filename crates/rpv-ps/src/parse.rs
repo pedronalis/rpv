@@ -209,9 +209,9 @@ impl Kind {
             Codec::Ac3 => Some(Self::Ac3),
             Codec::Eac3 => Some(Self::Eac3),
             Codec::Aac => Some(Self::Adts),
-            Codec::Mp3 => Some(Self::MpegAudio),
+            Codec::Mp3 | Codec::Mp2 => Some(Self::MpegAudio),
             Codec::Dts => Some(Self::Dts),
-            Codec::Other(name) if name == "mp2" => Some(Self::MpegAudio),
+            Codec::Other(name) if name == "mp1" || name == "mp2" => Some(Self::MpegAudio),
             _ => None,
         }
     }

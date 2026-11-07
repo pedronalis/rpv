@@ -25,7 +25,11 @@ use rpv_core::{
     container::{Input, invalid},
     *,
 };
-use std::{collections::VecDeque, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    time::Duration,
+};
 
 /// FFmpeg scans at most this many bytes for the next start code.
 const MAX_SYNC: u64 = 100_000;
@@ -266,17 +270,74 @@ impl PsDemuxer {
     }
 
     /// Reads PES headers only, so the stream list is known before playback.
+    ///
+    /// While walking the probe window, the first bytes of each audio/video payload are kept so
+    /// the elementary-stream headers can fill width, height, sample rate and channels.
     fn scan(&mut self, limit: u64) -> Result<()> {
         let end = (self.pos + limit).min(self.reader.len());
+        let mut probes: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut probe_bytes = 0usize;
         while self.pos + 4 <= end {
             let header = match self.read_header() {
                 Ok(Some(header)) => header,
                 Ok(None) | Err(Error::Eof) => break,
                 Err(error) => return Err(error),
             };
+            let kind = self.tracks.get(header.stream).map(|track| track.kind);
+            if let Some(kind) = kind
+                && kind != StreamKind::Subtitle
+                && probe_bytes < rpv_probe::TOTAL_LIMIT
+            {
+                let entry = probes.entry(header.stream).or_default();
+                let take = header
+                    .length
+                    .min(rpv_probe::TRACK_LIMIT.saturating_sub(entry.len()))
+                    .min(rpv_probe::TOTAL_LIMIT - probe_bytes);
+                if take > 0 {
+                    let data = self.reader.vec(header.payload, take)?;
+                    entry.extend_from_slice(&data);
+                    probe_bytes += take;
+                }
+            }
             self.pos = header.payload + header.length as u64;
         }
+        self.apply_probes(probes);
         Ok(())
+    }
+
+    /// Fills picture size and audio parameters from the elementary-stream headers.
+    fn apply_probes(&mut self, probes: HashMap<usize, Vec<u8>>) {
+        for (position, data) in probes {
+            let Some(track) = self.tracks.get(position) else {
+                continue;
+            };
+            let index = track.index;
+            let probe = rpv_probe::probe(&track.codec, &data);
+            if let Some(info) = self.streams.iter_mut().find(|stream| stream.index == index) {
+                if probe.info.width > 0 {
+                    info.width = probe.info.width;
+                }
+                if probe.info.height > 0 {
+                    info.height = probe.info.height;
+                }
+                if probe.info.sample_rate > 0 {
+                    info.sample_rate = probe.info.sample_rate;
+                }
+                if probe.info.channels > 0 {
+                    info.channels = probe.info.channels;
+                }
+                if let Some(codec) = &probe.codec {
+                    info.codec = codec.clone();
+                }
+            }
+            if let Some(codec) = probe.codec
+                && let Some(track) = self.tracks.get_mut(position)
+                && track.codec != codec
+            {
+                track.codec = codec;
+                track.parser = new_parser(track.kind, &track.codec);
+            }
+        }
     }
 
     /// Estimates the duration from the first timestamp and the last one in the file.
@@ -388,8 +449,9 @@ impl PsDemuxer {
             extradata: Vec::new(),
             width: 0,
             height: 0,
-            sample_rate: 0,
-            channels: 0,
+            // DVD LPCM declares rate and channel count in its private header, already parsed.
+            sample_rate: pcm.map_or(0, |(rate, _, _)| rate),
+            channels: pcm.map_or(0, |(_, channels, _)| channels),
         });
         let parser = new_parser(kind, &codec);
         let position = self.tracks.len();
@@ -425,7 +487,7 @@ impl PsDemuxer {
         }
         match id {
             0x1e0..=0x1ef => Some((StreamKind::Video, video.unwrap_or(Codec::Mpeg2))),
-            0x1c0..=0x1df => Some((StreamKind::Audio, Codec::Mp3)),
+            0x1c0..=0x1df => Some((StreamKind::Audio, Codec::Mp2)),
             0x80..=0x87 => Some((StreamKind::Audio, Codec::Ac3)),
             0x88..=0x8f | 0x98..=0x9f => Some((StreamKind::Audio, Codec::Dts)),
             0xa0..=0xaf if pcm_dvd => Some((StreamKind::Audio, Codec::Other("pcm_dvd".into()))),
@@ -815,7 +877,7 @@ fn accepted(code: u32) -> bool {
 fn psm_codec(es_type: u8) -> Option<(StreamKind, Codec)> {
     Some(match es_type {
         0x01 | 0x02 => (StreamKind::Video, Codec::Mpeg2),
-        0x03 | 0x04 => (StreamKind::Audio, Codec::Mp3),
+        0x03 | 0x04 => (StreamKind::Audio, Codec::Mp2),
         0x0f => (StreamKind::Audio, Codec::Aac),
         0x10 => (StreamKind::Video, Codec::Mpeg4Asp),
         0x1b => (StreamKind::Video, Codec::H264),

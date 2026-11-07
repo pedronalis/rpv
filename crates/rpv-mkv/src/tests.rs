@@ -525,7 +525,7 @@ fn legacy_codec_ids_resolve_like_ffmpeg() {
     let id = |name: &str| resolve(name, &[], 48000, 48000, 2, 0).0;
     assert_eq!(id("A_AAC/MPEG2/LC"), Codec::Aac);
     assert_eq!(id("A_DTS/EXPRESS"), Codec::Dts);
-    assert_eq!(id("A_MPEG/L2"), Codec::Other("mp2".into()));
+    assert_eq!(id("A_MPEG/L2"), Codec::Mp2);
     assert_eq!(id("V_MPEG4/ISO/SP"), Codec::Mpeg4Asp);
     assert_eq!(
         resolve("A_PCM/INT/BIG", &[], 48000, 48000, 2, 24).0,

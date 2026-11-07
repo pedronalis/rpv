@@ -245,6 +245,55 @@ fn unwrap_ts(value: i64, reference: i64) -> i64 {
 
 type Held = (Vec<u8>, Option<i64>, Option<i64>, bool);
 
+/// Elementary-stream bytes kept while the probe window is open.
+#[derive(Default)]
+struct ProbeBuf {
+    data: Vec<u8>,
+}
+
+/// Appends PES payload bytes for a track until the per-track probing bound is reached.
+fn collect_probe(
+    probes: &mut HashMap<u16, ProbeBuf>,
+    tracks: &HashMap<u16, Track>,
+    pid: u16,
+    pusi: bool,
+    payload: &[u8],
+    total: &mut usize,
+) {
+    let Some(track) = tracks.get(&pid) else {
+        return;
+    };
+    if track.kind == StreamKind::Subtitle || *total >= rpv_probe::TOTAL_LIMIT {
+        return;
+    }
+    let entry = probes.entry(pid).or_default();
+    if entry.data.len() >= rpv_probe::TRACK_LIMIT {
+        return;
+    }
+    let body = if pusi {
+        // Strip the PES header; the elementary stream starts after its declared length.
+        if payload.len() < 9 || payload[..3] != [0, 0, 1] {
+            return;
+        }
+        let header = 9 + payload[8] as usize;
+        let Some(body) = payload.get(header..) else {
+            return;
+        };
+        body
+    } else {
+        if entry.data.is_empty() {
+            return;
+        }
+        payload
+    };
+    let take = body
+        .len()
+        .min(rpv_probe::TRACK_LIMIT - entry.data.len())
+        .min(rpv_probe::TOTAL_LIMIT - *total);
+    entry.data.extend_from_slice(&body[..take]);
+    *total += take;
+}
+
 struct Track {
     index: u32,
     kind: StreamKind,
@@ -622,6 +671,8 @@ impl TsDemuxer {
             eof: false,
         };
         this.scan()?;
+        this.probe_pass()?;
+        this.finalize_streams();
         this.pos = this.start;
         this.eof = false;
         this.queue.clear();
@@ -708,6 +759,52 @@ impl TsDemuxer {
                 "no PAT/PMT found in the transport stream".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Second bounded pass over the probe window with every stream already known.
+    ///
+    /// A PMT can appear late (some captures repeat it only near the end), so the first pass
+    /// discovers the PIDs and this one reads their payloads from the beginning, as FFmpeg's
+    /// `find_stream_info` does after `read_header` finds the program tables.
+    fn probe_pass(&mut self) -> Result<()> {
+        let mut probes: HashMap<u16, ProbeBuf> = HashMap::new();
+        let mut probe_bytes = 0usize;
+        let mut pos = self.start;
+        while pos + self.packet_size as u64 <= self.reader.len() && pos - self.start < PROBE {
+            let packet = self.reader.packet(pos, self.packet_size)?;
+            let ts = &packet[self.sync_offset..self.sync_offset + PACKET];
+            if ts[0] != SYNC {
+                pos += self.packet_size as u64;
+                continue;
+            }
+            let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+            let Ok((_, payload_at)) = Adaptation::parse(ts) else {
+                pos += self.packet_size as u64;
+                continue;
+            };
+            if payload_at < PACKET {
+                let pusi = ts[1] & 0x40 != 0;
+                if pusi && self.tracks.get(&pid).is_some_and(|track| track.probe) {
+                    self.probe_track(pid, &ts[payload_at..]);
+                }
+                collect_probe(
+                    &mut probes,
+                    &self.tracks,
+                    pid,
+                    pusi,
+                    &ts[payload_at..],
+                    &mut probe_bytes,
+                );
+            }
+            pos += self.packet_size as u64;
+        }
+        self.apply_probes(probes);
+        Ok(())
+    }
+
+    /// Drops private tracks whose payload never identified a codec and picks the seek anchor.
+    fn finalize_streams(&mut self) {
         let unprobed: Vec<(u16, u32)> = self
             .tracks
             .iter()
@@ -736,7 +833,6 @@ impl TsDemuxer {
                         .unwrap_or(0)
                 });
         }
-        Ok(())
     }
 
     /// A constant-bitrate duration estimate from timestamps seen in the probe prefix.
@@ -918,6 +1014,45 @@ impl TsDemuxer {
         };
         if prefer {
             self.seek_track = Some(pid);
+        }
+    }
+
+    /// Fills picture size and audio parameters from the headers gathered in the probe window.
+    ///
+    /// A stream whose header was not reached keeps zero fields, exactly like FFmpeg reporting
+    /// an unknown size for a stream it could not parse.
+    fn apply_probes(&mut self, probes: HashMap<u16, ProbeBuf>) {
+        for (pid, buffer) in probes {
+            let Some(track) = self.tracks.get(&pid) else {
+                continue;
+            };
+            let index = track.index;
+            let probe = rpv_probe::probe(&track.codec, &buffer.data);
+            if let Some(info) = self.streams.iter_mut().find(|stream| stream.index == index) {
+                if probe.info.width > 0 {
+                    info.width = probe.info.width;
+                }
+                if probe.info.height > 0 {
+                    info.height = probe.info.height;
+                }
+                if probe.info.sample_rate > 0 {
+                    info.sample_rate = probe.info.sample_rate;
+                }
+                if probe.info.channels > 0 {
+                    info.channels = probe.info.channels;
+                }
+                if let Some(codec) = &probe.codec {
+                    info.codec = codec.clone();
+                }
+            }
+            if let Some(codec) = probe.codec
+                && let Some(track) = self.tracks.get_mut(&pid)
+                && track.codec != codec
+            {
+                track.codec = codec;
+                track.split = split::Kind::for_codec(&track.codec, track.stream_type)
+                    .map(split::Splitter::new);
+            }
         }
     }
 
@@ -1522,7 +1657,7 @@ fn stream_map(
     );
     let mapped = match stream_type {
         0x01 | 0x02 => (StreamKind::Video, Codec::Mpeg2),
-        0x03 | 0x04 => (StreamKind::Audio, Codec::Other("mp2".into())),
+        0x03 | 0x04 => (StreamKind::Audio, Codec::Mp2),
         0x0f | 0x1c | 0xcf => (StreamKind::Audio, Codec::Aac),
         0x11 => (StreamKind::Audio, Codec::Aac),
         0x10 => (StreamKind::Video, Codec::Mpeg4Asp),

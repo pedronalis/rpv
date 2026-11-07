@@ -26,7 +26,7 @@ detecta o layout que a referência anuncia e, só quando ela diz `7.1(wide)`,
 permuta os canais para a ordem antiga antes de comparar; nenhum outro teste ou
 caminho do decodificador muda por causa disso.
 
-## Inventário dos 18 crates novos
+## Inventário dos 19 crates novos
 
 | Crate | Suíte normal | Provas externas opt-in |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ caminho do decodificador muda por causa disso.
 | rpv-ts | PAT/PMT/PES/streams sintéticos | Script TS, FATE, busca/truncamento e campanha longa |
 | rpv-avi | RIFF/index/seek sintéticos em memória | Script AVI, FATE packed B-frames e campanhas |
 | rpv-ps | MPEG-PS/VOB gerados automaticamente; mutação em `tests/data/tiny.vob` | FATE e VobSub, campanha longa |
+| rpv-probe | Headers sintéticos de MPEG vídeo/áudio, ADTS e corte | Exercitado pelos oráculos de `rpv-ts`/`rpv-ps` e pelo `rpv-pktcmp` |
 
 As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com dados locais. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
 

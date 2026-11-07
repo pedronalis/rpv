@@ -54,8 +54,8 @@ impl Splitter {
     pub fn push(&mut self, data: &[u8], base: i64, info: &StreamInfo) -> Vec<Frame> {
         if self.kind == Kind::None {
             self.kind = match info.codec {
-                Codec::Mp3 => Kind::MpegAudio,
-                Codec::Other(ref name) if name == "mp2" || name == "mp1" => Kind::MpegAudio,
+                Codec::Mp3 | Codec::Mp2 => Kind::MpegAudio,
+                Codec::Other(ref name) if name == "mp1" => Kind::MpegAudio,
                 Codec::Ac3 | Codec::Eac3 => Kind::Ac3,
                 // AAC with AudioSpecificConfig stores raw frames, not ADTS; FFmpeg turns
                 // parsing off in that case too.

@@ -1708,11 +1708,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-probe"
+version = "0.1.0"
+dependencies = [
+ "rpv-ac3",
+ "rpv-core",
+ "rpv-h264",
+ "rpv-hevc",
+]
+
+[[package]]
 name = "rpv-ps"
 version = "0.1.0"
 dependencies = [
  "rpv-bridge",
  "rpv-core",
+ "rpv-probe",
  "rpv-vobsub",
 ]
 
@@ -1737,6 +1748,7 @@ version = "0.1.0"
 dependencies = [
  "rpv-bridge",
  "rpv-core",
+ "rpv-probe",
 ]
 
 [[package]]
