@@ -101,7 +101,8 @@ def main():
                     snapshot = json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
                 except (OSError,ValueError): snapshot = None
                 busy = subprocess.run(['pgrep','-x','bb-probe'],stdout=subprocess.DEVNULL).returncode == 0
-                allowed = episode.gpu_allowed(snapshot,datetime.datetime.now().astimezone()) and not busy
+                allowed = (episode.gpu_allowed(snapshot,datetime.datetime.now().astimezone())
+                           and not busy and not episode.isolated_busy())
                 ready = window.update(allowed,time.monotonic())
                 state.update(state='WAITING',episode=item['name'],mode=mode,time=datetime.datetime.now().astimezone().isoformat(),stable_seconds=0 if window.since is None else time.monotonic()-window.since)
                 episode.save(output/'wait-state.json',state)

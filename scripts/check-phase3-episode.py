@@ -23,7 +23,8 @@ def gpu_allowed(state, now):
         stamp = datetime.datetime.fromisoformat(state['time'])
         return (abs((now - stamp).total_seconds()) < 5
                 and state['state'] == 'WAITING' and state.get('child_pid') is None
-                and any(m.get('dpmsStatus') is True for m in state.get('monitors', [])))
+                and any(m.get('dpmsStatus') is True and m.get('disabled', False) is False
+                        for m in state.get('monitors', [])))
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
@@ -32,15 +33,40 @@ class GpuUnavailable(RuntimeError):
     """The protected proof owns the GPU, or its availability cannot be observed."""
 
 
-def require_gpu_available():
+def isolated_busy():
+    try:
+        result = subprocess.run(['hypr-isolado', 'status'], capture_output=True, timeout=2)
+        # The CLI returns 1 for no live isolate. Unknown failures stay closed.
+        return result.returncode != 1
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def require_gpu_available(*, owns_isolate=False):
     try:
         state = json.loads((ROOT / 'target/phase2-dpms-supervisor/run/state.json').read_text())
     except (OSError, ValueError) as error:
         raise GpuUnavailable('GPU availability state unreadable') from error
+    if (owns_isolate and isinstance(state, dict) and state.get('state') == 'WAITING'
+            and state.get('child_pid') is None and state.get('monitors') is None
+            and state.get('error') == 'isolated Hyprland in use by another session'):
+        # Phase 2 resets its dark qualification for our isolate too. Keep its
+        # state/child/freshness gate, but observe real DPMS independently here.
+        try:
+            config = json.loads((ROOT/'target/phase2-dpms-supervisor/manifest.json').read_text())
+            environment = dict(os.environ)
+            environment.update(config['display_environment'])
+            observed = subprocess.run(['hyprctl', '-j', 'monitors', 'all'], env=environment,
+                                      text=True, capture_output=True, check=True, timeout=2)
+            state = dict(state, monitors=json.loads(observed.stdout))
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            raise GpuUnavailable('physical DPMS observation unavailable') from error
     if (not gpu_allowed(state, datetime.datetime.now().astimezone())
             or (ROOT / 'target/GPU-XID-STOP').exists()
             or (Path.home() / '.local/share/hypr-isolado/run/XID-ALERT').exists()):
         raise GpuUnavailable('GPU unavailable: supervisor active, displays dark, stale state or Xid')
+    if not owns_isolate and isolated_busy():
+        raise GpuUnavailable('isolated display is occupied or its state is unreadable')
 
 
 def run(*args):
@@ -169,7 +195,10 @@ def main():
     parser.add_argument('--baseline', action='store_true')
     parser.add_argument('--result', type=Path, help='unique per-attempt outcome path')
     args = parser.parse_args()
-    require_gpu_available()
+    try:
+        require_gpu_available()
+    except GpuUnavailable:
+        return 75
     media = next(m for m in json.loads((OUT / 'media.json').read_text()) if m['name'] == args.episode)
     assert not Path(media['path']).with_suffix('.srt').exists(), 'external SRT overrides track hiding'
     manifest = json.loads((OUT / 'candidate/manifest.json').read_text())
@@ -215,7 +244,7 @@ def main():
         assert policies.keys() >= {'cage', 'Hyprland'}
         save(folder / 'policies.json', policies)
         highrate_mode(folder)
-        require_gpu_available()
+        require_gpu_available(owns_isolate=True)
         state = folder / 'state'
         (state / 'rpv').mkdir(parents=True)
         sub = -1 if args.baseline else media['subtitle']
@@ -254,7 +283,7 @@ def main():
         seen_threads = set()
         with (folder / 'resources.jsonl').open('w', buffering=1) as output:
             while not exit_file.exists():
-                require_gpu_available()
+                require_gpu_available(owns_isolate=True)
                 if time.monotonic() > deadline:
                     raise RuntimeError('episode did not reach EOF before deadline')
                 try:
@@ -333,8 +362,8 @@ if __name__ == '__main__':
     # Every direct invocation is supervised throughout startup, execution and cleanup.
     if os.environ.get('RPV_PHASE3_EPISODE_GUARDED') != '1':
         env = dict(os.environ, RPV_PHASE3_EPISODE_GUARDED='1')
-        os.execve(sys.executable, [sys.executable, str(ROOT / 'target/dsh-screen-on-gate.py'),
+        os.execve(sys.executable, [sys.executable, str(ROOT / 'scripts/phase3-screen-guard.py'),
                                   sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], env)
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    main()
+    sys.exit(main())

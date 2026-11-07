@@ -32,6 +32,69 @@ class GuardTests(unittest.TestCase):
         now = proof.datetime.datetime.fromisoformat('2026-11-07T19:00:01+00:00')
         self.assertTrue(proof.gpu_allowed(self.state(), now))
 
+    def test_disabled_outputs_cannot_make_a_dark_desktop_available(self):
+        now = proof.datetime.datetime.fromisoformat('2026-11-07T19:00:01+00:00')
+        self.assertFalse(proof.gpu_allowed(self.state(monitors=[
+            {'dpmsStatus': False, 'disabled': False},
+            {'dpmsStatus': True, 'disabled': True}]), now))
+        self.assertTrue(proof.gpu_allowed(self.state(monitors=[
+            {'dpmsStatus': True, 'disabled': False},
+            {'dpmsStatus': True, 'disabled': True}]), now))
+
+    def test_another_isolate_blocks_startup_but_not_owned_playback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory=pathlib.Path(folder)
+            cli=directory/'hypr-isolado'
+            cli.write_text('#!/bin/sh\n[ "$1" = status ] || exit 2\nexit 0\n')
+            cli.chmod(0o755)
+            fake_root=directory/'root'
+            state=fake_root/'target/phase2-dpms-supervisor/run/state.json'
+            state.parent.mkdir(parents=True)
+            snapshot=self.state(time=proof.datetime.datetime.now().astimezone().isoformat())
+            state.write_text(proof.json.dumps(snapshot))
+            with patch.object(proof,'ROOT',fake_root), patch.dict(os.environ,PATH=folder):
+                with self.assertRaises(proof.GpuUnavailable):
+                    proof.require_gpu_available()
+                proof.require_gpu_available(owns_isolate=True)
+                for code, expected_busy in [(0, True), (1, False), (2, True)]:
+                    cli.write_text(f'#!/bin/sh\n[ "$1" = status ] || exit 2\nexit {code}\n')
+                    self.assertEqual(proof.isolated_busy(), expected_busy)
+
+    def test_owned_isolate_reads_physical_dpms_when_phase2_hides_busy_monitors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory=pathlib.Path(folder)
+            fake_root=directory/'root'
+            state=fake_root/'target/phase2-dpms-supervisor/run/state.json'
+            state.parent.mkdir(parents=True)
+            snapshot=self.state(time=proof.datetime.datetime.now().astimezone().isoformat(),monitors=None,
+                                error='isolated Hyprland in use by another session')
+            state.write_text(proof.json.dumps(snapshot))
+            (state.parent.parent/'manifest.json').write_text(proof.json.dumps({'display_environment':{}}))
+            cli=directory/'hyprctl'
+            def display(on):
+                monitors=[{'dpmsStatus':on,'disabled':False},{'dpmsStatus':True,'disabled':True}]
+                cli.write_text('#!/bin/sh\n[ "$1:$2:$3" = "-j:monitors:all" ] || exit 2\n'
+                               + "printf '%s\\n' '"+proof.json.dumps(monitors)+"'\n")
+                cli.chmod(0o755)
+            with patch.object(proof,'ROOT',fake_root), patch.dict(os.environ,PATH=folder):
+                display(True)
+                proof.require_gpu_available(owns_isolate=True)
+                display(False)
+                with self.assertRaises(proof.GpuUnavailable):
+                    proof.require_gpu_available(owns_isolate=True)
+                cli.write_text('#!/bin/sh\nexit 2\n')
+                with self.assertRaises(proof.GpuUnavailable):
+                    proof.require_gpu_available(owns_isolate=True)
+
+    def test_startup_availability_race_is_retryable_before_any_attempt_is_created(self):
+        with patch.object(proof.sys,'argv',['proof','bokurano18']), \
+             patch.object(proof,'require_gpu_available',side_effect=proof.GpuUnavailable('occupied')):
+            try:
+                code=proof.main()
+            except proof.GpuUnavailable:
+                code=1
+            self.assertEqual(code,75)
+
 
 class ModeTests(unittest.TestCase):
     def test_frozen_mode_helper_receives_dependencies_and_writes_own_report(self):
