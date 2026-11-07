@@ -181,6 +181,24 @@ Resultados finais da revisão (06/11, antes da 2.11):
 
 ## Decisões
 
+### Histerese na escolha do quadro e resultado das integrais RT — 07/11
+
+Lote `target/phase2-player-rt.*` encerrado1/zeroXid/down. Episódio1620,64s/269242 apresentações/166,348Hz: zero perdas/relatórios, desvio3,420ms, mas uma cadência incorreta. PTS1455,205s/seq241848 adiantou a escolha de um vblank e gerou6,8,6, sem atraso de CPU naquele trecho. Teste com106 linhas reais reproduziu a falha no comportamento anterior e passou com histerese; `target/2.11-selection-{red,all-red,all-green}.log`. Nova fase de seleção avança pelo período observado e mantém essa fase enquanto o relógio medido estiver dentro de meio período+0,5ms; acima disso reancora. Busca, pausa, preroll, troca de arquivo/áudio, salto de id ou grande mudança de período descartam a fase antiga. O relógio de áudio, target_ns, actual_ns, CSV e checker continuam reais/inalterados; só o ponto de escolha recebe histerese. Dois testes protegem o empate6,8,6 e a recuperação de fase/discontinuidades. Replay offline do episódio inteiro com período EWMA e atraso de quatro relatórios: zero cadências/desvio4,180626ms; não substitui a prova nativa.
+
+4K RT COMPLETO6174,84s/1025968 apresentações/166,348Hz:110 perdas,16 cadências, zero relatórios ausentes, pior intervalo96,741ms/desvio16,817ms: REPROVADO. Maiores intervalos perto da fonte4936–4941s; não atribuir à CPU ou paginação sem evidência por evento. Ambos os compositores mantiveramRR1/VmSwap0 nas135 amostras; player/workerSCHED_OTHER/nice0. Nenhum backend ou consulta de tempo foi alterado. Replay com histerese preserva as16 cadências e desvio16,817ms do4K: o ajuste do episódio NÃO resolve nem apaga essa falha. Instrução seguinte do orquestrador: terminar4K, aplicar a histerese e repetir SOMENTE o episódio inteiro, mantendo gateoriginal. A2.11 permanece aberta enquanto houver falha integral não resolvida.
+
+
+### Escalonamento dos compositores privados — 07/11
+
+A integral em modo165 (~166,342Hz) com cage SCHED_OTHER terminou o episódio com269109 apresentações, desvio total6,117ms, mas cinco perdas e três cadências incorretas; zero relatórios ausentes. O 4K dessa configuração foi interrompido por instrução do orquestrador após cerca de24min, preservado em `target/2.11-highrate-hevc4k-stopped-other-partial.*`; não é integral nem prova final. Motivo em `target/phase2-player-highrate-STOPPED.md`. Ambos os compositores foram encerrados e não houve Xid.
+
+O cage privado esperava CPU14–19ms enquanto o Hyprland aninhado já usava SCHED_RR1. Decisão do orquestrador: cage também em SCHED_RR, prioridade1, para representar a entrega pelo KMS do uso real. Aplicado SOMENTE aos TIDs do cage identificado na sessão privada do isolado, com `chrt -r -p 1 <tid>`, sem sudo. Limite RLIMIT_RTPRIO70. Verificação antes/depois com `chrt -p` confirmou cage OTHER0→RR1 e Hyprland RR1 preservado; `target/phase2-rt-controls-{policy-before,compositor}.json`. Enum2 significa SCHED_RR, não prioridade2. Player e worker continuam SCHED_OTHER/niceness0. Proteção CURRENT|FUTURE e tetos privados1/2GiB preservados, ambos sem swap. Nenhum processo da sessão real foi alterado.
+
+Amostras RT60s concluídas e aceitas: episódio9969 apresentações/166,352Hz/desvio3,060ms; HEVC9971/166,365Hz/desvio3,090ms, ambos zero perdas/cadência/relatórios ausentes. Preflight0/zeroXid/down.
+
+Prova iniciada: episódio e 4K completos nessa configuração, mesmo binário/checker, mesmo modo2560×1440@165 (~166Hz real), gate ORIGINAL total≤10ms/zero perdas/cadência/relatórios ausentes. Prefixo `target/phase2-player-rt.*`; carga e pressões CPU/memória, swap e políticas por minuto. A mudança de ambiente não fecha a2.11 sem as duas integrais aprovadas.
+
+
 ### Gate original restaurado e frequência real do isolado — 07/11
 
 Correção do orquestrador: “explicado por jitter” deixa de ser gate. `--isolated` mantém os diagnósticos, mas nos dois modos o checker exige TOTAL ≤ 10 ms e zero perdas, cadência incorreta e relatórios ausentes. TDD: testes antigos aceitavam ±11 ms quando o jitter explicava; as duas regressões falharam antes da correção e passaram depois, preservando os cálculos. `target/2.11-original-gate-{red,green}.log`.

@@ -93,6 +93,7 @@ struct App {
     paused: bool,
     preroll: bool,
     preroll_start_id: u64,
+    selection_clock: rpv::selection::SelectionClock,
     text_renderer: rpv::overlay::OverlayThread,
     overlay: Option<std::sync::Arc<[u32]>>,
     overlay_key: String,
@@ -125,6 +126,7 @@ impl App {
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
+        self.selection_clock = Default::default();
         if let Some(p) = &mut self.playback {
             let time = (p.audio.clock() + delta).max(0.0);
             if let Err(e) = p.seek(time) {
@@ -184,6 +186,7 @@ impl App {
                     return self.fail(el, e);
                 }
                 self.playback = Some(p);
+                self.selection_clock = Default::default();
                 self.opts.file = Some(next);
                 self.paused = false;
                 self.preroll = true;
@@ -211,8 +214,19 @@ impl App {
                 } else {
                     target.saturating_sub(rpv_bridge::monotonic_ns()) as f64 / 1e9
                 };
-            if let Err(e) = media.advance(
+            let selection_position = if self.paused || self.preroll {
+                self.selection_clock = Default::default();
                 position
+            } else {
+                self.selection_clock.at(
+                    gpu.present_id + 1,
+                    (position * 1e9) as i64,
+                    gpu.refresh_period_ns(),
+                ) as f64
+                    / 1e9
+            };
+            if let Err(e) = media.advance(
+                selection_position
                     + if self.paused || self.preroll {
                         0.0
                     } else {
@@ -487,6 +501,7 @@ impl ApplicationHandler for App {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) | Key::Character("q") => el.exit(),
                     Key::Named(NamedKey::Space) | Key::Character("p") => {
+                        self.selection_clock = Default::default();
                         self.paused = !self.paused;
                         if let Some(media) = &mut self.playback {
                             media.audio.pause(self.paused);
@@ -498,6 +513,7 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::ArrowDown) => self.seek_by(el, -60.0),
                     Key::Named(NamedKey::ArrowUp) => self.seek_by(el, 60.0),
                     Key::Character("#") => {
+                        self.selection_clock = Default::default();
                         if let Some(p) = &mut self.playback
                             && let Err(e) = p.cycle_audio()
                         {
@@ -605,6 +621,7 @@ fn main() -> ExitCode {
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
+        selection_clock: Default::default(),
         playback,
         opts,
         window: None,
