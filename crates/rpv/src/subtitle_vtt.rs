@@ -1,5 +1,7 @@
 //! WebVTT text and cue placement projected into the shared subtitle rasterizer.
 use rpv_webvtt::{Align, Cue, CueNode};
+mod color;
+pub(crate) use color::Sheet;
 pub const HEADER: &str = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 1\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV\nStyle: Default,Arial,48,&H00FFFFFF,&H00000000,&H80000000,1,2,1,2,0,0,0\n[Events]\n";
 pub struct Projection {
     pub text: String,
@@ -7,11 +9,18 @@ pub struct Projection {
     pub margins: [i32; 2],
 }
 pub fn project(cue: &Cue, regions: &[rpv_webvtt::Region]) -> Projection {
+    project_with_sheet(cue, regions, &Sheet::new(&[]))
+}
+pub(crate) fn project_with_sheet(
+    cue: &Cue,
+    regions: &[rpv_webvtt::Region],
+    sheet: &Sheet,
+) -> Projection {
     let (prefix, margins) = placement(cue, regions);
     let mut text = prefix.clone();
     append(&cue.text, &mut text);
     let mut spans = rpv_ass::parse_text(&prefix);
-    typed(&cue.text, [false; 3], &mut spans);
+    color::spans(cue, sheet, &mut spans);
     Projection {
         text,
         spans,
@@ -128,11 +137,11 @@ fn append(nodes: &[CueNode], out: &mut String) {
                 continue;
             }
             CueNode::Timestamp(_) => continue,
-            CueNode::Italic(children) => (Some("i"), children),
-            CueNode::Bold(children) => (Some("b"), children),
-            CueNode::Underline(children) => (Some("u"), children),
-            CueNode::Ruby(children)
-            | CueNode::RubyText(children)
+            CueNode::Italic { children, .. } => (Some("i"), children),
+            CueNode::Bold { children, .. } => (Some("b"), children),
+            CueNode::Underline { children, .. } => (Some("u"), children),
+            CueNode::Ruby { children, .. }
+            | CueNode::RubyText { children, .. }
             | CueNode::Class { children, .. }
             | CueNode::Voice { children, .. }
             | CueNode::Lang { children, .. } => (None, children),
@@ -143,48 +152,6 @@ fn append(nodes: &[CueNode], out: &mut String) {
         append(children, out);
         if let Some(tag) = tag {
             out.push_str(&format!("{{\\{tag}0}}"));
-        }
-    }
-}
-
-fn typed(nodes: &[CueNode], state: [bool; 3], out: &mut Vec<rpv_ass::Span>) {
-    use rpv_ass::{LineBreak, Span, Tag};
-    for node in nodes {
-        let (property, children) = match node {
-            CueNode::Text(text) => {
-                for (i, line) in text.split('\n').enumerate() {
-                    if i > 0 {
-                        out.push(Span::Break(LineBreak::Hard));
-                    }
-                    if !line.is_empty() {
-                        out.push(Span::Text(line.to_owned()));
-                    }
-                }
-                continue;
-            }
-            CueNode::Timestamp(_) => continue,
-            CueNode::Italic(c) => (Some(0), c),
-            CueNode::Bold(c) => (Some(1), c),
-            CueNode::Underline(c) => (Some(2), c),
-            CueNode::Ruby(c)
-            | CueNode::RubyText(c)
-            | CueNode::Class { children: c, .. }
-            | CueNode::Voice { children: c, .. }
-            | CueNode::Lang { children: c, .. } => (None, c),
-        };
-        let mut child = state;
-        let tag = |index: usize, value: bool| match index {
-            0 => Tag::Italic(Some(value)),
-            1 => Tag::Bold(Some(i32::from(value))),
-            _ => Tag::Underline(Some(value)),
-        };
-        if let Some(index) = property {
-            child[index] = true;
-            out.push(Span::Tags(vec![tag(index, true)]));
-        }
-        typed(children, child, out);
-        if let Some(index) = property {
-            out.push(Span::Tags(vec![tag(index, state[index])]));
         }
     }
 }

@@ -10,11 +10,26 @@ pub enum CueNode {
         classes: Vec<String>,
         children: Vec<CueNode>,
     },
-    Italic(Vec<CueNode>),
-    Bold(Vec<CueNode>),
-    Underline(Vec<CueNode>),
-    Ruby(Vec<CueNode>),
-    RubyText(Vec<CueNode>),
+    Italic {
+        classes: Vec<String>,
+        children: Vec<CueNode>,
+    },
+    Bold {
+        classes: Vec<String>,
+        children: Vec<CueNode>,
+    },
+    Underline {
+        classes: Vec<String>,
+        children: Vec<CueNode>,
+    },
+    Ruby {
+        classes: Vec<String>,
+        children: Vec<CueNode>,
+    },
+    RubyText {
+        classes: Vec<String>,
+        children: Vec<CueNode>,
+    },
     Voice {
         name: String,
         classes: Vec<String>,
@@ -47,17 +62,17 @@ impl CueNode {
             CueNode::Text(text) => out.push_str(text),
             CueNode::Timestamp(_) => (),
             CueNode::Class { children, .. }
-            | CueNode::Italic(children)
-            | CueNode::Bold(children)
-            | CueNode::Underline(children)
-            | CueNode::Ruby(children)
+            | CueNode::Italic { children, .. }
+            | CueNode::Bold { children, .. }
+            | CueNode::Underline { children, .. }
+            | CueNode::Ruby { children, .. }
             | CueNode::Voice { children, .. }
             | CueNode::Lang { children, .. } => {
                 for child in children {
                     child.append_text(out, ruby_text);
                 }
             }
-            CueNode::RubyText(children) => {
+            CueNode::RubyText { children, .. } => {
                 if ruby_text {
                     for child in children {
                         child.append_text(out, ruby_text);
@@ -97,12 +112,12 @@ pub fn parse_cue_text(text: &str) -> Vec<CueNode> {
             } => {
                 let kind = match name.as_str() {
                     "c" => Some(Kind::Class(classes)),
-                    "i" => Some(Kind::Italic),
-                    "b" => Some(Kind::Bold),
-                    "u" => Some(Kind::Underline),
-                    "ruby" => Some(Kind::Ruby),
-                    "rt" if matches!(stack.last().map(|f| &f.kind), Some(Kind::Ruby)) => {
-                        Some(Kind::RubyText)
+                    "i" => Some(Kind::Italic(classes)),
+                    "b" => Some(Kind::Bold(classes)),
+                    "u" => Some(Kind::Underline(classes)),
+                    "ruby" => Some(Kind::Ruby(classes)),
+                    "rt" if matches!(stack.last().map(|f| &f.kind), Some(Kind::Ruby(_))) => {
+                        Some(Kind::RubyText(classes))
                     }
                     "v" => Some(Kind::Voice {
                         name: annotation,
@@ -128,17 +143,17 @@ pub fn parse_cue_text(text: &str) -> Vec<CueNode> {
                 let closes = matches!(
                     (name.as_str(), current),
                     ("c", Some(Kind::Class(_)))
-                        | ("i", Some(Kind::Italic))
-                        | ("b", Some(Kind::Bold))
-                        | ("u", Some(Kind::Underline))
+                        | ("i", Some(Kind::Italic(_)))
+                        | ("b", Some(Kind::Bold(_)))
+                        | ("u", Some(Kind::Underline(_)))
                         | ("v", Some(Kind::Voice { .. }))
                         | ("lang", Some(Kind::Lang { .. }))
-                        | ("ruby", Some(Kind::Ruby))
-                        | ("rt", Some(Kind::RubyText))
+                        | ("ruby", Some(Kind::Ruby(_)))
+                        | ("rt", Some(Kind::RubyText(_)))
                 );
                 if closes {
                     close(&mut root, &mut stack);
-                } else if name == "ruby" && matches!(current, Some(Kind::RubyText)) {
+                } else if name == "ruby" && matches!(current, Some(Kind::RubyText(_))) {
                     // `</ruby>` inside ruby text closes the annotation and the ruby span.
                     close(&mut root, &mut stack);
                     close(&mut root, &mut stack);
@@ -154,11 +169,11 @@ pub fn parse_cue_text(text: &str) -> Vec<CueNode> {
 
 enum Kind {
     Class(Vec<String>),
-    Italic,
-    Bold,
-    Underline,
-    Ruby,
-    RubyText,
+    Italic(Vec<String>),
+    Bold(Vec<String>),
+    Underline(Vec<String>),
+    Ruby(Vec<String>),
+    RubyText(Vec<String>),
     Voice {
         name: String,
         classes: Vec<String>,
@@ -190,11 +205,26 @@ fn close(root: &mut Vec<CueNode>, stack: &mut Vec<Frame>) {
             classes,
             children: frame.children,
         },
-        Kind::Italic => CueNode::Italic(frame.children),
-        Kind::Bold => CueNode::Bold(frame.children),
-        Kind::Underline => CueNode::Underline(frame.children),
-        Kind::Ruby => CueNode::Ruby(frame.children),
-        Kind::RubyText => CueNode::RubyText(frame.children),
+        Kind::Italic(classes) => CueNode::Italic {
+            classes,
+            children: frame.children,
+        },
+        Kind::Bold(classes) => CueNode::Bold {
+            classes,
+            children: frame.children,
+        },
+        Kind::Underline(classes) => CueNode::Underline {
+            classes,
+            children: frame.children,
+        },
+        Kind::Ruby(classes) => CueNode::Ruby {
+            classes,
+            children: frame.children,
+        },
+        Kind::RubyText(classes) => CueNode::RubyText {
+            classes,
+            children: frame.children,
+        },
         Kind::Voice { name, classes } => CueNode::Voice {
             name,
             classes,
@@ -565,10 +595,16 @@ mod tests {
             nodes,
             [
                 CueNode::Text("a".into()),
-                CueNode::Bold(vec![
-                    CueNode::Text("bold ".into()),
-                    CueNode::Italic(vec![CueNode::Text("both".into())]),
-                ]),
+                CueNode::Bold {
+                    classes: vec![],
+                    children: vec![
+                        CueNode::Text("bold ".into()),
+                        CueNode::Italic {
+                            classes: vec![],
+                            children: vec![CueNode::Text("both".into())]
+                        },
+                    ]
+                },
                 CueNode::Text("lost".into()),
             ]
         );
@@ -590,7 +626,7 @@ mod tests {
         assert!(matches!(
             &nodes[2],
             CueNode::Lang { language, children, .. }
-                if language == "ja" && matches!(&children[0], CueNode::Ruby(_))
+                if language == "ja" && matches!(&children[0], CueNode::Ruby { .. })
         ));
         assert_eq!(text("愛<rt>あい</rt>"), "愛あい");
     }

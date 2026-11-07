@@ -391,3 +391,238 @@ fn webvtt_start_auto_position_and_vertical_percentage_follow_the_viewport() {
         vertical.event.text
     );
 }
+
+fn vtt_fill_colors(cue: &rpv::subtitle::Cue, time: i64) -> Vec<u32> {
+    let script = rpv_ass::parse_script(rpv::subtitle_vtt::HEADER);
+    let mut renderer =
+        rpv_assrender::Renderer::new(&script, rpv_assrender::FontSelector::new(&[], &[]));
+    renderer.set_frame_size(1920, 1080, 1920, 1080);
+    renderer.push_event(cue.ass.as_ref().unwrap());
+    let frame = renderer.render(time);
+    let mut images: Vec<_> = frame.images.iter().filter(|i| i.color >> 8 != 0).collect();
+    images.sort_by_key(|i| i.x);
+    images.into_iter().map(|i| i.color >> 8).collect()
+}
+#[test]
+fn webvtt_class_colors_reach_the_raster_and_restore_the_parent() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = b"WEBVTT\n\nSTYLE\n::cue { color: white; }\n::cue(.red) { color: red; }\n::cue(c.red) { color: blue; }\n\n".to_vec();
+    let mut p = packet(b"<c.red>A<i>B</i></c>C");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    let colors = vtt_fill_colors(&cue, 1500);
+    assert!(colors.len() >= 3, "{colors:x?}");
+    assert!(
+        colors[..colors.len() - 1].iter().all(|c| *c == 0x0000ff),
+        "{colors:x?}"
+    );
+    assert_eq!(colors.last(), Some(&0xffffff));
+}
+#[test]
+fn webvtt_default_classes_work_without_an_author_style() {
+    let info = stream(Codec::WebVtt);
+    let mut p = packet(b"<c.red>A</c><c.cyan>B</c>");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    assert_eq!(vtt_fill_colors(&cue, 1500), vec![0xff0000, 0x00ffff]);
+}
+#[test]
+fn webvtt_timestamp_pseudo_classes_switch_at_the_real_internal_boundaries() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = b"WEBVTT\n\nSTYLE\n::cue(:past) { color: blue; }\n::cue(:future) { color: red; font-size: 1px; }\n\n".to_vec();
+    let mut p = packet(b"<c>A</c><00:00:02.000><c><i>B</i></c><00:00:03.000><c>C</c>");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    assert_eq!(
+        vtt_fill_colors(&cue, 1500),
+        vec![0xffffff, 0xff0000, 0xff0000]
+    );
+    assert_eq!(
+        vtt_fill_colors(&cue, 2000),
+        vec![0xffffff, 0xffffff, 0xff0000]
+    );
+    assert_eq!(
+        vtt_fill_colors(&cue, 2001),
+        vec![0x0000ff, 0xffffff, 0xff0000]
+    );
+    assert_eq!(
+        vtt_fill_colors(&cue, 3001),
+        vec![0x0000ff, 0x0000ff, 0xffffff]
+    );
+}
+
+#[test]
+fn webvtt_color_cascade_honors_important_and_ignores_invalid_selectors() {
+    for (style, expected) in [
+        ("::cue { color: red !IMPORTANT; color: blue; }", 0xff0000),
+        (
+            "::cue() { color: blue; } ::cue(c:hover) { color: blue; }",
+            0xff0000,
+        ),
+        ("::cue(c.red) { color:#123; }", 0x112233),
+        ("::cue(c.red) { color:red; color:#+ab; }", 0xff0000),
+        ("::cue(c.red) { color:red; color:#+123ab; }", 0xff0000),
+    ] {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata = format!("WEBVTT\n\nSTYLE\n{style}\n\n").into_bytes();
+        // A direct text node inherits the root rule; default red belongs to c.red itself.
+        let mut p = packet(if style.contains("IMPORTANT") {
+            b"A"
+        } else {
+            b"<c.red>A</c>"
+        });
+        p.duration = Some(2000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        assert_eq!(vtt_fill_colors(&cue, 1500), vec![expected], "{style}");
+    }
+}
+
+#[test]
+fn webvtt_text_is_inherited_and_cannot_match_element_selectors() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata =
+        b"WEBVTT\n\nSTYLE\n::cue(c.red){color:blue} ::cue(*){color:yellow}\n\n".to_vec();
+    let mut p = packet(b"<c.red>A</c>");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    assert_eq!(vtt_fill_colors(&cue, 1500), vec![0x0000ff]);
+    info.extradata =
+        b"WEBVTT\n\nSTYLE\n::cue(:past){color:blue} ::cue(:future){color:red}\n\n".to_vec();
+    p.data = b"No match<00:00:02.000>no elements".to_vec();
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    for time in [1500, 2000, 2001, 3000] {
+        assert!(vtt_fill_colors(&cue, time).iter().all(|c| *c == 0xffffff));
+    }
+}
+
+#[test]
+fn webvtt_deep_static_styles_have_bounded_projection_work() {
+    const CHILD: &str = "RPV_TEST_DEEP_VTT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata = format!(
+            "WEBVTT\n\nSTYLE\n{}\n\n",
+            "::cue(i){color:red}\n".repeat(4096)
+        )
+        .into_bytes();
+        let mut text = String::new();
+        for i in 0..128 {
+            text.push_str(&format!("<00:00:01.{:03}><c>", i + 1));
+        }
+        text.push_str(&"<i>x</i>".repeat(1000));
+        text.push_str(&"</c>".repeat(128));
+        let mut p = packet(text.as_bytes());
+        p.duration = Some(4000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        assert_eq!(cue.text.len(), 1000);
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "webvtt_deep_static_styles_have_bounded_projection_work",
+        ])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("static CSS projection exceeded two seconds for a 12 KiB cue");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn webvtt_classes_on_emphasis_and_ruby_nodes_reach_color_selectors() {
+    for (markup, selector) in [
+        ("<i.red>A</i>", "i.red"),
+        ("<b.red>A</b>", "b.red"),
+        ("<u.red>A</u>", "u.red"),
+        ("<ruby.red>A</ruby>", "ruby.red"),
+        ("<ruby><rt.red>A</rt></ruby>", "rt.red"),
+    ] {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata =
+            format!("WEBVTT\n\nSTYLE\n::cue({selector}){{color:blue}}\n\n").into_bytes();
+        let mut p = packet(markup.as_bytes());
+        p.duration = Some(2000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        assert_eq!(vtt_fill_colors(&cue, 1500), vec![0x0000ff], "{markup}");
+    }
+}
+
+#[test]
+fn webvtt_empty_styled_interval_has_no_text_or_raster_work() {
+    let mut cue = rpv_webvtt::parse_bytes(b"WEBVTT\n\n00:01.000 --> 00:02.000\n<c.red>A</c>\n")
+        .unwrap()
+        .cues
+        .remove(0);
+    cue.end_ms = cue.start_ms;
+    let projected = rpv::subtitle_vtt::project(&cue, &[]);
+    assert!(
+        !projected
+            .spans
+            .iter()
+            .any(|span| matches!(span, rpv_ass::Span::Text(_)))
+    );
+}
+
+#[test]
+fn webvtt_root_pseudo_class_beats_a_later_unqualified_cue_rule() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = b"WEBVTT\n\nSTYLE\n::cue(:root){color:blue} ::cue{color:red}\n\n".to_vec();
+    let mut p = packet(b"A");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    assert_eq!(vtt_fill_colors(&cue, 1500), vec![0x0000ff]);
+}
+
+#[test]
+fn webvtt_many_classes_cannot_multiply_selector_matching_work() {
+    const CHILD: &str = "RPV_TEST_MANY_VTT_CLASSES_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata = format!(
+            "WEBVTT\n\nSTYLE\n::cue(c{}){{color:red}}\n\n",
+            ".z".repeat(2048)
+        )
+        .into_bytes();
+        let text = format!("<c{}.z>x</c>", ".a".repeat(2048)).repeat(1000);
+        let mut p = packet(text.as_bytes());
+        p.duration = Some(4000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        assert_eq!(cue.text.len(), 1000);
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "webvtt_many_classes_cannot_multiply_selector_matching_work",
+        ])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("class matching exceeded two seconds for a 4 MiB cue");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

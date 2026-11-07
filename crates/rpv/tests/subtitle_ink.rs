@@ -174,10 +174,18 @@ fn three_real_episodes_union_of_ink() {
         ),
     ];
     let selected = std::env::var("RPV_INK_EPISODE").ok();
-    assert!(selected.as_ref().is_none_or(|name| materials.iter().any(|(key,_)| key == name)));
-    let capture = std::env::var("RPV_INK_CAPTURE_MS").ok().map(|s| s.parse::<i64>().expect("capture milliseconds"));
+    assert!(
+        selected
+            .as_ref()
+            .is_none_or(|name| materials.iter().any(|(key, _)| key == name))
+    );
+    let capture = std::env::var("RPV_INK_CAPTURE_MS")
+        .ok()
+        .map(|s| s.parse::<i64>().expect("capture milliseconds"));
     for (name, media) in materials {
-        if selected.as_ref().is_some_and(|key| key != name) { continue; }
+        if selected.as_ref().is_some_and(|key| key != name) {
+            continue;
+        }
         let dir = output.join(name);
         fs::create_dir_all(&dir).unwrap();
         let mut demux = rpv_mkv::MkvDemuxer::open(Path::new(media)).unwrap();
@@ -240,7 +248,9 @@ fn three_real_episodes_union_of_ink() {
         );
         // Every cue boundary and midpoint, plus FX thirds and the regular 0.5 s grid.
         // This includes empty intervals and dynamic cues shorter than one refresh.
-        if let Some(time) = capture { times.insert(time); }
+        if let Some(time) = capture {
+            times.insert(time);
+        }
         let times: Vec<_> = times.into_iter().collect();
         assert!(times.len() >= 100, "insufficient real instants");
         let script = rpv_ass::parse_script(&script_text);
@@ -299,7 +309,11 @@ fn three_real_episodes_union_of_ink() {
             let d = Difference::compare(&ours, &theirs);
             if capture == Some(time) {
                 write_preview(&dir.join(format!("capture-{time}-rpv.ppm")), &ours, size);
-                write_preview(&dir.join(format!("capture-{time}-libass.ppm")), &theirs, size);
+                write_preview(
+                    &dir.join(format!("capture-{time}-libass.ppm")),
+                    &theirs,
+                    size,
+                );
             }
             writeln!(
                 csv,

@@ -14,6 +14,8 @@ enum State {
 pub struct SubtitleDecoder {
     state: State,
     order: u32,
+    webvtt: Option<rpv_webvtt::Document>,
+    webvtt_colors: Option<crate::subtitle_vtt::Sheet>,
 }
 fn image(x: u32, y: u32, width: u32, height: u32, rgba: Vec<u8>) -> Image {
     Image {
@@ -30,8 +32,15 @@ fn image(x: u32, y: u32, width: u32, height: u32, rgba: Vec<u8>) -> Image {
 }
 impl SubtitleDecoder {
     pub fn new(stream: &StreamInfo) -> Self {
+        let webvtt = (stream.codec == Codec::WebVtt)
+            .then(|| rpv_webvtt::parse_codec_private(&stream.extradata).unwrap_or_default());
+        let webvtt_colors = webvtt
+            .as_ref()
+            .map(|doc| crate::subtitle_vtt::Sheet::new(&doc.styles));
         Self {
             order: 0,
+            webvtt,
+            webvtt_colors,
             state: match stream.codec {
                 Codec::Pgs => State::Pgs(rpv_pgs::Decoder::new()),
                 Codec::VobSub => State::Vob(Box::new(rpv_vobsub::Decoder::new(&stream.extradata))),
@@ -110,8 +119,7 @@ impl SubtitleDecoder {
                     return None;
                 }
                 if stream.codec == Codec::WebVtt {
-                    let document =
-                        rpv_webvtt::parse_codec_private(&stream.extradata).unwrap_or_default();
+                    let document = self.webvtt.as_ref()?;
                     let first = (start * 1000.0).round().max(0.0) as u64;
                     let last = (end * 1000.0).round().max(0.0) as u64;
                     let vtt = if webm {
@@ -126,7 +134,11 @@ impl SubtitleDecoder {
                         )
                     };
                     let text = vtt.plain_text();
-                    let projection = crate::subtitle_vtt::project(&vtt, &document.regions);
+                    let projection = crate::subtitle_vtt::project_with_sheet(
+                        &vtt,
+                        &document.regions,
+                        self.webvtt_colors.as_ref()?,
+                    );
                     let converted = Packet {
                         stream: packet.stream,
                         pts: Some(first as i64),

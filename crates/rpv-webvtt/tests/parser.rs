@@ -160,15 +160,15 @@ fn every_text_tag_and_entity_is_parsed() {
          <b>B</b><i>I</i><u>U</u><c.red.big>C</c><v.loud Roger>V</v>\
          <lang ja>L</lang><ruby>愛<rt>あい</rt></ruby><00:01.000>T\
          &amp;&lt;&gt;&nbsp;&lrm;&rlm;&#233;&#x1F600;\n");
-    assert!(matches!(&cue.text[0], CueNode::Bold(_)));
-    assert!(matches!(&cue.text[1], CueNode::Italic(_)));
-    assert!(matches!(&cue.text[2], CueNode::Underline(_)));
+    assert!(matches!(&cue.text[0], CueNode::Bold { .. }));
+    assert!(matches!(&cue.text[1], CueNode::Italic { .. }));
+    assert!(matches!(&cue.text[2], CueNode::Underline { .. }));
     assert!(matches!(&cue.text[3], CueNode::Class { classes, .. } if classes == &["red", "big"]));
     assert!(
         matches!(&cue.text[4], CueNode::Voice { name, classes, .. } if name == "Roger" && classes == &["loud"])
     );
     assert!(matches!(&cue.text[5], CueNode::Lang { language, .. } if language == "ja"));
-    assert!(matches!(&cue.text[6], CueNode::Ruby(_)));
+    assert!(matches!(&cue.text[6], CueNode::Ruby { .. }));
     assert!(matches!(&cue.text[7], CueNode::Timestamp(1000)));
     assert_eq!(
         cue.plain_text(),
