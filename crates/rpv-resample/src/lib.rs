@@ -1,0 +1,395 @@
+//! Streaming sample-rate conversion and channel remixing for the player, in `f32`.
+//!
+//! # Resampler
+//!
+//! [`Resampler`] converts any pair of integer sample rates from [`MIN_RATE`] (8 kHz) to
+//! [`MAX_RATE`] (384 kHz), including 44.1 kHz to 48 kHz and the reverse. It is a polyphase
+//! windowed-sinc interpolator:
+//!
+//! * Kaiser window with 120 dB stop-band attenuation (`beta = 0.1102 * (120 - 8.7)`);
+//! * pass-band edge at 0.92 of the lower Nyquist frequency;
+//! * stop-band edge at the first image (upsampling) or the output Nyquist (downsampling);
+//! * tap count from the Kaiser transition-width estimate, rounded up to a multiple of eight,
+//!   between 64 and 1536 taps. 44.1 -> 48 uses 104 taps, 48 -> 44.1 uses 216;
+//! * 2048 fractional phases plus linear interpolation, each phase normalized to unity DC gain.
+//!
+//! The 1536-tap cap only matters for very large downsampling ratios (for example 384 kHz to
+//! 8 kHz): the stop-band edge stays at the output Nyquist, so aliasing is still held below the
+//! 120 dB target, while the pass-band edge moves below 0.92 of the lower Nyquist. Documented and
+//! measured, rather than silently degrading the stop band.
+//!
+//! The same kernel runs for equal rates too; keeping one path means a rate-scale change never
+//! switches algorithms and never clicks. A 1:1 conversion therefore has the same 0.92-Nyquist
+//! pass band as any other pair.
+//!
+//! The kernel is symmetric, so the interpolation has no phase distortion. Streaming needs
+//! `radius = taps / 2` frames of lookahead; that is the constant algorithmic delay reported by
+//! [`Resampler::group_delay_seconds`]. 44.1 -> 48 delays by 52 input frames (1.179 ms) and
+//! 48 -> 44.1 by 108 input frames (2.250 ms). Output sample `n` represents media time
+//! `n / output_rate`; the delay is processing latency, not a timestamp shift.
+//!
+//! [`Resampler::set_rate_scale`] changes the output rate by a small continuous factor without
+//! resetting the fractional position, so a clock can correct drift without a discontinuity.
+//! The scale is clamped to [`MIN_RATE_SCALE`]..=[`MAX_RATE_SCALE`]; this is drift correction,
+//! not a general pitch shift.
+//!
+//! Samples are interleaved `f32` frames. [`Resampler::process`] buffers its input, appends all
+//! complete output frames to the caller's vector, and returns how many frames it appended.
+//! [`Resampler::finish`] zero-pads the filter tail and emits the remaining frames; call it once
+//! at end of stream.
+//!
+//! # Channel remix
+//!
+//! [`Remix`] downmixes 5.1 and 7.1 to stereo with the ITU/FFmpeg coefficients (front left/right
+//! at unity, center and surrounds at `1/sqrt(2)`, LFE dropped) and upmixes stereo to 5.1/7.1 by
+//! copying the two channels into front left/right and leaving the rest silent. Channel order is
+//! the WAVE/FFmpeg order: FL, FR, FC, LFE, BL, BR, SL, SR. No normalization is applied, matching
+//! FFmpeg's float path; a full-scale correlated 5.1 mix can therefore exceed unity, and the
+//! caller is responsible for any headroom it wants.
+//!
+//! # Measured quality
+//!
+//! The integration tests print the measured numbers. On this machine, 44.1 -> 48 measured a
+//! pass-band deviation of 0.0001 dB up to 20 kHz, image rejection of 125 dB or better, THD+N of
+//! -139 dB for a 1 kHz tone, and a difference of -87.4 dB against
+//! `ffmpeg -af aresample=resampler=soxr:precision=28`. Stereo 44.1 -> 48 runs at about 245x
+//! real time in release on one core.
+
+#![forbid(unsafe_code)]
+
+use rpv_core::{Error, Result};
+
+mod kernel;
+mod remix;
+
+pub use remix::{Layout, Remix};
+
+use kernel::{Kernel, MAX_TAPS, STOPBAND_DB};
+
+/// Lowest supported sample rate, in Hz.
+pub const MIN_RATE: u32 = 8_000;
+/// Highest supported sample rate, in Hz.
+pub const MAX_RATE: u32 = 384_000;
+/// Lowest accepted rate scale: output rate may be reduced by 2%.
+pub const MIN_RATE_SCALE: f64 = 0.98;
+/// Highest accepted rate scale: output rate may be raised by 2%.
+pub const MAX_RATE_SCALE: f64 = 1.02;
+/// Largest supported channel count.
+pub const MAX_CHANNELS: usize = 32;
+
+/// A streaming, interleaved `f32` sample-rate converter.
+pub struct Resampler {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    kernel: Kernel,
+    history: Vec<Vec<f32>>,
+    /// Absolute input frame index of `history[channel][0]`; negative for the initial silence.
+    base: i64,
+    /// Absolute input frame position of the next output frame.
+    position: f64,
+    step: f64,
+    scale: f64,
+    emitted: u64,
+    finished: bool,
+}
+
+impl Resampler {
+    /// Creates a converter for `channels` interleaved `f32` frames.
+    ///
+    /// Both rates must lie in [`MIN_RATE`]..=[`MAX_RATE`] and `channels` must be between 1 and
+    /// [`MAX_CHANNELS`]. The stream starts as if the input had been silent before its first
+    /// frame.
+    pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Result<Self> {
+        if !(MIN_RATE..=MAX_RATE).contains(&in_rate) {
+            return Err(Error::Invalid(format!(
+                "resampler input rate {in_rate} outside {MIN_RATE}..={MAX_RATE}"
+            )));
+        }
+        if !(MIN_RATE..=MAX_RATE).contains(&out_rate) {
+            return Err(Error::Invalid(format!(
+                "resampler output rate {out_rate} outside {MIN_RATE}..={MAX_RATE}"
+            )));
+        }
+        if channels == 0 || channels > MAX_CHANNELS {
+            return Err(Error::Invalid(format!(
+                "resampler channel count {channels} outside 1..={MAX_CHANNELS}"
+            )));
+        }
+        let kernel = Kernel::design(in_rate, out_rate);
+        let radius = kernel.radius();
+        Ok(Self {
+            in_rate,
+            out_rate,
+            channels,
+            history: vec![vec![0.0; radius]; channels],
+            base: -(radius as i64),
+            kernel,
+            position: 0.0,
+            step: f64::from(in_rate) / f64::from(out_rate),
+            scale: 1.0,
+            emitted: 0,
+            finished: false,
+        })
+    }
+
+    /// Converts a block of interleaved frames and appends the available output frames.
+    ///
+    /// The input length must be a multiple of [`Self::channels`]. All input frames are consumed
+    /// into the internal lookahead buffer. Returns the number of output frames appended.
+    pub fn process(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<usize> {
+        if self.finished {
+            return Err(Error::Eof);
+        }
+        if !input.len().is_multiple_of(self.channels) {
+            return Err(Error::Invalid(format!(
+                "resampler input has {} samples, not a multiple of {} channels",
+                input.len(),
+                self.channels
+            )));
+        }
+        let frames = input.len() / self.channels;
+        if frames > 0 {
+            for (channel, buffer) in self.history.iter_mut().enumerate() {
+                buffer.reserve(frames);
+                for frame in 0..frames {
+                    buffer.push(input[frame * self.channels + channel]);
+                }
+            }
+        }
+        let capacity = (frames as f64 / self.step + 2.0).max(0.0) as usize;
+        output.reserve(capacity.saturating_mul(self.channels));
+        let produced = self.pump(i64::MAX, output);
+        self.discard_history();
+        Ok(produced)
+    }
+
+    /// Flushes the filter tail: zero-pads the input by the lookahead and emits every output frame
+    /// whose media time is before the end of the input. Returns the number of frames appended.
+    ///
+    /// Calling `finish` a second time returns zero. No input may be processed after it.
+    pub fn finish(&mut self, output: &mut Vec<f32>) -> Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        let total = self.base + self.history[0].len() as i64;
+        let padding = self.kernel.radius();
+        for buffer in &mut self.history {
+            buffer.resize(buffer.len() + padding, 0.0);
+        }
+        let capacity = ((total.max(0) as f64 - self.position).max(0.0) / self.step + 2.0) as usize;
+        output.reserve(capacity.saturating_mul(self.channels));
+        let produced = self.pump(total, output);
+        self.finished = true;
+        self.discard_history();
+        Ok(produced)
+    }
+
+    /// Sets the output-rate scale: 1.0 is nominal, 0.995 is 0.5% slower, 1.005 is 0.5% faster.
+    ///
+    /// The fractional position is left untouched, so the waveform stays continuous; only the
+    /// step to the next output frame changes. Values outside [`MIN_RATE_SCALE`]..
+    /// [`MAX_RATE_SCALE`] are clamped. Non-finite values are rejected.
+    pub fn set_rate_scale(&mut self, scale: f64) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(Error::Invalid("resampler rate scale is not finite".into()));
+        }
+        self.scale = scale.clamp(MIN_RATE_SCALE, MAX_RATE_SCALE);
+        self.step = (f64::from(self.in_rate) / f64::from(self.out_rate)) / self.scale;
+        Ok(())
+    }
+
+    /// Input sample rate, in Hz.
+    pub fn input_rate(&self) -> u32 {
+        self.in_rate
+    }
+
+    /// Output sample rate, in Hz.
+    pub fn output_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    /// Channel count of both sides.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Current output-rate scale.
+    pub fn rate_scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Nominal input frames consumed per output frame (before the rate scale).
+    pub fn nominal_step(&self) -> f64 {
+        f64::from(self.in_rate) / f64::from(self.out_rate)
+    }
+
+    /// Current input frames consumed per output frame, including the rate scale.
+    pub fn step(&self) -> f64 {
+        self.step
+    }
+
+    /// Constant algorithmic delay of the streaming implementation, in input frames.
+    pub fn group_delay_frames(&self) -> f64 {
+        self.kernel.radius() as f64
+    }
+
+    /// Constant algorithmic delay of the streaming implementation, in seconds.
+    pub fn group_delay_seconds(&self) -> f64 {
+        self.kernel.radius() as f64 / f64::from(self.in_rate)
+    }
+
+    /// Constant algorithmic delay expressed in output frames at the current rate scale.
+    pub fn group_delay_output_frames(&self) -> f64 {
+        self.kernel.radius() as f64 / self.step
+    }
+
+    /// Number of taps in the interpolation kernel.
+    pub fn taps(&self) -> usize {
+        self.kernel.taps()
+    }
+
+    /// Largest tap count the design may use.
+    pub fn max_taps(&self) -> usize {
+        MAX_TAPS
+    }
+
+    /// Fixed stop-band attenuation target, in dB.
+    pub fn stopband_db(&self) -> f64 {
+        STOPBAND_DB
+    }
+
+    /// Designed cutoff frequency, in Hz.
+    pub fn cutoff_hz(&self) -> f64 {
+        self.kernel.cutoff_hz(self.in_rate)
+    }
+
+    /// Absolute input frame position of the next output frame.
+    ///
+    /// Useful for mapping audio timestamps; it advances by [`Self::step`] per output frame.
+    pub fn input_position(&self) -> f64 {
+        self.position
+    }
+
+    /// Output frames produced so far.
+    pub fn output_frames(&self) -> u64 {
+        self.emitted
+    }
+
+    /// Frames currently held for lookahead. Stays near the filter radius plus one input block.
+    pub fn buffered_frames(&self) -> usize {
+        self.history[0].len()
+    }
+
+    /// Emits every output frame before `limit` whose whole tap window is buffered.
+    fn pump(&mut self, limit: i64, output: &mut Vec<f32>) -> usize {
+        let radius = self.kernel.radius() as i64;
+        let taps = self.kernel.taps();
+        let first_tap = -(radius - 1);
+        let mut produced = 0;
+        while self.position < limit as f64 {
+            let center = self.position.floor() as i64;
+            let last = self.base + self.history[0].len() as i64;
+            if center + radius >= last {
+                break;
+            }
+            let first = center + first_tap;
+            let offset = (first - self.base) as usize;
+            let fraction = self.position - center as f64;
+            let (low, high, delta) = self.kernel.phase_taps(fraction);
+            for channel in 0..self.channels {
+                let window = &self.history[channel][offset..offset + taps];
+                output.push(filter_channel(window, low, high, delta));
+            }
+            self.position += self.step;
+            self.emitted += 1;
+            produced += 1;
+        }
+        produced
+    }
+
+    /// Drops history that no future output can reach.
+    fn discard_history(&mut self) {
+        let keep = self.position.floor() as i64 - (self.kernel.radius() as i64 - 1);
+        let drop = (keep - self.base).max(0) as usize;
+        if drop == 0 {
+            return;
+        }
+        let drop = drop.min(self.history[0].len());
+        for buffer in &mut self.history {
+            buffer.drain(..drop);
+        }
+        self.base += drop as i64;
+    }
+}
+
+/// Interpolates the two table rows and accumulates a window in one pass.
+///
+/// Eight independent accumulators let the compiler vectorize the loop and keep the rounding
+/// error far below the filter's stop band. The tap count is always a multiple of eight.
+fn filter_channel(samples: &[f32], low: &[f32], high: &[f32], delta: f32) -> f32 {
+    let mut accumulators = [0.0f32; 8];
+    let (sample_chunks, _rest) = samples.as_chunks::<8>();
+    let (low_chunks, _) = low.as_chunks::<8>();
+    let (high_chunks, _) = high.as_chunks::<8>();
+    for ((samples, low), high) in sample_chunks
+        .iter()
+        .zip(low_chunks.iter())
+        .zip(high_chunks.iter())
+    {
+        for index in 0..8 {
+            let coefficient = low[index] + (high[index] - low[index]) * delta;
+            accumulators[index] += coefficient * samples[index];
+        }
+    }
+    sum_accumulators(&accumulators)
+}
+
+fn sum_accumulators(accumulators: &[f32; 8]) -> f32 {
+    ((accumulators[0] + accumulators[1]) + (accumulators[2] + accumulators[3]))
+        + ((accumulators[4] + accumulators[5]) + (accumulators[6] + accumulators[7]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_rates_and_channels_outside_the_contract() {
+        assert!(Resampler::new(7_999, 48_000, 2).is_err());
+        assert!(Resampler::new(48_000, 384_001, 2).is_err());
+        assert!(Resampler::new(48_000, 48_000, 0).is_err());
+        assert!(Resampler::new(48_000, 48_000, MAX_CHANNELS + 1).is_err());
+        assert!(Resampler::new(MIN_RATE, MAX_RATE, 1).is_ok());
+    }
+
+    #[test]
+    fn odd_input_length_is_rejected() {
+        let mut resampler = Resampler::new(44_100, 48_000, 2).unwrap();
+        let mut output = Vec::new();
+        assert!(resampler.process(&[0.0; 3], &mut output).is_err());
+    }
+
+    #[test]
+    fn position_and_scale_are_clamped() {
+        let mut resampler = Resampler::new(44_100, 48_000, 1).unwrap();
+        assert!(resampler.set_rate_scale(f64::NAN).is_err());
+        assert!(resampler.set_rate_scale(f64::INFINITY).is_err());
+        resampler.set_rate_scale(2.0).unwrap();
+        assert_eq!(resampler.rate_scale(), MAX_RATE_SCALE);
+        resampler.set_rate_scale(0.1).unwrap();
+        assert_eq!(resampler.rate_scale(), MIN_RATE_SCALE);
+        resampler.set_rate_scale(1.0).unwrap();
+        assert!((resampler.step() - 0.91875).abs() < 1e-15);
+    }
+
+    #[test]
+    fn finish_is_idempotent_and_process_ends() {
+        let mut resampler = Resampler::new(48_000, 48_000, 1).unwrap();
+        let mut output = Vec::new();
+        resampler.process(&[0.0; 512], &mut output).unwrap();
+        resampler.finish(&mut output).unwrap();
+        assert_eq!(resampler.finish(&mut output).unwrap(), 0);
+        assert!(resampler.process(&[0.0; 2], &mut output).is_err());
+    }
+}

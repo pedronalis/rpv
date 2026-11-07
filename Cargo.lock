@@ -1708,6 +1708,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-resample"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-text"
 version = "0.1.0"
 dependencies = [
