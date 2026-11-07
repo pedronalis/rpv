@@ -29,6 +29,7 @@ struct Text<'a> {
     value: &'a str,
     parent: Option<usize>,
     emphasis: [bool; 3],
+    annotation: Option<usize>,
 }
 #[derive(Default)]
 struct Tree<'a> {
@@ -36,6 +37,8 @@ struct Tree<'a> {
     text: Vec<Text<'a>>,
     timestamps: Vec<(usize, u64)>,
     order: usize,
+    base_chars: usize,
+    ruby: Vec<Ruby>,
 }
 impl<'a> Tree<'a> {
     fn walk(
@@ -44,7 +47,9 @@ impl<'a> Tree<'a> {
         parent: Option<usize>,
         emphasis: [bool; 3],
         cue: &Cue,
+        roles: (Option<usize>, Option<usize>),
     ) {
+        let (mut ruby_start, annotation) = roles;
         for node in nodes {
             self.order += 1;
             if let CueNode::Timestamp(time) = node {
@@ -64,7 +69,11 @@ impl<'a> Tree<'a> {
                     value,
                     parent,
                     emphasis,
+                    annotation,
                 });
+                if annotation.is_none() {
+                    self.base_chars += value.chars().count();
+                }
                 continue;
             }
             let (tag, classes, children, property) = match node {
@@ -107,7 +116,22 @@ impl<'a> Tree<'a> {
             if let Some(property) = property {
                 state[property] = true;
             }
-            self.walk(children, Some(index), state, cue);
+            let mut child_roles = (None, annotation);
+            if tag == "ruby" && annotation.is_none() {
+                child_roles.0 = Some(self.base_chars);
+            } else if tag == "rt"
+                && let Some(start) = ruby_start
+            {
+                let group = self.ruby.len();
+                self.ruby.push(Ruby {
+                    start,
+                    end: self.base_chars,
+                    spans: vec![],
+                });
+                ruby_start = Some(self.base_chars);
+                child_roles.1 = Some(group);
+            }
+            self.walk(children, Some(index), state, cue, child_roles);
             self.order += 1;
             self.nodes[index].end = self.order;
         }
@@ -516,12 +540,25 @@ fn tags(color: Color) -> Vec<Tag> {
         },
     ]
 }
-pub(super) fn spans(cue: &Cue, sheet: &Sheet, out: &mut Vec<Span>) {
+#[derive(Clone, Debug)]
+pub(crate) struct Ruby {
+    pub start: usize,
+    pub end: usize,
+    pub spans: Vec<Span>,
+}
+#[derive(Default)]
+pub(super) struct Parts {
+    pub all: Vec<Span>,
+    pub base: Vec<Span>,
+    pub ruby: Vec<Ruby>,
+}
+pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
+    let mut result = Parts::default();
     if cue.end_ms <= cue.start_ms {
-        return;
+        return result;
     }
     let mut tree = Tree::default();
-    tree.walk(&cue.text, None, [false; 3], cue);
+    tree.walk(&cue.text, None, [false; 3], cue, (None, None));
     let root = std::sync::Arc::new(vec![(cue.start_ms, root_color(sheet, cue))]);
     let mut timelines: Vec<Timeline> = vec![];
     let mut work = Work::default();
@@ -549,7 +586,7 @@ pub(super) fn spans(cue: &Cue, sheet: &Sheet, out: &mut Vec<Span>) {
                 tags: tags(color),
             }));
         }
-        out.push(Span::Tags(controls));
+        let mut out = vec![Span::Tags(controls)];
         for (i, line) in text.value.split('\n').enumerate() {
             if i > 0 {
                 out.push(Span::Break(rpv_ass::LineBreak::Hard));
@@ -558,5 +595,13 @@ pub(super) fn spans(cue: &Cue, sheet: &Sheet, out: &mut Vec<Span>) {
                 out.push(Span::Text(line.to_owned()));
             }
         }
+        result.all.extend(out.iter().cloned());
+        if let Some(group) = text.annotation {
+            tree.ruby[group].spans.extend(out);
+        } else {
+            result.base.extend(out);
+        }
     }
+    result.ruby = tree.ruby;
+    result
 }

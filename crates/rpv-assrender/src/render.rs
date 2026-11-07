@@ -10,7 +10,7 @@
 use crate::FontSelector;
 use crate::drawing::parse_drawing;
 use crate::geometry::{Transform, stroke_signed};
-use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, Rect, Scales};
+use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, LayoutFrame, Rect, Scales};
 use crate::raster::{Mask, be_blur, blur_sigma, gaussian_blur, rasterize, shift_quantized};
 use rpv_ass::{Color, Script};
 use rpv_text::outline::{Outline, Point, Segment};
@@ -243,6 +243,7 @@ pub struct Renderer {
     run_cache_bytes: usize,
     clip_cache: HashMap<ClipKey, Option<Mask>>,
     previous: Arc<Vec<Image>>,
+    external_layout: bool,
 }
 
 impl Renderer {
@@ -256,6 +257,7 @@ impl Renderer {
             run_cache_bytes: 0,
             clip_cache: HashMap::new(),
             previous: Arc::new(Vec::new()),
+            external_layout: false,
         }
     }
 
@@ -290,19 +292,37 @@ impl Renderer {
         self.render_frame(time_ms)
     }
 
-    /// Whether the last frame had visible images (useful for sampling).
+    /// Measures glyph geometry using this track's font catalog and output size.
+    pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
+        self.external_layout = true;
+        self.engine.layout(time_ms)
+    }
+
+    /// Rasterizes caller-positioned geometry produced by this renderer's layout API.
+    /// Coordinates and clips are in output pixels, as in LayoutFrame.
+    pub fn render_layout(&mut self, layout: &LayoutFrame) -> Frame {
+        self.external_layout = true;
+        self.rasterize_layout(layout)
+    }
+
+    /// Whether any events have visible layout at `time_ms` (useful for sampling).
     pub fn has_visible_events(&mut self, time_ms: i64) -> bool {
-        !self.engine.layout(time_ms).events.is_empty()
+        !self.layout(time_ms).events.is_empty()
     }
 
     fn render_frame(&mut self, time_ms: i64) -> Frame {
-        if self.engine.layout_is_unchanged(time_ms) {
+        if !self.external_layout && self.engine.layout_is_unchanged(time_ms) {
             return Frame {
                 images: Arc::clone(&self.previous),
                 changed: false,
             };
         }
+        self.external_layout = false;
         let layout = self.engine.layout(time_ms);
+        self.rasterize_layout(&layout)
+    }
+
+    fn rasterize_layout(&mut self, layout: &LayoutFrame) -> Frame {
         let scales = self.engine.scales();
         let (frame_w, frame_h) = self.engine.frame_size();
         let events = &layout.events;

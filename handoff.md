@@ -1,3 +1,12 @@
+## Estado ativo — ruby horizontal verificado; merge221 a seguir
+
+- Main local em checkpoint da3.8. DTS23 já importado por cherry-pick5611aab→561f827; reforçoautocontido/oráculos emc5c413b,5oráculosreaisverdes. **Novaautorização:22+221(f898419+97f2339)APROVADAS; integrar agora por merge normal fixado97f2339817309e462537323f48ae3f0608a6276e.** SHA completo já buscado localmente. Não insistir no bloqueio antigo da22. Sem push/instalação.
+- Rubyhorizontal no workerNI19: APIlayout/render_layout adicional, mesma rasterização. RTmenor/acima/centrado emcapturaCPUinspecionada target/phase3-8/ruby-horizontal.png.95testesplayer(60lib/25formatos/10worker)verdes /tmp/quiet-run-mwmtvn1u.log; assrender77verdes/7ignorados /tmp/quiet-run-qx337ufc.log; streaming10+1ignore repetido /tmp/quiet-run-memi1yh5.log. Clippyselecionadoall-targets-Dwarnings/fmtverdes.
+- Revisão independente achou5falhas nafatia, todas reproduzidasemvermelho e corrigidas: cópiaquadrática, RTroubandoslotsdabase, RTórfãosemink, identidadeantigadeRTnoRenderer, históricoexpiradoconsumindolimitesimultâneo. Agora eventoRTmínimo, basesprimeiro, orçamento512porintervalo semiaberto viaárvoredemáximo, removerRTsembase, syncúnico limpasóeventosruby mantendofontes/máscaras. Caso400RT aloca216.536.304→266.048bytes. TestesdeID/exaustão e2snapshotsnomesmorenderer tambémverdes.
+- **3.8continuaaberta:** ainda faltam largura/wrappingruby, vertical, fontes/fundoCSS/currentColor/outrosespaços, regiões/rolagem, bidi/métricas e capturanormativa. Nenhuma integral3.8começou. DiferençasASSnatinta jámedidas e capturas nohistóricoabaixo.
+- **Supervisor3.8próprio PAUSADO depropósito paraatualizarcandidato** (stopemWAITING, semfilho); rearmar depoisderevisão/merge/buildidentificado. Candidatoatualff69/SHA3fd140... aindaantigo; fonteworktreelimpa target/phase3-8/build-source. Novo releaseSÓtarget/fase3-build. Preservarbinário/manifestoantigos e9congelados.
+- Fase2supervisor permaneceativo/WAITING/tentativa2/semfilho,14hashesmanifestoconferidos idênticos(9congelados+5helpers). DP-4apagada,HDMIausente. Não rodar GPU/workspace enquantoRUNNING/telasapagadas; sóCPU nice19/taskset0-3/j4. NãoalterarSteam/desktopreal/candidatofase2. Próximo:finalizarreviewRuby,commitlocal,merge221,testesCPUoráculos8/9,novo candidato/rearmar3.8.
+
 ## 3.8 aberta — DTS integrado; supervisor aguardando janela
 
 - Branch main local. Tarefa23 importada SOZINHA por cherry-pick5611aab→561f827; testes reforçados emc5c413b. **Não integrar22/f898419**, rejeitada, aguarda221.20/21já integradas. Nada de push/instalação.

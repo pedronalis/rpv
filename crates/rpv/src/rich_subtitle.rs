@@ -215,6 +215,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut scene = None;
     let mut cursor = job.time;
     let mut previous = Frame::default();
+    let mut ruby = crate::subtitle_vtt::RubyFrames::default();
     loop {
         let s = &job.scene;
         let signature = (s.header.clone(), Arc::as_ptr(&s.attachments) as usize);
@@ -235,18 +236,24 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         }
         if generation != Some(s.generation) {
             r.clear_events();
+            ruby = crate::subtitle_vtt::RubyFrames::default();
             generation = Some(s.generation);
             scene = None;
         }
         if scene != Some(s.id) {
-            let events: Vec<_> = s.cues.iter().filter_map(|cue| cue.ass.as_deref()).collect();
-            r.sync_events(&events);
+            ruby.sync_events(r, &s.cues);
             scene = Some(s.id);
             cursor = job.time.div_euclid(job.step) * job.step;
         }
         cursor = cursor.max(job.time.div_euclid(job.step) * job.step);
         if cursor <= job.time + 200 {
-            let ass = r.render(cursor);
+            let ass = if ruby.is_empty() {
+                r.render(cursor)
+            } else {
+                let mut layout = r.layout(cursor);
+                ruby.place(&mut layout);
+                r.render_layout(&layout)
+            };
             let [x, y, _, _] = video_rect(s.screen, s.video);
             let mut next = Frame {
                 images: Arc::new(
@@ -408,6 +415,7 @@ mod boundary_tests {
                 end: 2.0,
                 text: "caption".into(),
                 ass: None,
+                webvtt: None,
                 bitmap: None,
             }],
             screen: [1152, 864],
@@ -515,6 +523,7 @@ mod boundary_tests {
                 end: 1.1004,
                 text: String::new(),
                 ass: None,
+                webvtt: None,
                 bitmap: Some(crate::subtitle::Bitmap {
                     canvas: [100, 100],
                     images: frame.images.clone(),

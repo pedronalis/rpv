@@ -225,6 +225,7 @@ fn a_future_bitmap_may_close_the_current_interval_without_erasing_its_image() {
         end: f64::INFINITY,
         text: String::new(),
         ass: None,
+        webvtt: None,
         bitmap: Some(Bitmap {
             canvas: [384, 288],
             images: Arc::new(vec![image]),
@@ -330,4 +331,162 @@ fn shrinking_a_window_reprojects_the_retained_bottom_caption_without_copying_mas
             i.display
         );
     }
+}
+
+fn ruby_scene(text: &str, css: &str) -> Arc<Scene> {
+    use rpv_core::{Codec, Packet, Rational, StreamInfo, StreamKind};
+    let info = StreamInfo {
+        index: 0,
+        kind: StreamKind::Subtitle,
+        codec: Codec::WebVtt,
+        time_base: Rational { num: 1, den: 1000 },
+        language: None,
+        title: None,
+        default: true,
+        forced: false,
+        extradata: format!("WEBVTT\n\nSTYLE\n{css}\n\n").into_bytes(),
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+    };
+    let p = Packet {
+        stream: 0,
+        pts: Some(1000),
+        dts: None,
+        duration: Some(3000),
+        keyframe: true,
+        data: text.as_bytes().to_vec(),
+    };
+    let cue = rpv::subtitle_decode::SubtitleDecoder::new(&info)
+        .decode(&info, &p)
+        .unwrap();
+    Arc::new(Scene {
+        id: 80,
+        generation: 80,
+        header: rpv::subtitle_vtt::HEADER.to_owned(),
+        attachments: Arc::new(vec![]),
+        cues: vec![cue],
+        screen: [1920, 1080],
+        video: [1920, 1080],
+    })
+}
+fn ruby_frame(
+    worker: &mut SubtitleWorker,
+    scene: Arc<Scene>,
+    time: i64,
+) -> rpv::rich_subtitle::Frame {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(frame) = worker.request(scene.clone(), time, 6) {
+            return frame;
+        }
+        assert!(Instant::now() < deadline, "ruby frame never became ready");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+#[test]
+fn webvtt_ruby_annotation_is_smaller_and_above_its_base() {
+    let scene = ruby_scene("<ruby>WIDE<rt>read</rt></ruby>", "::cue(rt){color:red}");
+    let mut worker = SubtitleWorker::new();
+    let frame = ruby_frame(&mut worker, scene, 1500);
+    if let Some(path) = std::env::var_os("RPV_RUBY_CAPTURE") {
+        write_cpu_capture(&frame, std::path::Path::new(&path));
+    }
+    let base = frame
+        .images
+        .iter()
+        .find(|i| i.color == 0xffffff00)
+        .expect("white ruby base");
+    let annotation = frame
+        .images
+        .iter()
+        .find(|i| i.color == 0xff000000)
+        .expect("red ruby annotation");
+    assert!(
+        annotation.height * 4 <= base.height * 3,
+        "annotation did not use smaller type"
+    );
+    assert!(
+        annotation.y + annotation.height as i32 <= base.y,
+        "annotation is not above its base"
+    );
+    let base_center = base.x as f64 + base.width as f64 / 2.0;
+    let annotation_center = annotation.x as f64 + annotation.width as f64 / 2.0;
+    assert!(
+        (base_center - annotation_center).abs() <= 4.0,
+        "annotation is not centered over base: base=({},{},{},{}) anno=({},{},{},{})",
+        base.x,
+        base.y,
+        base.width,
+        base.height,
+        annotation.x,
+        annotation.y,
+        annotation.width,
+        annotation.height
+    );
+}
+
+#[test]
+fn ruby_pairs_follow_unicode_base_ranges_and_expire_after_seek() {
+    let scene = ruby_scene(
+        "<c.blue>é </c><ruby><c.lime>WWW</c><rt.one>one</rt><c.cyan>MMM</c><rt.two>two</rt></ruby>",
+        "::cue(rt.one){color:red} ::cue(rt.two){color:yellow}",
+    );
+    let mut worker = SubtitleWorker::new();
+    let frame = ruby_frame(&mut worker, scene.clone(), 1500);
+    for (base, annotation) in [(0x00ff0000, 0xff000000), (0x00ffff00, 0xffff0000)] {
+        let b = frame
+            .images
+            .iter()
+            .find(|i| i.color == base)
+            .expect("base color");
+        let a = frame
+            .images
+            .iter()
+            .find(|i| i.color == annotation)
+            .expect("annotation color");
+        assert!(a.y + a.height as i32 <= b.y);
+        assert!(
+            (2 * a.x + a.width as i32 - 2 * b.x - b.width as i32).abs() <= 8,
+            "annotation associated with the wrong Unicode base range"
+        );
+    }
+    let mut after = (*scene).clone();
+    after.id += 1;
+    after.generation += 1;
+    after.cues.clear();
+    let clear = ruby_frame(&mut worker, Arc::new(after), 1500);
+    assert!(
+        clear.images.is_empty(),
+        "ruby survived seek to an empty scene"
+    );
+}
+fn write_cpu_capture(frame: &rpv::rich_subtitle::Frame, path: &std::path::Path) {
+    use std::io::Write;
+    let (w, h) = (1920usize, 1080usize);
+    let mut pixels = vec![24u8; w * h * 3];
+    for image in frame.images.iter() {
+        let color = image.color.to_be_bytes();
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let (dx, dy) = (image.x + x as i32, image.y + y as i32);
+                if dx < 0 || dy < 0 || dx >= w as i32 || dy >= h as i32 {
+                    continue;
+                }
+                let alpha = u32::from(image.bytes[y * image.stride as usize + x])
+                    * (255 - u32::from(color[3]));
+                let offset = (dy as usize * w + dx as usize) * 3;
+                for c in 0..3 {
+                    pixels[offset + c] = ((u32::from(pixels[offset + c]) * (65025 - alpha)
+                        + u32::from(color[c]) * alpha
+                        + 32512)
+                        / 65025) as u8;
+                }
+            }
+        }
+    }
+    let mut f = std::fs::File::create(path).unwrap();
+    write!(f, "P6\n{w} {h}\n255\n").unwrap();
+    f.write_all(&pixels).unwrap();
 }

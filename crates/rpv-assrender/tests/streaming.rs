@@ -167,3 +167,53 @@ fn streaming_snapshot_removes_old_events_without_replaying_unchanged_masks() {
     let replay = r.render(1100);
     assert!(Arc::ptr_eq(&first.images[0].mask, &replay.images[0].mask));
 }
+
+#[test]
+fn external_layout_moves_pixels_and_cannot_poison_the_native_render_cache() {
+    let mut r = renderer();
+    r.push_event(&event(1, 1000, 1000, "&HFFFFFF&"));
+    let original = r.render(1000);
+    let mut layout = r.layout(1000);
+    for e in &mut layout.events {
+        for g in &mut e.glyphs {
+            g.x += 23.0;
+        }
+    }
+    let moved = r.render_layout(&layout);
+    assert_eq!(moved.images[0].x, original.images[0].x + 23);
+    assert!(moved.changed);
+    let restored = r.render(1001);
+    assert_eq!(
+        restored.images[0].x, original.images[0].x,
+        "external layout escaped into native ASS cache"
+    );
+    assert!(restored.changed);
+}
+
+#[test]
+fn inspecting_geometry_before_first_render_cannot_hide_the_frame() {
+    let mut r = renderer();
+    r.push_event(&event(1, 1000, 1000, "&HFFFFFF&"));
+    assert!(!r.layout(1000).events.is_empty());
+    assert!(
+        !r.render(1000).images.is_empty(),
+        "layout inspection poisoned the empty-image fast path"
+    );
+}
+
+#[test]
+fn checking_visibility_before_first_render_cannot_hide_the_frame() {
+    let mut r = renderer();
+    r.push_event(&event(1, 1000, 1000, "&HFFFFFF&"));
+    assert!(r.has_visible_events(1000));
+    assert!(!r.render(1000).images.is_empty());
+}
+
+#[test]
+fn checking_visibility_at_eof_cannot_keep_an_expired_frame() {
+    let mut r = renderer();
+    r.push_event(&event(1, 1000, 1000, "&HFFFFFF&"));
+    assert!(!r.render(1000).images.is_empty());
+    assert!(!r.has_visible_events(2000));
+    assert!(r.render(2001).images.is_empty());
+}

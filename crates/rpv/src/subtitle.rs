@@ -68,6 +68,7 @@ pub struct Cue {
     pub text: String,
     pub ass: Option<std::sync::Arc<rpv_ass::PacketEvent>>,
     pub bitmap: Option<Bitmap>,
+    pub webvtt: Option<std::sync::Arc<crate::subtitle_vtt::RubyLayout>>,
 }
 #[derive(Default)]
 pub struct Parsed {
@@ -133,6 +134,7 @@ pub fn parse_srt(text: &str) -> Parsed {
             end,
             text,
             ass: None,
+            webvtt: None,
             bitmap: None,
         });
     }
@@ -187,6 +189,7 @@ pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> O
         end: event.end_ms as f64 / 1000.0,
         text: ass_text(&String::from_utf8_lossy(&packet.data)),
         ass: Some(event),
+        webvtt: None,
         bitmap: None,
     })
 }
@@ -276,6 +279,7 @@ mod bitmap_budget_tests {
                     end: f64::INFINITY,
                     text: String::new(),
                     ass: None,
+                    webvtt: None,
                     bitmap: Some(Bitmap {
                         canvas: [1920, 1080],
                         images: Arc::new(vec![image.clone()]),
@@ -312,6 +316,7 @@ mod bitmap_budget_tests {
                     end: f64::INFINITY,
                     text: String::new(),
                     ass: None,
+                    webvtt: None,
                     bitmap: Some(Bitmap {
                         canvas: [1920, 1080],
                         images: Arc::new(vec![image.clone()]),
