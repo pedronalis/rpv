@@ -14,6 +14,7 @@ com `"${RPV_FFMPEG:-ffmpeg}" -version` e `"${RPV_FFPROBE:-ffprobe}" -version`.
 | Prova | Oráculo e versão usada no fecho |
 | --- | --- |
 | FATE AAC, ADTS e fixtures AAC (`rpv-aac --test oracle`) | `/usr/bin/ffmpeg` 8.1.3 e `/home/linuxbrew/.linuxbrew/bin/ffmpeg` 9.0.2, ambos verdes |
+| Priming AAC (`rpv-aac --test trim`) | 8.1.3: dois verdes. 9.0.2: iTunSMPB verde; edit-list difere no recorte final, ainda ignorado pelo MP4 nativo. Ver plano fase3/tarefa111. |
 | Demais oráculos de linha de comando (`ffmpeg`/`ffprobe`) | `/usr/bin/ffmpeg` e `/usr/bin/ffprobe` 8.1.3, o `PATH` do fecho |
 | Oráculos C `pgs-oracle`, `vobsub-oracle` e `dvbsub-oracle` | libavformat/libavcodec/libavutil 8.1.3 instalados |
 | Layout e raster ASS contra libass | libass do sistema, a mesma dos testes `layout_libass`/`raster_libass` |
@@ -25,6 +26,17 @@ com o primeiro par frontal em FLC/FRC e o segundo em FL/FR. O teste do `rpv-aac`
 detecta o layout que a referência anuncia e, só quando ela diz `7.1(wide)`,
 permuta os canais para a ordem antiga antes de comparar; nenhum outro teste ou
 caminho do decodificador muda por causa disso.
+
+Reproduzir as duas referências AAC separadamente (os testes de priming geram
+arquivos com os mesmos nomes, portanto não executar as duas rodadas em paralelo):
+
+```sh
+RPV_FFMPEG=/usr/bin/ffmpeg RPV_FFPROBE=/usr/bin/ffprobe quiet-run nice -n 19 cargo test -j 4 -p rpv-aac --test oracle --test trim -- --include-ignored --nocapture
+RPV_FFMPEG=/home/linuxbrew/.linuxbrew/bin/ffmpeg RPV_FFPROBE=/home/linuxbrew/.linuxbrew/bin/ffprobe quiet-run nice -n 19 cargo test -j 4 -p rpv-aac --test oracle -- --include-ignored --nocapture
+```
+
+O segundo comando cobre o codec. Acrescentar `--test trim` na referência 9
+reproduz a diferença conhecida no recorte final de edit-list; não está verde.
 
 ## Inventário dos 18 crates novos
 
