@@ -29,6 +29,8 @@ fn compare(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
         Some("ps" | "vob" | "mpg" | "mpeg" | "evo" | "m2p" | "sub") => {
             Box::new(rpv_ps::PsDemuxer::open(path)?)
         }
+        Some("flv") => Box::new(rpv_flv::FlvDemuxer::open(path)?),
+        Some("asf" | "wmv" | "wma") => Box::new(rpv_asf::AsfDemuxer::open(path)?),
         _ => return Err("no native demuxer for this container".into()),
     };
     // The bridge drops FFmpeg streams it cannot map to rpv-core but keeps their raw indices,

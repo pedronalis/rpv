@@ -13,6 +13,8 @@ rpv-mkv = { path = "../rpv-mkv" }
 rpv-ogg = { path = "../rpv-ogg" }
 rpv-ts = { path = "../rpv-ts" }
 rpv-ps = { path = "../rpv-ps" }
+rpv-flv = { path = "../rpv-flv" }
+rpv-asf = { path = "../rpv-asf" }
 rpv-vkvideo = { path = "../rpv-vkvideo" }
 rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
