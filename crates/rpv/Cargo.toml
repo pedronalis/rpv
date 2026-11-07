@@ -18,6 +18,7 @@ rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
 
 rpv-text = { path = "../rpv-text" }
+rpv-ass = { path = "../rpv-ass" }
 cpal = "0.17"
 
 [build-dependencies]

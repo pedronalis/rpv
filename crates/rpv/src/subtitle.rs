@@ -30,6 +30,30 @@ mod tests {
             "Text"
         );
     }
+    #[test]
+    fn ass_packets_retain_rich_events_and_the_plain_text_fallback() {
+        let packet = rpv_core::Packet {
+            stream: 3,
+            pts: Some(12_345),
+            dts: None,
+            duration: Some(417),
+            keyframe: true,
+            data: b"42,3,Signs,Alice,10,20,30,,{\\an8}Hello, world\\NNext".to_vec(),
+        };
+        let cue = ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap();
+        assert_eq!((cue.start, cue.end), (12.345, 12.762));
+        assert_eq!(cue.text, "Hello, world\nNext");
+        let rich = cue.ass.unwrap();
+        assert_eq!(rich.read_order, 42);
+        assert_eq!(rich.event.layer, 3);
+        assert_eq!(rich.event.style, "Signs");
+        assert_eq!(rich.event.text, "{\\an8}Hello, world\\NNext");
+        assert!(
+            parse_srt("1\n00:00:01,000 --> 00:00:02,000\nPlain\n").cues[0]
+                .ass
+                .is_none()
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +61,7 @@ pub struct Cue {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    pub ass: Option<std::sync::Arc<rpv_ass::PacketEvent>>,
 }
 #[derive(Default)]
 pub struct Parsed {
@@ -97,7 +122,12 @@ pub fn parse_srt(text: &str) -> Parsed {
             continue;
         };
         let text = plain_srt(&lines.collect::<Vec<_>>().join("\n"));
-        parsed.cues.push(Cue { start, end, text });
+        parsed.cues.push(Cue {
+            start,
+            end,
+            text,
+            ass: None,
+        });
     }
     parsed.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     parsed
@@ -140,4 +170,15 @@ pub fn ass_text(packet: &str) -> String {
         .replace("\\N", "\n")
         .replace("\\n", "\n")
         .replace("\\h", "\u{a0}")
+}
+
+/// Keeps the complete ASS event alongside the phase-1 plain-text fallback.
+pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> Option<Cue> {
+    let event = std::sync::Arc::new(rpv_ass::parse_packet(packet, time_base)?);
+    Some(Cue {
+        start: event.start_ms as f64 / 1000.0,
+        end: event.end_ms as f64 / 1000.0,
+        text: ass_text(&String::from_utf8_lossy(&packet.data)),
+        ass: Some(event),
+    })
 }

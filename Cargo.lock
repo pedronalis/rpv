@@ -1499,6 +1499,7 @@ dependencies = [
  "ash",
  "cpal",
  "naga",
+ "rpv-ass",
  "rpv-avi",
  "rpv-bridge",
  "rpv-core",

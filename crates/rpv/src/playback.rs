@@ -208,20 +208,23 @@ impl Decoder {
                         .iter()
                         .find(|s| s.index == packet.stream)
                         .unwrap();
-                    let text = String::from_utf8_lossy(&packet.data);
-                    let text = if stream.codec == Codec::Ass {
-                        crate::subtitle::ass_text(&text)
-                    } else {
-                        text.into_owned()
-                    };
-                    if let (Some(pts), Some(duration)) = (packet.pts, packet.duration) {
+                    let cue = if stream.codec == Codec::Ass {
+                        crate::subtitle::ass_packet(&packet, stream.time_base)
+                    } else if let (Some(pts), Some(duration)) = (packet.pts, packet.duration) {
                         let start = seconds(pts, stream.time_base);
                         let end = start + seconds(duration, stream.time_base);
-                        if end > start {
-                            self.subtitle_cues
-                                .push(crate::subtitle::Cue { start, end, text });
-                            self.cues_version = self.cues_version.wrapping_add(1);
-                        }
+                        (end > start).then(|| crate::subtitle::Cue {
+                            start,
+                            end,
+                            text: String::from_utf8_lossy(&packet.data).into_owned(),
+                            ass: None,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(cue) = cue {
+                        self.subtitle_cues.push(cue);
+                        self.cues_version = self.cues_version.wrapping_add(1);
                     }
                 }
                 Some(_) => (),

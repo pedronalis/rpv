@@ -10,8 +10,12 @@ const READY: usize = 4;
 
 pub struct Metadata {
     attachments: Vec<Attachment>,
+    streams: Vec<StreamInfo>,
 }
 impl Metadata {
+    pub fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
     pub fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
@@ -99,6 +103,7 @@ impl Playback {
         Self {
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
+                streams: media.demux.streams().to_vec(),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -316,18 +321,18 @@ impl Playback {
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         self.command(Command::Subtitle)
     }
-    pub fn subtitle(&self, time: f64) -> String {
+    /// Selected subtitle data, retaining rich ASS events for the compositor.
+    pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
-            return String::new();
+            &[]
+        } else if self.sidecar.is_empty() {
+            &self.cues
+        } else {
+            &self.sidecar
         }
-        crate::subtitle::active(
-            if self.sidecar.is_empty() {
-                &self.cues
-            } else {
-                &self.sidecar
-            },
-            time,
-        )
+    }
+    pub fn subtitle(&self, time: f64) -> String {
+        crate::subtitle::active(self.subtitle_cues(), time)
     }
 }
 fn disconnected() -> Error {

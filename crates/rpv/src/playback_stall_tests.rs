@@ -217,8 +217,24 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
             start: 0.0,
             end: 10000.0,
             text: format!("Caption {i}"),
+            ass: None,
         })
         .collect();
+    let rich = std::sync::Arc::new(
+        rpv_ass::parse_packet(
+            &Packet {
+                stream: 3,
+                pts: Some(0),
+                dts: None,
+                duration: Some(10000),
+                keyframe: true,
+                data: b"0,2,Signs,,0,0,0,,Caption 0".to_vec(),
+            },
+            Rational { num: 1, den: 1000 },
+        )
+        .unwrap(),
+    );
+    media.subtitle_cues[0].ass = Some(std::sync::Arc::clone(&rich));
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     media.demux = Box::new(GatedDemux {
@@ -253,6 +269,97 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
         panic!("expected initial captions")
     };
     assert_eq!(cues.len(), 5000);
+    assert!(std::sync::Arc::ptr_eq(cues[0].ass.as_ref().unwrap(), &rich));
+    assert_eq!(cues[0].ass.as_ref().unwrap().event.style, "Signs");
     assert_eq!(cues.first().unwrap().text, "Caption 0");
     assert_eq!(cues.last().unwrap().text, "Caption 4999");
+}
+
+#[test]
+fn embedded_ass_reaches_playback_with_styles_and_clears_on_seek() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fase3-ass-player-test")
+        .join(std::process::id().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let ass = dir.join("captions.ass");
+    std::fs::write(&ass, "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, BorderStyle, Outline, Shadow, Alignment\nStyle: Signs,Arial,20,&H00FFFFFF,&H00000000,&H00000000,1,0,0,7\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 3,0:00:00.00,0:00:02.00,Signs,Alice,10,20,30,,{\\an8}Hello, world\\NNext\n").unwrap();
+    let movie = dir.join("movie.mkv");
+    let status = std::process::Command::new("nice")
+        .args([
+            "-n",
+            "19",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=24",
+            "-i",
+        ])
+        .arg(&ass)
+        .args([
+            "-t",
+            "0.25",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:s:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-c:s",
+            "ass",
+        ])
+        .arg(&movie)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut decoder = Decoder::open(&movie).unwrap();
+    decoder.subtitle_index = decoder
+        .demux
+        .streams()
+        .iter()
+        .find(|stream| stream.codec == Codec::Ass)
+        .map(|stream| stream.index);
+    decoder.advance(0.0).unwrap();
+    assert_eq!(decoder.subtitle_cues.len(), 1);
+    let rich = std::sync::Arc::clone(
+        decoder.subtitle_cues[0]
+            .ass
+            .as_ref()
+            .expect("decoder discarded ASS event metadata"),
+    );
+    assert_eq!(rich.event.style, "Signs");
+    assert_eq!(rich.event.layer, 3);
+    let mut playback = Playback::from_decoder(decoder);
+    assert_eq!(playback.subtitle(0.1), "Hello, world\nNext");
+    assert_eq!(playback.subtitle_cues().len(), 1);
+    assert!(
+        playback
+            .demux
+            .streams()
+            .iter()
+            .any(|stream| stream.codec == Codec::Ass
+                && String::from_utf8_lossy(&stream.extradata).contains("Signs"))
+    );
+    playback.subtitles_visible = false;
+    assert!(playback.subtitle_cues().is_empty());
+    playback.subtitles_visible = true;
+    playback.seek(0.0).unwrap();
+    assert_eq!(
+        playback.subtitle_cues().len(),
+        1,
+        "seek duplicated the dialogue"
+    );
+    let replay = playback.subtitle_cues()[0].ass.as_ref().unwrap();
+    assert!(
+        !std::sync::Arc::ptr_eq(&rich, replay),
+        "seek retained the old dialogue instead of re-decoding it"
+    );
+    assert_eq!(playback.subtitle(0.1), "Hello, world\nNext");
 }

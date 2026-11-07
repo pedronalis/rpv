@@ -428,3 +428,7 @@ Custo em dinheiro: zero (downloads gratuitos, cerca de 2,1 GB). Cerca de 11 sess
 - [x] Tamanho: reserva pela necessidade real, recriação em ponto independente, lote inteiro validado antes da GPU, extensão física par. Teste nos quatro codecs.
 - [x] VP9: alinhamento e sobra de superframe ignoráveis, escala de cada referência, cor reservada 6, frame_context_idx normalizado conforme a norma.
 - [x] Conformidade final H.264/HEVC/AV1/VP9: zero diferentes, zero Xid.
+
+### Atualização do supervisor DPMS — 07/11, 12h45
+
+As tentativas1 e2 foram preservadas como CONTAMINATED, sem aprovação/reprovação: na1, 74,8min limpos/zero perdas/cadência/6,367ms até11h53m36, quatro intervalos longos somente ao religar a tela às11h53m37 (medição do orquestrador); na2, interrupção automática às12h33m58 quando uma tela religou. O serviço continua armado, WAITING. Candidato8ba2d5b e os três hashes executáveis/prova permanecem idênticos; main recebeu o merge CPU4e4382b e início da fase3 sem reconstruir os release da prova. Gates completos da integração ocorreram após a tentativa2, com tela ligada e guarda para abortar se começar nova qualificação. **2.11 continua aberta**, gate original inalterado.
