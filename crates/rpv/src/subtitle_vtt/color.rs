@@ -12,9 +12,22 @@ struct Selector {
     root: bool,
     root_pseudo: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecifiedColor {
+    Value(Color),
+    Current,
+}
+impl SpecifiedColor {
+    fn resolve(self, inherited: Color) -> Color {
+        match self {
+            Self::Value(value) => value,
+            Self::Current => inherited,
+        }
+    }
+}
 struct Rule {
     selector: Selector,
-    color: Color,
+    color: SpecifiedColor,
     priority: (bool, usize, usize, usize, usize),
 }
 struct Node<'a> {
@@ -340,7 +353,7 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                 break;
             };
             tail = rest;
-            let mut winner: Option<(Color, bool)> = None;
+            let mut winner: Option<(SpecifiedColor, bool)> = None;
             for declaration in body.split(';') {
                 let Some((property, value)) = declaration.split_once(':') else {
                     continue;
@@ -354,7 +367,12 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                     }
                     _ => (value, false),
                 };
-                if let Some(color) = color(value)
+                let specified = if value.trim().eq_ignore_ascii_case("currentcolor") {
+                    Some(SpecifiedColor::Current)
+                } else {
+                    color(value).map(SpecifiedColor::Value)
+                };
+                if let Some(color) = specified
                     && winner.is_none_or(|(_, old)| important || !old)
                 {
                     winner = Some((color, important));
@@ -445,7 +463,10 @@ fn root_color(sheet: &Sheet, cue: &Cue) -> Color {
                     .as_ref()
                     .is_none_or(|id| cue.identifier.as_ref() == Some(id))
         })
-        .map_or_else(|| named("white").unwrap(), |r| r.color)
+        .map_or_else(
+            || named("white").unwrap(),
+            |r| r.color.resolve(named("white").unwrap()),
+        )
 }
 fn timeline(
     tree: &Tree<'_>,
@@ -505,7 +526,13 @@ fn timeline(
                     && (!s.future || before.is_some_and(|t| t > time))
             })
             .map(|r| r.color)
-            .or(fallback);
+            .or(fallback.map(SpecifiedColor::Value))
+            // A winning currentcolor declaration inherits; it must suppress
+            // earlier author colors and the UA class color, not be ignored.
+            .and_then(|value| match value {
+                SpecifiedColor::Value(color) => Some(color),
+                SpecifiedColor::Current => None,
+            });
         own.push((time, value));
     }
     if own.iter().all(|(_, v)| *v == own[0].1) {

@@ -708,3 +708,38 @@ fn webvtt_css_percentages_round_at_the_final_byte() {
     assert_eq!(css_fill_color("rgb(50% 0% 0%)"), 0x80000000);
     assert_eq!(css_fill_color("rgb(90% 0% 0%)"), 0xe6000000);
 }
+
+#[test]
+fn webvtt_currentcolor_wins_the_cascade_but_inherits_the_parent() {
+    for (style, markup, expected) in [
+        ("::cue { color: red; color: CURRENTcolor; }", "A", 0xffffff),
+        (
+            "::cue { color: cyan; } ::cue(.red) { color: red; color: currentColor; }",
+            "<c.red>A</c>",
+            0x00ffff,
+        ),
+        (
+            "::cue { color: yellow; } ::cue(.red) { color: currentColor !important; color: red; }",
+            "<c.red>A</c>",
+            0xffff00,
+        ),
+    ] {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata = format!("WEBVTT\n\nSTYLE\n{style}\n\n").into_bytes();
+        let mut p = packet(markup.as_bytes());
+        p.duration = Some(4000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        assert_eq!(vtt_fill_colors(&cue, 1500), vec![expected], "{style}");
+    }
+}
+
+#[test]
+fn webvtt_currentcolor_tracks_animated_parent_colors() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = b"WEBVTT\n\nSTYLE\n::cue(:past) { color: blue; }\n::cue(:future) { color: red; }\n::cue(b) { color: lime; color: currentColor; }\n\n".to_vec();
+    let mut p = packet(b"<c><b>A</b><00:00:02.000><b>B</b></c>");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    assert_eq!(vtt_fill_colors(&cue, 1500), vec![0xffffff, 0xff0000]);
+    assert_eq!(vtt_fill_colors(&cue, 2001), vec![0x0000ff, 0xffffff]);
+}
