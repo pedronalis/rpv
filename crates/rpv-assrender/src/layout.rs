@@ -699,11 +699,15 @@ struct BuiltEvent {
 }
 
 /// One shaped run: face, text and every option that changes the glyph stream.
+///
+/// Shaping is size-independent above the fixed 256-pixel ppem libass uses: HarfRust lays out at
+/// a constant 26.6 scale and the pixel size only multiplies the result afterwards. Caching the
+/// base advances without the size means a `\fs` animation reuses them instead of shaping the run
+/// again on every frame.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShapeKey {
     face: u32,
     text: String,
-    size: u64,
     rtl: bool,
     spacing: bool,
     kerning: bool,
@@ -871,7 +875,6 @@ impl FontManager {
         &mut self,
         face: &FaceRef,
         text: &str,
-        size: f64,
         rtl: bool,
         spacing: bool,
         kerning: bool,
@@ -879,7 +882,6 @@ impl FontManager {
         let key = ShapeKey {
             face: face.order,
             text: text.to_string(),
-            size: size.to_bits(),
             rtl,
             spacing,
             kerning,
@@ -887,9 +889,11 @@ impl FontManager {
         if let Some(cached) = self.shapes.get(&key) {
             return cached.clone();
         }
+        // 256 px makes `size / 256` exactly one, so the returned advances are the rounded 26.6
+        // design values at libass's shaping ppem.
         let shaped = self
             .shaper(face)
-            .and_then(|shaper| shaper.shape(text, size, rtl, spacing, kerning).ok())
+            .and_then(|shaper| shaper.shape(text, 256.0, rtl, spacing, kerning).ok())
             .unwrap_or_default();
         if self.shapes.len() >= SHAPE_CACHE_LIMIT {
             self.shapes.clear();
@@ -2169,7 +2173,8 @@ fn shape_line(
         let size = first.size;
         let rtl = level % 2 == 1;
         let spacing_enabled = first.style.spacing != 0.0;
-        let shaped = fonts.shape(&face, &text, size, rtl, spacing_enabled, kerning);
+        let shaped = fonts.shape(&face, &text, rtl, spacing_enabled, kerning);
+        let size_scale = size / 256.0;
         // Byte offsets in `text` back to character indexes (HarfRust clusters are byte offsets).
         let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
         let mut byte = 0;
@@ -2188,9 +2193,11 @@ fn shape_line(
             // libass rounds the shaped advance to 26.6 first and adds the already-rounded
             // letter spacing afterwards (`info->advance.x` then `cluster_advance.x +=
             // hspacing_scaled`), so both roundings are `lrint` ties-to-even.
-            let advance = (glyph.advance_x * style.scale_x * 64.0).round_ties_even() / 64.0
+            let advance = ((glyph.advance_x * size_scale) * style.scale_x * 64.0).round_ties_even()
+                / 64.0
                 + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even() / 64.0;
-            let offset_x = (glyph.offset_x * style.scale_x * 64.0).round_ties_even() / 64.0;
+            let offset_x =
+                (glyph.offset_x * size_scale * style.scale_x * 64.0).round_ties_even() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
             let (mut ink_left, mut ink_right) = (0.0, 0.0);
