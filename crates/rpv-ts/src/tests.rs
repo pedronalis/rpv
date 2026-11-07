@@ -1,0 +1,527 @@
+use super::*;
+use std::collections::HashMap;
+
+const PMT_PID: u16 = 0x1000;
+const VIDEO_PID: u16 = 0x101;
+const AUDIO_PID: u16 = 0x102;
+
+fn section(table_id: u8, body: &[u8]) -> Vec<u8> {
+    let length = body.len() + 4;
+    let mut out = vec![table_id, 0xb0 | ((length >> 8) as u8 & 0x0f), length as u8];
+    out.extend_from_slice(body);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out
+}
+
+fn pat(pmt_pid: u16) -> Vec<u8> {
+    section(
+        0,
+        &[
+            0,
+            1,
+            0xc1,
+            0,
+            0,
+            0,
+            1,
+            0xe0 | (pmt_pid >> 8) as u8,
+            pmt_pid as u8,
+        ],
+    )
+}
+
+fn pmt(version: u8, streams: &[(u8, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut body = vec![
+        0,
+        1,
+        0xc1 | (version << 1),
+        0,
+        0,
+        0xe0 | (VIDEO_PID >> 8) as u8,
+        VIDEO_PID as u8,
+        0xf0,
+        0,
+    ];
+    for (stream_type, pid, descriptors) in streams {
+        body.push(*stream_type);
+        body.push(0xe0 | (pid >> 8) as u8);
+        body.push(*pid as u8);
+        body.push(0xf0 | (descriptors.len() >> 8) as u8);
+        body.push(descriptors.len() as u8);
+        body.extend_from_slice(descriptors);
+    }
+    section(2, &body)
+}
+
+fn timestamp_bytes(prefix: u8, value: i64) -> [u8; 5] {
+    [
+        (prefix << 4) | ((((value >> 30) & 7) as u8) << 1) | 1,
+        (value >> 22) as u8,
+        ((((value >> 15) & 0x7f) as u8) << 1) | 1,
+        (value >> 7) as u8,
+        (((value & 0x7f) as u8) << 1) | 1,
+    ]
+}
+
+fn pes(
+    stream_id: u8,
+    payload: &[u8],
+    pts: Option<i64>,
+    dts: Option<i64>,
+    bounded: bool,
+) -> Vec<u8> {
+    let (flags, header_len) = match (pts, dts) {
+        (Some(_), Some(_)) => (0xc0, 10),
+        (Some(_), None) => (0x80, 5),
+        _ => (0x00, 0),
+    };
+    let length = if bounded {
+        3 + header_len + payload.len()
+    } else {
+        0
+    };
+    let mut out = vec![0, 0, 1, stream_id, (length >> 8) as u8, length as u8];
+    if length == 0 {
+        out.extend_from_slice(&[0x80, 0x80, header_len as u8]);
+    } else {
+        out.extend_from_slice(&[0x80, flags, header_len as u8]);
+    }
+    if let Some(pts) = pts {
+        out.extend_from_slice(&timestamp_bytes(if dts.is_some() { 3 } else { 2 }, pts));
+    }
+    if let Some(dts) = dts {
+        out.extend_from_slice(&timestamp_bytes(1, dts));
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+struct Builder {
+    out: Vec<u8>,
+    cc: HashMap<u16, u8>,
+    m2ts: bool,
+}
+
+impl Builder {
+    fn new(m2ts: bool) -> Self {
+        Self {
+            out: Vec::new(),
+            cc: HashMap::new(),
+            m2ts,
+        }
+    }
+
+    fn packet(&mut self, pid: u16, pusi: bool, payload: &[u8], pcr: Option<i64>, rai: bool) {
+        let counter = self.cc.entry(pid).or_insert(0);
+        let cc = *counter;
+        *counter = (*counter + 1) & 0x0f;
+        let needs_adaptation = pcr.is_some() || rai || payload.len() < 184;
+        let max = if pcr.is_some() {
+            176
+        } else if needs_adaptation {
+            182
+        } else {
+            184
+        };
+        let chunk = payload.len().min(max);
+        let mut packet = vec![0u8; 188];
+        packet[0] = SYNC;
+        packet[1] = (if pusi { 0x40 } else { 0 }) | (pid >> 8) as u8;
+        packet[2] = pid as u8;
+        let mut at = 4;
+        if needs_adaptation {
+            let adaptation_len = 183 - chunk;
+            packet[3] = 0x30 | cc;
+            packet[4] = adaptation_len as u8;
+            if adaptation_len >= 1 {
+                packet[5] = (if pcr.is_some() { 0x10 } else { 0 }) | (if rai { 0x40 } else { 0 });
+                if let Some(pcr) = pcr {
+                    let value = (pcr * 300) & ((1i64 << 33) - 1);
+                    packet[6] = (value >> 25) as u8;
+                    packet[7] = (value >> 17) as u8;
+                    packet[8] = (value >> 9) as u8;
+                    packet[9] = (value >> 1) as u8;
+                    packet[10] = (((value & 1) << 7) as u8) | 0x7e;
+                    packet[11] = 0;
+                }
+                let used = if pcr.is_some() { 7 } else { 1 };
+                if adaptation_len > used {
+                    packet[5 + used..5 + adaptation_len].fill(0xff);
+                }
+            }
+            at = 5 + adaptation_len;
+        } else {
+            packet[3] = 0x10 | cc;
+        }
+        packet[at..at + chunk].copy_from_slice(&payload[..chunk]);
+        if self.m2ts {
+            self.out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        self.out.extend_from_slice(&packet);
+        if chunk < payload.len() {
+            self.packet(pid, false, &payload[chunk..], None, false);
+        }
+    }
+
+    fn psi(&mut self, pid: u16, data: &[u8]) {
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(data);
+        self.packet(pid, true, &payload, None, false);
+    }
+
+    fn pes_packet(
+        &mut self,
+        pid: u16,
+        stream_id: u8,
+        payload: &[u8],
+        pts: Option<i64>,
+        dts: Option<i64>,
+        bounded: bool,
+    ) {
+        let packet = pes(stream_id, payload, pts, dts, bounded);
+        self.packet(pid, true, &packet, pts, false);
+    }
+}
+
+fn h264_frame(idr: bool) -> Vec<u8> {
+    let nal = if idr { 0x65 } else { 0x41 };
+    let mut out = vec![0, 0, 0, 1, nal, 0x80];
+    out.resize(64, 0xaa);
+    out
+}
+
+fn adts_frame(size: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; size.max(7)];
+    frame[0] = 0xff;
+    frame[1] = 0xf1;
+    frame[2] = 0x4c; // AAC-LC, 48 kHz (index 3)
+    frame[3] = 0x40 | (((size >> 11) & 3) as u8);
+    frame[4] = ((size >> 3) & 0xff) as u8;
+    frame[5] = (((size & 7) << 5) as u8) | 0x1f;
+    frame[6] = 0xfc;
+    frame
+}
+
+fn ac3_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; 1792];
+    frame[..6].copy_from_slice(&[0x0b, 0x77, 0x00, 0x00, 30, 0x40]);
+    frame
+}
+
+fn base_builder(m2ts: bool) -> Builder {
+    let mut b = Builder::new(m2ts);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(
+            0,
+            &[
+                (0x1b, VIDEO_PID, vec![]),
+                (0x0f, AUDIO_PID, vec![0x0a, 3, b'p', b'o', b'r']),
+            ],
+        ),
+    );
+    b
+}
+
+#[test]
+fn parses_pat_pmt_and_two_pes() {
+    let mut b = base_builder(false);
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(true),
+        Some(90_000),
+        None,
+        false,
+    );
+    b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(100), Some(90_000), None, true);
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(false),
+        Some(93_600),
+        None,
+        false,
+    );
+    b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(120), Some(91_920), None, true);
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.packet_size(), 188);
+    assert_eq!(d.streams().len(), 2);
+    assert_eq!(d.streams()[0].codec, Codec::H264);
+    assert_eq!(d.streams()[0].kind, StreamKind::Video);
+    assert_eq!(d.streams()[1].codec, Codec::Aac);
+    assert_eq!(d.streams()[1].language.as_deref(), Some("por"));
+    let mut packets = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        packets.push(p);
+    }
+    let video: Vec<_> = packets.iter().filter(|p| p.stream == 0).collect();
+    assert_eq!(video.len(), 2);
+    assert!(video[0].keyframe);
+    assert!(!video[1].keyframe);
+    assert_eq!(video[0].pts, Some(90_000));
+    let audio: Vec<_> = packets.iter().filter(|p| p.stream == 1).collect();
+    assert_eq!(audio.len(), 2);
+    assert_eq!(audio[0].pts, Some(90_000));
+    assert_eq!(audio[1].pts, Some(91_920));
+    assert_eq!(audio[0].data.len(), 100);
+    assert_eq!(audio[0].duration, Some(1920));
+}
+
+#[test]
+fn m2ts_wrapper_resyncs_after_garbage_and_a_broken_packet() {
+    let mut b = Builder::new(true);
+    let mut prefix = vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3];
+    prefix.extend_from_slice(&b.out);
+    b.out = prefix;
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(true),
+        Some(90_000),
+        None,
+        false,
+    );
+    // A packet whose sync byte is destroyed forces the byte scanner to resynchronise.
+    let broken_at = b.out.len() + 4;
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(false),
+        Some(93_600),
+        None,
+        false,
+    );
+    b.out[broken_at] = 0;
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(false),
+        Some(97_200),
+        None,
+        false,
+    );
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.packet_size(), 192);
+    assert_eq!(d.streams().len(), 1);
+    let mut pts = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        pts.push(p.pts);
+    }
+    assert!(d.resyncs() > 0);
+    assert!(pts.contains(&Some(90_000)));
+    assert!(pts.contains(&Some(97_200)));
+}
+
+#[test]
+fn a_new_pmt_version_appends_streams() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(true),
+        Some(90_000),
+        None,
+        false,
+    );
+    b.psi(
+        PMT_PID,
+        &pmt(
+            1,
+            &[
+                (0x1b, VIDEO_PID, vec![]),
+                (0x0f, AUDIO_PID, vec![0x0a, 3, b'e', b'n', b'g']),
+            ],
+        ),
+    );
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(false),
+        Some(93_600),
+        None,
+        false,
+    );
+    b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(80), Some(93_600), None, true);
+    let d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.streams().len(), 2);
+    assert_eq!(d.streams()[1].index, 1);
+    assert_eq!(d.streams()[1].language.as_deref(), Some("eng"));
+}
+
+#[test]
+fn thirty_three_bit_timestamps_are_unwrapped() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    let near = (1i64 << 33) - 1000;
+    b.pes_packet(VIDEO_PID, 0xe0, &h264_frame(true), Some(near), None, false);
+    b.pes_packet(VIDEO_PID, 0xe0, &h264_frame(false), Some(100), None, false);
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    let mut pts = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        pts.push(p.pts.unwrap());
+    }
+    assert_eq!(pts.len(), 2);
+    assert_eq!(pts[0], near);
+    assert!(pts[1] > pts[0]);
+    assert_eq!(pts[1], (1i64 << 33) + 100);
+}
+
+#[test]
+fn a_cut_pes_is_delivered_at_eof() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    let mut frame = h264_frame(true);
+    frame.resize(300, 0xbb);
+    b.pes_packet(VIDEO_PID, 0xe0, &frame, Some(90_000), None, false);
+    let cut = b.out.len() - 100;
+    let mut d = TsDemuxer::from_bytes(b.out[..cut].to_vec()).unwrap();
+    let mut packets = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        packets.push(p);
+    }
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].pts, Some(90_000));
+    assert!(packets[0].data.len() < frame.len());
+    assert_eq!(packets[0].data, frame[..packets[0].data.len()]);
+}
+
+#[test]
+fn ac3_payloads_split_into_frames_with_interpolated_timestamps() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x81, AUDIO_PID, vec![])]));
+    let frame = ac3_frame();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&frame);
+    payload.extend_from_slice(&frame);
+    payload.extend_from_slice(&frame);
+    b.pes_packet(AUDIO_PID, 0xbd, &payload, Some(90_000), None, true);
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    let mut packets = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        packets.push(p);
+    }
+    assert_eq!(packets.len(), 3);
+    for (i, packet) in packets.iter().enumerate() {
+        assert_eq!(packet.data.len(), 1792);
+        assert_eq!(packet.pts, Some(90_000 + i as i64 * 2880));
+        assert_eq!(packet.duration, Some(2880));
+    }
+}
+
+#[test]
+fn continuity_loss_is_counted_and_later_pes_survive() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    let mut payload = vec![0, 0, 0, 1, 0x65, 0x80];
+    payload.resize(400, 0xaa);
+    let packet = pes(0xe0, &payload, Some(90_000), None, false);
+    let first = b.out.len();
+    b.packet(VIDEO_PID, true, &packet, Some(90_000), true);
+    let broken = first + 2 * 188;
+    let second_pts = 180_000;
+    b.pes_packet(
+        VIDEO_PID,
+        0xe0,
+        &h264_frame(true),
+        Some(second_pts),
+        None,
+        false,
+    );
+    let mut data = b.out;
+    data.drain(broken..broken + 188);
+    let mut d = TsDemuxer::from_bytes(data).unwrap();
+    let mut pts = Vec::new();
+    while let Some(p) = d.read_packet().unwrap() {
+        pts.push(p.pts);
+    }
+    assert!(d.continuity_errors() > 0);
+    assert!(pts.contains(&Some(second_pts)));
+}
+
+#[test]
+fn seek_bisection_lands_on_the_previous_keyframe() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    for i in 0..200i64 {
+        let pts = i * 3600;
+        let idr = i % 25 == 0;
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(idr), Some(pts), None, false),
+            Some(pts),
+            idr,
+        );
+    }
+    let mut d = TsDemuxer::from_bytes(b.out).unwrap();
+    d.seek(Duration::from_millis(4500), SeekMode::Keyframe)
+        .unwrap();
+    let first = d.read_packet().unwrap().unwrap();
+    assert_eq!(first.stream, 0);
+    assert!(first.keyframe, "seek must land on a keyframe");
+    assert_eq!(first.pts, Some(360_000));
+    d.seek(Duration::from_millis(4500), SeekMode::Exact)
+        .unwrap();
+    let first = d.read_packet().unwrap().unwrap();
+    assert!(first.pts.unwrap() >= 405_000);
+}
+
+#[test]
+fn duration_is_estimated_from_the_probe() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(PMT_PID, &pmt(0, &[(0x1b, VIDEO_PID, vec![])]));
+    for i in 0..200i64 {
+        let pts = i * 3600;
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(i % 25 == 0), Some(pts), None, false),
+            Some(pts),
+            i % 25 == 0,
+        );
+    }
+    let d = TsDemuxer::from_bytes(b.out).unwrap();
+    let duration = d.duration().unwrap().as_secs_f64();
+    assert!(duration > 6.0 && duration < 9.0, "estimated {duration}");
+}
+
+#[test]
+fn subtitle_private_streams_keep_their_language() {
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(
+            0,
+            &[
+                (0x1b, VIDEO_PID, vec![]),
+                (0x90, 0x120, vec![0x05, 4, b'H', b'D', b'M', b'V']),
+                (
+                    0x06,
+                    0x121,
+                    vec![0x59, 8, b'p', b'o', b'r', 0x10, 0, 1, 0, 0],
+                ),
+            ],
+        ),
+    );
+    b.packet(0x1fff, false, &[0xff; 184], None, false);
+    let d = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(d.streams().len(), 3);
+    assert_eq!(d.streams()[1].kind, StreamKind::Subtitle);
+    assert_eq!(d.streams()[1].codec, Codec::Pgs);
+    assert_eq!(d.streams()[2].kind, StreamKind::Subtitle);
+    assert_eq!(d.streams()[2].codec, Codec::DvbSub);
+    assert_eq!(d.streams()[2].language.as_deref(), Some("por"));
+}

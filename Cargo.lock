@@ -1505,6 +1505,7 @@ dependencies = [
  "rpv-mp4",
  "rpv-ogg",
  "rpv-text",
+ "rpv-ts",
  "rpv-vkvideo",
  "winit",
 ]
@@ -1628,6 +1629,14 @@ version = "0.1.0"
 dependencies = [
  "harfrust",
  "skrifa",
+]
+
+[[package]]
+name = "rpv-ts"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
 ]
 
 [[package]]

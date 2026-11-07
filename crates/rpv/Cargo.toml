@@ -10,6 +10,7 @@ winit.workspace = true
 rpv-mp4 = { path = "../rpv-mp4" }
 rpv-mkv = { path = "../rpv-mkv" }
 rpv-ogg = { path = "../rpv-ogg" }
+rpv-ts = { path = "../rpv-ts" }
 rpv-vkvideo = { path = "../rpv-vkvideo" }
 rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
