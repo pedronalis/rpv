@@ -56,6 +56,7 @@ pub struct Gpu {
     last_actual_ns: u64,
     last_actual_seq: u64,
     observed_refresh_ns: u64,
+    prediction_bias: rpv::timing::PredictionBias,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -280,6 +281,7 @@ impl Gpu {
             last_actual_ns: 0,
             last_actual_seq: 0,
             observed_refresh_ns: 0,
+            prediction_bias: Default::default(),
             metadata: Default::default(),
             _entry: entry,
             instance,
@@ -449,6 +451,7 @@ impl Gpu {
         };
 
         self.refresh_ns = 0;
+        self.prediction_bias = Default::default();
         self.clock = match stage {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
@@ -641,7 +644,7 @@ impl Gpu {
     pub fn presentation_target_ns(&self) -> u64 {
         let now = rpv_bridge::monotonic_ns();
         let refresh = self.refresh_period_ns();
-        if self.last_actual_ns == 0 {
+        let base = if self.last_actual_ns == 0 {
             now + refresh * 2
         } else {
             let queued = self.present_id + 1 - self.last_actual_seq;
@@ -649,7 +652,8 @@ impl Gpu {
                 self.last_actual_ns
                     + ((now.saturating_sub(self.last_actual_ns)) / refresh + 1) * refresh,
             )
-        }
+        };
+        self.prediction_bias.target(base)
     }
     pub fn refresh_period_ns(&self) -> u64 {
         if self.refresh_ns > 0 {
@@ -692,6 +696,7 @@ impl Gpu {
             timings = timings.timing_infos(t);
             info = info.push(&mut timings);
         }
+        let present_start = std::time::Instant::now();
         let result = {
             let _lock = self
                 .decode_context
@@ -699,6 +704,7 @@ impl Gpu {
                 .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
         };
+        trace_latency("present", present_start, self.present_id);
         match result {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -708,7 +714,9 @@ impl Gpu {
             }
             Err(e) => return Err(e.into()),
         }
+        let collect_start = std::time::Instant::now();
         let mut rows = self.collect()?;
+        trace_latency("collect", collect_start, self.present_id);
         for row in &mut rows {
             if row.seq > self.last_actual_seq {
                 if row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0 {
@@ -725,6 +733,9 @@ impl Gpu {
                 self.last_actual_ns = row.actual_ns;
             }
             if let Some((pts, target, audio, paused)) = self.metadata.remove(&row.seq) {
+                if !paused && !matches!(self.clock, Clock::Cpu) {
+                    self.prediction_bias.observe(target, row.actual_ns);
+                }
                 row.source_pts_us = pts;
                 row.target_ns = target;
                 row.audio_clock_ns = audio
@@ -1010,5 +1021,16 @@ unsafe fn create_surface(
                 return Err(format!("combinação de janela não suportada: {d:?} / {w:?}").into());
             }
         })
+    }
+}
+
+fn trace_latency(stage: &str, start: std::time::Instant, seq: u64) {
+    let elapsed = start.elapsed();
+    if elapsed > std::time::Duration::from_millis(20) {
+        eprintln!(
+            "rpv: latency seq={seq} stage={stage} ms={:.3} now={}",
+            elapsed.as_secs_f64() * 1e3,
+            rpv_bridge::monotonic_ns()
+        );
     }
 }

@@ -283,10 +283,13 @@ impl Gpu {
         }
     }
     pub fn draw_video(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+        let mut stage_start = std::time::Instant::now();
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
+        trace_latency("graphics_fences", stage_start, self.present_id + 1);
+        stage_start = std::time::Instant::now();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         if self
             .video
@@ -412,6 +415,8 @@ impl Gpu {
             self.device
                 .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
         }
+        trace_latency("prepare", stage_start, self.present_id + 1);
+        stage_start = std::time::Instant::now();
         let (index, _) = unsafe {
             self.swapchain_fn.acquire_next_image(
                 self.sc.handle,
@@ -420,6 +425,8 @@ impl Gpu {
                 vk::Fence::null(),
             )
         }?;
+        trace_latency("acquire", stage_start, self.present_id + 1);
+        stage_start = std::time::Instant::now();
         let cb = self.cmds[f];
         let e = self.sc.extent;
         let image = self.sc.images[index as usize];
@@ -647,10 +654,14 @@ impl Gpu {
                 .semaphore(self.sc.render_done[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            trace_latency("record", stage_start, self.present_id + 1);
+            stage_start = std::time::Instant::now();
             let _lock = self
                 .decode_context
                 .as_ref()
                 .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            trace_latency("submit_lock", stage_start, self.present_id + 1);
+            stage_start = std::time::Instant::now();
             self.device.queue_submit2(
                 self.queue,
                 &[vk::SubmitInfo2::default()
@@ -660,6 +671,7 @@ impl Gpu {
                 self.fences[f],
             )?;
         }
+        trace_latency("submit", stage_start, self.present_id + 1);
         self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)

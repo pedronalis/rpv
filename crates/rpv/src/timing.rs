@@ -262,3 +262,21 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
     }
     result
 }
+
+/// Bounded feedback for the presentation prediction, independent of the refresh estimate.
+#[derive(Default)]
+pub struct PredictionBias(i64);
+impl PredictionBias {
+    pub fn target(&self, base: u64) -> u64 {
+        base.saturating_add_signed(self.0)
+    }
+    pub fn observe(&mut self, target: u64, actual: u64) {
+        // Correct persistent phase error without letting one delayed report move the clock.
+        self.0 = ((self.0 as i128 + actual as i128 - target as i128) / 2)
+            .clamp(-1_000_000, 1_000_000) as i64;
+    }
+}
+
+#[cfg(test)]
+#[path = "timing_prediction_tests.rs"]
+mod prediction_tests;
