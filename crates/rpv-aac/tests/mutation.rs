@@ -163,6 +163,42 @@ fn run(seconds: u64) {
         }
         iterations += 1;
     }
+    // HE-AAC when the external corpus is present: exercises SBR and PS state.
+    let he_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fate/aac/al_sbr_ps_06_new.mp4");
+    if he_path.exists() {
+        let mut demux = Mp4Demuxer::open(&he_path).expect("he fixture");
+        let stream = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio && s.codec == Codec::Aac)
+            .expect("he aac stream")
+            .clone();
+        let mut he_blocks = Vec::new();
+        while let Some(packet) = demux.read_packet().expect("packet") {
+            if packet.stream == stream.index {
+                he_blocks.push(packet.data);
+            }
+        }
+        if !he_blocks.is_empty() {
+            let mut he = Decoder::new(&stream).expect("he decoder");
+            while Instant::now() < deadline {
+                let base = &he_blocks[rng.below(he_blocks.len())];
+                let mutated = mutate(&mut rng, base);
+                let packet = Packet {
+                    stream: 0,
+                    pts: Some(0),
+                    dts: None,
+                    duration: None,
+                    keyframe: true,
+                    data: mutated,
+                };
+                let _ = he.send(&packet);
+                while let Ok(Some(_)) = he.receive() {}
+                iterations += 1;
+            }
+        }
+    }
     eprintln!("aac fuzz: seed {seed:#x}, {iterations} iterations in {seconds}s");
 }
 

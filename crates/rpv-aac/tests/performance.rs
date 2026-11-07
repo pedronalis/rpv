@@ -64,3 +64,54 @@ fn full_episode_decodes_at_least_200x_realtime() {
         "AAC decode is only {ratio:.1}x realtime, below the 200x target"
     );
 }
+
+#[test]
+#[ignore = "external HE-AAC corpus; release build"]
+fn he_aac_decodes_at_least_10x_realtime() {
+    use rpv_mp4::Mp4Demuxer;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fate/aac/al_sbr_ps_06_new.mp4");
+    if !path.exists() {
+        eprintln!("HE-AAC benchmark skipped: {} missing", path.display());
+        return;
+    }
+    let mut demux = Mp4Demuxer::open(&path).expect("open HE-AAC");
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|stream| stream.kind == StreamKind::Audio && stream.codec == Codec::Aac)
+        .cloned()
+        .expect("AAC stream");
+    let packets: Vec<Packet> = {
+        let mut packets = Vec::new();
+        while let Some(packet) = demux.read_packet().expect("packet") {
+            if packet.stream == stream.index {
+                packets.push(packet);
+            }
+        }
+        packets
+    };
+    let mut decoder = Decoder::new(&stream).expect("decoder");
+    let channels = decoder.channels() as u64;
+    let rate = decoder.sample_rate() as u64;
+    let start = Instant::now();
+    let mut frames = 0u64;
+    let mut samples = 0u64;
+    for packet in &packets {
+        decoder.send(packet).expect("send");
+        while let Some(frame) = decoder.receive().expect("receive") {
+            frames += 1;
+            samples += frame.samples.len() as u64;
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let audio_seconds = samples as f64 / (channels * rate) as f64;
+    let ratio = audio_seconds / elapsed;
+    eprintln!(
+        "{}: {frames} frames, {:.3} s audio in {elapsed:.3} s = {ratio:.1}x realtime ({} channels, {rate} Hz)",
+        path.file_name().unwrap().to_string_lossy(),
+        audio_seconds,
+        channels,
+    );
+    assert!(ratio >= 10.0, "HE-AAC decode is only {ratio:.1}x realtime");
+}

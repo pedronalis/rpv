@@ -10,15 +10,17 @@
 //! IMDCT and overlap-add, and FFmpeg's channel order for layouts up to 7.1
 //! plus PCE height-extension layers (top and bottom).
 //!
-//! SBR and PS (HE-AAC) are detected and rejected with
-//! [`rpv_core::Error::Unsupported`]; no input is allowed to panic. Channel
-//! coupling (CCE) is parsed only far enough to report it as unsupported.
+//! HE-AAC v1/v2 are decoded by the SBR (`sbr`) and Parametric Stereo (`ps`)
+//! modules: explicit and implicit signalling, QMF analysis/synthesis at the
+//! doubled rate (or downsampled when the config asks for it), patches,
+//! envelopes, noise, sinusoids and PS mixing. No input is allowed to panic.
 //!
 //! `#![forbid(unsafe_code)]`, no external dependencies.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 #![allow(clippy::manual_memcpy, clippy::assign_op_pattern)]
+#![allow(clippy::excessive_precision)]
 
 use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result, StreamInfo};
 use std::collections::VecDeque;
@@ -27,6 +29,9 @@ mod bits;
 mod decode;
 mod huffman;
 mod imdct;
+mod ps;
+mod sbr;
+mod sbr_tables;
 mod tables;
 
 use bits::Bits;
@@ -120,6 +125,11 @@ struct AudioConfig {
     sample_rate: u32,
     frame_length_short: bool,
     layout: LayoutMap,
+    /// 1 = SBR signalled, -1 = implicit/possible, 0 = not present.
+    sbr: i8,
+    /// 1 = PS signalled, -1 = possible, 0 = not present.
+    ps: i8,
+    ext_sample_rate: u32,
 }
 
 fn read_aot(bits: &mut Bits) -> Result<u8> {
@@ -150,12 +160,16 @@ fn read_sampling(bits: &mut Bits) -> Result<(usize, u32)> {
 fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     let mut bits = Bits::new(data);
     let mut object_type = read_aot(&mut bits)?;
-    let mut sbr = false;
-    let mut ps = false;
+    let mut explicit_sbr = false;
+    let mut explicit_ps = false;
+    let mut ext_index = 0usize;
+    let mut ext_rate = 0u32;
     if object_type == 5 || object_type == 29 {
-        sbr = true;
-        ps = object_type == 29;
-        let (_i, _r) = read_sampling(&mut bits)?;
+        explicit_sbr = true;
+        explicit_ps = object_type == 29;
+        let (index, rate) = read_sampling(&mut bits)?;
+        ext_index = index;
+        ext_rate = rate;
         object_type = read_aot(&mut bits)?;
     }
     let (sampling_index, sample_rate) = read_sampling(&mut bits)?;
@@ -173,30 +187,32 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
         bits.skip(3)?;
     }
     let layout = if channel_config == 0 {
-        bits.skip(4)?; // element_instance_tag
+        bits.skip(4)?;
         parse_pce(&mut bits, 0)?.0
     } else {
         default_layout(channel_config)?
     };
-    // Optional synchronization extension (0x2b7) advertises SBR/PS. Like the
-    // FFmpeg parser we scan forward bit by bit for the 11-bit sync word.
+    let mut sbr = if explicit_sbr { 1i8 } else { -1i8 };
+    let mut ps = if explicit_ps { 1i8 } else { -1i8 };
     if !extension {
         while bits.bits_left() > 15 {
             if bits.peek(11)? == 0x2b7 {
                 bits.skip(11)?;
                 let ext = read_aot(&mut bits)?;
                 if ext == 5 {
-                    sbr = bits.bit()?;
-                    if sbr {
-                        let (_i, rate) = read_sampling(&mut bits)?;
+                    sbr = bits.bit()? as i8;
+                    if sbr == 1 {
+                        let (index, rate) = read_sampling(&mut bits)?;
+                        ext_index = index;
+                        ext_rate = rate;
                         if rate == sample_rate {
-                            sbr = false;
+                            sbr = -1;
                         }
                     }
                 }
                 if bits.bits_left() > 11 && bits.peek(11)? == 0x548 {
                     bits.skip(11)?;
-                    ps = bits.bit()?;
+                    ps = bits.bit()? as i8;
                 }
                 break;
             }
@@ -208,17 +224,24 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
             "aac: audio object type {object_type} (only AAC-LC)"
         )));
     }
-    if sbr || ps {
-        return Err(Error::Unsupported(
-            "aac: SBR/PS (HE-AAC) is not supported".into(),
-        ));
+    if ps == -1 && layout.len() > 1 {
+        ps = 0;
     }
-    let _ = object_type;
+    if ps == -1 && sbr == 1 {
+        ps = 1;
+    }
+    if sbr == 0 {
+        ps = 0;
+    }
+    let _ = (ext_index, explicit_ps);
     Ok(AudioConfig {
         sampling_index,
         sample_rate,
         frame_length_short,
         layout,
+        sbr,
+        ps,
+        ext_sample_rate: ext_rate,
     })
 }
 
@@ -740,6 +763,15 @@ fn build_layout(map: &[(u8, u8, u8, u8)]) -> Result<Layout> {
 /// Decoder state.
 pub struct Decoder {
     sample_rate: u32,
+    core_sample_rate: u32,
+    ext_sample_rate: u32,
+    sbr_signalled: i8,
+    sbr_enabled: bool,
+    downsampled: bool,
+    ps_enabled: bool,
+    output_channels: usize,
+    sbr_l: Vec<f32>,
+    sbr_r: Vec<f32>,
     sampling_index: usize,
     frame_length_short: bool,
     m: usize,
@@ -774,14 +806,30 @@ impl Decoder {
         } else {
             Some(parse_audio_specific_config(&stream.extradata)?)
         };
-        let sample_rate = config
+        let core_sample_rate = config
             .as_ref()
             .map_or(stream.sample_rate, |c| c.sample_rate);
+        let sbr_signalled = config.as_ref().map_or(-1, |c| c.sbr);
+        let ext_sample_rate = config.as_ref().map_or(0, |c| c.ext_sample_rate);
+        let ps_signalled = config.as_ref().map_or(0, |c| c.ps);
+        let sbr_enabled = sbr_signalled == 1;
+        let ps_enabled = sbr_enabled && ps_signalled == 1;
+        let qmf_rate = 2 * core_sample_rate;
+        let sample_rate = if sbr_enabled {
+            if ext_sample_rate == 0 {
+                qmf_rate
+            } else {
+                ext_sample_rate
+            }
+        } else {
+            core_sample_rate
+        };
+        let downsampled = sbr_enabled && sample_rate < qmf_rate;
         let sampling_index = config.as_ref().map_or_else(
             || {
                 SAMPLE_RATES
                     .iter()
-                    .position(|&r| r == sample_rate)
+                    .position(|&r| r == core_sample_rate)
                     .unwrap_or(4)
             },
             |c| c.sampling_index,
@@ -797,8 +845,18 @@ impl Decoder {
             Some(c) => build_layout(&c.layout)?,
             None => build_layout(&[(SCE, 0, FRONT, 0)])?,
         };
+        let output_channels = if ps_enabled { 2 } else { layout.channels.len() };
         let mut decoder = Self {
             sample_rate,
+            core_sample_rate,
+            ext_sample_rate,
+            sbr_signalled,
+            sbr_enabled,
+            downsampled,
+            ps_enabled,
+            output_channels,
+            sbr_l: vec![0.0; 2048],
+            sbr_r: vec![0.0; 2048],
             sampling_index,
             frame_length_short,
             m,
@@ -822,7 +880,7 @@ impl Decoder {
             sf_huffman: Huffman::new_scalefactors(),
             cbrt: decode::cbrt_table(),
         };
-        decoder.reset_elements();
+        decoder.reset_elements()?;
         Ok(decoder)
     }
 
@@ -838,16 +896,25 @@ impl Decoder {
     }
 
     pub fn channels(&self) -> usize {
-        self.layout.channels.len()
+        self.output_channels
     }
 
-    fn reset_elements(&mut self) {
+    fn reset_elements(&mut self) -> Result<()> {
         let mut elements: Vec<Option<Element>> = (0..4 * 16).map(|_| None).collect();
         for &(kind, id) in &self.layout.elements {
             let index = kind as usize * 16 + id as usize;
-            elements[index] = Some(Element::new(kind, id, self.m));
+            let mut element = Element::new(kind, id, self.m);
+            if self.sbr_enabled {
+                element.sbr = Some(crate::sbr::Sbr::new(
+                    2 * self.core_sample_rate,
+                    kind,
+                    self.ps_enabled,
+                )?);
+            }
+            elements[index] = Some(element);
         }
         self.elements = elements;
+        Ok(())
     }
 
     fn apply_audio_config(&mut self, config: AudioConfig) -> Result<()> {
@@ -857,7 +924,10 @@ impl Decoder {
                 config.sampling_index
             )));
         }
-        self.sample_rate = config.sample_rate;
+        self.core_sample_rate = config.sample_rate;
+        if !self.sbr_enabled {
+            self.sample_rate = config.sample_rate;
+        }
         self.sampling_index = config.sampling_index;
         self.frame_length_short = config.frame_length_short;
         self.m = if self.frame_length_short { 960 } else { 1024 };
@@ -866,8 +936,13 @@ impl Decoder {
         self.synthesis_out = vec![0.0; self.m];
         self.windows = WindowSet::new(self.m);
         self.layout = build_layout(&config.layout)?;
+        self.output_channels = if self.ps_enabled {
+            2
+        } else {
+            self.layout.channels.len()
+        };
         self.configured = true;
-        self.reset_elements();
+        self.reset_elements()?;
         Ok(())
     }
 
@@ -886,6 +961,9 @@ impl Decoder {
             sample_rate: header.sample_rate,
             frame_length_short: false,
             layout: default_layout(header.channel_config)?,
+            sbr: -1,
+            ps: -1,
+            ext_sample_rate: 0,
         })
     }
 
@@ -897,9 +975,103 @@ impl Decoder {
         }
     }
 
+    /// Turn SBR on for implicit HE-AAC (ADTS or an equal-rate sync extension).
+    fn enable_sbr(&mut self) -> Result<()> {
+        self.sbr_enabled = true;
+        let qmf_rate = 2 * self.core_sample_rate;
+        let rate = if self.ext_sample_rate != 0 {
+            self.ext_sample_rate
+        } else {
+            qmf_rate
+        };
+        self.sample_rate = rate;
+        self.downsampled = rate < qmf_rate;
+        // FFmpeg treats implicit HE-AAC mono as parametric stereo.
+        self.ps_enabled = self.layout.channels.len() == 1;
+        self.output_channels = if self.ps_enabled {
+            2
+        } else {
+            self.layout.channels.len()
+        };
+        for element in self.elements.iter_mut().flatten() {
+            if element.sbr.is_none() {
+                element.sbr = Some(crate::sbr::Sbr::new(
+                    qmf_rate,
+                    element.kind,
+                    self.ps_enabled,
+                )?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse one TYPE_FIL payload. Returns whether it carried the libfaac
+    /// priming signature.
+    fn parse_fill(
+        &mut self,
+        bits: &mut Bits,
+        count: usize,
+        previous: Option<(u8, u8)>,
+    ) -> Result<bool> {
+        let total = count * 8;
+        if total < 4 {
+            bits.skip(total)?;
+            return Ok(false);
+        }
+        let extension = bits.read(4)? as u8;
+        let remaining = total - 4;
+        if extension == 13 || extension == 14 {
+            if self.frame_length_short
+                || self.sbr_signalled == 0
+                || previous.is_none()
+                || self.m != 1024
+            {
+                bits.skip(remaining)?;
+                return Ok(false);
+            }
+            if !self.sbr_enabled {
+                self.enable_sbr()?;
+            }
+            let (kind, id) = previous.unwrap();
+            let index = kind as usize * 16 + id as usize;
+            let Some(element) = self.elements.get_mut(index).and_then(|slot| slot.as_mut()) else {
+                bits.skip(remaining)?;
+                return Ok(false);
+            };
+            let Some(sbr) = element.sbr.as_mut() else {
+                bits.skip(remaining)?;
+                return Ok(false);
+            };
+            let ps_start = {
+                sbr.read_extension(bits, remaining, extension == 14, kind)?;
+                sbr.ps.start
+            };
+            if ps_start && !self.ps_enabled {
+                self.ps_enabled = true;
+                self.output_channels = 2;
+            }
+            return Ok(false);
+        }
+        let mut libfaac = false;
+        if extension == 0 && remaining >= 13 + 7 * 8 {
+            bits.skip(13)?;
+            let bytes = ((remaining - 13) / 8).min(255);
+            let mut signature = Vec::with_capacity(bytes);
+            for _ in 0..bytes {
+                signature.push(bits.read(8)? as u8);
+            }
+            libfaac = signature.windows(7).any(|window| window == b"libfaac");
+            bits.skip(remaining - 13 - bytes * 8)?;
+        } else {
+            bits.skip(remaining)?;
+        }
+        Ok(libfaac)
+    }
+
     fn decode_raw_block(&mut self, data: &[u8]) -> Result<Vec<f32>> {
         let mut bits = Bits::new(data);
         let mut touched: Vec<(u8, u8)> = Vec::new();
+        let mut previous: Option<(u8, u8)> = None;
         let mut saw_audio = false;
         loop {
             let kind = bits.read(3)? as u8;
@@ -995,6 +1167,9 @@ impl Decoder {
                         sample_rate,
                         frame_length_short: self.frame_length_short,
                         layout,
+                        sbr: self.sbr_signalled,
+                        ps: if self.ps_enabled { 1 } else { 0 },
+                        ext_sample_rate: self.ext_sample_rate,
                     })?;
                 }
                 FIL => {
@@ -1003,7 +1178,7 @@ impl Decoder {
                         let extra = bits.read(8)? as usize;
                         count = count + extra - 1;
                     }
-                    if decode::skip_fill(&mut bits, count)? {
+                    if self.parse_fill(&mut bits, count, previous)? {
                         // libfaac prepends one priming frame (1024 samples).
                         self.trim_start += self.m.min(1024);
                     }
@@ -1012,11 +1187,13 @@ impl Decoder {
                     return Err(Error::Invalid(format!("aac: element type {kind}")));
                 }
             }
+            if kind < DSE {
+                previous = Some((kind, id));
+            }
         }
         if !saw_audio {
             return Err(Error::Invalid("aac: raw block without audio".into()));
         }
-        let channels = self.layout.channels.len();
         for kind in [LFE, CCE, CPE, SCE] {
             for id in 0..16u8 {
                 let index = kind as usize * 16 + id as usize;
@@ -1046,28 +1223,85 @@ impl Decoder {
                 }
             }
         }
-        let mut samples = vec![0.0f32; self.m * channels];
-        for kind in [LFE, CCE, CPE, SCE] {
-            for id in 0..16u8 {
-                let index = kind as usize * 16 + id as usize;
-                let Some(Some(element)) = self.elements.get_mut(index) else {
-                    continue;
-                };
-                if !element.present {
-                    continue;
-                }
-                let count = if element.kind == CPE { 2 } else { 1 };
-                let id = element.id;
-                for ch in 0..count {
-                    if let Some(position) = self
-                        .layout
-                        .channels
-                        .iter()
-                        .position(|&(k, i, c)| k == kind && i == id && c as usize == ch)
-                    {
-                        let output = element.channel_ref(ch);
-                        for n in 0..self.m {
-                            samples[n * channels + position] = output.output[n];
+        let out_m = if self.sbr_enabled {
+            if self.downsampled { self.m } else { 2 * self.m }
+        } else {
+            self.m
+        };
+        let out_channels = self.output_channels;
+        let ps_enabled = self.ps_enabled;
+        let sbr_enabled = self.sbr_enabled;
+        let div = usize::from(self.downsampled);
+        let mut samples = vec![0.0f32; out_m * out_channels];
+        {
+            let Decoder {
+                elements,
+                sbr_l,
+                sbr_r,
+                layout,
+                ..
+            } = self;
+            for kind in [LFE, CCE, CPE, SCE] {
+                for id in 0..16u8 {
+                    let index = kind as usize * 16 + id as usize;
+                    let Some(Some(element)) = elements.get_mut(index) else {
+                        continue;
+                    };
+                    if !element.present || kind == CCE {
+                        continue;
+                    }
+                    let Element {
+                        sbr,
+                        channels: ech,
+                        kind: element_kind,
+                        id: element_id,
+                        ..
+                    } = element;
+                    let count = if *element_kind == CPE || (ps_enabled && *element_kind == SCE) {
+                        2
+                    } else {
+                        1
+                    };
+                    let mut positions = [usize::MAX; 2];
+                    if ps_enabled && *element_kind == SCE {
+                        positions = [0, 1];
+                    } else {
+                        for ch in 0..count {
+                            if let Some(position) = layout.channels.iter().position(|&(k, i, c)| {
+                                k == *element_kind && i == *element_id && c as usize == ch
+                            }) {
+                                positions[ch] = position;
+                            }
+                        }
+                    }
+                    let sbr_state = if sbr_enabled { sbr.as_mut() } else { None };
+                    if let Some(sbr) = sbr_state {
+                        {
+                            sbr.apply(
+                                *element_kind,
+                                &ech[0].output,
+                                &ech[1].output,
+                                sbr_l,
+                                sbr_r,
+                                div,
+                            );
+                            for n in 0..out_m {
+                                if positions[0] < out_channels {
+                                    samples[n * out_channels + positions[0]] = sbr_l[n];
+                                }
+                                if count == 2 && positions[1] < out_channels {
+                                    samples[n * out_channels + positions[1]] = sbr_r[n];
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    for ch in 0..count {
+                        if positions[ch] >= out_channels {
+                            continue;
+                        }
+                        for n in 0..out_m {
+                            samples[n * out_channels + positions[ch]] = ech[ch].output[n];
                         }
                     }
                 }
@@ -1136,7 +1370,7 @@ impl Decoder {
     }
 
     fn push_frame(&mut self, samples: Vec<f32>, base: i64, offset: usize) {
-        let channels = self.layout.channels.len().max(1);
+        let channels = self.output_channels.max(1);
         let total = samples.len() / channels;
         let start = self.trim_start;
         let end = self.trim_end.unwrap_or(usize::MAX);
@@ -1184,13 +1418,14 @@ impl AudioDecoder for Decoder {
                         "aac: multiple raw data blocks in one ADTS frame".into(),
                     ));
                 }
-                if !self.configured || header.sample_rate != self.sample_rate {
+                if !self.configured || header.sample_rate != self.core_sample_rate {
                     self.adts_configure(&header)?;
                 }
                 let payload = &data[pos + header.header_len..pos + header.frame_length];
                 let samples = self.decode_raw_block(payload)?;
+                let frame_samples = samples.len() / self.output_channels.max(1);
                 self.push_frame(samples, base, consumed);
-                consumed += self.m;
+                consumed += frame_samples;
                 pos += header.frame_length;
             }
             if consumed > 0 {
@@ -1199,8 +1434,10 @@ impl AudioDecoder for Decoder {
             }
         } else {
             let samples = self.decode_raw_block(&pkt.data)?;
+            let frame_samples = samples.len() / self.output_channels.max(1);
             self.push_frame(samples, base, 0);
-            self.next_pts = base + self.m as i64 * self.time_base.den / self.sample_rate as i64;
+            self.next_pts =
+                base + frame_samples as i64 * self.time_base.den / self.sample_rate as i64;
         }
         Ok(())
     }

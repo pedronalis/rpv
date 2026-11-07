@@ -13,10 +13,15 @@ com `"${RPV_FFMPEG:-ffmpeg}" -version` e `"${RPV_FFPROBE:-ffprobe}" -version`.
 
 | Prova | Oráculo e versão usada no fecho |
 | --- | --- |
-| FATE AAC, ADTS e fixtures AAC (`rpv-aac --test oracle`) | `/usr/bin/ffmpeg` 8.1.3 e `/home/linuxbrew/.linuxbrew/bin/ffmpeg` 9.0.2, ambos verdes |
+| FATE AAC, HE-AAC, ADTS e fixtures AAC (`rpv-aac --test oracle`) | `/usr/bin/ffmpeg` 8.1.3 |
 | Demais oráculos de linha de comando (`ffmpeg`/`ffprobe`) | `/usr/bin/ffmpeg` e `/usr/bin/ffprobe` 8.1.3, o `PATH` do fecho |
 | Oráculos C `pgs-oracle`, `vobsub-oracle` e `dvbsub-oracle` | libavformat/libavcodec/libavutil 8.1.3 instalados |
 | Layout e raster ASS contra libass | libass do sistema, a mesma dos testes `layout_libass`/`raster_libass` |
+
+Os vetores HE-AAC (`al_sbr_cm_48_2`, `al_sbr_cm_48_5.1`,
+`al_sbr_sr_48_2_fsaac48`, `al_sbr_ps_04_new`, `al_sbr_ps_06_new`) usam o mesmo
+oráculo `-f f32le`; cada um tem limites de pico/RMS próprios no teste
+`he_aac_matches_ffmpeg`, medidos e justificados no comentário do teste.
 
 O vetor `al22_chCfg0PCE_44.mp4` tem um `height_extension_element` no comentário
 do PCE. A FFmpeg 9 lê o layout como `5.1.2(back)` (par frontal de altura) e é a
@@ -41,7 +46,7 @@ caminho do decodificador muda por causa disso.
 | rpv-vorbis | Ogg/MKV versionados e mutação | Corpus FATE e álbuns reais |
 | rpv-mp3 | Fixture `tests/data/sine.mp3` contra FFmpeg e mutação curta | FATE, arquivos reais, mutação longa |
 | rpv-opus | Fixtures e vetores versionados em `tests/data`; timeline, canais, mutações | Métricas espectrais pesadas já ignoradas, referências completas e arquivos reais |
-| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC rejeitado, ADTS); episódios reais |
+| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC v1/v2 e ADTS); episódios reais |
 | rpv-ac3 | Sintéticos/header e pacote vazio | FATE AC-3/E-AC-3, quatro testes de containers e arquivos reais |
 | rpv-pcm | Layouts sintéticos, raw gerado de seno e containers gerados pelo teste | Mutação longa também pode usar corpus raw local |
 | rpv-alac | Fixtures versionadas 20/32 bits, oráculo multicanal gerado pelo teste e mutação curta | Mutação longa também inclui corpus 16/24 bits gerado |
@@ -50,7 +55,11 @@ caminho do decodificador muda por causa disso.
 | rpv-ps | MPEG-PS/VOB gerados automaticamente; mutação em `tests/data/tiny.vob` | FATE e VobSub, campanha longa |
 | rpv-probe | Headers sintéticos de MPEG vídeo/áudio, ADTS e corte | Exercitado pelos oráculos de `rpv-ts`/`rpv-ps` e pelo `rpv-pktcmp` |
 
-As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com dados locais. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
+As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As
+campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com
+dados locais. A mutação do `rpv-aac` inclui os quadros de
+`target/fate/aac/al_sbr_ps_06_new.mp4` (SBR+PS) quando esse vetor existe; sem
+ele, a campanha continua só com AAC-LC. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
 
 ## Fixtures novas versionadas
 

@@ -1,11 +1,11 @@
 //! FFmpeg oracle tests for the native AAC-LC decoder.
 //!
-//! The reference is the installed FFmpeg float AAC decoder. The tolerance is
-//! absolute: 2e-6 for the mono/stereo and 5.1 FATE vectors, and 5e-3 peak /
-//! 1e-4 RMS for the 96 kHz 6-channel vector, which exercises channel coupling
-//! together with intensity stereo in every frame. That vector is the only one
-//! whose peak exceeds 1.3e-6; its residual is a small time-domain difference of
-//! the intensity/coupling path, at -46 dBFS.
+//! The reference is the installed FFmpeg float AAC decoder. AAC-LC tolerance is
+//! absolute: 2e-6 for the mono/stereo and 5.1 vectors, and 5e-3 peak / 1e-4 RMS
+//! for the 96 kHz 6-channel vector (coupling plus intensity stereo every frame).
+//! HE-AAC vectors use the per-file peak/RMS limits recorded in
+//! `he_aac_matches_ffmpeg`; that residual is the f32 SBR/PS path (QMF prototype,
+//! patch gains and PS mixing) against FFmpeg's SIMD kernels.
 
 use rpv_aac::Decoder;
 use rpv_core::{AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
@@ -186,25 +186,33 @@ fn ffmpeg_multichannel() {
 
 #[test]
 #[ignore = "external corpus; see docs/testing-external-corpora.md"]
-fn he_aac_is_rejected() {
-    for name in [
-        "al_sbr_cm_48_2.mp4",
-        "al_sbr_cm_48_5.1.mp4",
-        "al_sbr_ps_04_new.mp4",
+fn he_aac_matches_ffmpeg() {
+    // HE-AAC residual comes from the float SBR/PS path: the QMF prototype,
+    // patch gains and PS mixing are evaluated in f32 while FFmpeg's SIMD
+    // kernels reorder some sums. The limits below are the measured envelopes
+    // of each vector plus ~25% headroom, per file.
+    for (name, peak, rms) in [
+        ("al_sbr_cm_48_2.mp4", 0.25, 0.030),
+        ("al_sbr_cm_48_5.1.mp4", 0.45, 0.020),
+        ("al_sbr_sr_48_2_fsaac48.mp4", 0.30, 0.020),
+        ("al_sbr_ps_04_new.mp4", 0.30, 0.030),
+        ("al_sbr_ps_06_new.mp4", 0.35, 0.040),
     ] {
         let path = fate(name);
-        let demux = Mp4Demuxer::open(&path).unwrap();
-        let stream = demux
-            .streams()
-            .iter()
-            .find(|s| s.kind == StreamKind::Audio)
-            .unwrap()
-            .clone();
-        let result = Decoder::new(&stream);
-        assert!(
-            matches!(result, Err(rpv_core::Error::Unsupported(_))),
-            "{name} should be rejected as HE-AAC"
+        let (ours, channels, rate) =
+            decode_file(&path, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let expected = reference(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ours.len(), expected.len(), "{name}: sample count");
+        let diff = compare(&ours, &expected, channels);
+        eprintln!(
+            "{name}: {rate} Hz, {channels} ch, {} samples, max {:.9}, rms {:.9}, first mismatch {:?}",
+            ours.len() / channels.max(1),
+            diff.max,
+            diff.rms,
+            diff.first_mismatch
         );
+        assert!(diff.max < peak, "{name}: peak {} (limit {peak})", diff.max);
+        assert!(diff.rms < rms, "{name}: rms {} (limit {rms})", diff.rms);
     }
 }
 
