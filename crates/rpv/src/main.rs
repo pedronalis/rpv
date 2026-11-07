@@ -478,7 +478,7 @@ impl ApplicationHandler for App {
                 if let Some(Err(e)) = self
                     .gpu
                     .as_mut()
-                    .map(|g| g.recreate(size.width, size.height))
+                    .map(|g| g.resize(size.width, size.height, self.opts.log_timing.is_some()))
                 {
                     self.fail(el, e);
                 }

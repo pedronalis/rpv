@@ -320,8 +320,22 @@ impl Gpu {
         self.decode_context.as_ref()
     }
 
-    /// (Re)creates the swapchain for the window size and resets the timing source.
-    pub fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
+    /// Unchanged window configurations must not destroy pending presentation reports.
+    pub fn resize(&mut self, width: u32, height: u32, log_timing: bool) -> Res<()> {
+        let old = self.sc.handle;
+        let size = self.sc.extent;
+        if size.width != width || size.height != height {
+            self.recreate(width, height)?;
+        }
+        if log_timing {
+            eprintln!(
+                "rpv: resize seq={} from={}x{} to={}x{} old={old:?} new={:?}",
+                self.present_id, size.width, size.height, width, height, self.sc.handle
+            );
+        }
+        Ok(())
+    }
+    fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
         {
             let _lock = self
                 .decode_context
