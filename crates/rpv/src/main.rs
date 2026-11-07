@@ -88,7 +88,6 @@ struct App {
     gpu: Option<gpu::Gpu>,
     log: Option<BufWriter<File>>,
     started: Option<Instant>,
-    last_frame_start: Option<Instant>,
     bar_x: u32,
     playback: Option<rpv::playback::Playback>,
     paused: bool,
@@ -200,17 +199,6 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
-        if let Some(last) = self.last_frame_start.replace(t0) {
-            let gap = t0.duration_since(last);
-            if gap > Duration::from_millis(24) {
-                eprintln!(
-                    "rpv: frame_gap seq={} ms={:.3} now={}",
-                    gpu.present_id + 1,
-                    gap.as_secs_f64() * 1e3,
-                    rpv_bridge::monotonic_ns()
-                );
-            }
-        }
         let mut decode_took = Duration::ZERO;
         let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
@@ -334,7 +322,7 @@ impl App {
             return self.fail(el, e);
         }
         let took = t0.elapsed();
-        if took > Duration::from_millis(22) {
+        if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
             eprintln!(
                 "rpv: quadro {} levou {:.1} ms (media {:.1}, presentation {:.1}, other {:.1})",
@@ -623,7 +611,6 @@ fn main() -> ExitCode {
         gpu: None,
         log,
         started: None,
-        last_frame_start: None,
         bar_x: 0,
         error: None,
     };
