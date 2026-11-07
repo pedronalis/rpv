@@ -256,7 +256,8 @@ impl App {
             }
             decode_took = t0.elapsed();
             if let Some(frame) = &media.current {
-                let (source_pts_us, subtitle_ms) = frame_times(frame.pts(), media.time_base);
+                let (source_pts_us, subtitle_ms) =
+                    frame_times(frame.pts(), media.time_base, position);
                 gpu.stamp(
                     source_pts_us,
                     target,
@@ -470,9 +471,16 @@ impl App {
     }
 }
 
-fn frame_times(pts: i64, time_base: rpv_core::Rational) -> (i64, i64) {
+fn frame_times(pts: i64, time_base: rpv_core::Rational, position: f64) -> (i64, i64) {
     let source_us = (rpv::playback::seconds(pts, time_base) * 1e6).round() as i64;
-    (source_us, source_us.div_euclid(1000))
+    // An early-selected video frame may lead audio by half a refresh. Once
+    // audio catches up, keep cues moving through VFR holds/stills/video EOF.
+    (
+        source_us,
+        source_us
+            .div_euclid(1000)
+            .max((position * 1000.0).floor() as i64),
+    )
 }
 
 impl ApplicationHandler for App {
@@ -769,8 +777,16 @@ mod subtitle_clock_tests {
             num: 1,
             den: 1_000_000,
         };
-        assert_eq!(frame_times(1_001_000, time_base), (1_001_000, 1001));
-        assert_eq!(frame_times(41_708, time_base), (41_708, 41));
-        assert_eq!(frame_times(-1, time_base), (-1, -1));
+        assert_eq!(frame_times(1_001_000, time_base, 0.998), (1_001_000, 1001));
+        assert_eq!(frame_times(41_708, time_base, 0.040), (41_708, 41));
+        assert_eq!(frame_times(-1, time_base, -0.001), (-1, -1));
+    }
+    #[test]
+    fn subtitles_keep_audio_time_for_vfr_still_images_and_audio_after_video_eof() {
+        let tb = rpv_core::Rational { num: 1, den: 1000 };
+        assert_eq!(frame_times(1000, tb, 1.5), (1_000_000, 1500));
+        assert_eq!(frame_times(0, tb, 120.0), (0, 120000));
+        assert_eq!(frame_times(2000, tb, 4.25), (2_000_000, 4250));
+        assert_eq!(frame_times(1001, tb, 0.998), (1_001_000, 1001));
     }
 }

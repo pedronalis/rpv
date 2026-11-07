@@ -1,0 +1,165 @@
+import importlib.util
+import pathlib
+import unittest
+import tempfile
+import subprocess
+import signal
+import os
+import time
+import types
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('proof', pathlib.Path(__file__).with_name('check-phase3-episode.py'))
+proof = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proof)
+
+
+class GuardTests(unittest.TestCase):
+    def state(self, **changes):
+        return dict({'state': 'WAITING', 'child_pid': None, 'time': '2026-11-07T19:00:00+00:00',
+                     'monitors': [{'dpmsStatus': True}]}, **changes)
+
+    def test_active_missing_dark_and_stale_state_cannot_start_gpu_work(self):
+        now = proof.datetime.datetime.fromisoformat('2026-11-07T19:00:01+00:00')
+        for state in [None, {}, self.state(state='RUNNING'), self.state(child_pid=7),
+                      self.state(monitors=[]), self.state(monitors=[{'dpmsStatus': False}]),
+                      self.state(monitors=[{'dpmsStatus': 1}]),
+                      self.state(time='2026-11-07T18:59:50+00:00')]:
+            with self.subTest(state=state):
+                self.assertFalse(proof.gpu_allowed(state, now))
+
+    def test_only_fresh_waiting_without_child_and_with_a_lit_display_is_available(self):
+        now = proof.datetime.datetime.fromisoformat('2026-11-07T19:00:01+00:00')
+        self.assertTrue(proof.gpu_allowed(self.state(), now))
+
+
+class ModeTests(unittest.TestCase):
+    def test_frozen_mode_helper_receives_dependencies_and_writes_own_report(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = pathlib.Path(path)
+            frozen = root / 'target/phase2-dpms-supervisor/frozen'
+            frozen.mkdir(parents=True)
+            (frozen / 'highrate-mode.py').write_text("def set_highrate_mode(rate):\n data=json.loads(run('probe').stdout)\n (TARGET/(PREFIX+'-modes.jsonl')).write_text(json.dumps({'rate':rate, 'probe':data}))\n")
+            folder = root / 'own-proof'; folder.mkdir()
+            with patch.object(proof, 'ROOT', root), patch.object(proof, 'run', return_value=types.SimpleNamespace(stdout='42')):
+                proof.highrate_mode(folder)
+            self.assertEqual(proof.json.loads((folder/'display-modes.jsonl').read_text()), {'rate':165, 'probe':42})
+
+
+class ProofAcceptanceTests(unittest.TestCase):
+    def test_full_episode_rejects_disabled_or_degraded_subtitles(self):
+        healthy = 'rpv: subtitle degraded_frames=0 dropped_images=0\nrpv: subtitle uploaded_bytes=1234\n'
+        threads = {'rpv-subtitles', 'rpv-raster'}
+        proof.validate_subtitles(healthy, False, threads)
+        for log, seen in [(healthy+'rpv: subtitles disabled; priority\n', threads),
+                          (healthy.replace('frames=0', 'frames=1'), threads),
+                          (healthy.replace('images=0', 'images=1'), threads),
+                          (healthy.replace('bytes=1234', 'bytes=0'), threads),
+                          (healthy, set())]:
+            with self.subTest(log=log, seen=seen), self.assertRaises(AssertionError):
+                proof.validate_subtitles(log, False, seen)
+        proof.validate_subtitles('rpv: subtitle uploaded_bytes=0', True, set())
+        with self.assertRaises(AssertionError):
+            proof.validate_subtitles(healthy, True, threads)
+
+    def test_cleanup_never_terminates_a_replacement_isolate(self):
+        import shutil
+        import shlex
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path); own=folder/'A'; other=folder/'B'
+            own.mkdir(); other.mkdir()
+            (own/'state.env').write_text('HI='+shlex.quote(str(own))+'\n')
+            (folder/'runtime.txt').write_text(str(own))
+            library=folder/'library.sh'
+            library.write_text('hi_down(){ rm -rf "$HI"; }\n')
+            real=proof.run
+            def boundary(*args):
+                if args==('hypr-isolado','down'):
+                    shutil.rmtree(other)  # global CLI resolves run/current to B
+                    return types.SimpleNamespace(stdout='')
+                return real(*args)
+            with patch.object(proof,'ISOLATE_LIBRARY',library), patch.object(proof,'run',side_effect=boundary):
+                proof.cleanup(True,None,folder)  # path discovery failed; own marker remains
+            self.assertTrue(other.is_dir(), 'cleanup terminated another isolate')
+            self.assertFalse(own.exists())
+
+
+class StartupTests(unittest.TestCase):
+    def test_failed_runtime_publication_keeps_cleanup_armed(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path);(folder/'runtime.txt').mkdir()
+            library=folder/'isolate.sh'
+            library.write_text('HI=\n_hi_load(){ return 1; }\nhi_up(){ HI="$HI_OUT_DIR/owned"; mkdir -p "$HI"; }\nhi_down(){ rm -rf "$HI"; }\n')
+            with patch.object(proof,'ISOLATE_LIBRARY',library):
+                command=proof.isolate_command(folder)[2:]
+            result=subprocess.run(command,capture_output=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse((folder/'shots/owned').exists())
+
+    def test_startup_forwards_writable_bind_to_library(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path)
+            library=folder/'isolate.sh'
+            library.write_text('HI=\n_hi_load(){ return 1; }\nhi_up(){ [ "$HI_BIND" = "$EXPECTED_BIND" ] || return 27; HI="$HI_OUT_DIR/owned"; mkdir -p "$HI"; }\nhi_down(){ rm -rf "$HI"; }\n')
+            with patch.object(proof,'ISOLATE_LIBRARY',library):
+                command=proof.isolate_command(folder)[2:]
+            result=subprocess.run(command,env=dict(os.environ,EXPECTED_BIND=str(proof.ROOT)),capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue((folder/'runtime.txt').exists())
+
+    def test_interrupted_startup_cleans_its_own_unpublished_runtime(self):
+        with tempfile.TemporaryDirectory() as path:
+            folder=pathlib.Path(path)
+            library=folder/'isolate.sh'
+            library.write_text('HI=\n_hi_load(){ return 1; }\nhi_up(){ HI="$HI_OUT_DIR/owned"; mkdir -p "$HI"; sleep 30; }\nhi_down(){ rm -rf "$HI"; }\n')
+            with patch.object(proof,'ISOLATE_LIBRARY',library):
+                command=proof.isolate_command(folder)
+            command=command[2:]  # skip the real GPU preload in this CPU-only shell probe
+            child=subprocess.Popen(command,start_new_session=True)
+            owned=folder/'shots/owned'
+            try:
+                deadline=time.monotonic()+3
+                while not owned.exists():
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.01)
+                os.killpg(child.pid,signal.SIGINT)
+                self.assertEqual(child.wait(timeout=3),130)
+                self.assertFalse(owned.exists())
+                self.assertFalse((folder/'runtime.txt').exists())
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid,signal.SIGKILL); child.wait()
+
+
+class CoverageTests(unittest.TestCase):
+    def test_clean_short_baseline_and_accelerated_full_cannot_pass(self):
+        for pts, baseline, duration, elapsed in [([0,2_000_000],True,1400,2),
+            ([0,89_900_000],True,1400,2), ([0,1399_900_000],False,1400,700)]:
+            with self.subTest(baseline=baseline,elapsed=elapsed), self.assertRaises(AssertionError):
+                proof.validate_coverage(pts,baseline,duration,elapsed)
+        proof.validate_coverage([0,89_900_000],True,1400,91)
+        proof.validate_coverage([0,1399_900_000],False,1400,1401)
+
+
+class RefreshTests(unittest.TestCase):
+    def test_60hz_cannot_be_reported_as_the_highrate_proof(self):
+        with self.assertRaises(AssertionError):
+            proof.validate_refresh([0,16_666_667,33_333_334,50_000_001])
+        self.assertAlmostEqual(proof.validate_refresh([0,6_000_000,12_000_000,18_000_000]), 166.6666667, places=4)
+
+
+class CandidateTests(unittest.TestCase):
+    def test_changed_frozen_checker_blocks_the_candidate(self):
+        with tempfile.TemporaryDirectory() as path:
+            p=pathlib.Path(path);binary=p/'player';checker=p/'checker'
+            binary.write_bytes(b'player');checker.write_bytes(b'checker')
+            digest=lambda f:proof.hashlib.sha256(f.read_bytes()).hexdigest()
+            manifest={'binary':str(binary),'sha256':digest(binary),'files':{str(checker):digest(checker)}}
+            proof.verify_candidate(manifest)
+            checker.write_bytes(b'changed')
+            with self.assertRaises(AssertionError):
+                proof.verify_candidate(manifest)
+
+
+if __name__ == '__main__':
+    unittest.main()

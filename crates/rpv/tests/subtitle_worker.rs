@@ -127,11 +127,18 @@ fn resize_reuses_font_discovery_but_changes_raster_dimensions() {
     for size in [[384, 288], [768, 576], [1152, 864]] {
         scene.id += 1;
         scene.screen = size;
+        if previous_width > 0 {
+            let previous = worker.request(Arc::new(scene.clone()), 1100, 6);
+            assert!(
+                previous.is_some_and(|f| !f.images.is_empty()),
+                "resize blanked the current subtitle before raster finished"
+            );
+        }
         loop {
             if let Some(frame) = worker.request(Arc::new(scene.clone()), 1100, 6)
                 && let Some(image) = frame.images.first()
+                && image.width > previous_width
             {
-                assert!(image.width > previous_width, "resize reused old-size masks");
                 previous_width = image.width;
                 break;
             }
@@ -284,5 +291,43 @@ fn full_lookahead_channel_keeps_a_boundary_available_to_a_stopped_clock() {
             "a full lookahead channel lost the stopped-clock boundary"
         );
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn shrinking_a_window_reprojects_the_retained_bottom_caption_without_copying_masks() {
+    let mut worker = SubtitleWorker::new();
+    let mut s = (*scene(90)).clone();
+    s.screen = [1152, 864];
+    let event = &mut Arc::make_mut(s.cues[0].ass.as_mut().unwrap()).event;
+    event.spans = rpv_ass::parse_text("{\\p1\\an1\\pos(10,280)}m 0 0 l 60 0 60 40 0 40");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let old = loop {
+        if let Some(f) = worker.request(Arc::new(s.clone()), 1100, 6)
+            && !f.images.is_empty()
+        {
+            break f;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(old.images[0].y > 288);
+    s.id += 1;
+    s.screen = [384, 288];
+    let retained = worker
+        .request(Arc::new(s), 1100, 6)
+        .expect("resize blanked caption");
+
+    for i in retained.images.iter() {
+        assert!(
+            i.x >= 0
+                && i.y >= 0
+                && i.x + (i.display[0] as i32) <= 384
+                && i.y + (i.display[1] as i32) <= 288,
+            "retained caption fell outside resized viewport: x={} y={} display={:?}",
+            i.x,
+            i.y,
+            i.display
+        );
     }
 }

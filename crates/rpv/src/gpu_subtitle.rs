@@ -11,22 +11,31 @@ struct Packed {
     images: Vec<(Image, Vec<u8>)>,
     dropped: u64,
 }
-fn pack_subtitles(frame: &Frame) -> Packed {
+fn pack_subtitles(frame: &Frame, resident: impl Fn(&Key) -> bool) -> Packed {
     let mut packed = Packed {
         images: vec![],
         dropped: 0,
     };
     let mut used: usize = 0;
     for i in frame.images.iter() {
-        let Ok(bytes) = i.pixels() else {
+        let Ok(size) = i.packed_len() else {
             packed.dropped += 1;
             continue;
         };
-        let end = used.next_multiple_of(4).saturating_add(bytes.len());
+        let end = used.next_multiple_of(4).saturating_add(size);
         if end > MAX_FRAME_MASK_BYTES || packed.images.len() >= MAX_IMAGES {
             packed.dropped += 1;
             continue;
         }
+        let bytes = if resident(&key(i)) {
+            Vec::new()
+        } else {
+            let Ok(bytes) = i.pixels() else {
+                packed.dropped += 1;
+                continue;
+            };
+            bytes
+        };
         used = end;
         packed.images.push((i.clone(), bytes));
     }
@@ -355,7 +364,11 @@ impl Gpu {
             return Ok(0);
         }
         // Validate every upload and the whole batch before allocating or touching GPU memory.
-        let packed = pack_subtitles(&self.subtitle_frame);
+        let packed = pack_subtitles(&self.subtitle_frame, |k| {
+            self.subtitles
+                .as_ref()
+                .is_some_and(|s| s.textures.contains_key(k))
+        });
         let images = packed.images;
         let mut dropped = packed.dropped;
         if self.subtitles.is_none() {
@@ -559,23 +572,50 @@ mod tests {
 
     #[test]
     fn valid_raster_batches_above_2048_masks_are_accepted() {
-        let packed = pack_subtitles(&masks(3000));
+        let packed = pack_subtitles(&masks(3000), |_| false);
         assert_eq!(packed.images.len(), 3000);
         assert_eq!(packed.dropped, 0);
     }
 
     #[test]
+    fn resident_masks_are_not_copied_when_only_position_or_color_changes() {
+        let mut frame = masks(1);
+        Arc::make_mut(&mut frame.images)[0].bytes = Arc::from(vec![255; 1024 * 1024]);
+        let image = &mut Arc::make_mut(&mut frame.images)[0];
+        image.width = 1024;
+        image.height = 1024;
+        image.stride = 1024;
+        image.x = 20;
+        image.color = 0xff000000;
+        let packed = pack_subtitles(&frame, |_| true);
+        assert_eq!(packed.dropped, 0);
+        assert_eq!(packed.images.len(), 1);
+        assert_eq!(
+            packed.images[0].1.len(),
+            0,
+            "cache hit copied an already uploaded mask"
+        );
+        assert_eq!(
+            pack_subtitles(&frame, |_| false).images[0].1.len(),
+            1_048_576
+        );
+    }
+
+    #[test]
     fn excess_or_invalid_masks_are_counted_without_failing_video() {
-        let packed = pack_subtitles(&masks(9000));
+        let packed = pack_subtitles(&masks(9000), |_| false);
         assert_eq!(packed.images.len(), 8192);
         assert_eq!(packed.dropped, 808);
         let mut invalid = masks(1).images[0].clone();
         invalid.stride = 0;
         let mut images = masks(1).images.as_ref().clone();
         images.insert(0, invalid);
-        let packed = pack_subtitles(&Frame {
-            images: Arc::new(images),
-        });
+        let packed = pack_subtitles(
+            &Frame {
+                images: Arc::new(images),
+            },
+            |_| false,
+        );
         assert_eq!(packed.images.len(), 1);
         assert_eq!(packed.dropped, 1);
     }
@@ -592,6 +632,101 @@ mod tests {
             "descriptor capacity also needs eviction"
         );
     }
+
+    #[test]
+    #[ignore = "CPU-only real karaoke probe; set RPV_PACK_ASS and RPV_PACK_MKV, use release --ignored --nocapture"]
+    fn measure_karaoke_pack_copying() {
+        use rpv_core::Demuxer;
+        use std::time::Instant;
+        let path = std::env::var("RPV_PACK_ASS").expect("extracted real ASS path");
+        let media = std::env::var("RPV_PACK_MKV").expect("MKV for original attached fonts");
+        let script = rpv_ass::parse_script(&std::fs::read_to_string(path).unwrap());
+        let demux = rpv_mkv::MkvDemuxer::open(std::path::Path::new(&media)).unwrap();
+        let fonts = rpv_assrender::FontSelector::new(demux.attachments(), &script.fonts);
+        let mut renderer = rpv_assrender::Renderer::new(&script, fonts);
+        renderer.set_frame_size(1920, 1440, 1920, 1440);
+        let mut resident = HashSet::new();
+        let mut eager_ns = Vec::new();
+        let mut cached_ns = Vec::new();
+        let mut eager_bytes = 0u64;
+        let mut cached_bytes = 0u64;
+        let mut resident_hits = 0u64;
+        for time in (1_290_000..1_320_000).step_by(6) {
+            let raster = renderer.render(time);
+            if !raster.changed {
+                continue;
+            }
+            let frame = Frame {
+                images: Arc::new(
+                    raster
+                        .images
+                        .iter()
+                        .map(|i| Image {
+                            x: i.x,
+                            y: i.y,
+                            width: i.w,
+                            height: i.h,
+                            stride: i.stride,
+                            display: [i.w, i.h],
+                            bytes: i.mask.clone(),
+                            color: i.color,
+                            format: Format::R8,
+                        })
+                        .collect(),
+                ),
+            };
+            let mut measure = |cached: bool| {
+                let start = Instant::now();
+                let packed = pack_subtitles(&frame, |k| cached && resident.contains(k));
+                let elapsed = start.elapsed().as_nanos() as u64;
+                let copied = packed
+                    .images
+                    .iter()
+                    .map(|(_, b)| b.len() as u64)
+                    .sum::<u64>();
+                assert_eq!(packed.dropped, 0);
+                if cached {
+                    cached_ns.push(elapsed);
+                    cached_bytes += copied;
+                } else {
+                    eager_ns.push(elapsed);
+                    eager_bytes += copied;
+                }
+            };
+            // Alternate order to avoid always giving the second path hot caches.
+            if time % 12 == 0 {
+                measure(false);
+                measure(true);
+            } else {
+                measure(true);
+                measure(false);
+            }
+            resident_hits += frame
+                .images
+                .iter()
+                .filter(|i| resident.contains(&key(i)))
+                .count() as u64;
+            // Only the preceding frame's masks count as resident: a conservative
+            // reuse bound, independent of the real GPU cache's longer retention.
+            resident = frame.images.iter().map(key).collect();
+        }
+        assert!(!eager_ns.is_empty() && resident_hits > 0 && cached_bytes < eager_bytes);
+        for (name, values, bytes) in [
+            ("eager", &mut eager_ns, eager_bytes),
+            ("resident", &mut cached_ns, cached_bytes),
+        ] {
+            values.sort_unstable();
+            let mean = values.iter().sum::<u64>() as f64 / values.len() as f64;
+            eprintln!(
+                "karaoke_pack {name} changed_frames={} copied_bytes={bytes} mean_us={:.3} p95_us={:.3} max_us={:.3} resident_hits={resident_hits}",
+                values.len(),
+                mean / 1000.0,
+                values[values.len() * 95 / 100] as f64 / 1000.0,
+                values.last().unwrap().to_owned() as f64 / 1000.0
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires guarded isolated Hyprland and real Vulkan; run --ignored --nocapture"]
     fn gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video() {
@@ -679,6 +814,12 @@ mod tests {
                     self.gpu = Some(gpu);
                 }
                 let gpu = self.gpu.as_mut().unwrap();
+                let uploaded = gpu.subtitle_uploaded_bytes();
+                if self.presented == 1 {
+                    let mut resident = gpu.subtitles.as_ref().unwrap().frame.clone();
+                    Arc::make_mut(&mut resident.images)[0].color ^= 0x00ff0000;
+                    gpu.set_subtitles(resident);
+                }
                 let frame = rpv::playback::Frame::Cpu(rpv_core::VideoFrame {
                     pts: i64::from(self.presented),
                     width: 16,
@@ -721,6 +862,13 @@ mod tests {
                     eprintln!(
                         "GPU pressure: accepted={} dropped={dropped} allocation={allocation}",
                         store.frame.images.len()
+                    );
+                }
+                if self.presented == 1 {
+                    assert_eq!(
+                        gpu.subtitle_uploaded_bytes(),
+                        uploaded,
+                        "resident color change uploaded masks again"
                     );
                 }
                 self.presented += 1;

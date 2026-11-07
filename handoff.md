@@ -1,3 +1,11 @@
+## Segunda revisão da 3.7 corrigida — integrais da 3.8 a seguir
+
+- Commits: 59daa8c (seis correções) e 73aaa22 (merge aprovado das tarefas 20/21). Ainda sem commit: preservação/reprojeção de legenda no resize; relógio contínuo para VFR/capa/EOF; empacotamento sem copiar máscaras residentes; regressões e benchmark real. Arquivos: rich_subtitle.rs, main.rs, gpu_subtitle.rs e tests/subtitle_worker.rs.
+- Vermelho→verde confirmado; revisão independente sem bloqueador, com teste determinístico adicional para resize. Passaram 99 testes do player, Clippy workspace -D warnings, fmt-check e release separado. GPU: falha de map, recuperação, descarte de 2731 imagens e reuso sem novo upload passaram; validação limpa/zero Xid (`/tmp/quiet-run-p2zz54n9.log`). Três capturas estáticas inspecionadas; métricas ASS/libass preservadas em target/phase3-8/followup-visual/metrics.json.
+- CPU real, Orange Town 1290–1320 s: 4014 quadros alterados; cópia 1,58 GB→59,8 MB; média 38,354→9,285 µs; p95 61,557→12,910 µs. O pico aumentou de 131,421 para 160,014 µs. Modelo conservador com residência do quadro anterior; não é tempo de GPU. Log: `/tmp/quiet-run-eup1oxi_.log`.
+- Próximo: inspecionar capturas, fazer commit local e identificar/copiar o novo candidato; iniciar scripts/run-phase3-episodes.py em unit própria (três integrais e 90 s de baseline cada, cerca de 76 min). Chamar o controller diretamente: cada runner cria um único guard. Onze testes CPU do runner verdes. Nenhuma integral da 3.8 iniciou. A cópia em target/phase3-8/candidate/rpv ainda é de 73aaa22 e deve ser substituída. Frozen 9/9 intactos; supervisor WAITING.
+- Durante as integrais: somente CPU com nice 19/j4; nenhuma GPU concorrente. Continuar WebVTT avançado e comparação na união da tinta dos três episódios; ambos pendentes. Sem push, instalação ou alteração em Steam/supervisor/frozen. Release sempre em target/fase3-build.
+
 ## Merges20/21 verificados — próximo: prova3.8 e WebVTT
 
 - Seis correções3.7 commit59daa8c; origem20/21fixada44b50f9cc79b000d1a0413ad8114787d1bdf2102 após revisão. Merge em andamento agora só aguardava commit:634testesworkspace/0falhas/142ignorados,Clippy-Dwarnings/fmt/release separado verdes. Só conflito Markdown resolvido preservando instruçõesAAC. Sem push/instalação.

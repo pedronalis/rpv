@@ -99,15 +99,41 @@ impl SubtitleWorker {
             let compatible = self.scene.as_ref().is_some_and(|old| {
                 old.generation == scene.generation
                     && old.header == scene.header
-                    && old.screen == scene.screen
-                    && old.video == scene.video
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
                     && active(old, time) == active(&scene, time)
             });
             if compatible {
                 let until = next_boundary(&scene, time);
+                let old = self.scene.as_ref().unwrap();
+                let from = video_rect(old.screen, old.video);
+                let to = video_rect(scene.screen, scene.video);
                 if let Some(current) = &mut self.current {
                     current.until = current.until.min(until);
+                    if from != to {
+                        let sx = to[2] as f64 / from[2].max(1) as f64;
+                        let sy = to[3] as f64 / from[3].max(1) as f64;
+                        current.frame.images = Arc::new(
+                            current
+                                .frame
+                                .images
+                                .iter()
+                                .map(|image| {
+                                    let mut image = image.clone();
+                                    image.x =
+                                        (to[0] as f64 + (image.x as f64 - from[0] as f64) * sx)
+                                            .round() as i32;
+                                    image.y =
+                                        (to[1] as f64 + (image.y as f64 - from[1] as f64) * sy)
+                                            .round() as i32;
+                                    image.display = [
+                                        (image.display[0] as f64 * sx).round() as u32,
+                                        (image.display[1] as f64 * sy).round() as u32,
+                                    ];
+                                    image
+                                })
+                                .collect(),
+                        );
+                    }
                 }
             } else {
                 self.current = None;
@@ -304,7 +330,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     }
 }
 impl Image {
-    pub fn pixels(&self) -> Result<Vec<u8>, String> {
+    pub fn packed_len(&self) -> Result<usize, String> {
         let bpp = if self.format == Format::R8 { 1usize } else { 4 };
         let row = (self.width as usize)
             .checked_mul(bpp)
@@ -328,6 +354,11 @@ impl Image {
         if required > self.bytes.len() {
             return Err("short subtitle bitmap".into());
         }
+        Ok(size)
+    }
+    pub fn pixels(&self) -> Result<Vec<u8>, String> {
+        let size = self.packed_len()?;
+        let row = size / self.height as usize;
         let mut out = Vec::with_capacity(size);
         for y in 0..self.height as usize {
             let at = y * self.stride as usize;
@@ -365,6 +396,65 @@ fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    #[test]
+    fn pending_resize_keeps_and_reprojects_the_resident_mask() {
+        let old = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: String::new(),
+            attachments: Arc::default(),
+            cues: vec![crate::subtitle::Cue {
+                start: 1.0,
+                end: 2.0,
+                text: "caption".into(),
+                ass: None,
+                bitmap: None,
+            }],
+            screen: [1152, 864],
+            video: [384, 288],
+        });
+        let mask: Arc<[u8]> = Arc::from(vec![255; 180 * 120]);
+        let (jobs, _blocked_input) = mpsc::sync_channel(1);
+        let (_output, ready) = mpsc::sync_channel(1);
+        let mut worker = SubtitleWorker {
+            jobs: Some(jobs),
+            ready,
+            thread: None,
+            scene: Some(old.clone()),
+            frames: BTreeMap::new(),
+            current: Some(Ready {
+                id: 1,
+                time: 1000,
+                until: 2000,
+                frame: Frame {
+                    images: Arc::new(vec![Image {
+                        x: 30,
+                        y: 720,
+                        width: 180,
+                        height: 120,
+                        stride: 180,
+                        display: [180, 120],
+                        bytes: mask.clone(),
+                        color: 0xffffff00,
+                        format: Format::R8,
+                    }]),
+                },
+            }),
+        };
+        let mut resized = (*old).clone();
+        resized.id = 2;
+        resized.screen = [384, 288];
+        let frame = worker
+            .request(Arc::new(resized), 1100, 6)
+            .expect("pending resize blanked subtitle");
+        let image = &frame.images[0];
+        assert_eq!((image.x, image.y, image.display), (10, 240, [60, 40]));
+        assert!(
+            Arc::ptr_eq(&mask, &image.bytes),
+            "resize copied a resident mask"
+        );
+    }
+
     #[test]
     fn dropping_a_busy_worker_does_not_wait_on_the_presentation_thread() {
         let (release, wait) = mpsc::channel();
