@@ -49,8 +49,9 @@ impl Snapshot {
         }
     }
 }
+type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, Vec<crate::subtitle::Cue>)>>>;
 enum Output {
-    Cues(u64, u64, Vec<crate::subtitle::Cue>),
+    Cues(CueSlot),
     End(u64, Option<Duration>),
     Reply(u64, Result<Snapshot>),
     Error(Error),
@@ -92,6 +93,7 @@ pub struct Playback {
     duration: Option<Duration>,
     cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    cue_slot: Option<CueSlot>,
     generation: u64,
     sidecar: Vec<crate::subtitle::Cue>,
 }
@@ -117,6 +119,7 @@ impl Playback {
             cues: media.subtitle_cues.clone(),
             cues_version: media.cues_version,
             generation: 0,
+            cue_slot: None,
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -140,8 +143,8 @@ impl Playback {
         };
         let (commands, input) = mpsc::channel();
         let (frames, ready) = mpsc::sync_channel(READY);
-        // Only frames consume capacity. Frame backpressure also bounds pending notices;
-        // the single presentation consumer drains notices before and after receiving frames.
+        // Only frames consume capacity. Caption notices share one replaceable snapshot,
+        // including while video is backpressured or its demux has reached EOF.
         let (output, replies) = mpsc::channel();
         let generation = self.generation;
         let worker = thread::Builder::new()
@@ -166,12 +169,7 @@ impl Playback {
     }
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
-            Output::Cues(generation, version, cues) if generation == self.generation => {
-                if version != self.cues_version {
-                    self.cues = cues;
-                    self.cues_version = version;
-                }
-            }
+            Output::Cues(slot) => self.cue_slot = Some(slot),
             Output::End(generation, duration) if generation == self.generation => {
                 self.eof = true;
                 self.duration = duration;
@@ -181,6 +179,20 @@ impl Playback {
             _ => (),
         }
         Ok(())
+    }
+    fn poll_cues(&mut self) {
+        // Presentation never waits for the media worker's publication lock.
+        let update = self
+            .cue_slot
+            .as_ref()
+            .and_then(|slot| slot.try_lock().ok().and_then(|mut slot| slot.take()));
+        if let Some((generation, version, cues)) = update
+            && generation == self.generation
+            && version != self.cues_version
+        {
+            self.cues = cues;
+            self.cues_version = version;
+        }
     }
     fn drain_notices(&mut self) -> Result<()> {
         loop {
@@ -194,7 +206,10 @@ impl Playback {
                 .try_recv();
             match output {
                 Ok(output) => self.notice(output)?,
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.poll_cues();
+                    return Ok(());
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
         }
@@ -250,13 +265,13 @@ impl Playback {
     fn command(&mut self, command: Command) -> Result<()> {
         self.pending.clear();
         self.current = None;
+        self.generation = self.generation.wrapping_add(1);
         if let Some(media) = &mut self.direct {
             execute(media, command)?;
             let state = Snapshot::take(media);
             self.apply(state);
             return Ok(());
         }
-        self.generation = self.generation.wrapping_add(1);
         self.worker
             .as_ref()
             .ok_or_else(disconnected)?
@@ -301,6 +316,7 @@ impl Playback {
                 Ok(Output::Reply(generation, state)) if generation == self.generation => {
                     let state = state?;
                     self.apply(state);
+                    self.poll_cues();
                     return Ok(());
                 }
                 Ok(output) => self.notice(output)?,
@@ -320,6 +336,25 @@ impl Playback {
     }
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         self.command(Command::Subtitle)
+    }
+    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>) {
+        (
+            self.generation,
+            self.cues_version,
+            self.subtitles_visible,
+            self.subtitle_index,
+        )
+    }
+    pub fn rich_subtitles(&self) -> bool {
+        self.sidecar.is_empty()
+            && self.subtitles_visible
+            && self.demux.streams.iter().any(|s| {
+                Some(s.index) == self.subtitle_index
+                    && matches!(
+                        s.codec,
+                        Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
+                    )
+            })
     }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
@@ -354,12 +389,15 @@ fn decode(
     output: mpsc::Sender<Output>,
 ) {
     let mut ended = false;
+    let mut backpressure = false;
     let mut cues_version = None;
+    let cue_slot: CueSlot = Arc::default();
     loop {
-        let command = if ended {
-            match commands.recv() {
+        let command = if ended || backpressure {
+            match commands.recv_timeout(Duration::from_millis(5)) {
                 Ok(c) => Some(c),
-                Err(_) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         } else {
             match commands.try_recv() {
@@ -376,32 +414,36 @@ fn decode(
                 return;
             }
             ended = false;
+            backpressure = false;
             continue;
         }
-        if media.pending.is_empty()
-            && let Err(error) = media.fill_one()
-        {
+        if let Err(error) = media.fill_one() {
             let _ = output.send(Output::Error(error));
             return;
         }
         if cues_version != Some(media.cues_version) {
-            if output
-                .send(Output::Cues(
-                    generation,
-                    media.cues_version,
-                    media.subtitle_cues.clone(),
-                ))
-                .is_err()
-            {
+            let update = (generation, media.cues_version, media.subtitle_cues.clone());
+            let notify = {
+                let mut slot = cue_slot.lock().unwrap_or_else(|e| e.into_inner());
+                let notify = slot.is_none();
+                *slot = Some(update);
+                notify
+            };
+            if notify && output.send(Output::Cues(cue_slot.clone())).is_err() {
                 return;
             }
             cues_version = Some(media.cues_version);
         }
         if let Some(frame) = media.pending.pop_front() {
-            if frames.send(ReadyFrame { generation, frame }).is_err() {
-                return;
+            match frames.try_send(ReadyFrame { generation, frame }) {
+                Ok(()) => backpressure = false,
+                Err(mpsc::TrySendError::Full(ReadyFrame { frame, .. })) => {
+                    media.pending.push_front(frame);
+                    backpressure = true;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
-        } else if media.eof {
+        } else if media.eof && !ended {
             if output
                 .send(Output::End(generation, media.duration()))
                 .is_err()

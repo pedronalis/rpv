@@ -1,0 +1,14 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1
+Style: Sign,Arial,40,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,7,0,0,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:20.00,Default,,0,0,0,,{\i1}Legenda em português{\i0}\NTexto com acentuação e contorno
+Dialogue: 1,0:00:00.00,0:00:20.00,Sign,,0,0,0,,{\pos(80,100)\c&H00FFFF&}ASS: posição e cor
+Dialogue: 2,0:00:00.00,0:00:20.00,Default,,0,0,0,,{\an7\pos(70,300)\p1\bord0\shad0\1c&H0000FF&\1a&H80&}m 0 0 l 200 0 200 80 0 80

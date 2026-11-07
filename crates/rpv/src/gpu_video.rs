@@ -126,7 +126,7 @@ impl Gpu {
             self.device.free_memory(c.memory, None);
         }
     }
-    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Res<u32> {
+    pub(super) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Res<u32> {
         let props = unsafe {
             self.instance
                 .get_physical_device_memory_properties(self.pdev)
@@ -393,6 +393,7 @@ impl Gpu {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
+        self.prepare_subtitles()?;
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         if self
             .video
@@ -568,6 +569,7 @@ impl Gpu {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            self.record_subtitle_uploads(cb);
             if let Some(profile) = &mut self.profile {
                 profile.begin(&self.device, cb, f, self.present_id + 1, upload);
             }

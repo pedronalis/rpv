@@ -1,5 +1,17 @@
 fn main() {
     for (file, stage, entry, name) in [
+        (
+            "subtitle",
+            naga::ShaderStage::Vertex,
+            "vertex",
+            "subtitle-vertex",
+        ),
+        (
+            "subtitle",
+            naga::ShaderStage::Fragment,
+            "fragment",
+            "subtitle-fragment",
+        ),
         ("video", naga::ShaderStage::Compute, "main", "video"),
         ("osd", naga::ShaderStage::Vertex, "vertex", "osd-vertex"),
         (

@@ -218,6 +218,7 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
             end: 10000.0,
             text: format!("Caption {i}"),
             ass: None,
+            bitmap: None,
         })
         .collect();
     let rich = std::sync::Arc::new(
@@ -252,7 +253,7 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
     let frames = frames_rx.try_iter().count();
     let captions = messages
         .iter()
-        .filter(|m| matches!(m, Output::Cues(_, _, _)))
+        .filter(|m| matches!(m, Output::Cues(_)))
         .count();
     drop(commands);
     drop(replies);
@@ -265,9 +266,11 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
     );
     assert_eq!(frames, 4);
     assert_eq!(captions, 1, "unchanged captions were cloned more than once");
-    let Output::Cues(_, _, cues) = &messages[0] else {
+    let Output::Cues(slot) = &messages[0] else {
         panic!("expected initial captions")
     };
+    let guard = slot.lock().unwrap();
+    let (_, _, cues) = guard.as_ref().unwrap();
     assert_eq!(cues.len(), 5000);
     assert!(std::sync::Arc::ptr_eq(cues[0].ass.as_ref().unwrap(), &rich));
     assert_eq!(cues[0].ass.as_ref().unwrap().event.style, "Signs");
@@ -362,4 +365,95 @@ fn embedded_ass_reaches_playback_with_styles_and_clears_on_seek() {
         "seek retained the old dialogue instead of re-decoding it"
     );
     assert_eq!(playback.subtitle(0.1), "Hello, world\nNext");
+}
+
+fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subtitles.mkv");
+    let mut media = Decoder::open(&path).unwrap();
+    media.audio.pause(true);
+    media.subtitle_index = Some(2);
+    media.advance(0.0).unwrap();
+    if eof {
+        media.pending.clear();
+        media.eof = true;
+    }
+    let mut clock = media.audio.control();
+    let (commands_tx, commands_rx) = mpsc::channel();
+    let (frames_tx, frames_rx) = mpsc::sync_channel(4);
+    let (output_tx, output_rx) = mpsc::channel();
+    let worker = thread::spawn(move || decode(media, 0, commands_rx, frames_tx, output_tx));
+    let mut cue_slot: Option<CueSlot> = None;
+    if eof {
+        loop {
+            match output_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Output::Cues(slot) => cue_slot = Some(slot),
+                Output::End(..) => break,
+                _ => (),
+            }
+        }
+    } else {
+        thread::sleep(Duration::from_millis(100));
+    }
+    clock.reset(6.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut cleared = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Output::Cues(slot)) = output_rx.recv_timeout(Duration::from_millis(20)) {
+            cue_slot = Some(slot);
+        }
+        if let Some(slot) = &cue_slot {
+            let update = slot.lock().unwrap().take();
+            let Some((_, _, cues)) = update else {
+                continue;
+            };
+            cleared = cues
+                .iter()
+                .any(|c| c.start == 5.0 && c.bitmap.as_ref().is_some_and(|b| b.images.is_empty()));
+            if cleared {
+                break;
+            }
+        }
+    }
+    drop(commands_tx);
+    drop(frames_rx);
+    drop(output_rx);
+    worker.join().unwrap();
+    assert!(cleared, "subtitle reader stopped while video EOF={eof}");
+}
+#[test]
+fn buffered_subtitles_keep_advancing_after_video_eof() {
+    captions_advance_with_a_stalled_frame_queue(true);
+}
+#[test]
+fn buffered_subtitles_keep_advancing_when_the_frame_channel_is_full() {
+    captions_advance_with_a_stalled_frame_queue(false);
+}
+
+#[test]
+fn unread_caption_notifications_do_not_keep_expired_bitmap_snapshots_alive() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subtitles.mkv");
+    let mut media = Decoder::open(&path).unwrap();
+    media.audio.pause(true);
+    media.subtitle_index = Some(2);
+    media.advance(0.0).unwrap();
+    let expired =
+        std::sync::Arc::downgrade(&media.subtitle_cues[0].bitmap.as_ref().unwrap().images);
+    let mut clock = media.audio.control();
+    let (command_tx, command_rx) = mpsc::channel();
+    let (frame_tx, frame_rx) = mpsc::sync_channel(4);
+    let (output_tx, output_rx) = mpsc::channel();
+    let worker = thread::spawn(move || decode(media, 0, command_rx, frame_tx, output_tx));
+    for time in [0.0, 6.0, 8.0, 21.0] {
+        clock.reset(time);
+        thread::sleep(Duration::from_millis(30));
+    }
+    let retained = expired.upgrade().is_some();
+    drop(command_tx);
+    drop(frame_rx);
+    drop(output_rx);
+    worker.join().unwrap();
+    assert!(
+        !retained,
+        "unread cue snapshots retained an expired RGBA bitmap"
+    );
 }

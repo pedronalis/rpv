@@ -82,6 +82,8 @@ fn parse_args() -> Result<Opts, String> {
     Ok(opts)
 }
 
+type SubtitleRevision = ((u64, u64, bool, Option<u32>), [u32; 2], [u32; 2]);
+
 struct App {
     opts: Opts,
     window: Option<Window>,
@@ -95,6 +97,11 @@ struct App {
     preroll_start_id: u64,
     selection_clock: rpv::selection::SelectionClock,
     text_renderer: rpv::overlay::OverlayThread,
+    subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
+    subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
+    subtitle_revision: Option<SubtitleRevision>,
+    subtitle_attachments: std::sync::Arc<Vec<rpv_core::Attachment>>,
+    subtitle_ready: bool,
     overlay: Option<std::sync::Arc<[u32]>>,
     overlay_key: String,
     osd: rpv::osd::Visibility,
@@ -181,6 +188,10 @@ impl App {
                     p.demux.attachments(),
                     self.opts.text_font.as_deref(),
                 );
+                self.subtitle_worker = Default::default();
+                self.subtitle_scene = None;
+                self.subtitle_revision = None;
+                self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
                 self.overlay_key.clear();
                 if let Err(e) = p.start_buffering() {
                     return self.fail(el, e);
@@ -251,11 +262,13 @@ impl App {
                     (position * 1e9) as i64,
                     self.paused || self.preroll,
                 );
-                let text = self
-                    .opts
-                    .text_test
-                    .clone()
-                    .unwrap_or_else(|| media.subtitle(position));
+                let text = self.opts.text_test.clone().unwrap_or_else(|| {
+                    if media.rich_subtitles() {
+                        String::new()
+                    } else {
+                        media.subtitle(position)
+                    }
+                });
                 let visible = self.osd.visible(self.epoch.elapsed());
                 let progress = if visible {
                     Some(
@@ -270,6 +283,54 @@ impl App {
                     window.set_cursor_visible(visible);
                 }
                 let screen = gpu.extent();
+                if media.rich_subtitles() && self.opts.text_test.is_none() {
+                    let revision = (
+                        media.subtitle_revision(),
+                        [screen.width, screen.height],
+                        [frame.width(), frame.height()],
+                    );
+                    if self.subtitle_revision != Some(revision) {
+                        let id = self
+                            .subtitle_scene
+                            .as_ref()
+                            .map_or(1, |s| s.id.wrapping_add(1));
+                        let header = media
+                            .demux
+                            .streams()
+                            .iter()
+                            .find(|s| Some(s.index) == media.subtitle_index)
+                            .map_or(String::new(), |s| {
+                                if s.codec == rpv_core::Codec::Ass {
+                                    String::from_utf8_lossy(&s.extradata).into_owned()
+                                } else if s.codec == rpv_core::Codec::WebVtt {
+                                    rpv::subtitle_vtt::HEADER.to_owned()
+                                } else {
+                                    String::new()
+                                }
+                            });
+                        self.subtitle_scene =
+                            Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
+                                id,
+                                generation: revision.0.0,
+                                header,
+                                attachments: self.subtitle_attachments.clone(),
+                                cues: media.subtitle_cues().to_vec(),
+                                screen: revision.1,
+                                video: revision.2,
+                            }));
+                        self.subtitle_revision = Some(revision);
+                    }
+                    let ready = self.subtitle_worker.request(
+                        self.subtitle_scene.as_ref().unwrap().clone(),
+                        (position * 1000.0).round() as i64,
+                        (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
+                    );
+                    self.subtitle_ready = ready.is_some();
+                    gpu.set_subtitles(ready.unwrap_or_default());
+                } else {
+                    self.subtitle_ready = true;
+                    gpu.set_subtitles(Default::default());
+                }
                 let key = format!(
                     "{}x{}:{:?}:{text}",
                     screen.width,
@@ -304,7 +365,7 @@ impl App {
                         gpu.overlay_dirty = true;
                     }
                 }
-                if progress.is_none() {
+                if progress.is_none() && !media.rich_subtitles() {
                     let future = media.subtitle(position + 0.25);
                     if !future.is_empty() && future != text {
                         let key = format!(
@@ -359,7 +420,10 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
-                if self.preroll && rows.iter().any(|r| r.seq >= self.preroll_start_id) {
+                if self.preroll
+                    && self.subtitle_ready
+                    && rows.iter().any(|r| r.seq >= self.preroll_start_id)
+                {
                     self.preroll = false;
                     if let Some(media) = &mut self.playback {
                         if self.paused {
@@ -622,6 +686,15 @@ fn main() -> ExitCode {
             playback.as_ref().map_or(&[], |p| p.demux.attachments()),
             opts.text_font.as_deref(),
         ),
+        subtitle_worker: Default::default(),
+        subtitle_scene: None,
+        subtitle_revision: None,
+        subtitle_attachments: std::sync::Arc::new(
+            playback
+                .as_ref()
+                .map_or(vec![], |p| p.demux.attachments().to_vec()),
+        ),
+        subtitle_ready: false,
         overlay: None,
         overlay_key: String::new(),
         osd: Default::default(),
@@ -657,6 +730,10 @@ fn main() -> ExitCode {
     }
     if let Some(gpu) = &app.gpu {
         eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
+        eprintln!(
+            "rpv: subtitle uploaded_bytes={}",
+            gpu.subtitle_uploaded_bytes()
+        );
     }
     app.gpu = None; // drain the GPU before the window goes away
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());

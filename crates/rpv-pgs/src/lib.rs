@@ -116,6 +116,10 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

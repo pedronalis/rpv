@@ -2,6 +2,8 @@
 mod osd;
 #[path = "gpu_profile.rs"]
 mod profile;
+#[path = "gpu_subtitle.rs"]
+mod subtitle;
 #[path = "gpu_video.rs"]
 mod video;
 // Vulkan device, swapchain and presentation with measured timing.
@@ -54,6 +56,9 @@ pub struct Gpu {
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
     pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
+    subtitles: Option<subtitle::Subtitles>,
+    subtitle_frame: rpv::rich_subtitle::Frame,
+    subtitle_dirty: bool,
     pub overlay_dirty: bool,
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
@@ -280,6 +285,9 @@ impl Gpu {
             decode_context,
             uploaded_bytes: 0,
             osd: None,
+            subtitles: None,
+            subtitle_frame: Default::default(),
+            subtitle_dirty: false,
             overlay_dirty: true,
             video_pts: None,
             last_actual_ns: 0,
@@ -883,10 +891,12 @@ impl Drop for Gpu {
                 self.device.device_wait_idle()
             };
             if idle.is_err() {
+                std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }
+            self.subtitles.take();
             self.destroy_osd();
             if let Some(profile) = self.profile.take() {
                 profile.destroy(&self.device);

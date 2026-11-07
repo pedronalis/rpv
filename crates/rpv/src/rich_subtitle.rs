@@ -1,0 +1,404 @@
+//! Look-ahead subtitle rasterization. Presentation only exchanges immutable snapshots.
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    thread,
+};
+
+#[derive(Clone)]
+pub struct Scene {
+    pub id: u64,
+    pub generation: u64,
+    pub header: String,
+    pub attachments: Arc<Vec<rpv_core::Attachment>>,
+    pub cues: Vec<crate::subtitle::Cue>,
+    pub screen: [u32; 2],
+    pub video: [u32; 2],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    R8,
+    Rgba,
+}
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub display: [u32; 2],
+    pub bytes: Arc<[u8]>,
+    /// ASS colour, 0xRRGGBBAA; AA is transparency. Ignored for RGBA.
+    pub color: u32,
+    pub format: Format,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub images: Arc<Vec<Image>>,
+}
+impl Frame {
+    pub fn same_images(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.images, &other.images)
+            || (self.images.len() == other.images.len()
+                && self.images.iter().zip(other.images.iter()).all(|(a, b)| {
+                    Arc::ptr_eq(&a.bytes, &b.bytes)
+                        && (
+                            a.x, a.y, a.width, a.height, a.stride, a.display, a.color, a.format,
+                        ) == (
+                            b.x, b.y, b.width, b.height, b.stride, b.display, b.color, b.format,
+                        )
+                }))
+    }
+}
+struct Job {
+    scene: Arc<Scene>,
+    time: i64,
+    step: i64,
+}
+#[derive(Clone)]
+struct Ready {
+    id: u64,
+    time: i64,
+    until: i64,
+    frame: Frame,
+}
+pub struct SubtitleWorker {
+    jobs: Option<mpsc::SyncSender<Job>>,
+    ready: mpsc::Receiver<Ready>,
+    thread: Option<thread::JoinHandle<()>>,
+    scene: Option<Arc<Scene>>,
+    current: Option<Ready>,
+    frames: BTreeMap<i64, Ready>,
+}
+impl Default for SubtitleWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl SubtitleWorker {
+    pub fn new() -> Self {
+        let (jobs, input) = mpsc::sync_channel::<Job>(1);
+        let (output, ready) = mpsc::sync_channel(64);
+        let thread = thread::Builder::new()
+            .name("rpv-subtitles".into())
+            .spawn(move || render(input, output))
+            .expect("subtitle worker");
+        Self {
+            jobs: Some(jobs),
+            ready,
+            thread: Some(thread),
+            scene: None,
+            current: None,
+            frames: BTreeMap::new(),
+        }
+    }
+    /// Never waits for fonts, rasterization, a lock or channel capacity.
+    pub fn request(&mut self, scene: Arc<Scene>, time: i64, step: i64) -> Option<Frame> {
+        if self.scene.as_ref().is_none_or(|old| old.id != scene.id) {
+            let compatible = self.scene.as_ref().is_some_and(|old| {
+                old.generation == scene.generation
+                    && old.header == scene.header
+                    && old.screen == scene.screen
+                    && old.video == scene.video
+                    && Arc::ptr_eq(&old.attachments, &scene.attachments)
+                    && active(old, time) == active(&scene, time)
+            });
+            if compatible {
+                let until = next_boundary(&scene, time);
+                if let Some(current) = &mut self.current {
+                    current.until = current.until.min(until);
+                }
+            } else {
+                self.current = None;
+            }
+            self.frames.clear();
+            self.scene = Some(scene.clone());
+        }
+        let _ = self.jobs.as_ref()?.try_send(Job {
+            scene,
+            time,
+            step: step.clamp(1, 50),
+        });
+        while let Ok(ready) = self.ready.try_recv() {
+            if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
+                self.frames.insert(ready.time, ready);
+            }
+        }
+        self.frames
+            .retain(|&t, _| t >= time - 50 && t <= time + 300);
+        if let Some((_, ready)) = self
+            .frames
+            .range(..=time)
+            .next_back()
+            .filter(|(_, r)| time < r.until)
+        {
+            self.current = Some(ready.clone());
+        }
+        self.current
+            .as_ref()
+            .filter(|r| r.time <= time && time < r.until)
+            .map(|r| r.frame.clone())
+    }
+}
+impl Drop for SubtitleWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+/// Fit in precisely the same rounded rectangle used by the video blit.
+pub fn video_rect(screen: [u32; 2], video: [u32; 2]) -> [i32; 4] {
+    let scale =
+        (screen[0] as f64 / video[0].max(1) as f64).min(screen[1] as f64 / video[1].max(1) as f64);
+    let w = (video[0] as f64 * scale).round() as i32;
+    let h = (video[1] as f64 * scale).round() as i32;
+    [(screen[0] as i32 - w) / 2, (screen[1] as i32 - h) / 2, w, h]
+}
+fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
+    let Ok(mut job) = input.recv() else { return };
+    let mut renderer: Option<rpv_assrender::Renderer> = None;
+    let mut config = None;
+    let mut generation = None;
+    let mut scene = None;
+    let mut cursor = job.time;
+    let mut previous = Frame::default();
+    loop {
+        let s = &job.scene;
+        let signature = (
+            s.header.clone(),
+            Arc::as_ptr(&s.attachments) as usize,
+            s.screen,
+            s.video,
+        );
+        if config.as_ref() != Some(&signature) {
+            let script = rpv_ass::parse_script(&s.header);
+            let fonts = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
+            let mut r = rpv_assrender::Renderer::new(&script, fonts);
+            let [_, _, w, h] = video_rect(s.screen, s.video);
+            r.set_frame_size(
+                w.max(1) as u32,
+                h.max(1) as u32,
+                w.max(1) as u32,
+                h.max(1) as u32,
+            );
+            renderer = Some(r);
+            config = Some(signature);
+            generation = None;
+        }
+        let r = renderer.as_mut().unwrap();
+        if generation != Some(s.generation) {
+            r.clear_events();
+            generation = Some(s.generation);
+            scene = None;
+        }
+        if scene != Some(s.id) {
+            for cue in &s.cues {
+                if let Some(event) = &cue.ass {
+                    r.push_event(event);
+                }
+            }
+            scene = Some(s.id);
+            cursor = job.time.div_euclid(job.step) * job.step;
+        }
+        cursor = cursor.max(job.time.div_euclid(job.step) * job.step);
+        if cursor <= job.time + 200 {
+            let ass = r.render(cursor);
+            let [x, y, _, _] = video_rect(s.screen, s.video);
+            let mut next = Frame {
+                images: Arc::new(
+                    ass.images
+                        .iter()
+                        .map(|i| Image {
+                            x: x + i.x,
+                            y: y + i.y,
+                            width: i.w,
+                            height: i.h,
+                            stride: i.stride,
+                            display: [i.w, i.h],
+                            bytes: i.mask.clone(),
+                            color: i.color,
+                            format: Format::R8,
+                        })
+                        .collect(),
+                ),
+            };
+            let mut images = next.images.as_ref().clone();
+            if let Some(bitmap) = s
+                .cues
+                .iter()
+                .rev()
+                .find(|c| {
+                    c.start * 1000.0 <= cursor as f64
+                        && (cursor as f64) < c.end * 1000.0
+                        && c.bitmap.is_some()
+                })
+                .and_then(|c| c.bitmap.as_ref())
+            {
+                let [_, _, w, h] = video_rect(s.screen, s.video);
+                let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
+                let sy = h as f64 / bitmap.canvas[1].max(1) as f64;
+                images.extend(bitmap.images.iter().map(|i| {
+                    let mut i = i.clone();
+                    i.x = x + (i.x as f64 * sx).round() as i32;
+                    i.y = y + (i.y as f64 * sy).round() as i32;
+                    i.display = [
+                        (i.width as f64 * sx).round() as u32,
+                        (i.height as f64 * sy).round() as u32,
+                    ];
+                    i
+                }));
+            }
+            next.images = Arc::new(images);
+            if !next.same_images(&previous) {
+                previous = next;
+            }
+            // Do not hold a past image across the start/end of any event, even if the worker is late.
+            let until = next_boundary(s, cursor);
+            let _ = output.try_send(Ready {
+                id: s.id,
+                time: cursor,
+                until,
+                frame: previous.clone(),
+            });
+            cursor += job.step;
+            match input.try_recv() {
+                Ok(next) => job = next,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        } else {
+            match input.recv() {
+                Ok(next) => job = next,
+                Err(_) => return,
+            }
+        }
+    }
+}
+impl Image {
+    pub fn pixels(&self) -> Result<Vec<u8>, String> {
+        let bpp = if self.format == Format::R8 { 1usize } else { 4 };
+        let row = (self.width as usize)
+            .checked_mul(bpp)
+            .ok_or("subtitle width overflow")?;
+        let size = row
+            .checked_mul(self.height as usize)
+            .ok_or("subtitle size overflow")?;
+        if self.width == 0
+            || self.height == 0
+            || self.width > 8192
+            || self.height > 8192
+            || size > 64 * 1024 * 1024
+            || (self.stride as usize) < row
+        {
+            return Err("invalid subtitle dimensions".into());
+        }
+        let required = (self.height as usize - 1)
+            .checked_mul(self.stride as usize)
+            .and_then(|n| n.checked_add(row))
+            .ok_or("subtitle stride overflow")?;
+        if required > self.bytes.len() {
+            return Err("short subtitle bitmap".into());
+        }
+        let mut out = Vec::with_capacity(size);
+        for y in 0..self.height as usize {
+            let at = y * self.stride as usize;
+            out.extend_from_slice(&self.bytes[at..at + row]);
+        }
+        Ok(out)
+    }
+}
+
+fn next_boundary(s: &Scene, time: i64) -> i64 {
+    s.cues
+        .iter()
+        .flat_map(|c| [c.start, c.end])
+        .map(|t| (t * 1000.0).ceil() as i64)
+        .filter(|&t| t > time)
+        .min()
+        .unwrap_or(i64::MAX)
+}
+fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
+    s.cues
+        .iter()
+        .filter(|c| c.start * 1000.0 <= time as f64 && (time as f64) < c.end * 1000.0)
+        .map(|c| {
+            (
+                c.start.to_bits(),
+                c.ass.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+                c.bitmap
+                    .as_ref()
+                    .map_or(0, |b| Arc::as_ptr(&b.images) as usize),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    #[test]
+    fn fractional_bitmap_end_cannot_be_held_past_the_next_integer_ms() {
+        let image = Image {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            stride: 4,
+            display: [1, 1],
+            bytes: Arc::from([255; 4]),
+            color: 0,
+            format: Format::Rgba,
+        };
+        let frame = Frame {
+            images: Arc::new(vec![image]),
+        };
+        let s = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: String::new(),
+            attachments: Arc::new(vec![]),
+            screen: [100, 100],
+            video: [100, 100],
+            cues: vec![crate::subtitle::Cue {
+                start: 1.0,
+                end: 1.1004,
+                text: String::new(),
+                ass: None,
+                bitmap: Some(crate::subtitle::Bitmap {
+                    canvas: [100, 100],
+                    images: frame.images.clone(),
+                }),
+            }],
+        });
+        let (jobs, _input) = mpsc::sync_channel(1);
+        let (output, ready) = mpsc::sync_channel(1);
+        let mut worker = SubtitleWorker {
+            jobs: Some(jobs),
+            ready,
+            thread: None,
+            scene: Some(s.clone()),
+            current: None,
+            frames: BTreeMap::new(),
+        };
+        output
+            .send(Ready {
+                id: 1,
+                time: 1100,
+                until: next_boundary(&s, 1100),
+                frame,
+            })
+            .unwrap();
+        assert!(
+            worker
+                .request(s.clone(), 1100, 1)
+                .is_some_and(|f| !f.images.is_empty())
+        );
+        assert!(
+            worker.request(s, 1101, 1).is_none(),
+            "a delayed rasterizer must not hold an expired bitmap"
+        );
+    }
+}

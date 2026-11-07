@@ -55,6 +55,9 @@ pub(super) struct Decoder {
     discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
+    subtitle_source: Option<std::path::PathBuf>,
+    subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
     sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<BridgeAudioDecoder>,
@@ -63,13 +66,17 @@ pub(super) struct Decoder {
 }
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
+        let mut subtitle_source = None;
         let demux: Box<dyn Demuxer> = match path
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+            Some("mkv" | "mka" | "webm") => {
+                subtitle_source = Some(path.to_owned());
+                Box::new(rpv_mkv::MkvDemuxer::open(path)?)
+            }
             Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
             _ => Box::new(BridgeDemuxer::open(path)?),
         };
@@ -104,6 +111,9 @@ impl Decoder {
             discard_audio_before: None,
             subtitle_cues: vec![],
             cues_version: 0,
+            subtitle_decoder: None,
+            subtitle_source,
+            subtitle_reader: None,
             sidecar,
             subtitle_index,
             subtitles_visible: true,
@@ -147,9 +157,29 @@ impl Decoder {
         self.pump(self.audio.clock(), false, 1)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
+        if let (Some(path), Some(index)) = (&self.subtitle_source, self.subtitle_index) {
+            if self
+                .subtitle_reader
+                .as_ref()
+                .is_none_or(|r| r.index() != index)
+            {
+                self.subtitle_reader =
+                    Some(crate::subtitle_decode::SubtitleReader::open(path, index)?);
+            }
+            match self
+                .subtitle_reader
+                .as_mut()
+                .unwrap()
+                .read_until(time, &mut self.subtitle_cues)
+            {
+                Ok(true) => self.cues_version = self.cues_version.wrapping_add(1),
+                Ok(false) => (),
+                Err(error) => eprintln!("rpv: subtitle recovery: {error}"),
+            }
+        }
         loop {
             let count = self.subtitle_cues.len();
-            self.subtitle_cues.retain(|c| c.end > time - 120.0);
+            crate::subtitle::prune(&mut self.subtitle_cues, time);
             if self.subtitle_cues.len() != count {
                 self.cues_version = self.cues_version.wrapping_add(1);
             }
@@ -208,22 +238,28 @@ impl Decoder {
                         .iter()
                         .find(|s| s.index == packet.stream)
                         .unwrap();
-                    let cue = if stream.codec == Codec::Ass {
-                        crate::subtitle::ass_packet(&packet, stream.time_base)
-                    } else if let (Some(pts), Some(duration)) = (packet.pts, packet.duration) {
-                        let start = seconds(pts, stream.time_base);
-                        let end = start + seconds(duration, stream.time_base);
-                        (end > start).then(|| crate::subtitle::Cue {
-                            start,
-                            end,
-                            text: String::from_utf8_lossy(&packet.data).into_owned(),
-                            ass: None,
-                        })
-                    } else {
-                        None
-                    };
+                    if self.subtitle_source.is_some() {
+                        continue;
+                    }
+
+                    if self
+                        .subtitle_decoder
+                        .as_ref()
+                        .is_none_or(|(index, _)| *index != stream.index)
+                    {
+                        self.subtitle_decoder = Some((
+                            stream.index,
+                            crate::subtitle_decode::SubtitleDecoder::new(stream),
+                        ));
+                    }
+                    let cue = self
+                        .subtitle_decoder
+                        .as_mut()
+                        .unwrap()
+                        .1
+                        .decode(stream, &packet);
                     if let Some(cue) = cue {
-                        self.subtitle_cues.push(cue);
+                        crate::subtitle::push_cue(&mut self.subtitle_cues, cue, time);
                         self.cues_version = self.cues_version.wrapping_add(1);
                     }
                 }
@@ -311,6 +347,8 @@ impl Decoder {
             self.subtitle_cues.clear();
             self.cues_version = self.cues_version.wrapping_add(1);
         }
+        self.subtitle_decoder = None;
+        self.subtitle_reader = None;
         self.pending.clear();
         self.current = None;
         self.eof = false;
@@ -319,7 +357,8 @@ impl Decoder {
         self.last_video_pts = None;
         self.discard_audio_before = Some(time);
         self.audio.reset(time);
-        self.advance(time)
+        self.advance(time)?;
+        Ok(())
     }
 }
 

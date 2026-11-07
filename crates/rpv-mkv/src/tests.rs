@@ -617,3 +617,120 @@ fn block_additions_travel_with_the_packet_and_default_to_opaque() {
     assert_eq!(demux.read_packet().unwrap().unwrap().data, b"plain");
     assert_eq!(demux.block_additions(), []);
 }
+
+#[test]
+fn subtitle_only_reader_preserves_packet_side_data_and_skips_video_tracks() {
+    let bytes = file(&[
+        info(),
+        el(
+            TRACKS,
+            &[
+                track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+                track(2, 17, "S_TEXT/WEBVTT", &[]),
+            ]
+            .concat(),
+        ),
+        cluster(
+            1000,
+            &[
+                block(1, 0, 0x80, b"video"),
+                el(
+                    0xa0,
+                    &[
+                        el(
+                            0xa1,
+                            &[&[0x82][..], &0i16.to_be_bytes(), &[0x80], b"subtitle"].concat(),
+                        ),
+                        u(0x9b, 2000),
+                        el(0x75a1, &el(0xa6, &el(0xa5, b"line:10%\n"))),
+                    ]
+                    .concat(),
+                ),
+                block(1, 1, 0, b"video2"),
+            ],
+        ),
+    ]);
+    let mut filtered = MkvDemuxer::from_bytes(bytes).unwrap();
+    filtered.subtitle_only(1, Duration::from_secs(1)).unwrap();
+    let packet = filtered.read_packet().unwrap().unwrap();
+    assert_eq!(packet.stream, 1);
+    assert_eq!(packet.data, b"subtitle");
+    assert_eq!(packet.duration, Some(2000));
+    assert_eq!(
+        filtered.block_additions(),
+        [BlockAddition {
+            id: 1,
+            data: b"line:10%\n".to_vec()
+        }]
+    );
+    assert!(filtered.read_packet().unwrap().is_none());
+    assert!(
+        filtered.subtitle_only(0, Duration::from_secs(1)).is_err(),
+        "a subtitle scan must reject video selection"
+    );
+}
+
+#[test]
+fn short_subtitle_replay_does_not_scan_the_rest_of_a_sparse_movie() {
+    let mut parts = vec![
+        info(),
+        el(
+            TRACKS,
+            &[
+                track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+                track(2, 17, "S_TEXT/UTF8", &[]),
+            ]
+            .concat(),
+        ),
+        cluster(0, &[block(2, 0, 0x80, b"subtitle")]),
+    ];
+    for second in 1..200 {
+        parts.push(cluster(second * 1000, &[block(1, 0, 0x80, &[1; 1000])]));
+    }
+    let bytes = file(&parts);
+    let length = bytes.len() as u64;
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    demux.subtitle_only(1, Duration::from_secs(1)).unwrap();
+    while demux.read_packet().unwrap().is_some() {}
+    assert!(
+        demux.cursor < length / 2,
+        "a short replay scanned to EOF: {} / {length}",
+        demux.cursor
+    );
+}
+
+#[test]
+fn subtitle_replay_bound_includes_the_tracks_codec_delay() {
+    let bytes = file(&[
+        info(),
+        el(
+            TRACKS,
+            &track(2, 17, "S_TEXT/UTF8", &[u(0x56aa, 1_000_000_000)]),
+        ),
+        cluster(34_000, &[block(2, i16::MIN, 0x80, b"delayed subtitle")]),
+    ]);
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    demux.subtitle_only(0, Duration::from_secs(1)).unwrap();
+    let p = demux
+        .read_packet()
+        .unwrap()
+        .expect("codec delay puts this cue before the seek destination");
+    assert_eq!(p.pts, Some(232));
+}
+
+#[test]
+fn subtitle_scan_can_resume_after_its_temporary_time_limit() {
+    let bytes = file(&[
+        info(),
+        el(TRACKS, &track(1, 17, "S_TEXT/UTF8", &[])),
+        cluster(0, &[block(1, 0, 0x80, b"first")]),
+        cluster(100_000, &[block(1, 0, 0x80, b"later")]),
+    ]);
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    demux.subtitle_only(0, Duration::from_secs(1)).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, b"first");
+    assert!(demux.read_packet().unwrap().is_none());
+    demux.subtitle_until(Duration::from_secs(100));
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, b"later");
+    assert!(demux.read_packet().unwrap().is_none());
+}

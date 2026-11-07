@@ -43,6 +43,7 @@ enum Encoding {
     Zlib,
 }
 struct Track {
+    codec_id: String,
     number: u64,
     info: StreamInfo,
     default_ns: u64,
@@ -53,6 +54,11 @@ struct Track {
     pts: Vec<i64>,
     /// Content encodings applied to every frame, in decoding order.
     encodings: Vec<Encoding>,
+}
+impl Track {
+    fn delay_ticks(&self, scale: u64) -> i64 {
+        ((self.delay_ns as i128 + scale as i128 / 2) / scale as i128) as i64
+    }
 }
 /// One `BlockMore` of a `BlockAdditions` element, in file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +105,8 @@ pub struct MkvDemuxer {
     last_discard_ns: Option<u64>,
     /// After a seek without Cues: drop seek-stream packets until its next keyframe.
     need_key: bool,
+    only_track: Option<u64>,
+    scan_until: Option<i64>,
 }
 /// Reads an element header; a declared size running past `end` is clamped and reported as truncated.
 fn header(input: &mut Input, at: u64, end: u64) -> Result<(Element, bool)> {
@@ -132,6 +140,75 @@ impl MkvDemuxer {
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::parse(Input::memory(bytes))
+    }
+    /// Rewinds a subtitle-only scan; other blocks are skipped before reading their payloads.
+    pub fn subtitle_only(&mut self, index: u32, through: Duration) -> Result<()> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.info.index == index && t.info.kind == StreamKind::Subtitle)
+            .ok_or_else(|| invalid("subtitle scan stream index"))?;
+        self.only_track = Some(track.number);
+        self.subtitle_until(through);
+        self.top = self.first_cluster;
+        self.cluster = None;
+        self.cursor = 0;
+        self.pending.clear();
+        self.need_key = false;
+        self.last_additions.clear();
+        self.last_discard_ns = None;
+        Ok(())
+    }
+    /// Advances the time limit of a subtitle scan without losing its current position.
+    pub fn subtitle_until(&mut self, through: Duration) {
+        if self.only_track.is_none() {
+            return;
+        }
+        let delay = self
+            .only_track
+            .and_then(|number| self.tracks.iter().find(|t| t.number == number))
+            .map_or(0, |t| t.delay_ticks(self.scale).max(0));
+        // A block can precede its cluster timestamp by 32768 ticks, plus CodecDelay.
+        self.scan_until = Some(
+            ((through.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64)
+                .saturating_add(32768)
+                .saturating_add(delay),
+        );
+    }
+    fn selected_block(&mut self, e: Element) -> bool {
+        let Some(selected) = self.only_track else {
+            return true;
+        };
+        let mut at = e.data;
+        while at < e.end {
+            let block = if e.id == 0xa3 {
+                e
+            } else {
+                let Ok((child, truncated)) = header(&mut self.input, at, e.end) else {
+                    return false;
+                };
+                if truncated || child.unknown || child.end <= at {
+                    return false;
+                }
+                at = child.end;
+                if child.id != 0xa1 {
+                    continue;
+                }
+                child
+            };
+            let Ok(bytes) = self.input.read(block.data, (block.end - block.data).min(8)) else {
+                return false;
+            };
+            return vint(&bytes, &mut 0, false).is_ok_and(|(number, _)| number == selected);
+        }
+        false
+    }
+    /// Original CodecID, preserving the distinct WebVTT packet layouts.
+    pub fn codec_id(&self, index: u32) -> Option<&str> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == index)
+            .map(|t| t.codec_id.as_str())
     }
     /// `BlockAdditions` of the packet returned by the last `read_packet` call.
     ///
@@ -192,6 +269,8 @@ impl MkvDemuxer {
             last_additions: vec![],
             last_discard_ns: None,
             need_key: false,
+            only_track: None,
+            scan_until: None,
         };
         let mut meta = Meta::default();
         // Read the metadata in front of the first cluster; the clusters themselves are never scanned here.
@@ -428,6 +507,9 @@ impl MkvDemuxer {
     ) -> Result<()> {
         let mut at = 0;
         let (number, _) = vint(data, &mut at, false)?;
+        if self.only_track.is_some_and(|selected| selected != number) {
+            return Ok(());
+        }
         let rel = i16::from_be_bytes(take(data, &mut at, 2)?.try_into().unwrap()) as i64;
         let flags = take(data, &mut at, 1)?[0];
         let sizes = lacing(data, &mut at, (flags >> 1) & 3)?;
@@ -438,7 +520,7 @@ impl MkvDemuxer {
         let base = time
             .checked_add(rel)
             .ok_or_else(|| invalid("timestamp overflow"))?;
-        let delay = ((track.delay_ns as i128 + self.scale as i128 / 2) / self.scale as i128) as i64;
+        let delay = track.delay_ticks(self.scale);
         let count = sizes.len() as i128;
         let block_duration = duration.map(|d| d as i128).or_else(|| {
             (track.default_ns > 0).then(|| track.default_ns as i128 * count / self.scale as i128)
@@ -652,6 +734,9 @@ impl Demuxer for MkvDemuxer {
                 continue;
             }
             self.cursor = e.end;
+            if self.only_track.is_some() && matches!(e.id, 0xa3 | 0xa0) && !self.selected_block(e) {
+                continue;
+            }
             let Ok(data) = self.input.read(e.data, e.end - e.data) else {
                 self.resync(e.data);
                 continue;
@@ -661,6 +746,13 @@ impl Demuxer for MkvDemuxer {
                 TIMESTAMP => {
                     if let Ok(time) = uint(&data) {
                         cluster.time = time as i64;
+                        if self.scan_until.is_some_and(|until| cluster.time > until) {
+                            self.cluster = Some(cluster);
+                            self.cursor = at;
+                            self.last_additions.clear();
+                            self.last_discard_ns = None;
+                            return Ok(None);
+                        }
                         self.cluster = Some(cluster);
                     }
                 }
@@ -925,6 +1017,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
         info.extradata = extradata;
     }
     Ok(Some(Track {
+        codec_id,
         number,
         info,
         default_ns,

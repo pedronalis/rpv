@@ -21,6 +21,12 @@ rpv-bridge = { path = "../rpv-bridge" }
 
 rpv-text = { path = "../rpv-text" }
 rpv-ass = { path = "../rpv-ass" }
+rpv-assrender = { path = "../rpv-assrender" }
+rpv-pgs = { path = "../rpv-pgs" }
+rpv-vobsub = { path = "../rpv-vobsub" }
+rpv-dvbsub = { path = "../rpv-dvbsub" }
+rpv-webvtt = { path = "../rpv-webvtt" }
+
 cpal = "0.17"
 
 [build-dependencies]

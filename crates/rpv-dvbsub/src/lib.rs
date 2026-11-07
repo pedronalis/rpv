@@ -210,6 +210,8 @@ struct PageRegion {
 }
 
 struct Definition {
+    width: u32,
+    height: u32,
     version: i32,
     x: u32,
     y: u32,
@@ -237,6 +239,12 @@ impl Default for Decoder {
 }
 
 impl Decoder {
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.definition
+            .as_ref()
+            .map_or((720, 576), |d| (d.width, d.height))
+    }
+
     pub fn new() -> Self {
         Self {
             composition_id: None,
@@ -749,7 +757,13 @@ impl Decoder {
             x = u32::from(u16::from_be_bytes([data[5], data[6]]));
             y = u32::from(u16::from_be_bytes([data[9], data[10]]));
         }
-        self.definition = Some(Definition { version, x, y });
+        self.definition = Some(Definition {
+            version,
+            x,
+            y,
+            width: u32::from(u16::from_be_bytes([data[1], data[2]])) + 1,
+            height: u32::from(u16::from_be_bytes([data[3], data[4]])) + 1,
+        });
         Ok(())
     }
 

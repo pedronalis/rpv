@@ -57,11 +57,17 @@ mod tests {
 }
 
 #[derive(Clone, Debug)]
+pub struct Bitmap {
+    pub canvas: [u32; 2],
+    pub images: std::sync::Arc<Vec<crate::rich_subtitle::Image>>,
+}
+#[derive(Clone, Debug)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,
     pub text: String,
     pub ass: Option<std::sync::Arc<rpv_ass::PacketEvent>>,
+    pub bitmap: Option<Bitmap>,
 }
 #[derive(Default)]
 pub struct Parsed {
@@ -127,6 +133,7 @@ pub fn parse_srt(text: &str) -> Parsed {
             end,
             text,
             ass: None,
+            bitmap: None,
         });
     }
     parsed.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -180,5 +187,152 @@ pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> O
         end: event.end_ms as f64 / 1000.0,
         text: ass_text(&String::from_utf8_lossy(&packet.data)),
         ass: Some(event),
+        bitmap: None,
     })
+}
+
+pub(crate) fn push_cue(cues: &mut Vec<Cue>, cue: Cue, time: f64) {
+    if cue.bitmap.is_some() {
+        for old in cues
+            .iter_mut()
+            .filter(|c| c.bitmap.is_some() && c.end > cue.start)
+        {
+            old.end = cue.start;
+        }
+    }
+    cues.push(cue);
+    prune(cues, time);
+}
+pub(crate) fn prune(cues: &mut Vec<Cue>, time: f64) {
+    cues.retain(|c| {
+        c.end
+            > if c.bitmap.is_some() {
+                time
+            } else {
+                time - 120.0
+            }
+    });
+    loop {
+        let bitmaps: Vec<_> = cues
+            .iter()
+            .enumerate()
+            .filter_map(|(index, c)| {
+                c.bitmap.as_ref().map(|b| {
+                    (
+                        index,
+                        c.start,
+                        b.images.iter().map(|i| i.bytes.len()).sum::<usize>(),
+                    )
+                })
+            })
+            .collect();
+        let bytes: usize = bitmaps.iter().map(|b| b.2).sum();
+        if bytes <= 64 * 1024 * 1024 && bitmaps.len() <= 64 {
+            break;
+        }
+        if let Some(&(index, _, _)) = bitmaps
+            .iter()
+            .filter(|b| b.1 > time)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            cues.remove(index);
+        } else {
+            // An oversized active display set clears; it must not pin unbounded CPU memory.
+            for cue in cues.iter_mut() {
+                if let Some(b) = &mut cue.bitmap {
+                    b.images = std::sync::Arc::new(vec![]);
+                }
+            }
+            break;
+        }
+    }
+}
+#[cfg(test)]
+mod bitmap_budget_tests {
+    use super::*;
+    use crate::rich_subtitle::{Format, Image};
+    use std::sync::Arc;
+    #[test]
+    fn expired_bitmaps_do_not_accumulate_for_two_minutes() {
+        let bytes: Arc<[u8]> = vec![255; 4 * 1024 * 1024].into();
+        let image = Image {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 1024,
+            stride: 4096,
+            display: [1024, 1024],
+            bytes,
+            color: 0,
+            format: Format::Rgba,
+        };
+        let mut cues = vec![];
+        for index in 0..40 {
+            let start = index as f64 / 30.0;
+            push_cue(
+                &mut cues,
+                Cue {
+                    start,
+                    end: f64::INFINITY,
+                    text: String::new(),
+                    ass: None,
+                    bitmap: Some(Bitmap {
+                        canvas: [1920, 1080],
+                        images: Arc::new(vec![image.clone()]),
+                    }),
+                },
+                start,
+            );
+        }
+        assert_eq!(
+            cues.len(),
+            1,
+            "expired RGBA images are not subtitle history"
+        );
+    }
+    #[test]
+    fn future_bitmap_read_ahead_has_an_aggregate_byte_budget() {
+        let image = Image {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 1024,
+            stride: 4096,
+            display: [1024, 1024],
+            bytes: vec![255; 4 * 1024 * 1024].into(),
+            color: 0,
+            format: Format::Rgba,
+        };
+        let mut cues = vec![];
+        for index in 0..40 {
+            push_cue(
+                &mut cues,
+                Cue {
+                    start: index as f64 / 30.0,
+                    end: f64::INFINITY,
+                    text: String::new(),
+                    ass: None,
+                    bitmap: Some(Bitmap {
+                        canvas: [1920, 1080],
+                        images: Arc::new(vec![image.clone()]),
+                    }),
+                },
+                0.0,
+            );
+        }
+        let retained: usize = cues
+            .iter()
+            .filter_map(|c| c.bitmap.as_ref())
+            .flat_map(|b| b.images.iter())
+            .map(|i| i.bytes.len())
+            .sum();
+        assert!(
+            retained <= 64 * 1024 * 1024,
+            "future bitmaps bypassed the aggregate budget: {retained}"
+        );
+        assert!(
+            cues.iter().any(|c| c.start == 0.0),
+            "the active display set must be retained"
+        );
+    }
 }

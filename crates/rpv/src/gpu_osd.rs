@@ -178,7 +178,7 @@ impl Gpu {
     ) -> Res<()> {
         let e = self.sc.extent;
         unsafe {
-            if let Some(osd) = self.osd.as_ref().filter(|_| visible) {
+            if visible || !self.subtitle_frame.images.is_empty() {
                 barrier(
                     &self.device,
                     cb,
@@ -210,16 +210,6 @@ impl Gpu {
                         .layer_count(1)
                         .color_attachments(&att),
                 );
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, osd.pipeline);
-                self.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    osd.layout,
-                    0,
-                    &[osd.set],
-                    &[],
-                );
                 self.device.cmd_set_viewport(
                     cb,
                     0,
@@ -240,20 +230,37 @@ impl Gpu {
                         extent: e,
                     }],
                 );
-                let video_height = self.video.as_ref().map_or(e.height as f32, |v| {
-                    v.height as f32
-                        * (e.width as f32 / v.width as f32).min(e.height as f32 / v.height as f32)
-                });
-                let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
-                let params = [e.width as f32, e.height as f32, radius, radius + 1.0];
-                self.device.cmd_push_constants(
-                    cb,
-                    osd.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16),
-                );
-                self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+                self.draw_subtitles(cb);
+                if let Some(osd) = self.osd.as_ref().filter(|_| visible) {
+                    self.device.cmd_bind_pipeline(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        osd.pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        osd.layout,
+                        0,
+                        &[osd.set],
+                        &[],
+                    );
+                    let video_height = self.video.as_ref().map_or(e.height as f32, |v| {
+                        v.height as f32
+                            * (e.width as f32 / v.width as f32)
+                                .min(e.height as f32 / v.height as f32)
+                    });
+                    let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
+                    let params = [e.width as f32, e.height as f32, radius, radius + 1.0];
+                    self.device.cmd_push_constants(
+                        cb,
+                        osd.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16),
+                    );
+                    self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+                }
                 self.device.cmd_end_rendering(cb);
                 barrier(
                     &self.device,
