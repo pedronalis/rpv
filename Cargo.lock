@@ -1612,6 +1612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-dts"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ts",
+]
+
+[[package]]
 name = "rpv-dvbsub"
 version = "0.1.0"
 dependencies = [
