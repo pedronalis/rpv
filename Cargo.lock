@@ -1555,6 +1555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-flac"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mkv",
+]
+
+[[package]]
 name = "rpv-h264"
 version = "0.1.0"
 dependencies = [
