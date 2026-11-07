@@ -1,6 +1,7 @@
 //! WebVTT text and cue placement projected into the shared subtitle rasterizer.
 use rpv_webvtt::{Align, Cue, CueNode};
 mod color;
+mod palette;
 pub(crate) use color::Sheet;
 pub const HEADER: &str = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 1\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV\nStyle: Default,Arial,48,&H00FFFFFF,&H00000000,&H80000000,1,2,1,2,0,0,0\n[Events]\n";
 pub struct Projection {

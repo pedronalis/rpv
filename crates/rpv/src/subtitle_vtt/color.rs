@@ -125,38 +125,99 @@ impl<'a> Tree<'a> {
         )
     }
 }
-fn named(value: &str) -> Option<Color> {
-    let rgb = match value {
-        "white" => 0xffffff,
-        "lime" => 0x00ff00,
-        "cyan" | "aqua" => 0x00ffff,
-        "red" => 0xff0000,
-        "yellow" => 0xffff00,
-        "magenta" | "fuchsia" => 0xff00ff,
-        "blue" => 0x0000ff,
-        "black" => 0,
-        "green" => 0x008000,
-        "gray" | "grey" => 0x808080,
-        "silver" => 0xc0c0c0,
-        "maroon" => 0x800000,
-        "purple" => 0x800080,
-        "navy" => 0x000080,
-        "teal" => 0x008080,
-        "olive" => 0x808000,
-        "orange" => 0xffa500,
-        "transparent" => {
-            return Some(Color {
-                alpha: 255,
-                ..Color::default()
-            });
+use super::palette::named;
+
+// CSS Values 4 numbers require digits after a decimal point and in an exponent.
+fn css_number(value: &str) -> Option<f64> {
+    let bytes = value.as_bytes();
+    let mut i = usize::from(bytes.first().is_some_and(|b| matches!(b, b'+' | b'-')));
+    let first = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let fraction = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
         }
-        _ => return None,
+        if i == fraction {
+            return None;
+        }
+    } else if i == first {
+        return None;
+    }
+    if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        i += 1;
+        if bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            i += 1;
+        }
+        let exponent = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exponent {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    // A valid huge decimal may become infinity here; channel/alpha clamp below
+    // converts it to the permitted range. Bare NaN/inf never pass the grammar.
+    value.parse().ok()
+}
+fn number(value: &str, percentage_scale: f64) -> Option<f64> {
+    let value = value.trim();
+    if let Some(digits) = value.strip_suffix('%') {
+        // Divide first so exact half-byte percentages (50%, 90%) round upwards.
+        Some(css_number(digits)? / 100.0 * percentage_scale)
+    } else {
+        css_number(value)
+    }
+}
+
+fn rgb(value: &str) -> Option<Color> {
+    let (name, body) = value.split_once('(')?;
+    if !matches!(name, "rgb" | "rgba") {
+        return None;
+    }
+    let body = body.strip_suffix(')')?;
+    let (channels, alpha) = if body.contains(',') {
+        if body.contains('/') {
+            return None;
+        }
+        let parts: Vec<_> = body.split(',').take(5).map(str::trim).collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let percent = parts[0].ends_with('%');
+        if parts[..3].iter().any(|c| c.ends_with('%') != percent) {
+            return None;
+        }
+        ([parts[0], parts[1], parts[2]], parts.get(3).copied())
+    } else {
+        let (channels, alpha) = body
+            .split_once('/')
+            .map_or((body, None), |(c, a)| (c, Some(a.trim())));
+        let mut parts = channels.split_ascii_whitespace();
+        let channels = [parts.next()?, parts.next()?, parts.next()?];
+        if parts.next().is_some() {
+            return None;
+        }
+        (channels, alpha)
+    };
+    let byte = |s| number(s, 255.0).map(|n| n.clamp(0.0, 255.0).round() as u8);
+    let alpha = if let Some(value) = alpha {
+        number(value, 1.0)?.clamp(0.0, 1.0)
+    } else {
+        1.0
     };
     Some(Color {
-        red: (rgb >> 16) as u8,
-        green: (rgb >> 8) as u8,
-        blue: rgb as u8,
-        alpha: 0,
+        red: byte(channels[0])?,
+        green: byte(channels[1])?,
+        blue: byte(channels[2])?,
+        alpha: 255 - (alpha * 255.0).round() as u8,
     })
 }
 fn color(value: &str) -> Option<Color> {
@@ -165,22 +226,28 @@ fn color(value: &str) -> Option<Color> {
         if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        let rgb = match digits.len() {
-            3 => {
-                let x = u32::from_str_radix(digits, 16).ok()?;
-                (((x >> 8) * 17) << 16) | ((((x >> 4) & 15) * 17) << 8) | ((x & 15) * 17)
-            }
-            6 => u32::from_str_radix(digits, 16).ok()?,
+        let x = u32::from_str_radix(digits, 16).ok()?;
+        let (rgb, opacity) = match digits.len() {
+            3 => (
+                (((x >> 8) * 17) << 16) | ((((x >> 4) & 15) * 17) << 8) | ((x & 15) * 17),
+                255,
+            ),
+            4 => (
+                ((((x >> 12) * 17) << 16) | ((((x >> 8) & 15) * 17) << 8) | (((x >> 4) & 15) * 17)),
+                (x & 15) * 17,
+            ),
+            6 => (x, 255),
+            8 => (x >> 8, x & 255),
             _ => return None,
         };
         return Some(Color {
             red: (rgb >> 16) as u8,
             green: (rgb >> 8) as u8,
             blue: rgb as u8,
-            alpha: 0,
+            alpha: 255 - opacity as u8,
         });
     }
-    named(&value)
+    named(&value).or_else(|| rgb(&value))
 }
 fn selector(source: &str) -> Option<Selector> {
     let source = source.trim();

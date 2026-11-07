@@ -626,3 +626,85 @@ fn webvtt_many_classes_cannot_multiply_selector_matching_work() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[test]
+fn webvtt_css_rgb_hex_alpha_and_named_colors_reach_the_raster() {
+    for (css, expected) in [
+        ("steelblue", 0x4682b400),
+        ("rebeccapurple", 0x66339900),
+        ("#f008", 0xff000077),
+        ("#12345680", 0x1234567f),
+        ("rgb(100%,0%,0%)", 0xff000000),
+        ("rgba(255,0,0,0.5)", 0xff00007f),
+        ("rgb(0 128 255 / 50%)", 0x0080ff7f),
+        ("rgb(300 -20 128)", 0xff008000),
+    ] {
+        let mut info = stream(Codec::WebVtt);
+        info.extradata = format!("WEBVTT\n\nSTYLE\n::cue{{color:{css}}}\n\n").into_bytes();
+        let mut p = packet(b"A");
+        p.duration = Some(4000);
+        let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+        let script = rpv_ass::parse_script(rpv::subtitle_vtt::HEADER);
+        let mut renderer =
+            rpv_assrender::Renderer::new(&script, rpv_assrender::FontSelector::new(&[], &[]));
+        renderer.set_frame_size(1920, 1080, 1920, 1080);
+        renderer.push_event(cue.ass.as_ref().unwrap());
+        let frame = renderer.render(1500);
+        assert!(
+            frame.images.iter().any(|i| i.color == expected),
+            "{css}: {:?}",
+            frame.images.iter().map(|i| i.color).collect::<Vec<_>>()
+        );
+    }
+}
+
+fn css_fill_color(value: &str) -> u32 {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = format!("WEBVTT\n\nSTYLE\n::cue{{color:lime;color:{value}}}\n\n").into_bytes();
+    let mut p = packet(b"A");
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    let script = rpv_ass::parse_script(rpv::subtitle_vtt::HEADER);
+    let mut renderer =
+        rpv_assrender::Renderer::new(&script, rpv_assrender::FontSelector::new(&[], &[]));
+    renderer.set_frame_size(1920, 1080, 1920, 1080);
+    renderer.push_event(cue.ass.as_ref().unwrap());
+    renderer
+        .render(1500)
+        .images
+        .iter()
+        .rev()
+        .find(|i| i.color >> 8 != 0)
+        .unwrap()
+        .color
+}
+
+#[test]
+fn webvtt_css_numbers_reject_trailing_dots() {
+    for value in [
+        "rgb(255. 0 0)",
+        "rgba(255,0,0,1.)",
+        "rgb(1.e2 0 0)",
+        "rgb(NaN 0 0)",
+        "rgba(255,0,0,inf)",
+    ] {
+        assert_eq!(css_fill_color(value), 0x00ff0000, "{value}");
+    }
+}
+
+#[test]
+fn webvtt_css_channels_clamp_overflowing_decimal_numbers() {
+    for value in [
+        "rgb(1e309 0 0)",
+        "rgba(255,0,0,1e309)",
+        "rgb(1e309 -1e309 0)",
+    ] {
+        assert_eq!(css_fill_color(value), 0xff000000, "{value}");
+    }
+}
+
+#[test]
+fn webvtt_css_percentages_round_at_the_final_byte() {
+    assert_eq!(css_fill_color("rgb(50% 0% 0%)"), 0x80000000);
+    assert_eq!(css_fill_color("rgb(90% 0% 0%)"), 0xe6000000);
+}
