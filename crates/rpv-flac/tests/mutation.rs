@@ -59,12 +59,15 @@ fn load(path: &Path, corpus: &mut Vec<Corpus>) {
     }
 }
 
-fn corpus() -> Vec<Corpus> {
+fn corpus(include_external: bool) -> Vec<Corpus> {
     let mut corpus = Vec::new();
     load(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.flac"),
         &mut corpus,
     );
+    if !include_external {
+        return corpus;
+    }
     let directory = workspace().join("target/flac-corpus");
     if let Ok(entries) = fs::read_dir(directory) {
         let mut paths: Vec<PathBuf> = entries
@@ -142,8 +145,8 @@ fn streaminfo_bytes(info: &StreamInfo) -> Vec<u8> {
     bytes
 }
 
-fn campaign(seconds: u64) -> u64 {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) -> u64 {
+    let corpus = corpus(include_external);
     let total: usize = corpus.iter().map(|entry| entry.frames.len()).sum();
     println!(
         "flac fuzz: {} files, {} frames, seed {SEED:#018x}, {seconds}s",
@@ -190,7 +193,7 @@ fn campaign(seconds: u64) -> u64 {
 
 #[test]
 fn mutation_smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
@@ -200,5 +203,5 @@ fn mutation_campaign() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(600);
-    campaign(seconds);
+    campaign(seconds, true);
 }

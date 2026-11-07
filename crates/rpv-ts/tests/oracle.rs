@@ -153,6 +153,7 @@ fn compare(name: &str, path: &Path) {
 }
 
 #[test]
+#[ignore = "generated external corpus; see docs/testing-external-corpora.md"]
 fn synthetic_fixtures_match_ffmpeg() {
     for name in [
         "ts-h264-aac.ts",
@@ -172,6 +173,7 @@ fn synthetic_fixtures_match_ffmpeg() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn fate_samples_match_ffmpeg() {
     for name in [
         "mpegts/h264small.ts",
@@ -195,6 +197,7 @@ fn fate_samples_match_ffmpeg() {
 }
 
 #[test]
+#[ignore = "generated external corpus; see docs/testing-external-corpora.md"]
 fn seeking_keeps_the_timeline_after_a_keyframe() {
     let Some(path) = fixture("ts-h264-aac.ts") else {
         return;

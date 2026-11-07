@@ -78,6 +78,7 @@ fn compare(path: &Path) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn samples_match_the_oracle() {
     for path in samples() {
         compare(&path);
@@ -88,6 +89,7 @@ fn samples_match_the_oracle() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn seek_lands_on_the_requested_audio() {
     let path = samples()
         .into_iter()
@@ -101,6 +103,7 @@ fn seek_lands_on_the_requested_audio() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn truncated_stream_opens_and_keeps_complete_packets() {
     let path = samples()
         .into_iter()
@@ -116,6 +119,7 @@ fn truncated_stream_opens_and_keeps_complete_packets() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn damaged_page_is_skipped() {
     let path = samples()
         .into_iter()

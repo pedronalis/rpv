@@ -14,8 +14,16 @@
 //! `#[forbid(unsafe_code)]`, no external dependencies.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::excessive_precision, clippy::needless_range_loop, clippy::too_many_arguments)]
-#![allow(clippy::manual_memcpy, clippy::assign_op_pattern, clippy::unnecessary_cast)]
+#![allow(
+    clippy::excessive_precision,
+    clippy::needless_range_loop,
+    clippy::too_many_arguments
+)]
+#![allow(
+    clippy::manual_memcpy,
+    clippy::assign_op_pattern,
+    clippy::unnecessary_cast
+)]
 #![allow(clippy::field_reassign_with_default)]
 
 use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
@@ -267,9 +275,8 @@ impl Decoder {
                             // `frames * samples_per_frame`. The start delay is skipped and the
                             // end padding is cut, exactly like the FFmpeg MP3 demuxer.
                             let total = xing.frames * header.samples_per_frame as u64;
-                            self.limit = Some(
-                                total.saturating_sub(xing.padding.saturating_add(xing.delay)),
-                            );
+                            self.limit =
+                                Some(total.saturating_sub(xing.padding.saturating_add(xing.delay)));
                         }
                     }
                     self.gapless = Some(Gapless {
@@ -314,7 +321,12 @@ impl Decoder {
                 });
                 self.emitted += emit as u64;
             }
-            self.next_pts = Some(advance_pts(frame_pts, decoded as usize, self.sample_rate, self.time_base));
+            self.next_pts = Some(advance_pts(
+                frame_pts,
+                decoded as usize,
+                self.sample_rate,
+                self.time_base,
+            ));
         }
         Ok(())
     }
@@ -606,7 +618,8 @@ fn advance_pts(pts: i64, samples: usize, sample_rate: u32, time_base: Rational) 
     if sample_rate == 0 {
         return pts;
     }
-    let ticks = samples as i128 * time_base.den as i128 / (sample_rate as i128 * time_base.num as i128);
+    let ticks =
+        samples as i128 * time_base.den as i128 / (sample_rate as i128 * time_base.num as i128);
     pts + ticks as i64
 }
 
@@ -796,8 +809,8 @@ mod tests {
     /// Xing frame itself is dropped, so the timeline is `frames * samples_per_frame`.
     #[test]
     fn lame_tag_trims_delay_and_padding() {
-        let data = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3"))
-            .expect("fixture");
+        let data =
+            fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3")).expect("fixture");
         let mut frames = Vec::new();
         let mut offset = 0;
         while offset + 4 <= data.len() {
@@ -846,8 +859,8 @@ mod tests {
     /// final frame must still be decoded (FFmpeg decodes the 23-byte tail packet of `compl`).
     #[test]
     fn resynchronizes_and_decodes_partial_final_frame() {
-        let data = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3"))
-            .expect("fixture");
+        let data =
+            fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sine.mp3")).expect("fixture");
         let mut frames = Vec::new();
         let mut offset = 0;
         while offset + 4 <= data.len() {

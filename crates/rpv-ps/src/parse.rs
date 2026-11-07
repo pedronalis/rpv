@@ -479,9 +479,7 @@ fn frame_duration(kind: Kind, b: &[u8]) -> Option<i64> {
     let (samples, rate) = match kind {
         Kind::Ac3 => {
             let fscod = (b.get(4)? >> 6) & 3;
-            let rate = [48_000i64, 44_100, 32_000]
-                .get(fscod as usize)
-                .copied()?;
+            let rate = [48_000i64, 44_100, 32_000].get(fscod as usize).copied()?;
             (1536, rate)
         }
         Kind::Eac3 => {

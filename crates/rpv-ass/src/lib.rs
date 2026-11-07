@@ -10,6 +10,7 @@
 //! `\move`, `\fad` and `\fade`, and centiseconds for karaoke tags.
 #![forbid(unsafe_code)]
 
+mod packet;
 mod parse;
 mod tags;
 mod uuencode;
@@ -17,6 +18,7 @@ mod uuencode;
 use rpv_core::{Error, Result};
 use std::path::Path;
 
+pub use packet::{PacketEvent, parse_packet};
 pub use tags::{
     Alignment, AlphaTarget, Axis, ClipShape, Color, ColorTarget, Fade, FontSizeChange, KaraokeKind,
     LineBreak, RotationAxis, Span, Tag, Transform, parse_text,

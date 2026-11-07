@@ -126,6 +126,16 @@ impl Renderer {
         }
     }
 
+    /// Appends one timed dialogue received from the demuxer; duplicate ReadOrder is ignored.
+    pub fn push_event(&mut self, event: &rpv_ass::PacketEvent) -> bool {
+        self.engine.push_event(event)
+    }
+
+    /// Discards dialogue state after seek while retaining the track's fonts.
+    pub fn clear_events(&mut self) {
+        self.engine.clear_events();
+    }
+
     /// Sets the output bitmap area and the video area used to scale the script.
     pub fn set_frame_size(&mut self, frame_w: u32, frame_h: u32, video_w: u32, video_h: u32) {
         self.engine

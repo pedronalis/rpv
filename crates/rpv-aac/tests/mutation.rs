@@ -23,8 +23,8 @@ impl Rng {
     }
 }
 
-fn workspace() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data")
 }
 
 fn adts_stream() -> StreamInfo {
@@ -113,7 +113,7 @@ fn run(seconds: u64) {
     let seed = 0x5250_5641_4143_3031u64;
     let mut rng = Rng(seed);
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let (extradata, blocks) = mp4_frames(&workspace().join("target/fate/aac/al04_44.mp4"));
+    let (extradata, blocks) = mp4_frames(&fixtures().join("mono.m4a"));
     let raw_stream = StreamInfo {
         index: 0,
         kind: StreamKind::Audio,
@@ -129,8 +129,7 @@ fn run(seconds: u64) {
         sample_rate: 44100,
         channels: 1,
     };
-    let adts_data = std::fs::read(workspace().join("target/fate/aac/ct_faac-adts.aac"))
-        .expect("adts fixture");
+    let adts_data = std::fs::read(fixtures().join("mono.aac")).expect("adts fixture");
     let mut raw = Decoder::new(&raw_stream).expect("raw decoder");
     let mut adts = Decoder::new(&adts_stream()).expect("adts decoder");
     let mut iterations = 0u64;

@@ -93,6 +93,7 @@ struct App {
     paused: bool,
     preroll: bool,
     preroll_start_id: u64,
+    selection_clock: rpv::selection::SelectionClock,
     text_renderer: rpv::overlay::OverlayThread,
     overlay: Option<std::sync::Arc<[u32]>>,
     overlay_key: String,
@@ -125,6 +126,7 @@ impl App {
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
+        self.selection_clock.reset();
         if let Some(p) = &mut self.playback {
             let time = (p.audio.clock() + delta).max(0.0);
             if let Err(e) = p.seek(time) {
@@ -180,7 +182,11 @@ impl App {
                     self.opts.text_font.as_deref(),
                 );
                 self.overlay_key.clear();
+                if let Err(e) = p.start_buffering() {
+                    return self.fail(el, e);
+                }
                 self.playback = Some(p);
+                self.selection_clock.reset();
                 self.opts.file = Some(next);
                 self.paused = false;
                 self.preroll = true;
@@ -208,8 +214,27 @@ impl App {
                 } else {
                     target.saturating_sub(rpv_bridge::monotonic_ns()) as f64 / 1e9
                 };
-            if let Err(e) = media.advance(
+            let selection_position = if self.paused || self.preroll {
+                self.selection_clock.reset();
                 position
+            } else {
+                let before = self.selection_clock.reanchors();
+                let phase = self.selection_clock.at(
+                    gpu.present_id + 1,
+                    (position * 1e9) as i64,
+                    gpu.refresh_period_ns(),
+                );
+                if self.opts.log_timing.is_some() && self.selection_clock.reanchors() != before {
+                    eprintln!(
+                        "rpv: selection_reanchor seq={} count={}",
+                        gpu.present_id + 1,
+                        self.selection_clock.reanchors(),
+                    );
+                }
+                phase as f64 / 1e9
+            };
+            if let Err(e) = media.advance(
+                selection_position
                     + if self.paused || self.preroll {
                         0.0
                     } else {
@@ -319,7 +344,7 @@ impl App {
             return self.fail(el, e);
         }
         let took = t0.elapsed();
-        if took > Duration::from_millis(50) {
+        if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
             eprintln!(
                 "rpv: quadro {} levou {:.1} ms (media {:.1}, presentation {:.1}, other {:.1})",
@@ -451,6 +476,9 @@ impl ApplicationHandler for App {
                         Err(e) => eprintln!("rpv: posição anterior indisponível: {e}"),
                         _ => (),
                     }
+                    if let Err(e) = media.start_buffering() {
+                        return self.fail(el, e);
+                    }
                     // Start the media clock only after presentation has actually begun.
                 }
             }
@@ -472,7 +500,7 @@ impl ApplicationHandler for App {
                 if let Some(Err(e)) = self
                     .gpu
                     .as_mut()
-                    .map(|g| g.recreate(size.width, size.height))
+                    .map(|g| g.resize(size.width, size.height, self.opts.log_timing.is_some()))
                 {
                     self.fail(el, e);
                 }
@@ -481,6 +509,7 @@ impl ApplicationHandler for App {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) | Key::Character("q") => el.exit(),
                     Key::Named(NamedKey::Space) | Key::Character("p") => {
+                        self.selection_clock.reset();
                         self.paused = !self.paused;
                         if let Some(media) = &mut self.playback {
                             media.audio.pause(self.paused);
@@ -492,6 +521,7 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::ArrowDown) => self.seek_by(el, -60.0),
                     Key::Named(NamedKey::ArrowUp) => self.seek_by(el, 60.0),
                     Key::Character("#") => {
+                        self.selection_clock.reset();
                         if let Some(p) = &mut self.playback
                             && let Err(e) = p.cycle_audio()
                         {
@@ -599,6 +629,7 @@ fn main() -> ExitCode {
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
+        selection_clock: Default::default(),
         playback,
         opts,
         window: None,
@@ -618,6 +649,12 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|el| el.run_app(&mut app).map_err(|e| e.to_string()));
     app.save_position();
+    if app.opts.log_timing.is_some() {
+        eprintln!(
+            "rpv: selection_reanchors={}",
+            app.selection_clock.reanchors()
+        );
+    }
     if let Some(gpu) = &app.gpu {
         eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
     }

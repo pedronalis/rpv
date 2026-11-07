@@ -101,7 +101,7 @@ fn mutated_scripts_render_within_memory_and_time_limits() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/sample.ass");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.ass");
     let sample = fs::read_to_string(base).unwrap_or_default();
     let mut rng = Rng(SEED);
     let started = Instant::now();

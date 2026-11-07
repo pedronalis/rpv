@@ -8,6 +8,7 @@ pub(super) struct Buffer {
     pub(super) size: u64,
 }
 pub(super) struct VideoGpu {
+    composition: Option<Composition>,
     upload: Option<PlanarGpu>,
     retained: Option<rpv_vkvideo::GpuFrame>,
     output: Buffer,
@@ -30,7 +31,101 @@ struct PlanarGpu {
     heights: [u32; 3],
     depth: u32,
 }
+
+struct Composition {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    visible: Option<bool>,
+}
+
+fn needs_composition(new_frame: bool, dirty: bool, visible: bool, cached: Option<bool>) -> bool {
+    new_frame || dirty || cached != Some(visible)
+}
+
 impl Gpu {
+    fn create_composition(&self) -> Res<Composition> {
+        let extent = self.sc.extent;
+        let format = self.sc.format;
+        unsafe {
+            let image = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = self.device.get_image_memory_requirements(image);
+            let memory = match (|| -> Res<vk::DeviceMemory> {
+                Ok(self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(self.memory_type(
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )?),
+                    None,
+                )?)
+            })() {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
+            let view = (|| -> Res<vk::ImageView> {
+                self.device.bind_image_memory(image, memory, 0)?;
+                Ok(self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(COLOR_RANGE),
+                    None,
+                )?)
+            })();
+            let view = match view {
+                Ok(view) => view,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(e);
+                }
+            };
+            Ok(Composition {
+                image,
+                memory,
+                view,
+                extent,
+                format,
+                visible: None,
+            })
+        }
+    }
+
+    fn destroy_composition(&self, c: Composition) {
+        unsafe {
+            self.device.destroy_image_view(c.view, None);
+            self.device.destroy_image(c.image, None);
+            self.device.free_memory(c.memory, None);
+        }
+    }
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Res<u32> {
         let props = unsafe {
             self.instance
@@ -46,6 +141,19 @@ impl Gpu {
             .ok_or_else(|| "no compatible Vulkan memory".into())
     }
     pub(super) fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Res<Buffer> {
+        self.buffer_in(
+            size,
+            usage,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+    }
+
+    fn buffer_in(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Res<Buffer> {
         unsafe {
             let handle = self.device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -58,11 +166,7 @@ impl Gpu {
             let memory = self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(self.memory_type(
-                        req.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )?),
+                    .memory_type_index(self.memory_type(req.memory_type_bits, flags)?),
                 None,
             )?;
             self.device.bind_buffer_memory(handle, memory, 0)?;
@@ -76,9 +180,10 @@ impl Gpu {
     fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
         unsafe {
             let size = width as u64 * height as u64 * 4;
-            let output = self.buffer(
+            let output = self.buffer_in(
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
             let image = self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -191,6 +296,7 @@ impl Gpu {
                 &[],
             );
             Ok(VideoGpu {
+                composition: None,
                 upload: None,
                 retained: None,
                 output,
@@ -297,6 +403,32 @@ impl Gpu {
             self.video = Some(self.create_video(width, height)?);
         }
         let upload = self.video_pts != Some(pts);
+        if self
+            .video
+            .as_ref()
+            .unwrap()
+            .composition
+            .as_ref()
+            .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
+        {
+            if let Some(old) = self.video.as_mut().unwrap().composition.take() {
+                self.destroy_composition(old);
+            }
+            let composition = self.create_composition()?;
+            self.video.as_mut().unwrap().composition = Some(composition);
+        }
+        let compose = needs_composition(
+            upload,
+            self.overlay_dirty,
+            overlay.is_some(),
+            self.video
+                .as_ref()
+                .unwrap()
+                .composition
+                .as_ref()
+                .unwrap()
+                .visible,
+        );
         let cpu = if upload {
             match frame {
                 Frame::Cpu(f) => Some(Upload::new(f)?),
@@ -406,11 +538,15 @@ impl Gpu {
             }
         }
         self.upload_osd(overlay)?;
+        self.overlay_dirty = false;
         let v = self.video.as_ref().unwrap();
         let f = self.frame;
         unsafe {
             self.device
                 .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.collect(&self.device, f)?;
         }
         let (index, _) = unsafe {
             self.swapchain_fn.acquire_next_image(
@@ -432,6 +568,9 @@ impl Gpu {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if let Some(profile) = &mut self.profile {
+                profile.begin(&self.device, cb, f, self.present_id + 1, upload);
+            }
             if let Some(u) = &cpu {
                 let p = v.upload.as_ref().unwrap();
                 for i in 0..3 {
@@ -486,6 +625,9 @@ impl Gpu {
                     );
                 }
             }
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 1);
+            }
             if upload {
                 self.device
                     .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
@@ -507,63 +649,155 @@ impl Gpu {
                 self.device
                     .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
             }
-            let memory = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::HOST_READ)];
-            self.device
-                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
-            barrier(
-                &self.device,
-                cb,
-                v.image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-            );
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 2);
+            }
             let layers = vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let copy = [vk::BufferImageCopy::default()
-                .image_subresource(layers)
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                })];
-            self.device.cmd_copy_buffer_to_image(
-                cb,
-                v.output.handle,
-                v.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &copy,
-            );
-            barrier(
-                &self.device,
-                cb,
-                v.image,
-                (
+            if upload {
+                let memory = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::HOST_READ,
+                    )];
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&memory),
+                );
+                barrier(
+                    &self.device,
+                    cb,
+                    v.image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                );
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(layers)
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })];
+                self.device.cmd_copy_buffer_to_image(
+                    cb,
+                    v.output.handle,
+                    v.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-                (
+                    &copy,
+                );
+                barrier(
+                    &self.device,
+                    cb,
+                    v.image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                    ),
+                );
+            }
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 3);
+            }
+            let cached = v.composition.as_ref().unwrap();
+            if compose {
+                barrier(
+                    &self.device,
+                    cb,
+                    cached.image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                );
+                self.device.cmd_clear_color_image(
+                    cb,
+                    cached.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    &[COLOR_RANGE],
+                );
+                let memory = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&memory),
+                );
+                let scale = (e.width as f64 / width as f64).min(e.height as f64 / height as f64);
+                let w = (width as f64 * scale).round() as i32;
+                let h = (height as f64 * scale).round() as i32;
+                let x = (e.width as i32 - w) / 2;
+                let y = (e.height as i32 - h) / 2;
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: width as i32,
+                            y: height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D { x, y, z: 0 },
+                        vk::Offset3D {
+                            x: x + w,
+                            y: y + h,
+                            z: 1,
+                        },
+                    ])];
+                self.device.cmd_blit_image(
+                    cb,
+                    v.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                ),
-            );
+                    cached.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &blit,
+                    vk::Filter::LINEAR,
+                );
+            }
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 4);
+            }
+            if compose {
+                self.draw_osd(cb, cached.image, cached.view, overlay.is_some())?;
+            }
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 5);
+            }
             barrier(
                 &self.device,
                 cb,
@@ -579,56 +813,40 @@ impl Gpu {
                     vk::AccessFlags2::TRANSFER_WRITE,
                 ),
             );
-            self.device.cmd_clear_color_image(
-                cb,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-                &[COLOR_RANGE],
-            );
-            let memory = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-            self.device
-                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
-            let scale = (e.width as f64 / width as f64).min(e.height as f64 / height as f64);
-            let w = (width as f64 * scale).round() as i32;
-            let h = (height as f64 * scale).round() as i32;
-            let x = (e.width as i32 - w) / 2;
-            let y = (e.height as i32 - h) / 2;
-            let blit = [vk::ImageBlit::default()
+            let copy = [vk::ImageCopy::default()
                 .src_subresource(layers)
-                .src_offsets([
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: width as i32,
-                        y: height as i32,
-                        z: 1,
-                    },
-                ])
                 .dst_subresource(layers)
-                .dst_offsets([
-                    vk::Offset3D { x, y, z: 0 },
-                    vk::Offset3D {
-                        x: x + w,
-                        y: y + h,
-                        z: 1,
-                    },
-                ])];
-            self.device.cmd_blit_image(
+                .extent(vk::Extent3D {
+                    width: e.width,
+                    height: e.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image(
                 cb,
-                v.image,
+                cached.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &blit,
-                vk::Filter::LINEAR,
+                &copy,
             );
-            self.draw_osd(cb, index, overlay.is_some())?;
+            barrier(
+                &self.device,
+                cb,
+                image,
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                (
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
+            if let Some(profile) = &self.profile {
+                profile.mark(&self.device, cb, f, 6);
+            }
             self.device.end_command_buffer(cb)?;
             let mut waits = vec![
                 vk::SemaphoreSubmitInfo::default()
@@ -660,6 +878,13 @@ impl Gpu {
                 self.fences[f],
             )?;
         }
+        self.video
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap()
+            .visible = Some(overlay.is_some());
         self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
@@ -668,17 +893,70 @@ impl Gpu {
         let v = self.video.as_ref().ok_or("no video frame")?;
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
-            let mapped = self.device.map_memory(
-                v.output.memory,
-                0,
-                v.output.size,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let result = std::fs::write(
-                path,
-                std::slice::from_raw_parts(mapped.cast::<u8>(), v.output.size as usize),
-            );
-            self.device.unmap_memory(v.output.memory);
+            // Readback exists only for --dump-frame; normal rendering never crosses host RGB memory.
+            let readback = self.buffer(v.output.size, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let cb = self.cmds[0];
+            let mut submitted = false;
+            let result = (|| -> Res<()> {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.device.cmd_copy_buffer(
+                    cb,
+                    v.output.handle,
+                    readback.handle,
+                    &[vk::BufferCopy::default().size(v.output.size)],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+                self.device.end_command_buffer(cb)?;
+                self.device.reset_fences(&[self.fences[0]])?;
+                {
+                    let _lock = self
+                        .decode_context
+                        .as_ref()
+                        .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                    self.device.queue_submit2(
+                        self.queue,
+                        &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                            vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                        ])],
+                        self.fences[0],
+                    )?;
+                }
+                submitted = true;
+                self.device
+                    .wait_for_fences(&[self.fences[0]], true, u64::MAX)?;
+                submitted = false;
+                let mapped = self.device.map_memory(
+                    readback.memory,
+                    0,
+                    readback.size,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                let result = std::fs::write(
+                    path,
+                    std::slice::from_raw_parts(mapped.cast::<u8>(), readback.size as usize),
+                );
+                self.device.unmap_memory(readback.memory);
+                result?;
+                Ok(())
+            })();
+            if !submitted {
+                self.device.destroy_buffer(readback.handle, None);
+                self.device.free_memory(readback.memory, None);
+            }
             result?;
         }
         Ok(())
@@ -686,6 +964,9 @@ impl Gpu {
     pub(super) fn destroy_video(&mut self) {
         self.video_pts = None;
         if let Some(v) = self.video.take() {
+            if let Some(c) = v.composition {
+                self.destroy_composition(c);
+            }
             unsafe {
                 self.device.destroy_pipeline(v.pipeline, None);
                 self.device.destroy_pipeline_layout(v.layout, None);
@@ -701,5 +982,25 @@ impl Gpu {
                 self.device.free_memory(v.output.memory, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_composition;
+
+    #[test]
+    fn repeated_frame_and_unchanged_overlay_reuse_composition() {
+        assert!(!needs_composition(false, false, false, Some(false)));
+        assert!(!needs_composition(false, false, true, Some(true)));
+    }
+
+    #[test]
+    fn frame_overlay_visibility_and_cache_invalidation_rebuild_composition() {
+        assert!(needs_composition(true, false, false, Some(false)));
+        assert!(needs_composition(false, true, true, Some(true)));
+        assert!(needs_composition(false, false, false, Some(true)));
+        assert!(needs_composition(false, false, true, Some(false)));
+        assert!(needs_composition(false, false, false, None));
     }
 }

@@ -29,7 +29,7 @@ const EPISODES: &[&str] = &[
     "/media/SSD/Animes/[Erai-raws] Ashita no Joe - 01 ~ 79 [1080p CR WEB-DL AVC EAC3][MultiSub]/[Erai-raws] Ashita no Joe - 44 [1080p CR WEB-DL AVC EAC3][MultiSub][74781C02].mkv",
 ];
 
-const SAMPLE: &str = "../../test-data/sample.ass";
+const SAMPLE: &str = "tests/fixtures/sample.ass";
 const FRAME_WIDTH: u32 = 1280;
 const FRAME_HEIGHT: u32 = 720;
 
@@ -116,6 +116,7 @@ fn sample_ass_ink_boxes_match_libass() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_anime_ink_boxes_match_libass() {
     let episodes: Vec<&str> = EPISODES
         .iter()

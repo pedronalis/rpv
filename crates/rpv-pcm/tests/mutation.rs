@@ -41,7 +41,7 @@ struct Corpus {
     packets: Vec<Vec<u8>>,
 }
 
-fn corpus() -> Vec<Corpus> {
+fn corpus(include_external: bool) -> Vec<Corpus> {
     let mut out = Vec::new();
     let formats = [
         ("pcm_u8", 1),
@@ -103,6 +103,9 @@ fn corpus() -> Vec<Corpus> {
                 packets,
             });
         }
+    }
+    if !include_external {
+        return out;
     }
     let raw = workspace().join("target/pcm-corpus");
     if let Ok(entries) = std::fs::read_dir(raw) {
@@ -192,8 +195,8 @@ fn mutate(state: &mut u64, data: &mut Vec<u8>) {
     }
 }
 
-fn campaign(seconds: u64) {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) {
+    let corpus = corpus(include_external);
     assert!(!corpus.is_empty());
     let mut state = SEED;
     let start = Instant::now();
@@ -256,7 +259,7 @@ fn campaign(seconds: u64) {
 
 #[test]
 fn smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
@@ -266,5 +269,5 @@ fn mutation_campaign() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(600);
-    campaign(seconds);
+    campaign(seconds, true);
 }

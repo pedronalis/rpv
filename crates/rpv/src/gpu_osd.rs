@@ -169,8 +169,13 @@ impl Gpu {
         self.overlay_dirty = false;
         Ok(())
     }
-    pub(super) fn draw_osd(&self, cb: vk::CommandBuffer, index: u32, visible: bool) -> Res<()> {
-        let image = self.sc.images[index as usize];
+    pub(super) fn draw_osd(
+        &self,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        view: vk::ImageView,
+        visible: bool,
+    ) -> Res<()> {
         let e = self.sc.extent;
         unsafe {
             if let Some(osd) = self.osd.as_ref().filter(|_| visible) {
@@ -191,7 +196,7 @@ impl Gpu {
                     ),
                 );
                 let att = [vk::RenderingAttachmentInfo::default()
-                    .image_view(self.sc.views[index as usize])
+                    .image_view(view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE)];
@@ -260,9 +265,9 @@ impl Gpu {
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
                     (
-                        vk::ImageLayout::PRESENT_SRC_KHR,
-                        vk::PipelineStageFlags2::NONE,
-                        vk::AccessFlags2::NONE,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
                     ),
                 );
             } else {
@@ -276,9 +281,9 @@ impl Gpu {
                         vk::AccessFlags2::TRANSFER_WRITE,
                     ),
                     (
-                        vk::ImageLayout::PRESENT_SRC_KHR,
-                        vk::PipelineStageFlags2::NONE,
-                        vk::AccessFlags2::NONE,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
                     ),
                 );
             }

@@ -283,8 +283,6 @@ fn ensure_corpus() -> PathBuf {
 fn containers_match_ffmpeg() {
     let corpus = ensure_corpus();
     let candidates = [
-        workspace().join("test-data/pcm16be.mka"),
-        workspace().join("test-data/pcm24.mka"),
         corpus.join("twos.mov"),
         corpus.join("sowt.mov"),
         corpus.join("in24.mov"),

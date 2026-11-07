@@ -6,6 +6,9 @@ use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
 #[path = "playback_video.rs"]
 mod video;
 use video::Video;
+#[path = "playback_buffered.rs"]
+mod buffered;
+pub use buffered::Playback;
 
 pub enum Frame {
     Cpu(VideoFrame),
@@ -35,7 +38,7 @@ impl Frame {
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
-pub struct Playback {
+pub(super) struct Decoder {
     pub demux: Box<dyn Demuxer>,
     video: Video,
     pub video_index: u32,
@@ -51,13 +54,14 @@ pub struct Playback {
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
+    cues_version: u64,
     sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<BridgeAudioDecoder>,
     pub audio_index: Option<u32>,
     pub audio_time_base: Rational,
 }
-impl Playback {
+impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
         let demux: Box<dyn Demuxer> = match path
             .extension()
@@ -99,6 +103,7 @@ impl Playback {
         Ok(Self {
             discard_audio_before: None,
             subtitle_cues: vec![],
+            cues_version: 0,
             sidecar,
             subtitle_index,
             subtitles_visible: true,
@@ -136,21 +141,32 @@ impl Playback {
         Ok(())
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
+        self.pump(time, true, 16)
+    }
+    fn fill_one(&mut self) -> Result<()> {
+        self.pump(self.audio.clock(), false, 1)
+    }
+    fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
         loop {
+            let count = self.subtitle_cues.len();
             self.subtitle_cues.retain(|c| c.end > time - 120.0);
-            while self
-                .pending
-                .front()
-                .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
+            if self.subtitle_cues.len() != count {
+                self.cues_version = self.cues_version.wrapping_add(1);
+            }
+            while present
+                && self.pending.front().is_some_and(|f| {
+                    self.current.is_none() || seconds(f.pts(), self.time_base) <= time
+                })
             {
                 self.current = self.pending.pop_front();
             }
             if self.eof
-                || self.pending.len() >= 16
-                || self
-                    .pending
-                    .back()
-                    .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
+                || self.pending.len() >= limit
+                || present
+                    && self
+                        .pending
+                        .back()
+                        .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
             {
                 return Ok(());
             }
@@ -204,6 +220,7 @@ impl Playback {
                         if end > start {
                             self.subtitle_cues
                                 .push(crate::subtitle::Cue { start, end, text });
+                            self.cues_version = self.cues_version.wrapping_add(1);
                         }
                     }
                 }
@@ -276,7 +293,7 @@ impl Playback {
     }
 }
 
-impl Playback {
+impl Decoder {
     pub fn seek(&mut self, time: f64) -> Result<()> {
         let time = time
             .max(0.0)
@@ -287,7 +304,10 @@ impl Playback {
         if let Some(a) = &mut self.audio_decoder {
             a.flush();
         }
-        self.subtitle_cues.clear();
+        if !self.subtitle_cues.is_empty() {
+            self.subtitle_cues.clear();
+            self.cues_version = self.cues_version.wrapping_add(1);
+        }
         self.pending.clear();
         self.current = None;
         self.eof = false;
@@ -300,7 +320,7 @@ impl Playback {
     }
 }
 
-impl Playback {
+impl Decoder {
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
         let info = self
             .demux
@@ -345,22 +365,6 @@ impl Playback {
             .map_or(0, |i| (i + 1) % indices.len());
         self.subtitle_index = indices[next];
         self.seek(self.audio.clock())
-    }
-}
-
-impl Playback {
-    pub fn subtitle(&self, time: f64) -> String {
-        if !self.subtitles_visible {
-            return String::new();
-        }
-        crate::subtitle::active(
-            if self.sidecar.is_empty() {
-                &self.subtitle_cues
-            } else {
-                &self.sidecar
-            },
-            time,
-        )
     }
 }
 
@@ -411,7 +415,7 @@ mod resume_eof_tests {
     }
     #[test]
     fn drained_file_without_container_duration_has_a_finite_end() {
-        let mut p = Playback::open(&fixture("no-duration.mkv")).unwrap();
+        let mut p = Decoder::open(&fixture("no-duration.mkv")).unwrap();
         assert!(p.demux.duration().is_none());
         p.advance(10.0).unwrap();
         assert!(p.eof);
@@ -420,14 +424,14 @@ mod resume_eof_tests {
 
     #[test]
     fn unknown_duration_includes_audio_that_outlasts_video() {
-        let mut p = Playback::open(&fixture("audio-tail.mkv")).unwrap();
+        let mut p = Decoder::open(&fixture("audio-tail.mkv")).unwrap();
         p.advance(10.0).unwrap();
         assert!(p.eof);
         assert!((3.0..3.1).contains(&p.duration().unwrap().as_secs_f64()));
     }
     #[test]
     fn restoring_a_file_restores_track_indices_and_position() {
-        let mut p = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
+        let mut p = Decoder::open(&fixture("matrix-h264-aac.mkv")).unwrap();
         p.restore(&crate::controls::Position {
             path: fixture("matrix-h264-aac.mkv"),
             seconds: 0.5,
@@ -466,7 +470,7 @@ mod mp4_corruption_tests {
             std::process::id()
         ));
         std::fs::write(&path, bytes).unwrap();
-        let mut p = Playback::open(&path).unwrap();
+        let mut p = Decoder::open(&path).unwrap();
         let result = p.advance(10.0);
         std::fs::remove_file(path).unwrap();
         result.expect("one corrupt packet must not terminate playback");

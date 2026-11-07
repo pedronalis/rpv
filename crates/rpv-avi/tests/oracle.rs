@@ -131,6 +131,7 @@ fn assert_packet(name: &str, count: usize, a: &Packet, b: &Packet) {
 }
 
 #[test]
+#[ignore = "generated external corpus; see docs/testing-external-corpora.md"]
 fn packets_match_the_bridge() {
     let corpus = corpus();
     if corpus.is_empty() {
@@ -143,6 +144,7 @@ fn packets_match_the_bridge() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn packed_divx_frames_split_like_the_ffmpeg_filter() {
     let path = root().join("target/fate/avi/mpeg4/packed_bframes.avi");
     if !path.exists() {

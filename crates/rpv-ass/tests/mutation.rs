@@ -120,6 +120,9 @@ fn extract_real_scripts(dir: &Path) {
 }
 
 fn corpus(include_real: bool) -> Vec<Vec<u8>> {
+    if !include_real {
+        return vec![include_bytes!("fixtures/sample.ass").to_vec(), Vec::new()];
+    }
     let root = workspace();
     if include_real {
         extract_real_scripts(&root.join("target/ass-corpus"));
@@ -144,7 +147,10 @@ fn corpus(include_real: bool) -> Vec<Vec<u8>> {
         }
     }
     paths.sort();
-    let mut corpus: Vec<Vec<u8>> = paths.iter().filter_map(|path| fs::read(path).ok()).collect();
+    let mut corpus: Vec<Vec<u8>> = paths
+        .iter()
+        .filter_map(|path| fs::read(path).ok())
+        .collect();
     // The empty input is mandatory and always present.
     corpus.push(Vec::new());
     assert!(!corpus.is_empty());

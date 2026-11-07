@@ -8,9 +8,7 @@
 //! the intensity/coupling path, at -46 dBFS.
 
 use rpv_aac::Decoder;
-use rpv_core::{
-    AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind,
-};
+use rpv_core::{AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
 use rpv_mp4::Mp4Demuxer;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,6 +118,7 @@ fn check(name: &str, peak: f32) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn ffmpeg_mono_and_stereo() {
     check("al04_44.mp4", 2e-6);
     check("al04sf_48.mp4", 2e-6);
@@ -129,6 +128,7 @@ fn ffmpeg_mono_and_stereo() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn ffmpeg_multichannel() {
     check("al06_44.mp4", 2e-6);
     check("al15_44.mp4", 2e-6);
@@ -138,6 +138,7 @@ fn ffmpeg_multichannel() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn he_aac_is_rejected() {
     for name in [
         "al_sbr_cm_48_2.mp4",
@@ -179,6 +180,7 @@ fn adts_stream() -> StreamInfo {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn adts_matches_ffmpeg() {
     let path = fate("ct_faac-adts.aac");
     let data = std::fs::read(&path).unwrap();
@@ -201,9 +203,14 @@ fn adts_matches_ffmpeg() {
     let expected = reference(&path).unwrap();
     let channels = decoder.channels();
     let diff = compare(&samples, &expected, channels);
-    eprintln!("first bytes {:02x?} decoder {} ch {} Hz expected {} ours {}",
-        &packet.data[..16.min(packet.data.len())], channels, decoder.sample_rate(),
-        expected.len(), samples.len());
+    eprintln!(
+        "first bytes {:02x?} decoder {} ch {} Hz expected {} ours {}",
+        &packet.data[..16.min(packet.data.len())],
+        channels,
+        decoder.sample_rate(),
+        expected.len(),
+        samples.len()
+    );
     eprintln!("ours first {:?}", &samples[..8.min(samples.len())]);
     eprintln!("ref  first {:?}", &expected[..8.min(expected.len())]);
     eprintln!(
@@ -221,4 +228,49 @@ fn adts_matches_ffmpeg() {
         // The libfaac priming frame is skipped, so output starts at 1024.
         assert_eq!(value, ((i + 1) * 1024) as i64, "ADTS pts {i}");
     }
+}
+
+#[test]
+fn generated_fixtures_match_ffmpeg() {
+    for name in ["mono.m4a", "stereo.m4a"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data")
+            .join(name);
+        let (ours, channels, _) = decode_file(&path, 0).expect("committed AAC fixture");
+        let expected = reference(&path).expect("FFmpeg reference");
+        assert!(!ours.is_empty());
+        assert_eq!(ours.len(), expected.len(), "{name}: sample count");
+        let diff = compare(&ours, &expected, channels);
+        assert!(diff.max < 2e-6, "{name}: peak {}", diff.max);
+        assert!(diff.rms < 2e-7, "{name}: RMS {}", diff.rms);
+    }
+}
+
+#[test]
+fn adts_noise_before_first_header_preserves_the_timeline() {
+    let mut decoder = Decoder::new(&adts_stream()).unwrap();
+    for data in [Vec::new(), vec![0, 1, 2, 3]] {
+        decoder
+            .send(&Packet {
+                stream: 0,
+                pts: Some(123),
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data,
+            })
+            .unwrap();
+        assert!(decoder.receive().unwrap().is_none());
+    }
+    decoder
+        .send(&Packet {
+            stream: 0,
+            pts: Some(123),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: include_bytes!("data/mono.aac").to_vec(),
+        })
+        .unwrap();
+    assert_eq!(decoder.receive().unwrap().unwrap().pts, 123);
 }

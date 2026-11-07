@@ -28,6 +28,7 @@ fn ensure_matroska(idx: &Path, mkv: &Path) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn fate_vobsub_matches_ffmpeg_idx_and_matroska() {
     let directory = common::workspace().join("target/fate/sub");
     let idx_path = directory.join("vobsub.idx");

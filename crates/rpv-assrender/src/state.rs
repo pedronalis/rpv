@@ -6,7 +6,7 @@
 //! border and karaoke markers can change in the middle of a line.
 
 use rpv_ass::{
-    AlphaTarget, Alignment, Axis, Color, ColorTarget, Fade, FontSizeChange, KaraokeKind,
+    Alignment, AlphaTarget, Axis, Color, ColorTarget, Fade, FontSizeChange, KaraokeKind,
     RotationAxis, Tag,
 };
 use std::sync::Arc;
@@ -156,12 +156,16 @@ pub(crate) fn default_style() -> StyleData {
 
 /// libass `numpad2align`.
 pub(crate) fn numpad2align(value: i32) -> i32 {
-    let value = if value < 0 { value.saturating_neg() } else { value };
+    let value = if value < 0 {
+        value.saturating_neg()
+    } else {
+        value
+    };
     let mut result = ((value - 1).rem_euclid(3)) + 1;
     match value {
-        1..=3 => result |= 0,   // VALIGN_SUB
-        4..=6 => result |= 8,   // VALIGN_CENTER
-        _ => result |= 4,       // VALIGN_TOP
+        1..=3 => result |= 0, // VALIGN_SUB
+        4..=6 => result |= 8, // VALIGN_CENTER
+        _ => result |= 4,     // VALIGN_TOP
     }
     result
 }
@@ -443,9 +447,7 @@ impl RenderState {
             Tag::FontSize(change) => {
                 let value = match change {
                     FontSizeChange::Set(value) => lerp(self.font_size, *value, pwr),
-                    FontSizeChange::Scale(tenths) => {
-                        self.font_size * (1.0 + pwr * tenths / 10.0)
-                    }
+                    FontSizeChange::Scale(tenths) => self.font_size * (1.0 + pwr * tenths / 10.0),
                     FontSizeChange::Style => self.style.font_size,
                 };
                 self.font_size = if value <= 0.0 {
@@ -647,9 +649,7 @@ impl RenderState {
                 self.wrap_style = value.unwrap_or(self.wrap_style);
             }
             Tag::Karaoke { kind, duration_cs } => {
-                self.effect_skip_timing = self
-                    .effect_skip_timing
-                    .wrapping_add(self.effect_timing);
+                self.effect_skip_timing = self.effect_skip_timing.wrapping_add(self.effect_timing);
                 self.effect_timing = (*duration_cs * 10.0).trunc() as i32;
                 self.effect_kind = match kind {
                     KaraokeKind::Instant => EffectKind::Karaoke,
@@ -673,7 +673,12 @@ impl RenderState {
         // A two-time form is not representable in `Fade`; the parser emits `FadeSimple` there.
         let duration = self.event_duration_ms as i32;
         let (t1, t2, t3, t4) = if t1 == -1 && t4 == -1 {
-            (0, t2, (duration as u32).wrapping_sub(t3 as u32) as i32, duration)
+            (
+                0,
+                t2,
+                (duration as u32).wrapping_sub(t3 as u32) as i32,
+                duration,
+            )
         } else {
             (t1, t2, t3, t4)
         };

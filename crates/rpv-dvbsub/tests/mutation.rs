@@ -129,7 +129,13 @@ fn extract_real_packets(dir: &Path) -> bool {
     true
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn corpus(include_external: bool) -> Vec<Vec<u8>> {
+    if !include_external {
+        return synthetic_corpus()
+            .into_iter()
+            .chain(std::iter::once(Vec::new()))
+            .collect();
+    }
     let dir = workspace().join("target/dvbsub-corpus");
     extract_real_packets(&dir);
     let mut paths = Vec::new();
@@ -331,8 +337,8 @@ impl Watchdog {
     }
 }
 
-fn campaign(seconds: u64) {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) {
+    let corpus = corpus(include_external);
     let dump = workspace().join("target/dvbsub-fuzz-last-input.bin");
     let watchdog = Watchdog::start(dump.clone(), PER_INPUT_LIMIT);
     let mut state = SEED;
@@ -366,11 +372,11 @@ fn campaign(seconds: u64) {
 
 #[test]
 fn mutations_smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
 #[ignore = "600-second deterministic DVB subtitle mutation campaign"]
 fn mutation_campaign() {
-    campaign(seconds(600));
+    campaign(seconds(600), true);
 }

@@ -14,6 +14,7 @@ const EPISODES: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_episode_dialogue_counts_match_ffprobe() {
     let episodes: Vec<&str> = EPISODES
         .iter()

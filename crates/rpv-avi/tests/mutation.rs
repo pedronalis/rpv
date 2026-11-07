@@ -53,6 +53,7 @@ fn corpus() -> Vec<Vec<u8>> {
 }
 
 #[test]
+#[ignore = "generated external corpus; see docs/testing-external-corpora.md"]
 fn mutation_smoke() {
     let corpus = corpus();
     if corpus.is_empty() {

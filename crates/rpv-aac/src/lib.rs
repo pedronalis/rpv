@@ -32,7 +32,7 @@ use bits::Bits;
 use decode::{Element, Params, Tables};
 use huffman::Huffman;
 use imdct::{Transform, WindowSet};
-use tables::{NUM_SWB_1024, NUM_SWB_128, NUM_SWB_960, SWB_LONG, SWB_LONG960, SWB_SHORT};
+use tables::{NUM_SWB_128, NUM_SWB_960, NUM_SWB_1024, SWB_LONG, SWB_LONG960, SWB_SHORT};
 
 pub const SAMPLE_RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
@@ -237,7 +237,8 @@ fn parse_pce(bits: &mut Bits, align_ref: usize) -> Result<(LayoutMap, usize)> {
     if bits.bit()? {
         bits.skip(3)?;
     }
-    let needed = 5 * (num_front + num_side + num_back + num_cc) + 4 * (num_lfe + num_assoc + num_cc);
+    let needed =
+        5 * (num_front + num_side + num_back + num_cc) + 4 * (num_lfe + num_assoc + num_cc);
     if bits.bits_left() < needed as isize {
         return Err(Error::Invalid("aac: PCE overread".into()));
     }
@@ -423,7 +424,10 @@ fn sniff_order(map: &[(u8, u8, u8)]) -> Vec<(u8, u8, u8)> {
             }
             let run = &map[start..i];
             let positions = channel_map(pos);
-            let mut nb: usize = run.iter().map(|&(k, _, _)| if k == CPE { 2 } else { 1 }).sum();
+            let mut nb: usize = run
+                .iter()
+                .map(|&(k, _, _)| if k == CPE { 2 } else { 1 })
+                .sum();
             let mut at = 0usize;
             if pos == LFE_POS {
                 let mut j = 0;
@@ -996,7 +1000,10 @@ impl AudioDecoder for Decoder {
                 consumed += self.m;
                 pos += header.frame_length;
             }
-            self.next_pts = base + consumed as i64 * self.time_base.den / self.sample_rate as i64;
+            if consumed > 0 {
+                self.next_pts =
+                    base + consumed as i64 * self.time_base.den / self.sample_rate as i64;
+            }
         } else {
             let samples = self.decode_raw_block(&pkt.data)?;
             self.push_frame(samples, base, 0);
@@ -1054,7 +1061,6 @@ pub(crate) fn swb_tables_960(sampling_index: usize) -> (&'static [u16], usize, u
         tables::TNS_MAX_BANDS_1024[sampling_index] as usize,
     )
 }
-
 
 #[cfg(test)]
 mod asc_tests {

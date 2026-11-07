@@ -10,6 +10,7 @@ fn root() -> PathBuf {
 }
 
 #[test]
+#[ignore = "generated external corpus; see docs/testing-external-corpora.md"]
 fn truncation_and_seek_are_bounded() {
     let path = root().join("test-data/ts-h264-aac.ts");
     let Ok(bytes) = std::fs::read(&path) else {

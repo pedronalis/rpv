@@ -141,6 +141,9 @@ fn extract_real_packets(dir: &Path) -> bool {
 }
 
 fn corpus(include_real: bool) -> Vec<Vec<u8>> {
+    if !include_real {
+        return vec![synthetic_packet(), Vec::new()];
+    }
     let root = workspace();
     if include_real {
         extract_real_packets(&root.join("target/pgs-corpus"));
@@ -152,16 +155,18 @@ fn corpus(include_real: bool) -> Vec<Vec<u8>> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("sup"))
-            {
+            if path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("sup")
+            }) {
                 paths.push(path);
             }
         }
     }
     paths.sort();
-    let mut corpus: Vec<Vec<u8>> = paths.iter().filter_map(|path| fs::read(path).ok()).collect();
+    let mut corpus: Vec<Vec<u8>> = paths
+        .iter()
+        .filter_map(|path| fs::read(path).ok())
+        .collect();
     corpus.push(synthetic_packet());
     // The empty input is mandatory and always present.
     corpus.push(Vec::new());
