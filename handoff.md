@@ -1,3 +1,11 @@
+## Estado ativo — 07/11, pós-tarefa181
+
+- **Main local:** `07c957e` integra a tarefa181 aprovada (`467e781`) e baixa a prioridade do worker ASS paraNI19. Pool global de8 e blur herdam; apresentação/mídia/áudio ficamNI0. API pública/streaming intactos. Sem push/instalação.
+- **Correções da revisão:** clip disjunto horizontal não causa mais pânico; falha ao baixar prioridade desativa as legendas sem prender preroll; pool parcial conserva threads criadas e executa serial se nenhuma for criada. Todos com vermelho→verde, revisão final sem bloqueador. Seccomp do teste fica só na thread/filha do processo de teste.
+- **Provas181:**607testes passaram/zero falhas/138ignorados em82,3s, log `/tmp/quiet-run-e8inpagw.log`; Clippy/fmt/release separados verdes. ASSreal60s:9964apresentações/1436trocas,166,154Hz, desvio3,190ms; zero perdas/cadências/relatórios.12amostras confirmam worker+8poolNI19 e player/mídia/áudioNI0. Validação limpa/zeroXid. Capturas ASS/libass/PGS inspecionadas:99,8203125% quadro dentro12; tinta94,002825%/MAE1,707454. Artefatos `target/phase3-task181/`; fonte07c957e identificada emcandidate.json.
+- **Armadilha do isolado:** lançamento rápido via Bash apresentouNI−4 em todos os threads; amostra preservada eminvalid-priority. Esperar1s antes de renice0/exec elimina a corrida de reclassificação do shell pelo ananicy. Não mudar o daemon nem processos fora do isolado. Binário4f618b8 preservado e manifesto repontado para ele; release novo só emtarget/fase3-build.
+- **Próximo imediato:** integrar a tarefa111 aprovada, fixada em803b19f0b91beed6501ad92b4445036a3edccbae; já buscada, ainda não mesclada. Rodar AAC com RPV_FFMPEG/RPV_FFPROBE explícitos nas FFmpeg8.1.3 e9.0.2, depois workspace/clippy/fmt com a guarda.3.8 e2.11 continuam abertas; supervisor segue armado/WAITING. Os9hashes congelados estão intactos. Nenhum isolado próprio ficou em voo.
+
 ## Estado ativo — 07/11, 15h24
 
 - **Main local:** `c7d0240` integra a tarefa 18 aprovada; `e0d502c` torna os corpus ASF/FLV opt-in; `64bcb7c` entrega a integração 3.7; `4f618b8` integra a tarefa 19 aprovada, fixada em `0a3b5d5`. Sem push ou instalação. Este checkpoint final só atualiza a documentação.
