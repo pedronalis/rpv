@@ -88,6 +88,14 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+/// Container-side audio trimming: samples to drop at the head, and the exclusive sample index
+/// where output should stop when the container states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioTrim {
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 pub enum SeekMode {
     Keyframe,
@@ -100,6 +108,14 @@ pub trait Demuxer: Send {
     fn duration(&self) -> Option<std::time::Duration>;
     fn read_packet(&mut self) -> Result<Option<Packet>>;
     fn seek(&mut self, to: std::time::Duration, mode: SeekMode) -> Result<()>;
+    /// Priming trim declared by the container for an audio stream (edit list, `iTunSMPB`).
+    fn audio_trim(&self, _stream: u32) -> Option<AudioTrim> {
+        None
+    }
+    /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
+    fn packet_discard_padding(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

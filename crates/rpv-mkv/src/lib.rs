@@ -47,6 +47,7 @@ struct Track {
     info: StreamInfo,
     default_ns: u64,
     delay_ns: u64,
+    seek_pre_roll_ns: u64,
     /// Rate the codec frames are counted in (SamplingFrequency; SBR doubles only the output rate).
     core_rate: u32,
     reorder: usize,
@@ -146,6 +147,24 @@ impl MkvDemuxer {
     /// exact sample the encoder intended; the value is not part of the shared `Packet`.
     pub fn discard_padding_ns(&self) -> Option<u64> {
         self.last_discard_ns
+    }
+    /// `CodecDelay` of a track, in nanoseconds. Matroska already applies it to packet
+    /// timestamps, so this accessor is for diagnostics and container parity.
+    pub fn codec_delay_ns(&self, stream: u32) -> Option<u64> {
+        self.tracks
+            .iter()
+            .find(|track| track.info.index == stream)
+            .map(|track| track.delay_ns)
+            .filter(|delay| *delay > 0)
+    }
+    /// `SeekPreRoll` of a track, in nanoseconds. It tells the player how far before a seek
+    /// target it must start feeding a codec with inter-frame dependencies.
+    pub fn seek_pre_roll_ns(&self, stream: u32) -> Option<u64> {
+        self.tracks
+            .iter()
+            .find(|track| track.info.index == stream)
+            .map(|track| track.seek_pre_roll_ns)
+            .filter(|roll| *roll > 0)
     }
     fn parse(mut input: Input) -> Result<Self> {
         let len = input.len;
@@ -693,6 +712,9 @@ impl Demuxer for MkvDemuxer {
             }
         }
     }
+    fn packet_discard_padding(&self) -> Option<u64> {
+        self.last_discard_ns
+    }
     fn seek(&mut self, to: Duration, _mode: SeekMode) -> Result<()> {
         let ticks = (to.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
         let cue = self
@@ -798,6 +820,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
         channels: 0,
     };
     let (mut number, mut kind, mut default_ns, mut delay_ns) = (0, 0, 0, 0);
+    let mut seek_pre_roll_ns = 0;
     // Matroska defaults: 8 kHz, one channel.
     let (mut codec_id, mut rate, mut output_rate, mut bit_depth) = (String::new(), 8000.0, None, 0);
     let mut encodings = vec![];
@@ -809,6 +832,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
             0x63a2 => info.extradata = value.to_vec(),
             0x23e383 => default_ns = uint(value)?,
             0x56aa => delay_ns = uint(value)?,
+            0x56bb => seek_pre_roll_ns = uint(value)?,
             0x22b59c | 0x22b59d => {
                 let language = text(value);
                 info.language = (language != "und").then_some(language);
@@ -929,6 +953,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
         info,
         default_ns,
         delay_ns,
+        seek_pre_roll_ns,
         core_rate,
         reorder: 0,
         pts: vec![],

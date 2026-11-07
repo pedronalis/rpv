@@ -21,8 +21,8 @@ mod residue;
 mod setup;
 
 use bits::{Bits, ilog};
-use mdct::Transform;
 use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
+use rpv_dsp::Imdct;
 use setup::{Comments, IdentHeader};
 use std::collections::VecDeque;
 
@@ -99,8 +99,15 @@ pub struct Decoder {
     comments: Comments,
     setup: Setup,
     time_base: Rational,
-    transforms: [Option<Transform>; 2],
+    transforms: [Option<Imdct>; 2],
+    /// Decoder-owned scratch, allocated once for the largest block and reused by every packet.
+    curves: Vec<Vec<f32>>,
+    buffers: Vec<Vec<f32>>,
+    time: Vec<Vec<f32>>,
+    chunk: Vec<Vec<f32>>,
     previous: Vec<Vec<f32>>,
+    windows: Vec<(usize, Vec<f32>)>,
+    active: [bool; 8],
     previous_block: usize,
     first_packet: bool,
     queue: VecDeque<f32>,
@@ -137,12 +144,28 @@ impl Decoder {
             }
         }
         let channels = ident.channels as usize;
+        let max_block = ident.blocksize[0].max(ident.blocksize[1]);
+        let max_half = max_block / 2;
+        let mut window_sizes = vec![1, ident.blocksize[0] / 2, ident.blocksize[1] / 2];
+        window_sizes.sort_unstable();
+        window_sizes.dedup();
         Ok(Self {
             transforms: [
-                Some(Transform::new(ident.blocksize[0])),
-                Some(Transform::new(ident.blocksize[1])),
+                Some(Imdct::new(ident.blocksize[0])?),
+                Some(Imdct::new(ident.blocksize[1])?),
             ],
-            previous: vec![Vec::new(); channels],
+            curves: vec![vec![0.0; max_half]; channels],
+            buffers: vec![vec![0.0; max_half]; channels],
+            time: vec![vec![0.0; max_block]; channels],
+            chunk: vec![vec![0.0; max_block]; channels],
+            previous: (0..channels)
+                .map(|_| Vec::with_capacity(max_block))
+                .collect(),
+            windows: window_sizes
+                .into_iter()
+                .map(|size| (size, mdct::window(size)))
+                .collect(),
+            active: [true; 8],
             ident,
             comments,
             setup,
@@ -191,9 +214,9 @@ impl Decoder {
             .setup
             .modes
             .get(mode_index)
-            .cloned()
             .ok_or_else(|| Error::Invalid("Vorbis mode out of range".into()))?;
         let blockflag = mode.blockflag;
+        let mapping_index = mode.mapping;
         let block = self.ident.blocksize[usize::from(blockflag)];
         let half = block / 2;
         let next_short = if blockflag {
@@ -206,21 +229,19 @@ impl Decoder {
         let mapping = self
             .setup
             .mappings
-            .get(mode.mapping)
-            .cloned()
+            .get(mapping_index)
             .ok_or_else(|| Error::Invalid("Vorbis mapping out of range".into()))?;
         let channels = self.ident.channels as usize;
         if mapping.mux.len() != channels {
             return Err(Error::Invalid("Vorbis mapping channel mismatch".into()));
         }
 
-        let mut curves = Vec::with_capacity(channels);
-        let mut active = vec![true; channels];
+        self.active[..channels].fill(true);
         let mut exhausted = false;
-        for (channel, active_slot) in active.iter_mut().enumerate() {
+        for channel in 0..channels {
             if exhausted {
-                *active_slot = false;
-                curves.push(vec![0.0; half]);
+                self.active[channel] = false;
+                self.curves[channel][..half].fill(0.0);
                 continue;
             }
             let submap = mapping.mux[channel];
@@ -228,33 +249,38 @@ impl Decoder {
                 .submap_floor
                 .get(submap)
                 .ok_or_else(|| Error::Invalid("Vorbis submap floor missing".into()))?;
-            match floor::decode(&self.setup, floor_index, &mut bits, blockflag, half) {
-                Ok(curve) => {
-                    *active_slot = curve.active;
-                    curves.push(curve.curve);
-                }
+            let curve = &mut self.curves[channel][..half];
+            match floor::decode_into(&self.setup, floor_index, &mut bits, blockflag, half, curve) {
+                Ok(active) => self.active[channel] = active,
                 Err(Error::Invalid(message)) if message.contains("truncated Vorbis bitstream") => {
                     // Vorbis I defines a packet ending inside floor data as an unused channel;
                     // every later channel in that packet is unused as well.
                     exhausted = true;
-                    *active_slot = false;
-                    curves.push(vec![0.0; half]);
+                    self.active[channel] = false;
+                    self.curves[channel][..half].fill(0.0);
                 }
                 Err(error) => return Err(error),
             }
         }
         for (magnitude, angle) in &mapping.coupling {
-            let value = active[*magnitude] || active[*angle];
-            active[*magnitude] = value;
-            active[*angle] = value;
+            let value = self.active[*magnitude] || self.active[*angle];
+            self.active[*magnitude] = value;
+            self.active[*angle] = value;
         }
 
-        let mut buffers = vec![vec![0.0f32; half]; channels];
+        self.buffers
+            .iter_mut()
+            .for_each(|buffer| buffer[..half].fill(0.0));
         for submap in 0..mapping.submap_floor.len() {
-            let list: Vec<usize> = (0..channels)
-                .filter(|channel| mapping.mux[*channel] == submap)
-                .collect();
-            if list.is_empty() {
+            let mut list = [0usize; 8];
+            let mut count = 0usize;
+            for channel in 0..channels {
+                if mapping.mux[channel] == submap {
+                    list[count] = channel;
+                    count += 1;
+                }
+            }
+            if count == 0 {
                 continue;
             }
             let residue_index = *mapping
@@ -270,9 +296,9 @@ impl Decoder {
                 residue,
                 &self.setup,
                 &mut bits,
-                &mut buffers,
-                &list,
-                &active,
+                &mut self.buffers,
+                &list[..count],
+                &self.active[..channels],
                 half,
             ) {
                 Ok(()) => {}
@@ -289,7 +315,7 @@ impl Decoder {
             } else {
                 (*angle, *magnitude)
             };
-            let (left, right) = buffers.split_at_mut(high);
+            let (left, right) = self.buffers.split_at_mut(high);
             let (low_buffer, high_buffer) = (&mut left[low], &mut right[0]);
             let (magnitude, angle) = if *magnitude < *angle {
                 (low_buffer, high_buffer)
@@ -315,15 +341,23 @@ impl Decoder {
             }
         }
 
-        let mut time = vec![vec![0.0f32; block]; channels];
-        let transform = self.transforms[usize::from(blockflag)]
-            .as_ref()
-            .expect("transform built for both block sizes");
-        for channel in 0..channels {
-            for index in 0..half {
-                buffers[channel][index] *= curves[channel][index];
+        {
+            let Self {
+                transforms,
+                buffers,
+                curves,
+                time,
+                ..
+            } = self;
+            let transform = transforms[usize::from(blockflag)]
+                .as_mut()
+                .expect("transform built for both block sizes");
+            for channel in 0..channels {
+                for index in 0..half {
+                    buffers[channel][index] *= curves[channel][index];
+                }
+                transform.imdct(&buffers[channel][..half], &mut time[channel][..block]);
             }
-            transform.imdct(&buffers[channel], &mut time[channel]);
         }
 
         let previous_block = self.previous_block;
@@ -344,25 +378,33 @@ impl Decoder {
         } else {
             block
         };
-        let shape = mdct::window(overlap.max(1));
-        let mut chunk = vec![vec![0.0f32; right_start.saturating_sub(left_start)]; channels];
+        let shape = self
+            .windows
+            .iter()
+            .find(|(size, _)| *size == overlap.max(1))
+            .map_or(&[][..], |(_, window)| window.as_slice());
+        let chunk_len = right_start.saturating_sub(left_start);
         for channel in 0..channels {
-            let length = chunk[channel].len();
-            chunk[channel].copy_from_slice(&time[channel][left_start..left_start + length]);
+            let time = &self.time[channel];
+            let chunk = &mut self.chunk[channel][..chunk_len];
+            chunk.copy_from_slice(&time[left_start..left_start + chunk_len]);
             if overlap > 0 {
                 let saved = &self.previous[channel];
                 if saved.len() < overlap {
                     return Err(Error::Invalid("Vorbis overlap state corrupt".into()));
                 }
                 for index in 0..overlap {
-                    chunk[channel][index] = time[channel][left_start + index] * shape[index]
+                    chunk[index] = time[left_start + index] * shape[index]
                         + saved[index] * shape[overlap - 1 - index];
                 }
             }
         }
-        self.previous = (0..channels)
-            .map(|channel| time[channel][right_start..right_end].to_vec())
-            .collect();
+        for channel in 0..channels {
+            let tail = &self.time[channel][right_start..right_end];
+            let previous = &mut self.previous[channel];
+            previous.clear();
+            previous.extend_from_slice(tail);
+        }
 
         let pts = pts.or(self.next_pts).unwrap_or(0);
         let mut samples_per_channel = (block + previous_block) / 4;
@@ -385,10 +427,10 @@ impl Decoder {
             self.next_pts = Some(pts.saturating_add(self.duration(samples_per_channel)));
             return Ok(None);
         }
-        let chunk_len = chunk.first().map_or(0, Vec::len);
         for index in 0..chunk_len {
-            for channel_samples in &chunk {
-                self.queue.push_back(channel_samples[index]);
+            for channel in 0..channels {
+                let value = self.chunk[channel][index];
+                self.queue.push_back(value);
             }
         }
         let needed = samples_per_channel * channels;
@@ -397,16 +439,13 @@ impl Decoder {
         }
         let order = &CHANNEL_ORDER[channels - 1];
         let mut samples = Vec::with_capacity(needed);
-        let mut lanes = vec![Vec::with_capacity(samples_per_channel); channels];
+        let mut lanes = [0.0f32; 8];
         for _ in 0..samples_per_channel {
-            for lane in &mut lanes {
-                lane.push(self.queue.pop_front().unwrap_or(0.0));
+            for lane in lanes.iter_mut().take(channels) {
+                *lane = self.queue.pop_front().unwrap_or(0.0);
             }
-        }
-        let mut lanes: Vec<_> = lanes.into_iter().map(|lane| lane.into_iter()).collect();
-        for _ in 0..samples_per_channel {
             for channel in order.iter().take(channels) {
-                samples.push(lanes[*channel].next().unwrap_or(0.0));
+                samples.push(lanes[*channel]);
             }
         }
         self.previous_block = block;

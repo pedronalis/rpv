@@ -622,15 +622,36 @@ pub fn apply_dependent_coupling(
     let Some(row) = coupling.gain.get(index) else {
         return;
     };
-    let ics = &cce.channels[0].ics;
-    let stride = cce.channels[0].coeffs.len() / ics.num_windows.max(1);
+    let Some(cce_channel) = cce.channels.first() else {
+        return;
+    };
+    if target_ch >= target.channels.len() {
+        return;
+    }
+    let ics = &cce_channel.ics;
+    if ics.num_groups > ics.group_len.len() {
+        return;
+    }
+    let bands = ics.num_groups.saturating_mul(ics.max_sfb);
+    let stride = cce_channel.coeffs.len() / ics.num_windows.max(1);
+    let coverage: usize = (0..ics.num_groups)
+        .map(|group| ics.group_len[group].saturating_mul(stride))
+        .sum();
+    if cce_channel.band_type.len() < bands
+        || ics.swb.len() <= ics.max_sfb
+        || usize::from(ics.swb[ics.max_sfb]) > stride
+        || coverage > cce_channel.coeffs.len()
+        || target.channels[target_ch].coeffs.len() < cce_channel.coeffs.len()
+    {
+        return;
+    }
     let swb = &ics.swb;
     let mut idx = 0usize;
     let mut base = 0usize;
     for g in 0..ics.num_groups {
         let group_len = ics.group_len[g];
         for sfb in 0..ics.max_sfb {
-            if cce.channels[0].band_type[idx] != ZERO_BT {
+            if cce_channel.band_type[idx] != ZERO_BT {
                 let g_value = row.get(idx).copied().unwrap_or(0.0);
                 let offset = swb[sfb] as usize;
                 let length = swb[sfb + 1] as usize - offset;
@@ -638,7 +659,7 @@ pub fn apply_dependent_coupling(
                     let start = base + window * stride + offset;
                     for k in 0..length {
                         target.channels[target_ch].coeffs[start + k] +=
-                            g_value * cce.channels[0].coeffs[start + k];
+                            g_value * cce_channel.coeffs[start + k];
                     }
                 }
             }
@@ -977,10 +998,12 @@ fn apply_tns(ch: &mut Channel, m: usize) {
 /// Run TNS and the IMDCT with overlap-add for every channel of an element.
 pub fn synthesize_element(
     el: &mut Element,
-    transforms: &(Transform, Transform),
+    transforms: &mut (Transform, Transform),
     windows: &WindowSet,
     m: usize,
     do_imdct: bool,
+    buf: &mut [f32],
+    out: &mut [f32],
 ) {
     let h = m / 8;
     let half = m / 2;
@@ -996,7 +1019,6 @@ pub fn synthesize_element(
         let prev_shape = ch.prev_shape;
         let sequence = ch.ics.sequence;
         let shape = ch.ics.shape;
-        let mut buf = vec![0.0f32; m];
         if sequence == EIGHT_SHORT {
             for b in 0..8 {
                 transforms
@@ -1004,38 +1026,24 @@ pub fn synthesize_element(
                     .imdct(&ch.coeffs[b * h..(b + 1) * h], &mut buf[b * h..(b + 1) * h]);
             }
         } else {
-            transforms.0.imdct(&ch.coeffs, &mut buf);
+            transforms.0.imdct(&ch.coeffs, buf);
         }
-        let mut out = vec![0.0f32; m];
         let prev_long = prev_sequence == ONLY_LONG || prev_sequence == LONG_STOP;
         let cur_long = sequence == ONLY_LONG || sequence == LONG_START;
         if prev_long && cur_long {
-            imdct::fmul_window(
-                &mut out,
-                0,
-                &ch.overlap,
-                &buf,
-                windows.long.get(prev_shape),
-                half,
-            );
+            imdct::fmul_window(out, 0, &ch.overlap, buf, windows.long.get(prev_shape), half);
             ch.overlap[..half].copy_from_slice(&buf[half..m]);
         } else {
             out[..copy_len].copy_from_slice(&ch.overlap[..copy_len]);
             if sequence == EIGHT_SHORT {
-                let mut temp = vec![0.0f32; h];
+                debug_assert!(h <= 128);
+                let mut temp = [0.0f32; 128];
                 let sw_prev = windows.short.get(prev_shape);
                 let sw = windows.short.get(shape);
-                imdct::fmul_window(
-                    &mut out,
-                    copy_len,
-                    &ch.overlap[copy_len..],
-                    &buf,
-                    sw_prev,
-                    h / 2,
-                );
+                imdct::fmul_window(out, copy_len, &ch.overlap[copy_len..], buf, sw_prev, h / 2);
                 for b in 1..4 {
                     imdct::fmul_window(
-                        &mut out,
+                        out,
                         copy_len + b * h,
                         &buf[(b - 1) * h + h / 2..],
                         &buf[b * h..],
@@ -1052,7 +1060,7 @@ pub fn synthesize_element(
                     h / 2,
                 );
                 out[copy_len + 4 * h..copy_len + 4 * h + h / 2].copy_from_slice(&temp[..h / 2]);
-                ch.overlap[..h / 2].copy_from_slice(&temp[h / 2..]);
+                ch.overlap[..h / 2].copy_from_slice(&temp[h / 2..h]);
                 for b in 5..8 {
                     imdct::fmul_window(
                         &mut ch.overlap,
@@ -1066,10 +1074,10 @@ pub fn synthesize_element(
                 ch.overlap[copy_len..copy_len + h / 2].copy_from_slice(&buf[7 * h + h / 2..m]);
             } else {
                 imdct::fmul_window(
-                    &mut out,
+                    out,
                     copy_len,
                     &ch.overlap[copy_len..],
-                    &buf,
+                    buf,
                     windows.short.get(prev_shape),
                     h / 2,
                 );
@@ -1077,7 +1085,7 @@ pub fn synthesize_element(
                 ch.overlap[..half].copy_from_slice(&buf[half..m]);
             }
         }
-        ch.output.copy_from_slice(&out);
+        ch.output.copy_from_slice(out);
         ch.prev_sequence = sequence;
         ch.prev_shape = shape;
     }

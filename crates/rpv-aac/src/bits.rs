@@ -47,7 +47,29 @@ impl<'a> Bits<'a> {
 
     #[inline]
     pub fn bit(&mut self) -> Result<bool> {
-        Ok(self.read(1)? != 0)
+        if self.pos >= self.data.len() * 8 {
+            return Err(Error::Invalid("aac: bitstream overread".into()));
+        }
+        let byte = self.data[self.pos >> 3];
+        let value = (byte >> (7 - (self.pos & 7))) & 1;
+        self.pos += 1;
+        Ok(value != 0)
+    }
+
+    /// Peeks up to 9 bits without consuming them. `None` when fewer bits remain.
+    #[inline]
+    pub fn peek9(&self) -> Option<u32> {
+        let shift = self.pos & 7;
+        let count = (shift + 9).div_ceil(8);
+        if self.pos + 9 > self.data.len() * 8 {
+            return None;
+        }
+        let byte = self.pos >> 3;
+        let mut value = 0u32;
+        for index in 0..count {
+            value = (value << 8) | self.data[byte + index] as u32;
+        }
+        Some((value >> (count * 8 - shift - 9)) & 0x1ff)
     }
 
     pub fn skip(&mut self, n: usize) -> Result<()> {

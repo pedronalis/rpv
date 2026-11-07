@@ -1519,6 +1519,7 @@ name = "rpv-aac"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsp",
  "rpv-mkv",
  "rpv-mp4",
 ]
@@ -1596,6 +1597,13 @@ dependencies = [
 [[package]]
 name = "rpv-core"
 version = "0.1.0"
+
+[[package]]
+name = "rpv-dsp"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
 
 [[package]]
 name = "rpv-dvbsub"
@@ -1676,6 +1684,7 @@ name = "rpv-opus"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsp",
  "rpv-mkv",
  "rpv-ogg",
 ]
@@ -1759,6 +1768,7 @@ name = "rpv-vorbis"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsp",
  "rpv-mkv",
  "rpv-ogg",
 ]

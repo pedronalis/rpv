@@ -104,6 +104,10 @@ struct Track {
     id: u32,
     info: StreamInfo,
     shift: i64,
+    /// Container-declared priming, in media samples.
+    trim_start: u64,
+    /// A non-negative edit list exists; it overrides `iTunSMPB`, as in FFmpeg.
+    uses_edit_list: bool,
     samples: Vec<Sample>,
     next_dts: i64,
     defaults: Defaults,
@@ -161,6 +165,17 @@ impl Mp4Demuxer {
     }
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Self::parse(Input::memory(data))
+    }
+    /// Priming trim declared by the track's edit list or `iTunSMPB`.
+    pub fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
+        self.tracks
+            .iter()
+            .find(|track| track.info.index == stream)
+            .filter(|track| track.trim_start > 0)
+            .map(|track| AudioTrim {
+                start: track.trim_start,
+                end: None,
+            })
     }
     fn parse(mut input: Input) -> Result<Self> {
         let mut scan = 0;
@@ -220,6 +235,16 @@ impl Mp4Demuxer {
         }
         if tracks.is_empty() {
             return Err(Error::Unsupported("no supported tracks".into()));
+        }
+        if let Some(priming) = itunsmpb_priming(&movie) {
+            for track in &mut tracks {
+                if track.info.kind == StreamKind::Audio
+                    && !track.uses_edit_list
+                    && track.trim_start == 0
+                {
+                    track.trim_start = priming;
+                }
+            }
         }
         let mut trex = BTreeMap::new();
         if let Some(mvex) = optional(&movie, b"mvex")? {
@@ -309,6 +334,9 @@ impl Demuxer for Mp4Demuxer {
     }
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
+        Mp4Demuxer::audio_trim(self, stream)
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
@@ -491,6 +519,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     let stbl = child(child(mdia, b"minf")?, b"stbl")?;
     parse_description(child(stbl, b"stsd")?, &mut info)?;
     let mut shift = 0;
+    let mut trim_start = 0u64;
+    let mut uses_edit_list = false;
     if let Some(edts) = optional(data, b"edts")? {
         let elst = child(edts, b"elst")?;
         let v = be(elst, 0, 1)?;
@@ -508,6 +538,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
                     .min(i64::MAX as u128) as i64;
                 shift = sum(shift, converted)?;
             } else if media_time >= 0 {
+                uses_edit_list = true;
+                trim_start = media_time as u64;
                 shift = sum(shift, -media_time)?;
                 break;
             }
@@ -517,6 +549,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         id,
         info,
         shift,
+        trim_start,
+        uses_edit_list,
         samples: Vec::new(),
         next_dts: 0,
         defaults: Defaults::default(),
@@ -524,6 +558,76 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     parse_samples(stbl, &mut track)?;
     Ok(track)
 }
+/// Priming samples declared by an Apple `iTunSMPB` string inside `moov/udta/meta/ilst`.
+///
+/// FFmpeg only consumes the priming field (and ignores the remainder/original-sample fields),
+/// so the native path does the same and leaves the tail to normal decoding.
+fn itunsmpb_priming(movie: &[u8]) -> Option<u64> {
+    let Ok(top) = atoms(movie, 0) else {
+        return None;
+    };
+    for udta in top {
+        if &udta.kind != b"udta" {
+            continue;
+        }
+        let Ok(children) = atoms(udta.data, 0) else {
+            continue;
+        };
+        for meta in children {
+            if &meta.kind != b"meta" {
+                continue;
+            }
+            let lists = [
+                optional(meta.data, b"ilst").ok().flatten(),
+                meta.data
+                    .get(4..)
+                    .and_then(|rest| optional(rest, b"ilst").ok().flatten()),
+            ];
+            for ilst in lists.into_iter().flatten() {
+                let Ok(items) = atoms(ilst, 0) else {
+                    continue;
+                };
+                for item in items {
+                    if &item.kind != b"----" {
+                        continue;
+                    }
+                    let Ok(fields) = atoms(item.data, 0) else {
+                        continue;
+                    };
+                    let mut name = None;
+                    let mut data = None;
+                    for child in fields {
+                        match &child.kind {
+                            b"name" => {
+                                let start = if child.data.len() >= 4 { 4 } else { 0 };
+                                name = child.data.get(start..);
+                            }
+                            b"data" => {
+                                let start = if child.data.len() >= 8 { 8 } else { 0 };
+                                data = child.data.get(start..);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if name != Some(b"iTunSMPB".as_slice()) {
+                        continue;
+                    }
+                    let Some(text) = data.and_then(|data| std::str::from_utf8(data).ok()) else {
+                        continue;
+                    };
+                    let mut fields = text.split_whitespace();
+                    if fields.next().is_some()
+                        && let Some(priming) = fields.next()
+                    {
+                        return u64::from_str_radix(priming, 16).ok();
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
     // With several descriptions the first one decides the codec, as most players do.
     let list = atoms(
