@@ -64,6 +64,8 @@ pub struct BlockAddition {
 struct Queued {
     packet: Packet,
     additions: Vec<BlockAddition>,
+    /// `DiscardPadding` of the block, in nanoseconds.
+    discard_ns: Option<u64>,
 }
 #[derive(Clone, Copy)]
 struct Cluster {
@@ -93,6 +95,8 @@ pub struct MkvDemuxer {
     pending: VecDeque<Queued>,
     /// Additions of the packet returned by the last `read_packet` call.
     last_additions: Vec<BlockAddition>,
+    /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
+    last_discard_ns: Option<u64>,
     /// After a seek without Cues: drop seek-stream packets until its next keyframe.
     need_key: bool,
 }
@@ -135,6 +139,13 @@ impl MkvDemuxer {
     /// They are empty for a plain `SimpleBlock` and cleared by seeking.
     pub fn block_additions(&self) -> &[BlockAddition] {
         &self.last_additions
+    }
+    /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
+    ///
+    /// Opus (and other codecs with a precise sample grid) use it to cut the last frame at the
+    /// exact sample the encoder intended; the value is not part of the shared `Packet`.
+    pub fn discard_padding_ns(&self) -> Option<u64> {
+        self.last_discard_ns
     }
     fn parse(mut input: Input) -> Result<Self> {
         let len = input.len;
@@ -179,6 +190,7 @@ impl MkvDemuxer {
             cursor: 0,
             pending: VecDeque::new(),
             last_additions: vec![],
+            last_discard_ns: None,
             need_key: false,
         };
         let mut meta = Meta::default();
@@ -412,6 +424,7 @@ impl MkvDemuxer {
         key: bool,
         duration: Option<u64>,
         additions: &[BlockAddition],
+        discard_ns: Option<u64>,
     ) -> Result<()> {
         let mut at = 0;
         let (number, _) = vint(data, &mut at, false)?;
@@ -473,6 +486,8 @@ impl MkvDemuxer {
                     data: bytes,
                 },
                 additions: additions.to_vec(),
+                // A block with laces is one packet per lace; the padding trims its last frame.
+                discard_ns: (lace + 1 == count).then_some(discard_ns).flatten(),
             });
         }
         Ok(())
@@ -590,11 +605,13 @@ impl Demuxer for MkvDemuxer {
                     self.need_key = false;
                 }
                 self.last_additions = queued.additions;
+                self.last_discard_ns = queued.discard_ns;
                 return Ok(Some(packet));
             }
             let Some(mut cluster) = self.cluster else {
                 if self.top >= self.segment_end {
                     self.last_additions.clear();
+                    self.last_discard_ns = None;
                     return Ok(None);
                 }
                 match header(&mut self.input, self.top, self.segment_end) {
@@ -648,7 +665,7 @@ impl Demuxer for MkvDemuxer {
                     }
                 }
                 0xa3 => {
-                    let _ = self.block(&data, cluster.time, false, None, &[]);
+                    let _ = self.block(&data, cluster.time, false, None, &[], None);
                 }
                 0xa0 => {
                     let Ok(children) = elements(&data) else {
@@ -659,9 +676,17 @@ impl Demuxer for MkvDemuxer {
                         .iter()
                         .find(|(id, _)| *id == 0x9b)
                         .and_then(|(_, v)| uint(v).ok());
+                    // DiscardPadding is a signed nanosecond count at the end of the block.
+                    let discard_ns = children
+                        .iter()
+                        .find(|(id, _)| *id == 0x75a2)
+                        .and_then(|(_, v)| signed(v))
+                        .filter(|&ns| ns > 0)
+                        .map(|ns| ns as u64);
                     if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
                         let additions = parse_additions(&children);
-                        let _ = self.block(block, cluster.time, key, duration, &additions);
+                        let _ =
+                            self.block(block, cluster.time, key, duration, &additions, discard_ns);
                     }
                 }
                 _ => (),
@@ -695,6 +720,7 @@ impl Demuxer for MkvDemuxer {
         self.cluster = None;
         self.pending.clear();
         self.last_additions.clear();
+        self.last_discard_ns = None;
         self.need_key = need_key && self.seek_stream.is_some();
         for track in &mut self.tracks {
             track.pts.clear();
@@ -702,6 +728,18 @@ impl Demuxer for MkvDemuxer {
         Ok(())
     }
 }
+/// Reads an EBML signed integer (two's complement in its declared width).
+fn signed(data: &[u8]) -> Option<i64> {
+    if data.is_empty() || data.len() > 8 {
+        return None;
+    }
+    let mut value = if data[0] & 0x80 != 0 { -1i64 } else { 0 };
+    for &byte in data {
+        value = (value << 8) | i64::from(byte);
+    }
+    Some(value)
+}
+
 /// Collects the `BlockMore` payloads of one `BlockGroup`; broken additions cost only themselves.
 fn parse_additions(children: &[(u64, &[u8])]) -> Vec<BlockAddition> {
     let mut additions = vec![];
