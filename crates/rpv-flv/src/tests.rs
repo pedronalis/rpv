@@ -1,0 +1,242 @@
+use super::*;
+use std::time::Duration;
+
+fn tag(kind: u8, dts: u32, body: &[u8]) -> Vec<u8> {
+    let mut tag = Vec::new();
+    tag.push(kind);
+    tag.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    tag.extend_from_slice(&dts.to_be_bytes()[1..]);
+    tag.push((dts >> 24) as u8);
+    tag.extend_from_slice(&[0, 0, 0]);
+    tag.extend_from_slice(body);
+    tag.extend_from_slice(&((body.len() + 11) as u32).to_be_bytes());
+    tag
+}
+
+fn file(flags: u8, tags: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"FLV");
+    data.push(1);
+    data.push(flags);
+    data.extend_from_slice(&9u32.to_be_bytes());
+    data.extend_from_slice(&0u32.to_be_bytes());
+    for tag in tags {
+        data.extend_from_slice(tag);
+    }
+    data
+}
+
+fn open(data: Vec<u8>) -> FlvDemuxer {
+    FlvDemuxer::from_bytes(data).unwrap()
+}
+
+fn amf_string(text: &str) -> Vec<u8> {
+    let mut value = vec![2];
+    value.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    value.extend_from_slice(text.as_bytes());
+    value
+}
+
+fn amf_number(value: f64) -> Vec<u8> {
+    let mut out = vec![0];
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+fn amf_mixed(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![8];
+    out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
+    for (name, value) in fields {
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&[0, 0, 9]);
+    out
+}
+
+fn amf_object(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![3];
+    for (name, value) in fields {
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&[0, 0, 9]);
+    out
+}
+
+fn amf_array(numbers: &[f64]) -> Vec<u8> {
+    let mut out = vec![0x0a];
+    out.extend_from_slice(&(numbers.len() as u32).to_be_bytes());
+    for number in numbers {
+        out.extend_from_slice(&amf_number(*number));
+    }
+    out
+}
+
+fn cts_bytes(cts: i32) -> [u8; 3] {
+    let bytes = (cts as u32).to_be_bytes();
+    [bytes[1], bytes[2], bytes[3]]
+}
+
+fn h264_body(packet_type: u8, cts: i32, data: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x17, packet_type];
+    body.extend_from_slice(&cts_bytes(cts));
+    body.extend_from_slice(data);
+    body
+}
+
+#[test]
+fn extended_timestamp_and_negative_cts_are_decoded() {
+    let dts = 0x0100_01f4;
+    let data = file(0x01, &[tag(TAG_VIDEO, dts, &h264_body(1, -40, &[9, 8, 7]))]);
+    let mut demux = open(data);
+    assert_eq!(demux.streams().len(), 1);
+    assert_eq!(demux.streams()[0].codec, Codec::H264);
+    let packet = demux.read_packet().unwrap().unwrap();
+    assert_eq!(packet.stream, 0);
+    assert_eq!(packet.dts, Some(dts as i64));
+    assert_eq!(packet.pts, Some(dts as i64 - 40));
+    assert_eq!(packet.data, vec![9, 8, 7]);
+    assert!(packet.keyframe);
+    assert!(demux.read_packet().unwrap().is_none());
+}
+
+#[test]
+fn aac_sequence_header_becomes_extradata_and_sets_layout() {
+    let data = file(
+        0x04,
+        &[
+            tag(TAG_AUDIO, 0, &[0xaf, 0x00, 0x12, 0x10]),
+            tag(TAG_AUDIO, 50, &[0xaf, 0x01, 0xaa, 0xbb]),
+        ],
+    );
+    let mut demux = open(data);
+    assert_eq!(demux.streams()[0].codec, Codec::Aac);
+    assert_eq!(demux.streams()[0].extradata, vec![0x12, 0x10]);
+    assert_eq!(demux.streams()[0].sample_rate, 44100);
+    assert_eq!(demux.streams()[0].channels, 2);
+    let packet = demux.read_packet().unwrap().unwrap();
+    assert_eq!(packet.data, vec![0xaa, 0xbb]);
+    assert_eq!(packet.pts, Some(50));
+    assert!(packet.keyframe);
+}
+
+#[test]
+fn hevc_enhanced_sequence_header_and_coded_frame() {
+    let mut sequence = vec![0x90];
+    sequence.extend_from_slice(b"hvc1");
+    sequence.extend_from_slice(&[0x01, 0x02, 0x03]);
+    let mut coded = vec![0x91];
+    coded.extend_from_slice(b"hvc1");
+    coded.extend_from_slice(&cts_bytes(33));
+    coded.extend_from_slice(&[0xde, 0xad]);
+    let data = file(
+        0x01,
+        &[
+            tag(TAG_VIDEO, 0, &sequence),
+            tag(TAG_VIDEO, 100, &coded),
+        ],
+    );
+    let mut demux = open(data);
+    assert_eq!(demux.streams()[0].codec, Codec::Hevc);
+    assert_eq!(demux.streams()[0].extradata, vec![0x01, 0x02, 0x03]);
+    let packet = demux.read_packet().unwrap().unwrap();
+    assert_eq!(packet.dts, Some(100));
+    assert_eq!(packet.pts, Some(133));
+    assert_eq!(packet.data, vec![0xde, 0xad]);
+    assert!(packet.keyframe);
+}
+
+fn seekable_file() -> (Vec<u8>, [f64; 3]) {
+    let fields = |positions: [f64; 3]| {
+        amf_mixed(&[
+            ("duration", amf_number(2.0)),
+            ("width", amf_number(320.0)),
+            ("height", amf_number(240.0)),
+            (
+                "keyframes",
+                amf_object(&[
+                    ("times", amf_array(&[0.0, 1000.0, 2000.0])),
+                    ("filepositions", amf_array(&positions)),
+                ]),
+            ),
+        ])
+    };
+    let metadata = |positions| {
+        let mut body = amf_string("onMetaData");
+        body.extend_from_slice(&fields(positions));
+        tag(TAG_SCRIPT, 0, &body)
+    };
+    let frames = [
+        tag(TAG_VIDEO, 0, &h264_body(1, 0, &[1])),
+        tag(TAG_VIDEO, 1000, &h264_body(1, 0, &[2])),
+        tag(TAG_VIDEO, 2000, &h264_body(1, 0, &[3])),
+    ];
+    let placeholder = metadata([0.0; 3]);
+    let first = 9 + 4 + placeholder.len();
+    let second = first + frames[0].len();
+    let third = second + frames[1].len();
+    let metadata = metadata([first as f64, second as f64, third as f64]);
+    assert_eq!(metadata.len(), placeholder.len());
+    let mut data = file(0x01, &[metadata]);
+    for frame in &frames {
+        data.extend_from_slice(frame);
+    }
+    (data, [first as f64, second as f64, third as f64])
+}
+
+#[test]
+fn metadata_keyframe_index_drives_seeking() {
+    let (data, positions) = seekable_file();
+    let mut demux = open(data);
+    assert_eq!(demux.duration(), Some(Duration::from_secs(2)));
+    assert_eq!(
+        (demux.streams()[0].width, demux.streams()[0].height),
+        (320, 240)
+    );
+    demux.seek(Duration::from_millis(1500), SeekMode::Keyframe).unwrap();
+    let packet = demux.read_packet().unwrap().unwrap();
+    assert_eq!(packet.pts, Some(1000));
+    assert_eq!(packet.data, vec![2]);
+    demux.seek(Duration::from_millis(2500), SeekMode::Exact).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(2000));
+    demux.seek(Duration::ZERO, SeekMode::Keyframe).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(0));
+    // The metadata positions really are the tag offsets this fixture wrote.
+    assert!(positions[0] > 9.0);
+}
+
+#[test]
+fn seeking_scans_keyframes_when_metadata_has_none() {
+    let data = file(
+        0x01,
+        &[
+            tag(TAG_VIDEO, 0, &h264_body(1, 0, &[1])),
+            tag(TAG_VIDEO, 1000, &h264_body(1, 0, &[2])),
+            tag(TAG_VIDEO, 2000, &h264_body(1, 0, &[3])),
+        ],
+    );
+    let mut demux = open(data);
+    demux.seek(Duration::from_millis(1500), SeekMode::Keyframe).unwrap();
+    let packet = demux.read_packet().unwrap().unwrap();
+    assert_eq!(packet.pts, Some(1000));
+    assert_eq!(packet.data, vec![2]);
+    demux.seek(Duration::from_millis(9000), SeekMode::Keyframe).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().pts, Some(2000));
+}
+
+#[test]
+fn truncated_tag_delivers_present_bytes_then_ends() {
+    let first = tag(TAG_AUDIO, 0, &[0x2f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let second = tag(TAG_AUDIO, 100, &[0x2f, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+    let mut data = file(0x04, &[first, second]);
+    // Keep only four payload bytes of the second tag.
+    data.truncate(data.len() - 10);
+    let mut demux = open(data);
+    assert_eq!(demux.read_packet().unwrap().unwrap().data.len(), 10);
+    let partial = demux.read_packet().unwrap().unwrap();
+    assert_eq!(partial.data, vec![11, 12, 13, 14]);
+    assert!(demux.read_packet().unwrap().is_none());
+}

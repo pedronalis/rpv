@@ -1499,10 +1499,12 @@ dependencies = [
  "ash",
  "cpal",
  "naga",
+ "rpv-asf",
  "rpv-ass",
  "rpv-avi",
  "rpv-bridge",
  "rpv-core",
+ "rpv-flv",
  "rpv-mkv",
  "rpv-mp4",
  "rpv-ogg",
@@ -1539,6 +1541,14 @@ dependencies = [
  "rpv-core",
  "rpv-mkv",
  "rpv-mp4",
+]
+
+[[package]]
+name = "rpv-asf"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
 ]
 
 [[package]]
@@ -1601,6 +1611,14 @@ version = "0.1.0"
 dependencies = [
  "rpv-core",
  "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-flv"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
 ]
 
 [[package]]
@@ -1688,6 +1706,13 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-vobsub",
+]
+
+[[package]]
+name = "rpv-resample"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]

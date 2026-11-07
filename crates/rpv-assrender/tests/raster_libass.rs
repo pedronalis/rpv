@@ -75,6 +75,145 @@ fn sample_ass_matches_libass() {
     );
 }
 
+/// Synthetic bold against a face libass loads from an attachment, so both sides are guaranteed to
+/// use the same regular-only outline and only the `FT_Outline_Embolden` displacement differs.
+#[test]
+fn synthetic_bold_matches_libass() {
+    let font = Path::new("/usr/share/fonts/msttcore/tahoma.ttf");
+    if !font.exists() {
+        eprintln!("skipping: Tahoma is not installed");
+        return;
+    }
+    let Some(oracle) = Oracle::build() else {
+        eprintln!("skipping: libass development files or a C compiler are not available");
+        return;
+    };
+    let attachments: [rpv_core::Attachment; 0] = [];
+    let header = "\u{feff}[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Tahoma,96,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+    let ass = format!(
+        "{header}Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,Synthetic bold glyphs HAMBURGEFONTSIV\n"
+    );
+    let script = parse_script(&ass);
+    let selector = FontSelector::new(&attachments, &script.fonts);
+    if let Some(face) = selector.select("Tahoma", 700, false, 'S') {
+        eprintln!(
+            "ours picks {} {:?} weight {}",
+            face.family, face.path, face.weight
+        );
+    }
+    let mut renderer = Renderer::new(&script, selector);
+    renderer.set_frame_size(WIDTH, HEIGHT, WIDTH, HEIGHT);
+    let times: Vec<i64> = (0..2000).step_by(400).collect();
+    let stats = compare_script(
+        &oracle,
+        "synthetic-bold",
+        &ass,
+        &[],
+        &script,
+        &mut renderer,
+        &times,
+        false,
+    );
+    stats.print("synthetic bold");
+    assert!(
+        stats.within_percent() >= 99.0,
+        "synthetic bold: only {:.3}% of pixels are within {TOLERANCE}/255",
+        stats.within_percent()
+    );
+}
+
+/// Dynamic-frame cases generated on the fly: the transition effects and the time-changing tags
+/// whose layout and rasterization must match libass at every instant.
+#[test]
+fn dynamic_effects_match_libass() {
+    let Some(oracle) = Oracle::build() else {
+        eprintln!("skipping: libass development files or a C compiler are not available");
+        return;
+    };
+    let header = "\u{feff}[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "banner-rtl",
+            "Banner;10;0;0",
+            "This is a banner rolling to the left",
+        ),
+        (
+            "banner-ltr",
+            "Banner;10;1;0",
+            "This is a banner rolling to the right",
+        ),
+        (
+            "banner-multiline",
+            "Banner;10;0;0",
+            r"short line\Nlonger second line",
+        ),
+        (
+            "scroll-up",
+            "Scroll up;900;100;10",
+            "This line scrolls from the bottom to the top",
+        ),
+        (
+            "scroll-down",
+            "Scroll down;100;900;10",
+            "This line scrolls from the top to the bottom",
+        ),
+        (
+            "move",
+            "",
+            r"{\move(100,100,1800,900)}A moving subtitle line",
+        ),
+        ("fade", "", r"{\fad(1200,1200)}A fading subtitle line"),
+        ("karaoke", "", r"{\kf80}Ka{\kf80}ra{\kf80}o{\kf80}ke line"),
+        (
+            "transform-colour",
+            "",
+            r"{\t(0,3000,\c&H00FF00&)}An animated colour line",
+        ),
+        (
+            "transform-blur",
+            "",
+            r"{\t(0,3000,\blur10)}An animated blur line",
+        ),
+        (
+            "transform-scale",
+            "",
+            r"{\t(0,3000,\fscx200\fscy200)}An animated scale line",
+        ),
+        (
+            "transform-size",
+            "",
+            r"{\t(0,3000,\fs120)}An animated size line",
+        ),
+    ];
+    let times: Vec<i64> = (500..4000).step_by(250).collect();
+    let mut total = Stats::default();
+    for (name, effect, text) in cases {
+        let ass =
+            format!("{header}Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,{effect},{text}\n");
+        let script = parse_script(&ass);
+        let mut renderer = Renderer::new(&script, FontSelector::new(&[], &script.fonts));
+        renderer.set_frame_size(WIDTH, HEIGHT, WIDTH, HEIGHT);
+        let stats = compare_script(
+            &oracle,
+            name,
+            &ass,
+            &[],
+            &script,
+            &mut renderer,
+            &times,
+            true,
+        );
+        stats.print(name);
+        assert!(
+            stats.within_percent() >= 99.0,
+            "{name}: only {:.3}% of pixels are within {TOLERANCE}/255",
+            stats.within_percent()
+        );
+        total.merge(&stats);
+    }
+    total.print("dynamic effects");
+}
+
 #[test]
 #[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_episodes_match_libass() {
@@ -251,6 +390,34 @@ fn real_episodes(full: bool) {
         plain.within_percent(),
         plain.pixels
     );
+    if total.static_frames > 0 {
+        eprintln!(
+            "  static frames: {} mean {:.3} ms vs libass {:.3} ms ({:.2}x)",
+            total.static_frames,
+            total.static_ms / total.static_frames as f64,
+            total.static_libass_ms / total.static_frames as f64,
+            total.static_ms / total.static_libass_ms.max(f64::MIN_POSITIVE),
+        );
+    }
+    if total.dynamic_frames > 0 {
+        eprintln!(
+            "  dynamic frames: {} mean {:.3} ms vs libass {:.3} ms ({:.2}x), worst {:.2}x, {} > 2x (libass >= 0.2 ms)",
+            total.dynamic_frames,
+            total.dynamic_ms / total.dynamic_frames as f64,
+            total.dynamic_libass_ms / total.dynamic_frames as f64,
+            total.dynamic_ms / total.dynamic_libass_ms.max(f64::MIN_POSITIVE),
+            total.dynamic_worst_ratio,
+            total.dynamic_over_2x,
+        );
+    }
+    for (cause, frames, ms, libass_ms) in total.dynamic_causes() {
+        eprintln!(
+            "  dynamic {cause}: {frames} frames mean {:.3} ms vs libass {:.3} ms ({:.2}x)",
+            ms / frames as f64,
+            libass_ms / frames as f64,
+            ms / libass_ms.max(f64::MIN_POSITIVE),
+        );
+    }
     eprintln!(
         "  timing: worst {:.2} ms, {} frames > 40 ms; mean {:.3} ms vs libass {:.3} ms ({:.2}x); worst ratio {:.2}x (libass >= 0.5 ms: {:.2}x at {} ms, {} frames > 1.5x)",
         total.worst_ms,
@@ -397,7 +564,12 @@ fn compare_script_at(
             stats.add_cached_timing(elapsed, oracle_ns as f64 / 1.0e6);
         }
         if measure {
-            stats.add_timing(time, elapsed, oracle_ns as f64 / 1.0e6);
+            stats.add_timing(
+                time,
+                elapsed,
+                oracle_ns as f64 / 1.0e6,
+                has_time_dependent_effect(script, time),
+            );
         }
         if index == 0 {
             eprintln!(
@@ -408,6 +580,26 @@ fn compare_script_at(
         }
     }
     stats
+}
+
+/// Whether any event visible at `time` carries a tag or transition effect whose value changes
+/// with the timestamp. Used to split the timing table into static and dynamic paths.
+fn has_time_dependent_effect(script: &Script, time: i64) -> bool {
+    script.events.iter().any(|event| {
+        let start = i64::from(event.start_cs) * 10;
+        let end = i64::from(event.end_cs) * 10;
+        if !(start <= time && time < end) {
+            return false;
+        }
+        event.text.contains("\\t")
+            || event.text.contains("\\move")
+            || event.text.contains("\\fad")
+            || event.text.contains("\\k")
+            || event.text.contains("\\K")
+            || event.effect.starts_with("Banner;")
+            || event.effect.starts_with("Scroll up;")
+            || event.effect.starts_with("Scroll down;")
+    })
 }
 
 fn classify_frame(script: &Script, time: i64) -> &'static str {
@@ -711,6 +903,14 @@ struct Stats {
     cached_libass_ms: f64,
     cached_worst_ratio: f64,
     cached_over_2x: usize,
+    dynamic_frames: usize,
+    dynamic_ms: f64,
+    dynamic_libass_ms: f64,
+    dynamic_worst_ratio: f64,
+    dynamic_over_2x: usize,
+    static_frames: usize,
+    static_ms: f64,
+    static_libass_ms: f64,
 }
 
 struct FrameRecord {
@@ -723,6 +923,7 @@ struct FrameRecord {
     interior: u64,
     partial: u64,
     coverage: u64,
+    dynamic: bool,
 }
 
 impl Stats {
@@ -747,6 +948,7 @@ impl Stats {
             interior: diff.interior,
             partial: diff.partial,
             coverage: diff.coverage,
+            dynamic: false,
         });
         self.frames_detail.push(diff);
         self.pixels += diff.checked;
@@ -767,7 +969,23 @@ impl Stats {
         }
     }
 
-    fn add_timing(&mut self, time: i64, ms: f64, libass_ms: f64) {
+    fn add_timing(&mut self, time: i64, ms: f64, libass_ms: f64, dynamic: bool) {
+        if dynamic {
+            self.dynamic_frames += 1;
+            self.dynamic_ms += ms;
+            self.dynamic_libass_ms += libass_ms;
+            if libass_ms >= 0.2 {
+                let ratio = ms / libass_ms;
+                self.dynamic_worst_ratio = self.dynamic_worst_ratio.max(ratio);
+                if ratio > 2.0 {
+                    self.dynamic_over_2x += 1;
+                }
+            }
+        } else {
+            self.static_frames += 1;
+            self.static_ms += ms;
+            self.static_libass_ms += libass_ms;
+        }
         self.worst_ms = self.worst_ms.max(ms);
         self.total_ms += ms;
         self.total_libass_ms += libass_ms;
@@ -775,6 +993,7 @@ impl Stats {
         if let Some(last) = self.frames.last_mut() {
             last.ms = ms;
             last.libass_ms = libass_ms;
+            last.dynamic = dynamic;
         }
         if libass_ms > 0.0 {
             let ratio = ms / libass_ms;
@@ -834,6 +1053,14 @@ impl Stats {
         self.cached_libass_ms += other.cached_libass_ms;
         self.cached_worst_ratio = self.cached_worst_ratio.max(other.cached_worst_ratio);
         self.cached_over_2x += other.cached_over_2x;
+        self.dynamic_frames += other.dynamic_frames;
+        self.dynamic_ms += other.dynamic_ms;
+        self.dynamic_libass_ms += other.dynamic_libass_ms;
+        self.dynamic_worst_ratio = self.dynamic_worst_ratio.max(other.dynamic_worst_ratio);
+        self.dynamic_over_2x += other.dynamic_over_2x;
+        self.static_frames += other.static_frames;
+        self.static_ms += other.static_ms;
+        self.static_libass_ms += other.static_libass_ms;
         if other.worst_ratio_slow > self.worst_ratio_slow {
             self.worst_ratio_slow = other.worst_ratio_slow;
             self.worst_ratio_slow_time = other.worst_ratio_slow_time;
@@ -851,6 +1078,7 @@ impl Stats {
                 interior: frame.interior,
                 partial: frame.partial,
                 coverage: frame.coverage,
+                dynamic: frame.dynamic,
             }));
         self.frames_detail.extend_from_slice(&other.frames_detail);
     }
@@ -869,6 +1097,25 @@ impl Stats {
         } else {
             self.total_difference as f64 / self.pixels as f64
         }
+    }
+
+    /// Per-cause timing for dynamic frames where libass actually did work.
+    fn dynamic_causes(&self) -> Vec<(&'static str, usize, f64, f64)> {
+        let mut rows: Vec<(&'static str, usize, f64, f64)> = Vec::new();
+        for frame in &self.frames {
+            if !frame.dynamic || frame.libass_ms < 0.2 {
+                continue;
+            }
+            if let Some(row) = rows.iter_mut().find(|row| row.0 == frame.cause) {
+                row.1 += 1;
+                row.2 += frame.ms;
+                row.3 += frame.libass_ms;
+            } else {
+                rows.push((frame.cause, 1, frame.ms, frame.libass_ms));
+            }
+        }
+        rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        rows
     }
 
     fn print(&self, name: &str) {
@@ -892,6 +1139,28 @@ impl Stats {
                 self.worst_ratio_libass_ms,
                 self.max_ratio_frames
             );
+        }
+        if self.dynamic_frames + self.static_frames > 0 {
+            if self.static_frames > 0 {
+                eprintln!(
+                    "  static frames: {} mean {:.3} ms vs libass {:.3} ms ({:.2}x)",
+                    self.static_frames,
+                    self.static_ms / self.static_frames as f64,
+                    self.static_libass_ms / self.static_frames as f64,
+                    self.static_ms / self.static_libass_ms.max(f64::MIN_POSITIVE),
+                );
+            }
+            if self.dynamic_frames > 0 {
+                eprintln!(
+                    "  dynamic frames: {} mean {:.3} ms vs libass {:.3} ms ({:.2}x), worst {:.2}x, {} > 2x (libass >= 0.2 ms)",
+                    self.dynamic_frames,
+                    self.dynamic_ms / self.dynamic_frames as f64,
+                    self.dynamic_libass_ms / self.dynamic_frames as f64,
+                    self.dynamic_ms / self.dynamic_libass_ms.max(f64::MIN_POSITIVE),
+                    self.dynamic_worst_ratio,
+                    self.dynamic_over_2x,
+                );
+            }
         }
         for frame in self.worst_frames() {
             eprintln!("  worst frame: {frame}");
