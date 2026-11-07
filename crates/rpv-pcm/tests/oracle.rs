@@ -1,6 +1,6 @@
 //! PCM oracle tests against FFmpeg.
 //!
-//! Every sample layout is generated from a FATE reference WAV, decoded by this crate and compared
+//! Every sample layout is generated from a synthetic sine, decoded by this crate and compared
 //! with FFmpeg's integer output for the very same bytes. 24-bit samples are compared through
 //! `s32le` (FFmpeg left aligns them); the crate keeps them right aligned, so the test shifts.
 //!
@@ -22,7 +22,6 @@ fn workspace() -> PathBuf {
 struct Case {
     name: &'static str,
     codec: &'static str,
-    source: &'static str,
     rate: u32,
     channels: u16,
     bits: u32,
@@ -35,7 +34,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "u8",
         codec: "pcm_u8",
-        source: "luckynight_2ch_44kHz_s16.wav",
+
         rate: 44_100,
         channels: 2,
         bits: 8,
@@ -45,7 +44,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s8",
         codec: "pcm_s8",
-        source: "luckynight_2ch_44kHz_s16.wav",
+
         rate: 44_100,
         channels: 2,
         bits: 8,
@@ -55,7 +54,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s16le",
         codec: "pcm_s16le",
-        source: "luckynight_2ch_44kHz_s16.wav",
+
         rate: 44_100,
         channels: 2,
         bits: 16,
@@ -65,7 +64,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s16be",
         codec: "pcm_s16be",
-        source: "luckynight_2ch_44kHz_s16.wav",
+
         rate: 44_100,
         channels: 2,
         bits: 16,
@@ -75,7 +74,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s24le",
         codec: "pcm_s24le",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 24,
@@ -85,7 +84,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s24be",
         codec: "pcm_s24be",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 24,
@@ -95,7 +94,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s32le",
         codec: "pcm_s32le",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 32,
@@ -105,7 +104,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "s32be",
         codec: "pcm_s32be",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 32,
@@ -115,7 +114,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "f32le",
         codec: "pcm_f32le",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 32,
@@ -125,7 +124,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "f32be",
         codec: "pcm_f32be",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 32,
@@ -135,7 +134,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "f64le",
         codec: "pcm_f64le",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 64,
@@ -145,7 +144,7 @@ const CASES: [Case; 12] = [
     Case {
         name: "f64be",
         codec: "pcm_f64be",
-        source: "divertimenti_2ch_96kHz_s24.wav",
+
         rate: 96_000,
         channels: 2,
         bits: 64,
@@ -181,7 +180,7 @@ fn stream(name: &str, rate: u32, channels: u16) -> StreamInfo {
 
 fn raw_path(case: &Case) -> PathBuf {
     workspace()
-        .join("target/pcm-corpus")
+        .join("target/pcm-synthetic-corpus")
         .join(format!("{}.raw", case.name))
 }
 
@@ -190,13 +189,30 @@ fn generate(case: &Case) -> bool {
     if path.is_file() {
         return true;
     }
-    let source = workspace()
-        .join("target/fate/audio-reference")
-        .join(case.source);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let status = Command::new("nice")
-        .args(["-n", "19", "ffmpeg", "-v", "error", "-y", "-i"])
-        .arg(&source)
-        .args(["-c:a", case.codec, "-f", case.name])
+        .args([
+            "-n",
+            "19",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-threads",
+            "2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=997:sample_rate=48000:duration=0.25",
+            "-ar",
+            &case.rate.to_string(),
+            "-ac",
+            "2",
+            "-c:a",
+            case.codec,
+            "-f",
+            case.name,
+        ])
         .arg(&path)
         .status()
         .expect("ffmpeg");

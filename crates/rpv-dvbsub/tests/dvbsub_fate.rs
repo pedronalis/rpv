@@ -24,6 +24,7 @@ const SAMPLE: &str = "target/fate/sub/dvbsubtest_filter.ts";
 const STREAM: u32 = 2;
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn fate_dvbsub_sample_matches_ffmpeg() {
     let sample = workspace().join(SAMPLE);
     assert!(

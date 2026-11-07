@@ -237,10 +237,8 @@ fn ensure_corpus() -> PathBuf {
 fn committed_and_generated_fixtures_match_ffmpeg() {
     let corpus = ensure_corpus();
     let mut paths = vec![
-        workspace().join("test-data/mp4-alac.mp4"),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/alac-20.m4a"),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/alac-32.m4a"),
-        workspace().join("target/fate/lossless-audio/inside.m4a"),
     ];
     if let Ok(entries) = std::fs::read_dir(&corpus) {
         let mut generated: Vec<PathBuf> = entries

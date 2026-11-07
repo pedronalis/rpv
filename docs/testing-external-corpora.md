@@ -1,0 +1,88 @@
+# Testes CPU e corpus externos
+
+A suíte normal dos crates integrados do DeepSeek não exige `target/fate`, `test-data` previamente gerado nem arquivos de `/media`. FFmpeg/ffprobe, compilador C, pkg-config, libass-devel e as fontes instaladas continuam sendo ferramentas dos oráculos; nenhum decodificador externo entra no produto. Os testes de renderização do ASS usam o libass somente como referência CPU.
+
+Durante uma prova de timing, não rode o workspace nem testes de `rpv`/Vulkan/janela. Use somente os pacotes CPU explícitos, com `quiet-run nice -n 19 cargo test -j 4 -p <crate>`. Não sobrescreva `target/release/rpv` nem `rpv-timing-check`: o supervisor confere os hashes desses arquivos. Para qualquer build release novo use `CARGO_TARGET_DIR=target/fase3-build`.
+
+## Inventário dos 18 crates novos
+
+| Crate | Suíte normal | Provas externas opt-in |
+| --- | --- | --- |
+| rpv-ass | Parser e mutação com `tests/fixtures/sample.ass` | Contagens de episódios reais e mutação longa com extração real |
+| rpv-assrender | Fontes/layout/raster sintéticos; amostra árabe versionada em `tests/fixtures/sample.ass`; fuzz curto | Cinco episódios para fontes, caixas e pixels; libass de depuração para caixas internas; integral a cada 0,5 s |
+| rpv-pgs | Display sets sintéticos e mutação sintética | Três filmes e mutação longa com corpus extraído |
+| rpv-webvtt | Parser, spans e mutação com seeds internos | FATE WebVTT, round-trip WebM e mutação longa |
+| rpv-vobsub | SPUs sintéticos, HD/menu contra FFmpeg, mutação sintética | IDX/SUB FATE, pares reais e campanha longa |
+| rpv-dvbsub | Pacotes sintéticos de 2/4/8 bits e mutação sintética | FATE DVB e campanha longa |
+| rpv-flac | Fixture `tests/data/tiny.flac`, sintéticos e mutação sobre fixture | FATE/reais/Matroska/performance e mutação longa |
+| rpv-ogg | Páginas Ogg sintéticas | Quatro testes de abertura/busca/truncamento/CRC sobre FATE e campanha longa |
+| rpv-vorbis | Ogg/MKV versionados e mutação | Corpus FATE e álbuns reais |
+| rpv-mp3 | Fixture `tests/data/sine.mp3` contra FFmpeg e mutação curta | FATE, arquivos reais, mutação longa |
+| rpv-opus | Fixtures e vetores versionados em `tests/data`; timeline, canais, mutações | Métricas espectrais pesadas já ignoradas, referências completas e arquivos reais |
+| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC rejeitado, ADTS); episódios reais |
+| rpv-ac3 | Sintéticos/header e pacote vazio | FATE AC-3/E-AC-3, quatro testes de containers e arquivos reais |
+| rpv-pcm | Layouts sintéticos, raw gerado de seno e containers gerados pelo teste | Mutação longa também pode usar corpus raw local |
+| rpv-alac | Fixtures versionadas 20/32 bits, oráculo multicanal gerado pelo teste e mutação curta | Mutação longa também inclui corpus 16/24 bits gerado |
+| rpv-ts | PAT/PMT/PES/streams sintéticos | Script TS, FATE, busca/truncamento e campanha longa |
+| rpv-avi | RIFF/index/seek sintéticos em memória | Script AVI, FATE packed B-frames e campanhas |
+| rpv-ps | MPEG-PS/VOB gerados automaticamente; mutação em `tests/data/tiny.vob` | FATE e VobSub, campanha longa |
+
+As campanhas curtas usam somente fixtures versionadas ou seeds em memória. As campanhas longas continuam opt-in (`#[ignore]`) e podem ampliar o corpus com dados locais. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
+
+## Fixtures novas versionadas
+
+AAC: tons de 5.120 amostras, mono 44,1 kHz e stereo 48 kHz. Desativar edit list e terminar no limite de bloco evita confundir o oráculo do codec com descarte final do container. Os dois PCM decodificados são comparados integralmente com FFmpeg, mesma contagem, pico < 2e-6 e RMS < 2e-7.
+
+```sh
+quiet-run nice -n 19 ffmpeg -v error -y -f lavfi -i sine=frequency=997:sample_rate=44100 -af atrim=end_sample=5120 -ac 1 -c:a aac -b:a 64k -threads 4 -use_editlist 0 crates/rpv-aac/tests/data/mono.m4a
+quiet-run nice -n 19 ffmpeg -v error -y -f lavfi -i sine=frequency=440:sample_rate=48000 -af atrim=end_sample=5120 -ac 2 -c:a aac -b:a 96k -threads 4 -use_editlist 0 crates/rpv-aac/tests/data/stereo.m4a
+quiet-run nice -n 19 ffmpeg -v error -y -i crates/rpv-aac/tests/data/mono.m4a -c copy -threads 4 -f adts crates/rpv-aac/tests/data/mono.aac
+quiet-run nice -n 19 ffmpeg -v error -y -filter_threads 1 -f lavfi -i testsrc2=size=256x144:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 0.24 -c:v mpeg2video -threads 2 -q:v 5 -c:a ac3 -b:a 192k -f vob crates/rpv-ps/tests/data/tiny.vob
+```
+
+A amostra ASS de 562 bytes é o mesmo texto sintético árabe usado pelo dsh desde a fase 1, agora versionado no crate do renderer. Não copiar episódios/fontes anexadas do acervo para o Git. Os arquivos Opus já integrados pelo dsh são preservados; o limite aproximado de 1 MB vale para as fixtures adicionadas nesta integração.
+
+## Preparar e executar provas externas
+
+Comandos a partir da raiz, somente quando a prova de timing terminar. Os downloads são opcionais e não fazem parte de `cargo test`.
+
+```sh
+mkdir -p target/fate
+# Cada diretório contém as referências públicas consumidas pelos testes.
+for corpus in aac ac3 eac3 sub ogg vorbis mp3-conformance lossless-audio audio-reference mpegts mpegps mpeg2 avi; do
+    mkdir -p "target/fate/$corpus"
+    nice -n 19 rsync -rt "rsync://fate-suite.ffmpeg.org/fate-suite/$corpus/" "target/fate/$corpus/"
+done
+quiet-run nice -n 19 sh scripts/generate-ts.sh
+quiet-run nice -n 19 sh scripts/generate-avi.sh
+quiet-run nice -n 19 cargo test -j 4 -p rpv-aac --test oracle -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-webvtt --test oracle -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-vobsub --test fate_vobsub -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-dvbsub --test dvbsub_fate -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-ogg --test ogg-open -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-ac3 --test fate --test containers -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-ts -p rpv-avi -p rpv-ps --test oracle -- --ignored --nocapture
+```
+
+Nos testes reais, a lista de caminhos de leitura está nos respectivos `tests/real*.rs`, `pgs_movies.rs`, `layout_libass.rs` e `raster_libass.rs`. Conferir que os arquivos existem antes de executar: os testes legados podem anunciar skip quando o acervo falta. `/media` permanece somente leitura.
+
+```sh
+quiet-run nice -n 19 cargo test -j 4 -p rpv-ass --test real_episodes -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-pgs --test pgs_movies -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-vobsub --test real_vobsub -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test real_font_selection -- --ignored --nocapture
+quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test layout_libass real_anime_ink_boxes_match_libass -- --ignored --nocapture
+CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass real_episodes_match_libass -- --ignored --nocapture
+```
+
+Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC usa `mutation_fuzz` sem `--ignored`; ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
+
+## Manifesto das fixtures adicionadas
+
+| Arquivo | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `crates/rpv-aac/tests/data/mono.m4a` | 2030 | `4d8b5254329bba6113f8ffb4b7fbf74843fd209b38e3a846a61370fb453835e3` |
+| `crates/rpv-aac/tests/data/stereo.m4a` | 2241 | `e7be2dc033980dff5cd67f692ffcca84a12001bd36f74752c121cf4c15cc54b1` |
+| `crates/rpv-aac/tests/data/mono.aac` | 1286 | `1cb7a9df12b0079b2c2346c5589a3de3318fa0136023323baca4f0ecd44c73af` |
+| `crates/rpv-assrender/tests/fixtures/sample.ass` | 562 | `0e49a835c4e1f9548e69c6b05ba919260bac57739b7c03c8938fa89c5e56b6e1` |
+| `crates/rpv-ps/tests/data/tiny.vob` | 30720 | `74fff2ddd06c9ef47be2eae2c8e1d02f75167534bc60bea51470c1c08cc63f23` |

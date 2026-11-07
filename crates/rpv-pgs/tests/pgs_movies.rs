@@ -202,6 +202,7 @@ fn compare_movie(file: &Path) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn three_real_movies_match_ffmpeg() {
     let filter = std::env::var("RPV_PGS_MOVIE").ok();
     for movie in MOVIES {

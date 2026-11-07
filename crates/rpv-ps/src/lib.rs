@@ -25,11 +25,7 @@ use rpv_core::{
     container::{Input, invalid},
     *,
 };
-use std::{
-    collections::VecDeque,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::VecDeque, path::Path, time::Duration};
 
 /// FFmpeg scans at most this many bytes for the next start code.
 const MAX_SYNC: u64 = 100_000;
@@ -104,7 +100,9 @@ struct Track {
 impl Track {
     fn keyframe(&self, data: &[u8]) -> bool {
         match self.kind {
-            StreamKind::Video => matches!(self.codec, Codec::Mpeg1 | Codec::Mpeg2) && is_i_picture(data),
+            StreamKind::Video => {
+                matches!(self.codec, Codec::Mpeg1 | Codec::Mpeg2) && is_i_picture(data)
+            }
             StreamKind::Audio | StreamKind::Subtitle => true,
         }
     }
@@ -169,8 +167,7 @@ impl Track {
                     if let (Some(samples), Some((rate, _, _))) = (pcm_samples, self.pcm) {
                         self.audio_cur = Some(add_stable(cur, samples, u64::from(rate)));
                     } else if let Some(rate) = self.audio_bytes_per_tick {
-                        self.audio_cur =
-                            Some(cur + (data.len() as f64 / rate).round() as i64);
+                        self.audio_cur = Some(cur + (data.len() as f64 / rate).round() as i64);
                     }
                 }
                 self.audio_bytes += data.len() as u64;
@@ -186,7 +183,13 @@ impl Track {
         }
     }
 
-    fn feed(&mut self, data: &[u8], pts: Option<i64>, dts: Option<i64>, out: &mut VecDeque<Packet>) {
+    fn feed(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+        dts: Option<i64>,
+        out: &mut VecDeque<Packet>,
+    ) {
         let mut frames: Vec<Frame> = Vec::new();
         match &mut self.parser {
             Parser::Video(splitter) => splitter.feed(data, pts, dts, &mut frames),
@@ -500,9 +503,9 @@ impl PsDemuxer {
                     if code == 0x1bc {
                         let at = self.pos + 2;
                         let available = self.reader.len().saturating_sub(at);
-                        let data =
-                            self.reader
-                                .vec(at, (u64::from(len)).min(available) as usize)?;
+                        let data = self
+                            .reader
+                            .vec(at, (u64::from(len)).min(available) as usize)?;
                         parse_psm(&data, &mut self.es_types);
                     }
                     self.pos = (self.pos + 2 + u64::from(len)).min(self.reader.len());
@@ -516,8 +519,7 @@ impl PsDemuxer {
             }
             let declared = self.word(self.pos)?;
             self.pos += 2;
-            let Some((id, pts, dts, mut left, raw_ac3)) =
-                self.parse_pes_header(code, declared)?
+            let Some((id, pts, dts, mut left, raw_ac3)) = self.parse_pes_header(code, declared)?
             else {
                 continue;
             };
@@ -763,7 +765,10 @@ impl PsDemuxer {
                 at = code_at + 4;
                 continue;
             }
-            let Ok(data) = self.reader.read(code_at, (len - code_at).min(4096) as usize) else {
+            let Ok(data) = self
+                .reader
+                .read(code_at, (len - code_at).min(4096) as usize)
+            else {
                 return Ok(None);
             };
             if let Some((_, Some(pts), dts)) = parse_timestamp_fields(data) {

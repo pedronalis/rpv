@@ -3,8 +3,8 @@
 use crate::bits::Bits;
 use crate::huffman::{Huffman, Tree};
 use crate::imdct::{self, Transform, WindowSet};
-use crate::tables::{self, Codebook, CODEBOOKS, TNS_MAPS};
-use crate::{swb_tables, swb_tables_960, CPE, SCE};
+use crate::tables::{self, CODEBOOKS, Codebook, TNS_MAPS};
+use crate::{CPE, SCE, swb_tables, swb_tables_960};
 use rpv_core::{Error, Result};
 
 pub const ONLY_LONG: u8 = 0;
@@ -433,11 +433,13 @@ fn decode_gain_control(ch: &mut Channel, bits: &mut Bits) -> Result<()> {
         for wd in 0..MODE[mode][0] {
             let adjust = bits.read(3)? as usize;
             for _ in 0..adjust {
-                bits.skip(4 + if wd == 0 && MODE[mode][1] == 1 {
-                    4
-                } else {
-                    MODE[mode][2]
-                })?;
+                bits.skip(
+                    4 + if wd == 0 && MODE[mode][1] == 1 {
+                        4
+                    } else {
+                        MODE[mode][2]
+                    },
+                )?;
             }
         }
     }
@@ -614,8 +616,12 @@ pub fn apply_dependent_coupling(
     cce: &Element,
     index: usize,
 ) {
-    let Some(coupling) = &cce.coupling else { return };
-    let Some(row) = coupling.gain.get(index) else { return };
+    let Some(coupling) = &cce.coupling else {
+        return;
+    };
+    let Some(row) = coupling.gain.get(index) else {
+        return;
+    };
     let ics = &cce.channels[0].ics;
     let stride = cce.channels[0].coeffs.len() / ics.num_windows.max(1);
     let swb = &ics.swb;
@@ -650,8 +656,12 @@ pub fn apply_independent_coupling(
     index: usize,
     m: usize,
 ) {
-    let Some(coupling) = &cce.coupling else { return };
-    let Some(row) = coupling.gain.get(index) else { return };
+    let Some(coupling) = &cce.coupling else {
+        return;
+    };
+    let Some(row) = coupling.gain.get(index) else {
+        return;
+    };
     let g_value = row.first().copied().unwrap_or(0.0);
     for n in 0..m {
         target.channels[target_ch].output[n] += g_value * cce.channels[0].output[n];
@@ -960,7 +970,6 @@ fn apply_tns(ch: &mut Channel, m: usize) {
                     ch.coeffs[pos] -= ch.coeffs[prev] * lpc[i - 1];
                 }
             }
-
         }
     }
 }
@@ -1042,8 +1051,7 @@ pub fn synthesize_element(
                     sw,
                     h / 2,
                 );
-                out[copy_len + 4 * h..copy_len + 4 * h + h / 2]
-                    .copy_from_slice(&temp[..h / 2]);
+                out[copy_len + 4 * h..copy_len + 4 * h + h / 2].copy_from_slice(&temp[..h / 2]);
                 ch.overlap[..h / 2].copy_from_slice(&temp[h / 2..]);
                 for b in 5..8 {
                     imdct::fmul_window(
@@ -1055,8 +1063,7 @@ pub fn synthesize_element(
                         h / 2,
                     );
                 }
-                ch.overlap[copy_len..copy_len + h / 2]
-                    .copy_from_slice(&buf[7 * h + h / 2..m]);
+                ch.overlap[copy_len..copy_len + h / 2].copy_from_slice(&buf[7 * h + h / 2..m]);
             } else {
                 imdct::fmul_window(
                     &mut out,
@@ -1113,9 +1120,7 @@ pub fn skip_fill(bits: &mut Bits, count: usize) -> Result<bool> {
         for _ in 0..bytes {
             signature.push(bits.read(8)? as u8);
         }
-        libfaac = signature
-            .windows(7)
-            .any(|window| window == b"libfaac");
+        libfaac = signature.windows(7).any(|window| window == b"libfaac");
 
         bits.skip(total - 13 - bytes * 8)?;
     } else {

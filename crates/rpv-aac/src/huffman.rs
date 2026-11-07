@@ -45,8 +45,9 @@ impl Huffman {
 
     pub fn new_scalefactors() -> Self {
         Self {
-            trees: vec![Self::build(&tables::SF_CODES, &tables::SF_BITS)
-                .expect("scalefactor codebook")],
+            trees: vec![
+                Self::build(&tables::SF_CODES, &tables::SF_BITS).expect("scalefactor codebook"),
+            ],
         }
     }
 

@@ -232,6 +232,7 @@ fn check_ffmpeg_float(name: &str) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn ac3_fate_matches_reference() {
     for name in AC3_FILES {
         check_fate_reference(name);
@@ -240,6 +241,7 @@ fn ac3_fate_matches_reference() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn eac3_fate_matches_reference() {
     for name in EAC3_FILES {
         check_fate_reference(name);
@@ -248,6 +250,7 @@ fn eac3_fate_matches_reference() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn invalid_input_does_not_panic() {
     let mut decoder = Decoder::new(&stream(Codec::Ac3)).expect("decoder");
     for data in [
@@ -273,6 +276,7 @@ fn invalid_input_does_not_panic() {
 /// seconds; `RPV_FUZZ_SECS=600` performs the ten-minute run required by the
 /// task.
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn mutation_never_panics() {
     let seconds: u64 = std::env::var("RPV_FUZZ_SECS")
         .ok()

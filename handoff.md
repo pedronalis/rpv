@@ -8,9 +8,18 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 - 1.4: o áudio agora espera os quadros já enfileirados ao sair do preroll; desvio no isolado caiu de 19,9 para 9,3 ms. Prova com som real fica para a 1.12.
 - Lint da toolchain nova (clippy 1.98) e `cargo fmt` aplicados no workspace.
 
+## Integração DeepSeek em andamento — 07/11, 12h14
+
+- Merge local **8d14860**, origem fixa **4e4382b1481bf75cd9d36281c5eaf2eb6b470ad1** de `~/dev/worktrees/rpv-dsh:dsh/adianta`; nenhum conflito/push/instalação. 18 crates CPU novos e adições MKV/MP4/texto.
+- Plano fase 3 promovido para `docs/plans/2026-11-06-fase3-legendas.md`, ligado na linha 3 do plano mestre. 3.2–3.6 marcadas com provas históricas do dsh; Courier 81/82 e caixas 18.132/19.467 explicitam diferenças, não igualdade total.
+- Testes autocontidos: fixtures AAC 5.557 bytes, ASS 562 bytes e VOB sintético pequeno versionados; demais externos ignorados explicitamente, comandos em `docs/testing-external-corpora.md`. Mutação curta usa só fixture/seed, longa conserva corpus externo. AAC vazio/ruído ADTS reproduziu divisão por zero; regressão vermelha no antigo e verde após não avançar next_pts sem blocos.
+- CPU atual: **363 passaram, zero falhas, 71 ignorados** nos 18 novos + texto/MKV/MP4, nice19/j4; Clippy todos os targets desses pacotes e fmt verdes. Strace dos 18 novos: zero consultas a `/media`, FATE ou test-data. Texto FreeType repetido: **2,012/6,237/1,623**, sem regressão. Logs `target/dsh-cpu-*`, relatório `target/dsh-integration-cpu-results.json`.
+- **Supervisor intocado, tentativa 2 RUNNING desde 12h05m55 (~12h06).** A tentativa 1 é CONTAMINATED: 74,8 min limpos/zero perdas/cadência/6,367ms, quatro intervalos somente ao religar a tela às11h53m37. Não classificar como falha válida nem aprovação. Não rodar workspace/rpv/Vulkan/janela até a integral terminar (~13h50); somente crates CPU nice19/j4. A suíte workspace em voo foi interrompida por SIGINT apenas na árvore própria; gates completos ficam pendentes. Não sobrescrever os release hashes congelados; continuam idênticos.
+- Próxima ação desta frente: encerrar gates completos após o resultado da integral, depois iniciar a integração 3.7 do renderer/bitmaps no player; provas gráficas ficam após liberação do isolado. O supervisor continua responsável pela 2.11; fase 2 inteira ainda aberta.
+
 ## Próximo
 
-**Nova ordem do orquestrador — supervisor DPMS ARMADO (07/11, 10h29).** Não investigar WSI/driver agora. Candidato `8ba2d5b` preservado; nenhuma mudança em `crates/`.
+**Nova ordem do orquestrador — supervisor DPMS ARMADO (07/11, 10h29).** Não investigar WSI/driver agora. Candidato congelado `8ba2d5b` preservado; fontes de `main` já receberam o merge CPU, sem reconstruir os binários do supervisor.
 
 - Serviço **`rpv-phase2-dpms-proof.service`**, PID inicial **711926**, fora da sessão interativa via `systemd-run --user`. Estado em `target/phase2-dpms-supervisor/run/state.json`; eventos e DPMS em `events.jsonl`/`dpms.jsonl` no mesmo diretório. Consulta `systemctl --user status rpv-phase2-dpms-proof.service`; parada `systemctl --user stop rpv-phase2-dpms-proof.service` (envia SIGINT somente à prova própria e preserva logs antes do down). Sobrevive ao fechamento do terminal; serviço transitório, sem habilitação no boot.
 - Espera **DP-4 e HDMI-A-4 com dpmsStatus=false por 120 s contínuos**. Sonda real SOMENTE LEITURA `hyprctl -j monitors` a cada ~1 s, registro por minuto e em mudanças. Falha de leitura/tela ausente/extra/estado desconhecido ou lacuna >5 s zera a qualificação; em execução contamina. As duas telas estavam ligadas ao armar: WAITING, tentativa0, nenhum filho/GPU de teste iniciado.

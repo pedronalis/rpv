@@ -10,7 +10,10 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn corpus(include_external: bool) -> Vec<Vec<u8>> {
+    if !include_external {
+        return vec![include_bytes!("data/tiny.vob").to_vec()];
+    }
     let root = root();
     let mut paths: Vec<PathBuf> = Vec::new();
     for name in [
@@ -64,7 +67,7 @@ fn exercise(data: Vec<u8>) {
 
 #[test]
 fn mutation_smoke() {
-    let corpus = corpus();
+    let corpus = corpus(false);
     if corpus.is_empty() {
         return;
     }
@@ -87,7 +90,7 @@ fn mutation_campaign() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(600);
-    let corpus = corpus();
+    let corpus = corpus(true);
     if corpus.is_empty() {
         return;
     }

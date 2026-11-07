@@ -47,6 +47,7 @@ struct Track {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_anime_font_selection_matches_libass() {
     let episodes: Vec<&str> = EPISODES
         .iter()

@@ -25,6 +25,7 @@ const PAIRS: [(&str, &str); 3] = [
 ];
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_idx_sub_pairs_match_ffmpeg() {
     let mut checked = 0usize;
     let mut subtitles = 0usize;

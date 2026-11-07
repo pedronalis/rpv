@@ -20,13 +20,7 @@ fn reference(path: &Path, ordinal: usize) -> Result<Vec<f32>, String> {
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
-        .args([
-            "-map",
-            &format!("0:a:{ordinal}"),
-            "-f",
-            "f32le",
-            "-",
-        ])
+        .args(["-map", &format!("0:a:{ordinal}"), "-f", "f32le", "-"])
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {

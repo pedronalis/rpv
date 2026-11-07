@@ -74,7 +74,6 @@ impl<'a> Bits<'a> {
         Self { data, pos }
     }
 
-
     pub fn peek(&self, n: u32) -> u32 {
         let mut value = 0u32;
         for i in 0..n as usize {
@@ -511,19 +510,11 @@ impl Dsp {
                 let n = if g.switch_point { 17 } else { 18 };
                 let mut j = 0usize;
                 for _ in 0..n {
-                    g.scale_factors[j] = if slen1 > 0 {
-                        bits.read(slen1) as u8
-                    } else {
-                        0
-                    };
+                    g.scale_factors[j] = if slen1 > 0 { bits.read(slen1) as u8 } else { 0 };
                     j += 1;
                 }
                 for _ in 0..18 {
-                    g.scale_factors[j] = if slen2 > 0 {
-                        bits.read(slen2) as u8
-                    } else {
-                        0
-                    };
+                    g.scale_factors[j] = if slen2 > 0 { bits.read(slen2) as u8 } else { 0 };
                     j += 1;
                 }
                 for _ in 0..3 {
@@ -538,11 +529,7 @@ impl Dsp {
                     if (g.scfsi & (0x8 >> k)) == 0 {
                         let slen = if k < 2 { slen1 } else { slen2 };
                         for _ in 0..n {
-                            g.scale_factors[j] = if slen > 0 {
-                                bits.read(slen) as u8
-                            } else {
-                                0
-                            };
+                            g.scale_factors[j] = if slen > 0 { bits.read(slen) as u8 } else { 0 };
                             j += 1;
                         }
                     } else {
@@ -603,7 +590,13 @@ impl Dsp {
         self.huffman(bits, g, &exponents, end)
     }
 
-    fn huffman(&self, bits: &mut Bits<'_>, g: &mut Granule, exponents: &[i16; 576], end: usize) -> bool {
+    fn huffman(
+        &self,
+        bits: &mut Bits<'_>,
+        g: &mut Granule,
+        exponents: &[i16; 576],
+        end: usize,
+    ) -> bool {
         let mut s_index = 0usize;
         for region in 0..3 {
             let pairs = g.region_size[region] as usize;
@@ -769,12 +762,7 @@ impl Dsp {
     }
 
     /// IMDCT and overlap-add for one granule, writing 18 blocks of 32 subband samples.
-    pub fn imdct(
-        &self,
-        g: &Granule,
-        overlap: &mut [[f32; 18]; 32],
-        out: &mut [[f32; 32]; 18],
-    ) {
+    pub fn imdct(&self, g: &Granule, overlap: &mut [[f32; 18]; 32], out: &mut [[f32; 32]; 18]) {
         let long_end = if g.block_type == 2 {
             if g.switch_point { 2 } else { 0 }
         } else {
@@ -1189,14 +1177,8 @@ mod tests {
             *value = (index + 1) as f32;
         }
         stereo(
-            dsp,
-            &mut left,
-            &mut right,
-            &granule,
-            &granule,
-            1, // intensity stereo only
-            false,
-            0,
+            dsp, &mut left, &mut right, &granule, &granule, 1, // intensity stereo only
+            false, 0,
         );
         // `IS_TABLE[0][0] == 0` and `IS_TABLE[1][0] == 1`, so the left channel is muted and
         // the right channel must receive every original left sample.
@@ -1255,8 +1237,7 @@ mod tests {
             for _ in 0..200 {
                 let mut subband = [0.0f32; 32];
                 for sample in &mut subband {
-                    let phase = std::f64::consts::TAU * (band as f64 + 0.5) / 2.0
-                        * n as f64;
+                    let phase = std::f64::consts::TAU * (band as f64 + 0.5) / 2.0 * n as f64;
                     *sample = phase.cos() as f32;
                     n += 1;
                 }

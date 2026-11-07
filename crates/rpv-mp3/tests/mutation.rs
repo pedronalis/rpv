@@ -35,11 +35,14 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn corpus(include_external: bool) -> Vec<Vec<u8>> {
     let mut corpus = Vec::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sine.mp3");
     if let Ok(data) = fs::read(fixture) {
         corpus.push(data);
+    }
+    if !include_external {
+        return corpus;
     }
     let folder = workspace().join("target/fate/mp3-conformance");
     if let Ok(entries) = fs::read_dir(folder) {
@@ -119,8 +122,8 @@ fn stream() -> StreamInfo {
     }
 }
 
-fn campaign(seconds: u64) -> u64 {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) -> u64 {
+    let corpus = corpus(include_external);
     println!(
         "mp3 fuzz: {} files, seed {SEED:#018x}, {seconds}s",
         corpus.len()
@@ -171,7 +174,7 @@ fn campaign(seconds: u64) -> u64 {
 
 #[test]
 fn mutation_smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
@@ -181,5 +184,5 @@ fn mutation_campaign() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(600);
-    campaign(seconds);
+    campaign(seconds, true);
 }

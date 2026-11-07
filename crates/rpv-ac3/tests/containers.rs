@@ -151,6 +151,7 @@ fn remux(input: &Path, output: &Path, args: &[&str]) {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn fate_ts_ac3_descriptor_matches_ffmpeg() {
     // The FATE TS declares the same PID first as MPEG audio and then as private
     // data with the AC-3 descriptor; the later declaration must win.
@@ -164,6 +165,7 @@ fn fate_ts_ac3_descriptor_matches_ffmpeg() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn mpeg_ts_matches_ffmpeg() {
     // Remux with the ATSC stream type (0x81), the layout a broadcast TS uses
     // for AC-3; this covers the table entry rather than the descriptor path.
@@ -179,6 +181,7 @@ fn mpeg_ts_matches_ffmpeg() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn mp4_ac3_matches_ffmpeg() {
     let input = workspace().join("target/fate/ac3/monsters_inc_5.1_448_small.ac3");
     let path = workspace().join("target/ac3-fixtures/ac3-5.1.mp4");
@@ -192,6 +195,7 @@ fn mp4_ac3_matches_ffmpeg() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn mkv_eac3_7_1_merges_dependent_substream() {
     let input = workspace().join("target/fate/eac3/the_great_wall_7.1.eac3");
     let path = workspace().join("target/ac3-fixtures/eac3-7.1.mkv");

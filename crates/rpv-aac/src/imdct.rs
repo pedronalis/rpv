@@ -28,12 +28,7 @@ impl Transform {
                 up[i * m + j] = (a * i_u).cos() as f32;
             }
         }
-        Self {
-            m,
-            half,
-            down,
-            up,
-        }
+        Self { m, half, down, up }
     }
 
     /// Inverse MDCT of `m` coefficients into `m` output samples.
@@ -94,11 +89,7 @@ fn kbd_window(window: &mut [f32], alpha: f64) {
     scale = 1.0 / (scale + 1.0);
     let mut sum = 0.0f64;
     for (i, value) in window.iter_mut().enumerate() {
-        sum += if i <= n / 2 {
-            temp[i]
-        } else {
-            temp[n - i]
-        };
+        sum += if i <= n / 2 { temp[i] } else { temp[n - i] };
         *value = (sum * scale).sqrt() as f32;
     }
 }

@@ -5,7 +5,7 @@
 //! `test/test.c`, then compared pixel by pixel. The report keeps the percentage of pixels whose
 //! largest channel difference is at most 12/255 and the mean absolute difference.
 //!
-//! `test-data/sample.ass` runs in the normal test. The real episodes from `/media/SSD/Animes`
+//! The checked-in `tests/fixtures/sample.ass` runs in the normal test. The real episodes from `/media/SSD/Animes`
 //! run 600 instants each by default (`RPV_RASTER_QUICK` lowers that to 120); the full every-0.5s
 //! pass is `full_real_episodes_match_libass`, which is `#[ignore]` because it renders every frame
 //! of five episodes.
@@ -32,7 +32,7 @@ const EPISODES: &[&str] = &[
     "/media/SSD/Animes/[Erai-raws] Ashita no Joe - 01 ~ 79 [1080p CR WEB-DL AVC EAC3][MultiSub]/[Erai-raws] Ashita no Joe - 44 [1080p CR WEB-DL AVC EAC3][MultiSub][74781C02].mkv",
 ];
 
-const SAMPLE: &str = "../../test-data/sample.ass";
+const SAMPLE: &str = "tests/fixtures/sample.ass";
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 const TOLERANCE: i32 = 12;
@@ -76,6 +76,7 @@ fn sample_ass_matches_libass() {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_episodes_match_libass() {
     real_episodes(false);
 }

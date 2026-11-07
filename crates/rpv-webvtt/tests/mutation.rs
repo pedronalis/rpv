@@ -59,7 +59,14 @@ fn seconds(default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn corpus(include_external: bool) -> Vec<Vec<u8>> {
+    if !include_external {
+        return SEEDS
+            .iter()
+            .map(|seed| seed.as_bytes().to_vec())
+            .chain(std::iter::once(Vec::new()))
+            .collect();
+    }
     let mut corpus: Vec<Vec<u8>> = SEEDS.iter().map(|seed| seed.as_bytes().to_vec()).collect();
     let dir = workspace().join("target/fate/sub");
     if let Ok(entries) = fs::read_dir(dir) {
@@ -224,8 +231,8 @@ impl Watchdog {
     }
 }
 
-fn campaign(seconds: u64) {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) {
+    let corpus = corpus(include_external);
     let dump = workspace().join("target/webvtt-fuzz-last-input");
     let watchdog = Watchdog::start(dump.clone(), PER_INPUT_LIMIT);
     let mut state = SEED;
@@ -258,13 +265,13 @@ fn campaign(seconds: u64) {
 
 #[test]
 fn mutations_smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
 #[ignore = "600-second deterministic WebVTT mutation campaign"]
 fn mutation_campaign() {
-    campaign(seconds(600));
+    campaign(seconds(600), true);
 }
 
 #[test]

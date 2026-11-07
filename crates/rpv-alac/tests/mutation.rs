@@ -16,7 +16,7 @@ use rpv_mkv::MkvDemuxer;
 use rpv_mp4::Mp4Demuxer;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -28,10 +28,6 @@ fn next(state: &mut u64) -> u64 {
     *state ^= *state >> 7;
     *state ^= *state << 17;
     *state
-}
-
-fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 struct Corpus {
@@ -83,19 +79,26 @@ fn load(path: &Path, corpus: &mut Vec<Corpus>, max_frames: usize) {
     }
 }
 
-fn corpus() -> Vec<Corpus> {
+fn corpus(include_external: bool) -> Vec<Corpus> {
     let mut corpus = Vec::new();
     for path in [
-        workspace().join("test-data/mp4-alac.mp4"),
-        workspace().join("test-data/alac-20.m4a"),
-        workspace().join("test-data/alac-32.m4a"),
-        workspace().join("target/alac-corpus/alac-16.m4a"),
-        workspace().join("target/alac-corpus/alac-51-24.m4a"),
-        workspace().join("target/alac-corpus/alac-71-24.m4a"),
-        workspace().join("target/alac-corpus/alac-16.mka"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/alac-20.m4a"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/alac-32.m4a"),
     ] {
         if path.is_file() {
             load(&path, &mut corpus, 24);
+        }
+    }
+    if include_external {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in [
+            "test-data/mp4-alac.mp4",
+            "target/alac-corpus/alac-16.m4a",
+            "target/alac-corpus/alac-51-24.m4a",
+            "target/alac-corpus/alac-71-24.m4a",
+            "target/alac-corpus/alac-16.mka",
+        ] {
+            load(&root.join(name), &mut corpus, 24);
         }
     }
     corpus
@@ -140,8 +143,8 @@ fn mutate(state: &mut u64, data: &mut Vec<u8>) {
     }
 }
 
-fn campaign(seconds: u64) {
-    let corpus = corpus();
+fn campaign(seconds: u64, include_external: bool) {
+    let corpus = corpus(include_external);
     assert!(!corpus.is_empty(), "no ALAC fixture for the fuzzer");
     let mut state = SEED;
     let start = Instant::now();
@@ -170,7 +173,11 @@ fn campaign(seconds: u64) {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => rejected += 1,
             Err(_) => {
-                let _ = std::fs::write(workspace().join("target/alac-fuzz-last-input.bin"), &data);
+                let _ = std::fs::write(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target/alac-fuzz-last-input.bin"),
+                    &data,
+                );
                 panic!("ALAC decoder panicked on a {rate} Hz frame");
             }
         }
@@ -184,7 +191,7 @@ fn campaign(seconds: u64) {
 
 #[test]
 fn smoke() {
-    campaign(2);
+    campaign(2, false);
 }
 
 #[test]
@@ -194,5 +201,5 @@ fn mutation_campaign() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(600);
-    campaign(seconds);
+    campaign(seconds, true);
 }

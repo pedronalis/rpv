@@ -187,6 +187,7 @@ fn mkv_cues(path: &Path) -> Vec<Cue> {
 }
 
 #[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn fate_samples_match_ffmpeg_and_survive_a_webm_round_trip() {
     let dir = sample_dir();
     if !dir.is_dir() {
