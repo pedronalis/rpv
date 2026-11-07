@@ -57,6 +57,18 @@ fn malformed_or_unbounded_packet_times_do_not_invent_a_visible_event() {
         p.duration = duration;
         assert!(parse_packet(&p, MS).is_none());
     }
+    let mut huge = good.clone();
+    huge.pts = Some(i64::MAX);
+    assert!(
+        parse_packet(
+            &huge,
+            Rational {
+                num: i64::MAX,
+                den: 1
+            }
+        )
+        .is_none()
+    );
     let mut p = good.clone();
     p.pts = None;
     assert!(parse_packet(&p, MS).is_none());

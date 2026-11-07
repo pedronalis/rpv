@@ -49,7 +49,12 @@ fn duplicate_packet_does_not_double_blend_and_seek_clears_old_images() {
         r.push_event(&e),
         "the same ReadOrder may be replayed after seek"
     );
-    assert!(!r.render(1100).images.is_empty());
+    let replay = r.render(1100);
+    assert!(!replay.images.is_empty());
+    assert!(
+        Arc::ptr_eq(&before.images[0].mask, &replay.images[0].mask),
+        "seek must retain the raster cache and font catalog"
+    );
 }
 
 #[test]
@@ -72,4 +77,21 @@ fn late_earlier_event_keeps_layer_and_read_order_blend_order() {
     assert!(colors.contains(&0x00ff_0000));
     assert!(colors.contains(&0xff00_0000));
     assert_eq!(colors.last(), Some(&0xff00_0000));
+}
+
+#[test]
+fn packet_style_uses_the_tracks_codec_private_style() {
+    let script = parse_script(&HEADER.replace("&H00FFFFFF", "&H000000FF"));
+    let mut r = Renderer::new(&script, FontSelector::new(&[], &[]));
+    let mut e = event(1, 1000, 1000, "&HFFFFFF&");
+    e.event.text = "{\\p1\\an7\\pos(10,10)}m 0 0 l 60 0 60 40 0 40".to_string();
+    e.event.spans = rpv_ass::parse_text(&e.event.text);
+    assert!(r.push_event(&e));
+    let frame = r.render(1000);
+    assert!(!frame.images.is_empty());
+    assert_eq!(
+        frame.images.last().unwrap().color,
+        0xff00_0000,
+        "the fill uses the CodecPrivate style; shadow masks may remain black"
+    );
 }
