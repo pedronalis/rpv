@@ -235,6 +235,17 @@ impl FaceShaper {
         Ok((!pen.outline.contours.is_empty()).then_some(pen.outline))
     }
 
+    /// Ratio between the em size FreeType uses and the requested pixel size. libass's
+    /// `` synthetic embolden strength comes from this em, not from the requested size.
+    pub fn em_ratio(&self) -> Result<f64> {
+        let font = self.font_ref()?;
+        let upem = font
+            .metrics(Size::unscaled(), LocationRef::default())
+            .units_per_em;
+        let span = libass_span(&font);
+        Ok(f64::from(upem) / f64::from(span.max(1)))
+    }
+
     /// FreeType's `REAL_DIM` size request scales the em so that `ascender - descender` equals
     /// the requested size. libass asks for that size, so outline units are `size / (asc - desc)`
     /// pixels each, not `size / upem`.

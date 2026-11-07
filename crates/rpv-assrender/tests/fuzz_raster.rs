@@ -64,8 +64,16 @@ const FRAGMENTS: &[&str] = &[
     "日本語の字幕とمرحبا and Ω",
 ];
 
-fn main_script(text: &str) -> String {
-    format!("{HEADER}Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{text}")
+const EFFECTS: &[&str] = &[
+    "",
+    "Banner;0;0;0",
+    "Banner;10;1;50",
+    "Scroll up;200;10;0",
+    "Scroll down;10;200;5",
+];
+
+fn main_script(text: &str, effect: &str) -> String {
+    format!("{HEADER}Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,{effect},{text}")
 }
 
 fn mutate(rng: &mut Rng, base: &str) -> String {
@@ -113,7 +121,8 @@ fn mutated_scripts_render_within_memory_and_time_limits() {
             mutate(&mut rng, &sample)
         } else {
             let fragment = FRAGMENTS[rng.below(FRAGMENTS.len())];
-            mutate(&mut rng, &main_script(fragment))
+            let effect = EFFECTS[rng.below(EFFECTS.len())];
+            mutate(&mut rng, &main_script(fragment, effect))
         };
         let script = parse_script(&text);
         let mut renderer = Renderer::new(&script, FontSelector::new(&[], &script.fonts));

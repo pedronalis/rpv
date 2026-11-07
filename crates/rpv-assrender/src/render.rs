@@ -75,10 +75,12 @@ where
     T: Send,
     R: Send,
 {
+    // Eight workers keep big sign frames fast without saturating an interactive machine; libass
+    // itself is single-threaded, so this is headroom, not a requirement.
     let threads = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(1)
-        .min(4)
+        .min(8)
         .min(items.len());
     if threads <= 1 {
         return items.into_iter().map(f).collect();
@@ -194,6 +196,10 @@ impl Renderer {
                         .map(|glyph| GlyphKey::relative(glyph, first.x, first.y))
                         .collect(),
                     flags,
+                    shadow_x: first.shadow.0.to_bits(),
+                    shadow_y: first.shadow.1.to_bits(),
+                    blur: first.blur.to_bits(),
+                    bevel: first.bevel,
                     phase_x: subpixel_phase(first.x),
                     phase_y: subpixel_phase(first.y),
                 };
@@ -462,6 +468,12 @@ fn shift_run_masks(masks: &RunMasks, dx: f64, dy: f64) -> RunMasks {
 struct RunKey {
     glyphs: Vec<GlyphKey>,
     flags: u8,
+    /// Run-level style. These only affect the combined bitmap (border/shadow shift, Gaussian and
+    /// box blur), not the per-glyph raw masks, so they stay out of `GlyphKey`.
+    shadow_x: u64,
+    shadow_y: u64,
+    blur: u64,
+    bevel: u8,
     /// Subpixel phase of the run origin, in 1/64 px. Glyph keys are relative, but coverage
     /// depends on where the outlines land inside the pixel grid. Keeping the phase in the key
     /// means a cached bitmap is only ever reused at the same phase, and then the remaining
@@ -489,10 +501,9 @@ struct GlyphKey {
     asc: u64,
     border_x: u64,
     border_y: u64,
-    shadow_x: u64,
-    shadow_y: u64,
-    blur: u64,
-    bevel: u8,
+    /// Only presence matters to the raw mask: an opaque box grows its minimum border when any
+    /// shadow is set.
+    has_shadow: bool,
     border_style: i32,
     pbo: u64,
     drawing: u64,
@@ -531,10 +542,7 @@ impl GlyphKey {
             asc: glyph.asc.to_bits(),
             border_x: glyph.border.0.to_bits(),
             border_y: glyph.border.1.to_bits(),
-            shadow_x: glyph.shadow.0.to_bits(),
-            shadow_y: glyph.shadow.1.to_bits(),
-            blur: glyph.blur.to_bits(),
-            bevel: glyph.bevel,
+            has_shadow: glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0,
             border_style: glyph.border_style,
             pbo: glyph.pbo.to_bits(),
             drawing: glyph
@@ -552,6 +560,174 @@ struct ClipKey {
     scale: u32,
     frame_w: u32,
     frame_h: u32,
+}
+
+/// Reproduces `FT_Outline_Embolden`, the routine libass uses for synthetic bold.
+///
+/// FreeType walks each contour, normalizes the incoming and outgoing segment directions and
+/// shifts the run of points between every pair of corners along the lateral bisector, restricted
+/// so that collapsing segments cannot overshoot. `strength` is the per-side displacement in output
+/// pixels: libass passes `floor(em_size)` in 26.6 units, FreeType halves that with integer
+/// truncation, and the result is `floor(floor(em_size) / 2) / 64` pixels.
+fn embolden_outline(outline: &mut Outline, strength: f64) {
+    if !strength.is_finite() || strength <= 0.0 {
+        return;
+    }
+    let xstrength = strength;
+    let ystrength = strength;
+    let mut points: Vec<Point> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for contour in &outline.contours {
+        let first = points.len();
+        // Work in the font's y-up space, exactly like `FT_Outline_Embolden`.
+        points.push(Point::new(contour.start.x, -contour.start.y));
+        for segment in &contour.segments {
+            let mut push = |point: Point| points.push(Point::new(point.x, -point.y));
+            match *segment {
+                Segment::Line { to } => push(to),
+                Segment::Quad { control, to } => {
+                    push(control);
+                    push(to);
+                }
+                Segment::Cubic {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    push(control1);
+                    push(control2);
+                    push(to);
+                }
+            }
+        }
+        if points.len() > first {
+            ranges.push((first, points.len() - 1));
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    // `FT_Outline_Get_Orientation`: negative area is TrueType winding, positive PostScript.
+    let mut area = 0.0f64;
+    for &(first, last) in &ranges {
+        let mut previous = last;
+        for index in first..=last {
+            area += (points[index].y - points[previous].y) * (points[index].x + points[previous].x);
+            previous = index;
+        }
+    }
+    if area == 0.0 || !area.is_finite() {
+        return;
+    }
+    let truetype = area < 0.0;
+    for &(first, last) in &ranges {
+        let next = |index: usize| if index < last { index + 1 } else { first };
+        let (mut in_x, mut in_y) = (0.0f64, 0.0f64);
+        let mut l_in = 0.0f64;
+        let (mut anchor_x, mut anchor_y, mut l_anchor) = (0.0f64, 0.0f64, 0.0f64);
+        let mut i = last;
+        let mut j = first;
+        let mut k: i64 = -1;
+        while j != i && i as i64 != k {
+            let (out_x, out_y, l_out);
+            if j as i64 != k {
+                let dx = points[j].x - points[i].x;
+                let dy = points[j].y - points[i].y;
+                let length = (dx * dx + dy * dy).sqrt();
+                if length == 0.0 {
+                    j = next(j);
+                    continue;
+                }
+                out_x = dx / length;
+                out_y = dy / length;
+                l_out = length;
+            } else {
+                out_x = anchor_x;
+                out_y = anchor_y;
+                l_out = l_anchor;
+            }
+            if l_in != 0.0 {
+                if k < 0 {
+                    k = i as i64;
+                    anchor_x = in_x;
+                    anchor_y = in_y;
+                    l_anchor = l_in;
+                }
+                let d = in_x * out_x + in_y * out_y;
+                let (mut shift_x, mut shift_y);
+                if d > -0.9375 {
+                    let d = d + 1.0;
+                    shift_x = in_y + out_y;
+                    shift_y = in_x + out_x;
+                    if truetype {
+                        shift_x = -shift_x;
+                    } else {
+                        shift_y = -shift_y;
+                    }
+                    let mut q = out_x * in_y - out_y * in_x;
+                    if truetype {
+                        q = -q;
+                    }
+                    let l = l_in.min(l_out);
+                    if xstrength * q <= l * d {
+                        shift_x = shift_x * xstrength / d;
+                    } else {
+                        shift_x = shift_x * l / q;
+                    }
+                    if ystrength * q <= l * d {
+                        shift_y = shift_y * ystrength / d;
+                    } else {
+                        shift_y = shift_y * l / q;
+                    }
+                } else {
+                    shift_x = 0.0;
+                    shift_y = 0.0;
+                }
+                let mut index = i;
+                while index != j {
+                    points[index].x += xstrength + shift_x;
+                    points[index].y += ystrength + shift_y;
+                    index = next(index);
+                }
+                i = j;
+            } else {
+                i = j;
+            }
+            in_x = out_x;
+            in_y = out_y;
+            l_in = l_out;
+            j = next(j);
+        }
+    }
+    let mut index = 0usize;
+    let restore = |point: Point| Point::new(point.x, -point.y);
+    for contour in &mut outline.contours {
+        contour.start = restore(points[index]);
+        index += 1;
+        for segment in &mut contour.segments {
+            match segment {
+                Segment::Line { to } => {
+                    *to = restore(points[index]);
+                    index += 1;
+                }
+                Segment::Quad { control, to } => {
+                    *control = restore(points[index]);
+                    *to = restore(points[index + 1]);
+                    index += 2;
+                }
+                Segment::Cubic {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    *control1 = restore(points[index]);
+                    *control2 = restore(points[index + 1]);
+                    *to = restore(points[index + 2]);
+                    index += 3;
+                }
+            }
+        }
+    }
 }
 
 fn synthetic_bold(glyph: &GlyphLayout) -> bool {
@@ -614,6 +790,15 @@ fn prepare_glyph(
         };
         shear_outline(&mut outline, slant);
     }
+    if glyph.drawing.is_none() && synthetic_bold(glyph) {
+        // libass calls `FT_Outline_Embolden` with `FT_MulFix(upem, y_scale) / 64`, i.e. one
+        // pixel of total width per 64 pixels of em size. The em is `size * upem / (asc - desc)`,
+        // not the requested size.
+        let ratio = engine.em_ratio(&glyph.font).unwrap_or(1.0);
+        let strength = (glyph.size * ratio).floor();
+        let per_side = (strength / 2.0).floor() / 64.0;
+        embolden_outline(&mut outline, per_side);
+    }
     if transform
         .matrix()
         .iter()
@@ -633,16 +818,9 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     let transformed = prepared.outline.transform(&prepared.transform.matrix());
     // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
     // tessellation. Finer points only added edges and made the exact area pass slower.
-    let mut polylines = transformed.flatten(0.25);
+    let polylines = transformed.flatten(0.25);
     if polylines.is_empty() {
         return empty;
-    }
-    if glyph.drawing.is_none() && synthetic_bold(glyph) {
-        // FreeType's embolden widens the outline by one font-size unit per 64 px, so each side
-        // moves by size/128 output pixels before the glyph's own scale.
-        let ex = (glyph.size / 128.0 * glyph.scale_x.abs()).max(0.01);
-        let ey = (glyph.size / 128.0 * glyph.scale_y.abs()).max(0.01);
-        polylines = crate::geometry::stroke_signed(&polylines, ex, ey, 1.0);
     }
     let border_x = glyph.border.0.max(0.0) * scales.border_x;
     let border_y = glyph.border.1.max(0.0) * scales.border_y;
@@ -685,20 +863,45 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     RawMasks { fill, outline }
 }
 
-/// Bit 0: the border already contains the fill (`FILL_IN_BORDER`). Bit 1: the shadow contains
-/// the fill (`FILL_IN_SHADOW`). Both come from libass's `render_and_combine_glyphs` flags.
+const FILL_IN_BORDER: u8 = 1;
+const FILL_IN_SHADOW: u8 = 2;
+const NONZERO_SHADOW: u8 = 4;
+const NONZERO_BORDER: u8 = 8;
+
+/// The filter flags of libass's `render_and_combine_glyphs`.
+///
+/// They use the colours *before* the fade multiplier and also look at `fade == 0`; keying them on
+/// the faded alpha (as an earlier version did) rebuilt every run bitmap on every fade frame.
 fn run_flags(glyph: &GlyphLayout) -> u8 {
+    let style_3 = glyph.border_style == 3;
     let has_border = glyph.border.0 > 0.0 || glyph.border.1 > 0.0;
-    let fill_in_border = glyph.border_style == 3
-        || (has_border && glyph.colors[0].alpha == 0 && glyph.colors[1].alpha == 0);
     let has_shadow = glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0;
     let karaoke = matches!(
         glyph.karaoke.kind,
         Some(rpv_ass::KaraokeKind::Sweep) | Some(rpv_ass::KaraokeKind::Outline)
     );
-    let fill_in_shadow =
-        has_shadow && (karaoke || glyph.pre_fade_alpha[0] != 0xFF || glyph.border_style == 3);
-    u8::from(fill_in_border) | (u8::from(fill_in_shadow) << 1)
+    let mut flags = 0u8;
+    if has_border {
+        flags |= NONZERO_BORDER;
+    }
+    if has_shadow {
+        flags |= NONZERO_SHADOW;
+    }
+    if has_shadow && (karaoke || glyph.pre_fade_alpha[0] != 0xFF || style_3) {
+        flags |= FILL_IN_SHADOW;
+    }
+    if (has_border
+        && glyph.pre_fade_alpha[0] == 0
+        && glyph.pre_fade_alpha[1] == 0
+        && glyph.fade == 0)
+        || style_3
+    {
+        flags |= FILL_IN_BORDER;
+    }
+    if !has_border && flags & FILL_IN_SHADOW == 0 {
+        flags &= !NONZERO_SHADOW;
+    }
+    flags
 }
 
 /// Adds same-position masks with saturation, like libass's `ass_add_bitmaps`.
@@ -749,7 +952,7 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     let mut fill = combine_masks(&fills);
     let mut outline = combine_masks(&outlines);
 
-    let has_border = first.border.0 > 0.0 || first.border.1 > 0.0;
+    let has_border = flags & NONZERO_BORDER != 0;
     let blur_fill = !has_border || first.border_style == 3;
     // Without a border libass sets the outline bitmap to the fill bitmap. Blurring and beveling
     // are deterministic, so one pass produces both. Running the second pass over an identical
@@ -785,9 +988,9 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
         };
     }
 
-    let fill_in_border = flags & 1 != 0;
-    let fill_in_shadow = flags & 2 != 0;
-    let has_shadow = first.shadow.0 != 0.0 || first.shadow.1 != 0.0;
+    let fill_in_border = flags & FILL_IN_BORDER != 0;
+    let fill_in_shadow = flags & FILL_IN_SHADOW != 0;
+    let has_shadow = flags & NONZERO_SHADOW != 0;
     let mut shadow = Mask::empty();
     if has_shadow {
         let base = if has_border { &outline } else { &fill };

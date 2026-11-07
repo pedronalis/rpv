@@ -149,6 +149,8 @@ pub struct GlyphLayout {
     pub colors: [rpv_ass::Color; 4],
     /// Alpha of each colour before the fade multiplier, as libass keeps for karaoke shadows.
     pub pre_fade_alpha: [u8; 4],
+    /// Fade multiplier applied to `colors` (`0` when the event has no fade).
+    pub fade: i32,
     pub border: (f64, f64),
     pub shadow: (f64, f64),
     pub blur: f64,
@@ -207,6 +209,10 @@ pub struct LayoutEngine {
     last_visible: Vec<usize>,
     last_layout: Option<LayoutFrame>,
     time_index: TimeIndex,
+    event_cache: HashMap<usize, Option<Arc<BuiltEvent>>>,
+    /// Layout of an event after its last `\t` finished. From there the state is constant, so it
+    /// can be returned without re-parsing tags on every frame.
+    settled_cache: HashMap<usize, Arc<BuiltEvent>>,
 }
 
 /// Static interval index over event start/end times.
@@ -292,6 +298,366 @@ fn dynamic_event(spans: &[Span]) -> bool {
     })
 }
 
+/// First `\move` of an event. Only its value at the current timestamp is time-dependent; the
+/// tag itself is fixed, so a cached layout can be translated instead of rebuilt.
+#[derive(Clone, Copy, Debug)]
+struct MoveSpec {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    t1: i32,
+    t2: i32,
+}
+
+impl MoveSpec {
+    /// libass's interpolation, including its first-value-wins guard against `\pos`.
+    fn position(&self, elapsed_ms: i64, duration_ms: i64) -> (f64, f64) {
+        let (mut t1, mut t2) = (self.t1, self.t2);
+        if t1 <= 0 && t2 <= 0 {
+            t1 = 0;
+            t2 = duration_ms as i32;
+        }
+        let delta = (t2 as u32).wrapping_sub(t1 as u32);
+        let t = elapsed_ms as i32;
+        let k = if t <= t1 {
+            0.0
+        } else if t >= t2 {
+            1.0
+        } else {
+            ((t as u32).wrapping_sub(t1 as u32)) as f64 / delta as f64
+        };
+        (
+            k * (self.x2 - self.x1) + self.x1,
+            k * (self.y2 - self.y1) + self.y1,
+        )
+    }
+}
+
+/// First `\fad`/`\fade` of an event, reduced to the alpha at a timestamp.
+#[derive(Clone, Copy, Debug)]
+enum FadeSpec {
+    Simple {
+        in_ms: i32,
+        out_ms: i32,
+    },
+    Full {
+        start_alpha: i32,
+        mid_alpha: i32,
+        end_alpha: i32,
+        times: [i32; 4],
+    },
+}
+
+impl FadeSpec {
+    /// Time after which the fade multiplier is constant.
+    fn end_ms(&self, duration_ms: i64) -> i64 {
+        match *self {
+            FadeSpec::Simple { .. } => duration_ms,
+            FadeSpec::Full { times, .. } => {
+                if times[0] == -1 && times[3] == -1 {
+                    duration_ms
+                } else {
+                    i64::from(times[3]).max(0)
+                }
+            }
+        }
+    }
+
+    fn alpha(&self, elapsed_ms: i64, duration_ms: i64) -> i32 {
+        match *self {
+            FadeSpec::Simple { in_ms, out_ms } => crate::state::interpolate_alpha(
+                elapsed_ms,
+                0,
+                in_ms,
+                (duration_ms as u32).wrapping_sub(out_ms as u32) as i32,
+                duration_ms as i32,
+                0xff,
+                0,
+                0xff,
+            ),
+            FadeSpec::Full {
+                start_alpha,
+                mid_alpha,
+                end_alpha,
+                times,
+            } => {
+                let [t1, t2, t3, t4] = times;
+                let (t1, t2, t3, t4) = if t1 == -1 && t4 == -1 {
+                    (
+                        0,
+                        t2,
+                        (duration_ms as u32).wrapping_sub(t3 as u32) as i32,
+                        duration_ms as i32,
+                    )
+                } else {
+                    (t1, t2, t3, t4)
+                };
+                crate::state::interpolate_alpha(
+                    elapsed_ms,
+                    t1,
+                    t2,
+                    t3,
+                    t4,
+                    start_alpha,
+                    mid_alpha,
+                    end_alpha,
+                )
+            }
+        }
+    }
+}
+
+/// The `Effect` field: a Banner or vertical scroll transition.
+#[derive(Clone, Copy, Debug)]
+enum ScrollEffect {
+    /// `Banner;delay;left-to-right;fadeaway-width`
+    Banner { delay_ms: f64, left_to_right: bool },
+    /// `Scroll up;y0;y1;delay` (bottom to top) and `Scroll down;y0;y1;delay` (top to bottom).
+    Vertical {
+        delay_ms: f64,
+        top: i32,
+        bottom: i32,
+        up: bool,
+    },
+}
+
+impl ScrollEffect {
+    fn parse(event: &str, play_res: (u32, u32), layout_res: (u32, u32)) -> Option<Self> {
+        if event.is_empty() {
+            return None;
+        }
+        let mut values = [0i32; 4];
+        let mut count = 0usize;
+        for part in event.split(';').skip(1) {
+            if count == values.len() {
+                break;
+            }
+            values[count] = part.trim().parse().unwrap_or(0);
+            count += 1;
+        }
+        if event.starts_with("Banner;") {
+            if count < 1 {
+                return None;
+            }
+            let scale_x = f64::from(layout_res.0) / f64::from(play_res.0.max(1));
+            let mut delay = f64::from(values[0]);
+            delay = f64::from((delay / scale_x).max(1.0) as i32) * scale_x;
+            return Some(ScrollEffect::Banner {
+                delay_ms: delay,
+                left_to_right: count >= 2 && values[1] != 0,
+            });
+        }
+        let up = if event.starts_with("Scroll up;") {
+            true
+        } else if event.starts_with("Scroll down;") {
+            false
+        } else {
+            return None;
+        };
+        if count < 3 {
+            return None;
+        }
+        let scale_y = f64::from(layout_res.1) / f64::from(play_res.1.max(1));
+        let mut delay = f64::from(values[2]);
+        delay = f64::from((delay / scale_y).max(1.0) as i32) * scale_y;
+        let (top, bottom) = if values[0] < values[1] {
+            (values[0], values[1])
+        } else {
+            (values[1], values[0])
+        };
+        Some(ScrollEffect::Vertical {
+            delay_ms: delay,
+            top,
+            bottom,
+            up,
+        })
+    }
+
+    fn shift(&self, elapsed_ms: i64) -> f64 {
+        let delay = match self {
+            ScrollEffect::Banner { delay_ms, .. } | ScrollEffect::Vertical { delay_ms, .. } => {
+                *delay_ms
+            }
+        };
+        elapsed_ms as f64 / delay.max(1.0)
+    }
+
+    fn vertical_clip(self) -> Option<(i32, i32)> {
+        match self {
+            ScrollEffect::Vertical { top, bottom, .. } => Some((top, bottom)),
+            ScrollEffect::Banner { .. } => None,
+        }
+    }
+}
+
+/// Everything in an event that changes with the timestamp. `layout_invariant` means the tags
+/// only animate properties the rasterizer consumes (colour, alpha, border, shadow, blur, bevel,
+/// scale, rotation, shear), so shaping positions can be reused.
+#[derive(Clone, Debug, Default)]
+struct EventTiming {
+    move_spec: Option<MoveSpec>,
+    fade: Option<FadeSpec>,
+    scroll: Option<ScrollEffect>,
+    transform: bool,
+    transform_layout_invariant: bool,
+    /// Largest `\t` end time in event-relative milliseconds (`0` means the event end).
+    transform_end_ms: i64,
+    karaoke: bool,
+    /// Time after which every time-dependent tag has reached its final value. `i64::MAX` when
+    /// something keeps changing for the whole event (karaoke, Banner, Scroll).
+    settles_at_ms: i64,
+}
+
+fn timing_of(event: &rpv_ass::Event, play_res: (u32, u32), layout_res: (u32, u32)) -> EventTiming {
+    let mut timing = EventTiming {
+        scroll: ScrollEffect::parse(&event.effect, play_res, layout_res),
+        transform_layout_invariant: true,
+        ..EventTiming::default()
+    };
+    let duration_ms = (event.duration_cs() as i64) * 10;
+    let mut positioned = false;
+    let mut faded = false;
+    let mut layout_invariant = true;
+    for span in &event.spans {
+        let Span::Tags(tags) = span else { continue };
+        inspect_tags(
+            tags,
+            &mut timing,
+            &mut positioned,
+            &mut faded,
+            &mut layout_invariant,
+            0,
+            duration_ms,
+        );
+    }
+    timing.transform_layout_invariant = layout_invariant;
+    let mut settle = 0i64;
+    let mut any = false;
+    if timing.transform {
+        any = true;
+        settle = settle.max(timing.transform_end_ms);
+    }
+    if let Some(spec) = timing.move_spec {
+        any = true;
+        let end = if spec.t1 <= 0 && spec.t2 <= 0 {
+            duration_ms
+        } else {
+            i64::from(spec.t2)
+        };
+        settle = settle.max(end);
+    }
+    if let Some(fade) = timing.fade {
+        any = true;
+        settle = settle.max(fade.end_ms(duration_ms));
+    }
+    timing.settles_at_ms = if any && !timing.karaoke && timing.scroll.is_none() {
+        settle.max(0)
+    } else {
+        i64::MAX
+    };
+    timing
+}
+
+fn inspect_tags(
+    tags: &[Tag],
+    timing: &mut EventTiming,
+    positioned: &mut bool,
+    faded: &mut bool,
+    layout_invariant: &mut bool,
+    transform_depth: usize,
+    duration_ms: i64,
+) {
+    for tag in tags {
+        if transform_depth > 0 && !matches!(tag, Tag::Transform(_)) && !layout_invariant_tag(tag) {
+            *layout_invariant = false;
+        }
+        match tag {
+            Tag::Position { .. } => *positioned = true,
+            Tag::Move {
+                x1,
+                y1,
+                x2,
+                y2,
+                t1,
+                t2,
+            } => {
+                if !*positioned && timing.move_spec.is_none() {
+                    let (t1, t2) = match (t1, t2) {
+                        (Some(t1), Some(t2)) => (*t1, *t2),
+                        _ => (0, 0),
+                    };
+                    timing.move_spec = Some(MoveSpec {
+                        x1: *x1,
+                        y1: *y1,
+                        x2: *x2,
+                        y2: *y2,
+                        t1,
+                        t2,
+                    });
+                }
+            }
+            Tag::FadeSimple { in_ms, out_ms } => {
+                if !*faded {
+                    timing.fade = Some(FadeSpec::Simple {
+                        in_ms: *in_ms,
+                        out_ms: *out_ms,
+                    });
+                    *faded = true;
+                }
+            }
+            Tag::Fade(fade) => {
+                if !*faded {
+                    timing.fade = Some(FadeSpec::Full {
+                        start_alpha: fade.start_alpha,
+                        mid_alpha: fade.mid_alpha,
+                        end_alpha: fade.end_alpha,
+                        times: fade.times,
+                    });
+                    *faded = true;
+                }
+            }
+            Tag::Transform(transform) => {
+                timing.transform = true;
+                let end = if transform.end_ms == 0 {
+                    duration_ms
+                } else {
+                    i64::from(transform.end_ms)
+                };
+                timing.transform_end_ms = timing.transform_end_ms.max(end);
+                inspect_tags(
+                    &transform.tags,
+                    timing,
+                    positioned,
+                    faded,
+                    layout_invariant,
+                    transform_depth + 1,
+                    duration_ms,
+                );
+            }
+            Tag::Karaoke { .. } | Tag::KaraokeTiming { .. } => timing.karaoke = true,
+            _ => {}
+        }
+    }
+}
+
+fn layout_invariant_tag(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Color { .. }
+            | Tag::Alpha { .. }
+            | Tag::Border { .. }
+            | Tag::Shadow { .. }
+            | Tag::Blur(_)
+            | Tag::Bevel(_)
+            | Tag::Rotation { .. }
+            | Tag::ShearX(_)
+            | Tag::ShearY(_)
+            | Tag::BaselineOffset(_)
+            | Tag::DrawingScale(_)
+    )
+}
+
 struct EventData {
     layer: i32,
     start_ms: i64,
@@ -304,6 +670,43 @@ struct EventData {
     margin_v: i32,
     /// An event whose tags or karaoke change with time must be laid out on every frame.
     dynamic: bool,
+    timing: EventTiming,
+}
+
+const LAYOUT_CACHE_LIMIT: usize = 512;
+const SHAPE_CACHE_LIMIT: usize = 4096;
+
+/// Per-character values that decide glyph positions and advances. When a `\t` leaves all of them
+/// unchanged, the cached geometry is reused and only the per-glyph style is refreshed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutSignature {
+    face: u32,
+    size: u64,
+    spacing: u64,
+    drawing: u64,
+    drawing_scale: u32,
+    pbo: u64,
+}
+
+/// Layout of an event at its start time. It is valid for every timestamp as long as the only
+/// time-dependent state is a translation, a fade or karaoke progress; `layout_event` patches those
+/// onto a clone instead of rebuilding shaping, wrapping and placement.
+#[derive(Clone)]
+struct BuiltEvent {
+    layout: EventLayout,
+    words: Vec<Option<KaraokeWord>>,
+    signature: Vec<LayoutSignature>,
+}
+
+/// One shaped run: face, text and every option that changes the glyph stream.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    face: u32,
+    text: String,
+    size: u64,
+    rtl: bool,
+    spacing: bool,
+    kerning: bool,
 }
 
 /// Font database plus the caches layout needs per face/glyph/size.
@@ -320,6 +723,9 @@ struct FontManager {
     bounds: HashMap<(u32, u32, u64), Option<GlyphBounds>>,
     outlines: HashMap<(u32, u32, u64), Option<Arc<Outline>>>,
     drawings: HashMap<String, Option<Arc<Drawing>>>,
+    shapes: HashMap<ShapeKey, Vec<rpv_text::shape::ShapedGlyph>>,
+    /// Em size divided by the requested pixel size, per face (libass embolden strength).
+    em_ratios: HashMap<u32, f64>,
 }
 
 impl FontManager {
@@ -345,6 +751,8 @@ impl FontManager {
             bounds: HashMap::new(),
             outlines: HashMap::new(),
             drawings: HashMap::new(),
+            shapes: HashMap::new(),
+            em_ratios: HashMap::new(),
         }
     }
 
@@ -439,6 +847,15 @@ impl FontManager {
         outline
     }
 
+    fn em_ratio(&mut self, face: &FaceRef) -> Option<f64> {
+        if let Some(ratio) = self.em_ratios.get(&face.order) {
+            return Some(*ratio);
+        }
+        let ratio = self.shaper(face)?.em_ratio().ok()?;
+        self.em_ratios.insert(face.order, ratio);
+        Some(ratio)
+    }
+
     fn drawing(&mut self, text: &str) -> Option<Arc<Drawing>> {
         if let Some(cached) = self.drawings.get(text) {
             return cached.clone();
@@ -459,9 +876,26 @@ impl FontManager {
         spacing: bool,
         kerning: bool,
     ) -> Vec<rpv_text::shape::ShapedGlyph> {
-        self.shaper(face)
+        let key = ShapeKey {
+            face: face.order,
+            text: text.to_string(),
+            size: size.to_bits(),
+            rtl,
+            spacing,
+            kerning,
+        };
+        if let Some(cached) = self.shapes.get(&key) {
+            return cached.clone();
+        }
+        let shaped = self
+            .shaper(face)
             .and_then(|shaper| shaper.shape(text, size, rtl, spacing, kerning).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self.shapes.len() >= SHAPE_CACHE_LIMIT {
+            self.shapes.clear();
+        }
+        self.shapes.insert(key, shaped.clone());
+        shaped
     }
 }
 
@@ -520,7 +954,9 @@ impl LayoutEngine {
                 margin_l: event.margin_l,
                 margin_r: event.margin_r,
                 margin_v: event.margin_v,
-                dynamic: dynamic_event(&event.spans),
+                dynamic: dynamic_event(&event.spans)
+                    || ScrollEffect::parse(&event.effect, play_res, layout_res).is_some(),
+                timing: timing_of(event, play_res, layout_res),
             })
             .collect();
         let time_index = TimeIndex::new(&events);
@@ -544,6 +980,8 @@ impl LayoutEngine {
             last_visible: Vec::new(),
             last_layout: None,
             time_index,
+            event_cache: HashMap::new(),
+            settled_cache: HashMap::new(),
         };
         engine.set_frame_size(play_res.0, play_res.1, play_res.0, play_res.1);
         engine
@@ -560,6 +998,8 @@ impl LayoutEngine {
         let video_h = f64::from(video_h.max(1));
         self.last_layout = None;
         self.last_visible.clear();
+        self.event_cache.clear();
+        self.settled_cache.clear();
         self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
         self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
         self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
@@ -598,6 +1038,11 @@ impl LayoutEngine {
         size: f64,
     ) -> Option<Arc<Outline>> {
         self.fonts.outline(face, glyph_id, size)
+    }
+
+    /// Em size ratio used to reproduce libass's synthetic-bold strength.
+    pub fn em_ratio(&mut self, face: &FaceRef) -> Option<f64> {
+        self.fonts.em_ratio(face)
     }
 
     /// Lays out every visible event at `time_ms`, resolving collisions within each layer.
@@ -674,6 +1119,25 @@ impl LayoutEngine {
         if !self.is_visible(index, time_ms) {
             return None;
         }
+        if let Some(slot) = self.event_cache.get(&index).cloned() {
+            return match slot {
+                Some(cached) => self.cached_event(index, time_ms, &cached),
+                None => None,
+            };
+        }
+        let start_ms = self.events.get(index)?.start_ms;
+        let built = self.build_event(index, start_ms)?;
+        if self.event_cache.len() >= LAYOUT_CACHE_LIMIT {
+            self.event_cache.clear();
+        }
+        let cached = Arc::new(built);
+        self.event_cache.insert(index, Some(Arc::clone(&cached)));
+        self.cached_event(index, time_ms, &cached)
+    }
+
+    /// Rebuilds an event from scratch at `time_ms`, and keeps the karaoke words and the geometry
+    /// signature the cached path needs.
+    fn build_event(&mut self, index: usize, time_ms: i64) -> Option<BuiltEvent> {
         let event = self.events.get(index)?;
         let style = match self.styles.get(event.style) {
             Some(style) => style.clone(),
@@ -688,6 +1152,13 @@ impl LayoutEngine {
             time_ms,
             self.play_res,
         );
+        let scroll = event.timing.scroll;
+        if scroll.is_some() {
+            state.detect_collisions = false;
+            if matches!(scroll, Some(ScrollEffect::Banner { .. })) {
+                state.wrap_style = 2;
+            }
+        }
 
         let chars = build_chars(
             &mut self.fonts,
@@ -833,6 +1304,7 @@ impl LayoutEngine {
             .sum();
 
         // Horizontal alignment, from advance widths (libass's `cluster_advance`).
+        let banner = matches!(scroll, Some(ScrollEffect::Banner { .. }));
         let halign = alignment & 3;
         let mut line_widths = vec![0.0f64; line_count];
         for (&char_index, &x) in &char_x {
@@ -842,12 +1314,26 @@ impl LayoutEngine {
             let advance = char_advance.get(&char_index).copied().unwrap_or(0.0);
             line_widths[line] = line_widths[line].max(x + advance);
         }
+        // Banner forces HALIGN_LEFT in `align_lines` but keeps the original alignment as
+        // `justify`, so shorter lines are still centred/right-aligned inside the left-anchored
+        // block. Other events align the whole block to the margin.
+        let banner_max_width = line_widths.iter().copied().fold(0.0f64, f64::max);
         let line_shift: Vec<f64> = line_widths
             .iter()
-            .map(|width| match halign {
-                3 => max_text_width - width,
-                2 => (max_text_width - width) / 2.0,
-                _ => 0.0,
+            .map(|&width| {
+                if banner {
+                    match halign {
+                        3 => banner_max_width - width,
+                        2 => (banner_max_width - width) / 2.0,
+                        _ => 0.0,
+                    }
+                } else {
+                    match halign {
+                        3 => max_text_width - width,
+                        2 => (max_text_width - width) / 2.0,
+                        _ => 0.0,
+                    }
+                }
             })
             .collect();
         for glyph in &mut placed {
@@ -876,7 +1362,7 @@ impl LayoutEngine {
         };
 
         let valign = alignment & 12;
-        let (device_x, device_y) = if let Some((pos_x, pos_y)) = state.pos {
+        let (mut device_x, mut device_y) = if let Some((pos_x, pos_y)) = state.pos {
             let (base_x, base_y) = base_point(&bbox, alignment);
             (
                 pos_x * self.screen_scale_x - base_x,
@@ -898,6 +1384,27 @@ impl LayoutEngine {
             };
             (device_x, device_y)
         };
+        if let Some(scroll) = scroll {
+            let shift = scroll.shift(time_ms - event.start_ms);
+            match scroll {
+                ScrollEffect::Banner { left_to_right, .. } => {
+                    device_x = if left_to_right {
+                        shift * self.screen_scale_x - (bbox.x_max - bbox.x_min)
+                    } else {
+                        (f64::from(self.play_res.0) - shift) * self.screen_scale_x
+                    };
+                }
+                ScrollEffect::Vertical {
+                    top, bottom, up, ..
+                } => {
+                    device_y = if up {
+                        (f64::from(bottom) - shift) * self.screen_scale_y - bbox.y_min
+                    } else {
+                        (f64::from(top) + shift) * self.screen_scale_y - bbox.y_max
+                    };
+                }
+            }
+        }
 
         let border_top = (self.border_scale_y * line_border[0].1 + 0.5) as i32;
         let border_bottom = (self.border_scale_y * line_border[line_count - 1].1 + 0.5) as i32;
@@ -913,7 +1420,40 @@ impl LayoutEngine {
             height: (text_height + f64::from(border_top) + f64::from(border_bottom)) as i32,
         };
 
-        let clip = self.device_clip(&state.clip, state.clip_active);
+        let mut clip = self.device_clip(&state.clip, state.clip_active);
+        if let Some((top, bottom)) = scroll.and_then(ScrollEffect::vertical_clip) {
+            let y0 = (f64::from(top) * self.screen_scale_y).round() as i32;
+            let y1 = (f64::from(bottom) * self.screen_scale_y).round() as i32;
+            match &mut clip {
+                Some(Clip {
+                    rect: Some(rect), ..
+                }) => {
+                    let bottom = rect.bottom().min(y1);
+                    rect.y = rect.y.max(y0);
+                    rect.height = (bottom - rect.y).max(0);
+                }
+                Some(Clip { rect, .. }) => {
+                    *rect = Some(Rect {
+                        x: 0,
+                        y: y0,
+                        width: self.width as i32,
+                        height: (y1 - y0).max(0),
+                    });
+                }
+                None => {
+                    clip = Some(Clip {
+                        inverse: false,
+                        rect: Some(Rect {
+                            x: 0,
+                            y: y0,
+                            width: self.width as i32,
+                            height: (y1 - y0).max(0),
+                        }),
+                        drawing: None,
+                    });
+                }
+            }
+        }
         let center = match state.origin {
             Some((x, y)) => (x * self.screen_scale_x, y * self.screen_scale_y),
             None => {
@@ -1035,6 +1575,7 @@ impl LayoutEngine {
                 drawing: glyph.drawing.clone(),
                 drawing_scale: glyph.drawing_scale,
                 colors: glyph_style.colors,
+                fade: glyph_style.fade,
                 pre_fade_alpha: [
                     glyph_style.pre_fade[0].alpha,
                     glyph_style.pre_fade[1].alpha,
@@ -1086,27 +1627,150 @@ impl LayoutEngine {
             ink = Some(ink.map_or(shadow, |ink| ink.union(shadow)));
         }
 
-        apply_karaoke(
-            &mut glyphs,
-            &text_indexes,
-            &words,
-            &chars,
-            time_ms - event.start_ms,
-        );
+        apply_karaoke(&mut glyphs, &text_indexes, &words, time_ms - event.start_ms);
 
-        Some(EventLayout {
-            index,
-            layer: event.layer,
-            read_order: event.read_order,
-            rect,
-            ink: ink.unwrap_or(rect),
-            clip,
-            collides: state.detect_collisions,
-            alignment,
-            shift_y: 0,
-            glyphs,
-            text_indexes,
+        Some(BuiltEvent {
+            layout: EventLayout {
+                index,
+                layer: event.layer,
+                read_order: event.read_order,
+                rect,
+                ink: ink.unwrap_or(rect),
+                clip,
+                collides: state.detect_collisions,
+                alignment,
+                shift_y: 0,
+                glyphs,
+                text_indexes,
+            },
+            signature: layout_signature(&chars),
+            words,
         })
+    }
+
+    /// Applies the timestamp-dependent parts of an event to its cached geometry.
+    fn cached_event(
+        &mut self,
+        index: usize,
+        time_ms: i64,
+        cached: &BuiltEvent,
+    ) -> Option<EventLayout> {
+        let duration_ms = self.events.get(index)?.end_ms - self.events.get(index)?.start_ms;
+        let timing = self.events.get(index)?.timing.clone();
+        let elapsed = time_ms - self.events.get(index)?.start_ms;
+        if elapsed >= timing.settles_at_ms {
+            if let Some(settled) = self.settled_cache.get(&index).cloned() {
+                return Some(settled.layout.clone());
+            }
+            let settled = Arc::new(self.build_event(index, time_ms)?);
+            self.settled_cache.insert(index, Arc::clone(&settled));
+            return Some(settled.layout.clone());
+        }
+        if timing.transform && !timing.transform_layout_invariant {
+            // Shaping or glyph positions change every frame; the cached geometry cannot be
+            // patched. Still parse the time-dependent state from scratch.
+            return self.build_event(index, time_ms).map(|built| built.layout);
+        }
+        let mut layout = cached.layout.clone();
+        if timing.transform {
+            let style = match self.styles.get(self.events.get(index)?.style) {
+                Some(style) => style.clone(),
+                None => Arc::new(default_style()),
+            };
+            let spans = &self.events.get(index)?.spans;
+            let mut state = RenderState::new(
+                style.clone(),
+                self.wrap_style,
+                self.events.get(index)?.start_ms,
+                duration_ms,
+                time_ms,
+                self.play_res,
+            );
+            if timing.scroll.is_some() {
+                state.detect_collisions = false;
+                if matches!(timing.scroll, Some(ScrollEffect::Banner { .. })) {
+                    state.wrap_style = 2;
+                }
+            }
+            let chars = build_chars(
+                &mut self.fonts,
+                &mut state,
+                spans,
+                &self.styles,
+                &style,
+                self.screen_scale_y,
+            );
+            if layout_signature(&chars) != cached.signature {
+                return self.build_event(index, time_ms).map(|built| built.layout);
+            }
+            for (glyph, &char_index) in layout.glyphs.iter_mut().zip(&layout.text_indexes) {
+                if let Some(ch) = chars.get(char_index) {
+                    apply_style(glyph, ch);
+                }
+            }
+        } else if let Some(fade) = timing.fade {
+            let alpha = fade.alpha(elapsed, duration_ms);
+            for glyph in &mut layout.glyphs {
+                glyph.fade = alpha;
+                for (color, &base) in glyph.colors.iter_mut().zip(&glyph.pre_fade_alpha) {
+                    color.alpha = crate::state::mult_alpha(base, alpha as u8);
+                }
+            }
+        }
+
+        let (dx, dy) = self.frame_translation(&timing, elapsed, duration_ms);
+        if dx != 0.0 || dy != 0.0 {
+            translate_layout(&mut layout, dx, dy);
+        }
+        apply_karaoke(
+            &mut layout.glyphs,
+            &layout.text_indexes,
+            &cached.words,
+            elapsed,
+        );
+        Some(layout)
+    }
+
+    /// Translation from the event start to `elapsed_ms`, in output pixels.
+    ///
+    /// libass applies `\move` first, then lets Banner override the horizontal position and
+    /// Scroll up/down override the vertical one.
+    fn frame_translation(
+        &self,
+        timing: &EventTiming,
+        elapsed: i64,
+        duration_ms: i64,
+    ) -> (f64, f64) {
+        let (mut dx, mut dy) = match timing.move_spec {
+            Some(spec) => {
+                let (x, y) = spec.position(elapsed, duration_ms);
+                (
+                    (x - spec.x1) * self.screen_scale_x,
+                    (y - spec.y1) * self.screen_scale_y,
+                )
+            }
+            None => (0.0, 0.0),
+        };
+        if let Some(scroll) = timing.scroll {
+            let shift = scroll.shift(elapsed);
+            match scroll {
+                ScrollEffect::Banner { left_to_right, .. } => {
+                    dx = if left_to_right {
+                        shift * self.screen_scale_x
+                    } else {
+                        -shift * self.screen_scale_x
+                    };
+                }
+                ScrollEffect::Vertical { up, .. } => {
+                    dy = if up {
+                        -shift * self.screen_scale_y
+                    } else {
+                        shift * self.screen_scale_y
+                    };
+                }
+            }
+        }
+        (dx, dy)
     }
 
     fn is_visible(&self, index: usize, time_ms: i64) -> bool {
@@ -1149,6 +1813,71 @@ impl LayoutEngine {
             drawing,
         })
     }
+}
+
+fn layout_signature(chars: &[StyledChar]) -> Vec<LayoutSignature> {
+    chars
+        .iter()
+        .map(|ch| LayoutSignature {
+            face: ch.face.as_ref().map_or(u32::MAX, |face| face.order),
+            size: ch.size.to_bits(),
+            spacing: ch.style.spacing.to_bits(),
+            drawing: ch
+                .drawing
+                .as_ref()
+                .map_or(0, |drawing| Arc::as_ptr(drawing) as usize as u64),
+            drawing_scale: ch.drawing_scale,
+            pbo: ch.pbo.to_bits(),
+        })
+        .collect()
+}
+
+/// Copies the animatable part of a re-parsed character style onto a cached glyph. Positions,
+/// advances, face and size come from the cached layout and are known to be unchanged.
+fn apply_style(glyph: &mut GlyphLayout, ch: &StyledChar) {
+    let style = &ch.style;
+    glyph.bold_weight = style.weight();
+    glyph.italic = style.italic();
+    glyph.scale_x = style.scale_x;
+    glyph.scale_y = style.scale_y;
+    glyph.rotate_x = style.frx;
+    glyph.rotate_y = style.fry;
+    glyph.rotate_z = style.frz;
+    glyph.shear_x = style.fax;
+    glyph.shear_y = style.fay;
+    glyph.border_style = style.border_style;
+    glyph.border = (style.border_x, style.border_y);
+    glyph.shadow = (style.shadow_x, style.shadow_y);
+    glyph.blur = style.blur;
+    glyph.bevel = style.be;
+    glyph.pbo = ch.pbo;
+    glyph.colors = style.colors;
+    glyph.pre_fade_alpha = [
+        style.pre_fade[0].alpha,
+        style.pre_fade[1].alpha,
+        style.pre_fade[2].alpha,
+        style.pre_fade[3].alpha,
+    ];
+    glyph.fade = style.fade;
+}
+
+fn translate_layout(layout: &mut EventLayout, dx: f64, dy: f64) {
+    let shift_x = dx.round() as i32;
+    let shift_y = dy.round() as i32;
+    for glyph in &mut layout.glyphs {
+        glyph.x += dx;
+        glyph.y += dy;
+        glyph.center_x += dx;
+        glyph.center_y += dy;
+        if let Some(ink) = &mut glyph.ink {
+            ink.x += shift_x;
+            ink.y += shift_y;
+        }
+    }
+    layout.rect.x += shift_x;
+    layout.rect.y += shift_y;
+    layout.ink.x += shift_x;
+    layout.ink.y += shift_y;
 }
 
 struct StyledChar {
@@ -1875,7 +2604,6 @@ fn karaoke_words(chars: &[StyledChar]) -> Vec<Option<KaraokeWord>> {
             start_ms,
             end_ms,
             effect_kind: effect,
-            frz: chars[start].style.frz,
         };
         for slot in &mut words[start..end] {
             *slot = Some(word.clone());
@@ -1890,14 +2618,12 @@ struct KaraokeWord {
     start_ms: i64,
     end_ms: i64,
     effect_kind: EffectKind,
-    frz: f64,
 }
 
 fn apply_karaoke(
     glyphs: &mut [GlyphLayout],
     text_indexes: &[usize],
     words: &[Option<KaraokeWord>],
-    chars: &[StyledChar],
     now_ms: i64,
 ) {
     let mut bounds: HashMap<usize, (f64, f64)> = HashMap::new();
@@ -1928,7 +2654,9 @@ fn apply_karaoke(
         } else {
             0.0
         };
-        let frz = word.frz.rem_euclid(360.0);
+        // Read the rotation from the glyph, not from the word: a `\t(\frz...)` can change the
+        // sweep direction after the cached layout was built.
+        let frz = glyph.rotate_z.rem_euclid(360.0);
         let (word_left, word_right) = bounds
             .get(&word.index)
             .copied()
@@ -1940,7 +2668,6 @@ fn apply_karaoke(
             word_left,
             word_right,
         };
-        let _ = chars;
     }
 }
 
@@ -2090,10 +2817,14 @@ impl LayoutEngine {
             margin_l: event.margin_l,
             margin_r: event.margin_r,
             margin_v: event.margin_v,
-            dynamic: dynamic_event(&event.spans),
+            dynamic: dynamic_event(&event.spans)
+                || ScrollEffect::parse(&event.effect, self.play_res, self.layout_res).is_some(),
+            timing: timing_of(event, self.play_res, self.layout_res),
         });
         self.time_index = TimeIndex::new(&self.events);
         self.last_layout = None;
+        self.event_cache.clear();
+        self.settled_cache.clear();
         true
     }
 
@@ -2102,6 +2833,8 @@ impl LayoutEngine {
         self.time_index = TimeIndex::new(&self.events);
         self.last_visible.clear();
         self.last_layout = None;
+        self.event_cache.clear();
+        self.settled_cache.clear();
     }
 }
 
@@ -2463,6 +3196,7 @@ mod tests {
             italic: 0,
             colors: [rpv_ass::Color::default(); 4],
             pre_fade: [rpv_ass::Color::default(); 4],
+            fade: 0,
             flags: crate::state::Flags::default(),
             border_style: 1,
             border_x: 0.0,

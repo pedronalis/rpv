@@ -298,6 +298,7 @@ impl RenderState {
             bold: self.bold,
             italic: self.italic,
             colors,
+            fade: self.fade,
             pre_fade: self.pre_fade,
             flags: self.flags,
             border_style: self.border_style,
@@ -781,6 +782,8 @@ pub(crate) struct GlyphStyle {
     pub italic: i32,
     pub colors: [Color; 4],
     pub pre_fade: [Color; 4],
+    /// Fade multiplier at the time this style was snapshotted (`0` means no fade).
+    pub fade: i32,
     pub flags: Flags,
     pub border_style: i32,
     pub border_x: f64,
@@ -846,7 +849,7 @@ impl GlyphStyle {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn interpolate_alpha(
+pub(crate) fn interpolate_alpha(
     now: i64,
     t1: i32,
     t2: i32,

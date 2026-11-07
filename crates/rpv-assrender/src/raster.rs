@@ -589,6 +589,10 @@ where
 }
 
 /// Exact separable convolution along one axis, with zero extension outside the bitmap.
+///
+/// The kernel is applied tap by tap over whole rows (or columns) so the inner loop is a
+/// contiguous `f32` multiply-add with no per-sample bounds check. The naive per-output-pixel
+/// form could not vectorize and dominated animated `\blur` frames.
 fn convolve_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) -> Vec<f32> {
     let kernel: Vec<f32> = gaussian_kernel(sigma)
         .into_iter()
@@ -597,30 +601,28 @@ fn convolve_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) 
     let radius = (kernel.len() / 2) as isize;
     let mut out = vec![0.0f32; w * h];
     map_rows_parallel(&mut out, w, h, |row, dst| {
-        for (col, value) in dst.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for (i, &weight) in kernel.iter().enumerate() {
-                let offset = i as isize - radius;
-                let source = if horizontal {
-                    let sample = col as isize + offset;
-                    if (0..w as isize).contains(&sample) {
-                        Some(src[row * w + sample as usize])
-                    } else {
-                        None
+        dst.fill(0.0);
+        for (tap, &weight) in kernel.iter().enumerate() {
+            let offset = tap as isize - radius;
+            if horizontal {
+                let start = ((-offset).max(0) as usize).min(w);
+                let end = ((w as isize - offset.max(0)).max(0) as usize)
+                    .min(w)
+                    .max(start);
+                let line = &src[row * w..(row + 1) * w];
+                let shifted = (offset + start as isize).max(0) as usize;
+                for (col, value) in dst[start..end].iter_mut().enumerate() {
+                    *value += line[shifted + col] * weight;
+                }
+            } else {
+                let source = row as isize + offset;
+                if source >= 0 && source < h as isize {
+                    let line = &src[source as usize * w..(source as usize + 1) * w];
+                    for (value, &sample) in dst.iter_mut().zip(line) {
+                        *value += sample * weight;
                     }
-                } else {
-                    let sample = row as isize + offset;
-                    if (0..h as isize).contains(&sample) {
-                        Some(src[sample as usize * w + col])
-                    } else {
-                        None
-                    }
-                };
-                if let Some(source) = source {
-                    sum = source.mul_add(weight, sum);
                 }
             }
-            *value = sum;
         }
     });
     out
