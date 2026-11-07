@@ -254,3 +254,9 @@ Nenhuma integral 3.8 iniciada. Runner em preparação usa candidato próprio e g
 - Clippy all-targets/-Dwarnings paraAAC/DTS/player verde; fmt-check verde. A suíteworkspace/GPU continua pendente da janela autorizada: fase2WAITING, mas tela real apagada. Os resultadosCPU não substituem as três integrais3.8.
 
 - Gate CPU final pós-ajuste de fuzz: AAC14+DTS8 testes passaram/17ignorados explícitos (`/tmp/quiet-run-dmitmi82.log`). Revisão independente sem bloqueadores de código, com parágrafos contraditórios da documentação corrigidos. Os cinco oráculos AAC por versão são adicionais a essa suíte normal; não contabilizar ignorados como aprovados.
+
+### Checkpoint pós-merge221: candidato e supervisão
+
+- Merge local `9af75b7`; release de worktree limpa nesse commit,9,4s, SHAe848c327d8d7849040441c453bb2511f12cc16b0e567a0ece186e45304934943. Uma build anterior apontou por erro de caminho à worktree antiga e falhou; não foi promovida. Candidatoff69 preservado emtarget/phase3-8/candidate/archive-ff69e401-20261107-191745.14hashes congelados/helpers permanecem idênticos.
+- Suíte33cratesCPU (exclui player/Vulkan):522passaram/0falhas/109ignorados,98,6s (`/tmp/quiet-run-bf51p6bm.log`). Clippy workspace/all-targets/-Dwarnings verde (`/tmp/quiet-run-jy7vjfqt.log`), fmt-check verde. Não confundir com suíteworkspace/GPU completa. A amostra Cargo mostrouNI15 por herdar shellNI−4: `nice -n19` é relativo. Quatro núcleos/j4 foram respeitados; próximos launchers CPU fixam NI19 absoluto antes do exec, verificado no fmt final.
+- Supervisor3.8 novamente ativo/WAITING, invocação40df67ede6894ec0abc1e4dc37450a5a, PID3077219; aguarda a janela com candidato9af75b7. Fase2 continua ativa/WAITING, tentativa2 sem filho. Nenhuma integral3.8 iniciou; etapa não fechada. Guardas e gate original inalterados, sem GPU concorrente, sem push/instalação.
