@@ -20,7 +20,7 @@ pub use rpv_text::catalog::FaceRef;
 pub use layout::{
     Clip, ClipDrawing, EventLayout, GlyphLayout, Karaoke, LayoutEngine, LayoutFrame, Rect, Scales,
 };
-pub use render::{Frame, Image, Renderer};
+pub use render::{Frame, Image, MAX_FRAME_MASK_BYTES, MAX_IMAGES, Renderer};
 pub use rpv_ass::{Color, KaraokeKind};
 
 /// A font database built from Matroska attachments, ASS `[Fonts]` data and system fonts.

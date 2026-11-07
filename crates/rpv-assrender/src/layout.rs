@@ -16,7 +16,10 @@ use rpv_ass::{KaraokeKind, Script, Span, Tag};
 use rpv_text::catalog::FaceRef;
 use rpv_text::outline::Outline;
 use rpv_text::shape::{FaceShaper, FontMetrics, GlyphBounds};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// A rectangle in output pixels. `x`/`y` are the top-left corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2810,6 +2813,14 @@ impl LayoutEngine {
         {
             return false;
         }
+        self.append_event(packet);
+        self.invalidate_events();
+        true
+    }
+
+    fn append_event(&mut self, packet: &rpv_ass::PacketEvent) {
+        let event = &packet.event;
+        let read_order = packet.read_order as usize;
         self.events.push(EventData {
             layer: event.layer,
             start_ms: packet.start_ms,
@@ -2828,11 +2839,38 @@ impl LayoutEngine {
                 || ScrollEffect::parse(&event.effect, self.play_res, self.layout_res).is_some(),
             timing: timing_of(event, self.play_res, self.layout_res),
         });
+    }
+
+    pub(crate) fn sync_events(&mut self, packets: &[&rpv_ass::PacketEvent]) -> bool {
+        let valid = |packet: &&rpv_ass::PacketEvent| {
+            packet.event.kind == rpv_ass::EventKind::Dialogue && packet.end_ms > packet.start_ms
+        };
+        let wanted: HashSet<_> = packets
+            .iter()
+            .filter(|p| valid(p))
+            .map(|p| p.read_order as usize)
+            .collect();
+        let before = self.events.len();
+        self.events.retain(|e| wanted.contains(&e.read_order));
+        let mut seen: HashSet<_> = self.events.iter().map(|e| e.read_order).collect();
+        let mut changed = before != self.events.len();
+        for packet in packets.iter().filter(|p| valid(p)) {
+            if seen.insert(packet.read_order as usize) {
+                self.append_event(packet);
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_events();
+        }
+        changed
+    }
+
+    fn invalidate_events(&mut self) {
         self.time_index = TimeIndex::new(&self.events);
         self.last_layout = None;
         self.event_cache.clear();
         self.settled_cache.clear();
-        true
     }
 
     pub(crate) fn clear_events(&mut self) {

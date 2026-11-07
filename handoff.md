@@ -1,3 +1,11 @@
+## Trabalho em andamento — seis correções 3.7 verificadas, merges20/21 a seguir
+
+- Branchmain; seis defeitos da revisão3.7 corrigidos com vermelho→verde, revisão independente sem bloqueadores. Worker não perde fronteira com canal cheio, usa PTS selecionado, resize sem fontes novas, Drop sem join. Sync de eventos em lote/pruning resolve crescimento:10mil9,99s→0,32s; OrangeTown2169eventos502ms→43ms.
+- GPU degrada sem fechar vídeo; limites8192/128MiB comuns. Teste GPU real passou com falha de map, recuperação,5461máscaras aceitas/2731descartadas e4draw_video; validação limpa/zeroXid (`/tmp/quiet-run-tizupaa_.log`). Criação de buffers/shaders transacional, falhas type/allocate/bind/segundo shader com zero handles vivos. Arquivos novosgpu_resources.rs e streaming APIs documentados no plano.
+- Workspace620passaram/0falhas/140ignorados em74s (`/tmp/quiet-run-ghx7tpcm.log`). Clippyworkspace/all-targets-Dwarnings e fmt-check verdes (ambos código0). Frozen9/9idênticos; supervisorWAITING, nenhum job/isolado próprio em voo. Candidato3.8 antigo ainda NÃO contém as correções; preservado para teste vermelho.
+- Próximo autorizado: commit local das correções; integrar tarefas20e0e7d0a e21 44b50f9 fixadas do cloneDSH; gates. Depois atualizar release próprio/candidato e provar3episódios completos +90ssemlegenda cada, corrigirWebVTT e medir tinta. Nenhuma integral3.8 iniciou.
+- scripts/check-phase3-episode.py e test_phase3_episode_guard.py ainda não commitados;8testesCPU verdes (`/tmp/quiet-run-rnf86z62.log`), runner ainda precisa revisão final/smoke antes de integral. Guarda externa automática, startup trap só para runtime próprio, HI_BIND correto, cobertura porPTS+tempo monotônico, exit atômico, rejeita legenda desativada/degradada. Sem alterar supervisor/frozen/checker/Steam. Release só CARGO_TARGET_DIR=target/fase3-build; build/testquiet-runnice19j4; playerNI0 e rasterNI19.
+
 ## Estado ativo — 07/11, tarefas 181 e 111 integradas
 
 - **Main local:** `0657420` integra a tarefa 111 aprovada (`803b19f`) com duas correções de limites de altura/CCE; `07c957e` integra a 181 aprovada (`467e781`) e baixa a prioridade do worker ASS para NI 19. Pool global de 8 e blur herdam; apresentação/mídia/áudio ficam NI 0. API pública/streaming intactos. Sem push/instalação.

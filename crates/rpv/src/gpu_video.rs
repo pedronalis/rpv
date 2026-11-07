@@ -154,29 +154,11 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
         flags: vk::MemoryPropertyFlags,
     ) -> Res<Buffer> {
-        unsafe {
-            let handle = self.device.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(usage)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = self.device.get_buffer_memory_requirements(handle);
-            let memory = self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(self.memory_type(req.memory_type_bits, flags)?),
-                None,
-            )?;
-            self.device.bind_buffer_memory(handle, memory, 0)?;
-            Ok(Buffer {
-                handle,
-                memory,
-                size,
-            })
-        }
+        super::resources::buffer(&self.device, size, usage, |bits| {
+            self.memory_type(bits, flags)
+        })
     }
+
     fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
         unsafe {
             let size = width as u64 * height as u64 * 4;
@@ -393,7 +375,7 @@ impl Gpu {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
-        self.prepare_subtitles()?;
+        self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         if self
             .video

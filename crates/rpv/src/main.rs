@@ -256,8 +256,9 @@ impl App {
             }
             decode_took = t0.elapsed();
             if let Some(frame) = &media.current {
+                let (source_pts_us, subtitle_ms) = frame_times(frame.pts(), media.time_base);
                 gpu.stamp(
-                    (rpv::playback::seconds(frame.pts(), media.time_base) * 1e6).round() as i64,
+                    source_pts_us,
                     target,
                     (position * 1e9) as i64,
                     self.paused || self.preroll,
@@ -322,7 +323,7 @@ impl App {
                     }
                     let ready = self.subtitle_worker.request(
                         self.subtitle_scene.as_ref().unwrap().clone(),
-                        (position * 1000.0).round() as i64,
+                        subtitle_ms,
                         (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                     );
                     self.subtitle_ready = ready.is_some();
@@ -467,6 +468,11 @@ impl App {
             el.exit();
         }
     }
+}
+
+fn frame_times(pts: i64, time_base: rpv_core::Rational) -> (i64, i64) {
+    let source_us = (rpv::playback::seconds(pts, time_base) * 1e6).round() as i64;
+    (source_us, source_us.div_euclid(1000))
 }
 
 impl ApplicationHandler for App {
@@ -729,6 +735,10 @@ fn main() -> ExitCode {
         );
     }
     if let Some(gpu) = &app.gpu {
+        if app.opts.log_timing.is_some() {
+            let (frames, images) = gpu.subtitle_degradation();
+            eprintln!("rpv: subtitle degraded_frames={frames} dropped_images={images}");
+        }
         eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
         eprintln!(
             "rpv: subtitle uploaded_bytes={}",
@@ -747,5 +757,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
+    }
+}
+
+#[cfg(test)]
+mod subtitle_clock_tests {
+    use super::*;
+    #[test]
+    fn subtitles_follow_the_selected_frame_across_the_half_refresh_cutoff() {
+        let time_base = rpv_core::Rational {
+            num: 1,
+            den: 1_000_000,
+        };
+        assert_eq!(frame_times(1_001_000, time_base), (1_001_000, 1001));
+        assert_eq!(frame_times(41_708, time_base), (41_708, 41));
+        assert_eq!(frame_times(-1, time_base), (-1, -1));
     }
 }

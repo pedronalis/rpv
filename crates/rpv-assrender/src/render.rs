@@ -264,6 +264,11 @@ impl Renderer {
         self.engine.push_event(event)
     }
 
+    /// Synchronizes the retained streaming snapshot without rebuilding fonts.
+    pub fn sync_events(&mut self, events: &[&rpv_ass::PacketEvent]) -> bool {
+        self.engine.sync_events(events)
+    }
+
     /// Discards dialogue state after seek while retaining the track's fonts.
     pub fn clear_events(&mut self) {
         self.engine.clear_events();
@@ -558,8 +563,8 @@ impl Renderer {
 
 const CACHE_LIMIT: usize = 1024;
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_FRAME_MASK_BYTES: usize = 128 * 1024 * 1024;
-const MAX_IMAGES: usize = 8192;
+pub const MAX_FRAME_MASK_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_IMAGES: usize = 8192;
 const MAX_GLYPHS_PER_FRAME: usize = 2048;
 
 #[derive(Clone)]

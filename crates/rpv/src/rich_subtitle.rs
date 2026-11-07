@@ -150,9 +150,9 @@ impl SubtitleWorker {
 impl Drop for SubtitleWorker {
     fn drop(&mut self) {
         self.jobs.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Closing both channels cooperatively stops the CPU worker after its
+        // current raster. Its owned scene/fonts outlive this nonblocking drop.
+        self.thread.take();
     }
 }
 /// Fit in precisely the same rounded rectangle used by the video blit.
@@ -184,45 +184,37 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let Ok(mut job) = input.recv() else { return };
     let mut renderer: Option<rpv_assrender::Renderer> = None;
     let mut config = None;
+    let mut frame_size = None;
     let mut generation = None;
     let mut scene = None;
     let mut cursor = job.time;
     let mut previous = Frame::default();
     loop {
         let s = &job.scene;
-        let signature = (
-            s.header.clone(),
-            Arc::as_ptr(&s.attachments) as usize,
-            s.screen,
-            s.video,
-        );
+        let signature = (s.header.clone(), Arc::as_ptr(&s.attachments) as usize);
         if config.as_ref() != Some(&signature) {
             let script = rpv_ass::parse_script(&s.header);
             let fonts = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
-            let mut r = rpv_assrender::Renderer::new(&script, fonts);
-            let [_, _, w, h] = video_rect(s.screen, s.video);
-            r.set_frame_size(
-                w.max(1) as u32,
-                h.max(1) as u32,
-                w.max(1) as u32,
-                h.max(1) as u32,
-            );
-            renderer = Some(r);
+            renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
             config = Some(signature);
             generation = None;
+            frame_size = None;
         }
         let r = renderer.as_mut().unwrap();
+        let [_, _, w, h] = video_rect(s.screen, s.video);
+        let size = [w.max(1) as u32, h.max(1) as u32];
+        if frame_size != Some(size) {
+            r.set_frame_size(size[0], size[1], size[0], size[1]);
+            frame_size = Some(size);
+        }
         if generation != Some(s.generation) {
             r.clear_events();
             generation = Some(s.generation);
             scene = None;
         }
         if scene != Some(s.id) {
-            for cue in &s.cues {
-                if let Some(event) = &cue.ass {
-                    r.push_event(event);
-                }
-            }
+            let events: Vec<_> = s.cues.iter().filter_map(|cue| cue.ass.as_deref()).collect();
+            r.sync_events(&events);
             scene = Some(s.id);
             cursor = job.time.div_euclid(job.step) * job.step;
         }
@@ -280,13 +272,24 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             }
             // Do not hold a past image across the start/end of any event, even if the worker is late.
             let until = next_boundary(s, cursor);
-            let _ = output.try_send(Ready {
+            match output.try_send(Ready {
                 id: s.id,
                 time: cursor,
                 until,
                 frame: previous.clone(),
-            });
-            cursor += job.step;
+            }) {
+                Ok(()) => cursor = cursor.saturating_add(job.step).min(until),
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    // Keep this boundary pending. Advancing would permanently
+                    // lose readiness when the presentation clock is stopped.
+                    match input.recv() {
+                        Ok(next) => job = next,
+                        Err(_) => return,
+                    }
+                    continue;
+                }
+            }
             match input.try_recv() {
                 Ok(next) => job = next,
                 Err(mpsc::TryRecvError::Disconnected) => return,
@@ -362,6 +365,38 @@ fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    #[test]
+    fn dropping_a_busy_worker_does_not_wait_on_the_presentation_thread() {
+        let (release, wait) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let (jobs, _input) = mpsc::sync_channel(1);
+        let (_output, ready) = mpsc::sync_channel(1);
+        let worker = SubtitleWorker {
+            jobs: Some(jobs),
+            ready,
+            thread: Some(thread),
+            scene: None,
+            current: None,
+            frames: BTreeMap::new(),
+        };
+        let (done, ack) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(worker);
+            done.send(()).unwrap();
+        });
+        let returned = ack
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok();
+        release.send(()).unwrap();
+        dropper.join().unwrap();
+        assert!(
+            returned,
+            "presentation waited for a busy low-priority raster worker"
+        );
+    }
+
     #[test]
     fn fractional_bitmap_end_cannot_be_held_past_the_next_integer_ms() {
         let image = Image {

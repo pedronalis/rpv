@@ -2,6 +2,8 @@
 mod osd;
 #[path = "gpu_profile.rs"]
 mod profile;
+#[path = "gpu_resources.rs"]
+mod resources;
 #[path = "gpu_subtitle.rs"]
 mod subtitle;
 #[path = "gpu_video.rs"]
@@ -59,6 +61,8 @@ pub struct Gpu {
     subtitles: Option<subtitle::Subtitles>,
     subtitle_frame: rpv::rich_subtitle::Frame,
     subtitle_dirty: bool,
+    subtitle_degraded_frames: u64,
+    subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
@@ -288,6 +292,8 @@ impl Gpu {
             subtitles: None,
             subtitle_frame: Default::default(),
             subtitle_dirty: false,
+            subtitle_degraded_frames: 0,
+            subtitle_dropped_images: 0,
             overlay_dirty: true,
             video_pts: None,
             last_actual_ns: 0,

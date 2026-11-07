@@ -95,3 +95,75 @@ fn packet_style_uses_the_tracks_codec_private_style() {
         "the fill uses the CodecPrivate style; shadow masks may remain black"
     );
 }
+
+/// CPU-only ingestion probe; real files are opt-in and never required by the suite.
+#[test]
+#[ignore = "set RPV_INGEST_ASS to an extracted ASS file, then run --ignored --nocapture"]
+fn measure_streaming_ingestion() {
+    use std::time::{Duration, Instant};
+    let mut script = parse_script(HEADER);
+    if let Ok(path) = std::env::var("RPV_INGEST_ASS") {
+        script = parse_script(&std::fs::read_to_string(path).unwrap());
+    } else {
+        script.events = (0..10_000)
+            .map(|n| {
+                let mut e = event(n, i64::from(n) * 100, 500, "&HFFFFFF&").event;
+                e.start_cs = n * 10;
+                e.end_cs = n * 10 + 50;
+                e
+            })
+            .collect();
+    }
+    let packets: Vec<_> = script
+        .events
+        .iter()
+        .enumerate()
+        .map(|(n, e)| PacketEvent {
+            read_order: n as u32,
+            start_ms: i64::from(e.start_cs) * 10,
+            end_ms: i64::from(e.end_cs) * 10,
+            event: e.clone(),
+        })
+        .collect();
+    script.events.clear();
+    let mut r = Renderer::new(&script, FontSelector::new(&[], &script.fonts));
+    let mut windows = [Duration::ZERO; 2];
+    for (batch, chunk) in packets.chunks(32).enumerate() {
+        let last = (batch * 32 + chunk.len()).min(packets.len());
+        let start = packets[last - 1].start_ms - 120_000;
+        let retained: Vec<_> = packets[..last]
+            .iter()
+            .filter(|e| e.end_ms > start)
+            .collect();
+        let now = Instant::now();
+        r.sync_events(&retained);
+        windows[usize::from(last > packets.len() / 2)] += now.elapsed();
+    }
+    eprintln!(
+        "ingestion events={} first_half_ms={:.3} second_half_ms={:.3}",
+        packets.len(),
+        windows[0].as_secs_f64() * 1000.0,
+        windows[1].as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn streaming_snapshot_removes_old_events_without_replaying_unchanged_masks() {
+    let mut r = renderer();
+    let old = event(1, 1000, 2000, "&HFFFFFF&");
+    let next = event(2, 1000, 2000, "&H0000FF&");
+    assert!(r.sync_events(&[&old]));
+    let first = r.render(1100);
+    assert!(!r.sync_events(&[&old, &old]));
+    let unchanged = r.render(1100);
+    assert!(Arc::ptr_eq(&first.images, &unchanged.images));
+    assert!(r.sync_events(&[&next]));
+    let replacement = r.render(1100);
+    assert_eq!(replacement.images.len(), first.images.len());
+    assert_eq!(replacement.images.last().unwrap().color, 0xff00_0000);
+    assert!(r.sync_events(&[]));
+    assert!(r.render(1100).images.is_empty());
+    assert!(r.sync_events(&[&old]), "a pruned ReadOrder may be replayed");
+    let replay = r.render(1100);
+    assert!(Arc::ptr_eq(&first.images[0].mask, &replay.images[0].mask));
+}

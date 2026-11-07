@@ -5,7 +5,33 @@ use std::{
     sync::Arc,
 };
 const LIMIT: u64 = 128 * 1024 * 1024;
+use rpv_assrender::{MAX_FRAME_MASK_BYTES, MAX_IMAGES};
 type Key = (usize, u32, u32, u32, Format);
+struct Packed {
+    images: Vec<(Image, Vec<u8>)>,
+    dropped: u64,
+}
+fn pack_subtitles(frame: &Frame) -> Packed {
+    let mut packed = Packed {
+        images: vec![],
+        dropped: 0,
+    };
+    let mut used: usize = 0;
+    for i in frame.images.iter() {
+        let Ok(bytes) = i.pixels() else {
+            packed.dropped += 1;
+            continue;
+        };
+        let end = used.next_multiple_of(4).saturating_add(bytes.len());
+        if end > MAX_FRAME_MASK_BYTES || packed.images.len() >= MAX_IMAGES {
+            packed.dropped += 1;
+            continue;
+        }
+        used = end;
+        packed.images.push((i.clone(), bytes));
+    }
+    packed
+}
 fn key(i: &Image) -> Key {
     (
         i.bytes.as_ptr() as usize,
@@ -54,6 +80,7 @@ pub(super) struct Subtitles {
     pipeline: vk::Pipeline,
     format: vk::Format,
     pub uploaded_bytes: u64,
+    frame: Frame,
 }
 impl Drop for Subtitles {
     fn drop(&mut self) {
@@ -92,6 +119,7 @@ impl Gpu {
                 pipeline: vk::Pipeline::null(),
                 format: self.sc.format,
                 uploaded_bytes: 0,
+                frame: Frame::default(),
             };
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -114,34 +142,30 @@ impl Gpu {
             )?;
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: 4096,
+                descriptor_count: MAX_IMAGES as u32,
             }];
             out.pool = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(4096)
+                    .max_sets(MAX_IMAGES as u32)
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            let mut shaders = Vec::new();
-            for bytes in [
-                include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice(),
-            ] {
-                let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
-                shaders.push(self.device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?);
-            }
+            let shaders = super::resources::Shaders::new(
+                &self.device,
+                &[
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice(),
+                ],
+            )?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(shaders[0])
+                    .module(shaders.handles[0])
                     .name(c"vertex"),
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(shaders[1])
+                    .module(shaders.handles[1])
                     .name(c"fragment"),
             ];
             let vertex = vk::PipelineVertexInputStateCreateInfo::default();
@@ -188,10 +212,12 @@ impl Gpu {
                         .push(&mut rendering)],
                     None,
                 )
-                .map_err(|(_, e)| e);
-            for shader in shaders {
-                self.device.destroy_shader_module(shader, None);
-            }
+                .map_err(|(partial, error)| {
+                    for pipeline in partial {
+                        self.device.destroy_pipeline(pipeline, None);
+                    }
+                    error
+                });
             out.pipeline = pipeline?[0];
             Ok(out)
         }
@@ -289,7 +315,24 @@ impl Gpu {
             Ok(t)
         }
     }
-    pub(super) fn prepare_subtitles(&mut self) -> Res<()> {
+    pub(super) fn prepare_subtitles(&mut self) {
+        let dropped = match self.try_prepare_subtitles() {
+            Ok(dropped) => dropped,
+            Err(_) => {
+                // An upload may have created textures that are still UNDEFINED.
+                // Discard the batch before recording any commands or drawing it.
+                self.subtitles.take();
+                self.subtitle_dirty = false;
+                self.overlay_dirty = true;
+                self.subtitle_frame.images.len() as u64
+            }
+        };
+        if dropped > 0 {
+            self.subtitle_degraded_frames = self.subtitle_degraded_frames.saturating_add(1);
+            self.subtitle_dropped_images = self.subtitle_dropped_images.saturating_add(dropped);
+        }
+    }
+    fn try_prepare_subtitles(&mut self) -> Res<u64> {
         if self
             .subtitles
             .as_ref()
@@ -302,24 +345,19 @@ impl Gpu {
             s.uploads.clear();
         }
         if !self.subtitle_dirty {
-            return Ok(());
+            return Ok(0);
         }
         self.subtitle_dirty = false;
         if self.subtitle_frame.images.is_empty() {
-            return Ok(());
+            if let Some(s) = &mut self.subtitles {
+                s.frame = Frame::default();
+            }
+            return Ok(0);
         }
         // Validate every upload and the whole batch before allocating or touching GPU memory.
-        let mut packed = Vec::new();
-        let mut images = Vec::new();
-        for i in self.subtitle_frame.images.iter() {
-            let bytes = i.pixels()?;
-            if packed.len() + bytes.len() + 3 > 64 * 1024 * 1024 || images.len() >= 2048 {
-                return Err("subtitle frame exceeds upload budget".into());
-            }
-            packed.resize(packed.len().next_multiple_of(4), 0);
-            images.push((i.clone(), packed.len() as u64));
-            packed.extend(bytes);
-        }
+        let packed = pack_subtitles(&self.subtitle_frame);
+        let images = packed.images;
+        let mut dropped = packed.dropped;
         if self.subtitles.is_none() {
             self.subtitles = Some(self.create_subtitles()?);
         }
@@ -327,15 +365,20 @@ impl Gpu {
         // Only actual VkMemoryRequirements sizes decide eviction; tiny masks can be heavily padded.
         // All graphics readers have completed. Active textures, including this batch's uploads, stay alive.
         let active: HashSet<Key> = images.iter().map(|(i, _)| key(i)).collect();
-        let result = (|| -> Res<()> {
+        let result = (|| -> Res<u64> {
             let mut uploads = Vec::new();
             let mut bytes = Vec::new();
-            for (i, _) in images {
+            let mut accepted = Vec::new();
+            for (i, pixels) in images {
                 let k = key(&i);
                 if s.textures.contains_key(&k) {
+                    accepted.push(i);
                     continue;
                 }
-                let pixels = i.pixels()?;
+                let Ok(texture) = self.subtitle_texture(&mut s, &i, &active) else {
+                    dropped += 1;
+                    continue;
+                };
                 bytes.resize(bytes.len().next_multiple_of(4), 0);
                 uploads.push(Upload {
                     key: k,
@@ -344,8 +387,8 @@ impl Gpu {
                     height: i.height,
                 });
                 bytes.extend(pixels);
-                let texture = self.subtitle_texture(&mut s, &i, &active)?;
                 s.textures.insert(k, texture);
+                accepted.push(i);
             }
             if !bytes.is_empty() {
                 if s.staging
@@ -372,7 +415,10 @@ impl Gpu {
                 s.uploaded_bytes += bytes.len() as u64;
             }
             s.uploads = uploads;
-            Ok(())
+            s.frame = Frame {
+                images: Arc::new(accepted),
+            };
+            Ok(dropped)
         })();
         self.subtitles = Some(s);
         result
@@ -439,7 +485,7 @@ impl Gpu {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, s.pipeline);
-            for i in self.subtitle_frame.images.iter() {
+            for i in s.frame.images.iter() {
                 let Some(t) = s.textures.get(&key(i)) else {
                     continue;
                 };
@@ -483,14 +529,57 @@ impl Gpu {
     pub fn subtitle_uploaded_bytes(&self) -> u64 {
         self.subtitles.as_ref().map_or(0, |s| s.uploaded_bytes)
     }
+    pub fn subtitle_degradation(&self) -> (u64, u64) {
+        (self.subtitle_degraded_frames, self.subtitle_dropped_images)
+    }
 }
 
 fn needs_eviction(used: u64, required: u64, entries: usize) -> bool {
-    used.saturating_add(required) > LIMIT || entries >= 4096
+    used.saturating_add(required) > LIMIT || entries >= MAX_IMAGES
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn masks(count: usize) -> Frame {
+        let image = Image {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            stride: 1,
+            display: [1, 1],
+            bytes: Arc::from([255]),
+            color: 0xffffff00,
+            format: Format::R8,
+        };
+        Frame {
+            images: Arc::new(vec![image; count]),
+        }
+    }
+
+    #[test]
+    fn valid_raster_batches_above_2048_masks_are_accepted() {
+        let packed = pack_subtitles(&masks(3000));
+        assert_eq!(packed.images.len(), 3000);
+        assert_eq!(packed.dropped, 0);
+    }
+
+    #[test]
+    fn excess_or_invalid_masks_are_counted_without_failing_video() {
+        let packed = pack_subtitles(&masks(9000));
+        assert_eq!(packed.images.len(), 8192);
+        assert_eq!(packed.dropped, 808);
+        let mut invalid = masks(1).images[0].clone();
+        invalid.stride = 0;
+        let mut images = masks(1).images.as_ref().clone();
+        images.insert(0, invalid);
+        let packed = pack_subtitles(&Frame {
+            images: Arc::new(images),
+        });
+        assert_eq!(packed.images.len(), 1);
+        assert_eq!(packed.dropped, 1);
+    }
+
     #[test]
     fn eviction_uses_real_vulkan_allocation_instead_of_pixel_payload() {
         assert!(
@@ -499,8 +588,152 @@ mod tests {
         );
         assert!(!needs_eviction(0, 65_536, 128));
         assert!(
-            needs_eviction(0, 65_536, 4096),
+            needs_eviction(0, 65_536, 8192),
             "descriptor capacity also needs eviction"
         );
+    }
+    #[test]
+    #[ignore = "requires guarded isolated Hyprland and real Vulkan; run --ignored --nocapture"]
+    fn gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        use winit::{
+            application::ApplicationHandler,
+            event::WindowEvent,
+            event_loop::{ActiveEventLoop, EventLoop},
+            window::{Window, WindowId},
+        };
+        unsafe extern "system" fn fail_map(
+            _: vk::Device,
+            _: vk::DeviceMemory,
+            _: u64,
+            _: u64,
+            _: vk::MemoryMapFlags,
+            _: *mut *mut std::ffi::c_void,
+        ) -> vk::Result {
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        }
+        #[derive(Default)]
+        struct Probe {
+            gpu: Option<Gpu>,
+            window: Option<Window>,
+            presented: u32,
+        }
+        impl ApplicationHandler for Probe {
+            fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            fn resumed(&mut self, event: &ActiveEventLoop) {
+                self.window = Some(
+                    event
+                        .create_window(Window::default_attributes().with_title("subtitle-budget"))
+                        .unwrap(),
+                );
+                self.window.as_ref().unwrap().request_redraw();
+            }
+            fn window_event(&mut self, event: &ActiveEventLoop, _: WindowId, message: WindowEvent) {
+                if !matches!(message, WindowEvent::RedrawRequested) {
+                    return;
+                }
+                if self.gpu.is_none() {
+                    let mut gpu = Gpu::new(self.window.as_ref().unwrap()).unwrap();
+                    let original = gpu.device.clone();
+                    gpu.device = unsafe {
+                        ash::Device::load_with(
+                            |name| {
+                                if name.to_bytes() == b"vkMapMemory" {
+                                    fail_map as *const () as *const std::ffi::c_void
+                                } else {
+                                    gpu.instance
+                                        .get_device_proc_addr(original.handle(), name.as_ptr())
+                                        .map_or(std::ptr::null(), |f| {
+                                            f as *const () as *const std::ffi::c_void
+                                        })
+                                }
+                            },
+                            original.handle(),
+                        )
+                    };
+                    gpu.set_subtitles(masks(1));
+                    gpu.prepare_subtitles();
+                    assert_eq!(gpu.subtitle_degradation(), (1, 1));
+                    assert!(
+                        gpu.subtitles.is_none(),
+                        "failed upload must discard UNDEFINED textures"
+                    );
+                    gpu.device = original;
+                    let images: Vec<_> = (0..8192)
+                        .map(|n| Image {
+                            width: 129,
+                            height: 65,
+                            stride: 129,
+                            display: [129, 65],
+                            bytes: Arc::from(vec![(n % 255) as u8; 129 * 65]),
+                            ..masks(1).images[0].clone()
+                        })
+                        .collect();
+                    gpu.set_subtitles(Frame {
+                        images: Arc::new(images),
+                    });
+                    self.gpu = Some(gpu);
+                }
+                let gpu = self.gpu.as_mut().unwrap();
+                let frame = rpv::playback::Frame::Cpu(rpv_core::VideoFrame {
+                    pts: i64::from(self.presented),
+                    width: 16,
+                    height: 16,
+                    format: rpv_core::PixelFormat::Yuv420p,
+                    color: rpv_core::ColorInfo {
+                        matrix: 1,
+                        primaries: 1,
+                        transfer: 1,
+                        full_range: false,
+                    },
+                    planes: vec![
+                        rpv_core::Plane {
+                            stride: 16,
+                            data: vec![16; 256],
+                        },
+                        rpv_core::Plane {
+                            stride: 8,
+                            data: vec![128; 64],
+                        },
+                        rpv_core::Plane {
+                            stride: 8,
+                            data: vec![128; 64],
+                        },
+                    ],
+                });
+                gpu.draw_video(&frame, None).unwrap();
+                if self.presented == 0 {
+                    let (frames, dropped) = gpu.subtitle_degradation();
+                    assert_eq!(frames, 2);
+                    let dropped = dropped - 1;
+                    assert!(
+                        dropped > 0 && dropped < 8192,
+                        "expected actual GPU padding pressure, dropped={dropped}"
+                    );
+                    let store = gpu.subtitles.as_ref().unwrap();
+                    let allocation: u64 = store.textures.values().map(|t| t.allocation).sum();
+                    assert!(allocation <= LIMIT);
+                    assert_eq!(store.frame.images.len() as u64, 8192 - dropped);
+                    eprintln!(
+                        "GPU pressure: accepted={} dropped={dropped} allocation={allocation}",
+                        store.frame.images.len()
+                    );
+                }
+                self.presented += 1;
+                if self.presented == 4 {
+                    event.exit();
+                } else {
+                    self.window.as_ref().unwrap().request_redraw();
+                }
+            }
+        }
+        let event = EventLoop::builder().with_any_thread(true).build().unwrap();
+        let mut probe = Probe::default();
+        event.run_app(&mut probe).unwrap();
+        assert_eq!(probe.presented, 4);
     }
 }

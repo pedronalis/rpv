@@ -75,6 +75,73 @@ fn renders_r8_ahead_and_never_reuses_images_after_seek() {
 }
 
 #[test]
+fn a_stopped_clock_receives_subtitles_at_off_grid_start_and_end_boundaries() {
+    let mut worker = SubtitleWorker::new();
+    let scene = scene(30);
+    for (time, visible) in [(1000, true), (1001, true), (2000, false), (2001, false)] {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(frame) = worker.request(scene.clone(), time, 6) {
+                assert_eq!(!frame.images.is_empty(), visible, "boundary {time}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stopped clock never becomes ready at {time}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn resize_reuses_font_discovery_but_changes_raster_dimensions() {
+    const CHILD: &str = "RPV_RESIZE_DISCOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "resize_reuses_font_discovery_but_changes_raster_dimensions",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("font faces discovered by cmap").count(),
+            1,
+            "resize repeated system-font discovery: {stderr}"
+        );
+        return;
+    }
+    let mut worker = SubtitleWorker::new();
+    let mut scene = (*scene(40)).clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut previous_width = 0;
+    for size in [[384, 288], [768, 576], [1152, 864]] {
+        scene.id += 1;
+        scene.screen = size;
+        loop {
+            if let Some(frame) = worker.request(Arc::new(scene.clone()), 1100, 6)
+                && let Some(image) = frame.images.first()
+            {
+                assert!(image.width > previous_width, "resize reused old-size masks");
+                previous_width = image.width;
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
 fn padded_masks_pack_only_visible_pixels_and_reject_short_input() {
     use rpv::rich_subtitle::{Format, Image};
     let mut image = Image {
@@ -184,4 +251,38 @@ fn a_future_bitmap_may_close_the_current_interval_without_erasing_its_image() {
             .is_some_and(|f| !f.images.is_empty()),
         "closing the old display set at a future PTS must not clear its current image"
     );
+}
+
+#[test]
+fn full_lookahead_channel_keeps_a_boundary_available_to_a_stopped_clock() {
+    let mut worker = SubtitleWorker::new();
+    let mut s = (*scene(80)).clone();
+    let original = s.cues[0].clone();
+    s.cues = (0..=100)
+        .map(|n| {
+            let mut cue = original.clone();
+            cue.start = (1000 + n) as f64 / 1000.0;
+            cue.end = (1001 + n) as f64 / 1000.0;
+            let e = Arc::make_mut(cue.ass.as_mut().unwrap());
+            e.read_order = n;
+            e.start_ms = 1000 + i64::from(n);
+            e.end_ms = 1001 + i64::from(n);
+            cue
+        })
+        .collect();
+    let s = Arc::new(s);
+    worker.request(s.clone(), 1000, 6);
+    std::thread::sleep(Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(frame) = worker.request(s.clone(), 1100, 6) {
+            assert!(!frame.images.is_empty());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a full lookahead channel lost the stopped-clock boundary"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
