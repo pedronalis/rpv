@@ -79,3 +79,43 @@ cc scripts/phase7-filter-vectors.c -o target/phase7/filter-oracle -lplacebo -lm 
 target/phase7/filter-oracle > crates/rpv-image/tests/fixtures/filter.csv
 quiet-run cargo test -j4 -p rpv-image --test filter_reference -- --nocapture
 ```
+
+## Tone and dynamic peak contract
+
+`ToneMap::Bt2390` uses **BT.2390-8(02/2020)§5.4.1**, normalized in PQ with
+source black explicitly assumed0nit, knee1.5*maxLum−.5 and tapered black lift.
+The2025 edition no longer includes this EETF; it is retained for other context,
+not substituted as the equation source. Output is clipped to target black and
+min(source,target) white. Target white>=100nits/black<=0.1nit; no inverse tone
+mapping. Source peak is0.001–10000nits, strictly above target black.
+
+Very dark measured source peaks use a continuous monotone extension of the
+black-lift exponent, `min(4,1/minLum)` (4when minLum=0). The normative practical
+domain remains exponent4. This prevents negative slope without switching black
+treatment at an arbitrary source100nit boundary. Missing peak metadata uses an
+explicit caller-provided preset via `Curve::from_hint`; invalid metadata errors.
+
+`ToneMap::Spline` means **RPV PCHIP shoulder v1**, not libplacebo's different
+single-pivot spline. It is a monotone C1 piecewise cubic in absolute nits with
+knots0,0.75*min(source,target),source and values black,
+black+0.75*(min(source,target)−black),min(source,target). Slopes use the weighted
+harmonic PCHIP rule and one-sided bounded endpoints. This choice is not the
+BT.2390 compatibility preset.
+
+`PeakState` takes bounded PQ-luminance histograms (2–4096bins,1–268435456pixels),
+using the selected bin's upper edge. Defaults:256bins,99.8th percentile,
+rise0.2s/fall1s exponential smoothing in **media time**, cut ratio4. Repeated PTS
+does not advance state; backward PTS, discontinuity and cuts reset immediately.
+The measured peak is floored at1nit; both raw and smoothed values are exposed.
+Invalid updates leave history intact; `i128` PTS differences prevent overflow.
+
+`scripts/phase7-tone-vectors.py` uses Decimal80 equations and **SciPy1.17.1**
+PchipInterpolator independently of Rust.5190 luminances, at least that many equal
+and zero different, max(1e-7nit,2e-10relative). `tone-oracle.json` pins the report,
+generator, fixture, spline identity and tolerance. Extra tests cover continuity,
+monotonicity, no expansion, PQ/HLG input and deterministic state transitions.
+
+```sh
+OPENBLAS_NUM_THREADS=1 python3 scripts/phase7-tone-vectors.py
+quiet-run cargo test -j4 -p rpv-image --test tone_reference -- --nocapture
+```

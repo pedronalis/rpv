@@ -1,3 +1,8 @@
+## Estado ativo — 08/11 19h46: CPU7.3 concluída
+
+- CPU7.1commit3d14062 e7.2commit7c86a48. Nova7.3: BT2390-8/EETF, RPV PCHIP shoulder v1 e PeakState porPTS/histogramas.5190vetores Decimal80/SciPy1.17.1 iguais/0diferentes;7testes tom+11anteriores, Clippy/Windows/fmt verdes (/tmp/quiet-run-olbuxy8h.log). Revisão independente fechou descontinuidade do preto em pico100 com teste vermelho→verde; extensão monotônica para fonte escura explícita e domínio normativo preservado. Sourceblack0 é assumido e documentado. GPU/player/candidatos intactos.
+- Próximo: CPU7.4dither/deband com oráculo, estatística, limites e revisão, commit próprio. Depois conferir guardas3.8 e provas ainda pendentes de tela. ÁudioPCM completo já aprovadoCPU; A.3/A.4 permanecem abertos. Sempush/instalação; preservar scripts/__pycache__ alheio. Não ligar os parciaisH264/AV1 nem rearmaráudio concorrente.
+
 ## Estado ativo — 08/11 19h34: CPU7.2 concluída
 
 - CPU7.1 commit3d14062; transporte de metadata permanece aberto. CPU7.2 pronta: pesos bilinear/Catmull-Rom/Lanczos3, redução com suporte ampliado, antiring somente upscale, adaptador de retícula de croma ímpar. Oráculo libplaceboCPU3632coeficientes/72configs iguais/0diferentes;5testes filtro+6cor, Clippy/Windows/fmt verdes (/tmp/quiet-run-sx3gs9fl.log). Revisão independente final sem bloqueador; falhas de antiring/croma reproduzidas e corrigidas. Plano/README/fixturemanifest trazem limites e receitas.

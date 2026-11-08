@@ -1,0 +1,15 @@
+{
+  "minimum_equal": 5190,
+  "absolute_tolerance_nits": 1e-07,
+  "relative_tolerance": 2e-10,
+  "spline": "RPV PCHIP shoulder v1 (linear-nit knots0,0.75*min(source,target),source)",
+  "dark_source_policy": "continuous monotone black lift exponent min(4,1/minLum); normative practical domain keeps exponent4",
+  "scipy_version": "1.17.1",
+  "bt2390": {
+    "url": "https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2390-8-2020-PDF-E.pdf",
+    "sha256": "1585d02d238ea79b52e44345fb2829cd0776b6b2fc9529e97aa0a0859a45e19e",
+    "bytes": 5769290
+  },
+  "generator_sha256": "f91e6931bde20568fad9593168fd9a70bda25d5a15ea1dab80ff6faaabd8af43",
+  "csv_sha256": "682e30e90e3fb500ef8c3d43f66e776f565baee8700156445988ea307b4c75af"
+}
