@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 
 
 class DpmsGate:
@@ -90,6 +91,63 @@ def save(path, value):
 def append(path, value):
     with path.open('a') as output:
         output.write(json.dumps(value, ensure_ascii=False) + '\n')
+
+
+def gpu_processes():
+    # Attribution for timing failures: every process holding a GPU context while the proof runs.
+    try:
+        out = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory',
+                              '--format=csv,noheader'], capture_output=True, text=True, timeout=5)
+        graphics = subprocess.run(['nvidia-smi', '--query', '--display=PIDS'], capture_output=True,
+                                  text=True, timeout=5)
+        if out.returncode != 0 or graphics.returncode != 0:
+            return ['nvidia-smi unavailable']
+        # Preserve the graphics report's PID/name/memory groups, including two
+        # processes with the same executable; context presence is not GPU activity.
+        return (sorted(line.strip() for line in out.stdout.splitlines() if line.strip())
+                + ['graphics: ' + line.strip() for line in graphics.stdout.splitlines() if line.strip()])
+    except (OSError, subprocess.SubprocessError):
+        return ['nvidia-smi unavailable']
+
+
+class GpuRecorder:
+    def __init__(self, path):
+        self.path = path
+        self.stopped = threading.Event()
+        self.thread = None
+        self.failure = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name='gpu-process-recorder', daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def check(self):
+        if self.failure is not None:
+            raise RuntimeError('GPU process recording failed') from self.failure
+
+    def finish(self):
+        self.stop()
+        if self.thread is not None:
+            self.thread.join(12)
+            if self.thread.is_alive():
+                raise RuntimeError('GPU process recorder did not stop')
+        self.check()
+
+    def _run(self):
+        try:
+            while not self.stopped.is_set():
+                began = time.monotonic_ns()
+                procs = gpu_processes()
+                if self.stopped.is_set():
+                    break
+                append(self.path, {'time': wall(), 'monotonic_ns': time.monotonic_ns(),
+                                   'query_started_ns': began, 'procs': procs})
+                self.stopped.wait(max(0, 1 - (time.monotonic_ns() - began) / 1e9))
+        except Exception as error:
+            self.failure = error
 
 
 def isolated_busy():
@@ -199,6 +257,7 @@ def supervise(config, state_dir):
     attempt_deadline = None
     last_record = 0.0
     last_snapshot = object()
+    recorder = None
     outcome = 'WAITING'
     state = {'pid': os.getpid(), 'started': started, 'candidate': config['candidate'],
              'state': outcome, 'attempt': 0, 'child_pid': None}
@@ -209,6 +268,8 @@ def supervise(config, state_dir):
         while not stopped:
             check_xid(config, started)
             monitors, error = probe(environment)
+            if recorder is not None:
+                recorder.check()
             if child is None and isolated_busy():
                 # Another session owns the isolated Hyprland (and the GPU): restart the wait.
                 monitors, error = None, 'isolated Hyprland in use by another session'
@@ -244,6 +305,8 @@ def supervise(config, state_dir):
                 child = subprocess.Popen([sys.executable, '-u', str(proof)], cwd=config['root'],
                                          env=environment, stdout=output, stderr=errors,
                                          start_new_session=True)
+                recorder = GpuRecorder(folder / 'gpu-procs.jsonl')
+                recorder.start()
                 output.close(); errors.close()
                 attempt_deadline = time.monotonic() + 6500
                 outcome = 'RUNNING'
@@ -252,6 +315,7 @@ def supervise(config, state_dir):
                                                    'attempt': attempt, 'pid': child.pid})
             elif child is not None:
                 if gate.contaminated:
+                    recorder.stop()
                     exit_code = stop_attempt(child)
                     cleanup_owned(folder, config['root'])
                     save(folder / 'outcome.json', {'time': wall(), 'state': 'CONTAMINATED',
@@ -262,6 +326,7 @@ def supervise(config, state_dir):
                     child = None; gate.reset(); outcome = 'WAITING'
                     last_record = 0
                 elif time.monotonic() > attempt_deadline:
+                    recorder.stop()
                     stop_attempt(child)
                     cleanup_owned(folder, config['root'])
                     save(folder / 'outcome.json', {'time': wall(), 'state': 'INCOMPLETE',
@@ -269,12 +334,17 @@ def supervise(config, state_dir):
                     child = None; outcome = 'INCOMPLETE'
                     break
                 elif child.poll() is not None:
+                    recorder.stop()
+                    recorder.check()
                     # Always sample once more before committing any verdict.
                     final_monitors, final_error = probe(environment)
                     results = folder / 'phase2-player-vram-hevc-results.json'
                     rows = json.loads(results.read_text()) if results.exists() else []
                     accepted = child.returncode == 0 and len(rows) == 1 and rows[0].get('accepted') is True
                     verdict = gate.finish(time.monotonic(), final_monitors, accepted)
+                    # Playback and its final DPMS probe are complete. Only now
+                    # wait for auxiliary I/O before publishing a final verdict.
+                    recorder.finish()
                     cleanup_owned(folder, config['root'])
                     verify_files(config['files'])
                     if verdict != 'CONTAMINATED' and not rows:
@@ -301,6 +371,8 @@ def supervise(config, state_dir):
         state['failure'] = repr(error)
         print(repr(error), file=sys.stderr, flush=True)
     finally:
+        if recorder is not None:
+            recorder.stop()
         if child is not None:
             stop_attempt(child, grace=0 if outcome == 'XID_STOP' else 30)
             cleanup_owned(folder, config['root'])
