@@ -95,6 +95,58 @@ class GuardTests(unittest.TestCase):
                 code=1
             self.assertEqual(code,75)
 
+    def test_completed_phase2_observes_live_display_and_stopped_service(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = pathlib.Path(folder)
+            fake_root = directory/'root'
+            state = fake_root/'target/phase2-dpms-supervisor/run/state.json'
+            state.parent.mkdir(parents=True)
+            accepted = self.state(state='ACCEPTED', time='2026-11-07T01:00:00+00:00')
+            state.write_text(proof.json.dumps(accepted))
+            (state.parent.parent/'manifest.json').write_text(proof.json.dumps({'display_environment':{}}))
+            service = directory/'systemctl'
+            service.write_text('#!/bin/sh\nprintf "ActiveState=inactive\\nMainPID=0\\nResult=success\\n"\n')
+            service.chmod(0o755)
+            display = directory/'hyprctl'
+            def monitors(values):
+                display.write_text('#!/bin/sh\n[ "$1:$2:$3" = "-j:monitors:all" ] || exit 2\n'
+                                   + "printf '%s\\n' '"+proof.json.dumps(values)+"'\n")
+                display.chmod(0o755)
+            with patch.object(proof,'ROOT',fake_root), patch.dict(os.environ,PATH=folder), \
+                 patch.object(proof,'isolated_busy',return_value=False):
+                monitors([{'dpmsStatus':True,'disabled':False}])
+                proof.require_gpu_available()
+                snapshot = proof.availability_state()
+                self.assertTrue(proof.gpu_allowed(snapshot, proof.datetime.datetime.now().astimezone()))
+                for active, pid, result in [('active','42','success'),('activating','0','success'),
+                                            ('failed','0','exit-code'),('inactive','42','success')]:
+                    service.write_text(f'#!/bin/sh\nprintf "ActiveState={active}\\nMainPID={pid}\\nResult={result}\\n"\n')
+                    with self.subTest(active=active, pid=pid), self.assertRaises(proof.GpuUnavailable):
+                        proof.require_gpu_available(owns_isolate=True)
+                service.write_text('#!/bin/sh\nprintf "ActiveState=inactive\\nMainPID=0\\nResult=success\\n"\n')
+                for values in [[],[{'dpmsStatus':False,'disabled':False}],
+                               [{'dpmsStatus':True,'disabled':True}]]:
+                    monitors(values)
+                    with self.subTest(monitors=values), self.assertRaises(proof.GpuUnavailable):
+                        proof.require_gpu_available(owns_isolate=True)
+                monitors([{'dpmsStatus':True,'disabled':False}])
+                for changes in [{'state':'RUNNING'}, {'state':'REJECTED'}, {'child_pid':42},
+                                {'state':'WAITING'}]:
+                    state.write_text(proof.json.dumps(dict(accepted,**changes)))
+                    with self.subTest(changes=changes), self.assertRaises(proof.GpuUnavailable):
+                        proof.require_gpu_available(owns_isolate=True)
+                state.write_text(proof.json.dumps(accepted))
+                def restart_during_probe():
+                    state.write_text(proof.json.dumps(dict(accepted,state='RUNNING',child_pid=42)))
+                    return [{'dpmsStatus':True,'disabled':False}]
+                with patch.object(proof,'observe_physical_monitors',side_effect=restart_during_probe):
+                    with self.assertRaises(proof.GpuUnavailable):
+                        proof.require_gpu_available(owns_isolate=True)
+                state.write_text(proof.json.dumps(accepted))
+                display.write_text('#!/bin/sh\nexit 2\n')
+                with self.assertRaises(proof.GpuUnavailable):
+                    proof.require_gpu_available(owns_isolate=True)
+
 
 class ModeTests(unittest.TestCase):
     def test_frozen_mode_helper_receives_dependencies_and_writes_own_report(self):

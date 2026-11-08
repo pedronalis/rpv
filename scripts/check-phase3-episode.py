@@ -42,23 +42,50 @@ def isolated_busy():
         return True
 
 
-def require_gpu_available(*, owns_isolate=False):
+def observe_physical_monitors():
+    config = json.loads((ROOT/'target/phase2-dpms-supervisor/manifest.json').read_text())
+    environment = dict(os.environ)
+    environment.update(config['display_environment'])
+    observed = subprocess.run(['hyprctl', '-j', 'monitors', 'all'], env=environment,
+                              text=True, capture_output=True, check=True, timeout=2)
+    return json.loads(observed.stdout)
+
+
+def availability_state():
     try:
-        state = json.loads((ROOT / 'target/phase2-dpms-supervisor/run/state.json').read_text())
-    except (OSError, ValueError) as error:
-        raise GpuUnavailable('GPU availability state unreadable') from error
+        state = json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
+        if isinstance(state, dict) and state.get('state') == 'ACCEPTED' and state.get('child_pid') is None:
+            # A completed supervisor no longer publishes DPMS heartbeats. Verify
+            # it really stopped, then observe the physical outputs ourselves.
+            command = ['systemctl', '--user', 'show', 'rpv-phase2-dpms-proof.service',
+                       '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'InvocationID']
+            status = subprocess.run(command,
+                                    text=True, capture_output=True, check=True, timeout=2)
+            fields = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
+            if any(fields.get(key) != value for key, value in
+                   {'ActiveState':'inactive', 'MainPID':'0', 'Result':'success'}.items()):
+                return None
+            monitors = observe_physical_monitors()
+            after = subprocess.run(command, text=True, capture_output=True, check=True, timeout=2)
+            if (after.stdout != status.stdout or state != json.loads(
+                    (ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())):
+                return None
+            state = dict(state, state='WAITING', monitors=monitors,
+                         time=datetime.datetime.now().astimezone().isoformat())
+        return state
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def require_gpu_available(*, owns_isolate=False):
+    state = availability_state()
     if (owns_isolate and isinstance(state, dict) and state.get('state') == 'WAITING'
             and state.get('child_pid') is None and state.get('monitors') is None
             and state.get('error') == 'isolated Hyprland in use by another session'):
         # Phase 2 resets its dark qualification for our isolate too. Keep its
         # state/child/freshness gate, but observe real DPMS independently here.
         try:
-            config = json.loads((ROOT/'target/phase2-dpms-supervisor/manifest.json').read_text())
-            environment = dict(os.environ)
-            environment.update(config['display_environment'])
-            observed = subprocess.run(['hyprctl', '-j', 'monitors', 'all'], env=environment,
-                                      text=True, capture_output=True, check=True, timeout=2)
-            state = dict(state, monitors=json.loads(observed.stdout))
+            state = dict(state, monitors=observe_physical_monitors())
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             raise GpuUnavailable('physical DPMS observation unavailable') from error
     if (not gpu_allowed(state, datetime.datetime.now().astimezone())

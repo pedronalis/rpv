@@ -97,9 +97,7 @@ def main():
                 for alert in [ROOT/'target/GPU-XID-STOP',Path.home()/'.local/share/hypr-isolado/run/XID-ALERT']:
                     if alert.exists(): raise RuntimeError('Xid alert: stop all GPU work')
                 assert json.loads((output/'candidate/manifest.json').read_text()) == manifest, 'candidate changed while waiting'
-                try:
-                    snapshot = json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
-                except (OSError,ValueError): snapshot = None
+                snapshot = episode.availability_state()
                 busy = subprocess.run(['pgrep','-x','bb-probe'],stdout=subprocess.DEVNULL).returncode == 0
                 allowed = (episode.gpu_allowed(snapshot,datetime.datetime.now().astimezone())
                            and not busy and not episode.isolated_busy())
