@@ -1,0 +1,12 @@
+[package]
+name = "rpv-mpeg4v"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rpv-core = { path = "../rpv-core" }
+
+[dev-dependencies]
+rpv-avi = { path = "../rpv-avi" }
+rpv-bridge = { path = "../rpv-bridge" }
