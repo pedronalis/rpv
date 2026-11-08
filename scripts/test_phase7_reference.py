@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import subprocess
 
 spec=importlib.util.spec_from_file_location('phase7',Path(__file__).with_name('phase7-reference.py'))
 reference=importlib.util.module_from_spec(spec);spec.loader.exec_module(reference)
@@ -93,5 +95,17 @@ class RuntimeReferenceLock(unittest.TestCase):
                     reference.verify_lock(directory)
                     library.write_bytes(b'different runtime library')
                     with self.assertRaises(AssertionError):reference.verify_lock(directory)
+
+
+
+
+class ComputeGuardContract(unittest.TestCase):
+    def test_check_always_routes_through_exclusive_guard_and_preserves_failure(self):
+        with patch.object(reference.sys,'argv',['phase7-reference.py','--check','croma-scale']), patch.object(reference.subprocess,'run',return_value=subprocess.CompletedProcess([],75)) as run:
+            with self.assertRaises(SystemExit) as exit:reference.main()
+            self.assertEqual(exit.exception.code,75)
+            command=run.call_args.args[0]
+            self.assertEqual(Path(command[1]).name,'phase7-offscreen-guard.py')
+            self.assertIn('--',command)
 
 if __name__=='__main__':unittest.main()

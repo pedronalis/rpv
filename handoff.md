@@ -1,4 +1,9 @@
-## Estado ativo — 08/11 20h42:7.0 sondada sem janela
+## Estado ativo — 08/11: parte offscreen7.5 aprovada
+
+- Commits anteriores450c7e6/90d3675 registramCPU7.1–7.4 e7.0/formatos reais. Novos kernels/harness:22388 componentes iguais/0diferentes contraCPU em escala/croma2D/planosNV12P010/matrizfaixa; maxabs2,0743e-7, maxrel4,8540e-6. Validation/Xid0. Relatório/hash no plano7.5. REDshadercópia20601diferentes preservado. Revisão independente final sem bloqueador, metatestes de referência finita/cobertura e fenceOOM fechados.
+- Próximo: parte offscreen7.6 tom/gamut/pico/ruído contraCPU.7.5inteira continuaaberta para metadata/player/floatimages/cache/visual/timestamps.3.8/A.3 seguem aguardando tela, helpers/candidatos congelados intactos. Não iniciarGPU fora scripts/phase7-offscreen-guard.py; sempush/instalação. Build /tmp/rpv-cpu, preservar scripts/__pycache__ alheio.
+
+## Estado ativo — 08/11:7.0 sondada sem janela
 
 - 7.1–7.4 marcadas após revisão Claude;7.0 prepara24 entradas e preset/hash, agora com capacidade realRTX3080Ti/615.78.08: RGBA16F/32F combinam sampled/storage/attachment/blend/transfer, validação0, janela/superfície0. Relatório/hash no plano fase7. Capturas transferidas explicitamente para7.8; precisão/tempo real/HDR ainda não provados.
 - Novo `rpv-image-vk` só harness, semplayer. Guarda standalone compartilha `.gpu.lock`, concessão/cgroup, cancela todos os descendentes, kernel cursor/Xid e bloqueio global emcleanup incerto.11testes CPU verdes e revisão independente sem bloqueador antes daGPU. Primeiro probe recusou camada ausente; segundo com camada local passou0,6s. Clippy/Windows/test/fmt conferidos. Não usarVulkan fora dessa guarda.

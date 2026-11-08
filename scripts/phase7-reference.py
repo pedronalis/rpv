@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Freeze deterministic image inputs and exact reference settings, without using the GPU."""
+"""Freeze CPU references and dispatch guarded windowless numerical GPU proofs."""
+import sys
 import argparse
 import datetime
 import hashlib
@@ -189,7 +190,14 @@ def main():
     action=parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--prepare',action='store_true')
     action.add_argument('--verify-manifest',action='store_true')
+    action.add_argument('--check',choices=['croma-scale','tone-noise'])
+    parser.add_argument('--report',type=Path)
     args=parser.parse_args()
+    if args.check:
+        import uuid
+        report=args.report or args.directory/('gpu-'+args.check+'-'+uuid.uuid4().hex+'.json')
+        command=[sys.executable,str(ROOT/'scripts/phase7-offscreen-guard.py'),'--',str(ROOT/'target/fase3-build/debug/rpv-image-check'),args.check,'--output',str(report)]
+        raise SystemExit(subprocess.run(command,check=False).returncode)
     if args.prepare: prepare(args.directory)
     else:
         verify_lock(args.directory)

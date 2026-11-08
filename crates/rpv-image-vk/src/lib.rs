@@ -1,7 +1,11 @@
 //! Windowless Vulkan image kernels. Standalone execution requires a guarded lease.
+mod engine;
+mod jobs;
 mod permit;
 use ash::vk;
 use ash::vk::TaggedStructure;
+pub use engine::Engine;
+pub use jobs::{Job, Plane};
 pub use permit::Permit;
 use std::{
     ffi::CStr,
@@ -52,6 +56,7 @@ pub struct Context {
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
     permit: Permit,
+    pub(crate) queue_lock: std::sync::Mutex<()>,
 }
 impl Context {
     pub fn new(permit: Permit) -> Result<Arc<Self>> {
@@ -87,6 +92,7 @@ impl Context {
             messenger: vk::DebugUtilsMessengerEXT::null(),
             errors: Arc::new(AtomicUsize::new(0)),
             permit,
+            queue_lock: std::sync::Mutex::new(()),
         };
         let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
@@ -142,6 +148,9 @@ impl Context {
         ctx.check()?;
         Ok(Arc::new(ctx))
     }
+    pub(crate) fn dev(&self) -> &ash::Device {
+        self.device.as_ref().expect("initialized device")
+    }
     pub fn check(&self) -> Result<()> {
         self.permit.check()?;
         if self.errors.load(Ordering::SeqCst) > 0 {
@@ -180,7 +189,7 @@ impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
             if let Some(d) = self.device.take() {
-                let _ = d.device_wait_idle();
+                let _ = engine::finish_wait(d.device_wait_idle(), || d.device_wait_idle());
                 d.destroy_device(None);
             }
             if self.messenger != vk::DebugUtilsMessengerEXT::null() {

@@ -18,3 +18,10 @@ publishes the shared hypr-isolado stop latch before releasing exclusivity.
 
 Validation is mandatory. Capability flags do not prove numerical precision,
 surface presentation, HDR negotiation or a frame-time budget.
+
+The `rpv-image-check croma-scale --output <new-path>` numerical proof uses bounded
+host-coherent storage buffers and readback. It is not a production image path.
+Run through `scripts/phase7-reference.py --check croma-scale`; the wrapper always
+enters the same guard. All four coverage families and exact counts are mandatory.
+The FP32 gate is relative1e-4 for magnitude>.01 and absolute1e-6 at/below .01
+in the normalized signal domain. Reports reject non-finite values on either side.

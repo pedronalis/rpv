@@ -147,6 +147,10 @@ fn kernel(filter: Filter, x: f64) -> f64 {
     }
 }
 impl Weights {
+    /// Whether the CPU-approved policy permits antiringing for this table.
+    pub fn antiring_enabled(&self) -> bool {
+        self.antiring_enabled
+    }
     /// Upscale-only clamp to two adjacent input samples, mixed by strength.
     /// Never clamp a widened reduction kernel to just its central samples.
     /// The separable GPU consumer must apply the same policy in each axis.
