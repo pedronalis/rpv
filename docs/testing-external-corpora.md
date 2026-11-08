@@ -250,3 +250,32 @@ cargo test -j 4 --release -p rpv-vp8 --test conformance --test webm -- --ignored
 ```
 
 Fuzz de integração repetido: 1.100 mutações/3 s, 17 fontes, semente `0x5eed1234abcd0001`, zero pânicos (`/tmp/quiet-run-s89ag9k_.log`). A campanha de 600 s aprovada pelo orquestrador está em `~/dev/worktrees/rpv-dsh2/target/fuzz2.log`: 17.393 mutações/600,15 s, zero pânicos; não foi repetida nesta integração. Para uma nova campanha, usar o mesmo launcher e `RPV_FUZZ_SECS=600 cargo test -j 4 --release -p rpv-vp8 --test mutation mutation_fuzz -- --ignored --nocapture`. Medições opcionais de throughput continuam ignoradas e exigem seus dados; não há alegação nova de desempenho em tempo real.
+
+
+## MPEG-1/2 vídeo — tarefas 26 e 261
+
+Merge fixado no commit aprovado `22345d854c8aeb0061b480d24e4b6e76d3e280f7`, incluindo `bd15386`; sem ligação no player. Os conflitos dos dois testes DTS foram resolvidos preservando a versão local integral, inclusive a regressão de busca da tarefa 251. Nenhum delta DTS permaneceu.
+
+Prova final local: nove FATE/444 quadros e amostra entrelaçada de 60 s/1.501 quadros com framemd5 igual, zero diferentes. O manifesto versionado fixa nome, SHA-256 completo e contagem por vetor. O arquivo `target/il60.m2v` tem SHA `b88010477c9554909dbea35612c738ec7d3756c10020174d225b6e6d6ba5df91`; foi gerado pelo DSH de um DVD rip real (720×480, `-flags +ilme+ildct -top 1`), e sua referência é regenerada pela FFmpeg a cada execução. Aqui ambos os caminhos externos são symlinks de leitura ao clone DSH.
+
+A suíte normal autocontida tem 22 testes verdes e dois externos opt-in; fixtures e comandos em `crates/rpv-mpeg2v/tests/data/README.md`, abaixo de 1 MiB por crate. As novas fixtures locais cobrem MPEG-1 I/P/B (quatro quadros exatos) e MPEG-2 de 16×2816 (um quadro exato, extensões verticais de slice). Trace `target/phase3-8/mpeg2v-normal-files.log` não lê FATE nem `/media`. Regressão DTS normal: mais 18 testes verdes. Log final com os dois oráculos, normal, Clippy workspace/all-targets/-D warnings e fmt: `/tmp/quiet-run-dkiy4bol.log`.
+
+Correções de integração, com regressões que falharam antes e passaram depois:
+
+- `VideoDecoder::flush` descarta saída e referências e permite novo keyframe; EOF usa `Decoder::drain() -> Result<()>`, idempotente. Todos os chamadores EOF do crate foram ajustados; envio após drain retorna erro até reset.
+- Entrada retida limitada a 64 MiB/65.536 marcadores; lixo consumido é compactado mesmo sem start code. Saída limitada a 64 MiB de pixels e 64 quadros, incluindo quadros mínimos; exceder o limite retorna erro e permite recuperação. A compactação preserva o PTS que cobre os bytes retidos (mutação vermelha em `/tmp/quiet-run-n1ecbe_0.log`).
+- Todas as referências, campo pendente e cache de quadros conferem geometria/croma antes de reutilizar. Troca 4:2:0→4:2:2 não causa pânico. Croma 0/3 retorna `Unsupported`; o suporte continua 4:2:0/4:2:2.
+- `picture_structure=0` é descartado nos dois parsers de extensão; soma/escala DC verificadas não estouram em dados hostis. `sequence_dimensions` respeita prefixos antes do start code.
+- MPEG-1 intra usa escape de oito bits com extensão, e não aplica controle de mismatch de MPEG-2. A fixture falhou antes da correção e passou integralmente depois. A extensão vertical de slice MPEG-2 é lida antes do qscale e usa a altura codificada; a fixture alta também foi vermelho→verde.
+- O gate antigo aceitava corpus vazio, nove arquivos substituídos e erro da FFmpeg. Regressões comprovaram esses falsos positivos; agora faltas, identidade, contagem e diferenças falham explicitamente.
+
+Revisão independente final sem bloqueadores. Fuzz local normal: três segundos sobre fixture sintética, sem pânico; a campanha de 600 s/14.221.083 mutações é histórica do clone aprovado (`target/mpeg2v-fuzz-600-final.log`), não foi repetida após os reforços locais. Os 13,5× em 720×576 são a medição aprovada pelo orquestrador, não nova medição de integração. Não representam desempenho 4K nem a integração do vídeo por software no player.
+
+Para repetir os oráculos, prepare os arquivos com a identidade documentada e execute somente CPU:
+
+```sh
+CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 RPV_FFMPEG=/usr/bin/ffmpeg \
+quiet-run nice -n 19 taskset -c 0-3 \
+python3 -c 'import os,sys; os.setpriority(os.PRIO_PROCESS,0,19); os.execvp(sys.argv[1],sys.argv[1:])' \
+cargo test -j 4 --release -p rpv-mpeg2v --test framemd5 -- --ignored --nocapture
+```

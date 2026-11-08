@@ -1,3 +1,12 @@
+## Estado ativo — 07/11, 22h23: MPEG-1/2 integrado; Windows 27 a seguir
+
+- Merge local fixado em `22345d854c8aeb0061b480d24e4b6e76d3e280f7`, tarefas 26+261 aprovadas (inclui `bd15386`, cujo bloqueio histórico foi revogado). Conflitos dos testes DTS resolvidos preservando HEAD integral; fonte DTS e player sem delta. HEVC 60/601 e VP9 51 continuam bloqueados. Sem push/instalação/ligação no player.
+- Final: nove FATE/444 quadros e amostra entrelaçada 60 s/1.501 quadros exatos, corpus pinado por SHA/contagem. MPEG-1 novo I/P/B e MPEG-2 alto também byte-idênticos. 22 testes normais MPEG +18 DTS verdes/23 externos opt-in; Clippy workspace/all-targets/-D warnings e fmt verdes em `/tmp/quiet-run-dkiy4bol.log`. Trace normal sem FATE ou `/media`. Uma falha intermediária de Clippy (borrow desnecessário no teste) foi corrigida antes desse gate final.
+- Revisão identificou defeitos reais; corrigidos com vermelho→verde: flush separado de drain EOF; buffer/markers/saída limitados (64 MiB e 64 quadros); PTS na compactação; geometria/croma de todas as referências; estrutura reservada/DC hostil; prefixo de dimensions; escape/mismatch MPEG-1 e extensão de slice alta; corpus vazio/substituído e falha FFmpeg. Revisão final sem bloqueadores. Detalhes/comandos em `docs/testing-external-corpora.md`. Fixture total <1 MiB.
+- Fuzz normal três segundos, sem pânico. Os 600 s/14.221.083 mutações e 13,5× SD são provas históricas aprovadas do clone, não repetidas após as correções locais. Não é prova de vídeo 4K nem da integração no player.
+- Guarda: fase 2 RUNNING/tentativa 4/filho 3709507; waiter3.8 WAITING/zero aprovações, leitura 22h23. Candidato e 16 pins próprios/nove fase2 intactos; sem alerta Xid. CPU NI19 absoluto/quatro núcleos/j4/quiet-run; nenhum teste GPU/workspace ou alteração de serviço. Cache alheio preservado.
+- **Próximo imediato:** integrar a tarefa 27 aprovada `4d4e75e` (Windows), conferir delta player contra 3.8, check workspace Windows e testes Linux CPU sob guarda. Depois continuar WebVTT enquanto aguardam as integrais; 3.8/2.11 continuam abertas.
+
 ## Estado ativo — 07/11, 21h28: tarefa 251 integrada isoladamente; prova fase 2 em execução
 
 - Main local: importação por cherry-pick do único commit aprovado `f016b8be69cece6694f98d0fe86ce9df5e1ea226`. O ancestral `bd15386` (MPEG-2 parcial 4/9) ficou fora, assim como HEVC 60/601 e VP9 51; novas entregas exigem aprovação. As filas externas repetem a tarefa até a prova fechar. Nenhuma ligação de áudio/vídeo nova no player, push ou instalação.
