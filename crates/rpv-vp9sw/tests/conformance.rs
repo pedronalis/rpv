@@ -215,7 +215,7 @@ fn framemd5() {
     assert_eq!(errors, 0, "{errors} vectors failed to decode");
     assert_eq!(different, 0, "{different} supported vectors differ from ffmpeg");
     assert!(
-        equal >= 563,
-        "only {equal} equal vectors, expected at least 563"
+        equal >= 564,
+        "only {equal} equal vectors, expected at least 564"
     );
 }

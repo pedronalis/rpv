@@ -317,11 +317,13 @@ fn decode_tokens(
                 nnz = (1 + usize::from(cache[usize::from(nb[i * 2])])
                     + usize::from(cache[usize::from(nb[i * 2 + 1])]))
                     >> 1;
-                tp = &probs.coef[coef_index(tx, plane, intra, band, nnz)..][..11];
                 i += 1;
                 if i == n || last {
+                    // `band` is 6 after the last band: there is no
+                    // coefficient probability left to index.
                     return (i, coef);
                 }
+                tp = &probs.coef[coef_index(tx, plane, intra, band, nnz)..][..11];
                 continue;
             }
             let rc = usize::from(scan[i]);
@@ -405,10 +407,11 @@ fn decode_tokens(
             nnz = (1 + usize::from(cache[usize::from(nb[i * 2])])
                 + usize::from(cache[usize::from(nb[i * 2 + 1])]))
                 >> 1;
-            tp = &probs.coef[coef_index(tx, plane, intra, band, nnz)..][..11];
             i += 1;
             if i == n || last {
                 done = true;
+            } else {
+                tp = &probs.coef[coef_index(tx, plane, intra, band, nnz)..][..11];
             }
             break;
         }
