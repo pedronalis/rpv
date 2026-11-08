@@ -140,7 +140,7 @@ fn chained_links_continue_the_timeline() {
     let a = demux.read_packet().unwrap().unwrap();
     let b = demux.read_packet().unwrap().unwrap();
     assert_eq!(a.pts, Some(-312));
-    assert_eq!(b.pts, Some(648));
+    assert_eq!(b.pts, Some(336));
 }
 
 #[test]
@@ -296,4 +296,302 @@ fn mutation_campaign() {
         }
     }
     println!("ogg fuzz: seed {SEED:#x}, {count} mutations in {seconds}s");
+}
+
+fn opus_head_ch(channels: u8) -> Vec<u8> {
+    let mut head = b"OpusHead".to_vec();
+    head.push(1);
+    head.push(channels);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes());
+    head.push(0);
+    head
+}
+
+#[test]
+fn chained_parameter_change_is_signaled_to_the_player() {
+    let head = opus_head();
+    let mono = opus_head_ch(1);
+    let tags = opus_tags();
+    let first = [0x08u8, 1];
+    let second = [0x08u8, 2];
+    let file = [
+        page(1, 0, FLAG_BOS, 0, &[&head]),
+        page(1, 1, 0, 0, &[&tags]),
+        page(1, 2, FLAG_EOS, 960, &[&first]),
+        page(2, 0, FLAG_BOS, 0, &[&mono]),
+        page(2, 1, 0, 0, &[&tags]),
+        page(2, 2, FLAG_EOS, 960, &[&second]),
+    ]
+    .concat();
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    assert_eq!(demux.link_count(), 2);
+    assert_eq!(demux.streams().len(), 2);
+    assert_eq!(demux.streams()[0].channels, 2);
+    assert_eq!(demux.streams()[1].channels, 1);
+    let a = demux.read_packet().unwrap().unwrap();
+    assert_eq!(a.stream, 0);
+    assert!(demux.packet_extradata().is_none());
+    let b = demux.read_packet().unwrap().unwrap();
+    assert_eq!(b.stream, 1);
+    let extradata = demux.packet_extradata().expect("new link extradata");
+    assert_eq!(extradata, mono);
+    assert_eq!(b.pts, Some(336));
+    assert_eq!(demux.duration(), Some(Duration::from_millis(27)));
+}
+
+#[test]
+fn seek_crosses_each_chained_link() {
+    let head = opus_head();
+    let mono = opus_head_ch(1);
+    let tags = opus_tags();
+    let mut file = [
+        page(1, 0, FLAG_BOS, 0, &[&head]),
+        page(1, 1, 0, 0, &[&tags]),
+    ]
+    .concat();
+    for n in 0..20u32 {
+        let packet = [0x08u8, n as u8];
+        file.extend(page(
+            1,
+            n + 2,
+            if n == 19 { FLAG_EOS } else { 0 },
+            (n as i64 + 1) * 960,
+            &[&packet],
+        ));
+    }
+    file.extend(
+        [
+            page(2, 0, FLAG_BOS, 0, &[&mono]),
+            page(2, 1, 0, 0, &[&tags]),
+        ]
+        .concat(),
+    );
+    for n in 0..20u32 {
+        let packet = [0x08u8, 100 + n as u8];
+        file.extend(page(
+            2,
+            n + 2,
+            if n == 19 { FLAG_EOS } else { 0 },
+            (n as i64 + 1) * 960,
+            &[&packet],
+        ));
+    }
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    assert_eq!(demux.link_count(), 2);
+    demux
+        .seek(Duration::from_millis(600), SeekMode::Exact)
+        .unwrap();
+    let later = demux.read_packet().unwrap().unwrap();
+    assert_eq!(later.stream, 1);
+    assert!(later.pts.unwrap_or(0) >= 28_800, "{later:?}");
+    demux
+        .seek(Duration::from_millis(200), SeekMode::Exact)
+        .unwrap();
+    let earlier = demux.read_packet().unwrap().unwrap();
+    assert_eq!(earlier.stream, 0);
+    assert!(earlier.pts.unwrap_or(0) >= 9_600, "{earlier:?}");
+}
+
+#[test]
+fn packet_segment_tracks_same_parameters_and_survives_seeking() {
+    let head = opus_head();
+    let tags = opus_tags();
+    let data = [0x08, 0];
+    let file = [
+        page(1, 0, FLAG_BOS, 0, &[&head]),
+        page(1, 1, 0, 0, &[&tags]),
+        page(1, 2, FLAG_EOS, 960, &[&data]),
+        page(2, 0, FLAG_BOS, 0, &[&head]),
+        page(2, 1, 0, 0, &[&tags]),
+        page(2, 2, FLAG_EOS, 960, &[&data]),
+    ]
+    .concat();
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    assert!(demux.has_stream_segments());
+    let first = demux.read_packet().unwrap().unwrap();
+    let a = demux
+        .packet_stream_info(first.stream)
+        .expect("first link metadata");
+    let epoch = a.epoch;
+    assert!(a.at_start);
+    assert_eq!(a.info.index, first.stream);
+    let second = demux.read_packet().unwrap().unwrap();
+    let b = demux
+        .packet_stream_info(first.stream)
+        .expect("continued link metadata");
+    assert_ne!(b.epoch, epoch);
+    assert_eq!(b.info.index, second.stream);
+    assert!(b.at_start);
+    demux.seek(Duration::ZERO, SeekMode::Exact).unwrap();
+    let replay = demux.read_packet().unwrap().unwrap();
+    let a = demux
+        .packet_stream_info(replay.stream)
+        .expect("seek retained packet metadata");
+    assert_eq!(a.epoch, epoch);
+    assert!(a.at_start);
+}
+
+#[test]
+fn theora_frame_type_uses_zero_for_intra_and_does_not_reuse_a_key_flag() {
+    let head = opus_head();
+    let tags = opus_tags();
+    let file = [
+        page(1, 0, FLAG_BOS, 0, &[&head]),
+        page(1, 1, 0, 0, &[&tags]),
+        page(1, 2, FLAG_EOS, 960, &[&[0x08, 0]]),
+    ]
+    .concat();
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    let stream = &mut demux.streams[0];
+    let ctx = Ctx {
+        granule: NO_GRANULE,
+        eos: true,
+        page_end: true,
+        remaining: &[],
+    };
+    theora_packet(stream, &[0x00], &ctx);
+    assert!(stream.keyframe, "intra frame was not a keyframe");
+    theora_packet(stream, &[0x40], &ctx);
+    assert!(!stream.keyframe, "inter frame was a keyframe");
+    stream.keyframe = true;
+    theora_packet(stream, &[], &ctx);
+    assert!(
+        !stream.keyframe,
+        "empty duplicate inherited the previous key flag"
+    );
+}
+
+#[test]
+fn multiplexed_tracks_keep_their_identity_when_parameter_sets_swap() {
+    let stereo = opus_head();
+    let mut mono = stereo.clone();
+    mono[9] = 1;
+    let tags = opus_tags();
+    let data = [0x08, 0];
+    let mut file = Vec::new();
+    for (a, b, first, second) in [
+        (1, 2, &stereo, &mono),
+        (3, 4, &mono, &stereo),
+        (5, 6, &stereo, &mono),
+    ] {
+        file.extend(page(a, 0, FLAG_BOS, 0, &[first]));
+        file.extend(page(b, 0, FLAG_BOS, 0, &[second]));
+        file.extend(page(a, 1, 0, 0, &[&tags]));
+        file.extend(page(b, 1, 0, 0, &[&tags]));
+        file.extend(page(a, 2, FLAG_EOS, 960, &[&data]));
+        file.extend(page(b, 2, FLAG_EOS, 960, &[&data]));
+    }
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    let mut selected = 0;
+    let mut rates = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if let Some(info) = demux.packet_stream_info(selected) {
+            selected = info.info.index;
+            rates.push((packet.stream, info.info.channels));
+        }
+    }
+    assert_eq!(rates.len(), 3, "another multiplexed track was selected");
+    assert_eq!(
+        rates
+            .iter()
+            .map(|(_, channels)| *channels)
+            .collect::<Vec<_>>(),
+        vec![2, 1, 2]
+    );
+}
+
+#[test]
+fn truncated_chained_vorbis_comments_return_invalid_without_panicking() {
+    let mut head = vec![0; 30];
+    head[..7].copy_from_slice(b"\x01vorbis");
+    head[11] = 2;
+    head[12..16].copy_from_slice(&48000u32.to_le_bytes());
+    head[28] = 0xb8;
+    head[29] = 1;
+    let valid = [
+        page(1, 0, FLAG_BOS, 0, &[&opus_head()]),
+        page(1, 1, 0, 0, &[&opus_tags()]),
+        page(1, 2, FLAG_EOS, 960, &[&[0x08, 0]]),
+    ]
+    .concat();
+    let file = [
+        valid,
+        page(2, 0, FLAG_BOS, 0, &[&head]),
+        page(2, 1, 0, 0, &[&[3]]),
+    ]
+    .concat();
+    let outcome = std::panic::catch_unwind(|| OggDemuxer::from_bytes(file));
+    assert!(outcome.is_ok(), "short Vorbis comment panicked");
+    assert!(outcome.unwrap().is_err());
+}
+
+#[test]
+fn truncated_chained_flac_comments_return_invalid_without_panicking() {
+    let mut head = vec![0; 51];
+    head[..5].copy_from_slice(b"\x7fFLAC");
+    head[27] = 48000u32.wrapping_shr(12) as u8;
+    head[28] = (48000u32 >> 4) as u8;
+    head[29] = ((48000u32 & 15) << 4) as u8;
+    let valid = [
+        page(1, 0, FLAG_BOS, 0, &[&opus_head()]),
+        page(1, 1, 0, 0, &[&opus_tags()]),
+        page(1, 2, FLAG_EOS, 960, &[&[0x08, 0]]),
+    ]
+    .concat();
+    let file = [
+        valid,
+        page(2, 0, FLAG_BOS, 0, &[&head]),
+        page(2, 1, 0, 0, &[&[4]]),
+    ]
+    .concat();
+    let outcome = std::panic::catch_unwind(|| OggDemuxer::from_bytes(file));
+    assert!(outcome.is_ok(), "short FLAC comment panicked");
+    assert!(outcome.unwrap().is_err());
+}
+
+#[test]
+fn chained_cover_art_keeps_public_track_indices_unique() {
+    let comment = b"METADATA_BLOCK_PICTURE=AAAAAwAAAAlpbWFnZS9wbmcAAAAAAAAAAQAAAAEAAAAYAAAAAAAAAAiJUE5HDQoaCg==";
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    tags.extend_from_slice(&1u32.to_le_bytes());
+    tags.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+    tags.extend_from_slice(comment);
+    let mut file = Vec::new();
+    for serial in [1, 2] {
+        file.extend(page(serial, 0, FLAG_BOS, 0, &[&opus_head()]));
+        file.extend(page(serial, 1, 0, 0, &[&tags]));
+        file.extend(page(serial, 2, FLAG_EOS, 960, &[&[0x08, 1]]));
+    }
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    let catalog: Vec<_> = demux
+        .streams()
+        .iter()
+        .map(|info| (info.index, info.codec.clone()))
+        .collect();
+    assert_eq!(
+        catalog,
+        vec![
+            (0, Codec::Opus),
+            (1, Codec::Other("png".into())),
+            (2, Codec::Other("png".into()))
+        ]
+    );
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push((packet.stream, packet.data));
+    }
+    assert_eq!(packets.iter().filter(|(stream, _)| *stream == 0).count(), 2);
+    for index in [1, 2] {
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|(stream, data)| *stream == index && data == b"\x89PNG\r\n\x1a\n")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(demux.streams().len(), 3);
 }

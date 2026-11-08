@@ -62,6 +62,9 @@ impl BridgeDemuxer {
     pub fn open(_path: &Path) -> Result<Self> {
         unavailable()
     }
+    pub fn from_bytes(_data: &[u8]) -> Result<Self> {
+        unavailable()
+    }
 }
 impl Demuxer for BridgeDemuxer {
     fn streams(&self) -> &[StreamInfo] {

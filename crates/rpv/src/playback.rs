@@ -41,6 +41,9 @@ pub fn seconds(pts: i64, tb: Rational) -> f64 {
 pub(super) struct Decoder {
     pub demux: Box<dyn Demuxer>,
     video: Video,
+    video_time_base: Rational,
+    video_segment: Option<u64>,
+    device: Option<Arc<DeviceContext>>,
     pub video_index: u32,
     pub time_base: Rational,
     pub current: Option<Frame>,
@@ -114,7 +117,17 @@ impl Decoder {
             audio_index,
             audio_time_base,
             video_index: info.index,
-            time_base: info.time_base,
+            time_base: if demux.has_stream_segments() {
+                Rational {
+                    num: 1,
+                    den: 1_000_000_000,
+                }
+            } else {
+                info.time_base
+            },
+            video_time_base: info.time_base,
+            video_segment: None,
+            device: None,
             demux,
             video,
             current: None,
@@ -140,6 +153,7 @@ impl Decoder {
             .find(|s| s.index == self.video_index)
             .unwrap();
         self.video = Video::new(info, Some(ctx))?;
+        self.device = Some(ctx.clone());
         Ok(())
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
@@ -183,6 +197,7 @@ impl Decoder {
                 self.current = self.pending.pop_front();
             }
             if self.eof
+                || self.decoded_audio_end > time + 1.0
                 || self.pending.len() >= limit
                 || present
                     && self
@@ -193,7 +208,7 @@ impl Decoder {
                 return Ok(());
             }
             match self.demux.read_packet()? {
-                Some(packet) if packet.stream == self.video_index => {
+                Some(packet) if self.prepare_video_packet(&packet)? => {
                     if recover_decode(self.video.send(&packet))?.is_none() {
                         continue;
                     }
@@ -201,32 +216,7 @@ impl Decoder {
                         self.queue_video(frame);
                     }
                 }
-                Some(packet) if Some(packet.stream) == self.audio_index => {
-                    if let Some(decoder) = &mut self.audio_decoder {
-                        if recover_decode(
-                            decoder.send(&packet, self.demux.packet_discard_padding()),
-                        )?
-                        .is_none()
-                        {
-                            continue;
-                        }
-                        while let Some(mut frame) = recover_decode(decoder.receive())?.flatten() {
-                            let mut pts = seconds(frame.pts, self.audio_time_base);
-                            if let Some(target) = self.discard_audio_before {
-                                if !trim_audio(&mut frame, &mut pts, target) {
-                                    continue;
-                                }
-                                self.discard_audio_before = None;
-                            }
-                            self.decoded_audio_end = self.decoded_audio_end.max(
-                                pts + frame.samples.len() as f64
-                                    / frame.channels.max(1) as f64
-                                    / frame.sample_rate.max(1) as f64,
-                            );
-                            self.audio.enqueue(&frame, pts);
-                        }
-                    }
-                }
+                Some(packet) if self.route_audio_packet(&packet)? => (),
                 Some(packet) if Some(packet.stream) == self.subtitle_index => {
                     let stream = self
                         .demux
@@ -261,23 +251,16 @@ impl Decoder {
                 }
                 Some(_) => (),
                 None => {
-                    if let Some(decoder) = &mut self.audio_decoder {
-                        let _ = recover_decode(decoder.finish())?;
-                        while let Some(mut frame) = recover_decode(decoder.receive())?.flatten() {
-                            let mut pts = seconds(frame.pts, self.audio_time_base);
-                            if let Some(target) = self.discard_audio_before {
-                                if !trim_audio(&mut frame, &mut pts, target) {
-                                    continue;
-                                }
-                                self.discard_audio_before = None;
+                    if let Some(mut decoder) = self.audio_decoder.take() {
+                        let result = decoder.finish();
+                        let result = recover_decode(result);
+                        if result.is_ok() {
+                            while let Some(frame) = recover_decode(decoder.receive())?.flatten() {
+                                self.queue_audio(frame, decoder.time_base());
                             }
-                            self.decoded_audio_end = self.decoded_audio_end.max(
-                                pts + frame.samples.len() as f64
-                                    / frame.channels.max(1) as f64
-                                    / frame.sample_rate.max(1) as f64,
-                            );
-                            self.audio.enqueue(&frame, pts);
                         }
+                        self.audio_decoder = Some(decoder);
+                        result?;
                     }
                     self.audio.finish();
                     let _ = recover_decode(self.video.finish())?;
@@ -289,13 +272,91 @@ impl Decoder {
             }
         }
     }
+    fn prepare_video_packet(&mut self, packet: &Packet) -> Result<bool> {
+        let change = self.demux.packet_stream_info(self.video_index);
+        if change.is_none() {
+            return Ok(packet.stream == self.video_index);
+        }
+        let change = change.unwrap();
+        if self.video_segment != Some(change.epoch) {
+            let epoch = change.epoch;
+            let info = change.info.clone();
+            let replacement = Video::new(&info, self.device.as_ref())?;
+            self.video.finish()?;
+            while let Some(frame) = self.video.receive()? {
+                self.queue_video(frame);
+            }
+            self.video = replacement;
+            self.video_index = info.index;
+            self.video_time_base = info.time_base;
+            self.video_segment = Some(epoch);
+        }
+        Ok(true)
+    }
+    fn route_audio_packet(&mut self, packet: &Packet) -> Result<bool> {
+        let Some(mut decoder) = self.audio_decoder.take() else {
+            return Ok(false);
+        };
+        let result = decoder.send_demuxed(packet, self.demux.as_ref(), |frame, tb| {
+            Self::enqueue_audio(
+                &mut self.audio,
+                &mut self.discard_audio_before,
+                &mut self.decoded_audio_end,
+                frame,
+                tb,
+            );
+        });
+        self.audio_index = Some(decoder.stream_index());
+        self.audio_time_base = decoder.time_base();
+        self.audio_decoder = Some(decoder);
+        Ok(recover_decode(result)?.unwrap_or(true))
+    }
+    fn queue_audio(&mut self, frame: AudioFrame, tb: Rational) {
+        Self::enqueue_audio(
+            &mut self.audio,
+            &mut self.discard_audio_before,
+            &mut self.decoded_audio_end,
+            frame,
+            tb,
+        );
+    }
+    fn enqueue_audio(
+        audio: &mut crate::audio::Audio,
+        discard_before: &mut Option<f64>,
+        end: &mut f64,
+        mut frame: AudioFrame,
+        tb: Rational,
+    ) {
+        let mut pts = seconds(frame.pts, tb);
+        if let Some(target) = *discard_before {
+            if !trim_audio(&mut frame, &mut pts, target) {
+                return;
+            }
+            *discard_before = None;
+        }
+        *end = end.max(
+            pts + frame.samples.len() as f64
+                / frame.channels.max(1) as f64
+                / frame.sample_rate.max(1) as f64,
+        );
+        audio.enqueue(&frame, pts);
+    }
     pub fn duration(&self) -> Option<Duration> {
         self.demux.duration().or_else(|| {
             (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0)
                 .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
         })
     }
-    fn queue_video(&mut self, frame: Frame) {
+    fn queue_video(&mut self, mut frame: Frame) {
+        if self.video_time_base != self.time_base {
+            let pts = (seconds(frame.pts(), self.video_time_base) * self.time_base.den as f64
+                / self.time_base.num as f64)
+                .round() as i64;
+            match &mut frame {
+                Frame::Cpu(f) => f.pts = pts,
+                Frame::Gpu(f) => f.pts = pts,
+            }
+        }
         let pts = seconds(frame.pts(), self.time_base);
         if let Some(previous) = self.last_video_pts {
             let step = pts - previous;
@@ -335,6 +396,7 @@ impl Decoder {
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         self.video.flush();
+        self.video_segment = None;
         self.audio_decoder = self
             .demux
             .streams()
@@ -568,5 +630,198 @@ mod native_audio_tests {
             media.advance(3.0).unwrap();
             assert!(media.eof);
         }
+    }
+}
+
+#[cfg(test)]
+mod ogg_chain_tests {
+    use super::*;
+    pub(super) fn chain(names: &[&str]) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ogg-player-tests");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "{}-{}.ogv",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut bytes = Vec::new();
+        for name in names {
+            bytes.extend(
+                std::fs::read(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/ogg")
+                        .join(name),
+                )
+                .unwrap(),
+            );
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+    fn record(frame: &Frame, tb: Rational) -> (f64, u32, String) {
+        let Frame::Cpu(cpu) = frame else {
+            panic!("CPU-only Ogg fixture");
+        };
+        let pixels: Vec<u8> = cpu
+            .planes
+            .iter()
+            .flat_map(|plane| plane.data.iter().copied())
+            .collect();
+        (
+            seconds(frame.pts(), tb),
+            frame.width(),
+            rpv_bridge::md5(&pixels),
+        )
+    }
+    #[test]
+    fn ogg_links_follow_codec_rate_channels_and_video_time_base_changes() {
+        let path = chain(&["a.ogv", "b.ogv", "c.ogv"]);
+        let mut media = Decoder::open(&path).unwrap();
+        let index = media
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .index;
+        media.select_audio(index).unwrap();
+        let mut frames = Vec::new();
+        if let Some(frame) = media.current.take() {
+            frames.push(record(&frame, media.time_base));
+        }
+        for _ in 0..1000 {
+            media.pump(10.0, false, 1).unwrap();
+            while let Some(frame) = media.pending.pop_front() {
+                frames.push(record(&frame, media.time_base));
+            }
+            if media.eof {
+                break;
+            }
+        }
+        assert!(media.eof);
+        assert_eq!(
+            frames.len(),
+            14,
+            "video from a later link was lost (FFmpeg:4+6+4 frames)"
+        );
+        assert!(
+            frames.windows(2).all(|w| w[1].0 > w[0].0),
+            "video timeline did not advance across links"
+        );
+        assert!(frames.iter().any(|(_, width, _)| *width == 80));
+        let expected = [
+            0.0,
+            0.1,
+            0.2,
+            0.3,
+            0.5,
+            7.0 / 12.0,
+            8.0 / 12.0,
+            9.0 / 12.0,
+            10.0 / 12.0,
+            11.0 / 12.0,
+            1.0,
+            1.1,
+            1.2,
+            1.3,
+        ];
+        for ((pts, _, _), expected) in frames.iter().zip(expected) {
+            assert!((pts - expected).abs() < 1e-8, "PTS {pts} vs {expected}");
+        }
+        let mut expected_hashes = Vec::new();
+        for name in ["a.framemd5", "b.framemd5", "c.framemd5"] {
+            let text = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/ogg")
+                    .join(name),
+            )
+            .unwrap();
+            expected_hashes.extend(
+                text.lines()
+                    .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+                    .map(|line| line.rsplit(',').next().unwrap().trim().to_owned()),
+            );
+        }
+        assert_eq!(
+            frames.iter().map(|(_, _, hash)| hash).collect::<Vec<_>>(),
+            expected_hashes.iter().collect::<Vec<_>>(),
+            "pixels changed across chained headers"
+        );
+        let audio = media
+            .demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == media.audio_index)
+            .unwrap();
+        assert_eq!(
+            audio.codec,
+            Codec::Opus,
+            "audio selection did not follow the new link"
+        );
+        assert_eq!(audio.channels, 2);
+        assert!(
+            media.decoded_audio_end > 1.49,
+            "audio stopped at an earlier link"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn ogg_seek_from_a_changed_link_back_to_the_first_rebuilds_both_decoders() {
+        let path = chain(&["a.ogv", "b.ogv", "c.ogv"]);
+        let mut media = Decoder::open(&path).unwrap();
+        media.seek(1.2).unwrap();
+        let audio = media
+            .demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == media.audio_index)
+            .unwrap();
+        assert_eq!(audio.codec, Codec::Opus);
+        media.seek(0.2).unwrap();
+        let audio = media
+            .demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == media.audio_index)
+            .unwrap();
+        assert_eq!(audio.codec, Codec::Vorbis);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(media.current.as_ref().unwrap().width(), 64);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ogg_tail_tests {
+    use super::*;
+    #[test]
+    fn an_audio_only_chained_tail_obeys_read_ahead_and_keeps_commands_responsive() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = std::fs::read(root.join("tests/fixtures/ogg/a.ogv")).unwrap();
+        let opus = std::fs::read(root.join("../rpv-opus/tests/data/trim.opus")).unwrap();
+        for _ in 0..3 {
+            bytes.extend_from_slice(&opus);
+        }
+        let path = ogg_chain_tests::chain(&[]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(true);
+        for _ in 0..16 {
+            media.fill_one().unwrap();
+            if media.pending.pop_front().is_none() {
+                break;
+            }
+        }
+        assert!(!media.eof, "one fill consumed the entire audio-only tail");
+        assert!(media.decoded_audio_end > 0.5);
+        assert!(
+            media.decoded_audio_end <= 1.1,
+            "audio read-ahead grew to {}s",
+            media.decoded_audio_end
+        );
+        media.seek(0.1).unwrap();
+        assert!(media.audio.clock() >= 0.1);
+        std::fs::remove_file(path).unwrap();
     }
 }

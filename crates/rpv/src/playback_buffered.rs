@@ -53,6 +53,7 @@ type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, Vec<crate::subtitle::Cue>)
 enum Output {
     Cues(CueSlot),
     End(u64, Option<Duration>),
+    Tracks(u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     Error(Error),
 }
@@ -173,6 +174,10 @@ impl Playback {
             Output::End(generation, duration) if generation == self.generation => {
                 self.eof = true;
                 self.duration = duration;
+            }
+            Output::Tracks(generation, audio, subtitle) if generation == self.generation => {
+                self.audio_index = audio;
+                self.subtitle_index = subtitle;
             }
             Output::Error(error) => return Err(error),
             Output::Reply(_, _) => return Err(Error::Invalid("unexpected media reply".into())),
@@ -391,6 +396,7 @@ fn decode(
     let mut ended = false;
     let mut backpressure = false;
     let mut cues_version = None;
+    let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     loop {
         let command = if ended || backpressure {
@@ -410,6 +416,7 @@ fn decode(
             generation = next;
             let state = execute(&mut media, command).map(|()| Snapshot::take(&mut media));
             cues_version = Some(media.cues_version);
+            tracks = (media.audio_index, media.subtitle_index);
             if output.send(Output::Reply(generation, state)).is_err() {
                 return;
             }
@@ -420,6 +427,20 @@ fn decode(
         if let Err(error) = media.fill_one() {
             let _ = output.send(Output::Error(error));
             return;
+        }
+        let current_tracks = (media.audio_index, media.subtitle_index);
+        if current_tracks != tracks {
+            if output
+                .send(Output::Tracks(
+                    generation,
+                    current_tracks.0,
+                    current_tracks.1,
+                ))
+                .is_err()
+            {
+                return;
+            }
+            tracks = current_tracks;
         }
         if cues_version != Some(media.cues_version) {
             let update = (generation, media.cues_version, media.subtitle_cues.clone());
@@ -451,6 +472,10 @@ fn decode(
                 return;
             }
             ended = true;
+        } else if !media.eof {
+            // Audio backpressure can return without a video frame. Keep commands
+            // responsive without spinning while the output clock catches up.
+            backpressure = true;
         }
     }
 }

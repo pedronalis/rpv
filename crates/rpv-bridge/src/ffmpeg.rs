@@ -5,6 +5,7 @@ use std::{
     ffi::{CStr, CString},
     path::Path,
     ptr, slice,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -113,6 +114,40 @@ pub struct BridgeDemuxer {
 // The context is uniquely owned and only used through &mut self after construction.
 unsafe impl Send for BridgeDemuxer {}
 impl BridgeDemuxer {
+    /// Opens one Ogg link held in memory. FFmpeg still needs a path, so the bytes go to a unique
+    /// temporary file that is unlinked as soon as the format context is open.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        for _ in 0..128 {
+            let path = std::env::temp_dir().join(format!(
+                "rpv-bridge-{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let opened = file
+                .write_all(data)
+                .map_err(Error::from)
+                .and_then(|()| Self::open(&path));
+            let _ = std::fs::remove_file(&path);
+            return opened;
+        }
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temporary Ogg link path collision limit",
+        )))
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let path = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::Invalid("NUL in path".into()))?;

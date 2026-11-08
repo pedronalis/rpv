@@ -114,7 +114,8 @@ fn buffered_output_preserves_every_frame_plane_pts_and_eof_duration() {
     }
     assert_eq!(expected.len(), 48);
     let mut media = Playback::open(&fixture()).unwrap();
-    media.audio.pause(true);
+    // The running simulated clock consumes bounded audio read-ahead.
+    media.audio.pause(false);
     media.start_buffering().unwrap();
     for frame in expected {
         let at = seconds(frame.pts, info.time_base) + 0.000_001;
@@ -195,7 +196,8 @@ fn buffered_unknown_duration_includes_a_longer_audio_tail() {
         let path = fixture().with_file_name(name);
         let mut media = Playback::open(&path).unwrap();
         assert!(media.duration().is_none());
-        media.audio.pause(true);
+        // The running simulated clock consumes bounded audio read-ahead.
+        media.audio.pause(false);
         media.start_buffering().unwrap();
         until(|| {
             media.advance(10.0).unwrap();
@@ -457,4 +459,27 @@ fn unread_caption_notifications_do_not_keep_expired_bitmap_snapshots_alive() {
         !retained,
         "unread cue snapshots retained an expired RGBA bitmap"
     );
+}
+
+#[test]
+fn buffered_chained_track_metadata_follows_the_worker_without_a_command() {
+    let path = crate::playback::ogg_chain_tests::chain(&["a.ogv", "b.ogv", "c.ogv"]);
+    let mut media = Playback::open(&path).unwrap();
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(2.0).unwrap();
+        media.eof
+    });
+    let stream = media
+        .demux
+        .streams()
+        .iter()
+        .find(|s| Some(s.index) == media.audio_index)
+        .unwrap();
+    assert_eq!(
+        stream.codec,
+        Codec::Opus,
+        "presentation kept the first link's track metadata"
+    );
+    std::fs::remove_file(path).unwrap();
 }

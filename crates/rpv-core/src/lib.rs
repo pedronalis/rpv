@@ -103,12 +103,30 @@ pub enum SeekMode {
     Exact,
 }
 
+/// Canonical parameters of a packet that continues a selected logical track.
+pub struct PacketStreamInfo<'a> {
+    /// Stable identity of this link/serial, including when parameters are unchanged.
+    pub epoch: u64,
+    pub info: &'a StreamInfo,
+    /// Only the first coded packet of the link; false after a seek into its middle.
+    pub at_start: bool,
+}
+
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
     fn duration(&self) -> Option<std::time::Duration>;
     fn read_packet(&mut self) -> Result<Option<Packet>>;
     fn seek(&mut self, to: std::time::Duration, mode: SeekMode) -> Result<()>;
+    /// Whether this file has sequential stream segments with independent codec state.
+    fn has_stream_segments(&self) -> bool {
+        false
+    }
+    /// Parameters for the last returned packet if it continues `selected` across links.
+    /// None means ordinary stream-index selection, not a new track to auto-select.
+    fn packet_stream_info(&self, _selected: u32) -> Option<PacketStreamInfo<'_>> {
+        None
+    }
     /// Priming trim declared by the container for an audio stream (edit list, `iTunSMPB`).
     fn audio_trim(&self, _stream: u32) -> Option<AudioTrim> {
         None

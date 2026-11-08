@@ -540,3 +540,72 @@ integration (`/tmp/quiet-run-qa_lznwj.log`); native backend through EOF.
 No presentation, GPU or physical-audio proof was run for this delta. Both
 protected candidates retain their manifests; the new source is not promoted
 into either pending timing proof.
+
+
+## Chained Ogg in the player — 2026-11-08
+
+Only approved task33's `d69e152` delta was imported, preserving main's native
+container factory and local codec limits. No software-video crate was connected
+to the player. Theora still uses the existing CPU FFmpeg bridge.
+
+`Demuxer::packet_stream_info(selected)` reports the last packet's canonical
+StreamInfo, stable link/serial epoch and first-coded-packet flag, only when the
+packet continues the selected logical track. Track identity is its ordinal
+within the media kind, so swapping codec parameters between multiplexed tracks
+does not switch the user's selection. Repeated parameters still start a new
+codec epoch. All other demuxers keep default behavior.
+
+The media worker drains the old decoder with its original time base, then
+rebuilds it with the new headers/rate/channels. Link starts reapply priming;
+seeks into the middle do not. Video keeps the device and converts PTS to a
+common nanosecond timeline only for segmented files, including queued frames
+from the old time base. Audio read-ahead is bounded to a one-second horizon
+plus one bounded decoded packet; a video-less tail cannot make the worker
+consume the whole file. The worker waits for commands while backpressured.
+Track changes propagate to presentation without requiring a user command.
+
+New normal fixtures are generated tones/testsrc2, five Ogg files below70KiB;
+all player fixtures total889,582 bytes before the small reference-hash files.
+Provenance/hashes/FFmpeg recipes are in `crates/rpv/tests/fixtures/ogg/README.md`.
+Normal player tests check14 actual decoded-frame hashes, literal global PTS,
+resolutions, codec/rate/channel changes, changed Vorbis headers, repeated Opus
+pre-skip, seeking back to the first link, track metadata and audio-only tails.
+The common-PTS path is not enabled for ordinary MKV/MP4 files.
+
+Red→green also covers hostile one-byte Vorbis/FLAC comments with correct page
+CRC, preserving an existing temporary file (bridge memory oracle now uses
+create_new/0600), Theora intra-frame classification, canonical metadata after
+seek, unique public track indices with cover art across links, and stable
+multiplexed track identity. A mutation omitting the track
+ordinal selected4 instead of3 packets; suppressing a repeated Opus reset
+produced96,624 instead of96,000 samples. The gap regression observed second
+link PTS0.5065 instead of0.5. Global offsets now sum presented link durations,
+excluding Opus pre-skip. Both packet oracles independently sum each FFmpeg
+link's final packet end, rather than its metadata duration including priming.
+
+```sh
+/tmp/rpv-cpu cargo test -j 4 -p rpv-core -p rpv-bridge -p rpv-ogg -p rpv-opus
+/tmp/rpv-cpu cargo test -j 4 -p rpv --lib --test subtitle_formats --test subtitle_worker
+/tmp/rpv-cpu cargo test --release -j 4 -p rpv-ogg --test conformance -- --ignored --nocapture
+/tmp/rpv-cpu cargo test --release -j 4 -p rpv --lib chained_pcm_matches_ffmpeg_link_by_link -- --ignored --nocapture
+RPV_FUZZ_SECS=5 /tmp/rpv-cpu cargo test --release -j 4 -p rpv-ogg --lib mutation_campaign -- --ignored --nocapture
+```
+
+The helper's resource limits are described above; all checks are CPU-only.
+The packet oracle generates12 chains (Vorbis/Opus/FLAC/Theora, same/changed
+parameters, three links, A/V), with0 different. Native chained PCM versus
+system FFmpeg decoded independently per link:129,664 /95,488 /96,000 samples,
+peak4.47035e-8 /5.21541e-8 /2.98023e-8; RMS below9e-9
+(`/tmp/quiet-run-qa7wn41d.log`). No threshold was relaxed. Seek into the
+second Opus link at global1.0/1.5s retained at least80ms preroll and matched
+all96,000 /48,000 suffix floats exactly (`/tmp/quiet-run-193yms1_.log`).
+The first attempted seek control used sample-count offsets across the Vorbis
+start gap; it was corrected to an independently decoded Opus control. That
+attempt is not evidence of a seek implementation bug.
+
+Local short fuzz: seed0x5250564f47473031,3,332 mutations/5.02s, no panic
+(`/tmp/quiet-run-nwukp48o.log`); original task33's600s campaign remains the
+Claude-reviewed evidence, not a newly repeated claim. Final normal/check logs
+are in the current handoff. No GPU/window/physical-audio proof was run for this
+source; protected3.8 and native-audio candidates are unchanged, and neither
+pending timing phase is closed by these CPU results.

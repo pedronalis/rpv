@@ -49,6 +49,8 @@ Os comandos de ferramentas específicas de fase 7 acima são contratos de entreg
 - HDR real só fecha com negociação e restauração medidas; profundidade 10 bits ou metadata enviada isoladamente não prova saída HDR.
 - Planos de áudio/contêineres e 3.8 continuam abertos até as provas próprias; a preparação da fila CPU da fase 7 não os marca como concluídos.
 
+- 08/11, coordenação do Claude: CPU7.1–7.4 (`rpv-image`: color/filter/tone/noise) pertencem à fila DeepSeek, um módulo/teste por tarefa. Não implementar essas peças em paralelo. A cota Ollama parou as filas às13h07; esperar entregas revisadas, mantendo a integração GPU no player nesta sessão e as guardas da3.8.
+
 ## Referências primárias
 
 - [ITU-T H.273, códigos de cor](https://www.itu.int/rec/T-REC-H.273).

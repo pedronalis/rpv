@@ -49,7 +49,46 @@ fn compare(path: &Path) {
         assert_eq!(a.language, b.language, "{path:?}: language");
         assert_eq!(a.title, b.title, "{path:?}: title");
     }
-    if let (Some(a), Some(b)) = (own.duration(), bridge.duration()) {
+    if own.link_count() > 1 {
+        // A chained file is several logical streams in sequence: FFmpeg reports only the last
+        // link's duration, while the demuxer sums every link.
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        let mut expected = 0.0f64;
+        for (start, end) in own.link_ranges() {
+            let mut link =
+                rpv_bridge::BridgeDemuxer::from_bytes(&bytes[start as usize..end as usize])
+                    .unwrap_or_else(|e| panic!("bridge link {start}..{end} of {path:?}: {e:?}"));
+            let bases: Vec<_> = link
+                .streams()
+                .iter()
+                .map(|s| (s.index, s.time_base))
+                .collect();
+            let mut played = 0.0f64;
+            while let Some(packet) = link.read_packet().unwrap() {
+                let Some((_, tb)) = bases.iter().find(|(index, _)| *index == packet.stream) else {
+                    continue;
+                };
+                if let Some(end) = packet
+                    .pts
+                    .or(packet.dts)
+                    .map(|pts| pts + packet.duration.unwrap_or(0))
+                {
+                    played = played.max(end as f64 * tb.num as f64 / tb.den as f64);
+                }
+            }
+            expected += played;
+        }
+        let native = own.duration().map_or(0.0, |d| d.as_secs_f64());
+        let video = own
+            .streams()
+            .iter()
+            .any(|s| s.kind == rpv_core::StreamKind::Video);
+        let tolerance = if video { 0.05 } else { 0.002 };
+        assert!(
+            (native - expected).abs() < tolerance,
+            "{path:?}: summed duration {native:.6}s vs per-link oracle {expected:.6}s"
+        );
+    } else if let (Some(a), Some(b)) = (own.duration(), bridge.duration()) {
         let difference = a.abs_diff(b);
         assert!(
             difference < Duration::from_millis(2),

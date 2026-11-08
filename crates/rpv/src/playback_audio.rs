@@ -40,6 +40,7 @@ pub(super) struct Decoder {
     packet_padding: Option<u64>,
     vorbis_priming: bool,
     end_pts: Option<i64>,
+    segment: Option<u64>,
 }
 
 impl Decoder {
@@ -87,7 +88,46 @@ impl Decoder {
             packet_padding: None,
             vorbis_priming: at_start && info.codec == Codec::Vorbis,
             end_pts: None,
+            segment: None,
         })
+    }
+    /// Route a selected logical track through parameter/state changes between links.
+    /// The callback gets each frame's original time base, including drained old output.
+    pub fn send_demuxed(
+        &mut self,
+        packet: &Packet,
+        demux: &dyn Demuxer,
+        mut emit: impl FnMut(AudioFrame, Rational),
+    ) -> Result<bool> {
+        let change = demux.packet_stream_info(self.info.index);
+        if change.is_none() && packet.stream != self.info.index {
+            return Ok(false);
+        }
+        if let Some(change) = change
+            && self.segment != Some(change.epoch)
+        {
+            let epoch = change.epoch;
+            let at_start = change.at_start;
+            let info = change.info.clone();
+            let replacement = Self::from_demux(&info, demux, at_start)?;
+            self.finish()?;
+            while let Some(frame) = self.receive()? {
+                emit(frame, self.info.time_base);
+            }
+            *self = replacement;
+            self.segment = Some(epoch);
+        }
+        self.send(packet, demux.packet_discard_padding())?;
+        while let Some(frame) = self.receive()? {
+            emit(frame, self.info.time_base);
+        }
+        Ok(true)
+    }
+    pub fn stream_index(&self) -> u32 {
+        self.info.index
+    }
+    pub fn time_base(&self) -> Rational {
+        self.info.time_base
     }
     fn bridge(info: &StreamInfo) -> Result<BridgeAudioDecoder> {
         let mut info = info.clone();
@@ -1150,6 +1190,214 @@ mod tests {
                 samples += frame.samples.len();
             }
             assert!(samples > 0, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ogg_segment_tests {
+    use super::*;
+    fn part(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/ogg")
+                .join(name),
+        )
+        .unwrap()
+    }
+    fn decode(parts: &[&str], follow: bool) -> (Vec<f32>, Vec<f64>) {
+        let mut bytes = Vec::new();
+        for name in parts {
+            bytes.extend(part(name));
+        }
+        let mut demux = rpv_ogg::OggDemuxer::from_bytes(bytes).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let mut decoder = Decoder::from_demux(&info, &demux, true).unwrap();
+        let mut pcm = Vec::new();
+        let mut pts = Vec::new();
+        let mut emit = |frame: AudioFrame, tb: Rational| {
+            assert_eq!(frame.channels, 2);
+            assert!(frame.samples.iter().all(|s| s.is_finite()));
+            pts.push(frame.pts as f64 * tb.num as f64 / tb.den as f64);
+            pcm.extend(frame.samples);
+        };
+        while let Some(packet) = demux.read_packet().unwrap() {
+            if follow {
+                decoder.send_demuxed(&packet, &demux, &mut emit).unwrap();
+            } else if packet.stream == info.index {
+                decoder.send(&packet, None).unwrap();
+                while let Some(frame) = decoder.receive().unwrap() {
+                    emit(frame, info.time_base);
+                }
+            }
+        }
+        decoder.finish().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            emit(frame, decoder.time_base());
+        }
+        assert_eq!(decoder.backend(), "native");
+        (pcm, pts)
+    }
+    fn check(parts: &[&str]) {
+        let mut expected = Vec::new();
+        let mut expected_pts = Vec::new();
+        for (link, name) in parts.iter().enumerate() {
+            let (pcm, pts) = decode(&[name], false);
+            expected.extend(pcm);
+            expected_pts.extend(pts.into_iter().map(|pts| pts + link as f64 * 0.5));
+        }
+        let (actual, pts) = decode(parts, true);
+        assert_eq!(actual.len(), expected.len(), "chain output length");
+        assert!(
+            actual == expected,
+            "chain changed PCM compared with independently decoded links"
+        );
+        assert_eq!(pts.len(), expected_pts.len());
+        for (n, (actual, expected)) in pts.iter().zip(expected_pts).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1.0 / 32000.0,
+                "frame {n} PTS {actual} vs {expected}"
+            );
+        }
+    }
+    #[test]
+    fn chained_audio_rebuilds_for_rate_channels_and_codec_changes() {
+        check(&["a.ogv", "b.ogv", "c.ogv"]);
+    }
+    #[test]
+    fn chained_audio_rebuilds_when_only_the_vorbis_headers_change() {
+        check(&["a.ogv", "d.ogv"]);
+    }
+    #[test]
+    fn chained_audio_restarts_opus_priming_without_an_inter_link_gap() {
+        check(&["c.ogv", "c.ogv"]);
+    }
+    #[test]
+    fn chained_opus_seek_preserves_preroll_before_presenting_the_target() {
+        let (continuous, _) = decode(&["e.ogv"], false);
+        for target in [1.0, 1.5] {
+            let mut bytes = part("a.ogv");
+            bytes.extend(part("e.ogv"));
+            let mut demux = rpv_ogg::OggDemuxer::from_bytes(bytes).unwrap();
+            let info = demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            demux
+                .seek(
+                    std::time::Duration::from_secs_f64(target),
+                    SeekMode::Keyframe,
+                )
+                .unwrap();
+            let mut decoder = Decoder::from_demux(&info, &demux, false).unwrap();
+            let mut pcm = Vec::new();
+            let mut first = None;
+            let mut emit = |frame: AudioFrame, tb: Rational| {
+                let pts = frame.pts as f64 * tb.num as f64 / tb.den as f64;
+                first.get_or_insert(pts);
+                let cut = (((target - pts).max(0.0) * frame.sample_rate as f64 - 1e-7).ceil()
+                    as usize)
+                    .min(frame.samples.len() / 2);
+                pcm.extend_from_slice(&frame.samples[cut * 2..]);
+            };
+            while let Some(packet) = demux.read_packet().unwrap() {
+                decoder.send_demuxed(&packet, &demux, &mut emit).unwrap();
+            }
+            decoder.finish().unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                emit(frame, decoder.time_base());
+            }
+            assert!(
+                first.unwrap() <= target - 0.08,
+                "seek discarded Opus preroll: {:?}",
+                first
+            );
+            let expected = &continuous[((target - 0.5) * 96000.0) as usize..];
+            assert_eq!(pcm.len(), expected.len(), "PCM suffix length after seek");
+            let peak = pcm
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!(
+                "chained seek {target}: first audio {:?}, {} stereo samples, peak {peak}",
+                first,
+                pcm.len()
+            );
+            assert!(peak < 1e-5, "warmed seek PCM differs by {peak}");
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU link-by-link PCM oracle requires system FFmpeg; fixtures are versioned"]
+    fn chained_pcm_matches_ffmpeg_link_by_link() {
+        for parts in [
+            &["a.ogv", "b.ogv", "c.ogv"][..],
+            &["a.ogv", "d.ogv"][..],
+            &["c.ogv", "c.ogv"][..],
+        ] {
+            let (actual, _) = decode(parts, true);
+            let mut reference = Vec::new();
+            for name in parts {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/ogg")
+                    .join(name);
+                let mut command = std::process::Command::new(
+                    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
+                );
+                command.args(["-nostdin", "-v", "error", "-threads", "1"]);
+                if *name == "c.ogv" {
+                    command.args(["-c:a", "opus"]);
+                }
+                let output = command
+                    .arg("-i")
+                    .arg(path)
+                    .args(["-map", "0:a:0", "-ac", "2", "-f", "f32le", "-"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "FFmpeg failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.stdout.len().is_multiple_of(4));
+                reference.extend(
+                    output
+                        .stdout
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b)),
+                );
+            }
+            assert_eq!(actual.len(), reference.len(), "chain {parts:?} length");
+            assert!(reference.iter().chain(&actual).all(|x| x.is_finite()));
+            let peak = actual
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let rms = (actual
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / actual.len() as f64)
+                .sqrt();
+            eprintln!(
+                "{parts:?}: {} samples, peak {peak}, RMS {rms}",
+                actual.len()
+            );
+            let limit = if parts.contains(&"c.ogv") { 0.02 } else { 2e-6 };
+            assert!(peak <= limit, "chain {parts:?}: peak {peak}");
+            assert!(rms < 1e-3);
         }
     }
 }

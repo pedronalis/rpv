@@ -1,5 +1,6 @@
 //! Native Ogg demuxer: pages with CRC and lacing, packets spanning pages, multiplexed and chained
-//! bitstreams, granule timestamps for Vorbis, Opus, FLAC, Theora and VP8, and granule bisection.
+//! bitstreams (each link has its own headers, codec parameters and timeline), granule timestamps
+//! for Vorbis, Opus, FLAC, Theora and VP8, per-link granule bisection and a summed chain duration.
 //!
 //! Damaged input degrades instead of failing: a page with a bad CRC is skipped, a cut-off page ends
 //! the stream after the packets already complete, and an unknown codec's packets are ignored.
@@ -70,6 +71,8 @@ struct Picture {
 struct Queued {
     packet: Packet,
     extradata: Option<Vec<u8>>,
+    origin: Option<usize>,
+    at_start: Option<bool>,
 }
 
 /// A complete packet of one page, with the page it started on.
@@ -80,17 +83,28 @@ struct Part {
 }
 
 struct Stream {
+    /// Public stream index shared by every link with the same parameters.
     index: u32,
     serial: u32,
+    /// Logical link this serial belongs to.
+    link: usize,
+    track: usize,
+    read_started: bool,
     info: Option<StreamInfo>,
     kind: Kind,
     parser: Option<vorbis::Parser>,
     headers: Headers,
     header_pending: bool,
+    /// Headers were already parsed by the opening scan; later copies are skipped.
+    headers_known: bool,
     /// Bytes of a packet continued from the previous page.
     partial: Vec<u8>,
     /// Page where the packet now being assembled started.
     packet_start: u64,
+    /// First packet timestamp of the link on the global timeline, in this stream's time base.
+    link_start: i64,
+    /// Last granule seen while scanning, ignoring pages that carry no granule.
+    end_granule: i64,
     lastpts: Option<i64>,
     lastdts: Option<i64>,
     granule: i64,
@@ -107,9 +121,38 @@ struct Stream {
     unknown: VecDeque<(Packet, i64)>,
 }
 
+/// One logical link: every serial that starts at the same BOS boundary, with its byte range and
+/// playback length. Chained files put one link after another; multiplexed files put several serials
+/// in the same link.
+struct Link {
+    start: u64,
+    end: u64,
+    streams: Vec<usize>,
+    /// Last granule converted to seconds (what FFmpeg reports as duration for one link).
+    meta_end: f64,
+    /// Length used to place the next link on the global timeline, without Opus pre-skip.
+    duration: f64,
+    /// Start of this link on the global timeline, in seconds.
+    offset: f64,
+    /// The link already produced a data packet, so a later BOS starts a new link even without EOS.
+    got_data: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Signature {
+    kind: StreamKind,
+    codec: Codec,
+    time_base: Rational,
+    width: u32,
+    height: u32,
+    sample_rate: u32,
+    channels: u16,
+}
+
 pub struct OggDemuxer {
     input: Input,
     streams: Vec<Stream>,
+    links: Vec<Link>,
     public: Vec<StreamInfo>,
     attached: Vec<(StreamInfo, Packet)>,
     attachments: Vec<Attachment>,
@@ -117,8 +160,13 @@ pub struct OggDemuxer {
     data_offset: u64,
     pending: VecDeque<Queued>,
     last_extradata: Option<Vec<u8>>,
+    last_segment: Option<(usize, bool)>,
     duration: Option<Duration>,
 }
+
+const MAX_STREAMS: usize = 1024;
+const MAX_PACKET: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_PARTIAL: usize = 64 * 1024 * 1024;
 
 impl OggDemuxer {
     /// Allows a player to preserve the full catalog through its fallback demuxer.
@@ -135,9 +183,25 @@ impl OggDemuxer {
         Self::parse(Input::memory(bytes))
     }
     /// Extradata of a chained link, valid for the packet returned by the last `read_packet` call.
-    /// The first link's extradata lives in `StreamInfo`; FFmpeg hands later links as packet side data.
+    /// The first link's extradata lives in `StreamInfo`; later links are handed as packet side data,
+    /// which is how a player learns that the codec parameters changed.
     pub fn packet_extradata(&self) -> Option<&[u8]> {
         self.last_extradata.as_deref()
+    }
+    /// Number of logical links in this physical file (one for a non-chained stream).
+    pub fn link_count(&self) -> usize {
+        self.links.len()
+    }
+    /// Byte ranges of the logical links, in file order.
+    pub fn link_ranges(&self) -> Vec<(u64, u64)> {
+        self.links
+            .iter()
+            .map(|link| (link.start, link.end))
+            .collect()
+    }
+    /// Total playback length of all links, in seconds. The demuxer also reports it as `duration`.
+    pub fn chain_seconds(&self) -> Option<f64> {
+        self.duration.map(|duration| duration.as_secs_f64())
     }
     fn parse(mut input: Input) -> Result<Self> {
         if input.len < 27 {
@@ -150,6 +214,7 @@ impl OggDemuxer {
         let mut this = Self {
             input,
             streams: vec![],
+            links: vec![],
             public: vec![],
             attached: vec![],
             attachments: vec![],
@@ -157,9 +222,10 @@ impl OggDemuxer {
             data_offset: 0,
             pending: VecDeque::new(),
             last_extradata: None,
+            last_segment: None,
             duration: None,
         };
-        this.scan_headers()?;
+        this.scan()?;
         if this.public.is_empty() {
             return Err(if this.has_unsupported_streams() {
                 Error::Unsupported("Ogg stream codec".into())
@@ -167,76 +233,292 @@ impl OggDemuxer {
                 invalid("no supported Ogg streams")
             });
         }
-        this.duration = this.scan_duration();
+        this.duration = this.total_duration();
         Ok(this)
     }
-    /// Reads pages until a stream reaches its first data packet, then rewinds to that page.
-    fn scan_headers(&mut self) -> Result<()> {
+    /// One pass over every page: builds the links, parses each link's headers and records the last
+    /// granule of every serial. Chained duration needs all links, so a tail-only scan is not enough.
+    fn scan(&mut self) -> Result<()> {
         let mut at = 0u64;
-        let mut data_offset = 0u64;
-        let mut found = false;
-        while at < self.input.len && !found {
+        let mut pending_link: Option<Link> = None;
+        let mut first_data: Option<u64> = None;
+        while at < self.input.len {
             let page = match read_page(&mut self.input, at) {
                 Ok(Some(page)) => page,
                 Ok(None) | Err(Error::Eof) => break,
                 Err(e) => return Err(e),
             };
             at = page.end;
-            self.attach_serial(&page);
-            let parts = self.split_page(&page);
-            for (i, part) in parts.iter().enumerate() {
-                let Some(index) = self.streams.iter().position(|s| s.serial == page.serial) else {
-                    continue;
-                };
+            let bos = page.flags & FLAG_BOS != 0;
+            let starts_link = match &pending_link {
+                None => true,
+                Some(link) => {
+                    bos && (link.got_data
+                        || link.streams.iter().all(|&index| self.streams[index].eos))
+                }
+            };
+            if starts_link {
+                if let Some(link) = pending_link.take() {
+                    self.finish_link(link);
+                }
+                if self.links.len() + usize::from(pending_link.is_some()) >= MAX_STREAMS {
+                    return Err(invalid("too many Ogg links"));
+                }
+                pending_link = Some(Link {
+                    start: page.start,
+                    end: page.end,
+                    streams: vec![],
+                    meta_end: 0.0,
+                    duration: 0.0,
+                    offset: 0.0,
+                    got_data: false,
+                });
+            }
+            let link_index = self.links.len();
+            let Some(index) = self.stream_at(page.serial, link_index, &page) else {
+                return Err(invalid("too many Ogg streams"));
+            };
+            {
+                let st = &mut self.streams[index];
+                st.granule = page.granule;
+                if page.granule != NO_GRANULE {
+                    st.end_granule = page.granule;
+                }
+                st.eos = page.flags & FLAG_EOS != 0;
+            }
+            if self.streams[index].header_pending {
+                let parts = self.split_page(index, &page);
+                for (i, part) in parts.iter().enumerate() {
+                    if self.streams[index].kind == Kind::Unknown {
+                        self.detect(index, &part.data);
+                    }
+                    let still_header =
+                        self.header_packet(index, &part.data, &page, i + 1 == parts.len())?;
+                    if still_header {
+                        continue;
+                    }
+                    if self.streams[index].header_pending {
+                        self.streams[index].header_pending = false;
+                        self.streams[index].headers_known = true;
+                        if self.streams[index].link > 0
+                            && self.streams[index].headers.pending.is_none()
+                            && let Some(info) = self.streams[index].info.as_ref()
+                            && !info.extradata.is_empty()
+                        {
+                            self.streams[index].headers.pending = Some(info.extradata.clone());
+                        }
+                    }
+                    if first_data.is_none() {
+                        first_data = Some(part.start);
+                    }
+                }
+            } else if first_data.is_none() {
+                // Data pages only need their granule for the link duration; assembling every
+                // packet here would copy the whole file before playback starts.
+                first_data = Some(page.start);
+            }
+            if let Some(link) = pending_link.as_mut() {
+                link.end = page.end;
+                if !link.streams.contains(&index) {
+                    link.streams.push(index);
+                }
                 if !self.streams[index].header_pending {
-                    continue;
+                    link.got_data = true;
                 }
-                if self.streams[index].kind == Kind::Unknown {
-                    self.detect(index, &part.data);
-                }
-                if !self.header_packet(index, &part.data, &page, i + 1 == parts.len())? {
-                    data_offset = part.start;
-                    self.streams[index].header_pending = false;
-                    self.collect_pictures(index);
-                    found = true;
-                    break;
-                }
-                self.collect_pictures(index);
             }
         }
+        if let Some(link) = pending_link.take() {
+            self.finish_link(link);
+        }
+        self.data_offset = first_data.unwrap_or(self.input.len);
+        self.position = self.data_offset;
+        self.assign_public();
+        self.collect_pictures_all();
+        self.reset_reading_state();
+        Ok(())
+    }
+    fn stream_at(&mut self, serial: u32, link: usize, page: &Page) -> Option<usize> {
+        if let Some(index) = self
+            .streams
+            .iter()
+            .position(|stream| stream.serial == serial && stream.link == link)
+        {
+            return Some(index);
+        }
+        if self.streams.len() >= MAX_STREAMS {
+            return None;
+        }
+        let kind = kind_of(&page.body);
+        let mut info = (kind != Kind::Unknown).then(|| new_info(0, kind));
+        if let Some(info) = info.as_mut()
+            && kind == Kind::Flac
+            && page.body.len() > 8
+        {
+            info.sample_rate = 0;
+        }
+        let index = self.streams.len();
+        self.streams.push(Stream {
+            index: 0,
+            serial,
+            link,
+            track: 0,
+            read_started: false,
+            info,
+            kind,
+            parser: None,
+            headers: Headers::default(),
+            header_pending: true,
+            headers_known: false,
+            partial: vec![],
+            packet_start: page.start,
+            link_start: 0,
+            end_granule: NO_GRANULE,
+            lastpts: None,
+            lastdts: None,
+            granule: page.granule,
+            eos: page.flags & FLAG_EOS != 0,
+            start_time: None,
+            pre_skip: 0,
+            cur_dts: 0,
+            final_pts: NO_PTS,
+            final_duration: 0,
+            keyframe: false,
+            next_dts: None,
+            unknown: VecDeque::new(),
+        });
+        Some(index)
+    }
+    fn finish_link(&mut self, mut link: Link) {
+        for &index in &link.streams {
+            let st = &mut self.streams[index];
+            let Some(info) = st.info.as_ref() else {
+                continue;
+            };
+            let tb = info.time_base;
+            if tb.num <= 0 || tb.den <= 0 || st.end_granule == NO_GRANULE {
+                continue;
+            }
+            let pts = gptopts(st, st.end_granule as u64);
+            if pts < 0 {
+                continue;
+            }
+            let seconds = pts as f64 * tb.num as f64 / tb.den as f64;
+            if seconds.is_finite() && (0.0..1e12).contains(&seconds) {
+                link.meta_end = link.meta_end.max(seconds);
+            }
+            let presented = if st.kind == Kind::Opus {
+                (st.end_granule.saturating_sub(st.pre_skip as i64)).max(0)
+            } else {
+                pts
+            };
+            let seconds = presented as f64 * tb.num as f64 / tb.den as f64;
+            if seconds.is_finite() && (0.0..1e12).contains(&seconds) {
+                link.duration = link.duration.max(seconds);
+            }
+        }
+        if !link.streams.is_empty() {
+            self.links.push(link);
+        }
+    }
+    fn assign_public(&mut self) {
+        let mut seen: Vec<(Signature, usize, u32)> = Vec::new();
+        self.public.clear();
+        for link in &self.links {
+            let mut used: Vec<u32> = Vec::new();
+            let mut kinds = [0usize; 3];
+            for &index in &link.streams {
+                let st = &mut self.streams[index];
+                let info = match st.info.clone() {
+                    Some(info) => info,
+                    None => continue,
+                };
+                let slot = match info.kind {
+                    StreamKind::Video => 0,
+                    StreamKind::Audio => 1,
+                    StreamKind::Subtitle => 2,
+                };
+                let track = kinds[slot];
+                kinds[slot] += 1;
+                st.track = track;
+                let wanted = signature_of(&info);
+                let public = match seen.iter().find(|(signature, group, public)| {
+                    *signature == wanted && *group == track && !used.contains(public)
+                }) {
+                    Some((_, _, public)) => *public,
+                    None => {
+                        let public = self.public.len() as u32;
+                        seen.push((wanted, track, public));
+                        let mut info = info;
+                        info.index = public;
+                        self.public.push(info);
+                        public
+                    }
+                };
+                used.push(public);
+                st.index = public;
+                st.info.as_mut().unwrap().index = public;
+            }
+        }
+        let mut offset = 0.0f64;
+        for link in &mut self.links {
+            link.offset = offset;
+            offset += link.duration;
+        }
+        for st in &mut self.streams {
+            let link = self.links.get(st.link).map_or(0.0, |link| link.offset);
+            let tb = st
+                .info
+                .as_ref()
+                .map(|info| info.time_base)
+                .unwrap_or(Rational { num: 1, den: 1 });
+            st.link_start = to_ticks(link, tb);
+        }
+        self.public.sort_by_key(|info| info.index);
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        match self.links.len() {
+            0 => None,
+            1 => {
+                let seconds = self.links[0].meta_end;
+                (seconds > 0.0).then(|| Duration::from_secs_f64(seconds))
+            }
+            _ => {
+                let total: f64 = self.links.iter().map(|link| link.duration).sum();
+                (total > 0.0).then(|| Duration::from_secs_f64(total))
+            }
+        }
+    }
+    fn reset_reading_state(&mut self) {
         for st in &mut self.streams {
             st.partial.clear();
             st.unknown.clear();
+            st.read_started = false;
             st.lastpts = Some(0);
             st.lastdts = None;
             st.granule = NO_GRANULE;
             st.eos = false;
-            st.packet_start = data_offset;
-            st.next_dts = None;
+            st.packet_start = self.data_offset;
             st.final_pts = NO_PTS;
             st.final_duration = 0;
             st.cur_dts = 0;
             st.keyframe = false;
+            st.next_dts = None;
+            if let Some(parser) = &mut st.parser {
+                parser.reset();
+            }
         }
-        self.data_offset = data_offset;
-        self.position = data_offset;
-        self.rebuild_public();
-        Ok(())
-    }
-    fn rebuild_public(&mut self) {
-        self.public = self
-            .streams
-            .iter()
-            .filter_map(|s| s.info.clone())
-            .chain(self.attached.iter().map(|(info, _)| info.clone()))
-            .collect();
-        self.public.sort_by_key(|info| info.index);
     }
     /// Moves pictures found in a comment header onto their own streams and queues their packets.
+    fn collect_pictures_all(&mut self) {
+        for index in 0..self.streams.len() {
+            self.collect_pictures(index);
+        }
+    }
     fn collect_pictures(&mut self, index: usize) {
         let pictures = std::mem::take(&mut self.streams[index].headers.pictures);
-        for picture in pictures {
-            let index = (self.streams.len() + self.attached.len()) as u32;
+        let base = self.public.len() as u32;
+        for (offset, picture) in pictures.into_iter().enumerate() {
+            let index = base + offset as u32;
             let mut info = new_info(index, Kind::Vp8);
             info.codec = Codec::Other(picture.codec);
             info.kind = StreamKind::Video;
@@ -255,71 +537,17 @@ impl OggDemuxer {
                 keyframe: true,
                 data: picture.data,
             };
+            // The public catalog already coalesces matching tracks across links.
+            // Append the picture without rebuilding it from internal serials.
+            self.public.push(info.clone());
             self.attached.push((info, packet.clone()));
             self.pending.push_back(Queued {
                 packet,
                 extradata: None,
+                origin: None,
+                at_start: None,
             });
         }
-        self.rebuild_public();
-    }
-    /// Creates the internal stream for a new serial, or replaces the sole stream on a chained link.
-    fn attach_serial(&mut self, page: &Page) {
-        if let Some(index) = self.streams.iter().position(|s| s.serial == page.serial) {
-            self.streams[index].granule = page.granule;
-            self.streams[index].eos = page.flags & FLAG_EOS != 0;
-            return;
-        }
-        let kind = kind_of(&page.body);
-        if self.streams.len() == 1
-            && !self.streams[0].header_pending
-            && kind != Kind::Unknown
-            && kind == self.streams[0].kind
-        {
-            let st = &mut self.streams[0];
-            st.serial = page.serial;
-            st.partial.clear();
-            // Timestamps continue across links; only the codec headers start again.
-            st.headers = Headers {
-                need_comments: true,
-                ..Headers::default()
-            };
-            st.parser = None;
-            st.header_pending = true;
-            st.granule = page.granule;
-            st.eos = page.flags & FLAG_EOS != 0;
-            st.packet_start = page.start;
-            return;
-        }
-        let index = (self.streams.len() + self.attached.len()) as u32;
-        let mut st = Stream {
-            index,
-            serial: page.serial,
-            info: None,
-            kind,
-            parser: None,
-            headers: Headers::default(),
-            header_pending: true,
-            partial: vec![],
-            packet_start: page.start,
-            lastpts: None,
-            lastdts: None,
-            granule: page.granule,
-            eos: page.flags & FLAG_EOS != 0,
-            start_time: None,
-            pre_skip: 0,
-            cur_dts: 0,
-            final_pts: NO_PTS,
-            final_duration: 0,
-            keyframe: false,
-            next_dts: None,
-            unknown: VecDeque::new(),
-        };
-        if kind != Kind::Unknown {
-            st.info = Some(new_info(index, kind));
-        }
-        self.streams.push(st);
-        self.rebuild_public();
     }
     /// Identifies a stream whose first page started in the middle of a packet.
     fn detect(&mut self, index: usize, data: &[u8]) {
@@ -329,17 +557,20 @@ impl OggDemuxer {
         }
         let st = &mut self.streams[index];
         st.kind = kind;
-        st.info = Some(new_info(st.index, kind));
-        if kind == Kind::Flac && data.len() > 8 {
-            st.pre_skip = 0;
-        }
-        self.rebuild_public();
+        st.info = Some(new_info(0, kind));
     }
     /// Splits one page into complete packets, keeping a trailing partial packet for the next page.
-    fn split_page(&mut self, page: &Page) -> Vec<Part> {
-        let Some(index) = self.streams.iter().position(|s| s.serial == page.serial) else {
-            return vec![];
-        };
+    fn split_page(&mut self, index: usize, page: &Page) -> Vec<Part> {
+        // All packet assemblers share one budget, so many truncated links cannot each hold the
+        // per-packet limit at the same time and multiply it by the stream count.
+        let other: usize = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != index)
+            .map(|(_, stream)| stream.partial.len())
+            .sum();
+        let budget = MAX_TOTAL_PARTIAL.saturating_sub(other);
         let st = &mut self.streams[index];
         if page.flags & FLAG_CONT == 0 {
             st.partial.clear();
@@ -349,6 +580,7 @@ impl OggDemuxer {
         let mut offset = 0usize;
         let mut discard = page.flags & FLAG_CONT != 0 && st.partial.is_empty();
         let mut current = std::mem::take(&mut st.partial);
+        let mut too_big = false;
         for &segment in &page.segments {
             let segment = segment as usize;
             let end = offset + segment;
@@ -360,14 +592,24 @@ impl OggDemuxer {
                 offset = end;
                 continue;
             }
-            current.extend_from_slice(&page.body[offset..end]);
+            if current.len().saturating_add(segment) > MAX_PACKET.min(budget) {
+                current.clear();
+                too_big = true;
+            } else {
+                current.extend_from_slice(&page.body[offset..end]);
+            }
             offset = end;
             if segment < 255 {
-                out.push(Part {
-                    data: std::mem::take(&mut current),
-                    start: st.packet_start,
-                    end_page: false,
-                });
+                if !too_big {
+                    out.push(Part {
+                        data: std::mem::take(&mut current),
+                        start: st.packet_start,
+                        end_page: false,
+                    });
+                } else {
+                    current.clear();
+                    too_big = false;
+                }
                 st.packet_start = page.start;
             }
         }
@@ -412,6 +654,9 @@ impl OggDemuxer {
         page_end: bool,
     ) -> Result<()> {
         let st = &mut self.streams[index];
+        if st.headers_known && is_header_packet(st.kind, data) {
+            return Ok(());
+        }
         if st.header_pending {
             let still_header = match st.kind {
                 Kind::Vorbis => vorbis_header(st, data)?,
@@ -426,6 +671,7 @@ impl OggDemuxer {
                 return Ok(());
             }
             st.header_pending = false;
+            st.headers_known = true;
         }
         let ctx = Ctx {
             granule: page.granule,
@@ -452,6 +698,12 @@ impl OggDemuxer {
                 }
                 if pts.is_some() && dts.is_none() {
                     dts = pts;
+                }
+                if let Some(value) = pts.as_mut() {
+                    *value = value.saturating_add(st.link_start);
+                }
+                if let Some(value) = dts.as_mut() {
+                    *value = value.saturating_add(st.link_start);
                 }
                 let keyframe = st.keyframe || !matches!(st.kind, Kind::Theora | Kind::Vp8);
                 (
@@ -517,20 +769,32 @@ impl OggDemuxer {
                 held.push(Queued {
                     packet: old,
                     extradata: None,
+                    origin: Some(index),
+                    at_start: None,
                 });
             }
             st.next_dts = Some(pts.saturating_add(duration.max(0)));
             self.pending.extend(held);
-            self.pending.push_back(Queued { packet, extradata });
+            self.pending.push_back(Queued {
+                packet,
+                extradata,
+                origin: Some(index),
+                at_start: None,
+            });
         } else if duration > 0 {
             self.streams[index].unknown.push_back((packet, duration));
         } else {
-            self.pending.push_back(Queued { packet, extradata });
+            self.pending.push_back(Queued {
+                packet,
+                extradata,
+                origin: Some(index),
+                at_start: None,
+            });
         }
     }
     fn flush_unknown(&mut self) {
-        for st in &mut self.streams {
-            let mut at = 0i64;
+        for (index, st) in self.streams.iter_mut().enumerate() {
+            let mut at = st.link_start;
             for (mut packet, d) in st.unknown.drain(..) {
                 packet.pts = Some(at);
                 packet.dts = Some(at);
@@ -538,17 +802,30 @@ impl OggDemuxer {
                 self.pending.push_back(Queued {
                     packet,
                     extradata: None,
+                    origin: Some(index),
+                    at_start: None,
                 });
             }
         }
     }
+    fn link_at(&self, position: u64) -> usize {
+        self.links
+            .iter()
+            .position(|link| position < link.end)
+            .unwrap_or_else(|| self.links.len().saturating_sub(1))
+    }
     fn read_page_packets(&mut self, page: Page) -> Result<()> {
-        self.attach_serial(&page);
-        let parts = self.split_page(&page);
+        let link = self.link_at(page.start);
+        let Some(index) = self.stream_at(page.serial, link, &page) else {
+            return Ok(());
+        };
+        {
+            let st = &mut self.streams[index];
+            st.granule = page.granule;
+            st.eos = page.flags & FLAG_EOS != 0;
+        }
+        let parts = self.split_page(index, &page);
         for (i, part) in parts.iter().enumerate() {
-            let Some(index) = self.streams.iter().position(|s| s.serial == page.serial) else {
-                continue;
-            };
             if self.streams[index].kind == Kind::Unknown {
                 self.detect(index, &part.data);
             }
@@ -556,48 +833,14 @@ impl OggDemuxer {
         }
         Ok(())
     }
-    fn scan_duration(&mut self) -> Option<Duration> {
-        let len = self.input.len;
-        let start = len.saturating_sub(MAX_PAGE);
-        let mut at = start;
-        let mut last = vec![None; self.streams.len()];
-        while at < len {
-            let Ok(Some(page)) = read_page(&mut self.input, at) else {
-                break;
-            };
-            at = page.end;
-            if let Some(index) = self.streams.iter().position(|s| s.serial == page.serial)
-                && page.granule != NO_GRANULE
-            {
-                last[index] = Some(page.granule);
-            }
-        }
-        let mut best: Option<Duration> = None;
-        for (index, granule) in last.into_iter().enumerate() {
-            let Some(granule) = granule else { continue };
-            let st = &mut self.streams[index];
-            let pts = gptopts(st, granule as u64);
-            let tb = st
-                .info
-                .as_ref()
-                .map(|i| i.time_base)
-                .unwrap_or(Rational { num: 1, den: 1 });
-            if tb.num <= 0 || tb.den <= 0 || pts < 0 {
-                continue;
-            }
-            let seconds = pts as f64 * tb.num as f64 / tb.den as f64;
-            if seconds.is_finite() && (0.0..1e12).contains(&seconds) {
-                let d = Duration::from_secs_f64(seconds);
-                best = Some(best.map_or(d, |b| b.max(d)));
-            }
-        }
-        best
-    }
-    /// Bisects page positions by granule and positions the reader before the target.
-    fn bisect(&mut self, target: i64, stream: usize) -> u64 {
-        let mut lo = self.data_offset;
-        let mut hi = self.input.len;
-        let mut best = self.data_offset;
+    /// Bisects pages inside one link by granule and returns the page start before the target.
+    fn bisect(&mut self, target: i64, link: usize, stream: usize) -> u64 {
+        let (mut lo, mut hi) = match self.links.get(link) {
+            Some(link) => (link.start, link.end),
+            None => (self.data_offset, self.input.len),
+        };
+        let mut best = lo;
+        let serial = self.streams[stream].serial;
         while hi.saturating_sub(lo) > 4096 {
             let mid = lo + (hi - lo) / 2;
             let mut page = match read_page(&mut self.input, mid) {
@@ -608,7 +851,7 @@ impl OggDemuxer {
                 }
             };
             let mut at = page.end;
-            while page.serial != self.streams[stream].serial && at < hi {
+            while page.serial != serial && at < hi {
                 match read_page(&mut self.input, at) {
                     Ok(Some(next)) => {
                         at = next.end;
@@ -617,7 +860,7 @@ impl OggDemuxer {
                     _ => break,
                 }
             }
-            if page.serial != self.streams[stream].serial || page.granule < 0 {
+            if page.serial != serial || page.granule < 0 {
                 hi = mid;
                 continue;
             }
@@ -631,11 +874,13 @@ impl OggDemuxer {
         }
         best
     }
-    fn reset_at(&mut self, position: u64) {
+    fn reset_at(&mut self, position: u64, link: usize) {
+        let at_start = position <= self.links.get(link).map_or(0, |link| link.start);
         for st in &mut self.streams {
             st.partial.clear();
             st.unknown.clear();
-            st.lastpts = (position <= self.data_offset).then_some(0);
+            st.lastpts = at_start.then_some(0);
+            st.read_started = position > self.links[st.link].start;
             st.lastdts = None;
             st.granule = NO_GRANULE;
             st.eos = false;
@@ -653,10 +898,76 @@ impl OggDemuxer {
         self.position = position;
         self.pending.clear();
         self.last_extradata = None;
+        self.last_segment = None;
+    }
+
+    fn pop_packet(&mut self) -> Option<Packet> {
+        let queued = self.pending.pop_front()?;
+        self.last_extradata = queued.extradata;
+        self.last_segment = queued.origin.map(|index| {
+            let first = queued.at_start.unwrap_or(!self.streams[index].read_started);
+            self.streams[index].read_started = true;
+            (index, first)
+        });
+        Some(queued.packet)
+    }
+}
+
+fn signature_of(info: &StreamInfo) -> Signature {
+    Signature {
+        kind: info.kind,
+        codec: info.codec.clone(),
+        time_base: info.time_base,
+        width: info.width,
+        height: info.height,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+    }
+}
+
+fn is_header_packet(kind: Kind, data: &[u8]) -> bool {
+    match kind {
+        Kind::Vorbis => data.first().is_some_and(|byte| byte & 1 != 0 && *byte <= 5),
+        Kind::Opus => data.starts_with(b"OpusHead") || data.starts_with(b"OpusTags"),
+        Kind::Flac => data.starts_with(b"\x7fFLAC") || data.first().is_some_and(|b| b & 0x7f == 4),
+        Kind::Theora => data.first().is_some_and(|byte| byte & 0x80 != 0),
+        Kind::Vp8 => data.len() >= 6 && data[0] == 0x4f && matches!(data[5], 1 | 2),
+        Kind::Unknown => false,
+    }
+}
+
+fn to_ticks(seconds: f64, tb: Rational) -> i64 {
+    if tb.num <= 0 || tb.den <= 0 || !seconds.is_finite() {
+        return 0;
+    }
+    let ticks = (seconds * tb.den as f64 / tb.num as f64).round();
+    if ticks.is_finite() && ticks >= i64::MIN as f64 && ticks <= i64::MAX as f64 {
+        ticks as i64
+    } else {
+        0
     }
 }
 
 impl Demuxer for OggDemuxer {
+    fn has_stream_segments(&self) -> bool {
+        self.links.len() > 1
+    }
+    fn packet_stream_info(&self, selected: u32) -> Option<PacketStreamInfo<'_>> {
+        let (index, at_start) = self.last_segment?;
+        let current = &self.streams[index];
+        let info = current.info.as_ref()?;
+        let chosen = self.streams.iter().find(|s| {
+            s.index == selected && s.info.as_ref().is_some_and(|i| i.kind == info.kind)
+        })?;
+        if chosen.track != current.track {
+            return None;
+        }
+        Some(PacketStreamInfo {
+            epoch: index as u64,
+            info,
+            at_start,
+        })
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.public
     }
@@ -668,16 +979,16 @@ impl Demuxer for OggDemuxer {
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
-            if let Some(queued) = self.pending.pop_front() {
-                self.last_extradata = queued.extradata;
-                return Ok(Some(queued.packet));
+            if let Some(packet) = self.pop_packet() {
+                return Ok(Some(packet));
             }
             if self.position >= self.input.len {
                 self.flush_unknown();
-                if let Some(queued) = self.pending.pop_front() {
-                    self.last_extradata = queued.extradata;
-                    return Ok(Some(queued.packet));
+                if let Some(packet) = self.pop_packet() {
+                    return Ok(Some(packet));
                 }
+                self.last_segment = None;
+                self.last_extradata = None;
                 return Ok(None);
             }
             match read_page(&mut self.input, self.position) {
@@ -693,45 +1004,92 @@ impl Demuxer for OggDemuxer {
         }
     }
     fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
-        let Some((index, tb)) = self
+        let seconds = to.as_secs_f64();
+        let link = self
+            .links
+            .iter()
+            .position(|link| seconds < link.offset + link.duration)
+            .unwrap_or_else(|| self.links.len().saturating_sub(1));
+        if self.links.is_empty() {
+            return Err(Error::Unsupported("seek without a media stream".into()));
+        }
+        let stream = self.links[link]
             .streams
             .iter()
-            .position(|s| s.info.as_ref().is_some_and(|i| i.kind == StreamKind::Video))
-            .or_else(|| {
-                self.streams
-                    .iter()
-                    .position(|s| s.info.as_ref().is_some_and(|i| i.kind == StreamKind::Audio))
+            .copied()
+            .find(|&index| {
+                self.streams[index]
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.kind == StreamKind::Video)
             })
-            .map(|i| {
-                (
-                    i,
-                    self.streams[i]
+            .or_else(|| {
+                self.links[link].streams.iter().copied().find(|&index| {
+                    self.streams[index]
                         .info
                         .as_ref()
-                        .map(|info| info.time_base)
-                        .unwrap_or(Rational { num: 1, den: 1 }),
-                )
+                        .is_some_and(|info| info.kind == StreamKind::Audio)
+                })
             })
-        else {
-            return Err(Error::Unsupported("seek without a media stream".into()));
-        };
+            .ok_or_else(|| Error::Unsupported("seek without a media stream".into()))?;
+        let tb = self.streams[stream]
+            .info
+            .as_ref()
+            .map(|info| info.time_base)
+            .unwrap_or(Rational { num: 1, den: 1 });
         if tb.num <= 0 || tb.den <= 0 {
             return Err(Error::Invalid("invalid time base".into()));
         }
-        let target =
-            (to.as_nanos() as i128 * tb.den as i128 / tb.num as i128 / 1_000_000_000) as i64;
-        let position = self.bisect(target, index);
-        self.reset_at(position);
+        let global_target = to_ticks(seconds, tb);
+        let local_target = global_target.saturating_sub(self.streams[stream].link_start);
+        if local_target <= 0 {
+            self.reset_at(self.links[link].start, link);
+            return Ok(());
+        }
         let keyframe_only = matches!(mode, SeekMode::Keyframe)
-            && self.public.iter().any(|i| i.kind == StreamKind::Video);
+            && self.streams[stream]
+                .info
+                .as_ref()
+                .is_some_and(|i| i.kind == StreamKind::Video);
+        let mut position = self.bisect(local_target, link, stream);
+        if keyframe_only {
+            // Granules locate the preceding Theora intra frame without decoding.
+            // Start bisection one frame earlier so its complete page is retained.
+            let mut anchor = self.links[link].start;
+            if self.streams[stream].kind == Kind::Theora {
+                let mut cursor = position;
+                while cursor < self.links[link].end {
+                    let Some(page) = read_page(&mut self.input, cursor)? else {
+                        break;
+                    };
+                    cursor = page.end;
+                    if page.serial == self.streams[stream].serial && page.granule >= 0 {
+                        let params = self.streams[stream].headers.theora;
+                        let key = (page.granule as u64 >> params.shift) as i64
+                            + i64::from(params.version < 0x030201)
+                            - 1;
+                        anchor = self.bisect(key.saturating_sub(1), link, stream);
+                        break;
+                    }
+                }
+            }
+            position = anchor;
+        }
+        self.reset_at(position, link);
+        let public = self.streams[stream].index;
         while let Some(packet) = self.read_packet()? {
-            let at_target = packet.stream == self.streams[index].index
-                && packet.pts.is_some_and(|pts| pts >= target)
-                && (!keyframe_only || packet.keyframe);
+            let at_target = packet.stream == public
+                && if keyframe_only {
+                    packet.keyframe
+                } else {
+                    packet.pts.is_some_and(|pts| pts >= global_target)
+                };
             if at_target {
                 self.pending.push_front(Queued {
                     packet,
-                    extradata: None,
+                    extradata: self.last_extradata.take(),
+                    origin: self.last_segment.map(|(index, _)| index),
+                    at_start: self.last_segment.map(|(_, first)| first),
                 });
                 break;
             }
@@ -848,17 +1206,33 @@ fn read_page(input: &mut Input, at: u64) -> Result<Option<Page>> {
     Ok(None)
 }
 
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut index = 0usize;
+    while index < 256 {
+        let mut value = (index as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            value = if value & 0x8000_0000 != 0 {
+                (value << 1) ^ 0x04c1_1db7
+            } else {
+                value << 1
+            };
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
+}
+
+const CRC_TABLE: [u32; 256] = crc_table();
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0u32;
     for &byte in data {
-        crc ^= (byte as u32) << 24;
-        for _ in 0..8 {
-            crc = if crc & 0x8000_0000 != 0 {
-                (crc << 1) ^ 0x04c1_1db7
-            } else {
-                crc << 1
-            };
-        }
+        let index = ((crc >> 24) as u8 ^ byte) as usize;
+        crc = (crc << 8) ^ CRC_TABLE[index];
     }
     crc
 }
@@ -1052,6 +1426,9 @@ fn vorbis_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
             st.headers.packets = vec![data.to_vec()];
         }
         3 => {
+            if data.len() < 16 || &data[1..7] != b"vorbis" {
+                return Err(invalid("truncated Vorbis comment header"));
+            }
             if st.headers.packets.is_empty() {
                 return Err(invalid("Vorbis comment before identification"));
             }
@@ -1074,6 +1451,10 @@ fn vorbis_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
                 st.headers.packets.push(data.to_vec());
             }
             let extradata = xiph_extradata(&st.headers.packets);
+            if st.link > 0 {
+                // FFmpeg hands a chained Vorbis link as three big-endian 16-bit lengths.
+                st.headers.pending = Some(chained_extradata(&st.headers.packets));
+            }
             if let Some(info) = st.info.as_mut() {
                 info.extradata = extradata.clone();
             }
@@ -1098,6 +1479,9 @@ fn parse_opus(st: &mut Stream, data: &[u8]) -> Result<()> {
     info.kind = StreamKind::Audio;
     set_audio(info, 48_000, channels);
     info.extradata = data.to_vec();
+    if st.link > 0 {
+        st.headers.pending = Some(data.to_vec());
+    }
     st.pre_skip = pre_skip;
     st.headers.need_comments = true;
     Ok(())
@@ -1145,8 +1529,14 @@ fn flac_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
         info.codec = Codec::Flac;
         info.kind = StreamKind::Audio;
         info.extradata = stream.to_vec();
+        if st.link > 0 {
+            st.headers.pending = Some(stream.to_vec());
+        }
         set_audio(info, rate, channels);
     } else if kind == 4 {
+        if data.len() < 12 {
+            return Err(invalid("truncated FLAC comment header"));
+        }
         metadata(st, &data[4..]);
     }
     Ok(true)
@@ -1209,11 +1599,7 @@ fn theora_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
             let h = bits
                 .read(24)
                 .ok_or_else(|| invalid("truncated Theora header"))?;
-            if w <= width
-                && w > width.saturating_sub(16)
-                && h <= height
-                && h > height.saturating_sub(16)
-            {
+            if w > 0 && h > 0 && w <= width && h <= height {
                 width = w;
                 height = h;
             }
@@ -1503,9 +1889,7 @@ fn theora_packet(st: &mut Stream, data: &[u8], ctx: &Ctx<'_>) -> (bool, i64) {
             st.start_time = Some(pts);
         }
     }
-    if let Some(&first) = data.first() {
-        st.keyframe = first & 0x40 != 0;
-    }
+    st.keyframe = data.first().is_some_and(|first| first & 0x40 == 0);
     (false, 1)
 }
 
