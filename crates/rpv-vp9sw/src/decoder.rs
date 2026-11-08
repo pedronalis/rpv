@@ -26,6 +26,9 @@ pub struct Decoder {
     // segmentation is enabled; otherwise the previous map stays current.
     last_segmap: Option<(usize, usize, Vec<u8>)>,
     last_key: bool,
+    /// Worker count for independent tile columns; output is identical for any
+    /// value.
+    threads: usize,
     out: VecDeque<VideoFrame>,
 }
 
@@ -45,8 +48,19 @@ impl Decoder {
             last_frame: None,
             last_segmap: None,
             last_key: false,
+            threads: 1,
             out: VecDeque::new(),
         }
+    }
+
+    /// Sets the number of workers used for independent tile columns. Zero is
+    /// treated as one.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     fn parser(&mut self) -> &mut Parser {
@@ -240,42 +254,113 @@ impl Decoder {
         let tile_rows = 1usize << h.data.tile_rows_log2;
         let mi_cols = frame.mi_cols;
         let mi_rows = frame.mi_rows;
-        let mut tile = Tile::new(
-            &cfg,
-            &probs,
-            &mut counts,
-            &mut frame,
-            &refs,
-            prev.as_deref(),
-            self.last_segmap
-                .as_ref()
-                .filter(|(cols, rows, _)| *cols == mi_cols && *rows == mi_rows)
-                .map(|(_, _, map)| map.as_slice()),
-        );
-        for tr in 0..tile_rows {
-            let row_start = tile_offset(tr, mi_rows, h.data.tile_rows_log2);
-            let row_end = tile_offset(tr + 1, mi_rows, h.data.tile_rows_log2);
-            let mut decs = Vec::with_capacity(tile_cols);
-            for tc in 0..tile_cols {
-                let idx = tr * tile_cols + tc;
-                let off = pic.offsets[idx] as usize;
-                let size = pic.sizes[idx] as usize;
-                if off + size > pic.bitstream.len() {
-                    return Err(Error::Invalid("VP9 tile outside frame".into()));
+        let segmap = self
+            .last_segmap
+            .as_ref()
+            .filter(|(cols, rows, _)| *cols == mi_cols && *rows == mi_rows)
+            .map(|(_, _, map)| map.as_slice());
+        let threads = if tile_cols > 1 && tile_rows == 1 {
+            self.threads.min(tile_cols)
+        } else {
+            1
+        };
+        if threads > 1 {
+            // Tiles are independent by construction, so each worker decodes
+            // its own column stripe into a private frame. The main thread
+            // stitches the stripes and sums the entropy counts, which feed the
+            // same global adaptation as the single-threaded path.
+            let bitstream = pic.bitstream.as_slice();
+            let offsets = &pic.offsets;
+            let sizes = &pic.sizes;
+            let log2 = h.data.tile_cols_log2;
+            let chunk = tile_cols.div_ceil(threads);
+            let workers = tile_cols.div_ceil(chunk);
+            let decoded = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for w in 0..workers {
+                    let tc0 = w * chunk;
+                    let tc1 = (tc0 + chunk).min(tile_cols);
+                    let cfg = &cfg;
+                    let probs = &probs;
+                    let refs = &refs;
+                    let prev = prev.as_deref();
+                    let col_start = tile_offset(tc0, mi_cols, log2);
+                    let col_end = tile_offset(tc1, mi_cols, log2);
+                    handles.push(scope.spawn(move || -> Result<(usize, usize, Frame, Counts)> {
+                        let mut part = Frame::new(width, height, depth, ss_x, ss_y);
+                        let mut part_counts = Counts::default();
+                        {
+                            let mut tile = Tile::new(
+                                cfg,
+                                probs,
+                                &mut part_counts,
+                                &mut part,
+                                refs,
+                                prev,
+                                segmap,
+                            );
+                            for tc in tc0..tc1 {
+                                let off = offsets[tc] as usize;
+                                let size = sizes[tc] as usize;
+                                if off + size > bitstream.len() {
+                                    return Err(Error::Invalid("VP9 tile outside frame".into()));
+                                }
+                                let col_start = tile_offset(tc, mi_cols, log2);
+                                let col_end = tile_offset(tc + 1, mi_cols, log2);
+                                let mut d = RangeDecoder::new(&bitstream[off..off + size])?;
+                                if d.bit(128) {
+                                    return Err(Error::Invalid("VP9 tile marker".into()));
+                                }
+                                tile.decode_tile(&mut d, 0, mi_rows, col_start, col_end)?;
+                            }
+                        }
+                        Ok((col_start, col_end, part, part_counts))
+                    }));
                 }
-                let mut d = RangeDecoder::new(&pic.bitstream[off..off + size])?;
-                if d.bit(128) {
-                    return Err(Error::Invalid("VP9 tile marker".into()));
+                let mut out = Vec::with_capacity(workers);
+                for handle in handles {
+                    out.push(handle.join().expect("VP9 tile worker panicked")?);
                 }
-                decs.push(d);
+                Ok::<_, Error>(out)
+            })?;
+            for (col_start, col_end, part, part_counts) in decoded {
+                frame.merge_columns(&part, col_start, col_end);
+                counts.merge(&part_counts);
             }
-            for tc in 0..tile_cols {
-                let col_start = tile_offset(tc, mi_cols, h.data.tile_cols_log2);
-                let col_end = tile_offset(tc + 1, mi_cols, h.data.tile_cols_log2);
-                tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)?;
+        } else {
+            let mut tile = Tile::new(
+                &cfg,
+                &probs,
+                &mut counts,
+                &mut frame,
+                &refs,
+                prev.as_deref(),
+                segmap,
+            );
+            for tr in 0..tile_rows {
+                let row_start = tile_offset(tr, mi_rows, h.data.tile_rows_log2);
+                let row_end = tile_offset(tr + 1, mi_rows, h.data.tile_rows_log2);
+                let mut decs = Vec::with_capacity(tile_cols);
+                for tc in 0..tile_cols {
+                    let idx = tr * tile_cols + tc;
+                    let off = pic.offsets[idx] as usize;
+                    let size = pic.sizes[idx] as usize;
+                    if off + size > pic.bitstream.len() {
+                        return Err(Error::Invalid("VP9 tile outside frame".into()));
+                    }
+                    let mut d = RangeDecoder::new(&pic.bitstream[off..off + size])?;
+                    if d.bit(128) {
+                        return Err(Error::Invalid("VP9 tile marker".into()));
+                    }
+                    decs.push(d);
+                }
+                for tc in 0..tile_cols {
+                    let col_start = tile_offset(tc, mi_cols, h.data.tile_cols_log2);
+                    let col_end = tile_offset(tc + 1, mi_cols, h.data.tile_cols_log2);
+                    tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)?;
+                }
             }
         }
-
         loopfilter::apply(&mut frame, &cfg);
 
         if refreshctx && !parallel {

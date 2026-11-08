@@ -131,6 +131,39 @@ impl Frame {
         if plane == 0 { self.height } else { self.ch }
     }
 
+    /// Copies the samples and per-mode-info bookkeeping of a decoded tile
+    /// column range (`[col0, col1)` in 8x8 mode-info units) from `src`.
+    /// Tiles are independent, so workers decode into private frames and the
+    /// main thread stitches their column stripes together.
+    pub(crate) fn merge_columns(&mut self, src: &Frame, col0: usize, col1: usize) {
+        debug_assert_eq!((self.mi_cols, self.mi_rows), (src.mi_cols, src.mi_rows));
+        let x0 = col0 * 8;
+        let x1 = (col1 * 8).min(self.mi_cols * 8);
+        if x0 < x1 {
+            for row in 0..self.mi_rows * 8 {
+                let at = row * self.stride;
+                self.y[at + x0..at + x1].copy_from_slice(&src.y[at + x0..at + x1]);
+            }
+            let (u0, u1) = (x0 >> self.ss_x, x1 >> self.ss_x);
+            let uv_rows = (self.mi_rows * 8) >> self.ss_y;
+            for row in 0..uv_rows {
+                let at = row * self.uv_stride;
+                self.u[at + u0..at + u1].copy_from_slice(&src.u[at + u0..at + u1]);
+                self.v[at + u0..at + u1].copy_from_slice(&src.v[at + u0..at + u1]);
+            }
+        }
+        for row in 0..self.mi_rows {
+            let at = row * self.mi_cols;
+            self.mi[at + col0..at + col1].copy_from_slice(&src.mi[at + col0..at + col1]);
+            self.segmap[at + col0..at + col1].copy_from_slice(&src.segmap[at + col0..at + col1]);
+            self.mv[at + col0..at + col1].copy_from_slice(&src.mv[at + col0..at + col1]);
+            self.sub_mv[at + col0..at + col1]
+                .copy_from_slice(&src.sub_mv[at + col0..at + col1]);
+            self.sub_mode[at + col0..at + col1]
+                .copy_from_slice(&src.sub_mode[at + col0..at + col1]);
+        }
+    }
+
     pub(crate) fn format(&self) -> PixelFormat {
         match (self.depth, self.ss_x, self.ss_y) {
             (8, 1, 0) => PixelFormat::Yuv422p,

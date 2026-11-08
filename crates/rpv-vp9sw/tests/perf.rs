@@ -8,8 +8,13 @@ use std::time::Instant;
 #[ignore = "1080p throughput, run in release"]
 fn throughput_1080p() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path =
-        root.join("test-data/conformance/vp9/libvpx/vp90-2-bbb_1920x1080_tile_1x1_2581kbps.webm");
+    let path = std::env::var("RPV_PERF_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            root.join(
+                "test-data/conformance/vp9/libvpx/vp90-2-bbb_1920x1080_tile_1x1_2581kbps.webm",
+            )
+        });
     let mut demux = BridgeDemuxer::open(&path).unwrap();
     let info = demux
         .streams()
@@ -28,8 +33,13 @@ fn throughput_1080p() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
+    let threads = std::env::var("RPV_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
     let start = Instant::now();
     let mut dec = Decoder::new();
+    dec.set_threads(threads);
     let mut frames = 0usize;
     for p in &packets {
         dec.send(p).unwrap();
@@ -45,7 +55,7 @@ fn throughput_1080p() {
     }
     let secs = start.elapsed().as_secs_f64();
     println!(
-        "{n} pacotes, {frames} quadros em {secs:.3}s = {:.2} quadros/s",
+        "{n} pacotes, {threads} threads, {frames} quadros em {secs:.3}s = {:.2} quadros/s",
         frames as f64 / secs
     );
 }

@@ -403,6 +403,7 @@ fn decode_tokens(
     scan: &[u16],
     nb: &[u16],
     bands: &[u16; 6],
+    bpp: u8,
     _dbg: bool,
 ) -> (usize, Vec<i32>) {
     let n = 1usize << (2 * tx + 4);
@@ -496,7 +497,20 @@ fn decode_tokens(
                             + (i32::from(dec.bit(134)) << 1)
                             + i32::from(dec.bit(130));
                     } else {
+                        // High bit depths code up to four extra magnitude bits
+                        // before category 6 (section 9.3 of the bitstream
+                        // specification, matching libavcodec's 16-bpp path).
+                        let mut extra = 0i32;
+                        if bpp > 8 {
+                            if bpp == 12 {
+                                extra += (i32::from(dec.bit(255)) << 17)
+                                    + (i32::from(dec.bit(255)) << 16);
+                            }
+                            extra +=
+                                (i32::from(dec.bit(255)) << 15) + (i32::from(dec.bit(255)) << 14);
+                        }
                         val = 67
+                            + extra
                             + (i32::from(dec.bit(254)) << 13)
                             + (i32::from(dec.bit(254)) << 12)
                             + (i32::from(dec.bit(254)) << 11)
@@ -527,7 +541,15 @@ fn decode_tokens(
             let sign = dec.bit(128);
             let v = if sign { -val } else { val };
             let q = qmul[usize::from(i != 0)];
-            coef[rc] = if tx == 3 { v * q / 2 } else { v * q };
+            // 8-bit dequantized coefficients are stored as int16_t by the
+            // reference decoder, so values outside that range wrap; high bit
+            // depths keep the full 32-bit value.
+            let dequant = if tx == 3 { v * q / 2 } else { v * q };
+            coef[rc] = if bpp == 8 {
+                i32::from(dequant as i16)
+            } else {
+                dequant
+            };
             nnz = (1
                 + usize::from(cache[usize::from(nb[i * 2])])
                 + usize::from(cache[usize::from(nb[i * 2 + 1])]))
@@ -1278,6 +1300,7 @@ impl<'a> Tile<'a> {
                     sc,
                     nb,
                     bands,
+                    self.frame.depth,
                     plane == 0 && self.row == 0 && self.col == 0 && n == 0,
                 );
                 a_buf[base_col + x] = u8::from(eob != 0);

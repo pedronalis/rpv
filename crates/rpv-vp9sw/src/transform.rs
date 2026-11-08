@@ -221,26 +221,28 @@ fn adst4(t: &mut [i32]) {
 }
 
 #[inline]
-fn sb(t: &[i32], s: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
+fn sb(t: &[i32], s: &mut [i64], a: usize, b: usize, angle: i32, flip: bool) {
     let (ta, tb) = (i64::from(t[a]), i64::from(t[b]));
     let c = i64::from(cos64(angle));
     let sn = i64::from(sin64(angle));
-    s[a] = (ta * c - tb * sn) as i32;
-    s[b] = (ta * sn + tb * c) as i32;
+    // Section 8.7.1.1 requires 24 + BitDepth bits of precision for the ADST
+    // intermediate array; 64 bits keeps 12-bit streams from overflowing.
+    s[a] = ta * c - tb * sn;
+    s[b] = ta * sn + tb * c;
     if flip {
         s.swap(a, b);
     }
 }
 
 #[inline]
-fn sh(t: &mut [i32], s: &[i32], a: usize, b: usize) {
-    t[a] = round2(i64::from(s[a]) + i64::from(s[b]), 14);
-    t[b] = round2(i64::from(s[a]) - i64::from(s[b]), 14);
+fn sh(t: &mut [i32], s: &[i64], a: usize, b: usize) {
+    t[a] = round2(s[a] + s[b], 14);
+    t[b] = round2(s[a] - s[b], 14);
 }
 
 fn adst8(t: &mut [i32]) {
     adst_input_permute(t, 3);
-    let mut s = [0i32; 8];
+    let mut s = [0i64; 8];
     for i in 0..4 {
         sb(t, &mut s, 2 * i, 1 + 2 * i, 30 - 8 * i as i32, true);
     }
@@ -267,7 +269,7 @@ fn adst8(t: &mut [i32]) {
 
 fn adst16(t: &mut [i32]) {
     adst_input_permute(t, 4);
-    let mut s = [0i32; 16];
+    let mut s = [0i64; 16];
     for i in 0..8 {
         sb(t, &mut s, 2 * i, 1 + 2 * i, 31 - 4 * i as i32, true);
     }

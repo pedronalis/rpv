@@ -199,6 +199,64 @@ impl Default for Counts {
     }
 }
 
+impl Counts {
+    /// Adds another tile's counts. Adaptation is a function of the summed
+    /// counts, so tiles can collect counts independently and merge them.
+    pub(crate) fn merge(&mut self, o: &Counts) {
+        fn add(a: &mut [u32], b: &[u32]) {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += *y;
+            }
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                add(&mut self.partition[i][j], &o.partition[i][j]);
+            }
+            add(&mut self.y_mode[i], &o.y_mode[i]);
+            add(&mut self.filter[i], &o.filter[i]);
+            add(&mut self.intra[i], &o.intra[i]);
+        }
+        for i in 0..3 {
+            add(&mut self.skip[i], &o.skip[i]);
+        }
+        for i in 0..5 {
+            add(&mut self.comp[i], &o.comp[i]);
+            add(&mut self.comp_ref[i], &o.comp_ref[i]);
+            add(&mut self.single_ref[i][0], &o.single_ref[i][0]);
+            add(&mut self.single_ref[i][1], &o.single_ref[i][1]);
+        }
+        for i in 0..7 {
+            add(&mut self.mv_mode[i], &o.mv_mode[i]);
+        }
+        for i in 0..2 {
+            add(&mut self.tx8p[i], &o.tx8p[i]);
+            add(&mut self.tx16p[i], &o.tx16p[i]);
+            add(&mut self.tx32p[i], &o.tx32p[i]);
+        }
+        for i in 0..10 {
+            add(&mut self.uv_mode[i], &o.uv_mode[i]);
+        }
+        add(&mut self.mv_joint, &o.mv_joint);
+        for i in 0..2 {
+            let (a, b) = (&mut self.mv_comp[i], &o.mv_comp[i]);
+            add(&mut a.sign, &b.sign);
+            add(&mut a.classes, &b.classes);
+            add(&mut a.class0, &b.class0);
+            for j in 0..10 {
+                add(&mut a.bits[j], &b.bits[j]);
+            }
+            for j in 0..2 {
+                add(&mut a.class0_fp[j], &b.class0_fp[j]);
+            }
+            add(&mut a.fp, &b.fp);
+            add(&mut a.class0_hp, &b.class0_hp);
+            add(&mut a.hp, &b.hp);
+        }
+        add(&mut self.coef, &o.coef);
+        add(&mut self.eob, &o.eob);
+    }
+}
+
 #[inline]
 pub(crate) fn coef_count_index(
     tx: usize,

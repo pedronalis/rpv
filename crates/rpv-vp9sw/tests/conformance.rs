@@ -186,6 +186,9 @@ fn framemd5() {
                     .ok_or_else(|| "no video stream".to_string())?
                     .clone();
                 let mut dec = Decoder::new();
+                if let Ok(t) = std::env::var("RPV_THREADS") {
+                    dec.set_threads(t.parse().unwrap_or(1));
+                }
                 let mut got = Vec::new();
                 while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
                     if pkt.stream != info.index {

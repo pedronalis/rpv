@@ -13,6 +13,7 @@
  */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/cpu.h>
 #include <libavutil/md5.h>
 #include <libavutil/pixdesc.h>
 #include <stdio.h>
@@ -65,6 +66,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s <file>\n", argv[0]);
     return 2;
   }
+  /*
+   * Pin libavcodec to its C implementations. FFmpeg's x86 SIMD loop filter
+   * disagrees with its own C path by four chroma samples on
+   * vp91-2-04-yv444.webm (and the C path is the one that follows section
+   * 8.8 of the VP9 specification), so a host-dependent oracle would make
+   * conformance depend on the CPU. The reference framemd5 is therefore taken
+   * from the C decoder.
+   */
+  av_force_cpu_flags(0);
   if (avformat_open_input(&fmt, argv[1], NULL, NULL) < 0) {
     fprintf(stderr, "cannot open %s\n", argv[1]);
     return 2;
