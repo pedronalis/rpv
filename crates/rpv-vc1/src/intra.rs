@@ -25,6 +25,25 @@ use crate::vlc;
 use crate::{EntryPoint, invalid};
 use rpv_core::{Error, Result};
 
+/// Validate externally supplied full-frame 4:2:0 planes before sampling.
+pub(crate) fn validate_planes(width: usize, height: usize, planes: &Planes) -> Result<()> {
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || planes.width != width
+        || planes.height != height
+        || planes.y.len() != width * height
+        || planes.u.len() != (width / 2) * (height / 2)
+        || planes.v.len() != (width / 2) * (height / 2)
+    {
+        return Err(invalid("VC-1 incompatible reference planes"));
+    }
+    Ok(())
+}
+
 /// Decoded picture planes (4:2:0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planes {
@@ -122,6 +141,11 @@ pub(crate) struct State<'a> {
     /// For intra blocks inside a P picture the reference restricts DC/AC
     /// prediction to intra-coded neighbours; `None` means normal availability.
     avail_override: Option<(bool, bool)>,
+    field_scan: bool,
+    /// Field-DCT block of an interlaced frame (FIELDTX).
+    fieldtx: bool,
+    /// The picture uses frame-interlaced coding (FCM 1).
+    field_interlaced: bool,
     /// The current block row is the first row of a slice, so the row above is
     /// not a valid predictor even though it belongs to the same picture.
     slice_first_line: bool,
@@ -160,6 +184,9 @@ impl<'a> State<'a> {
             y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
             ac_pred_bit: false,
             avail_override: None,
+            field_scan: false,
+            fieldtx: false,
+            field_interlaced: false,
             slice_first_line: false,
             frame_pred: false,
         }
@@ -299,6 +326,10 @@ impl<'a> State<'a> {
         codingset: usize,
     ) -> Result<()> {
         let quant = mquant.abs();
+        // The DC scale is a function of the macroblock quantizer; the
+        // reference sets it before every intra block, including the intra
+        // blocks carried by field P/B pictures.
+        self.y_dc_scale = acdata::DC_SCALE[quant.min(31) as usize] as i32;
         let dc_table = if n >= 4 { 1 } else { 0 };
         let dc_tab = &DC_TABLES[self.header.dc_table_index as usize][dc_table];
         let mut dcdiff = vlc::decode(br, dc_tab)? as i32;
@@ -318,6 +349,7 @@ impl<'a> State<'a> {
             }
         }
         let (pred, mut dir_left) = self.predict_dc(plane, mbx, mby, n);
+        let raw_dc = dcdiff;
         let dcdiff = dcdiff + pred;
         // Intra blocks inside a P picture refine the prediction direction from
         // the neighbour availability (7.1.3.3).
@@ -405,7 +437,19 @@ impl<'a> State<'a> {
             None => 0,
         };
 
-        let zz = if self.avail_override.is_some() {
+        let zz = if self.fieldtx || self.field_interlaced {
+            if self.ac_pred() && use_pred {
+                if dir_left {
+                    &acdata::ZIGZAG[3]
+                } else {
+                    &acdata::ZIGZAG[2]
+                }
+            } else {
+                &crate::interlacedata::zzi_interlaced_8x8
+            }
+        } else if self.field_scan {
+            &crate::interlacedata::zzi_interlaced_8x8
+        } else if self.avail_override.is_some() {
             // Intra blocks inside a P picture always use the inter 8x8 scan
             // for progressive frames (7.1.4.3).
             &acdata::ZIGZAG[0]
@@ -636,6 +680,19 @@ impl<'a> State<'a> {
         self.avail_override = Some((above, left));
     }
 
+    /// Intra blocks of a field-coded inter picture use the interlaced scan.
+    pub(crate) fn set_fieldtx(&mut self, value: bool) {
+        self.fieldtx = value;
+    }
+
+    pub(crate) fn set_field_interlaced(&mut self, value: bool) {
+        self.field_interlaced = value;
+    }
+
+    pub(crate) fn set_field_scan(&mut self, value: bool) {
+        self.field_scan = value;
+    }
+
     pub(crate) fn set_slice_first_line(&mut self, value: bool) {
         self.slice_first_line = value;
     }
@@ -691,6 +748,58 @@ pub fn decode_intra_frame_slices(
     decode_intra_frame_slices_state(payload, entry, header, slices, &mut esc3)
 }
 
+/// Per-macroblock quantizer for pictures with DQUANT enabled (7.1.1.33).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_mquant(
+    br: &mut BitReader,
+    header: &AdvancedFrameHeader,
+    entry: &EntryPoint,
+    mbx: usize,
+    mby: usize,
+    geometry: MbGeometry,
+) -> Result<i32> {
+    let pq = header.pq as i32;
+    if !header.dquantfrm {
+        return Ok(pq);
+    }
+    let mut mquant = pq;
+    let mut edges = 0u32;
+    match header.dqprofile {
+        3 => {
+            if header.dqbilevel {
+                mquant = if br.read_bool()? {
+                    -(header.altpq as i32)
+                } else {
+                    pq
+                };
+            } else {
+                let diff = br.read(3)? as i32;
+                mquant = if diff == 7 {
+                    -(br.read(5)? as i32)
+                } else {
+                    -pq - diff
+                };
+            }
+        }
+        1 => edges = 1 << header.dqsbedge,
+        2 => edges = (3u32 << header.dqsbedge) % 15,
+        0 => edges = 15,
+        _ => {}
+    }
+    let edge = |flag: u32, at_edge: bool| flag != 0 && at_edge;
+    if edge(edges & 1, mbx == 0)
+        || edge(edges & 2, mby == 0)
+        || edge(edges & 4, mbx + 1 == geometry.width)
+        || edge(edges & 8, mby + 1 == geometry.height)
+    {
+        mquant = -(header.altpq as i32);
+    }
+    if mquant == 0 || !(-31..=31).contains(&mquant) {
+        mquant = if entry.dquant == 3 { pq } else { 1 };
+    }
+    Ok(mquant)
+}
+
 /// Decode an intra picture with decoder-lifetime escape-3 state.
 pub fn decode_intra_frame_slices_state(
     payload: &[u8],
@@ -713,6 +822,9 @@ pub fn decode_intra_frame_slices_state(
         .ok_or_else(|| invalid("intra frame without ACPRED plane"))?;
     let over_flags = header.over_flags.as_ref();
     let condover = header.condover;
+    let interlaced = header.fcm == crate::advanced::FCM_FRAME_INTERLACE;
+    let fieldtx_plane = header.fieldtx.as_ref();
+    let mut fieldtx_map = vec![0u8; geometry.width * geometry.height];
 
     let mut state = State {
         header,
@@ -724,6 +836,9 @@ pub fn decode_intra_frame_slices_state(
         y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
         ac_pred_bit: false,
         avail_override: None,
+        field_scan: false,
+        fieldtx: false,
+        field_interlaced: header.fcm == crate::advanced::FCM_FRAME_INTERLACE,
         slice_first_line: false,
         frame_pred: false,
     };
@@ -761,10 +876,13 @@ pub fn decode_intra_frame_slices_state(
                 if header.pquantizer {
                     // PQUANT is fixed for the picture in this stream.
                 }
-                let mquant = header.pq as i32;
-                state.y_dc_scale = acdata::DC_SCALE[mquant.unsigned_abs() as usize] as i32;
-                state.grids.qscale[mby * geometry.width + mbx] = mquant as i16;
-
+                let fieldtx = match fieldtx_plane {
+                    Some(plane) if plane.raw => br.read_bool()?,
+                    Some(plane) => plane.get(mbx, mby, geometry.width),
+                    None => false,
+                };
+                state.fieldtx = fieldtx;
+                fieldtx_map[mby * geometry.width + mbx] = u8::from(fieldtx);
                 let cbp_symbol = vlc::decode(&mut br, &MB_I_TABLE)?;
                 if cbp_symbol >= 64 {
                     return Err(invalid("invalid intra CBP symbol"));
@@ -777,6 +895,9 @@ pub fn decode_intra_frame_slices_state(
                 state.set_ac_pred(ac_pred);
                 let _ = condover;
                 let _ = over_flags;
+                let mquant = get_mquant(&mut br, header, entry, mbx, mby, geometry)?;
+                state.y_dc_scale = acdata::DC_SCALE[mquant.unsigned_abs() as usize] as i32;
+                state.grids.qscale[mby * geometry.width + mbx] = mquant as i16;
 
                 let mut cbp = cbp_symbol as u32;
                 for k in 0..6usize {
@@ -842,19 +963,36 @@ pub fn decode_intra_frame_slices_state(
     esc3.level_length = state.esc3_level_length;
     esc3.run_length = state.esc3_run_length;
     let grids = state.grids;
-    let mut y = vec![0u8; width * height];
-    let mut u = vec![0u8; (width / 2) * (height / 2)];
-    let mut v = vec![0u8; (width / 2) * (height / 2)];
+    // Reconstruct the full macroblock grid: the reference keeps the rows of
+    // a partial last macroblock row and its in-loop filter reads them.
+    let work_height = geometry.height * 16;
+    let work_uv_height = geometry.height * 8;
+    let mut y = vec![0u8; width * work_height];
+    let mut u = vec![0u8; (width / 2) * work_uv_height];
+    let mut v = vec![0u8; (width / 2) * work_uv_height];
     for mby in 0..grids.mbh {
         for mbx in 0..grids.mbw {
+            let fieldtx = fieldtx_map[mby * grids.mbw + mbx] != 0;
             for n in 0..4 {
-                put_block(
-                    &grids.luma_blocks[grids.luma_index(mbx, mby, n)],
-                    &mut y,
-                    width,
-                    mbx * 16 + (n & 1) * 8,
-                    mby * 16 + (n >> 1) * 8,
-                );
+                let block = &grids.luma_blocks[grids.luma_index(mbx, mby, n)];
+                if fieldtx {
+                    put_field_block(
+                        block,
+                        &mut y,
+                        width,
+                        mbx * 16 + (n & 1) * 8,
+                        mby * 16 + ((n & 2) >> 1),
+                        height,
+                    );
+                } else {
+                    put_block(
+                        block,
+                        &mut y,
+                        width,
+                        mbx * 16 + (n & 1) * 8,
+                        mby * 16 + (n >> 1) * 8,
+                    );
+                }
             }
             let ci = grids.chroma_index(mbx, mby);
             put_block(&grids.u_blocks[ci], &mut u, width / 2, mbx * 8, mby * 8);
@@ -865,34 +1003,78 @@ pub fn decode_intra_frame_slices_state(
         // The in-loop filter never crosses a resync-marker slice boundary;
         // run the same filter on each slice as its own small picture.
         for (start_row, end_row) in ranges {
-            let y0 = (start_row * 16).min(height);
-            let y1 = (end_row * 16).min(height);
+            let y0 = start_row * 16;
+            let y1 = end_row.min(geometry.height) * 16;
             if y0 >= y1 {
                 continue;
             }
-            let c0 = y0 / 2;
-            let c1 = y1 / 2;
+            let c0 = start_row * 8;
+            let c1 = end_row.min(geometry.height) * 8;
             let cw = width / 2;
             let mut sy = y[y0 * width..y1 * width].to_vec();
             let mut su = u[c0 * cw..c1 * cw].to_vec();
             let mut sv = v[c0 * cw..c1 * cw].to_vec();
-            loop_filter_frame(&mut sy, &mut su, &mut sv, width, y1 - y0, header.pq as i32);
+            if interlaced {
+                let flags =
+                    fieldtx_map[start_row * geometry.width..end_row * geometry.width].to_vec();
+                loop_filter_frame_interlaced(
+                    &mut sy,
+                    &mut su,
+                    &mut sv,
+                    width,
+                    y1 - y0,
+                    header.pq as i32,
+                    &flags,
+                );
+            } else {
+                loop_filter_frame(&mut sy, &mut su, &mut sv, width, y1 - y0, header.pq as i32);
+            }
             y[y0 * width..y1 * width].copy_from_slice(&sy);
             u[c0 * cw..c1 * cw].copy_from_slice(&su);
             v[c0 * cw..c1 * cw].copy_from_slice(&sv);
         }
     }
-    Ok(Planes {
+    let mut planes = Planes {
         width,
         height,
-        y,
-        u,
-        v,
-    })
+        y: vec![0u8; width * height],
+        u: vec![0u8; (width / 2) * (height / 2)],
+        v: vec![0u8; (width / 2) * (height / 2)],
+    };
+    planes.y.copy_from_slice(&y[..width * height]);
+    planes.u.copy_from_slice(&u[..(width / 2) * (height / 2)]);
+    planes.v.copy_from_slice(&v[..(width / 2) * (height / 2)]);
+    Ok(planes)
+}
+
+/// Field-DCT luma block: rows are written on every other frame line, and the
+/// last macroblock row of a frame may be partial.
+fn put_field_block(
+    block: &[i16; 64],
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    height: usize,
+) {
+    for row in 0..8 {
+        let line = y + 2 * row;
+        if line >= height {
+            break;
+        }
+        for col in 0..8 {
+            let value = block[row * 8 + col] as i32 + 128;
+            dst[line * stride + x + col] = value.clamp(0, 255) as u8;
+        }
+    }
 }
 
 pub(crate) fn put_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usize) {
+    let height = dst.len() / stride;
     for row in 0..8 {
+        if y + row >= height {
+            break;
+        }
         for col in 0..8 {
             let value = block[row * 8 + col] as i32 + 128;
             dst[(y + row) * stride + x + col] = value.clamp(0, 255) as u8;
@@ -1250,7 +1432,7 @@ fn loop_filter_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn loop_filter_frame(
+pub(crate) fn loop_filter_frame(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
@@ -1355,5 +1537,200 @@ fn loop_filter_frame(
         let dst = yy * cw;
         u[dst..dst + cw].copy_from_slice(&up[src..src + cw]);
         v[dst..dst + cw].copy_from_slice(&vp[src..src + cw]);
+    }
+}
+
+/// In-loop filter of a frame-interlaced (FCM 1) intra picture.
+///
+/// Each edge is filtered per field with a two-row step (`2 * linesize`), like
+/// the `ILACE_FRAME` path of the reference decoder. `fieldtx` holds one flag
+/// per macroblock of the (sub)picture, in raster order.
+pub(crate) fn loop_filter_frame_interlaced(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    height: usize,
+    pq: i32,
+    fieldtx: &[u8],
+) {
+    // The reference filters the frame in place inside a picture buffer that
+    // carries zeroed rows below the last one. The bottom edge of the last
+    // (possibly partial) macroblock row is still filtered, so keep the same
+    // padding here and copy back only the visible part.
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut py = vec![0u8; width * (height + 8)];
+    let mut pu = vec![0u8; cw * (ch + 16)];
+    let mut pv = vec![0u8; cw * (ch + 16)];
+    py[..width * height].copy_from_slice(&y[..width * height]);
+    pu[..cw * ch].copy_from_slice(&u[..cw * ch]);
+    pv[..cw * ch].copy_from_slice(&v[..cw * ch]);
+    loop_filter_frame_interlaced_inner(&mut py, &mut pu, &mut pv, width, height, pq, fieldtx);
+    y[..width * height].copy_from_slice(&py[..width * height]);
+    u[..cw * ch].copy_from_slice(&pu[..cw * ch]);
+    v[..cw * ch].copy_from_slice(&pv[..cw * ch]);
+}
+
+fn loop_filter_frame_interlaced_inner(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    height: usize,
+    pq: i32,
+    fieldtx: &[u8],
+) {
+    let mbw = width.div_ceil(16);
+    let mbh = height.div_ceil(16);
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut run = |mbx: usize, mby: usize, flags: u32, fieldtx: bool, vertical: bool| {
+        i_loop_filter(y, u, v, width, cw, mbx, mby, flags, fieldtx, vertical, pq);
+    };
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            let flag = |row: usize, col: usize| fieldtx[row * mbw + col] != 0;
+            if mby > 0 {
+                let flags = if mby == 1 { TOP_EDGE } else { 0 };
+                if mbx > 0 {
+                    run(mbx - 1, mby - 1, flags, flag(mby - 1, mbx - 1), true);
+                }
+                if mbx + 1 == mbw {
+                    run(mbx, mby - 1, flags, flag(mby - 1, mbx), true);
+                }
+            }
+            if mby + 1 == mbh {
+                let flags = if mbh == 1 {
+                    TOP_EDGE | BOTTOM_EDGE
+                } else {
+                    BOTTOM_EDGE
+                };
+                if mbx > 0 {
+                    run(mbx - 1, mby, flags, flag(mby, mbx - 1), true);
+                }
+                if mbx + 1 == mbw {
+                    run(mbx, mby, flags, flag(mby, mbx), true);
+                }
+            }
+            if mby >= 2 {
+                if mbx > 0 {
+                    let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                    run(mbx - 1, mby - 2, flags, false, false);
+                }
+                if mbx + 1 == mbw {
+                    let flags = if mbx == 0 {
+                        LEFT_EDGE | RIGHT_EDGE
+                    } else {
+                        RIGHT_EDGE
+                    };
+                    run(mbx, mby - 2, flags, false, false);
+                }
+            }
+            if mby + 1 == mbh {
+                if mby >= 1 {
+                    if mbx > 0 {
+                        let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                        run(mbx - 1, mby - 1, flags, false, false);
+                    }
+                    if mbx + 1 == mbw {
+                        let flags = if mbx == 0 {
+                            LEFT_EDGE | RIGHT_EDGE
+                        } else {
+                            RIGHT_EDGE
+                        };
+                        run(mbx, mby - 1, flags, false, false);
+                    }
+                }
+                if mbx > 0 {
+                    let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                    run(mbx - 1, mby, flags, false, false);
+                }
+                if mbx + 1 == mbw {
+                    let flags = if mbx == 0 {
+                        LEFT_EDGE | RIGHT_EDGE
+                    } else {
+                        RIGHT_EDGE
+                    };
+                    run(mbx, mby, flags, false, false);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn i_loop_filter(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    y_stride: usize,
+    uv_stride: usize,
+    mbx: usize,
+    mby: usize,
+    flags: u32,
+    fieldtx: bool,
+    vertical: bool,
+    pq: i32,
+) {
+    let luma = ((mby * 16) * y_stride + mbx * 16) as isize;
+    let chroma = ((mby * 8) * uv_stride + mbx * 8) as isize;
+    for i in 0..6usize {
+        if vertical {
+            if (i & 5) == 1 {
+                continue;
+            }
+            if (flags & TOP_EDGE) != 0 && (i & 2) == 0 {
+                continue;
+            }
+            if i > 3 {
+                let buf = if i == 4 { &mut *u } else { &mut *v };
+                let base = chroma;
+                loop_filter_edge(buf, base, 1, 2 * uv_stride as isize, 8, pq);
+                loop_filter_edge(
+                    buf,
+                    base + uv_stride as isize,
+                    1,
+                    2 * uv_stride as isize,
+                    8,
+                    pq,
+                );
+            } else if i < 2 || !fieldtx {
+                let base = luma + ((i >> 1) * 8 * y_stride) as isize;
+                loop_filter_edge(y, base, 1, 2 * y_stride as isize, 16, pq);
+                loop_filter_edge(
+                    y,
+                    base + y_stride as isize,
+                    1,
+                    2 * y_stride as isize,
+                    16,
+                    pq,
+                );
+            }
+        } else {
+            if (i & 2) != 0 {
+                continue;
+            }
+            if (flags & LEFT_EDGE) != 0 && (i & 5) != 1 {
+                continue;
+            }
+            if i > 3 {
+                let buf = if i == 4 { &mut *u } else { &mut *v };
+                let base = chroma;
+                loop_filter_edge(buf, base, 2 * uv_stride as isize, 1, 4, pq);
+                loop_filter_edge(
+                    buf,
+                    base + uv_stride as isize,
+                    2 * uv_stride as isize,
+                    1,
+                    4,
+                    pq,
+                );
+            } else {
+                let base = luma + ((i & 1) * 8) as isize;
+                loop_filter_edge(y, base, 2 * y_stride as isize, 1, 8, pq);
+                loop_filter_edge(y, base + y_stride as isize, 2 * y_stride as isize, 1, 8, pq);
+            }
+        }
     }
 }

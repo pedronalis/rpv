@@ -13,6 +13,7 @@ const MAX_CODE_LEN: u32 = 32;
 
 /// Decode one symbol from `table`.
 pub fn decode(br: &mut BitReader, table: &[(u32, u8)]) -> Result<usize> {
+    let start = br.bits_used();
     let mut code = 0u32;
     for length in 1..=MAX_CODE_LEN {
         code = (code << 1) | br.read(1)?;
@@ -21,6 +22,12 @@ pub fn decode(br: &mut BitReader, table: &[(u32, u8)]) -> Result<usize> {
                 return Ok(symbol);
             }
         }
+    }
+    if std::env::var("VC1_TRACE_VLC").is_ok() {
+        eprintln!(
+            "VLC FAIL start {start} code {code:x} len 32 table {}",
+            table.len()
+        );
     }
     Err(Error::Invalid("vc1: invalid VLC code".into()))
 }

@@ -294,7 +294,7 @@ A ponte Windows continua sendo stub aprovado: construtores retornam `Unsupported
 Todos os comandos de build/test usaram `CARGO_TARGET_DIR=target/fase3-build`, `quiet-run`, NI19 absoluto, afinidade0–3 e `-j4`. Compilação cruzada usa o target já instalado; não houve instalação nem push.
 
 
-## Theora/VP3, ProRes, DNxHD/DNxHR, MPEG-4 Part 2 e VC-1 progressivo
+## Histórico: Theora/VP3, ProRes, DNxHD/DNxHR, MPEG-4 Part 2 e VC-1 progressivo
 
 Importação fixada em `589d474788cdaa9135334bc5b51926dc5f1c4f45`, sem ligação no player. Inclui as entregas aprovadas até DNxHD; não inclui a continuação entrelaçada do VC-1. O VP8 já estava integrado separadamente. Fixtures normais geradas aqui, todas abaixo de 1 MiB por crate; identidade e restauração nos READMEs de `tests/data`. Os três MOV DNxHD grandes ficam só em `target/native-video-fixtures/dnxhd`, restauráveis do commit aprovado. Os blobs históricos do ancestral não são reescritos.
 
@@ -390,7 +390,7 @@ pânico antes nos planos e tiles, depois retornou erro, reteve exatamente o quad
 anterior e voltou a decodificar serial (`/tmp/quiet-run-0b30d9cj.log`). Fixture
 sintética pequena versionada, sem dados externos na suíte normal.
 
-## HEVC por software — aprovado5bc03bc, sem rota no player
+## Histórico: HEVC por software — aprovado5bc03bc, sem rota no player
 
 Importação somente do crate e dos campos adicionais de Slice necessários à CPU.
 As listas do parser compartilhado/native continuam em scan diagonal. O software
@@ -609,3 +609,67 @@ Claude-reviewed evidence, not a newly repeated claim. Final normal/check logs
 are in the current handoff. No GPU/window/physical-audio proof was run for this
 source; protected3.8 and native-audio candidates are unchanged, and neither
 pending timing phase is closed by these CPU results.
+
+
+## VC-1 interlaced and HEVC Main10/RExt — approved CPU imports, 2026-11-08
+
+Imported only `crates/rpv-vc1` from approved `771c63c..f2137843014116f12b7e6bdbcb5b2cb3b54457ee`
+and `crates/rpv-hevcsw` from `5bc03bc..cf436cb35d1a8943768437c6194e1b8526b31a25`.
+The earlier sections above are historical. No player video route was added;
+performance remains pending, and these tests do not prove real-time playback.
+
+Main's HEVC transactional send/drain, Arc output queue (64 frames/64 MiB),
+per-picture color/full-range, and owned scaling-list conversion are retained
+in both sequential and batched paths. Output now carries the actual 420/422/444
+8/10/12-bit format with corresponding crop units. Other depths, separate color
+planes and mismatched luma/chroma depths return Unsupported before reconstruction.
+Batches preflight retained u16 plane bytes against64 MiB before any worker is
+started, in addition to the existing output limits. Workers are capped at8;
+creating one may return Io rather than unwind. Scoped workers already started
+are collected before returning the error; the outer clone rolls back state.
+
+Red→green normal regressions exercise depth9/11/13–16, luma8/chroma9 and other
+mismatches, two real64x64 reconstructions exceeding a12288-byte test budget,
+and Linux seccomp EAGAIN on clone/clone3. The failed send preserves two queued
+frames, and EOF still emits the same two pending frames as the serial control.
+A normal whole-packet batch decodes all four generated frames at1/2/4/8 workers
+and checks independent literal FFmpeg hashes. Imported external thread tests
+and the benchmark used flush (discard) before receive; they now feed access
+units and drain. The external thread proof requires nonempty output.
+
+VC-1 validates full-frame plane geometry/capacity at every new P/B/field decode
+entry. Field output, references, current field, motion tables/grid and field
+parity/index are validated before sampling. The extraction helper is private.
+Tests reproduce out-of-bounds panics with truncated planes, reject separately
+truncated motion metadata, and accept frame-reference grids without a field's
+unused extra sentinel row. The first full sweep caught an overstrict sentinel
+requirement, then an oracle adapter that supplied an empty intra map for an I
+anchor. That producer now supplies all-intra metadata; no validation or oracle
+threshold was relaxed. Failed logs remain in `/tmp/quiet-run-mhjf2nnd.log`.
+
+Final VC-1 full oracle:8/8 files,227 frames,0 different; both filtered and
+unfiltered ilaced_twomv checks are13/13, field pictures30/30
+(`/tmp/quiet-run-czzjfd46.log`). HEVC initial full oracle:186 files equal,
+0 different,2 explicitly outside/188 pinned identities; all three external
+cross-thread vectors produced nonempty identical output. Final repetition after the
+last depth guard also passed186/0/2 in237.4s (`/tmp/quiet-run-a_6hjbq6.log`);
+normal/check logs are recorded in the handoff.
+
+Normal tests for both crates are autocontained (35 passed); new cases reuse
+the generated tiny HEVC fixture and synthetic VC-1 inputs. No large fixture
+was added. Local short fuzz: HEVC757 runs/5s across8/10/RExt seeds; VC-1
+1,540,631 mutations/5s, plus the separate3s smoke, no panic
+(`/tmp/quiet-run-85ao83wq.log`). This is not a new600s campaign, and the
+existing VC-1 fuzz does not exercise all interlaced reconstruction paths.
+
+Repeat full CPU oracles with the same bounded unit as in the HEVC section,
+changing its command to:
+
+```sh
+cargo test --release -j4 -p rpv-vc1 -p rpv-hevcsw --test conformance -- --ignored --nocapture
+```
+
+Workspace Clippy/all-targets/-Dwarnings, Windows check/all-targets and fmt
+are required before committing. Protected timing candidates remain frozen:
+none of these CPU results is attributed to their old binaries. No GPU, window,
+physical-audio proof, speed claim, installation or push is part of this import.

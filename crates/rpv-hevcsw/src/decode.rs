@@ -9,7 +9,6 @@ use rpv_core::{Error, Result};
 use rpv_hevc::Picture;
 use rpv_hevc::slice::{Slice, Weight};
 use rpv_hevc::syntax::{Pps, Sps};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Conformance-window crop in luma samples, applied to reference coordinates.
@@ -43,10 +42,13 @@ pub struct PictureRefs {
     pub lt: Vec<u8>,
 }
 
-pub fn build_references(picture: &Picture, store: &BTreeMap<u8, Stored>) -> PictureRefs {
+pub fn build_references<F>(picture: &Picture, find: F) -> PictureRefs
+where
+    F: Fn(u8) -> Option<Stored>,
+{
     let mut slots: [Option<RefPic>; 16] = std::array::from_fn(|_| None);
     for &(slot, info) in &picture.references {
-        let Some(stored) = store.get(&slot) else {
+        let Some(stored) = find(slot) else {
             continue;
         };
         slots[usize::from(slot)] = Some(RefPic {
@@ -146,13 +148,16 @@ pub(crate) struct Cell {
 pub struct Plane {
     pub w: usize,
     pub h: usize,
-    pub data: Vec<u8>,
+    pub data: Vec<u16>,
 }
 
 #[derive(Clone)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
+    pub bit_depth: u8,
+    /// HEVC chroma_format_idc: 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4.
+    pub chroma: u8,
     pub y: Plane,
     pub u: Plane,
     pub v: Plane,
@@ -176,24 +181,33 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn new(w: usize, h: usize) -> Self {
+    fn new(w: usize, h: usize, chroma: u8, bit_depth: u8) -> Self {
+        let (sx, sy) = match chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let cw = w.div_ceil(sx);
+        let ch = h.div_ceil(sy);
         Self {
             width: w,
             height: h,
+            bit_depth,
+            chroma,
             y: Plane {
                 w,
                 h,
                 data: vec![0; w * h],
             },
             u: Plane {
-                w: w / 2,
-                h: h / 2,
-                data: vec![0; (w / 2) * (h / 2)],
+                w: cw,
+                h: ch,
+                data: vec![0; cw * ch],
             },
             v: Plane {
-                w: w / 2,
-                h: h / 2,
-                data: vec![0; (w / 2) * (h / 2)],
+                w: cw,
+                h: ch,
+                data: vec![0; cw * ch],
             },
             mv: vec![MvField::intra(); w.div_ceil(4) * h.div_ceil(4)],
             mv_w: w.div_ceil(4),
@@ -202,15 +216,49 @@ impl Frame {
             ref_lists: [Vec::new(), Vec::new()],
         }
     }
+
+    pub(crate) fn max_sample(&self) -> i32 {
+        (1i32 << self.bit_depth) - 1
+    }
+
+    pub(crate) fn qp_offset(&self) -> i32 {
+        6 * (i32::from(self.bit_depth) - 8)
+    }
+
+    pub(crate) fn chroma_subsampling(&self) -> (usize, usize) {
+        match self.chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        }
+    }
+
+    pub(crate) fn plane(&self, comp: usize) -> &Plane {
+        match comp {
+            0 => &self.y,
+            1 => &self.u,
+            _ => &self.v,
+        }
+    }
 }
 
-fn chroma_qp(qp: i32, offset: i32) -> i32 {
+fn chroma_qp(qp: i32, offset: i32, bit_depth: u8, chroma: u8) -> i32 {
+    // The non-linear QP mapping table applies to 4:2:0 only. 4:2:2 and 4:4:4
+    // use the identity mapping (HM g_aucChromaScale[CHROMA_422/444]).
     const SCALE: [i32; 58] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         25, 26, 27, 28, 29, 29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37, 38, 39, 40, 41,
         42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
     ];
-    SCALE[(qp + offset).clamp(0, 57) as usize]
+    let qp_bd = 6 * (i32::from(bit_depth) - 8);
+    let v = (qp + offset).clamp(-qp_bd, 57);
+    if v < 0 {
+        v + qp_bd
+    } else if chroma == 1 {
+        SCALE[v as usize] + qp_bd
+    } else {
+        v + qp_bd
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,10 +268,14 @@ enum ScanType {
     Ver,
 }
 
-fn scan_type(mode: u8, n: usize, is_chroma: bool) -> ScanType {
-    // Directional scans are only allowed for TUs up to 8x8 luma (4x4 chroma).
-    let max = if is_chroma { 4 } else { 8 };
-    if n > max {
+fn scan_type(mode: u8, n: usize, is_chroma: bool, max_w: usize, max_h: usize) -> ScanType {
+    // Directional scans are allowed up to 8x8 luma and 8x8 divided by the
+    // chroma subsampling (MDCS_MAXIMUM_WIDTH/HEIGHT in HM).
+    if !is_chroma {
+        if n > 8 {
+            return ScanType::Diag;
+        }
+    } else if n > max_w || n > max_h {
         return ScanType::Diag;
     }
     let m = i32::from(mode);
@@ -446,6 +498,9 @@ pub struct PictureDecoder<'a> {
     qg_fresh: bool,
     /// Reference QP of the current quantization group, used by cu_qp_delta.
     qg_ref_qp: i32,
+    /// Luma residual of the current transform unit, reused by cross-component
+    /// prediction (4:4:4 only, spec 8.6.6).
+    luma_res: Vec<i32>,
     /// Rectangle of the coding unit being decoded, so a cu_qp_delta can set
     /// the QP of its whole CU (HM setQPSubParts(uiAbsPartIdxCU)).
     cur_cu_x: usize,
@@ -490,7 +545,7 @@ impl<'a> PictureDecoder<'a> {
     pub fn new(sps: &'a Sps, pps: &'a Pps) -> Result<Self> {
         let pic_w = sps.data.pic_width_in_luma_samples as usize;
         let pic_h = sps.data.pic_height_in_luma_samples as usize;
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "SPS maxhier_inter={} maxhier_intra={} mintr={} maxtr={} ctb={} mincb={} amp={} tmvp={} wpp={} tiles={}",
                 sps.data.max_transform_hierarchy_depth_inter,
@@ -509,8 +564,17 @@ impl<'a> PictureDecoder<'a> {
                 pps.data.flags.tiles_enabled_flag(),
             );
         }
-        if sps.chroma != 1 || sps.depth != 8 || sps.separate {
-            return Err(Error::Unsupported("HEVC 8-bit 4:2:0 only".into()));
+        if !matches!(sps.depth, 8 | 10 | 12)
+            || sps.data.bit_depth_chroma_minus8 != sps.data.bit_depth_luma_minus8
+        {
+            return Err(Error::Unsupported(
+                "HEVC sample depth has no output pixel format".into(),
+            ));
+        }
+        if sps.separate || !(1..=3).contains(&sps.chroma) {
+            return Err(Error::Unsupported(
+                "HEVC separate colour planes or unknown chroma format".into(),
+            ));
         }
         if pic_w == 0 || pic_h == 0 || pic_w.checked_mul(pic_h).is_none_or(|v| v > 16_777_216) {
             return Err(Error::Invalid(
@@ -569,7 +633,7 @@ impl<'a> PictureDecoder<'a> {
         } else {
             tiles.push((0, 0, ctu_w, ctu_h));
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "TILES {tiles:?} ctu={ctu} grid={ctu_w}x{ctu_h} maxdqp={} lftiles={}",
                 pps.data.diff_cu_qp_delta_depth,
@@ -585,7 +649,7 @@ impl<'a> PictureDecoder<'a> {
             }
         }
         Ok(Self {
-            frame: Frame::new(pic_w, pic_h),
+            frame: Frame::new(pic_w, pic_h, sps.chroma, sps.depth),
             sps,
             pps,
             cells: vec![Cell::default(); cell_w * pic_h.div_ceil(4)],
@@ -618,6 +682,7 @@ impl<'a> PictureDecoder<'a> {
             last_cu_qp: 26,
             qg_fresh: false,
             qg_ref_qp: 26,
+            luma_res: Vec::new(),
             cur_cu_x: 0,
             cur_cu_y: 0,
             cur_cu_size: 0,
@@ -718,8 +783,15 @@ impl<'a> PictureDecoder<'a> {
     }
 
     pub fn decode_slice(&mut self, slice: &Slice, data: &[u8]) -> Result<()> {
-        let qp = (26 + i32::from(self.pps.data.init_qp_minus26) + slice.qp_delta).clamp(0, 51);
+        let qp_bd = self.frame.qp_offset();
+        let qp = (26 + i32::from(self.pps.data.init_qp_minus26) + slice.qp_delta).clamp(-qp_bd, 51);
         self.slice_qp = qp;
+        if debug_flag!("RPV_HVCTRACE") {
+            eprintln!(
+                "SLICEQP poc={} qp={} delta={}",
+                self.current_poc, qp, slice.qp_delta
+            );
+        }
         self.cb_qp_offset =
             i32::from(self.pps.data.pps_cb_qp_offset) + i32::from(slice.cb_qp_offset);
         self.cr_qp_offset =
@@ -775,7 +847,7 @@ impl<'a> PictureDecoder<'a> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let offset = slice.header_bits / 8 + extra;
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "SLICE header_bits={} offset={} len={} addr={} type={} dep={} lf={} cbq={} crq={} maxmerge={} qpdelta={} cuqpoff={} qplist={}",
                 slice.header_bits,
@@ -889,7 +961,7 @@ impl<'a> PictureDecoder<'a> {
                             return Ok(());
                         }
                         if tile_end {
-                            if std::env::var_os("RPV_HVCTRACE").is_some() {
+                            if debug_flag!("RPV_HVCTRACE") {
                                 eprintln!("TILEEND ti={ti} addr={addr} trm={trm}");
                             }
                             if last_tile {
@@ -1034,7 +1106,7 @@ impl<'a> PictureDecoder<'a> {
             let y = (addr / self.ctu_w) * self.ctu;
             self.decode_cu(&mut cabac, &mut ctx, x, y, 0)?;
             let trm = cabac.terminate();
-            if std::env::var_os("RPV_HVCTRACE").is_some() {
+            if debug_flag!("RPV_HVCTRACE") {
                 eprintln!("CTBEND addr={} trm={} total={}", addr, trm, total);
             }
             if trm == 1 {
@@ -1071,7 +1143,7 @@ impl<'a> PictureDecoder<'a> {
         if above && !left_merge {
             up_merge = cabac.decode(&mut ctx.state[cabac::SAO_MERGE]) != 0;
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "SAO addr={} left={} up={} mergeL={} mergeU={}",
                 addr, left, above, left_merge, up_merge
@@ -1109,7 +1181,9 @@ impl<'a> PictureDecoder<'a> {
                 p.mode = 1;
             }
             if p.mode == 1 {
-                let max = (1i32 << (8 - 5)) - 1;
+                // 7.3.8.3: sao_offset_abs has Min(bitDepth, 10) - 5 bits.
+                let depth = u32::from(self.sps.depth).min(10);
+                let max = (1i32 << (depth - 5)) - 1;
                 for i in 0..4 {
                     let mut v = 0i32;
                     if max > 0 && cabac.bypass() == 1 {
@@ -1136,7 +1210,7 @@ impl<'a> PictureDecoder<'a> {
                     for _ in 0..2 {
                         ec = (ec << 1) | cabac.bypass() as u8;
                     }
-                    if std::env::var_os("RPV_HVCTRACE").is_some()
+                    if debug_flag!("RPV_HVCTRACE")
                         && std::env::var("RPV_SAODBG").ok().as_deref() == Some("1")
                     {
                         eprintln!("SAOEO addr={} comp={} class={}", addr, comp, ec);
@@ -1146,7 +1220,7 @@ impl<'a> PictureDecoder<'a> {
             }
             comps[comp] = p;
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "SAONEW addr={} y={}/{} {:?} eo{} | cb={}/{} {:?} | cr={}/{} {:?}",
                 addr,
@@ -1207,8 +1281,11 @@ impl<'a> PictureDecoder<'a> {
             pps_cb_offset: i32::from(self.pps.data.pps_cb_qp_offset),
             pps_cr_offset: i32::from(self.pps.data.pps_cr_qp_offset),
             pcm_disable,
+            chroma: self.frame.chroma,
+            sao_scale_luma: self.pps.data.log2_sao_offset_scale_luma,
+            sao_scale_chroma: self.pps.data.log2_sao_offset_scale_chroma,
         };
-        let no_filters = std::env::var_os("RPV_NOFILTERS").is_some();
+        let no_filters = debug_flag!("RPV_NOFILTERS");
         if !no_filters {
             if std::env::var_os("RPV_NODEBLOCK").is_none() {
                 crate::filter::deblock(&mut self.frame, &self.cells, &info);
@@ -1426,7 +1503,7 @@ impl<'a> PictureDecoder<'a> {
         self.cu_cr_adj = 0;
         self.cu_chroma_qp_adj_coded = self.slice_cu_chroma_qp
             && depth <= u32::from(self.pps.data.diff_cu_chroma_qp_offset_depth);
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "CUC x={} y={} d={} bn={} pos={}.{}",
                 x,
@@ -1437,7 +1514,7 @@ impl<'a> PictureDecoder<'a> {
                 cabac.bits_pending()
             );
         }
-        if std::env::var_os("RPV_CTXDUMP").is_some() && x == 784 && y == 48 {
+        if debug_flag!("RPV_CTXDUMP") && x == 784 && y == 48 {
             eprint!("CTX poc={} ", self.current_poc);
             for v in &ctx.state {
                 eprint!("{v:02x}");
@@ -1493,7 +1570,7 @@ impl<'a> PictureDecoder<'a> {
         } else {
             self.last_cu_qp
         };
-        if std::env::var_os("RPV_QPDEBUG").is_some() {
+        if debug_flag!("RPV_QPDEBUG") {
             eprintln!(
                 "QREF poc={} x={} y={} ux={} uy={} unit={} left={} above={} ref={}",
                 self.current_poc,
@@ -1547,7 +1624,7 @@ impl<'a> PictureDecoder<'a> {
         }
         self.cu_skip = skip;
         self.set_skip(x, y, size, skip);
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!("STEP x={} y={} after_skip={}", x, y, cabac.bin_count());
         }
         if skip {
@@ -1565,7 +1642,7 @@ impl<'a> PictureDecoder<'a> {
         } else {
             0
         };
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "STEP x={} y={} after_part={} part={}",
                 x,
@@ -1578,7 +1655,7 @@ impl<'a> PictureDecoder<'a> {
             let min_pcm =
                 1usize << (self.sps.data.log2_min_pcm_luma_coding_block_size_minus3 as u32 + 3);
             let max_pcm = min_pcm << self.sps.data.log2_diff_max_min_pcm_luma_coding_block_size;
-            if std::env::var_os("RPV_HVCTRACE").is_some() {
+            if debug_flag!("RPV_HVCTRACE") {
                 eprintln!(
                     "PCMTEST x={} y={} size={} min={} max={}",
                     x, y, size, min_pcm, max_pcm
@@ -1586,7 +1663,7 @@ impl<'a> PictureDecoder<'a> {
             }
             if size >= min_pcm && size <= max_pcm {
                 let pcm = cabac.terminate() == 1;
-                if std::env::var_os("RPV_HVCTRACE").is_some() {
+                if debug_flag!("RPV_HVCTRACE") {
                     eprintln!(
                         "PCMTERM x={} y={} size={} pcm={} bn={}",
                         x,
@@ -1630,12 +1707,24 @@ impl<'a> PictureDecoder<'a> {
             }
         }
         let luma_mode = dirs[0];
-        let mut chroma_mode = self.decode_chroma_dir(cabac, ctx, luma_mode)?;
-        if chroma_mode == 36 {
-            // DM_CHROMA_IDX resolves to the CU's first luma PU mode.
-            chroma_mode = luma_mode;
+        // 4:2:0 and 4:2:2 code one chroma mode per CU. In 4:4:4 an intra NxN
+        // CU codes one chroma mode per 4x4 PU, in PU order, using that PU's
+        // luma mode as the DM candidate (H.265 7.3.8.5, HM decodePredInfo).
+        let mut chroma_modes = [0u8; 4];
+        let mut chroma_dms = [false; 4];
+        (chroma_modes[0], chroma_dms[0]) = self.decode_chroma_dir(cabac, ctx, dirs[0])?;
+        if part_nxn && self.frame.chroma == 3 {
+            for p in 1..4 {
+                (chroma_modes[p], chroma_dms[p]) = self.decode_chroma_dir(cabac, ctx, dirs[p])?;
+            }
+        } else {
+            let m = chroma_modes[0];
+            chroma_modes.fill(m);
+            let d = chroma_dms[0];
+            chroma_dms.fill(d);
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        let chroma_mode = chroma_modes[0];
+        if debug_flag!("RPV_HVCTRACE") {
             eprint!(
                 "HMPU x={} y={} w={} nxn={} dirs=",
                 x, y, size, part_nxn as u8
@@ -1651,7 +1740,7 @@ impl<'a> PictureDecoder<'a> {
             );
         }
         if part_nxn {
-            return self.transform_nxn(cabac, ctx, x, y, size, &dirs, chroma_mode);
+            return self.transform_nxn(cabac, ctx, x, y, size, &dirs, &chroma_modes, &chroma_dms);
         }
         self.mark_pu(
             x,
@@ -1674,6 +1763,7 @@ impl<'a> PictureDecoder<'a> {
             false,
             luma_mode,
             chroma_mode,
+            chroma_dms[0],
             size,
             false,
             false,
@@ -1800,7 +1890,7 @@ impl<'a> PictureDecoder<'a> {
         } else {
             cabac.decode(&mut ctx.state[cabac::ROOT_CBF]) != 0
         };
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "STEP x={} y={} after_root={} root={}",
                 x,
@@ -1811,7 +1901,7 @@ impl<'a> PictureDecoder<'a> {
         }
         if root_cbf {
             self.transform_node(
-                cabac, ctx, x, y, size, 0, false, false, 0, 0, size, false, true,
+                cabac, ctx, x, y, size, 0, false, false, 0, 0, false, size, false, true,
             )?;
         }
         self.mark_decoded(x, y, size, size);
@@ -1833,7 +1923,7 @@ impl<'a> PictureDecoder<'a> {
     ) -> Result<()> {
         let merge = skip || cabac.decode(&mut ctx.state[cabac::MERGE_FLAG]) != 0;
         self.last_merge = merge;
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "PUS x={} y={} w={} h={} merge={} bins={}",
                 x,
@@ -1867,7 +1957,7 @@ impl<'a> PictureDecoder<'a> {
                 i += 1;
             }
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!("MERGEIDX idx={i}");
         }
         i
@@ -2199,7 +2289,7 @@ impl<'a> PictureDecoder<'a> {
             mv: [(0, 0); 2],
         };
         if inter != 1 {
-            if std::env::var_os("RPV_HVCTRACE").is_some() {
+            if debug_flag!("RPV_HVCTRACE") {
                 eprintln!(
                     "MVS x={} y={} inter={} bins={}",
                     x,
@@ -2210,7 +2300,7 @@ impl<'a> PictureDecoder<'a> {
             }
             let ref_idx = self.ref_idx_lx(cabac, ctx, self.num_ref_l0) as i8;
             let mvd = self.mvd_coding(cabac, ctx);
-            if std::env::var_os("RPV_HVCTRACE").is_some() {
+            if debug_flag!("RPV_HVCTRACE") {
                 eprintln!(
                     "MVD x={} y={} mvd={:?} bins={}",
                     x,
@@ -2226,7 +2316,7 @@ impl<'a> PictureDecoder<'a> {
             out.mv[0] = (base.0.wrapping_add(mvd.0), base.1.wrapping_add(mvd.1));
         }
         if inter != 0 {
-            if std::env::var_os("RPV_HVCTRACE").is_some() {
+            if debug_flag!("RPV_HVCTRACE") {
                 eprintln!("MVS1 x={} y={} bins={}", x, y, cabac.bin_count());
             }
             let ref_idx = self.ref_idx_lx(cabac, ctx, self.num_ref_l1) as i8;
@@ -2414,7 +2504,7 @@ impl<'a> PictureDecoder<'a> {
             cands.push(mv);
         }
         let base = cands.get(flag).copied().unwrap_or((0, 0));
-        if std::env::var_os("RPV_AMVPDBG").is_some() {
+        if debug_flag!("RPV_AMVPDBG") {
             eprintln!(
                 "AMVP poc={} col={:?} x={} y={} lx={} ref={} flag={} a0={:?} a1={:?} b0={:?} b1={:?} b2={:?} cands={:?} base={:?}",
                 self.current_poc,
@@ -2500,17 +2590,38 @@ impl<'a> PictureDecoder<'a> {
         y: usize,
         size: usize,
         dirs: &[u8; 4],
-        chroma_mode: u8,
+        chroma_modes: &[u8; 4],
+        chroma_dms: &[bool; 4],
     ) -> Result<()> {
-        // The CU's chroma cbf flags are coded once, before the luma tree.
+        // The CU's chroma CBF flags are coded once, at the CU root, before the
+        // luma tree. 4:2:2 also codes the second half of each chroma component
+        // when the root is 8x8 (H.265 7.3.8.8, FFmpeg hls_transform_tree).
         let mut cb = false;
         let mut cr = false;
+        let mut cb1 = false;
+        let mut cr1 = false;
         if size >= 8 {
             let c = cabac::CBF + 5;
+            let second = self.frame.chroma == 2 && size == 8;
             cb = cabac.decode(&mut ctx.state[c]) != 0;
+            if second {
+                cb1 = cabac.decode(&mut ctx.state[c]) != 0;
+            }
             cr = cabac.decode(&mut ctx.state[c]) != 0;
+            if second {
+                cr1 = cabac.decode(&mut ctx.state[c]) != 0;
+            }
         }
-        let chroma_cbf = cb || cr;
+        let chroma_any = cb || cr || cb1 || cr1;
+        // HM propagates the CBF of both 4:2:2 chroma sub-TUs to all four 4x4
+        // luma children (TComDataCU::bitwiseOrCbfPartRange), so a child whose
+        // luma has coefficients still codes the chroma QP adjustment when only
+        // the lower chroma half has residual.
+        let (child_cb, child_cr) = if self.frame.chroma == 2 {
+            (cb || cb1, cr || cr1)
+        } else {
+            (cb, cr)
+        };
         let half = size / 2;
         let offsets: [(usize, usize); 4] = [(0, 0), (half, 0), (0, half), (half, half)];
         for p in 0..4 {
@@ -2521,32 +2632,49 @@ impl<'a> PictureDecoder<'a> {
                 y + offsets[p].1,
                 half,
                 1,
-                cb,
-                cr,
+                child_cb,
+                child_cr,
                 dirs[p],
-                chroma_mode,
+                chroma_modes[p],
+                chroma_dms[p],
                 size,
                 true,
                 false,
             )?;
         }
-        // A 16x16 (or larger) NxN CU has one 8x8 child per PU, and each child
-        // codes its own chroma CBF/residual. An 8x8 NxN CU only has 4x4 luma
-        // children, so its single 4x4 chroma block belongs to the CU and is
-        // coded after the four luma TUs.
-        if size == 8 {
-            if chroma_cbf {
-                self.chroma_coeffs(cabac, ctx, x, y, size / 2, chroma_mode, cb, cr, false)?;
+        // In 4:2:0 and 4:2:2 the CU's single chroma block is coded after the
+        // four luma PUs. In 4:4:4 each 4x4 PU owns its own chroma block and
+        // the recursive transform node already reconstructed it.
+        if size == 8 && self.frame.chroma != 3 {
+            let (cw, ch) = self.chroma_dims(size);
+            if chroma_any {
+                self.chroma_coeffs(
+                    cabac,
+                    ctx,
+                    x,
+                    y,
+                    cw,
+                    ch,
+                    chroma_modes[0],
+                    cb,
+                    cr,
+                    cb1,
+                    cr1,
+                    false,
+                    false,
+                )?;
             } else {
                 self.reconstruct_chroma(
                     x,
                     y,
-                    size / 2,
-                    chroma_mode,
+                    cw,
+                    ch,
+                    chroma_modes[0],
                     &[],
                     &[],
                     false,
                     false,
+                    [0; 2],
                     [0; 2],
                 )?;
             }
@@ -2600,7 +2728,7 @@ impl<'a> PictureDecoder<'a> {
             };
             [left, above, third]
         };
-        if std::env::var_os("RPV_HVCTRACE").is_some() && x == 156 && y == 136 {
+        if debug_flag!("RPV_HVCTRACE") && x == 156 && y == 136 {
             eprintln!(
                 "MPMDBG x={} y={} left={} above={} preds={:?} prev={}",
                 x, y, left, above, preds, prev
@@ -2629,20 +2757,60 @@ impl<'a> PictureDecoder<'a> {
         Ok(mode)
     }
 
-    fn decode_chroma_dir(&mut self, cabac: &mut Cabac, ctx: &mut Contexts, luma: u8) -> Result<u8> {
-        if cabac.decode(&mut ctx.state[cabac::CHROMA_PRED]) == 0 {
-            // DM_CHROMA_IDX: derived from the luma mode of the CU's first PU.
-            return Ok(36);
-        }
-        let idx = cabac.bins(2) as usize;
-        let mut allowed = [0u8, 26, 10, 1, 34];
-        for a in allowed.iter_mut().take(4) {
-            if *a == luma {
-                *a = 34;
-                break;
+    fn decode_chroma_dir(
+        &mut self,
+        cabac: &mut Cabac,
+        ctx: &mut Contexts,
+        luma: u8,
+    ) -> Result<(u8, bool)> {
+        let dm = cabac.decode(&mut ctx.state[cabac::CHROMA_PRED]) == 0;
+        let mode = if dm {
+            // DM_CHROMA_IDX: derived from the luma mode of the PU.
+            luma
+        } else {
+            let idx = cabac.bins(2) as usize;
+            let mut allowed = [0u8, 26, 10, 1, 34];
+            for a in allowed.iter_mut().take(4) {
+                if *a == luma {
+                    *a = 34;
+                    break;
+                }
             }
+            allowed[idx]
+        };
+        Ok((self.chroma_mode_map(mode), dm))
+    }
+
+    /// Cross-component prediction (spec 8.6.6, 4:4:4 only): the flags are
+    /// read before each chroma component's residual and scale the luma
+    /// residual that is added when the chroma CBF is zero.
+    fn cross_component_scale(&mut self, cabac: &mut Cabac, ctx: &mut Contexts, idx: usize) -> i32 {
+        let base = cabac::CROSS_COMPONENT + 4 * idx;
+        let mut v = 0usize;
+        while v < 4 && cabac.decode(&mut ctx.state[base + v]) != 0 {
+            v += 1;
         }
-        Ok(allowed[idx])
+        if v == 0 {
+            return 0;
+        }
+        let neg = cabac.decode(&mut ctx.state[cabac::CROSS_COMPONENT + 8 + idx]) != 0;
+        let mag = 1i32 << (v - 1);
+        if neg { -mag } else { mag }
+    }
+
+    /// 4:2:2 chroma prediction uses the remapped angle table from the RExt
+    /// range extension (HM g_chroma422IntraAngleMappingTable). The coded mode
+    /// is stored remapped, so prediction and coefficient scans agree.
+    fn chroma_mode_map(&self, mode: u8) -> u8 {
+        const MAP: [u8; 35] = [
+            0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24,
+            25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+        ];
+        if self.frame.chroma == 2 {
+            MAP[mode as usize]
+        } else {
+            mode
+        }
     }
 
     fn tr_min_log2(&self, cu_size: usize, part_nxn: bool, inter: bool) -> u32 {
@@ -2668,6 +2836,14 @@ impl<'a> PictureDecoder<'a> {
         }
     }
 
+    fn chroma_dims(&self, size: usize) -> (usize, usize) {
+        match self.frame.chroma {
+            1 => (size / 2, size / 2),
+            2 => (size / 2, size),
+            _ => (size, size),
+        }
+    }
+
     fn transform_node(
         &mut self,
         cabac: &mut Cabac,
@@ -2680,20 +2856,23 @@ impl<'a> PictureDecoder<'a> {
         parent_cr: bool,
         luma_mode: u8,
         chroma_mode: u8,
+        chroma_dm: bool,
         cu_size: usize,
         part_nxn: bool,
         inter: bool,
     ) -> Result<()> {
         let min_tr = self.sps.data.log2_min_luma_transform_block_size_minus2 as u32 + 2;
         let max_tr = min_tr + self.sps.data.log2_diff_max_min_luma_transform_block_size as u32;
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
-                "TRN x={} y={} size={} trd={} bn={}",
+                "TRN x={} y={} size={} trd={} bn={} cu={} partnxn={}",
                 x,
                 y,
                 size,
                 tr_depth,
-                cabac.bin_count()
+                cabac.bin_count(),
+                cu_size,
+                part_nxn
             );
         }
         let cu_min = self.tr_min_log2(cu_size, part_nxn, inter);
@@ -2712,19 +2891,49 @@ impl<'a> PictureDecoder<'a> {
         };
         let mut cb = false;
         let mut cr = false;
-        if size >= 8 && (tr_depth == 0 || parent_cb || parent_cr) {
+        // 4:2:2 chroma is 4x8 for a luma 8x8 node: each component codes a
+        // second CBF flag for the lower half (H.265 7.3.8.8, FFmpeg
+        // hls_transform_tree). The second flag only exists at the node that
+        // owns the smallest chroma block.
+        let mut cb1 = false;
+        let mut cr1 = false;
+        // H.265 7.3.8.8: chroma CBF flags are coded when log2TrafoSize > 2,
+        // and also at every node in 4:4:4, where chroma follows the luma
+        // transform split down to 4x4 (FFmpeg hls_transform_tree).
+        let parse_chroma_cbf = size >= 8 || self.frame.chroma == 3;
+        if parse_chroma_cbf && (tr_depth == 0 || parent_cb || parent_cr) {
             let c = cabac::CBF + 5 + tr_depth as usize;
+            let second = self.frame.chroma == 2 && (!subdiv || size == 8);
             if tr_depth == 0 || parent_cb {
                 cb = cabac.decode(&mut ctx.state[c]) != 0;
+                if second {
+                    cb1 = cabac.decode(&mut ctx.state[c]) != 0;
+                }
             }
             if tr_depth == 0 || parent_cr {
                 cr = cabac.decode(&mut ctx.state[c]) != 0;
+                if second {
+                    cr1 = cabac.decode(&mut ctx.state[c]) != 0;
+                }
             }
         }
-        // A luma 8x8 transform node owns one 4x4 chroma block, whether or
-        // not the parent had chroma coefficients.
-        if subdiv && size == 8 {
+        let pass_cb = if parse_chroma_cbf { cb } else { parent_cb };
+        let pass_cr = if parse_chroma_cbf { cr } else { parent_cr };
+        let chroma_any = cb || cr || cb1 || cr1;
+        // In 4:2:0 and 4:2:2 a luma 8x8 transform node owns the smallest
+        // chroma block; in 4:4:4 chroma follows the luma split down to 4x4.
+        if subdiv && size == 8 && self.frame.chroma != 3 {
             let half = 4;
+            // HM propagates the chroma CBF of both 4:2:2 vertical sub-TUs to
+            // every 4x4 luma child (TComDataCU::bitwiseOrCbfPartRange), so a
+            // child with no luma coefficients still codes the chroma QP
+            // adjustment when either half has chroma residuals. Passing the
+            // first half only would skip that bin and desync the CABAC state.
+            let (pass_cb, pass_cr) = if self.frame.chroma == 2 {
+                (cb || cb1, cr || cr1)
+            } else {
+                (pass_cb, pass_cr)
+            };
             for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
                 self.transform_node(
                     cabac,
@@ -2733,19 +2942,47 @@ impl<'a> PictureDecoder<'a> {
                     y + dy,
                     half,
                     tr_depth + 1,
-                    cb,
-                    cr,
+                    pass_cb,
+                    pass_cr,
                     luma_mode,
                     chroma_mode,
+                    chroma_dm,
                     cu_size,
                     part_nxn,
                     inter,
                 )?;
             }
-            if cb || cr {
-                self.chroma_coeffs(cabac, ctx, x, y, 4, chroma_mode, cb, cr, inter)?;
+            let (cw, ch) = self.chroma_dims(size);
+            if chroma_any {
+                self.chroma_coeffs(
+                    cabac,
+                    ctx,
+                    x,
+                    y,
+                    cw,
+                    ch,
+                    chroma_mode,
+                    cb,
+                    cr,
+                    cb1,
+                    cr1,
+                    inter,
+                    false,
+                )?;
             } else if !inter {
-                self.reconstruct_chroma(x, y, 4, chroma_mode, &[], &[], false, false, [0; 2])?;
+                self.reconstruct_chroma(
+                    x,
+                    y,
+                    cw,
+                    ch,
+                    chroma_mode,
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    [0; 2],
+                    [0; 2],
+                )?;
             }
             return Ok(());
         }
@@ -2759,10 +2996,11 @@ impl<'a> PictureDecoder<'a> {
                     y + dy,
                     half,
                     tr_depth + 1,
-                    cb,
-                    cr,
+                    pass_cb,
+                    pass_cr,
                     luma_mode,
                     chroma_mode,
+                    chroma_dm,
                     cu_size,
                     part_nxn,
                     inter,
@@ -2777,15 +3015,29 @@ impl<'a> PictureDecoder<'a> {
         let cbf_ctx = cabac::CBF + if tr_depth == 0 { 1 } else { 0 };
         // At the root of an inter CU the luma CBF is inferred when both chroma
         // components are empty.
-        let luma_cbf = if inter && tr_depth == 0 && !cb && !cr {
+        let luma_cbf = if inter && tr_depth == 0 && !chroma_any {
             true
         } else {
             cabac.decode(&mut ctx.state[cbf_ctx]) != 0
         };
+        let cross = self.frame.chroma == 3
+            && self
+                .pps
+                .data
+                .flags
+                .cross_component_prediction_enabled_flag()
+                != 0
+            && luma_cbf
+            && (inter || chroma_dm);
         // A chroma CBF coded at the parent is inherited only when the parent
         // chroma transform could not split, i.e. for a 4x4 luma node.
-        let inherited = size == 4 && (parent_cb || parent_cr);
-        if luma_cbf || cb || cr || inherited {
+        // In 4:0:0/4:2:0/4:2:2 a 4x4 luma node inherits the parent chroma
+        // residual; in 4:4:4 every 4x4 node codes its own chroma CBF.
+        let inherited = size == 4 && self.frame.chroma != 3 && (parent_cb || parent_cr);
+        // In 4:2:2 a node can have residuals only in the second vertical
+        // chroma sub-TU (cb1/cr1); that still starts the QP delta and the
+        // chroma QP adjustment of the quantization group.
+        if luma_cbf || chroma_any || inherited {
             if self.dqp_pending {
                 self.cu_qp_delta(cabac, ctx)?;
                 self.dqp_pending = false;
@@ -2793,7 +3045,7 @@ impl<'a> PictureDecoder<'a> {
             // Rext cu_chroma_qp_offset_flag, coded after the QP delta and
             // before the coefficients of the first TU of the CU with chroma
             // coefficients (spec 7.3.8.8, HM xDecodeTransform).
-            if self.cu_chroma_qp_adj_coded && (cb || cr || inherited) && !self.tq_flag {
+            if self.cu_chroma_qp_adj_coded && (chroma_any || inherited) && !self.tq_flag {
                 if cabac.decode(&mut ctx.state[cabac::CHROMA_QP_FLAG]) != 0 {
                     let len = usize::from(self.pps.data.chroma_qp_offset_list_len_minus1) + 1;
                     let bits = if len <= 1 {
@@ -2813,8 +3065,19 @@ impl<'a> PictureDecoder<'a> {
             }
         }
         if luma_cbf {
+            let bn0 = cabac.bin_count();
             let (coeff, skip, rdpcm) =
                 self.parse_coeff(cabac, ctx, size, luma_mode, 0, x, y, inter)?;
+            if debug_flag!("RPV_HVCTRACE") {
+                eprintln!(
+                    "LUMAC x={} y={} w={} bn0={} bn1={}",
+                    x,
+                    y,
+                    size,
+                    bn0,
+                    cabac.bin_count()
+                );
+            }
             if inter {
                 self.add_luma_residual(x, y, size, &coeff, skip, !inter, rdpcm)?;
             } else {
@@ -2823,13 +3086,40 @@ impl<'a> PictureDecoder<'a> {
         } else if !inter {
             self.reconstruct_luma(x, y, size, &[], luma_mode, false, 0)?;
         }
-        if size < 8 {
+        if size < 8 && self.frame.chroma != 3 {
             return Ok(());
         }
-        if cb || cr {
-            self.chroma_coeffs(cabac, ctx, x, y, size / 2, chroma_mode, cb, cr, inter)?;
+        let (cw, ch) = self.chroma_dims(size);
+        if chroma_any || cross {
+            self.chroma_coeffs(
+                cabac,
+                ctx,
+                x,
+                y,
+                cw,
+                ch,
+                chroma_mode,
+                cb,
+                cr,
+                cb1,
+                cr1,
+                inter,
+                cross,
+            )?;
         } else if !inter {
-            self.reconstruct_chroma(x, y, size / 2, chroma_mode, &[], &[], false, false, [0; 2])?;
+            self.reconstruct_chroma(
+                x,
+                y,
+                cw,
+                ch,
+                chroma_mode,
+                &[],
+                &[],
+                false,
+                false,
+                [0; 2],
+                [0; 2],
+            )?;
         }
         Ok(())
     }
@@ -2840,35 +3130,146 @@ impl<'a> PictureDecoder<'a> {
         ctx: &mut Contexts,
         x: usize,
         y: usize,
-        csize: usize,
+        cw: usize,
+        ch: usize,
         mode: u8,
         cb: bool,
         cr: bool,
+        cb1: bool,
+        cr1: bool,
         inter: bool,
+        cross: bool,
     ) -> Result<()> {
+        let bn0 = cabac.bin_count();
+        let mut res_scale = [0i32; 2];
         let mut coeffs: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
         let mut skip = [false; 2];
         let mut rdpcm = [0u8; 2];
-        if cb {
-            let (c, s, r) = self.parse_coeff(cabac, ctx, csize, mode, 1, x, y, inter)?;
-            coeffs[0] = c;
-            skip[0] = s;
-            rdpcm[0] = r;
+        // 4:2:2 chroma is coded as two square sub-TUs stacked vertically, each
+        // with its own CBF, transform-skip flag and RDPCM mode.
+        let mut skip_h = [[false; 2]; 2];
+        let mut rdpcm_h = [[0u8; 2]; 2];
+        for comp in 0..2 {
+            let c0 = if comp == 0 { cb } else { cr };
+            let c1 = if comp == 0 { cb1 } else { cr1 };
+            if cross {
+                res_scale[comp] = self.cross_component_scale(cabac, ctx, comp);
+            }
+            if cw == ch {
+                if !c0 {
+                    continue;
+                }
+                let bn = cabac.bin_count();
+                let (c, s, r) = self.parse_coeff(cabac, ctx, cw, mode, comp + 1, x, y, inter)?;
+                if debug_flag!("RPV_HVCTRACE") {
+                    eprintln!(
+                        "CCOEF x={} y={} comp={} n={} bn0={} bn1={} vals={:?}",
+                        x,
+                        y,
+                        comp + 1,
+                        cw,
+                        bn,
+                        cabac.bin_count(),
+                        &c[..c.len().min(12)]
+                    );
+                }
+                coeffs[comp] = c;
+                skip[comp] = s;
+                rdpcm[comp] = r;
+            } else {
+                // 4:2:2 chroma: the block is cw wide and 2*cw tall, coded as
+                // two square sub-TUs, one per half, each with its own CBF flag.
+                let mut all = vec![0i32; cw * ch];
+                for half in 0..2 {
+                    if (half == 0 && !c0) || (half == 1 && !c1) {
+                        continue;
+                    }
+                    let (c, s, r) =
+                        self.parse_coeff(cabac, ctx, cw, mode, comp + 1, x, y + half * cw, inter)?;
+                    all[half * cw * cw..half * cw * cw + cw * cw].copy_from_slice(&c);
+                    skip_h[comp][half] = s;
+                    rdpcm_h[comp][half] = r;
+                }
+                coeffs[comp] = all;
+            }
         }
-        if cr {
-            let (c, s, r) = self.parse_coeff(cabac, ctx, csize, mode, 2, x, y, inter)?;
-            coeffs[1] = c;
-            skip[1] = s;
-            rdpcm[1] = r;
+        if debug_flag!("RPV_HVCTRACE") {
+            eprintln!(
+                "CHROMAC x={} y={} w={} h={} cb={} cr={} bn0={} bn1={}",
+                x,
+                y,
+                cw,
+                ch,
+                cb,
+                cr,
+                bn0,
+                cabac.bin_count()
+            );
         }
-        self.mark_cbf(x, y, csize * 2, csize * 2, true, cb || cr);
+        if cw != ch {
+            let (sx, sy) = self.frame.chroma_subsampling();
+            for half in 0..2 {
+                let off = half * cw * cw;
+                let end = off + cw * cw;
+                let u = if coeffs[0].is_empty() {
+                    &[][..]
+                } else {
+                    &coeffs[0][off..end]
+                };
+                let v = if coeffs[1].is_empty() {
+                    &[][..]
+                } else {
+                    &coeffs[1][off..end]
+                };
+                let on = if half == 0 { cb || cr } else { cb1 || cr1 };
+                self.mark_cbf(x, y + half * cw, cw * sx, cw * sy, true, on);
+                if inter {
+                    self.add_chroma_residual(
+                        x,
+                        y + half * cw,
+                        cw,
+                        cw,
+                        u,
+                        v,
+                        skip_h[0][half],
+                        skip_h[1][half],
+                        !inter,
+                        [rdpcm_h[0][half], rdpcm_h[1][half]],
+                        [0, 0],
+                    )?;
+                } else {
+                    self.reconstruct_chroma(
+                        x,
+                        y + half * cw,
+                        cw,
+                        cw,
+                        mode,
+                        u,
+                        v,
+                        skip_h[0][half],
+                        skip_h[1][half],
+                        [rdpcm_h[0][half], rdpcm_h[1][half]],
+                        [0, 0],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        self.mark_cbf(
+            x,
+            y,
+            cw * self.frame.chroma_subsampling().0,
+            ch * self.frame.chroma_subsampling().1,
+            true,
+            cb || cr || cb1 || cr1,
+        );
         if inter {
             self.add_chroma_residual(
-                x, y, csize, &coeffs[0], &coeffs[1], skip[0], skip[1], !inter, rdpcm,
+                x, y, cw, ch, &coeffs[0], &coeffs[1], skip[0], skip[1], !inter, rdpcm, res_scale,
             )
         } else {
             self.reconstruct_chroma(
-                x, y, csize, mode, &coeffs[0], &coeffs[1], skip[0], skip[1], rdpcm,
+                x, y, cw, ch, mode, &coeffs[0], &coeffs[1], skip[0], skip[1], rdpcm, res_scale,
             )
         }
     }
@@ -2885,7 +3286,13 @@ impl<'a> PictureDecoder<'a> {
         inter: bool,
     ) -> Result<(Vec<i32>, bool, u8)> {
         let is_chroma = comp != 0;
-        let ty = scan_type(mode, n, is_chroma);
+        let (md_w, md_h) = if is_chroma {
+            let (sx, sy) = self.frame.chroma_subsampling();
+            (8 / sx, 8 / sy)
+        } else {
+            (8, 8)
+        };
+        let ty = scan_type(mode, n, is_chroma, md_w, md_h);
         let scan = scan_grouped(n, n, ty);
         let scan_cg = scan_order(n / 4, n / 4, ty);
         let total = n * n;
@@ -2934,7 +3341,7 @@ impl<'a> PictureDecoder<'a> {
         let max_group = group_idx(n - 1);
         let lbase_x = cabac::LAST_X + if is_chroma { 15 } else { 0 };
         let lbase_y = cabac::LAST_Y + if is_chroma { 15 } else { 0 };
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "HMCOEF comp={} w={} h={} x={} y={} bn={} scan={}",
                 comp,
@@ -2984,7 +3391,7 @@ impl<'a> PictureDecoder<'a> {
         if ty == ScanType::Ver {
             std::mem::swap(&mut px, &mut py);
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "HMLAST comp={} last=({},{}) bn={}",
                 comp,
@@ -3141,7 +3548,11 @@ impl<'a> PictureDecoder<'a> {
                         abs[idx] =
                             (u64::from(level) + base_level as u64).min(i32::MAX as u64) as i32;
                         if abs[idx] > (3 << rice) {
-                            rice = (rice + 1).min(4);
+                            rice = if persistent_rice {
+                                rice + 1
+                            } else {
+                                (rice + 1).min(4)
+                            };
                         }
                         if rice_update {
                             let initial = ctx.rice[rice_set] / 4;
@@ -3174,7 +3585,7 @@ impl<'a> PictureDecoder<'a> {
                 }
             }
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprint!(
                 "HMCOEFF comp={} w={} h={} x={} y={} last=({},{}):",
                 comp, n, n, x, y, px, py
@@ -3195,39 +3606,42 @@ impl<'a> PictureDecoder<'a> {
         size: usize,
         depth: u32,
     ) -> Result<()> {
-        let bd = self.sps.data.pcm_sample_bit_depth_luma_minus1 as u32 + 1;
-        let bdc = self.sps.data.pcm_sample_bit_depth_chroma_minus1 as u32 + 1;
-        if bd > 8 || bdc > 8 {
-            return Err(Error::Unsupported("HEVC PCM above 8 bit".into()));
+        let luma_bd = self.sps.data.pcm_sample_bit_depth_luma_minus1 as u32 + 1;
+        let chroma_bd = self.sps.data.pcm_sample_bit_depth_chroma_minus1 as u32 + 1;
+        let bit_depth = u32::from(self.sps.depth);
+        if luma_bd > bit_depth || chroma_bd > bit_depth {
+            return Err(Error::Invalid("HEVC PCM bit depth exceeds the SPS".into()));
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "PCM x={} y={} size={} bd={} bdc={} pos={} bits={} bin={}",
                 x,
                 y,
                 size,
-                bd,
-                bdc,
+                luma_bd,
+                chroma_bd,
                 cabac.byte_pos(),
                 cabac.bits_pending(),
                 cabac.bin_count()
             );
         }
         cabac.align_pcm();
-        let mut luma = vec![0u8; size * size];
+        let mut luma = vec![0u16; size * size];
         for v in &mut luma {
-            *v = (cabac.read_pcm(bd) << (8 - bd)) as u8;
+            *v = (cabac.read_pcm(luma_bd) << (bit_depth - luma_bd)) as u16;
         }
-        let cs = size / 2;
-        let mut cbc = vec![0u8; cs * cs];
-        let mut crc = vec![0u8; cs * cs];
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let cw = size.div_ceil(sx);
+        let ch = size.div_ceil(sy);
+        let mut cbc = vec![0u16; cw * ch];
+        let mut crc = vec![0u16; cw * ch];
         for v in &mut cbc {
-            *v = (cabac.read_pcm(bdc) << (8 - bdc)) as u8;
+            *v = (cabac.read_pcm(chroma_bd) << (bit_depth - chroma_bd)) as u16;
         }
         for v in &mut crc {
-            *v = (cabac.read_pcm(bdc) << (8 - bdc)) as u8;
+            *v = (cabac.read_pcm(chroma_bd) << (bit_depth - chroma_bd)) as u16;
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "PCMVAL x={} y={} first={:?} pos_after={}",
                 x,
@@ -3242,10 +3656,12 @@ impl<'a> PictureDecoder<'a> {
                 self.frame.y.data[(y + yy) * self.pic_w + x + xx] = luma[yy * size + xx];
             }
         }
-        for yy in 0..cs {
-            for xx in 0..cs {
-                self.frame.u.data[(y / 2 + yy) * (self.pic_w / 2) + x / 2 + xx] = cbc[yy * cs + xx];
-                self.frame.v.data[(y / 2 + yy) * (self.pic_w / 2) + x / 2 + xx] = crc[yy * cs + xx];
+        let (cx, cy) = (x / sx, y / sy);
+        let pw = self.frame.u.w;
+        for yy in 0..ch {
+            for xx in 0..cw {
+                self.frame.u.data[(cy + yy) * pw + cx + xx] = cbc[yy * cw + xx];
+                self.frame.v.data[(cy + yy) * pw + cx + xx] = crc[yy * cw + xx];
             }
         }
         // PCM blocks keep the default DC direction for later intra predictions.
@@ -3261,25 +3677,22 @@ impl<'a> PictureDecoder<'a> {
     }
 
     fn references(&self, x: usize, y: usize, w: usize, h: usize, plane: usize) -> Refs {
-        let scale = if plane == 0 { 1 } else { 2 };
-        let (pw, ph) = if plane == 0 {
-            (self.pic_w, self.pic_h)
+        let (sx, sy) = if plane == 0 {
+            (1, 1)
         } else {
-            (self.pic_w / 2, self.pic_h / 2)
+            self.frame.chroma_subsampling()
         };
-        let data = match plane {
-            0 => &self.frame.y.data,
-            1 => &self.frame.u.data,
-            _ => &self.frame.v.data,
-        };
-        let lx = x * scale;
-        let ly = y * scale;
+        let p = self.frame.plane(plane);
+        let (pw, ph) = (p.w, p.h);
+        let data = &p.data;
+        let lx = x * sx;
+        let ly = y * sy;
         let tile = self.tile_at(lx, ly);
-        let avail = |sx: isize, sy: isize| -> bool {
-            if sx < 0 || sy < 0 || sx as usize >= pw || sy as usize >= ph {
+        let avail = |sx0: isize, sy0: isize| -> bool {
+            if sx0 < 0 || sy0 < 0 || sx0 as usize >= pw || sy0 as usize >= ph {
                 return false;
             }
-            let (px, py) = (sx as usize * scale, sy as usize * scale);
+            let (px, py) = (sx0 as usize * sx, sy0 as usize * sy);
             if self.tile_at(px, py) != tile || !self.decoded_at(px, py) {
                 return false;
             }
@@ -3293,31 +3706,35 @@ impl<'a> PictureDecoder<'a> {
             // independent slice start (spec 8.4.4.2.2).
             self.same_slice_at(px, py)
         };
-        let mut top = vec![0u8; 2 * w];
-        let mut left = vec![0u8; 2 * h];
+        let mut top = vec![0i32; 2 * w];
+        let mut left = vec![0i32; 2 * h];
         let mut top_ok = vec![false; 2 * w];
         let mut left_ok = vec![false; 2 * h];
         for i in 0..2 * w {
-            let sx = x as isize + i as isize;
-            let sy = y as isize - 1;
-            top_ok[i] = avail(sx, sy);
+            let cx = x as isize + i as isize;
+            let cy = y as isize - 1;
+            top_ok[i] = avail(cx, cy);
             if top_ok[i] {
-                top[i] = data[sy as usize * pw + sx as usize];
+                top[i] = i32::from(data[cy as usize * pw + cx as usize]);
             }
         }
         for i in 0..2 * h {
-            let sx = x as isize - 1;
-            let sy = y as isize + i as isize;
-            left_ok[i] = avail(sx, sy);
+            let cx = x as isize - 1;
+            let cy = y as isize + i as isize;
+            left_ok[i] = avail(cx, cy);
             if left_ok[i] {
-                left[i] = data[sy as usize * pw + sx as usize];
+                left[i] = i32::from(data[cy as usize * pw + cx as usize]);
             }
         }
         let tl_ok = avail(x as isize - 1, y as isize - 1);
-        let tl = if tl_ok { data[(y - 1) * pw + x - 1] } else { 0 };
+        let tl = if tl_ok {
+            i32::from(data[(y - 1) * pw + x - 1])
+        } else {
+            0
+        };
         let any = tl_ok || top_ok.iter().any(|&v| v) || left_ok.iter().any(|&v| v);
         if !any {
-            let dc = 128u8;
+            let dc = 1i32 << (self.frame.bit_depth - 1);
             return Refs {
                 above: vec![dc; 2 * w + 1],
                 left: vec![dc; 2 * h + 1],
@@ -3338,7 +3755,8 @@ impl<'a> PictureDecoder<'a> {
         seq.extend_from_slice(&top);
         okv.extend_from_slice(&top_ok);
         let first = okv.iter().position(|&b| b).unwrap_or(seq.len());
-        let mut last = if first < seq.len() { seq[first] } else { 128 };
+        let dc = 1i32 << (self.frame.bit_depth - 1);
+        let mut last = if first < seq.len() { seq[first] } else { dc };
         for i in 0..seq.len() {
             if i < first {
                 seq[i] = last;
@@ -3348,7 +3766,7 @@ impl<'a> PictureDecoder<'a> {
                 seq[i] = last;
             }
         }
-        let mut left_sub = vec![0u8; 2 * h];
+        let mut left_sub = vec![0i32; 2 * h];
         for i in 0..2 * h {
             left_sub[2 * h - 1 - i] = seq[i];
         }
@@ -3395,7 +3813,7 @@ impl<'a> PictureDecoder<'a> {
         if mv.pred == 0 {
             return Ok(());
         }
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "PU poc={} x={} y={} w={} h={} pred={} r={:?} mv={:?} merge={}",
                 self.current_poc, x, y, w, h, mv.pred, mv.ref_idx, mv.mv, self.last_merge
@@ -3456,30 +3874,33 @@ impl<'a> PictureDecoder<'a> {
         mv: &MvField,
         list: usize,
     ) -> Result<()> {
+        let bd = self.frame.bit_depth;
         let (weight, offset, denom) = self.luma_weight(list, mv.ref_idx[list]);
-        let pred: Vec<u8> = luma_pred_q(r, mv.mv[list], x, y, w, h)
+        let pred: Vec<u16> = luma_pred_q(r, mv.mv[list], x, y, w, h, bd)
             .into_iter()
-            .map(|q| uni_sample(q, weight, offset, denom, self.weighted))
+            .map(|q| uni_sample(q, weight, offset, denom, self.weighted, bd))
             .collect();
         for yy in 0..h {
             self.frame.y.data[(y + yy) * self.pic_w + x..(y + yy) * self.pic_w + x + w]
                 .copy_from_slice(&pred[yy * w..yy * w + w]);
         }
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let (cw, ch) = (w / sx, h / sy);
         for comp in 0..2 {
             let (weight, offset, denom) = self.chroma_weight(list, comp, mv.ref_idx[list]);
-            let pred: Vec<u8> = chroma_pred_q(r, mv.mv[list], x / 2, y / 2, w / 2, h / 2, comp)
-                .into_iter()
-                .map(|q| uni_sample(q, weight, offset, denom, self.weighted))
-                .collect();
+            let pred: Vec<u16> =
+                chroma_pred_q(r, mv.mv[list], x / sx, y / sy, cw, ch, comp, (sx, sy), bd)
+                    .into_iter()
+                    .map(|q| uni_sample(q, weight, offset, denom, self.weighted, bd))
+                    .collect();
             let plane = if comp == 0 {
                 &mut self.frame.u
             } else {
                 &mut self.frame.v
             };
-            for yy in 0..h / 2 {
-                let row = (y / 2 + yy) * plane.w + x / 2;
-                plane.data[row..row + w / 2]
-                    .copy_from_slice(&pred[yy * (w / 2)..(yy + 1) * (w / 2)]);
+            for yy in 0..ch {
+                let row = (y / sy + yy) * plane.w + x / sx;
+                plane.data[row..row + cw].copy_from_slice(&pred[yy * cw..(yy + 1) * cw]);
             }
         }
         Ok(())
@@ -3498,38 +3919,40 @@ impl<'a> PictureDecoder<'a> {
         mb: &MvField,
         lb: usize,
     ) -> Result<()> {
+        let bd = self.frame.bit_depth;
         let (w0, o0, d0) = self.luma_weight(la, ma.ref_idx[la]);
         let (w1, o1, d1) = self.luma_weight(lb, mb.ref_idx[lb]);
-        let q0 = luma_pred_q(a, ma.mv[la], x, y, w, h);
-        let q1 = luma_pred_q(b, mb.mv[lb], x, y, w, h);
-        let pred: Vec<u8> = q0
+        let q0 = luma_pred_q(a, ma.mv[la], x, y, w, h, bd);
+        let q1 = luma_pred_q(b, mb.mv[lb], x, y, w, h, bd);
+        let pred: Vec<u16> = q0
             .iter()
             .zip(&q1)
-            .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted))
+            .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted, bd))
             .collect();
         for yy in 0..h {
             self.frame.y.data[(y + yy) * self.pic_w + x..(y + yy) * self.pic_w + x + w]
                 .copy_from_slice(&pred[yy * w..yy * w + w]);
         }
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let (cw, ch) = (w / sx, h / sy);
         for comp in 0..2 {
             let (w0, o0, d0) = self.chroma_weight(la, comp, ma.ref_idx[la]);
             let (w1, o1, d1) = self.chroma_weight(lb, comp, mb.ref_idx[lb]);
-            let q0 = chroma_pred_q(a, ma.mv[la], x / 2, y / 2, w / 2, h / 2, comp);
-            let q1 = chroma_pred_q(b, mb.mv[lb], x / 2, y / 2, w / 2, h / 2, comp);
-            let pred: Vec<u8> = q0
+            let q0 = chroma_pred_q(a, ma.mv[la], x / sx, y / sy, cw, ch, comp, (sx, sy), bd);
+            let q1 = chroma_pred_q(b, mb.mv[lb], x / sx, y / sy, cw, ch, comp, (sx, sy), bd);
+            let pred: Vec<u16> = q0
                 .iter()
                 .zip(&q1)
-                .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted))
+                .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted, bd))
                 .collect();
             let plane = if comp == 0 {
                 &mut self.frame.u
             } else {
                 &mut self.frame.v
             };
-            for yy in 0..h / 2 {
-                let row = (y / 2 + yy) * plane.w + x / 2;
-                plane.data[row..row + w / 2]
-                    .copy_from_slice(&pred[yy * (w / 2)..(yy + 1) * (w / 2)]);
+            for yy in 0..ch {
+                let row = (y / sy + yy) * plane.w + x / sx;
+                plane.data[row..row + cw].copy_from_slice(&pred[yy * cw..(yy + 1) * cw]);
             }
         }
         Ok(())
@@ -3580,8 +4003,9 @@ impl<'a> PictureDecoder<'a> {
         if delta > 0 && cabac.bypass() == 1 {
             signed = -delta;
         }
-        let qp = ((self.qg_ref_qp + signed + 52) % 52).rem_euclid(52);
-        if std::env::var_os("RPV_HVCTRACE").is_some() {
+        let bd = self.frame.qp_offset();
+        let qp = (self.qg_ref_qp + signed + 52 + 2 * bd) % (52 + bd) - bd;
+        if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "DQP poc={} x={} y={} d={} ref={} delta={} qp={} bn={}",
                 self.current_poc,
@@ -3627,6 +4051,18 @@ impl<'a> PictureDecoder<'a> {
         }
         let sl = self.pps.scaling.as_ref().unwrap_or(&self.sps.scaling);
         let inter = !intra;
+        // Only luma 32x32 lists are signalled (matrixId 0 and 3). Chroma
+        // derives the 32x32 list from the 16x16 list of the same component,
+        // including its DC coefficient (HM keeps the 32x32 chroma entries
+        // copied from sizeId 2).
+        let id = 3 * usize::from(inter) + comp;
+        if n == 32 && comp != 0 {
+            return Some((
+                sl.ScalingList16x16[id],
+                i32::from(sl.ScalingListDCCoef16x16[id]),
+            ));
+        }
+        // 16x16 and 8x8/4x4 lists are per component.
         let id = if n == 32 {
             usize::from(inter)
         } else {
@@ -3671,17 +4107,24 @@ impl<'a> PictureDecoder<'a> {
             } else {
                 self.scaling_matrix(size, 0, intra)
             };
-            let dq = transform::dequant_scaled(coeff, size, self.slice_qp, scaling);
-            transform::skip_scale(&dq, size)
+            let dq = transform::dequant_scaled(
+                coeff,
+                size,
+                self.slice_qp + self.frame.qp_offset(),
+                scaling,
+                self.frame.bit_depth,
+            );
+            transform::skip_scale(&dq, size, self.frame.bit_depth)
         } else {
             let dq = transform::dequant_scaled(
                 coeff,
                 size,
-                self.slice_qp,
+                self.slice_qp + self.frame.qp_offset(),
                 self.scaling_matrix(size, 0, intra),
+                self.frame.bit_depth,
             );
             // Inter luma residuals always use the DCT; DST is intra-only.
-            transform::inverse(&dq, size, false)
+            transform::inverse(&dq, size, false, self.frame.bit_depth)
         };
         let mut res = res;
         rotate_skip_residual(
@@ -3692,11 +4135,23 @@ impl<'a> PictureDecoder<'a> {
             self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0,
         );
         rdpcm_residual(&mut res, size, rdpcm);
+        self.luma_res = res.clone();
+        if debug_flag!("RPV_RESIDTRACE") && self.current_poc == 0 {
+            eprintln!(
+                "RPVITOUT x={} y={} w={} h={} res={:?}",
+                x,
+                y,
+                size,
+                size,
+                &res[..4.min(res.len())]
+            );
+        }
+        let max = self.frame.max_sample();
         for yy in 0..size {
             for xx in 0..size {
                 let at = (y + yy) * self.pic_w + x + xx;
                 let v = i32::from(self.frame.y.data[at]) + res[yy * size + xx];
-                self.frame.y.data[at] = v.clamp(0, 255) as u8;
+                self.frame.y.data[at] = v.clamp(0, max) as u16;
             }
         }
         Ok(())
@@ -3706,37 +4161,53 @@ impl<'a> PictureDecoder<'a> {
         &mut self,
         x: usize,
         y: usize,
-        size: usize,
+        cw: usize,
+        ch: usize,
         u: &[i32],
         v: &[i32],
         skip_u: bool,
         skip_v: bool,
         intra: bool,
         rdpcm: [u8; 2],
+        cross: [i32; 2],
     ) -> Result<()> {
-        let cx = x / 2;
-        let cy = y / 2;
-        let qp_u = chroma_qp(self.slice_qp, self.cb_qp_offset + self.cu_cb_adj);
-        let qp_v = chroma_qp(self.slice_qp, self.cr_qp_offset + self.cu_cr_adj);
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let cx = x / sx;
+        let cy = y / sy;
+        let qp_u = chroma_qp(
+            self.slice_qp,
+            self.cb_qp_offset + self.cu_cb_adj,
+            self.frame.bit_depth,
+            self.frame.chroma,
+        );
+        let qp_v = chroma_qp(
+            self.slice_qp,
+            self.cr_qp_offset + self.cu_cr_adj,
+            self.frame.bit_depth,
+            self.frame.chroma,
+        );
+        let bd = self.frame.bit_depth;
         let ru = if u.is_empty() {
             Vec::new()
         } else if let Some(res) = self.bypass_residual(u) {
             res
         } else {
-            let dq = transform::dequant_scaled(
+            let dq = transform::dequant_rect(
                 u,
-                size,
+                cw,
+                ch,
                 qp_u,
-                if skip_u && size > 4 {
+                if skip_u && cw.max(ch) > 4 {
                     None
                 } else {
-                    self.scaling_matrix(size, 1, intra)
+                    self.scaling_matrix(cw.max(ch), 1, intra)
                 },
+                bd,
             );
             if skip_u {
-                transform::skip_scale(&dq, size)
+                transform::skip_scale(&dq, cw.max(ch), bd)
             } else {
-                transform::inverse(&dq, size, false)
+                transform::inverse_rect(&dq, cw, ch, bd)
             }
         };
         let rv = if v.is_empty() {
@@ -3744,44 +4215,68 @@ impl<'a> PictureDecoder<'a> {
         } else if let Some(res) = self.bypass_residual(v) {
             res
         } else {
-            let dq = transform::dequant_scaled(
+            let dq = transform::dequant_rect(
                 v,
-                size,
+                cw,
+                ch,
                 qp_v,
-                if skip_v && size > 4 {
+                if skip_v && cw.max(ch) > 4 {
                     None
                 } else {
-                    self.scaling_matrix(size, 2, intra)
+                    self.scaling_matrix(cw.max(ch), 2, intra)
                 },
+                bd,
             );
             if skip_v {
-                transform::skip_scale(&dq, size)
+                transform::skip_scale(&dq, cw.max(ch), bd)
             } else {
-                transform::inverse(&dq, size, false)
+                transform::inverse_rect(&dq, cw, ch, bd)
             }
         };
         let mut ru = ru;
         let mut rv = rv;
         let rotate = self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0;
-        rotate_skip_residual(&mut ru, size, skip_u || self.tq_flag, intra, rotate);
-        rotate_skip_residual(&mut rv, size, skip_v || self.tq_flag, intra, rotate);
-        if !ru.is_empty() {
-            rdpcm_residual(&mut ru, size, rdpcm[0]);
+        if cw == ch {
+            rotate_skip_residual(&mut ru, cw, skip_u || self.tq_flag, intra, rotate);
+            rotate_skip_residual(&mut rv, cw, skip_v || self.tq_flag, intra, rotate);
+            if !ru.is_empty() {
+                rdpcm_residual(&mut ru, cw, rdpcm[0]);
+            }
+            if !rv.is_empty() {
+                rdpcm_residual(&mut rv, cw, rdpcm[1]);
+            }
         }
-        if !rv.is_empty() {
-            rdpcm_residual(&mut rv, size, rdpcm[1]);
+        if cw == ch && self.luma_res.len() == cw * ch {
+            if cross[0] != 0 && ru.is_empty() {
+                ru = vec![0i32; cw * ch];
+            }
+            if cross[1] != 0 && rv.is_empty() {
+                rv = vec![0i32; cw * ch];
+            }
+            for i in 0..cw * ch {
+                // FFmpeg keeps the luma residual in an int16_t buffer before
+                // scaling it for cross-component prediction (8.6.6).
+                let ly = self.luma_res[i].clamp(-32768, 32767);
+                if cross[0] != 0 {
+                    ru[i] += (cross[0] * ly) >> 3;
+                }
+                if cross[1] != 0 {
+                    rv[i] += (cross[1] * ly) >> 3;
+                }
+            }
         }
-        let pw = self.pic_w / 2;
-        for yy in 0..size {
-            for xx in 0..size {
+        let pw = self.frame.u.w;
+        let max = self.frame.max_sample();
+        for yy in 0..ch {
+            for xx in 0..cw {
                 let at = (cy + yy) * pw + cx + xx;
                 if !ru.is_empty() {
-                    let n = i32::from(self.frame.u.data[at]) + ru[yy * size + xx];
-                    self.frame.u.data[at] = n.clamp(0, 255) as u8;
+                    let n = i32::from(self.frame.u.data[at]) + ru[yy * cw + xx];
+                    self.frame.u.data[at] = n.clamp(0, max) as u16;
                 }
                 if !rv.is_empty() {
-                    let n = i32::from(self.frame.v.data[at]) + rv[yy * size + xx];
-                    self.frame.v.data[at] = n.clamp(0, 255) as u8;
+                    let n = i32::from(self.frame.v.data[at]) + rv[yy * cw + xx];
+                    self.frame.v.data[at] = n.clamp(0, max) as u16;
                 }
             }
         }
@@ -3808,7 +4303,7 @@ impl<'a> PictureDecoder<'a> {
             self.sps.data.flags.intra_smoothing_disabled_flag() != 0,
         );
         let strong = self.sps.data.flags.strong_intra_smoothing_enabled_flag() != 0;
-        if std::env::var_os("RPV_HMPRED").is_some() && x == 72 && y == 8 {
+        if debug_flag!("RPV_HMPRED") && x == 72 && y == 8 {
             eprint!("HMRAW top:");
             for v in &refs.above {
                 eprint!(" {}", v);
@@ -3820,12 +4315,20 @@ impl<'a> PictureDecoder<'a> {
             eprintln!();
         }
         let refs = if filtered {
-            intra::filter_refs(&refs, size, size, true, strong)
+            intra::filter_refs(&refs, size, size, true, strong, self.frame.bit_depth)
         } else {
             refs
         };
-        let pred = intra::predict(&refs, size, size, mode, true, strong);
-        if std::env::var_os("RPV_HMPRED").is_some() {
+        let pred = intra::predict(
+            &refs,
+            size,
+            size,
+            mode,
+            true,
+            strong,
+            self.frame.max_sample(),
+        );
+        if debug_flag!("RPV_HMPRED") {
             eprint!("HMPRED comp=0 x={} y={} w={} mode={}:", x, y, size, mode);
             for v in &pred {
                 eprint!(" {}", v);
@@ -3850,11 +4353,17 @@ impl<'a> PictureDecoder<'a> {
             } else {
                 self.scaling_matrix(size, 0, true)
             };
-            let dq = transform::dequant_scaled(coeff, size, self.slice_qp, scaling);
+            let dq = transform::dequant_scaled(
+                coeff,
+                size,
+                self.slice_qp + self.frame.qp_offset(),
+                scaling,
+                self.frame.bit_depth,
+            );
             if skip {
-                transform::skip_scale(&dq, size)
+                transform::skip_scale(&dq, size, self.frame.bit_depth)
             } else {
-                transform::inverse(&dq, size, size == 4)
+                transform::inverse(&dq, size, size == 4, self.frame.bit_depth)
             }
         };
         let mut res = res;
@@ -3866,10 +4375,22 @@ impl<'a> PictureDecoder<'a> {
             self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0,
         );
         rdpcm_residual(&mut res, size, rdpcm);
+        self.luma_res = res.clone();
+        if debug_flag!("RPV_RESIDTRACE") && self.current_poc == 0 {
+            eprintln!(
+                "RPVITOUT x={} y={} w={} h={} res={:?}",
+                x,
+                y,
+                size,
+                size,
+                &res[..4.min(res.len())]
+            );
+        }
+        let max = self.frame.max_sample();
         for yy in 0..size {
             for xx in 0..size {
-                let v = i32::from(pred[yy * size + xx]) + res[yy * size + xx];
-                self.frame.y.data[(y + yy) * self.pic_w + x + xx] = v.clamp(0, 255) as u8;
+                let v = pred[yy * size + xx] + res[yy * size + xx];
+                self.frame.y.data[(y + yy) * self.pic_w + x + xx] = v.clamp(0, max) as u16;
             }
         }
         self.mark_decoded(x, y, size, size);
@@ -3880,82 +4401,161 @@ impl<'a> PictureDecoder<'a> {
         &mut self,
         x: usize,
         y: usize,
-        size: usize,
+        cw: usize,
+        ch: usize,
         mode: u8,
         u: &[i32],
         v: &[i32],
         skip_u: bool,
         skip_v: bool,
         rdpcm: [u8; 2],
+        cross: [i32; 2],
     ) -> Result<()> {
-        let cx = x / 2;
-        let cy = y / 2;
-        let refs_u = self.references(cx, cy, size, size, 1);
-        let refs_v = self.references(cx, cy, size, size, 2);
-        let pred_u = intra::predict(&refs_u, size, size, mode, false, false);
-        let pred_v = intra::predict(&refs_v, size, size, mode, false, false);
-        let qp_u = chroma_qp(self.slice_qp, self.cb_qp_offset + self.cu_cb_adj);
-        let qp_v = chroma_qp(self.slice_qp, self.cr_qp_offset + self.cu_cr_adj);
+        // A 4:2:2 chroma block is taller than it is wide: reconstruction is
+        // performed on two square sub-TUs, the lower one predicting from the
+        // already reconstructed upper half (HM xIntraRecBlk vertical split).
+        if cw != ch {
+            let n = cw;
+            for half in 0..2 {
+                let off = half * n * n;
+                let end = off + n * n;
+                let su = if u.is_empty() { &[][..] } else { &u[off..end] };
+                let sv = if v.is_empty() { &[][..] } else { &v[off..end] };
+                self.reconstruct_chroma(
+                    x,
+                    y + half * n,
+                    n,
+                    n,
+                    mode,
+                    su,
+                    sv,
+                    skip_u,
+                    skip_v,
+                    rdpcm,
+                    [0, 0],
+                )?;
+            }
+            return Ok(());
+        }
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let cx = x / sx;
+        let cy = y / sy;
+        let refs_u = self.references(cx, cy, cw, ch, 1);
+        let refs_v = self.references(cx, cy, cw, ch, 2);
+        let max = self.frame.max_sample();
+        let bd = self.frame.bit_depth;
+        // 4:4:4 chroma reference samples are filtered like luma
+        // (HM filterIntraReferenceSamples: isLuma || chFmt == CHROMA_444).
+        // 4:2:0/4:2:2 chroma never filters.
+        let chroma_filter = self.frame.chroma == 3
+            && intra::wants_filter(
+                mode,
+                cw,
+                ch,
+                true,
+                self.sps.data.flags.intra_smoothing_disabled_flag() != 0,
+            );
+        let (refs_u, refs_v) = if chroma_filter {
+            (
+                intra::filter_refs(&refs_u, cw, ch, true, false, bd),
+                intra::filter_refs(&refs_v, cw, ch, true, false, bd),
+            )
+        } else {
+            (refs_u, refs_v)
+        };
+        let pred_u = intra::predict(&refs_u, cw, ch, mode, false, false, max);
+        let pred_v = intra::predict(&refs_v, cw, ch, mode, false, false, max);
+        let qp_u = chroma_qp(
+            self.slice_qp,
+            self.cb_qp_offset + self.cu_cb_adj,
+            self.frame.bit_depth,
+            self.frame.chroma,
+        );
+        let qp_v = chroma_qp(
+            self.slice_qp,
+            self.cr_qp_offset + self.cu_cr_adj,
+            self.frame.bit_depth,
+            self.frame.chroma,
+        );
         let ru = if u.is_empty() {
-            vec![0i32; size * size]
+            vec![0i32; cw * ch]
         } else if let Some(res) = self.bypass_residual(u) {
             res
         } else {
-            let dq = transform::dequant_scaled(
+            let dq = transform::dequant_rect(
                 u,
-                size,
+                cw,
+                ch,
                 qp_u,
-                if skip_u && size > 4 {
+                if skip_u && cw.max(ch) > 4 {
                     None
                 } else {
-                    self.scaling_matrix(size, 1, true)
+                    self.scaling_matrix(cw.max(ch), 1, true)
                 },
+                bd,
             );
             if skip_u {
-                transform::skip_scale(&dq, size)
+                transform::skip_scale(&dq, cw.max(ch), bd)
             } else {
-                transform::inverse(&dq, size, false)
+                transform::inverse_rect(&dq, cw, ch, bd)
             }
         };
         let rv = if v.is_empty() {
-            vec![0i32; size * size]
+            vec![0i32; cw * ch]
         } else if let Some(res) = self.bypass_residual(v) {
             res
         } else {
-            let dq = transform::dequant_scaled(
+            let dq = transform::dequant_rect(
                 v,
-                size,
+                cw,
+                ch,
                 qp_v,
-                if skip_v && size > 4 {
+                if skip_v && cw.max(ch) > 4 {
                     None
                 } else {
-                    self.scaling_matrix(size, 2, true)
+                    self.scaling_matrix(cw.max(ch), 2, true)
                 },
+                bd,
             );
             if skip_v {
-                transform::skip_scale(&dq, size)
+                transform::skip_scale(&dq, cw.max(ch), bd)
             } else {
-                transform::inverse(&dq, size, false)
+                transform::inverse_rect(&dq, cw, ch, bd)
             }
         };
         let mut ru = ru;
         let mut rv = rv;
         let rotate = self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0;
-        rotate_skip_residual(&mut ru, size, skip_u || self.tq_flag, true, rotate);
-        rotate_skip_residual(&mut rv, size, skip_v || self.tq_flag, true, rotate);
-        if !ru.is_empty() {
-            rdpcm_residual(&mut ru, size, rdpcm[0]);
+        if cw == ch {
+            rotate_skip_residual(&mut ru, cw, skip_u || self.tq_flag, true, rotate);
+            rotate_skip_residual(&mut rv, cw, skip_v || self.tq_flag, true, rotate);
         }
-        if !rv.is_empty() {
-            rdpcm_residual(&mut rv, size, rdpcm[1]);
+        if cw == ch && !ru.is_empty() {
+            rdpcm_residual(&mut ru, cw, rdpcm[0]);
         }
-        let pw = self.pic_w / 2;
-        for yy in 0..size {
-            for xx in 0..size {
-                let pu = i32::from(pred_u[yy * size + xx]) + ru[yy * size + xx];
-                let pv = i32::from(pred_v[yy * size + xx]) + rv[yy * size + xx];
-                self.frame.u.data[(cy + yy) * pw + cx + xx] = pu.clamp(0, 255) as u8;
-                self.frame.v.data[(cy + yy) * pw + cx + xx] = pv.clamp(0, 255) as u8;
+        if cw == ch && !rv.is_empty() {
+            rdpcm_residual(&mut rv, cw, rdpcm[1]);
+        }
+        if cw == ch && self.luma_res.len() == cw * ch {
+            for i in 0..cw * ch {
+                // FFmpeg keeps the luma residual in an int16_t buffer before
+                // scaling it for cross-component prediction (8.6.6).
+                let ly = self.luma_res[i].clamp(-32768, 32767);
+                if cross[0] != 0 {
+                    ru[i] += (cross[0] * ly) >> 3;
+                }
+                if cross[1] != 0 {
+                    rv[i] += (cross[1] * ly) >> 3;
+                }
+            }
+        }
+        let pw = self.frame.u.w;
+        for yy in 0..ch {
+            for xx in 0..cw {
+                let pu = pred_u[yy * cw + xx] + ru[yy * cw + xx];
+                let pv = pred_v[yy * cw + xx] + rv[yy * cw + xx];
+                self.frame.u.data[(cy + yy) * pw + cx + xx] = pu.clamp(0, max) as u16;
+                self.frame.v.data[(cy + yy) * pw + cx + xx] = pv.clamp(0, max) as u16;
             }
         }
         Ok(())
@@ -4017,68 +4617,128 @@ const EPEL: [[i32; 4]; 8] = [
     [-2, 10, 58, -2],
 ];
 
-/// Interpolated luma samples at 1/64-sample precision (the HEVC internal
-/// representation used by bi-prediction before the final averaging shift).
-fn luma_pred_q(r: &RefPic, mv: (i16, i16), x: usize, y: usize, w: usize, h: usize) -> Vec<i32> {
+/// Interpolated luma samples in HEVC's 14-bit intermediate scale
+/// (`14 - BitDepth` fractional bits), matching the FFmpeg qpel pipeline:
+/// the horizontal pass drops `BitDepth - 8` bits and the vertical pass six.
+fn luma_pred_q(
+    r: &RefPic,
+    mv: (i16, i16),
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    bd: u8,
+) -> Vec<i32> {
     let plane = &r.frame.y;
     // Motion compensation addresses the coded picture; the conformance
     // window only crops the output frame.
     let cw = plane.w as isize;
     let ch = plane.h as isize;
-    let get = |sx: isize, sy: isize| -> i32 {
-        let cx = sx.clamp(0, cw - 1);
-        let cy = sy.clamp(0, ch - 1);
-        plane.data[cy as usize * plane.w + cx as usize] as i32
-    };
     let mx = (mv.0 & 3) as usize;
     let my = (mv.1 & 3) as usize;
     let bx = x as isize + (mv.0 >> 2) as isize;
     let by = y as isize + (mv.1 >> 2) as isize;
+    // The tap window stays inside the plane for the vast majority of blocks,
+    // so the clamping is hoisted out of the per-sample loop.
+    let inside = bx - 3 >= 0 && by - 3 >= 0 && bx + w as isize + 3 < cw && by + h as isize + 3 < ch;
+    let get = |sx: isize, sy: isize| -> i32 {
+        if inside {
+            i32::from(plane.data[sy as usize * plane.w + sx as usize])
+        } else {
+            let cx = sx.clamp(0, cw - 1);
+            let cy = sy.clamp(0, ch - 1);
+            i32::from(plane.data[cy as usize * plane.w + cx as usize])
+        }
+    };
+    let drop = i32::from(bd) - 8;
     let mut out = vec![0i32; w * h];
+    if mx == 0 && my == 0 {
+        for j in 0..h {
+            for i in 0..w {
+                out[j * w + i] = get(bx + i as isize, by + j as isize) << (14 - i32::from(bd));
+            }
+        }
+        return out;
+    }
+    if my == 0 {
+        let f = &QPEL[mx];
+        for j in 0..h {
+            for i in 0..w {
+                let cx = bx + i as isize;
+                let cy = by + j as isize;
+                let mut sum = 0i32;
+                for k in 0..8 {
+                    sum += f[k] * get(cx - 3 + k as isize, cy);
+                }
+                out[j * w + i] = sum >> drop;
+            }
+        }
+        return out;
+    }
+    if mx == 0 {
+        let f = &QPEL[my];
+        for j in 0..h {
+            for i in 0..w {
+                let cx = bx + i as isize;
+                let cy = by + j as isize;
+                let mut sum = 0i32;
+                for k in 0..8 {
+                    sum += f[k] * get(cx, cy - 3 + k as isize);
+                }
+                out[j * w + i] = sum >> drop;
+            }
+        }
+        return out;
+    }
+    // Two-dimensional fractional motion is separable: filter every needed
+    // source row horizontally once, then reuse those values vertically. This
+    // is the same intermediate 14-bit scale, with the same rounding.
+    let fh = &QPEL[mx];
+    let fv = &QPEL[my];
+    let rows = h + 7;
+    let mut tmp = vec![0i32; rows * w];
+    for (row, tmp_row) in tmp.chunks_exact_mut(w).enumerate() {
+        let sy = by - 3 + row as isize;
+        for (i, t) in tmp_row.iter_mut().enumerate() {
+            let cx = bx + i as isize;
+            let mut sum = 0i32;
+            for q in 0..8 {
+                sum += fh[q] * get(cx - 3 + q as isize, sy);
+            }
+            *t = sum >> drop;
+        }
+    }
     for j in 0..h {
         for i in 0..w {
-            let cx = bx + i as isize;
-            let cy = by + j as isize;
-            let q = if mx == 0 && my == 0 {
-                get(cx, cy) << 6
-            } else if my == 0 {
-                let f = &QPEL[mx];
-                (0..8).map(|k| f[k] * get(cx - 3 + k as isize, cy)).sum()
-            } else if mx == 0 {
-                let f = &QPEL[my];
-                (0..8).map(|k| f[k] * get(cx, cy - 3 + k as isize)).sum()
-            } else {
-                let fh = &QPEL[mx];
-                let fv = &QPEL[my];
-                let mut tmp = [0i32; 8];
-                for (k, t) in tmp.iter_mut().enumerate() {
-                    let yy = cy - 3 + k as isize;
-                    *t = (0..8).map(|q| fh[q] * get(cx - 3 + q as isize, yy)).sum();
-                }
-                // The horizontal pass keeps full precision; the vertical pass
-                // lands on the 1/64 sample grid used by bi-prediction.
-                ((0..8).map(|k| fv[k] * tmp[k]).sum::<i32>()) >> 6
-            };
-            out[j * w + i] = q;
+            let mut sum = 0i32;
+            for k in 0..8 {
+                sum += fv[k] * tmp[(j + k) * w + i];
+            }
+            out[j * w + i] = sum >> 6;
         }
     }
     out
 }
 
-/// Converts a 1/64-precision prediction into the final 8-bit sample. Weighted
-/// uni-prediction applies the weight before the final rounding shift, as the
-/// HM `weightUnidir` does; rounding to 8 bits first loses up to one level.
-fn uni_sample(q: i32, weight: i32, offset: i32, denom: u32, weighted: bool) -> u8 {
+/// Converts a 14-bit-scale prediction into the final sample. Weighted
+/// uni-prediction applies the weight before the final rounding shift, as HM
+/// `weightUnidir` does.
+fn uni_sample(q: i32, weight: i32, offset: i32, denom: u32, weighted: bool, bit_depth: u8) -> u16 {
+    let max = (1i32 << bit_depth) - 1;
+    let bd = i32::from(bit_depth);
     if !weighted {
-        return ((q + 32) >> 6).clamp(0, 255) as u8;
+        let shift = 14 - bd;
+        let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
+        return ((q + add) >> shift).clamp(0, max) as u16;
     }
-    let shift = denom + 6;
+    let shift = denom as i32 + 14 - bd;
+    let add = if shift > 0 { 1i64 << (shift - 1) } else { 0 };
     let v =
-        ((i64::from(q) * i64::from(weight) + (1i64 << (shift - 1))) >> shift) + i64::from(offset);
-    v.clamp(0, 255) as u8
+        ((i64::from(q) * i64::from(weight) + add) >> shift) + i64::from(offset << (bit_depth - 8));
+    v.clamp(0, i64::from(max)) as u16
 }
 
-/// Interpolated chroma samples at 1/64-sample precision.
+/// Interpolated chroma samples in the same 14-bit intermediate scale.
 fn chroma_pred_q(
     r: &RefPic,
     mv: (i16, i16),
@@ -4087,50 +4747,102 @@ fn chroma_pred_q(
     w: usize,
     h: usize,
     comp: usize,
+    sub: (usize, usize),
+    bd: u8,
 ) -> Vec<i32> {
     let plane = if comp == 0 { &r.frame.u } else { &r.frame.v };
     let cw = plane.w as isize;
     let ch = plane.h as isize;
+    let fx = if sub.0 == 2 { 3 } else { 2 };
+    let fy = if sub.1 == 2 { 3 } else { 2 };
+    let mx = (mv.0 & ((1 << fx) - 1)) as usize;
+    let my = (mv.1 & ((1 << fy) - 1)) as usize;
+    // The 4-tap chroma filter bank is indexed in eighth-sample units. When
+    // chroma is not subsampled on an axis (4:4:4 both, 4:2:2 vertical) the
+    // quarter-sample fraction selects the even phases (HM filterHor/filterVer:
+    // `frac << (1 - csx)`).
+    let (px, py) = (mx << (3 - fx), my << (3 - fy));
+    let bx = cx0 as isize + (mv.0 >> fx) as isize;
+    let by = cy0 as isize + (mv.1 >> fy) as isize;
+    let inside = bx > 0 && by > 0 && bx + w as isize + 2 < cw && by + h as isize + 2 < ch;
     let get = |sx: isize, sy: isize| -> i32 {
-        let x = sx.clamp(0, cw - 1);
-        let y = sy.clamp(0, ch - 1);
-        plane.data[y as usize * plane.w + x as usize] as i32
+        if inside {
+            i32::from(plane.data[sy as usize * plane.w + sx as usize])
+        } else {
+            let x = sx.clamp(0, cw - 1);
+            let y = sy.clamp(0, ch - 1);
+            i32::from(plane.data[y as usize * plane.w + x as usize])
+        }
     };
-    let mx = (mv.0 & 7) as usize;
-    let my = (mv.1 & 7) as usize;
-    let bx = cx0 as isize + (mv.0 >> 3) as isize;
-    let by = cy0 as isize + (mv.1 >> 3) as isize;
+    let drop = i32::from(bd) - 8;
     let mut out = vec![0i32; w * h];
+    if mx == 0 && my == 0 {
+        for j in 0..h {
+            for i in 0..w {
+                out[j * w + i] = get(bx + i as isize, by + j as isize) << (14 - i32::from(bd));
+            }
+        }
+        return out;
+    }
+    if my == 0 {
+        let f = &EPEL[px];
+        for j in 0..h {
+            for i in 0..w {
+                let x = bx + i as isize;
+                let y = by + j as isize;
+                let mut sum = 0i32;
+                for k in 0..4 {
+                    sum += f[k] * get(x - 1 + k as isize, y);
+                }
+                out[j * w + i] = sum >> drop;
+            }
+        }
+        return out;
+    }
+    if mx == 0 {
+        let f = &EPEL[py];
+        for j in 0..h {
+            for i in 0..w {
+                let x = bx + i as isize;
+                let y = by + j as isize;
+                let mut sum = 0i32;
+                for k in 0..4 {
+                    sum += f[k] * get(x, y - 1 + k as isize);
+                }
+                out[j * w + i] = sum >> drop;
+            }
+        }
+        return out;
+    }
+    let fh = &EPEL[px];
+    let fv = &EPEL[py];
+    let rows = h + 3;
+    let mut tmp = vec![0i32; rows * w];
+    for (row, tmp_row) in tmp.chunks_exact_mut(w).enumerate() {
+        let sy = by - 1 + row as isize;
+        for (i, t) in tmp_row.iter_mut().enumerate() {
+            let x = bx + i as isize;
+            let mut sum = 0i32;
+            for q in 0..4 {
+                sum += fh[q] * get(x - 1 + q as isize, sy);
+            }
+            *t = sum >> drop;
+        }
+    }
     for j in 0..h {
         for i in 0..w {
-            let x = bx + i as isize;
-            let y = by + j as isize;
-            let q = if mx == 0 && my == 0 {
-                get(x, y) << 6
-            } else if my == 0 {
-                let f = &EPEL[mx];
-                (0..4).map(|k| f[k] * get(x - 1 + k as isize, y)).sum()
-            } else if mx == 0 {
-                let f = &EPEL[my];
-                (0..4).map(|k| f[k] * get(x, y - 1 + k as isize)).sum()
-            } else {
-                let fh = &EPEL[mx];
-                let fv = &EPEL[my];
-                let mut tmp = [0i32; 4];
-                for (k, t) in tmp.iter_mut().enumerate() {
-                    let yy = y - 1 + k as isize;
-                    *t = (0..4).map(|q| fh[q] * get(x - 1 + q as isize, yy)).sum();
-                }
-                ((0..4).map(|k| fv[k] * tmp[k]).sum::<i32>()) >> 6
-            };
-            out[j * w + i] = q;
+            let mut sum = 0i32;
+            for k in 0..4 {
+                sum += fv[k] * tmp[(j + k) * w + i];
+            }
+            out[j * w + i] = sum >> 6;
         }
     }
     out
 }
 
-/// Combines two 1/64-precision predictions. The HEVC internal average keeps
-/// the sub-sample bits until the final shift, which the old 8-bit average lost.
+/// Combines two 14-bit-scale predictions. Weighted bi-prediction follows
+/// HM/FFmpeg `put_hevc_qpel_bi_w_*`.
 fn bi_sample(
     q0: i32,
     q1: i32,
@@ -4140,15 +4852,22 @@ fn bi_sample(
     o1: i32,
     denom: u32,
     weighted: bool,
-) -> u8 {
+    bit_depth: u8,
+) -> u16 {
+    let max = (1i32 << bit_depth) - 1;
+    let bd = i32::from(bit_depth);
+    let shift = 15 - bd;
     if !weighted {
-        return ((q0 + q1 + 64) >> 7).clamp(0, 255) as u8;
+        let add = 1 << (shift - 1);
+        return ((q0 + q1 + add) >> shift).clamp(0, max) as u16;
     }
-    let shift = denom + 7;
+    let log2_wd = denom as i32 + shift - 1;
+    let ox0 = o0 << (bit_depth - 8);
+    let ox1 = o1 << (bit_depth - 8);
     let num = i64::from(q0) * i64::from(w0)
         + i64::from(q1) * i64::from(w1)
-        + (i64::from(o0) + i64::from(o1) + 1) * (1i64 << (denom + 6));
-    (num >> shift).clamp(0, 255) as u8
+        + (i64::from(ox0) + i64::from(ox1) + 1) * (1i64 << log2_wd);
+    (num >> (log2_wd + 1)).clamp(0, i64::from(max)) as u16
 }
 
 fn scale_mv(mv: (i16, i16), td: i32, tb: i32) -> (i16, i16) {

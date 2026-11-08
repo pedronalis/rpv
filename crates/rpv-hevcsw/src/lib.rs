@@ -1,5 +1,16 @@
 #![forbid(unsafe_code)]
-//! Software HEVC decoder for 8-bit 4:2:0 streams.
+//! Software HEVC decoder for Main, Main 10 and RExt streams.
+
+/// Reads a debug environment variable once per process. The tracing checks
+/// sit inside per-coding-unit hot paths, and a live `std::env` lookup takes
+/// the process-wide environment lock on every call.
+macro_rules! debug_flag {
+    ($name:literal) => {{
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+
 mod cabac;
 mod decode;
 mod filter;
@@ -8,9 +19,17 @@ mod transform;
 pub use decode::{Frame, Plane};
 
 use rpv_core::{Codec, ColorInfo, Error, Packet, PixelFormat, Result, StreamInfo, VideoDecoder};
+use rpv_hevc::syntax::{Pps, Sps};
 use rpv_hevc::{Event, Params, Parser, Picture};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::mpsc;
+
+/// How many pictures are decoded together before their events are applied to
+/// the DPB. Pictures are independent once their references are reconstructed,
+/// so a batch exposes frame-level parallelism while keeping the number of
+/// decoded frames that wait for their `Output`/`Free` events bounded.
+const PICTURE_BATCH: usize = 32;
 
 #[derive(Clone)]
 pub struct Decoder {
@@ -19,11 +38,27 @@ pub struct Decoder {
     store: BTreeMap<u8, decode::Stored>,
     ready: VecDeque<Arc<rpv_core::VideoFrame>>,
     colors: BTreeMap<u8, ColorInfo>,
-    previous: Option<rpv_hevc::slice::Slice>,
+    threads: usize,
 }
 
 impl Decoder {
     pub fn new(info: &StreamInfo) -> Result<Self> {
+        let threads = std::env::var("RPV_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            })
+            .min(8);
+        Self::with_threads(info, threads)
+    }
+
+    /// Decode pictures with at most `threads` worker threads. Every picture is
+    /// reconstructed independently from already decoded references, so the
+    /// output is bit-identical for any thread count.
+    pub fn with_threads(info: &StreamInfo, threads: usize) -> Result<Self> {
         if info.codec != Codec::Hevc {
             return Err(Error::Unsupported("rpv-hevcsw needs HEVC".into()));
         }
@@ -33,7 +68,7 @@ impl Decoder {
             store: BTreeMap::new(),
             ready: VecDeque::new(),
             colors: BTreeMap::new(),
-            previous: None,
+            threads: threads.clamp(1, 8),
         })
     }
 
@@ -61,41 +96,162 @@ impl Decoder {
     }
 
     fn handle(&mut self, events: Vec<Event>) -> Result<()> {
+        let mut batch = Vec::new();
+        let mut pictures = 0usize;
+        for event in events {
+            if matches!(event, Event::Decode(_)) {
+                pictures += 1;
+            }
+            batch.push(event);
+            if pictures == PICTURE_BATCH {
+                self.handle_batch(std::mem::take(&mut batch))?;
+                pictures = 0;
+            }
+        }
+        if !batch.is_empty() {
+            self.handle_batch(batch)?;
+        }
+        Ok(())
+    }
+
+    fn handle_batch(&mut self, events: Vec<Event>) -> Result<()> {
+        if self.threads == 1 {
+            return self.handle_sequential(events);
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut meta: Vec<JobMeta> = Vec::new();
+        let mut actions: Vec<Action> = Vec::new();
+        let mut slot_job: BTreeMap<u8, usize> = BTreeMap::new();
         for event in events {
             match event {
-                Event::Params(mut p) => {
-                    // The shared parser/native boundary keeps diagonal scan
-                    // lists. Convert only this software decoder's owned copy.
-                    let sps = Arc::make_mut(&mut p.sps);
-                    let pps = Arc::make_mut(&mut p.pps);
-                    for lists in std::iter::once(&mut sps.scaling).chain(pps.scaling.iter_mut()) {
-                        for list in &mut lists.ScalingList4x4 {
-                            *list = raster(*list, 4);
-                        }
-                        for list in lists
-                            .ScalingList8x8
-                            .iter_mut()
-                            .chain(lists.ScalingList16x16.iter_mut())
-                            .chain(lists.ScalingList32x32.iter_mut())
-                        {
-                            *list = raster(*list, 8);
-                        }
-                    }
-                    if std::env::var_os("RPV_HVCTRACE").is_some() {
-                        eprintln!(
-                            "PPS useDQP={} dqp={} usets={} maxts={} tq={} cip={}",
-                            p.pps.data.flags.cu_qp_delta_enabled_flag(),
-                            p.pps.data.diff_cu_qp_delta_depth,
-                            p.pps.data.flags.transform_skip_enabled_flag(),
-                            p.pps.data.log2_max_transform_skip_block_size_minus2,
-                            p.pps.data.flags.transquant_bypass_enabled_flag(),
-                            p.pps.data.flags.constrained_intra_pred_flag()
-                        );
-                    }
-                    self.params = Some(p);
-                    self.previous = None;
+                Event::Params(p) => {
+                    self.params = Some(prepare_params(p));
                 }
-                Event::Decode(picture) => self.decode_picture(&picture)?,
+                Event::Decode(picture) => {
+                    let params = self
+                        .params
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("HEVC picture before parameters".into()))?;
+                    let sps = params.sps.clone();
+                    let pps = params.pps.clone();
+                    let crop = crop_of(&sps);
+                    let mut deps = Vec::new();
+                    let mut ref_jobs = Vec::new();
+                    for &(slot, _) in &picture.references {
+                        if let Some(&id) = slot_job.get(&slot) {
+                            deps.push(id);
+                            ref_jobs.push((slot, id));
+                        }
+                    }
+                    let refs_long = picture
+                        .references
+                        .iter()
+                        .map(|&(slot, info)| (slot, info.flags.used_for_long_term_reference() != 0))
+                        .collect();
+                    let id = jobs.len();
+                    slot_job.insert(picture.slot, id);
+                    meta.push(JobMeta {
+                        slot: picture.slot,
+                        crop,
+                        refs_long,
+                        color: color_of(&sps),
+                    });
+                    jobs.push(Job {
+                        picture,
+                        sps,
+                        pps,
+                        deps,
+                        ref_jobs,
+                        crop,
+                    });
+                    actions.push(Action::Insert(id));
+                }
+                Event::Output { slot, pts } => {
+                    let sps = self
+                        .params
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("HEVC output before parameters".into()))?
+                        .sps
+                        .clone();
+                    actions.push(Action::Output { slot, pts, sps });
+                }
+                Event::Free { slot } => actions.push(Action::Free(slot)),
+            }
+        }
+        let completed = self.run_jobs(jobs, 64 * 1024 * 1024)?;
+        for action in actions {
+            match action {
+                Action::Insert(id) => {
+                    for &(ref_slot, long) in &meta[id].refs_long {
+                        if let Some(stored) = self.store.get_mut(&ref_slot) {
+                            stored.long = long;
+                        }
+                    }
+                    let Some(frame) = completed.get(&id) else {
+                        return Err(Error::Invalid("HEVC picture was not decoded".into()));
+                    };
+                    self.colors.insert(meta[id].slot, meta[id].color);
+                    self.store.insert(
+                        meta[id].slot,
+                        decode::Stored {
+                            frame: frame.clone(),
+                            long: false,
+                            crop: meta[id].crop,
+                        },
+                    );
+                }
+                Action::Output { slot, pts, sps } => {
+                    let Some(stored) = self.store.get(&slot) else {
+                        continue;
+                    };
+                    let mut out = frame_from(&stored.frame, &sps, stored.crop);
+                    out.pts = pts;
+                    if let Some(color) = self.colors.get(&slot) {
+                        out.color = *color;
+                    }
+                    self.queue_frame(out)?;
+                }
+                Action::Free(slot) => {
+                    self.store.remove(&slot);
+                    self.colors.remove(&slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_sequential(&mut self, events: Vec<Event>) -> Result<()> {
+        for event in events {
+            match event {
+                Event::Params(p) => {
+                    self.params = Some(prepare_params(p));
+                }
+                Event::Decode(picture) => {
+                    let params = self
+                        .params
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("HEVC picture before parameters".into()))?;
+                    let sps = params.sps.clone();
+                    let pps = params.pps.clone();
+                    let crop = crop_of(&sps);
+                    let refs =
+                        decode::build_references(&picture, |slot| self.store.get(&slot).cloned());
+                    let frame = decode_picture(&sps, &pps, &picture, refs)?;
+                    for &(ref_slot, info) in &picture.references {
+                        if let Some(stored) = self.store.get_mut(&ref_slot) {
+                            stored.long = info.flags.used_for_long_term_reference() != 0;
+                        }
+                    }
+                    self.colors.insert(picture.slot, color_of(&sps));
+                    self.store.insert(
+                        picture.slot,
+                        decode::Stored {
+                            frame: Arc::new(frame),
+                            long: false,
+                            crop,
+                        },
+                    );
+                }
                 Event::Output { slot, pts } => {
                     let Some(stored) = self.store.get(&slot) else {
                         continue;
@@ -103,10 +259,9 @@ impl Decoder {
                     let sps = self.params.as_ref().unwrap().sps.clone();
                     let mut out = frame_from(&stored.frame, &sps, stored.crop);
                     out.pts = pts;
-                    out.color = *self
-                        .colors
-                        .get(&slot)
-                        .ok_or_else(|| Error::Invalid("HEVC picture color missing".into()))?;
+                    if let Some(color) = self.colors.get(&slot) {
+                        out.color = *color;
+                    }
                     self.queue_frame(out)?;
                 }
                 Event::Free { slot } => {
@@ -118,66 +273,188 @@ impl Decoder {
         Ok(())
     }
 
-    fn decode_picture(&mut self, picture: &Picture) -> Result<()> {
-        let params = self
-            .params
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("HEVC picture before parameters".into()))?;
-        let sps = params.sps.clone();
-        let pps = params.pps.clone();
-        let crop = crop_of(&sps);
-        for &(slot, info) in &picture.references {
-            if let Some(stored) = self.store.get_mut(&slot) {
-                stored.long = info.flags.used_for_long_term_reference() != 0;
+    /// Decode every job, honouring reference dependencies. Runs at most
+    /// `self.threads` pictures concurrently and returns their frames.
+    fn run_jobs(
+        &self,
+        jobs: Vec<Job>,
+        byte_limit: usize,
+    ) -> Result<BTreeMap<usize, Arc<decode::Frame>>> {
+        let mut retained = 0u64;
+        for job in &jobs {
+            let w = u64::from(job.sps.data.pic_width_in_luma_samples);
+            let h = u64::from(job.sps.data.pic_height_in_luma_samples);
+            let (sx, sy) = match job.sps.chroma {
+                1 => (2, 2),
+                2 => (2, 1),
+                _ => (1, 1),
+            };
+            let bytes = w.checked_mul(h).and_then(|y| {
+                w.div_ceil(sx)
+                    .checked_mul(h.div_ceil(sy))
+                    .and_then(|c| c.checked_mul(2)?.checked_add(y)?.checked_mul(2))
+            });
+            retained = bytes
+                .and_then(|v| retained.checked_add(v))
+                .ok_or_else(|| Error::Invalid("HEVC batch dimensions overflow".into()))?;
+            if retained > byte_limit as u64 {
+                return Err(Error::Invalid(
+                    "HEVC reconstructed batch exceeds limit".into(),
+                ));
             }
         }
-        let mut dec = decode::PictureDecoder::new(&sps, &pps)?;
-        dec.begin_picture(picture.header.PicOrderCntVal, picture.header.PicOrderCntVal);
-        dec.set_references(decode::build_references(picture, &self.store));
-        let bytes = &picture.bitstream;
-        let mut previous: Option<rpv_hevc::slice::Slice> = None;
-        for (i, &offset) in picture.offsets.iter().enumerate() {
-            let start = offset as usize + 3;
-            let end = picture
-                .offsets
-                .get(i + 1)
-                .map(|&v| v as usize)
-                .unwrap_or(bytes.len());
-            if start >= end || start >= bytes.len() {
-                return Err(Error::Invalid("HEVC slice offset".into()));
+        let total = jobs.len();
+        let mut dep_count: Vec<usize> = jobs.iter().map(|j| j.deps.len()).collect();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); total];
+        for (id, job) in jobs.iter().enumerate() {
+            for &dep in &job.deps {
+                dependents[dep].push(id);
             }
-            let nal = &bytes[start..end.min(bytes.len())];
-            let mut slice = rpv_hevc::slice::parse(nal, &sps, &pps)?;
-            if slice.dependent {
-                let inherited = previous.as_ref().ok_or_else(|| {
-                    Error::Invalid("HEVC dependent slice without independent slice".into())
-                })?;
-                let (address, entry_points, header_bits) =
-                    (slice.address, slice.entry_points, slice.header_bits);
-                slice = inherited.clone();
-                slice.first = false;
-                slice.dependent = true;
-                slice.address = address;
-                slice.entry_points = entry_points;
-                slice.header_bits = header_bits;
-            } else {
-                previous = Some(slice.clone());
-            }
-            let rbsp = rpv_core::bits::unescape(&nal[2..]);
-            dec.decode_slice(&slice, &rbsp)?;
         }
-        dec.finish();
-        self.colors.insert(picture.slot, color_of(&sps));
-        self.store.insert(
-            picture.slot,
-            decode::Stored {
-                frame: Arc::new(dec.frame),
+        let mut ready: VecDeque<usize> = (0..total).filter(|&id| dep_count[id] == 0).collect();
+        let mut jobs: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
+        let mut completed: BTreeMap<usize, Arc<decode::Frame>> = BTreeMap::new();
+        let (tx, rx) = mpsc::channel();
+        let workers = self.threads.min(total.max(1));
+        let mut running = 0usize;
+        let mut finished = 0usize;
+        let mut failure: Option<Error> = None;
+        let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
+        std::thread::scope(|scope| {
+            'dispatch: while finished < total {
+                while running < workers {
+                    let Some(id) = ready.pop_front() else { break };
+                    let Some(job) = jobs[id].take() else { continue };
+                    let refs = build_refs(
+                        &job.picture,
+                        &job.ref_jobs,
+                        job.crop,
+                        &completed,
+                        &self.store,
+                    );
+                    let tx = tx.clone();
+                    let spawn = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            decode_picture(&job.sps, &job.pps, &job.picture, refs)
+                        }));
+                        let _ = tx.send((id, result));
+                    });
+                    if let Err(error) = spawn {
+                        failure = Some(Error::Io(error));
+                        break 'dispatch;
+                    }
+                    running += 1;
+                }
+                if running == 0 {
+                    break;
+                }
+                let Some((id, result)) = rx.recv().ok() else {
+                    break;
+                };
+                running -= 1;
+                finished += 1;
+                match result {
+                    Ok(Ok(frame)) => {
+                        completed.insert(id, Arc::new(frame));
+                        for &child in &dependents[id] {
+                            dep_count[child] -= 1;
+                            if dep_count[child] == 0 {
+                                ready.push_back(child);
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        failure = Some(error);
+                        break;
+                    }
+                    Err(payload) => {
+                        panicked = Some(payload);
+                        break;
+                    }
+                }
+            }
+            // Every spawned worker must deliver its result before the scope
+            // joins the threads, otherwise a failing job could deadlock.
+            while running > 0 {
+                let _ = rx.recv();
+                running -= 1;
+            }
+        });
+        if let Some(payload) = panicked {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if finished < total {
+            return Err(Error::Invalid("HEVC picture dependencies stalled".into()));
+        }
+        Ok(completed)
+    }
+}
+
+struct Job {
+    picture: Picture,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    deps: Vec<usize>,
+    /// Reference slot to the batch job that decoded it, so the frame is taken
+    /// from the batch instead of the (not yet updated) DPB store.
+    ref_jobs: Vec<(u8, usize)>,
+    crop: decode::Crop,
+}
+
+struct JobMeta {
+    slot: u8,
+    crop: decode::Crop,
+    refs_long: Vec<(u8, bool)>,
+    color: ColorInfo,
+}
+
+enum Action {
+    Insert(usize),
+    Output { slot: u8, pts: i64, sps: Arc<Sps> },
+    Free(u8),
+}
+
+fn build_refs(
+    picture: &Picture,
+    ref_jobs: &[(u8, usize)],
+    crop: decode::Crop,
+    completed: &BTreeMap<usize, Arc<decode::Frame>>,
+    store: &BTreeMap<u8, decode::Stored>,
+) -> decode::PictureRefs {
+    decode::build_references(picture, |slot| {
+        if let Some(&(_, id)) = ref_jobs.iter().find(|(s, _)| *s == slot) {
+            return completed.get(&id).map(|frame| decode::Stored {
+                frame: frame.clone(),
                 long: false,
                 crop,
-            },
-        );
-        Ok(())
+            });
+        }
+        store.get(&slot).cloned()
+    })
+}
+
+fn prepare_params(mut p: Params) -> Params {
+    let sps = Arc::make_mut(&mut p.sps);
+    let pps = Arc::make_mut(&mut p.pps);
+    for lists in std::iter::once(&mut sps.scaling).chain(pps.scaling.iter_mut()) {
+        for list in &mut lists.ScalingList4x4 {
+            *list = raster(*list, 4);
+        }
+        for list in lists
+            .ScalingList8x8
+            .iter_mut()
+            .chain(lists.ScalingList16x16.iter_mut())
+            .chain(lists.ScalingList32x32.iter_mut())
+        {
+            *list = raster(*list, 8);
+        }
     }
+
+    log_params(&p);
+    p
 }
 
 fn raster<const N: usize>(input: [u8; N], n: usize) -> [u8; N] {
@@ -195,11 +472,75 @@ fn raster<const N: usize>(input: [u8; N], n: usize) -> [u8; N] {
     output
 }
 
-fn crop_of(sps: &rpv_hevc::syntax::Sps) -> decode::Crop {
-    let left = sps.crop[0] as usize * 2;
-    let right = sps.crop[1] as usize * 2;
-    let top = sps.crop[2] as usize * 2;
-    let bottom = sps.crop[3] as usize * 2;
+fn log_params(p: &Params) {
+    if std::env::var_os("RPV_HVCTRACE").is_some() {
+        eprintln!(
+            "PPS useDQP={} dqp={} usets={} maxts={} tq={} cip={}",
+            p.pps.data.flags.cu_qp_delta_enabled_flag(),
+            p.pps.data.diff_cu_qp_delta_depth,
+            p.pps.data.flags.transform_skip_enabled_flag(),
+            p.pps.data.log2_max_transform_skip_block_size_minus2,
+            p.pps.data.flags.transquant_bypass_enabled_flag(),
+            p.pps.data.flags.constrained_intra_pred_flag()
+        );
+    }
+}
+
+fn decode_picture(
+    sps: &Sps,
+    pps: &Pps,
+    picture: &Picture,
+    refs: decode::PictureRefs,
+) -> Result<decode::Frame> {
+    let mut dec = decode::PictureDecoder::new(sps, pps)?;
+    dec.begin_picture(picture.header.PicOrderCntVal, picture.header.PicOrderCntVal);
+    dec.set_references(refs);
+    let bytes = &picture.bitstream;
+    let mut previous: Option<rpv_hevc::slice::Slice> = None;
+    for (i, &offset) in picture.offsets.iter().enumerate() {
+        let start = offset as usize + 3;
+        let end = picture
+            .offsets
+            .get(i + 1)
+            .map(|&v| v as usize)
+            .unwrap_or(bytes.len());
+        if start >= end || start >= bytes.len() {
+            return Err(Error::Invalid("HEVC slice offset".into()));
+        }
+        let nal = &bytes[start..end.min(bytes.len())];
+        let mut slice = rpv_hevc::slice::parse(nal, sps, pps)?;
+        if slice.dependent {
+            let inherited = previous.as_ref().ok_or_else(|| {
+                Error::Invalid("HEVC dependent slice without independent slice".into())
+            })?;
+            let (address, entry_points, header_bits) =
+                (slice.address, slice.entry_points, slice.header_bits);
+            slice = inherited.clone();
+            slice.first = false;
+            slice.dependent = true;
+            slice.address = address;
+            slice.entry_points = entry_points;
+            slice.header_bits = header_bits;
+        } else {
+            previous = Some(slice.clone());
+        }
+        let rbsp = rpv_core::bits::unescape(&nal[2..]);
+        dec.decode_slice(&slice, &rbsp)?;
+    }
+    dec.finish();
+    Ok(dec.frame)
+}
+
+fn crop_of(sps: &Sps) -> decode::Crop {
+    let (sx, sy) = match sps.chroma {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let left = sps.crop[0] as usize * sx;
+    let right = sps.crop[1] as usize * sx;
+    let top = sps.crop[2] as usize * sy;
+    let bottom = sps.crop[3] as usize * sy;
     decode::Crop {
         left,
         top,
@@ -225,13 +566,11 @@ fn color_of(sps: &rpv_hevc::syntax::Sps) -> ColorInfo {
     )
 }
 
-fn frame_from(
-    decoded: &Frame,
-    sps: &rpv_hevc::syntax::Sps,
-    crop: decode::Crop,
-) -> rpv_core::VideoFrame {
+fn frame_from(decoded: &Frame, sps: &Sps, crop: decode::Crop) -> rpv_core::VideoFrame {
     let cw = crop.width;
     let ch = crop.height;
+    let (sx, sy) = decoded.chroma_subsampling();
+    let bytes = usize::from(decoded.bit_depth.div_ceil(8));
     let mut planes = Vec::with_capacity(3);
     for p in 0..3 {
         let src = match p {
@@ -239,24 +578,45 @@ fn frame_from(
             1 => &decoded.u,
             _ => &decoded.v,
         };
-        let ox = if p == 0 { crop.left } else { crop.left / 2 };
-        let oy = if p == 0 { crop.top } else { crop.top / 2 };
-        let w = if p == 0 { cw } else { cw / 2 };
-        let h = if p == 0 { ch } else { ch / 2 };
-        let mut data = Vec::with_capacity(w * h);
+        let ox = if p == 0 { crop.left } else { crop.left / sx };
+        let oy = if p == 0 { crop.top } else { crop.top / sy };
+        let w = if p == 0 { cw } else { cw / sx };
+        let h = if p == 0 { ch } else { ch / sy };
+        let mut data = Vec::with_capacity(w * h * bytes);
         for y in 0..h {
             let row = oy + y;
             let line = &src.data[row * src.w + ox..row * src.w + ox + w];
-            data.extend_from_slice(line);
+            if bytes == 1 {
+                data.extend(line.iter().map(|&v| v as u8));
+            } else {
+                for &v in line {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
-        planes.push(rpv_core::Plane { stride: w, data });
+        planes.push(rpv_core::Plane {
+            stride: w * bytes,
+            data,
+        });
     }
     let color = color_of(sps);
+    let format = match (decoded.chroma, decoded.bit_depth) {
+        (1, 8) => PixelFormat::Yuv420p,
+        (1, 10) => PixelFormat::Yuv420p10,
+        (1, 12) => PixelFormat::Yuv420p12,
+        (2, 8) => PixelFormat::Yuv422p,
+        (2, 10) => PixelFormat::Yuv422p10,
+        (2, 12) => PixelFormat::Yuv422p12,
+        (3, 8) => PixelFormat::Yuv444p,
+        (3, 10) => PixelFormat::Yuv444p10,
+        (3, 12) => PixelFormat::Yuv444p12,
+        _ => PixelFormat::Yuv420p,
+    };
     rpv_core::VideoFrame {
         pts: 0,
         width: cw as u32,
         height: ch as u32,
-        format: PixelFormat::Yuv420p,
+        format,
         color,
         planes,
     }
@@ -297,7 +657,6 @@ impl VideoDecoder for Decoder {
     fn flush(&mut self) {
         self.parser.reset();
         self.params = None;
-        self.previous = None;
         self.ready.clear();
         self.store.clear();
         self.colors.clear();
@@ -523,5 +882,93 @@ mod contracts {
             &owned.pps.scaling.as_ref().unwrap().ScalingList8x8[0][..8],
             &[16, 16, 16, 16, 17, 18, 21, 24]
         );
+    }
+    #[test]
+    fn unsupported_sample_depth_is_rejected_before_reconstruction() {
+        let mut parser = Parser::new(&info()).unwrap();
+        let params = parser
+            .push(&packet())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                if let Event::Params(p) = e {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        for depth in [9, 11, 13, 14, 15, 16] {
+            let mut sps = params.sps.as_ref().clone();
+            sps.depth = depth;
+            sps.data.bit_depth_luma_minus8 = depth - 8;
+            sps.data.bit_depth_chroma_minus8 = depth - 8;
+            assert!(
+                matches!(
+                    decode::PictureDecoder::new(&sps, &params.pps),
+                    Err(Error::Unsupported(_))
+                ),
+                "depth {depth}"
+            );
+        }
+    }
+    #[test]
+    fn parallel_batch_rejects_retained_planes_above_budget_before_decoding() {
+        let mut parser = Parser::new(&info()).unwrap();
+        let mut params = None;
+        let mut picture = None;
+        for event in parser.push(&packet()).unwrap() {
+            match event {
+                Event::Params(p) => params = Some(p),
+                Event::Decode(p) if picture.is_none() => picture = Some(p),
+                _ => {}
+            }
+        }
+        let p = prepare_params(params.unwrap());
+        let picture = picture.unwrap();
+        let make_job = || Job {
+            picture: picture.clone(),
+            sps: p.sps.clone(),
+            pps: p.pps.clone(),
+            deps: vec![],
+            ref_jobs: vec![],
+            crop: crop_of(&p.sps),
+        };
+        let decoder = Decoder::with_threads(&info(), 2).unwrap();
+        // Each 64x64 4:2:0 reconstruction retains 12288 bytes of u16 planes.
+        assert!(
+            decoder
+                .run_jobs(vec![make_job(), make_job()], 12288)
+                .is_err()
+        );
+    }
+    #[test]
+    fn mismatched_luma_chroma_depths_are_rejected_before_reconstruction() {
+        let mut parser = Parser::new(&info()).unwrap();
+        let params = parser
+            .push(&packet())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                if let Event::Params(p) = e {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        for (luma, chroma) in [(8, 9), (8, 10), (10, 8), (10, 12), (12, 8), (12, 16)] {
+            let mut sps = params.sps.as_ref().clone();
+            sps.depth = luma;
+            sps.data.bit_depth_luma_minus8 = luma - 8;
+            sps.data.bit_depth_chroma_minus8 = chroma - 8;
+            assert!(
+                matches!(
+                    decode::PictureDecoder::new(&sps, &params.pps),
+                    Err(Error::Unsupported(_))
+                ),
+                "luma {luma}/chroma {chroma}"
+            );
+        }
     }
 }

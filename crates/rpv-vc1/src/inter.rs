@@ -28,49 +28,60 @@ pub(crate) const OFFSET_TABLE: [[i32; 9]; 2] = [
 pub(crate) const SIZE_TABLE: [i32; 6] = [0, 2, 3, 4, 5, 8];
 const PAD: usize = 32;
 
-struct MvGrid {
-    mbw: usize,
-    mbh: usize,
-    mv: Vec<[i16; 2]>,
-    intra: Vec<u8>,
-    chroma_intra: Vec<u8>,
-    slice_first_line: bool,
+pub(crate) struct MvGrid {
+    pub(crate) mbw: usize,
+    pub(crate) mbh: usize,
+    pub(crate) mv: Vec<[i16; 2]>,
+    /// Backward-list motion vectors (B pictures only).
+    pub(crate) mv_back: Vec<[i16; 2]>,
+    pub(crate) intra: Vec<u8>,
+    pub(crate) chroma_intra: Vec<u8>,
+    /// Per-block field/frame motion-vector flag of an interlaced frame.
+    pub(crate) blk_mv_type: Vec<u8>,
+    pub(crate) slice_first_line: bool,
 }
 
 impl MvGrid {
-    fn new(mbw: usize, mbh: usize) -> Self {
+    pub(crate) fn new(mbw: usize, mbh: usize) -> Self {
         Self {
             mbw,
             mbh,
             mv: vec![[0, 0]; (mbw * 2 + 1) * mbh * 2],
+            mv_back: vec![[0, 0]; (mbw * 2 + 1) * mbh * 2],
             intra: vec![0; (mbw * 2 + 1) * mbh * 2],
             chroma_intra: vec![0; mbw * mbh],
+            blk_mv_type: vec![0; (mbw * 2 + 1) * mbh * 2],
             slice_first_line: false,
         }
     }
 
-    fn stride(&self) -> usize {
+    pub(crate) fn stride(&self) -> usize {
         self.mbw * 2 + 1
     }
 
-    fn index(&self, n: usize, mbx: usize, mby: usize) -> usize {
+    pub(crate) fn index(&self, n: usize, mbx: usize, mby: usize) -> usize {
         (mby * 2 + (n >> 1)) * self.stride() + mbx * 2 + (n & 1)
     }
 }
 
-struct Padded {
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-    y_stride: usize,
-    uv_stride: usize,
-    width: usize,
-    height: usize,
-    uv_width: usize,
-    uv_height: usize,
+pub(crate) struct Padded {
+    pub(crate) y: Vec<u8>,
+    pub(crate) u: Vec<u8>,
+    pub(crate) v: Vec<u8>,
+    pub(crate) y_stride: usize,
+    pub(crate) uv_stride: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) uv_width: usize,
+    pub(crate) uv_height: usize,
+    /// Parity-preserving edge padding for field motion compensation of
+    /// frame-interlaced pictures. Empty for progressive pictures.
+    pub(crate) y_field: Vec<u8>,
+    pub(crate) u_field: Vec<u8>,
+    pub(crate) v_field: Vec<u8>,
 }
 
-fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+pub(crate) fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
     let out_stride = width + PAD * 2;
     let mut out = vec![0u8; (height + PAD * 2) * out_stride];
     for y in 0..height + PAD * 2 {
@@ -83,13 +94,13 @@ fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> 
     out
 }
 
-fn mid_pred(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn mid_pred(a: i32, b: i32, c: i32) -> i32 {
     let lo = a.min(b);
     let hi = a.max(b);
     c.clamp(lo, hi)
 }
 
-fn median4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+pub(crate) fn median4(a: i32, b: i32, c: i32, d: i32) -> i32 {
     if a < b {
         if c < d {
             (b.min(d) + a.max(c)) / 2
@@ -103,7 +114,7 @@ fn median4(a: i32, b: i32, c: i32, d: i32) -> i32 {
     }
 }
 
-fn popcount4(value: usize) -> usize {
+pub(crate) fn popcount4(value: usize) -> usize {
     (value & 1) + ((value >> 1) & 1) + ((value >> 2) & 1) + ((value >> 3) & 1)
 }
 
@@ -376,7 +387,7 @@ fn decode_mvdata(
     Ok((dmv_x, dmv_y, has_coeffs, intra))
 }
 
-fn decode_cbp_p(br: &mut BitReader, header: &AdvancedFrameHeader) -> Result<u32> {
+pub(crate) fn decode_cbp_p(br: &mut BitReader, header: &AdvancedFrameHeader) -> Result<u32> {
     let table = &interdata::vc1_cbpcy_p[(header.cbptab & 3) as usize];
     vlc::decode(br, table).map(|v| v as u32)
 }
@@ -405,6 +416,7 @@ fn decode012(br: &mut BitReader) -> Result<u8> {
 pub(crate) fn decode_inter_block(
     br: &mut BitReader,
     simple_scans: bool,
+    interlaced: bool,
     header: &AdvancedFrameHeader,
     esc3_level_length: &mut u32,
     esc3_run_length: &mut u32,
@@ -421,13 +433,28 @@ pub(crate) fn decode_inter_block(
     };
     let zz_8x4 = if simple_scans {
         &interdata::zz_8x4_simple
+    } else if interlaced {
+        &crate::interlacedata::zz_interlaced_8x4
     } else {
         &interdata::zz_8x4
     };
     let zz_4x8 = if simple_scans {
         &interdata::zz_4x8_simple
+    } else if interlaced {
+        &crate::interlacedata::zz_interlaced_4x8
     } else {
         &interdata::zz_4x8
+    };
+    let zz_4x4 = if interlaced {
+        &crate::interlacedata::zz_interlaced_4x4
+    } else {
+        &interdata::zz_4x4
+    };
+    let zz_8x8 = if interlaced {
+        // Interlaced inter blocks use the transposed interlaced scan (7.1.4.3).
+        &crate::interlacedata::zzi_interlaced_8x8
+    } else {
+        &acdata::ZIGZAG[0]
     };
     let mut block = [0i16; 64];
     let quant = mquant.unsigned_abs() as i32;
@@ -488,7 +515,7 @@ pub(crate) fn decode_inter_block(
                 if !header.pquantizer {
                     coefficient += if coefficient < 0 { -quant } else { quant };
                 }
-                block[acdata::ZIGZAG[0][i] as usize] = coefficient as i16;
+                block[zz_8x8[i] as usize] = coefficient as i16;
                 i += 1;
             }
             if i == 1 {
@@ -517,7 +544,7 @@ pub(crate) fn decode_inter_block(
                     if !header.pquantizer {
                         coefficient += if coefficient < 0 { -quant } else { quant };
                     }
-                    block[off + interdata::zz_4x4[i] as usize] = coefficient as i16;
+                    block[off + zz_4x4[i] as usize] = coefficient as i16;
                     i += 1;
                 }
                 if !last {
@@ -629,7 +656,7 @@ fn mc_luma(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mc_chroma(
+pub(crate) fn mc_chroma(
     src: &[u8],
     src_stride: usize,
     dst: &mut [u8],
@@ -668,7 +695,7 @@ fn mc_chroma(
 }
 
 /// Neighbour availability of block `i` for DC/AC prediction in a P picture.
-fn block_avail(mv: &MvGrid, mbx: usize, mby: usize, i: usize) -> (bool, bool) {
+pub(crate) fn block_avail(mv: &MvGrid, mbx: usize, mby: usize, i: usize) -> (bool, bool) {
     let (above_available, left_available) = if i < 4 {
         let index = mv.index(i, mbx, mby);
         let above_available = (mby > 0 || i == 2 || i == 3) && !(mv.slice_first_line && i < 2);
@@ -686,7 +713,13 @@ fn block_avail(mv: &MvGrid, mbx: usize, mby: usize, i: usize) -> (bool, bool) {
     (above_available, left_available)
 }
 
-fn set_block_avail(state: &mut intra::State, mv: &MvGrid, mbx: usize, mby: usize, i: usize) {
+pub(crate) fn set_block_avail(
+    state: &mut intra::State,
+    mv: &MvGrid,
+    mbx: usize,
+    mby: usize,
+    i: usize,
+) {
     let (above, left) = block_avail(mv, mbx, mby, i);
     state.set_avail(above, left);
 }
@@ -781,21 +814,16 @@ pub fn decode_p_frame_slices_state(
     if header.picture_type != crate::PictureType::P {
         return Err(invalid("decode_p_frame on a non-P picture"));
     }
-    let width = entry.coded_width as usize;
-    let height = entry.coded_height as usize;
-    if width == 0
-        || height == 0
-        || width > 4096
-        || height > 4096
-        || !width.is_multiple_of(2)
-        || !height.is_multiple_of(2)
-        || reference.width != width
-        || reference.height != height
-        || reference.y.len() != width * height
-        || reference.u.len() != (width / 2) * (height / 2)
-        || reference.v.len() != (width / 2) * (height / 2)
-    {
-        return Err(invalid("VC-1 incompatible reference planes"));
+    intra::validate_planes(
+        entry.coded_width as usize,
+        entry.coded_height as usize,
+        reference,
+    )?;
+    if header.fcm == crate::advanced::FCM_FRAME_INTERLACE {
+        return crate::intfr::decode_p_frame_intfr_slices_state(
+            payload, entry, header, reference, slices, esc3,
+        )
+        .map(|frame| frame.planes);
     }
     // The reference clears the level width at every picture boundary while
     // the run width survives in the decoder context.
@@ -815,6 +843,9 @@ pub fn decode_p_frame_slices_state(
         height,
         uv_width,
         uv_height,
+        y_field: Vec::new(),
+        u_field: Vec::new(),
+        v_field: Vec::new(),
     };
     let unescaped = crate::unescape(payload);
     let mut output = Planes {
@@ -1131,6 +1162,7 @@ pub fn decode_p_frame_slices_state(
                             decode_inter_block(
                                 &mut br,
                                 false,
+                                false,
                                 header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1147,6 +1179,7 @@ pub fn decode_p_frame_slices_state(
                             decode_inter_block(
                                 &mut br,
                                 false,
+                                false,
                                 header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1161,6 +1194,7 @@ pub fn decode_p_frame_slices_state(
                         } else {
                             decode_inter_block(
                                 &mut br,
+                                false,
                                 false,
                                 header,
                                 &mut intra_state.esc3_level_length,
@@ -1325,6 +1359,7 @@ pub fn decode_p_frame_slices_state(
                         decode_inter_block(
                             &mut br,
                             false,
+                            false,
                             header,
                             &mut intra_state.esc3_level_length,
                             &mut intra_state.esc3_run_length,
@@ -1341,6 +1376,7 @@ pub fn decode_p_frame_slices_state(
                         decode_inter_block(
                             &mut br,
                             false,
+                            false,
                             header,
                             &mut intra_state.esc3_level_length,
                             &mut intra_state.esc3_run_length,
@@ -1355,6 +1391,7 @@ pub fn decode_p_frame_slices_state(
                     } else {
                         decode_inter_block(
                             &mut br,
+                            false,
                             false,
                             header,
                             &mut intra_state.esc3_level_length,
@@ -1420,7 +1457,7 @@ pub fn decode_p_frame_slices_state(
             &mut output.u,
             &mut output.v,
             width,
-            height,
+            width / 2,
             geom.width,
             geom.height,
             header.pq as i32,
@@ -1429,6 +1466,8 @@ pub fn decode_p_frame_slices_state(
             &p_ttblk,
             &p_mv,
             &p_cmv,
+            None,
+            None,
             Some(&slice_starts),
         );
     }
@@ -1440,8 +1479,8 @@ fn p_v_loop_filter(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
-    width: usize,
-    uv_width: usize,
+    y_stride: usize,
+    uv_stride: usize,
     mbx: usize,
     mby: usize,
     pq: i32,
@@ -1450,6 +1489,8 @@ fn p_v_loop_filter(
     ttblk: &[u32],
     mv: &[[[i16; 2]; 4]],
     cmv: &[[i16; 2]],
+    mv_field: Option<&[u8]>,
+    cmv_field: Option<&[u8]>,
     mbw: usize,
     skip_bottom: bool,
 ) {
@@ -1464,36 +1505,39 @@ fn p_v_loop_filter(
         let (buf, stride, x, ypos) = if i < 4 {
             (
                 &mut *y,
-                width,
+                y_stride,
                 mbx * 16 + (i & 1) * 8,
                 mby * 16 + (i & 2) * 4,
             )
         } else if i == 4 {
-            (&mut *u, uv_width, mbx * 8, mby * 8)
+            (&mut *u, uv_stride, mbx * 8, mby * 8)
         } else {
-            (&mut *v, uv_width, mbx * 8, mby * 8)
+            (&mut *v, uv_stride, mbx * 8, mby * 8)
         };
         let linesize = stride;
         if !skip {
             let (bottom_cbp, bottom_intra, same_mv) = if i < 2 {
+                let same_field = mv_field.is_none_or(|f| f[mb * 4 + i] == f[mb * 4 + i + 2]);
                 (
                     (cbp0 >> ((i + 2) * 4)) & 0xF,
                     intra0 & (1 << (i + 2)) != 0,
-                    mv[mb][i] == mv[mb][i + 2],
+                    mv[mb][i] == mv[mb][i + 2] && same_field,
                 )
             } else if i < 4 {
                 let below = mb + mbw;
+                let same_field = mv_field.is_none_or(|f| f[mb * 4 + i] == f[below * 4 + i - 2]);
                 (
                     (cbp[below] >> ((i - 2) * 4)) & 0xF,
                     intra[below] & (1 << (i - 2)) != 0,
-                    mv[mb][i] == mv[below][i - 2],
+                    mv[mb][i] == mv[below][i - 2] && same_field,
                 )
             } else {
                 let below = mb + mbw;
+                let same_field = cmv_field.is_none_or(|f| f[mb] == f[below]);
                 (
                     (cbp[below] >> (i * 4)) & 0xF,
                     intra[below] & (1 << i) != 0,
-                    cmv[mb] == cmv[below],
+                    cmv[mb] == cmv[below] && same_field,
                 )
             };
             let base = ((ypos + 8) * stride + x) as isize;
@@ -1527,8 +1571,8 @@ fn p_h_loop_filter(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
-    width: usize,
-    uv_width: usize,
+    y_stride: usize,
+    uv_stride: usize,
     mbx: usize,
     mby: usize,
     pq: i32,
@@ -1537,6 +1581,8 @@ fn p_h_loop_filter(
     ttblk: &[u32],
     mv: &[[[i16; 2]; 4]],
     cmv: &[[i16; 2]],
+    mv_field: Option<&[u8]>,
+    cmv_field: Option<&[u8]>,
     mbw: usize,
     skip_right: bool,
 ) {
@@ -1551,38 +1597,41 @@ fn p_h_loop_filter(
         let (buf, stride, x, ypos) = if i < 4 {
             (
                 &mut *y,
-                width,
+                y_stride,
                 mbx * 16 + (i & 1) * 8,
                 mby * 16 + (i & 2) * 4,
             )
         } else if i == 4 {
-            (&mut *u, uv_width, mbx * 8, mby * 8)
+            (&mut *u, uv_stride, mbx * 8, mby * 8)
         } else {
-            (&mut *v, uv_width, mbx * 8, mby * 8)
+            (&mut *v, uv_stride, mbx * 8, mby * 8)
         };
         let linesize = stride;
         if !skip {
             let (right_cbp, right_intra, same_mv) = if i < 4 {
                 if i & 1 != 0 {
                     let right = mb + 1;
+                    let same_field = mv_field.is_none_or(|f| f[mb * 4 + i] == f[right * 4 + i - 1]);
                     (
                         (cbp[right] >> ((i - 1) * 4)) & 0xF,
                         intra[right] & (1 << (i - 1)) != 0,
-                        mv[mb][i] == mv[right][i - 1],
+                        mv[mb][i] == mv[right][i - 1] && same_field,
                     )
                 } else {
+                    let same_field = mv_field.is_none_or(|f| f[mb * 4 + i] == f[mb * 4 + i + 1]);
                     (
                         (cbp0 >> ((i + 1) * 4)) & 0xF,
                         intra0 & (1 << (i + 1)) != 0,
-                        mv[mb][i] == mv[mb][i + 1],
+                        mv[mb][i] == mv[mb][i + 1] && same_field,
                     )
                 }
             } else {
                 let right = mb + 1;
+                let same_field = cmv_field.is_none_or(|f| f[mb] == f[right]);
                 (
                     (cbp[right] >> (i * 4)) & 0xF,
                     intra[right] & (1 << i) != 0,
-                    cmv[mb] == cmv[right],
+                    cmv[mb] == cmv[right] && same_field,
                 )
             };
             let base = (ypos * stride + x + 8) as isize;
@@ -1614,12 +1663,12 @@ fn p_h_loop_filter(
 /// Apply the progressive P-picture loop filter after the whole picture is
 /// reconstructed, in the same delayed order as the reference decoder.
 #[allow(clippy::too_many_arguments)]
-fn p_loop_filter_frame(
+pub(crate) fn p_loop_filter_frame(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
-    width: usize,
-    height: usize,
+    y_stride: usize,
+    uv_stride: usize,
     mbw: usize,
     mbh: usize,
     pq: i32,
@@ -1628,9 +1677,10 @@ fn p_loop_filter_frame(
     ttblk: &[u32],
     mv: &[[[i16; 2]; 4]],
     cmv: &[[i16; 2]],
+    mv_field: Option<&[u8]>,
+    cmv_field: Option<&[u8]>,
     slice_starts: Option<&[usize]>,
 ) {
-    let uv_width = width / 2;
     let at_slice_start = |row: usize| -> bool {
         match slice_starts {
             Some(starts) => starts.contains(&row),
@@ -1649,8 +1699,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 1,
                         mby - 2,
                         pq,
@@ -1659,6 +1709,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_bottom(mby - 2),
                     );
@@ -1668,8 +1720,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx,
                         mby - 2,
                         pq,
@@ -1678,6 +1730,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_bottom(mby - 2),
                     );
@@ -1690,8 +1744,8 @@ fn p_loop_filter_frame(
                             y,
                             u,
                             v,
-                            width,
-                            uv_width,
+                            y_stride,
+                            uv_stride,
                             mbx - 1,
                             mby - 1,
                             pq,
@@ -1700,6 +1754,8 @@ fn p_loop_filter_frame(
                             ttblk,
                             mv,
                             cmv,
+                            mv_field,
+                            cmv_field,
                             mbw,
                             skip_bottom(mby - 1),
                         );
@@ -1709,8 +1765,8 @@ fn p_loop_filter_frame(
                             y,
                             u,
                             v,
-                            width,
-                            uv_width,
+                            y_stride,
+                            uv_stride,
                             mbx,
                             mby - 1,
                             pq,
@@ -1719,6 +1775,8 @@ fn p_loop_filter_frame(
                             ttblk,
                             mv,
                             cmv,
+                            mv_field,
+                            cmv_field,
                             mbw,
                             skip_bottom(mby - 1),
                         );
@@ -1729,8 +1787,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 1,
                         mby,
                         pq,
@@ -1739,6 +1797,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_bottom(mby),
                     );
@@ -1748,8 +1808,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx,
                         mby,
                         pq,
@@ -1758,6 +1818,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_bottom(mby),
                     );
@@ -1769,8 +1831,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 2,
                         mby - 2,
                         pq,
@@ -1779,6 +1841,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx - 2),
                     );
@@ -1788,8 +1852,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 1,
                         mby - 2,
                         pq,
@@ -1798,6 +1862,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx - 1),
                     );
@@ -1807,8 +1873,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx,
                         mby - 2,
                         pq,
@@ -1817,6 +1883,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx),
                     );
@@ -1829,8 +1897,8 @@ fn p_loop_filter_frame(
                             y,
                             u,
                             v,
-                            width,
-                            uv_width,
+                            y_stride,
+                            uv_stride,
                             mbx - 2,
                             mby - 1,
                             pq,
@@ -1839,6 +1907,8 @@ fn p_loop_filter_frame(
                             ttblk,
                             mv,
                             cmv,
+                            mv_field,
+                            cmv_field,
                             mbw,
                             skip_right(mbx - 2),
                         );
@@ -1848,8 +1918,8 @@ fn p_loop_filter_frame(
                             y,
                             u,
                             v,
-                            width,
-                            uv_width,
+                            y_stride,
+                            uv_stride,
                             mbx - 1,
                             mby - 1,
                             pq,
@@ -1858,6 +1928,8 @@ fn p_loop_filter_frame(
                             ttblk,
                             mv,
                             cmv,
+                            mv_field,
+                            cmv_field,
                             mbw,
                             skip_right(mbx - 1),
                         );
@@ -1867,8 +1939,8 @@ fn p_loop_filter_frame(
                             y,
                             u,
                             v,
-                            width,
-                            uv_width,
+                            y_stride,
+                            uv_stride,
                             mbx,
                             mby - 1,
                             pq,
@@ -1877,6 +1949,8 @@ fn p_loop_filter_frame(
                             ttblk,
                             mv,
                             cmv,
+                            mv_field,
+                            cmv_field,
                             mbw,
                             skip_right(mbx),
                         );
@@ -1887,8 +1961,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 2,
                         mby,
                         pq,
@@ -1897,6 +1971,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx - 2),
                     );
@@ -1906,8 +1982,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx - 1,
                         mby,
                         pq,
@@ -1916,6 +1992,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx - 1),
                     );
@@ -1925,8 +2003,8 @@ fn p_loop_filter_frame(
                         y,
                         u,
                         v,
-                        width,
-                        uv_width,
+                        y_stride,
+                        uv_stride,
                         mbx,
                         mby,
                         pq,
@@ -1935,6 +2013,8 @@ fn p_loop_filter_frame(
                         ttblk,
                         mv,
                         cmv,
+                        mv_field,
+                        cmv_field,
                         mbw,
                         skip_right(mbx),
                     );
@@ -1942,5 +2022,4 @@ fn p_loop_filter_frame(
             }
         }
     }
-    let _ = height;
 }

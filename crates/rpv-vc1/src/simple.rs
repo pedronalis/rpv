@@ -921,9 +921,20 @@ fn synthetic_header(frame: &SimpleFrame) -> AdvancedFrameHeader {
         fcm: 0,
         field_mode: false,
         picture_type: frame.picture_type,
+        fptype: 0,
         rptfrm: None,
+        tff: true,
+        uvsamp: false,
         rnd: frame.rnd,
         interpfrm: false,
+        second_field: false,
+        cur_field_type: 0,
+        refdist: 0,
+        bfraction: 0,
+        frfd: 0,
+        brfd: 0,
+        numref: 0,
+        reffield: false,
         pqindex: frame.pqindex,
         pq: frame.pq as u8,
         halfpq: frame.halfpq,
@@ -931,12 +942,35 @@ fn synthetic_header(frame: &SimpleFrame) -> AdvancedFrameHeader {
         mv_mode: None,
         mv_mode2: None,
         mvrange: frame.mvrange,
+        dmvrange: 0,
         k_x: frame.k_x,
         k_y: frame.k_y,
+        range_x: if frame.k_x > 0 {
+            1 << (frame.k_x - 1)
+        } else {
+            0
+        },
+        range_y: if frame.k_y > 0 {
+            1 << (frame.k_y - 1)
+        } else {
+            0
+        },
         ttmbf: frame.ttmbf,
         ttfrm: frame.ttfrm,
         mv_table_index: frame.mv_table_index,
         cbptab: frame.cbptab,
+        mbmode_table: 0,
+        imv_table: 0,
+        icbp_table: 0,
+        twomv_table: 0,
+        fourmv_table: 0,
+        fourmvswitch: false,
+        intcomp: false,
+        intcompfield: 3,
+        lumscale: 32,
+        lumshift: 0,
+        lumscale2: 32,
+        lumshift2: 0,
         c_ac_table_index: frame.c_ac_table_index,
         y_ac_table_index: frame.y_ac_table_index,
         dc_table_index: frame.dc_table_index,
@@ -948,7 +982,12 @@ fn synthetic_header(frame: &SimpleFrame) -> AdvancedFrameHeader {
         mv_type: None,
         skip: None,
         direct: None,
+        forward: None,
         dquantfrm: frame.dquantfrm,
+        dqprofile: 0,
+        dqsbedge: 0,
+        dqbilevel: false,
+        altpq: 0,
     }
 }
 
@@ -1315,6 +1354,7 @@ pub fn decode_p_frame(
                             let (pat, ttblk) = crate::inter::decode_inter_block(
                                 &mut br,
                                 true,
+                                false,
                                 &header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1570,6 +1610,7 @@ pub fn decode_p_frame(
                             let (pat, ttblk) = crate::inter::decode_inter_block(
                                 &mut br,
                                 true,
+                                false,
                                 &header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -2336,6 +2377,7 @@ pub fn decode_b_frame(
                     let (pat, ttblk) = crate::inter::decode_inter_block(
                         &mut br,
                         true,
+                        false,
                         &header,
                         &mut intra_state.esc3_level_length,
                         &mut intra_state.esc3_run_length,

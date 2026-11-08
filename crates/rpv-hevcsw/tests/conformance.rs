@@ -80,6 +80,65 @@ fn decode_all(path: &Path) -> Vec<u8> {
     out
 }
 
+fn decode_with_threads(data: Vec<u8>, threads: usize) -> Vec<u8> {
+    use rpv_core::{Demuxer, StreamKind};
+    let mut demux = rpv_bridge::BridgeDemuxer::from_bytes(&data).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut dec = rpv_hevcsw::Decoder::with_threads(&info, threads).unwrap();
+    let mut out = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if packet.stream != info.index {
+            continue;
+        }
+        dec.send(&packet).unwrap();
+        while let Some(frame) = dec.receive().unwrap() {
+            for plane in frame.planes {
+                out.extend(plane.data);
+            }
+        }
+    }
+    dec.drain().unwrap();
+    while let Some(frame) = dec.receive().unwrap() {
+        for plane in frame.planes {
+            out.extend(plane.data);
+        }
+    }
+    out
+}
+
+/// Frame-parallel decoding must be bit-identical to the single-threaded
+/// output for every thread count: each picture is reconstructed from already
+/// decoded references, so scheduling cannot change a sample.
+#[test]
+#[ignore = "thread proof; run with `cargo test -p rpv-hevcsw -- --ignored`"]
+fn thread_counts_decode_identically() {
+    for name in [
+        "WP_MAIN10_B_Toshiba_3.bit",
+        "AMVP_C_Samsung_6.bit",
+        "POC_A_Bossen_3.bit",
+    ] {
+        let data = vector(name).unwrap_or_else(|| panic!("missing vector {name}"));
+        let serial = decode_with_threads(data.clone(), 1);
+        assert!(!serial.is_empty(), "{name}: no serial output");
+        for threads in [2, 4, 8] {
+            assert_eq!(
+                serial,
+                decode_with_threads(data.clone(), threads),
+                "{name}: {threads} threads differ from the serial decode"
+            );
+        }
+        println!(
+            "{name}: identical for 1/2/4/8 threads ({} bytes)",
+            serial.len()
+        );
+    }
+}
+
 /// Deblocking, SAO and PCM restoration must match the FFmpeg oracle byte for
 /// byte on an intra stream that exercises all three stages.
 #[test]
@@ -270,8 +329,20 @@ fn conformance_sweep() {
     for name in &names {
         let path = dir.join(name);
         let (profile, pix) = probe(&path);
-        let supported = pix == "yuv420p"
-            && matches!(profile.as_str(), "Main" | "Main Still Picture" | "0" | "5");
+        let supported = matches!(
+            pix.as_str(),
+            "yuv420p"
+                | "yuv420p10le"
+                | "yuv420p12le"
+                | "yuv422p10le"
+                | "yuv422p12le"
+                | "yuv444p"
+                | "yuv444p10le"
+                | "yuv444p12le"
+        ) && matches!(
+            profile.as_str(),
+            "Main" | "Main Still Picture" | "Main 10" | "Main 12" | "Rext" | "0" | "5"
+        );
         if !supported {
             println!("{name}: fora ({profile}/{pix})");
             fora += 1;
@@ -316,15 +387,17 @@ fn conformance_sweep() {
         "conformance sweep: {igual} igual, {diferente} diferente, {fora} fora (of {} vectors)",
         names.len()
     );
-    // 162 exact vectors measured in release on 2026-11-08 after task 613:
-    // RPLM_B closes once RefPicListCol is taken from the slice that contains
-    // the collocated block instead of the last decoded slice of the picture
-    // (spec 8.5.3.2.9, including its per-slice LongTermRefPic). A missing or
-    // unreadable vector must fail this floor instead of silently shrinking
-    // the sweep.
+    // 186 exact vectors measured in release on 2026-11-08 after task 621:
+    // 4:2:2/4:4:4 chroma coding (two square sub-TUs, 4:4:4 per-PU chroma
+    // modes, CBF inheritance, chroma QP and SAO scale, cross-component
+    // prediction, 4:4:4 chroma reference filtering), chroma interpolation
+    // phases for non-subsampled axes, 32x32 chroma scaling lists derived from
+    // 16x16, and 4:2:2 NxN chroma CBF inheritance closed the last RExt
+    // vectors. A missing or unreadable vector must fail this floor instead of
+    // silently shrinking the sweep.
     assert!(
-        igual >= 162,
-        "sweep floor: expected at least 162 exact vectors, got {igual}"
+        igual >= 186,
+        "sweep floor: expected at least 186 exact vectors, got {igual}"
     );
     assert_eq!(
         diferente, 0,
@@ -381,4 +454,37 @@ fn generated_streamed_access_units_match_literal_ffmpeg_hashes() {
             "622b0912c906b2cac4bf18a3f8c51975"
         ]
     );
+}
+
+#[test]
+fn generated_frame_batches_match_literal_hashes_at_all_thread_counts() {
+    for threads in [1, 2, 4, 8] {
+        let mut dec = rpv_hevcsw::Decoder::with_threads(&info(), threads).unwrap();
+        dec.send(&packet(include_bytes!("data/tiny.hevc").to_vec()))
+            .unwrap();
+        dec.drain().unwrap();
+        let mut output = Vec::new();
+        while let Some(frame) = dec.receive().unwrap() {
+            for plane in frame.planes {
+                output.extend(plane.data);
+            }
+        }
+        assert_eq!(output.len(), 4 * 64 * 64 * 3 / 2);
+        let hashes: Vec<_> = output
+            .as_chunks::<{ 64 * 64 * 3 / 2 }>()
+            .0
+            .iter()
+            .map(|frame| md5(frame))
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                "f8f9e0aebd99555a270453e980c1aaf4",
+                "6d14d76935f69cbe2179686e93d7a4f1",
+                "1304d595a653a5dc6c8747efcddd0f5f",
+                "622b0912c906b2cac4bf18a3f8c51975"
+            ],
+            "{threads} threads"
+        );
+    }
 }

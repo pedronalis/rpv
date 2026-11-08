@@ -7,23 +7,30 @@ const FILTER_SIZE: [i32; 5] = [10, 7, 1, 0, 10];
 
 pub struct Refs {
     /// top-left followed by `2*w` top samples.
-    pub above: Vec<u8>,
+    pub above: Vec<i32>,
     /// top-left followed by `2*h` left samples.
-    pub left: Vec<u8>,
+    pub left: Vec<i32>,
 }
 
-pub fn filter_refs(r: &Refs, w: usize, h: usize, is_luma: bool, strong: bool) -> Refs {
+pub fn filter_refs(
+    r: &Refs,
+    w: usize,
+    h: usize,
+    is_luma: bool,
+    strong: bool,
+    bit_depth: u8,
+) -> Refs {
     let mut above = r.above.clone();
     let mut left = r.left.clone();
     let width2 = 2 * w;
     let height2 = 2 * h;
     let use_strong = if is_luma && strong && w == 32 && h == 32 {
-        let threshold = 1 << 3;
-        let bottom_left = i32::from(left[height2]);
-        let top_left = i32::from(above[0]);
-        let top_right = i32::from(above[width2]);
-        let bilinear_left = ((bottom_left + top_left) - 2 * i32::from(left[h])).abs() < threshold;
-        let bilinear_above = ((top_left + top_right) - 2 * i32::from(above[w])).abs() < threshold;
+        let threshold = 1 << (bit_depth - 5);
+        let bottom_left = left[height2];
+        let top_left = above[0];
+        let top_right = above[width2];
+        let bilinear_left = ((bottom_left + top_left) - 2 * left[h]).abs() < threshold;
+        let bilinear_above = ((top_left + top_right) - 2 * above[w]).abs() < threshold;
         bilinear_left && bilinear_above
     } else {
         false
@@ -31,33 +38,24 @@ pub fn filter_refs(r: &Refs, w: usize, h: usize, is_luma: bool, strong: bool) ->
     if use_strong {
         let shift_h = h.trailing_zeros() + 1;
         let shift_w = w.trailing_zeros() + 1;
-        let bottom_left = i32::from(left[height2]);
-        let top_left = i32::from(above[0]);
-        let top_right = i32::from(above[width2]);
+        let bottom_left = left[height2];
+        let top_left = above[0];
+        let top_right = above[width2];
         for i in 1..height2 {
-            left[i] = (((i as i32) * bottom_left + ((height2 - i) as i32) * top_left + h as i32)
-                >> shift_h) as u8;
+            left[i] = ((i as i32) * bottom_left + ((height2 - i) as i32) * top_left + h as i32)
+                >> shift_h;
         }
         for i in 1..width2 {
-            above[i] = ((((width2 - i) as i32) * top_left + (i as i32) * top_right + w as i32)
-                >> shift_w) as u8;
+            above[i] =
+                (((width2 - i) as i32) * top_left + (i as i32) * top_right + w as i32) >> shift_w;
         }
     } else {
         for i in 1..height2 {
-            left[i] = ((i32::from(r.left[i + 1])
-                + 2 * i32::from(r.left[i])
-                + i32::from(r.left[i - 1])
-                + 2)
-                >> 2) as u8;
+            left[i] = (r.left[i + 1] + 2 * r.left[i] + r.left[i - 1] + 2) >> 2;
         }
-        left[0] = ((i32::from(r.left[1]) + 2 * i32::from(r.left[0]) + i32::from(r.above[1]) + 2)
-            >> 2) as u8;
+        left[0] = (r.left[1] + 2 * r.left[0] + r.above[1] + 2) >> 2;
         for i in 1..width2 {
-            above[i] = ((i32::from(r.above[i + 1])
-                + 2 * i32::from(r.above[i])
-                + i32::from(r.above[i - 1])
-                + 2)
-                >> 2) as u8;
+            above[i] = (r.above[i + 1] + 2 * r.above[i] + r.above[i - 1] + 2) >> 2;
         }
         above[0] = left[0];
     }
@@ -87,31 +85,35 @@ pub fn wants_filter(
 fn dc_value(r: &Refs, w: usize, h: usize) -> i32 {
     let mut sum = 0i32;
     for i in 0..w {
-        sum += i32::from(r.above[i + 1]);
+        sum += r.above[i + 1];
     }
     for i in 0..h {
-        sum += i32::from(r.left[i + 1]);
+        sum += r.left[i + 1];
     }
     (sum + w as i32) / (w + h) as i32
 }
 
-pub fn predict(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, _strong: bool) -> Vec<u8> {
-    let mut out = vec![0u8; w * h];
+pub fn predict(
+    r: &Refs,
+    w: usize,
+    h: usize,
+    mode: u8,
+    is_luma: bool,
+    _strong: bool,
+    max: i32,
+) -> Vec<i32> {
+    let mut out = vec![0i32; w * h];
     if mode == 0 {
-        let bottom_left = i32::from(r.left[h + 1]);
-        let top_right = i32::from(r.above[w + 1]);
+        let bottom_left = r.left[h + 1];
+        let top_right = r.above[w + 1];
         let shift_h = w.trailing_zeros();
         let shift_v = h.trailing_zeros();
         let mut left_col = [0i32; 65];
         let mut top_row = [0i32; 65];
         let mut bottom_row = [0i32; 64];
         let mut right_col = [0i32; 64];
-        for k in 0..=w {
-            top_row[k] = i32::from(r.above[k + 1]);
-        }
-        for k in 0..=h {
-            left_col[k] = i32::from(r.left[k + 1]);
-        }
+        top_row[..=w].copy_from_slice(&r.above[1..=w + 1]);
+        left_col[..=h].copy_from_slice(&r.left[1..=h + 1]);
         for k in 0..w {
             bottom_row[k] = bottom_left - top_row[k];
             top_row[k] <<= shift_v;
@@ -125,31 +127,38 @@ pub fn predict(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, _strong: b
             for x in 0..w {
                 hor += right_col[y];
                 top_row[x] += bottom_row[x];
-                out[y * w + x] = ((hor + top_row[x]) >> (shift_h + 1)) as u8;
+                out[y * w + x] = ((hor + top_row[x]) >> (shift_h + 1)).clamp(0, max);
             }
         }
         return out;
     }
     if mode == 1 {
         let dc = dc_value(r, w, h);
-        out.fill(dc as u8);
+        out.fill(dc.clamp(0, max));
         if is_luma && w <= 16 && h <= 16 {
-            out[0] = ((i32::from(r.above[1]) + i32::from(r.left[1]) + 2 * dc + 2) >> 2) as u8;
+            out[0] = ((r.above[1] + r.left[1] + 2 * dc + 2) >> 2).clamp(0, max);
             for x in 1..w {
-                out[x] = ((i32::from(r.above[x + 1]) + 3 * i32::from(out[x]) + 2) >> 2) as u8;
+                out[x] = ((r.above[x + 1] + 3 * out[x] + 2) >> 2).clamp(0, max);
             }
             for y in 1..h {
-                out[y * w] =
-                    ((i32::from(r.left[y + 1]) + 3 * i32::from(out[y * w]) + 2) >> 2) as u8;
+                out[y * w] = ((r.left[y + 1] + 3 * out[y * w] + 2) >> 2).clamp(0, max);
             }
         }
         return out;
     }
-    predict_angular(r, w, h, mode, is_luma, &mut out);
+    predict_angular(r, w, h, mode, is_luma, max, &mut out);
     out
 }
 
-fn predict_angular(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, out: &mut [u8]) {
+fn predict_angular(
+    r: &Refs,
+    w: usize,
+    h: usize,
+    mode: u8,
+    is_luma: bool,
+    max: i32,
+    out: &mut [i32],
+) {
     let vertical = mode >= 18;
     let angle_mode = if vertical {
         i32::from(mode) - 26
@@ -170,16 +179,8 @@ fn predict_angular(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, out: &
     let mut side = vec![0i32; 5 * n + 4];
     // Compact index 0 is the top-left sample.
     for i in 0..=2 * n {
-        main[base + i] = if vertical {
-            i32::from(r.above[i])
-        } else {
-            i32::from(r.left[i])
-        };
-        side[base + i] = if vertical {
-            i32::from(r.left[i])
-        } else {
-            i32::from(r.above[i])
-        };
+        main[base + i] = if vertical { r.above[i] } else { r.left[i] };
+        side[base + i] = if vertical { r.left[i] } else { r.above[i] };
     }
     if intra_angle < 0 {
         let mut sum = 128i32;
@@ -200,17 +201,17 @@ fn predict_angular(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, out: &
     if transposed {
         std::mem::swap(&mut width, &mut height);
     }
-    let mut tmp = vec![0u8; width * height];
+    let mut tmp = vec![0i32; width * height];
     if intra_angle == 0 {
         for y in 0..height {
             for x in 0..width {
-                tmp[y * width + x] = main[ptr + x + 1] as u8;
+                tmp[y * width + x] = main[ptr + x + 1].clamp(0, max);
             }
         }
         if is_luma && w <= 16 && h <= 16 {
             for y in 0..height {
-                let v = i32::from(tmp[y * width]) + ((side[ptr + y + 1] - side[ptr]) >> 1);
-                tmp[y * width] = v.clamp(0, 255) as u8;
+                let v = tmp[y * width] + ((side[ptr + y + 1] - side[ptr]) >> 1);
+                tmp[y * width] = v.clamp(0, max);
             }
         }
     } else {
@@ -221,11 +222,12 @@ fn predict_angular(r: &Refs, w: usize, h: usize, mode: u8, is_luma: bool, out: &
             for x in 0..width {
                 let idx = (ptr as i32 + delta_int + x as i32 + 1) as usize;
                 if delta_frac == 0 {
-                    tmp[y * width + x] = main[idx] as u8;
+                    tmp[y * width + x] = main[idx].clamp(0, max);
                 } else {
                     let a = main[idx];
                     let b = main[idx + 1];
-                    tmp[y * width + x] = (((32 - delta_frac) * a + delta_frac * b + 16) >> 5) as u8;
+                    tmp[y * width + x] =
+                        (((32 - delta_frac) * a + delta_frac * b + 16) >> 5).clamp(0, max);
                 }
             }
         }

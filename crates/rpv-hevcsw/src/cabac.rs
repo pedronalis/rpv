@@ -394,7 +394,7 @@ impl<'a> Cabac<'a> {
                 self.bits_needed -= 8;
             }
         }
-        thread_local! { static BINTRACE: bool = std::env::var_os("RPV_BINTRACE").is_some(); }
+        thread_local! { static BINTRACE: bool = debug_flag!("RPV_BINTRACE"); }
         if BINTRACE.with(|t| *t) {
             eprintln!(
                 "HBIN {} {} {} {} {} {}",
@@ -423,7 +423,7 @@ impl<'a> Cabac<'a> {
                 0
             }
         };
-        thread_local! { static EPTRACE: bool = std::env::var_os("RPV_EPTRACE").is_some(); }
+        thread_local! { static EPTRACE: bool = debug_flag!("RPV_EPTRACE"); }
         if EPTRACE.with(|t| *t) {
             eprintln!("HEP {} {} {} {}", self.bin_n, r, self.range, self.value);
         }

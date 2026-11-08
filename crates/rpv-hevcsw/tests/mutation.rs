@@ -29,13 +29,17 @@ fn xorshift(state: &mut u64) -> u64 {
 #[test]
 #[ignore = "external HEVC FATE seed; RPV_FUZZ_SECS=600 for a full run"]
 fn mutated_streams_never_panic() {
-    let Some(mut seed) = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/conformance/hevc/fate/ipcm_A_NEC_2.bit"),
-    )
-    .ok() else {
-        panic!("required HEVC fuzz seed unavailable");
-    };
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/conformance/hevc/fate");
+    let mut seeds = Vec::new();
+    for name in [
+        "ipcm_A_NEC_2.bit",
+        "DBLK_A_MAIN10_VIXS_2.bit",
+        "IPCM_A_RExt_NEC.bit",
+        "IPCM_B_RExt_NEC.bit",
+    ] {
+        seeds.push(std::fs::read(base.join(name)).expect("required HEVC fuzz seed unavailable"));
+    }
     let secs = std::env::var("RPV_FUZZ_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -45,7 +49,7 @@ fn mutated_streams_never_panic() {
     let mut runs = 0u64;
     while Instant::now() < deadline {
         runs += 1;
-        let mut data = seed.clone();
+        let mut data = seeds[(runs as usize) % seeds.len()].clone();
         let flips = 1 + (xorshift(&mut rng) % 8) as usize;
         for _ in 0..flips {
             let i = (xorshift(&mut rng) as usize) % data.len();
@@ -63,11 +67,6 @@ fn mutated_streams_never_panic() {
             data,
         });
         while let Ok(Some(_)) = dec.receive() {}
-        seed = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-data/conformance/hevc/fate/ipcm_A_NEC_2.bit"),
-        )
-        .unwrap();
     }
     eprintln!("fuzz runs: {runs}");
 }

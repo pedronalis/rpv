@@ -251,7 +251,9 @@ pub fn decode(br: &mut BitReader, width: usize, height: usize) -> Result<Bitplan
                     }
                 }
                 if !height.is_multiple_of(2) {
-                    let row = height - 1;
+                    // The 3x2 layout starts at the second row, so the skipped
+                    // odd row is the first one (SMPTE 421M 7.1.7).
+                    let row = 0;
                     if !br.read_bool()? {
                         for x in left..width {
                             bits[row * width + x] = 0;
@@ -354,5 +356,16 @@ mod tests {
         let p = plane(&[1, 0]);
         assert!(p.get(0, 0, 2));
         assert!(!p.get(1, 0, 2));
+    }
+
+    /// NORM6 with an odd height starts its 3x2 layout on the second row; the
+    /// row that is coded separately is row 0, not the last row.
+    #[test]
+    fn norm6_odd_height_skips_the_first_row() {
+        // invert = 0, imode NORM6 (symbol 3 -> bits 11), one six-bit zero
+        // pattern for rows 1-2, then row skip 1 with bits 1,1,1 for row 0.
+        let mut br = BitReader::new(&[0x7f]);
+        let plane = decode(&mut br, 3, 3).unwrap();
+        assert_eq!(plane.bits, vec![1, 1, 1, 0, 0, 0, 0, 0, 0]);
     }
 }
