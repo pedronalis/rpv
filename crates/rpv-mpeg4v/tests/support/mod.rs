@@ -63,6 +63,77 @@ fn decode_avi(path: &Path) -> (Vec<VideoFrame>, Option<String>) {
     (frames, error)
 }
 
+pub fn decode_avi_limit(path: &Path, limit: usize) -> (Vec<VideoFrame>, Option<String>) {
+    let mut demux = rpv_avi::AviDemuxer::open_unpacked(path)
+        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+    let video = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap_or_else(|| panic!("{} has no video stream", path.display()))
+        .clone();
+    let mut decoder = Decoder::new();
+    let mut frames = Vec::new();
+    let mut error = None;
+    while frames.len() < limit {
+        let Some(packet) = demux.read_packet().expect("read avi packet") else {
+            break;
+        };
+        if packet.stream != video.index {
+            continue;
+        }
+        if let Err(cause) = decoder.send(&packet) {
+            error = Some(cause.to_string());
+            break;
+        }
+        while let Some(frame) = decoder.receive().expect("receive") {
+            frames.push(frame);
+        }
+    }
+    decoder.flush();
+    while let Some(frame) = decoder.receive().expect("receive") {
+        frames.push(frame);
+    }
+    (frames, error)
+}
+
+pub fn oracle_hashes_cpu0(path: &Path, limit: usize) -> Result<Vec<String>, String> {
+    // The installed CLI selects inexact SIMD half-pel kernels and the Xvid
+    // IDCT. FATE and the portable reference are the C paths, so disable SIMD
+    // and force the simple IDCT when comparing large real files.
+    let out = Command::new("/usr/bin/ffmpeg")
+        .args(["-v", "error", "-threads", "1", "-cpuflags", "0"])
+        .args(["-idct", "simple", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            &limit.to_string(),
+            "-noautoscale",
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .map_err(|error| format!("run ffmpeg on {}: {error}", path.display()))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return Err(format!(
+            "ffmpeg failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split(',').next_back())
+        .map(|hash| hash.trim().to_string())
+        .collect())
+}
+
 pub fn frame_bytes(frame: &VideoFrame) -> Vec<u8> {
     let mut out = Vec::new();
     for plane in &frame.planes {

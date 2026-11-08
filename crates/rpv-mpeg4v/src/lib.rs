@@ -243,7 +243,8 @@ impl Decoder {
 
     fn parse_vol(&mut self, data: &[u8]) -> Result<()> {
         let seq = parse_vol_header(data)?;
-        self.time = TimeState::new();
+        // A repeated VOL (AVI keyframes store one per packet) must not reset
+        // the VOP time base: FFmpeg keeps the picture clock across headers.
         self.time.time_increment_bits = seq.time_increment_bits;
         self.seq = Some(seq);
         self.ref_a = None;

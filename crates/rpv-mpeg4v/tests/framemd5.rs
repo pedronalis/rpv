@@ -79,6 +79,35 @@ fn conformance_framemd5() {
 }
 
 #[test]
+#[ignore = "real Xvid AVI, first 3000 frames, reference C FFmpeg framemd5"]
+fn conformance_real_avi() {
+    let path = Path::new("/media/SSD/Documentarios/The Mark of Cain (2000, Alix Lambert)/The Mark of Cain (2000, Alix Lambert).avi");
+    if !path.exists() {
+        panic!("missing real XviD sample: {}", path.display());
+    }
+    let limit = 3000;
+    let (ours, error) = support::decode_avi_limit(path, limit);
+    let want = support::oracle_hashes_cpu0(path, limit).unwrap_or_else(|error| panic!("{error}"));
+    let hashes: Vec<String> = ours
+        .iter()
+        .map(|frame| support::md5(&support::frame_bytes(frame)))
+        .collect();
+    let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
+    println!(
+        "{}: {} decoded, {} oracle, {matching} equal{}",
+        path.file_name().unwrap().to_string_lossy(),
+        hashes.len(),
+        want.len(),
+        error
+            .as_deref()
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default()
+    );
+    assert_eq!(want.len(), limit);
+    assert_eq!(matching, want.len());
+}
+
+#[test]
 #[ignore = "extra Xvid sample against the default FFmpeg framemd5 oracle"]
 fn conformance_xvid_trac() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

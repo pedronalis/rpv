@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use rpv_core::{Demuxer, Packet, StreamKind, VideoDecoder, VideoFrame};
 use rpv_mpeg4v::Decoder;
@@ -60,6 +61,40 @@ fn decode_avi(path: &Path, limit: usize) -> Vec<VideoFrame> {
     frames
 }
 
+fn bench_avi(path: &Path, limit: usize) {
+    let mut demux = rpv_avi::AviDemuxer::open_unpacked(path).unwrap();
+    let video = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut decoder = Decoder::new();
+    let start = Instant::now();
+    let mut frames = 0usize;
+    while frames < limit {
+        let Some(packet) = demux.read_packet().unwrap() else {
+            break;
+        };
+        if packet.stream != video.index {
+            continue;
+        }
+        decoder.send(&packet).unwrap();
+        while decoder.receive().unwrap().is_some() {
+            frames += 1;
+        }
+    }
+    decoder.flush();
+    while decoder.receive().unwrap().is_some() {
+        frames += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    eprintln!(
+        "bench frames={frames} seconds={elapsed:.3} fps={:.1}",
+        frames as f64 / elapsed
+    );
+}
+
 fn decode_elementary(path: &Path) -> Vec<VideoFrame> {
     let data = std::fs::read(path).unwrap();
     let mut decoder = Decoder::new();
@@ -87,14 +122,21 @@ fn main() {
     let path = args.next().expect("path");
     let mut limit = usize::MAX;
     let mut raw = false;
+    let mut bench = false;
     for arg in args {
         if arg == "--raw" {
             raw = true;
+        } else if arg == "--bench" {
+            bench = true;
         } else if let Ok(value) = arg.parse() {
             limit = value;
         }
     }
     let path = Path::new(&path);
+    if bench {
+        bench_avi(path, limit);
+        return;
+    }
     let frames = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("avi"))
