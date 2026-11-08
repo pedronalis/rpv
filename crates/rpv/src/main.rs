@@ -434,6 +434,8 @@ impl ApplicationHandler for App {
             .with_title("rpv")
             .with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         // Window class / app id "rpv", so compositor rules can target the player (sets X11 WM_CLASS too).
+        // On Windows this is a documented no-op: Win32 uses winit's default window class and has
+        // no per-window application id.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let attrs =
             winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "rpv", "rpv");
