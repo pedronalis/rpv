@@ -1599,6 +1599,14 @@ name = "rpv-core"
 version = "0.1.0"
 
 [[package]]
+name = "rpv-dnxhd"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mp4",
+]
+
+[[package]]
 name = "rpv-dsp"
 version = "0.1.0"
 dependencies = [
