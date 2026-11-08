@@ -1796,6 +1796,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vc1"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-vkvideo"
 version = "0.1.0"
 dependencies = [

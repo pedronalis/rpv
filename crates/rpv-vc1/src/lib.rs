@@ -1,0 +1,275 @@
+//! VC-1 / WMV3 header parsing.
+//!
+//! This crate is the first stage of the software VC-1 decoder: it parses the
+//! Advanced-profile sequence header, its entry point and the Simple/Main
+//! sequence header. Picture decoding (macroblocks, transforms, overlap
+//! smoothing, in-loop filter and motion compensation) is not implemented yet,
+//! so the crate deliberately exposes no `VideoDecoder`.
+#![forbid(unsafe_code)]
+
+mod bits;
+
+use bits::BitReader;
+use rpv_core::{Error, Result};
+
+pub const PROFILE_SIMPLE: u8 = 0;
+pub const PROFILE_MAIN: u8 = 1;
+pub const PROFILE_COMPLEX: u8 = 2;
+pub const PROFILE_ADVANCED: u8 = 3;
+
+/// Advanced-profile sequence header (`0x0000010F`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceHeader {
+    pub profile: u8,
+    pub level: Option<u8>,
+    pub chroma_format: u8,
+    pub max_coded_width: u32,
+    pub max_coded_height: u32,
+    pub interlace: bool,
+    pub tfcntrflag: bool,
+    pub finterpflag: bool,
+    pub postprocflag: bool,
+    pub broadcast: bool,
+    pub psf: bool,
+    pub hrd_param_flag: bool,
+    pub hrd_num_leaky_buckets: u8,
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
+}
+
+/// Advanced-profile entry point (`0x0000010E`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryPoint {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub loop_filter: bool,
+    pub fastuvmc: bool,
+    pub extended_mv: bool,
+    pub extended_dmv: bool,
+    pub dquant: u8,
+    pub vstransform: bool,
+    pub overlap: bool,
+    pub quantizer_mode: u8,
+    pub range_mapy: Option<u8>,
+    pub range_mapuv: Option<u8>,
+}
+
+fn invalid(message: &'static str) -> Error {
+    Error::Invalid(format!("vc1: {message}"))
+}
+
+/// Parse an Advanced-profile sequence header payload (without the start code).
+pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
+    let mut br = BitReader::new(payload);
+    let profile = br.read(2)? as u8;
+    if profile != PROFILE_ADVANCED {
+        return parse_simple_sequence_header(&mut br, profile);
+    }
+    let level = br.read(3)? as u8;
+    let chroma_format = br.read(2)? as u8;
+    if chroma_format != 1 {
+        return Err(Error::Unsupported(
+            "vc1: only 4:2:0 chroma is supported".into(),
+        ));
+    }
+    let _frmrtq = br.read(3)?;
+    let _bitrtq = br.read(5)?;
+    let postprocflag = br.read_bool()?;
+    let max_coded_width = (br.read(12)? + 1) << 1;
+    let max_coded_height = (br.read(12)? + 1) << 1;
+    let broadcast = br.read_bool()?;
+    let interlace = br.read_bool()?;
+    let tfcntrflag = br.read_bool()?;
+    let finterpflag = br.read_bool()?;
+    let _reserved = br.read(1)?;
+    let psf = br.read_bool()?;
+    if psf {
+        return Err(Error::Unsupported(
+            "vc1: progressive segmented frame mode".into(),
+        ));
+    }
+    let mut display_width = None;
+    let mut display_height = None;
+    if br.read_bool()? {
+        let width = br.read(14)? + 1;
+        let height = br.read(14)? + 1;
+        display_width = Some(width);
+        display_height = Some(height);
+        if br.read_bool()? {
+            let aspect = br.read(4)? as u8;
+            if aspect == 15 {
+                let _sar_w = br.read(8)? + 1;
+                let _sar_h = br.read(8)? + 1;
+            }
+        }
+        if br.read_bool()? {
+            if br.read_bool()? {
+                let _num = br.read(16)? + 1;
+            } else {
+                let _nr = br.read(8)?;
+                let _dr = br.read(4)?;
+            }
+        }
+        if br.read_bool()? {
+            let _primaries = br.read(8)?;
+            let _transfer = br.read(8)?;
+            let _matrix = br.read(8)?;
+        }
+    }
+    let hrd_param_flag = br.read_bool()?;
+    let mut hrd_num_leaky_buckets = 0u8;
+    if hrd_param_flag {
+        let buckets = br.read(5)?;
+        if buckets > 31 {
+            return Err(invalid("too many HRD leaky buckets"));
+        }
+        hrd_num_leaky_buckets = buckets as u8;
+        let _bitrate_exponent = br.read(4)?;
+        let _buffer_exponent = br.read(4)?;
+        for _ in 0..buckets {
+            let _rate = br.read(16)?;
+            let _buffer = br.read(16)?;
+        }
+    }
+    Ok(SequenceHeader {
+        profile,
+        level: Some(level),
+        chroma_format,
+        max_coded_width,
+        max_coded_height,
+        interlace,
+        tfcntrflag,
+        finterpflag,
+        postprocflag,
+        broadcast,
+        psf,
+        hrd_param_flag,
+        hrd_num_leaky_buckets,
+        display_width,
+        display_height,
+    })
+}
+
+fn parse_simple_sequence_header(br: &mut BitReader, profile: u8) -> Result<SequenceHeader> {
+    let _res_y411 = br.read_bool()?;
+    let res_sprite = br.read_bool()?;
+    let _frmrtq = br.read(3)?;
+    let _bitrtq = br.read(5)?;
+    let _loop_filter = br.read_bool()?;
+    let _res_x8 = br.read_bool()?;
+    let _multires = br.read_bool()?;
+    let res_fasttx = br.read_bool()?;
+    let fastuvmc = br.read_bool()?;
+    let extended_mv = br.read_bool()?;
+    let _dquant = br.read(2)?;
+    let vstransform = br.read_bool()?;
+    let _res_transtab = br.read_bool()?;
+    let _overlap = br.read_bool()?;
+    let _resync_marker = br.read_bool()?;
+    let _rangered = br.read_bool()?;
+    let _max_b_frames = br.read(3)?;
+    let _quantizer_mode = br.read(2)?;
+    let _finterpflag = br.read_bool()?;
+    if profile == PROFILE_SIMPLE && (!fastuvmc || extended_mv || vstransform) {
+        return Err(invalid("invalid Simple-profile feature flags"));
+    }
+    let mut width = 0;
+    let mut height = 0;
+    if res_sprite {
+        width = br.read(11)?;
+        height = br.read(11)?;
+        let _frame_rate = br.read(5)?;
+        let _res_x8 = br.read(1)?;
+        if br.read_bool()? {
+            return Err(Error::Unsupported("vc1: sprite DC VLC".into()));
+        }
+        let _slice_code = br.read(3)?;
+    } else {
+        let _res_rtm_flag = br.read_bool()?;
+        if !res_fasttx {
+            let _reserved = br.read(16)?;
+        }
+    }
+    Ok(SequenceHeader {
+        profile,
+        level: None,
+        chroma_format: 1,
+        max_coded_width: width,
+        max_coded_height: height,
+        interlace: false,
+        tfcntrflag: false,
+        finterpflag: false,
+        postprocflag: false,
+        broadcast: false,
+        psf: false,
+        hrd_param_flag: false,
+        hrd_num_leaky_buckets: 0,
+        display_width: None,
+        display_height: None,
+    })
+}
+
+/// Parse an Advanced-profile entry point payload (without the start code).
+pub fn parse_entry_point(payload: &[u8], sequence: &SequenceHeader) -> Result<EntryPoint> {
+    if sequence.profile != PROFILE_ADVANCED {
+        return Err(invalid("entry point only exists for Advanced profile"));
+    }
+    let mut br = BitReader::new(payload);
+    let _broken_link = br.read_bool()?;
+    let _closed_entry = br.read_bool()?;
+    let _panscanflag = br.read_bool()?;
+    let _refdist_flag = br.read_bool()?;
+    let loop_filter = br.read_bool()?;
+    let fastuvmc = br.read_bool()?;
+    let extended_mv = br.read_bool()?;
+    let dquant = br.read(2)? as u8;
+    let vstransform = br.read_bool()?;
+    let overlap = br.read_bool()?;
+    let quantizer_mode = br.read(2)? as u8;
+    for _ in 0..sequence.hrd_num_leaky_buckets {
+        let _hrd_full = br.read(8)?;
+    }
+    let (coded_width, coded_height) = if br.read_bool()? {
+        ((br.read(12)? + 1) << 1, (br.read(12)? + 1) << 1)
+    } else {
+        (sequence.max_coded_width, sequence.max_coded_height)
+    };
+    let extended_dmv = if extended_mv { br.read_bool()? } else { false };
+    let range_mapy = if br.read_bool()? {
+        Some(br.read(3)? as u8)
+    } else {
+        None
+    };
+    let range_mapuv = if br.read_bool()? {
+        Some(br.read(3)? as u8)
+    } else {
+        None
+    };
+    Ok(EntryPoint {
+        coded_width,
+        coded_height,
+        loop_filter,
+        fastuvmc,
+        extended_mv,
+        extended_dmv,
+        dquant,
+        vstransform,
+        overlap,
+        quantizer_mode,
+        range_mapy,
+        range_mapuv,
+    })
+}
+
+/// Locate the payload of the first start code with the given value.
+pub fn find_start_code(data: &[u8], code: u8) -> Option<&[u8]> {
+    let mut index = 0;
+    while index + 4 <= data.len() {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 && data[index + 3] == code
+        {
+            return Some(&data[index + 4..]);
+        }
+        index += 1;
+    }
+    None
+}
