@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+pub mod dsp;
 
 use bits::BitReader;
 use rpv_core::{Error, Result};
