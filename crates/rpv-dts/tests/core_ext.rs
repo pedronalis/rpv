@@ -1,9 +1,9 @@
 //! Core extension channels (XCh, XXCH) against FFmpeg's float output.
 //!
 //! The decoder's default mode also reconstructs the core extensions; the
-//! reference here is `ffmpeg -f f32le` with extensions enabled. X96 is decoded
-//! at 96 kHz but only through the fixed-point bank, so its float output is not
-//! bit comparable yet and is tracked in the task report.
+//! reference here is `ffmpeg -f f32le` with extensions enabled. X96 uses the
+//! 64-band float synthesis bank at 96 kHz, so it is compared against the same
+//! float reference within the core's `2e-6` tolerance.
 
 use rpv_core::{Codec, Rational, StreamInfo, StreamKind};
 use rpv_dts::Decoder;
@@ -163,7 +163,6 @@ fn fate_xxch_71() {
 }
 
 #[test]
-#[ignore = "X96 is decoded through the fixed-point bank only; float output differs from ffmpeg"]
 fn fate_x96_51() {
     check(
         "x96_51_24_96_1509",
@@ -172,7 +171,6 @@ fn fate_x96_51() {
 }
 
 #[test]
-#[ignore = "X96 is decoded through the fixed-point bank only; float output differs from ffmpeg"]
 fn fate_x96_xxch_71() {
     check(
         "x96_xxch_71_24_96_3840",

@@ -462,9 +462,12 @@ impl XllDecoder {
                 }
                 let idx = index - DMIXTABLE_OFFSET;
                 let scale = t::DMIXTABLE[idx + DMIXTABLE_OFFSET];
-                scale_inv = (t::INV_DMIXTABLE[idx] ^ sign) - sign;
+                let inv = t::INV_DMIXTABLE[idx];
+                // The coefficients are multiplied by the unsigned inverse
+                // scale; only the stored scale carries the sign.
+                scale_inv = inv;
                 c.dmix_scale[i] = (scale ^ sign) - sign;
-                c.dmix_scale_inv[i] = scale_inv;
+                c.dmix_scale_inv[i] = (inv ^ sign) - sign;
             }
             for _ in 0..c.nchannels {
                 let code = bits.read(9)?;
@@ -1320,7 +1323,7 @@ fn assemble_freq_bands(c: &ChSet, config: &Config) -> [Vec<i32>; CHANNELS_MAX] {
         filter0_at(&mut a[DECI_HISTORY..], &b, coeff[2], len);
         filter0_at(&mut b, &a[DECI_HISTORY..], coeff[3], len);
         for i in 0..8 {
-            let start = DECI_HISTORY - 1 - i;
+            let start = DECI_HISTORY - i;
             filter1_at(&mut a[start..start + len], &b, coeff[i + 4], len);
             filter1_at(&mut b, &a[start..start + len], coeff[i + 12], len);
             filter1_at(&mut a[start..start + len], &b, coeff[i + 4], len);
