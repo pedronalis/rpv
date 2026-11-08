@@ -1,0 +1,17 @@
+{
+  "minimum_equal": 1817,
+  "dither_policy": "PCG RXS-M-XS32, RPV counter packing v1, rectangular +-0.5LSB",
+  "deband_policy": "RPV monotone-cross v1, encoded RGB after transfer before dither, borders preserved, default off",
+  "dither_absolute_tolerance": 0,
+  "deband_absolute_tolerance": 1e-15,
+  "source": {
+    "url": "https://jcgt.org/published/0009/03/02/paper.pdf",
+    "sha256": "76ef5212e4b267e28e6a588f32552cf9d6809f6a1ece9900d0bd3a2a976df70e",
+    "bytes": 1252710
+  },
+  "sha256": {
+    "dither.csv": "6ed46db9a43ffd17c4aa73406ac8dabbadf49ded6fe305403c2d282357e25fdc",
+    "deband.csv": "dccde790baa0e5f6463536a97b59f7cbc310e35944a2fe7bc8d3fa44eddecccb"
+  },
+  "generator_sha256": "574d5665944b736c6dd9f5b080835bda5ed22b34f9d3a36f00822e14e5668630"
+}

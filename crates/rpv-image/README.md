@@ -119,3 +119,42 @@ monotonicity, no expansion, PQ/HLG input and deterministic state transitions.
 OPENBLAS_NUM_THREADS=1 python3 scripts/phase7-tone-vectors.py
 quiet-run cargo test -j4 -p rpv-image --test tone_reference -- --nocapture
 ```
+
+## Noise and deband contract
+
+`noise::dither` is a stateless rectangular PCG RXS-M-XS32 reference. Counter
+packing v1 hashes x/y, then both halves of `source_id` with32-bit wrapping
+arithmetic. The ID identifies the source frame, never the refresh number. Noise
+is in normalized encoded units, open interval±0.5/(2^depth−1), expected mean0.
+Depths8–16 are supported; invalid depth returns0. `quantize` rejects invalid
+depth/nonfinite values and clips input/output to the code range.
+
+**RPV monotone-cross deband v1** operates on normalized encoded RGB **after
+output transfer, before dither/quantization**. Default disabled. An enabled
+sample averages a five-point cross only when all channels are below the local
+range threshold and the center is between both neighbors in each axis. This
+rejects local texture extrema. Borders are preserved exactly, since truncated
+neighbors would misclassify corner texture. Strength mixes the average with the
+original; no in-place feedback or frame history. Radius1–16, threshold0–0.05,
+strength0–1, axes<=32768, total<=16777216pixels. All parameters/finite normalized
+samples are validated before copying. Each RGB-f64 reference buffer is bounded
+at384MiB; this function must **not** enter the production per-frame CPU path.
+
+`scripts/phase7-noise-vectors.py` computes independent integer/Fraction vectors.
+384noise values must match bitwise;1433deband samples have1e-15 tolerance.
+Minimum1817 equal/zero different. Generator/CSV/paper hashes are fixed in
+`noise-oracle.json`. Normal tests have no external dependencies. Separate fixed
+seed statistics over1048576samples check mean<0.001LSB, variance within0.001 of
+1/12,16-bin occupancy within0.00125absolute and amplitude<0.5LSB. Quantization
+bias for8/10bit interior samples is limited to0.01LSB.
+
+The test corpus preserves512edge pixels and512sub-threshold checker pixels
+bitwise; a256pixel banded ramp changes84pixels, at most0.1LSB8bit, zero mean.
+These are bounded CPU pattern proofs, **not** a real-image texture proof or an
+aesthetic comparison with mpv. Deband stays disabled until the GPU/reference
+and real-texture checks in7.6/7.8 pass.
+
+```sh
+python3 scripts/phase7-noise-vectors.py
+quiet-run cargo test -j4 -p rpv-image --test noise_reference -- --nocapture
+```
