@@ -274,7 +274,7 @@ impl AudioSplitter {
 
     fn drain(&mut self, out: &mut Vec<Frame>) {
         loop {
-            while !self.buf.is_empty() && !sync(self.kind, &self.buf) {
+            while self.buf.len() >= 4 && !sync(self.kind, &self.buf) {
                 self.buf.remove(0);
                 self.shift_incoming(1);
                 self.ts = (None, None);

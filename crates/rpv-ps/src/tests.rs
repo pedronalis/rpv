@@ -161,3 +161,30 @@ fn delayed_mpeg_video_keeps_missing_pts_and_interpolates_dts_at_sequence_rate() 
         assert_eq!(packet.dts, Some(dts));
     }
 }
+
+#[test]
+fn audio_sync_header_split_across_pes_keeps_every_frame_byte() {
+    // MPEG-1 Layer II, 192 kbit/s, 48 kHz: a 576-byte frame.
+    let mut frame = vec![0x55; 576];
+    frame[..4].copy_from_slice(&[0xff, 0xfd, 0xa4, 0]);
+    for split in 1..4 {
+        let mut first = frame.clone();
+        first.extend_from_slice(&frame[..split]);
+        let bytes = [
+            pack(),
+            pes_mpeg2(0xc0, Some(9000), None, &first),
+            pack(),
+            pes_mpeg2(0xc0, None, None, &frame[split..]),
+        ]
+        .concat();
+        let mut demux = PsDemuxer::from_bytes(bytes).unwrap();
+        let mut packets = Vec::new();
+        while let Some(packet) = demux.read_packet().unwrap() {
+            packets.push(packet);
+        }
+        assert_eq!(packets.len(), 2, "header split at {split}");
+        assert_eq!(packets[0].data, frame);
+        assert_eq!(packets[1].data, frame);
+        assert_eq!(packets[1].pts, Some(11160));
+    }
+}
