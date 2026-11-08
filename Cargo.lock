@@ -1605,6 +1605,14 @@ name = "rpv-core"
 version = "0.1.0"
 
 [[package]]
+name = "rpv-dnxhd"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mp4",
+]
+
+[[package]]
 name = "rpv-dsp"
 version = "0.1.0"
 dependencies = [
@@ -1695,6 +1703,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-mpeg4v"
+version = "0.1.0"
+dependencies = [
+ "rpv-avi",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-ogg"
 version = "0.1.0"
 dependencies = [
@@ -1741,6 +1758,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-prores"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mp4",
+]
+
+[[package]]
 name = "rpv-ps"
 version = "0.1.0"
 dependencies = [
@@ -1766,6 +1791,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-theora"
+version = "0.1.0"
+dependencies = [
+ "rpv-avi",
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ogg",
+]
+
+[[package]]
 name = "rpv-truehd"
 version = "0.1.0"
 dependencies = [
@@ -1780,6 +1815,13 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-probe",
+]
+
+[[package]]
+name = "rpv-vc1"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]

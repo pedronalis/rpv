@@ -656,6 +656,8 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
         b"hev1" | b"hvc1" => Codec::Hevc,
         b"av01" => Codec::Av1,
         b"vp09" => Codec::Vp9,
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Codec::ProRes,
+        b"AVdn" | b"AVdh" => Codec::Other("dnxhd".into()),
         b"mp4a" => Codec::Aac,
         b"mp4v" => Codec::Mpeg4Asp,
         b"ac-3" => Codec::Ac3,

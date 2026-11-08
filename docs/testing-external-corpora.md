@@ -292,3 +292,27 @@ Duas regressões adicionais da revisão independente: o stub retornava hash vazi
 A ponte Windows continua sendo stub aprovado: construtores retornam `Unsupported`, e não há checksum de oráculo sem a ponte. Não equivale a player funcional, link com bibliotecas FFmpeg Windows, áudio WASAPI ou prova gráfica real. Essas provas continuam na fase 8. O novo caminho de fontes/registro só teve parsing testado em Linux e compilação cruzada; ainda falta execução nativa.
 
 Todos os comandos de build/test usaram `CARGO_TARGET_DIR=target/fase3-build`, `quiet-run`, NI19 absoluto, afinidade0–3 e `-j4`. Compilação cruzada usa o target já instalado; não houve instalação nem push.
+
+
+## Theora/VP3, ProRes, DNxHD/DNxHR, MPEG-4 Part 2 e VC-1 progressivo
+
+Importação fixada em `589d474788cdaa9135334bc5b51926dc5f1c4f45`, sem ligação no player. Inclui as entregas aprovadas até DNxHD; não inclui a continuação entrelaçada do VC-1. O VP8 já estava integrado separadamente. Fixtures normais geradas aqui, todas abaixo de 1 MiB por crate; identidade e restauração nos READMEs de `tests/data`. Os três MOV DNxHD grandes ficam só em `target/native-video-fixtures/dnxhd`, restauráveis do commit aprovado. Os blobs históricos do ancestral não são reescritos.
+
+Suíte normal dos cinco crates: 59 testes passaram, zero falhas; 21 testes externos opt-in. O normal Theora e os testes VC-1 que liam FATE foram separados do corpus externo. Gates externos exigem manifesto SHA-256 não vazio e arquivos com identidade exata; saída parcial/erro/saída vazia da FFmpeg falham, com regressões específicas. Nenhum retorno silencioso por corpus ausente.
+
+Provas locais: Theora/VP3 3 arquivos/132 quadros; ProRes 8/15; VC-1 6/184 (4 Advanced/135 e 2 WMV3/49), todos exatos. DNxHD: 9 FATE e 9 fixtures locais/17 quadros, mais paridade entrelaçada; MPEG4v: 6 FATE/657 quadros, Xvid20 e prefixo real AVI de 3.000/3.000 quadros, exatos. MPEG4v usa a referência C portátil (`-cpuflags 0`/IDCT simples), conforme a entrega aprovada; não é igualdade prometida com toda variante SIMD. Os quatro FATE MPEG4v sem suporte são explicitados no teste. VC-1 entrelaçado continua fora.
+
+Correções de integração com vermelho→verde: flush descarta filas/referências; EOF MPEG4v usa `drain`, inclusive todos os consumidores; cabeçalho Theora é transacional e invalida tabelas derivadas mesmo com QI igual; pacote Theora vazio repete referência sem publicar quadro duplicado. Filas ProRes/DNxHD têm teto de quatro quadros e 64 MiB, testados separadamente. MPEG4v limita entrada/saída e preserva fila/tempo/referências ao recusar pacote; referências entre I/P/B e VOL repetido foram corrigidas, com cinco hashes literais da fixture local. DNxHD recusa zero macroblock rows antes de divisão; VC-1 confere dimensões e planos de referência antes de indexar. O helper AVI respeita o prefixo exato sem quadro extra.
+
+Revisão independente final sem bloqueadores nos deltas de contratos, filas e testes. A aritmética completa dos codecs tem a revisão/oráculos históricos do Claude; esta revisão não é nova auditoria de todos os pixels. Não foi repetida campanha longa de fuzz.
+
+Para repetir os gates externos, corpus somente leitura em `target/fate/{vp3,prores,dnxhd,mpeg4,vc1}` com os manifests versionados, mais o AVI real no caminho do teste:
+
+```sh
+CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH \
+quiet-run nice -n 19 taskset -c 0-3 cargo test --release -j 4 \
+  -p rpv-theora -p rpv-prores -p rpv-dnxhd -p rpv-vc1 --test conformance -- --ignored --nocapture
+CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH \
+quiet-run nice -n 19 taskset -c 0-3 cargo test --release -j 4 \
+  -p rpv-mpeg4v --test framemd5 -- --ignored --nocapture
+```

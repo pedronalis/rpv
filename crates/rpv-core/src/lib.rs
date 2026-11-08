@@ -127,6 +127,10 @@ pub enum PixelFormat {
     Yuv422p10,
     Yuv444p,
     Yuv444p10,
+    Yuv422p12,
+    Yuv444p12,
+    Gbrp10,
+    Gbrp12,
     Nv12,
     P010,
 }

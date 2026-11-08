@@ -1,3 +1,10 @@
+## Estado ativo — 08/11, 08h25: codecs CPU aprovados em integração
+
+- Merge fixado em `589d474788cdaa9135334bc5b51926dc5f1c4f45`: Theora/VP3, ProRes, DNxHD/DNxHR, MPEG4v e VC-1 progressivo, sem ligação no player. VP8 já integrado; VP9 aprovado até `82dd6da` é o próximo merge. VC-1 entrelaçado e performance VP9 tarefa53 continuam fora. Nenhum push/instalação.
+- Cinco crates: 59 testes normais verdes/21 externos opt-in (`/tmp/quiet-run-9jsazcsg.log`). Oráculos finais Theora3/132, ProRes8/15, VC1 6/184, DNxHD9FATE+9locais/17quadros e paridades, zero diferenças (`/tmp/quiet-run-w3g632cr.log`); MPEG4v6/657+Xvid20+AVIreal3000/3000 (`/tmp/quiet-run-ok5avd3w.log`). Clippy workspace/all-targets/-Dwarnings e fmtcheck finais verdes. Fixes de contratos/filas/flush/rollback e corpus com testes vermelho→verde; revisão independente sem bloqueadores. Detalhes e comandos em `docs/testing-external-corpora.md`. Fixtures normais geradas <1MiB por crate; três MOV grandes externos restauráveis por git show.
+- Fase2 encerrada/ACCEPTED; guarda3.8 segue WAITING/bokurano18/baseline, candidato9af/e848 e serviço123932 preservados. Nenhuma GPU concorrente, binário frozen/release intocado. Apenas CPU NI19 absoluto, afinidade0–3/j4/quiet-run, build em target/fase3-build. Cache alheio scripts/__pycache__ preservado.
+- Próximo autorizado: VP9 até82dd6da e testes VP8/VP9 na main; depois áudio/contêineres próprios no player, plano fase7. Tela ligar → priorizar3.8 conforme guarda, sem alterar candidatos em voo.
+
 ## Estado ativo — 08/11, 03h46: fase 2 encerrada; guarda 3.8 rearmada
 
 - **Fase 2 / 2.1–2.11 feitas no escopo autorizado (`15ed6ab`).** Tentativa 7 DPMS ACCEPTED, 01h56–03h39, `target/phase2-dpms-supervisor/run/attempt-0007`. 1.025.986 apresentações, zero atualizações sem quadro novo/relatórios ausentes/cadências incorretas, total máximo6,420ms, pior intervalo6,780ms, jitter>1/2/3ms0/0/0,166,287Hz. Gate ORIGINAL reexecutado e verde, sem `--isolated`. CPU155,58user+355,88system/6174,78s, RSSmáximo388196KiB. Oito reancoragens/nenhuma falha. Zero Xid no journal do intervalo e log privado.
@@ -132,7 +139,7 @@ Branch `main`. Fase 1 implementada; faltam só as medições reais nos dois moni
 
 Fase 2 encerrada em `15ed6ab`; seguir [fase 3, etapa 3.8](docs/plans/2026-11-06-fase3-legendas.md). Guarda corrigida em `444de7e`, serviço `rpv-phase3-8-wait.service` ativo/WAITING (PID123932/invocação8e1ef472c8be4c82bbd7648b8fb48382), candidato9af75b7/SHAe848c327 e16pins conferidos. Ela espera120s contínuos de tela habilitada ligada/isolado livre, verifica fase2parada e DPMSatual; depois executa três integraisASS mais controles90s (~75min). Neste momento, DP-4apagada/HDMIdesabilitada; não alterar telas nem rodarGPUemparalelo quando iniciar. Baseline anteriorpassou, integral interrompida porDPMS foi preservada, sem aprovação indevida.
 
-Enquanto aguarda, continuar as diferenças WebVTT avançadas e consolidar CPU/memória/tinta já medidos. Depois de fechar3.8: integração nativa de áudio/contêineres no player e plano dafase7. Theora/ProRes aprovados para integração CPU semligação; VC1parcial deve ficar separado. Nada de push. Prova física/reinstalação permanecem1.12 comPedro.
+Enquanto aguarda, executar a fila autorizada em08/11: terminar importações CPU aprovadas até589d474 e82dd6da, testar na main sem ligação no player; depois áudio/contêineres nativos e plano fase7. Se tela ligar, voltar à3.8. VC1 entrelaçado e performance VP9 tarefa53 fora. Nada de push. Prova física/reinstalação permanecem1.12 comPedro.
 
 ### Histórico — instrução do supervisor antes da aprovação (substituída pelo estado acima)
 
