@@ -22,7 +22,9 @@ pub(crate) struct Picture<'a> {
     threshold: u8,
     ac_pred_active: bool,
     current_mb: (usize, usize),
-    slice_start_row: usize,
+    resync_mb_x: usize,
+    resync_mb_y: usize,
+    first_slice_line: bool,
     last_mv: [[i16; 2]; 2],
 }
 
@@ -44,7 +46,9 @@ impl<'a> Picture<'a> {
             threshold: 99,
             ac_pred_active: false,
             current_mb: (0, 0),
-            slice_start_row: 0,
+            resync_mb_x: 0,
+            resync_mb_y: 0,
+            first_slice_line: true,
             last_mv: [[0; 2]; 2],
         }
     }
@@ -63,15 +67,42 @@ impl<'a> Picture<'a> {
         self.threshold = header.intra_dc_threshold;
         let mut qscale = header.qscale as i32;
         let mb_count = self.seq.mb_width * self.seq.mb_height;
-        for mb_y in 0..self.seq.mb_height {
-            if mb_y > 0 && self.seq.resync_marker {
-                if let Some(q) = self.try_resync(br, header, mb_count)? {
+        let mut mb_x = 0usize;
+        let mut mb_y = 0usize;
+        self.resync_mb_x = 0;
+        self.resync_mb_y = 0;
+        self.first_slice_line = true;
+        while mb_y < self.seq.mb_height {
+            if !(mb_x == 0 && mb_y == 0) && self.seq.resync_marker {
+                if let Some((q, x, y)) = self.try_resync(br, header, mb_count)? {
                     qscale = q;
-                    self.slice_start_row = mb_y;
+                    self.resync_mb_x = x;
+                    self.resync_mb_y = y;
+                    self.first_slice_line = true;
+                    mb_x = x;
+                    mb_y = y;
+                    continue;
                 }
             }
-            for mb_x in 0..self.seq.mb_width {
-                self.decode_mb(header, br, mb_x, mb_y, &mut qscale, forward, backward)?;
+            if self.resync_mb_x == mb_x && self.resync_mb_y + 1 == mb_y {
+                self.first_slice_line = false;
+            }
+            if let Err(error) =
+                self.decode_mb(header, br, mb_x, mb_y, &mut qscale, forward, backward)
+            {
+                return Err(Error::Invalid(format!(
+                    "{error} at mb {mb_x},{mb_y} bit {} q {}",
+                    br.position(),
+                    qscale
+                )));
+            }
+            if !self.frame.intra[self.frame.mb_index(mb_x, mb_y)] {
+                self.clean_intra_entries(mb_x, mb_y);
+            }
+            mb_x += 1;
+            if mb_x == self.seq.mb_width {
+                mb_x = 0;
+                mb_y += 1;
             }
         }
         Ok(())
@@ -105,7 +136,7 @@ impl<'a> Picture<'a> {
 
         match header.pict_type {
             1 => {
-                let mut cbpc;
+                let mut cbpc = 0;
                 loop {
                     cbpc = vlc::INTRA_MCBPC
                         .decode(br)
@@ -141,18 +172,20 @@ impl<'a> Picture<'a> {
             }
             2 => {
                 has_fwd = true;
-                if br.bit() != 0 {
-                    skip = true;
-                } else {
-                    let mut cbpc;
-                    loop {
-                        cbpc = vlc::INTER_MCBPC
-                            .decode(br)
-                            .ok_or_else(|| Error::Invalid("bad P MCBPC".into()))?;
-                        if cbpc != 20 {
-                            break;
-                        }
+                let mut cbpc = 0;
+                loop {
+                    if br.bit() != 0 {
+                        skip = true;
+                        break;
                     }
+                    cbpc = vlc::INTER_MCBPC
+                        .decode(br)
+                        .ok_or_else(|| Error::Invalid("bad P MCBPC".into()))?;
+                    if cbpc != 20 {
+                        break;
+                    }
+                }
+                if !skip {
                     let dquant = cbpc & 8 != 0;
                     intra = cbpc & 4 != 0;
                     if intra {
@@ -258,16 +291,6 @@ impl<'a> Picture<'a> {
                         }
                     }
                     self.qscale = *qscale;
-                    self.decode_blocks(
-                        br,
-                        &mut blocks,
-                        &mut last,
-                        cbp,
-                        false,
-                        false,
-                        false,
-                        *qscale,
-                    )?;
                     if direct {
                         let (mx, my) = if modb1 {
                             (0, 0)
@@ -309,6 +332,16 @@ impl<'a> Picture<'a> {
                             has_bwd = true;
                         }
                     }
+                    self.decode_blocks(
+                        br,
+                        &mut blocks,
+                        &mut last,
+                        cbp,
+                        false,
+                        false,
+                        false,
+                        *qscale,
+                    )?;
                 }
             }
             _ => return Err(Error::Unsupported("MPEG-4 sprite VOP".into())),
@@ -350,7 +383,7 @@ impl<'a> Picture<'a> {
             if has_bwd {
                 let reference =
                     backward.ok_or_else(|| Error::Invalid("missing backward reference".into()))?;
-                self.motion(reference, mb_x, mb_y, &bwd, is_8x8, true, false);
+                self.motion(reference, mb_x, mb_y, &bwd, is_8x8, has_fwd, false);
             }
         }
         self.reconstruct(&blocks, &last, cbp, intra, mb_x, mb_y);
@@ -584,18 +617,24 @@ impl<'a> Picture<'a> {
         } else {
             let plane = n - 4;
             a = self.dc_c_at(mb_x as isize - 1, mb_y as isize, plane);
-            b = self.dc_c_at(mb_x as isize, mb_y as isize - 1, plane);
-            c = self.dc_c_at(mb_x as isize - 1, mb_y as isize - 1, plane);
+            b = self.dc_c_at(mb_x as isize - 1, mb_y as isize - 1, plane);
+            c = self.dc_c_at(mb_x as isize, mb_y as isize - 1, plane);
         }
-        if mb_y == self.slice_start_row && n != 3 {
+        if self.first_slice_line && n != 3 {
             if n != 2 {
                 b = 1024;
                 c = 1024;
             }
-            if n != 1 && mb_x == 0 {
+            if n != 1 && mb_x == self.resync_mb_x {
                 b = 1024;
                 a = 1024;
             }
+        }
+        if mb_x == self.resync_mb_x
+            && mb_y == self.resync_mb_y + 1
+            && matches!(n, 0 | 4 | 5)
+        {
+            b = 1024;
         }
         if (i32::from(a) - i32::from(b)).abs() < (i32::from(b) - i32::from(c)).abs() {
             (c, 1)
@@ -707,9 +746,9 @@ impl<'a> Picture<'a> {
                 }
             } else {
                 let top_available = if n < 4 {
-                    by > self.slice_start_row * 2
+                    by > self.resync_mb_y * 2
                 } else {
-                    mb_y > self.slice_start_row
+                    mb_y > self.resync_mb_y
                 };
                 let neighbor = if !top_available {
                     None
@@ -719,12 +758,12 @@ impl<'a> Picture<'a> {
                     Some(self.ac_c[self.frame.mb_index(mb_x, mb_y - 1)][n - 4])
                 };
                 let neighbor_q = if n >= 4 {
-                    if mb_y <= self.slice_start_row {
+                    if mb_y <= self.resync_mb_y {
                         q
                     } else {
                         self.frame.qscale[self.frame.mb_index(mb_x, mb_y - 1)] as i32
                     }
-                } else if by <= self.slice_start_row * 2 {
+                } else if by <= self.resync_mb_y * 2 {
                     q
                 } else {
                     let ny = if by & 1 == 0 {
@@ -776,17 +815,34 @@ impl<'a> Picture<'a> {
     }
 
     fn try_resync(
-        &self,
+        &mut self,
         br: &mut Bits<'_>,
         header: &VopHeader,
         mb_count: usize,
-    ) -> Result<Option<i32>> {
+    ) -> Result<Option<(i32, usize, usize)>> {
         let prefix = match header.pict_type {
             1 => 16,
             2 => u32::from(header.f_code) + 15,
             _ => u32::from(header.f_code.max(header.b_code).max(2)) + 15,
         };
         let saved = br.position();
+        let mut marker_at = None;
+        if br.peek(16) == (0x7F00u32 >> (saved & 7) as u32) {
+            // Slice end: one stop bit followed by ones up to the byte boundary.
+            br.skip(1);
+            br.align();
+            if br.peek(16) == 0 {
+                marker_at = Some(br.position());
+            }
+        }
+        let aligned = br.position() & 7 == 0;
+        if marker_at.is_none() && aligned && br.peek(17) == 1 {
+            marker_at = Some(br.position());
+        }
+        let Some(_marker) = marker_at else {
+            br.set_position(saved);
+            return Ok(None);
+        };
         let mut zeros = 0u32;
         let mut found = false;
         for _ in 0..32 {
@@ -796,18 +852,17 @@ impl<'a> Picture<'a> {
             }
             zeros += 1;
         }
-        if !found || zeros < prefix.saturating_sub(1) {
+        if !found || zeros != prefix {
             br.set_position(saved);
             return Ok(None);
         }
-        br.align();
         let mb_bits = (usize::BITS - (mb_count.saturating_sub(1)).leading_zeros()).max(1);
         let mb_num = br.bits(mb_bits) as usize;
         if mb_num == 0 || mb_num >= mb_count {
             br.set_position(saved);
             return Ok(None);
         }
-        let mut qscale = br.bits(5) as i32;
+        let mut qscale = br.bits(self.seq.quant_precision) as i32;
         let extension = br.bit() != 0;
         if extension {
             while br.bit() != 0 {}
@@ -818,38 +873,80 @@ impl<'a> Picture<'a> {
                 15
             });
             br.bit();
-            let type_bits = br.bits(2);
-            let _ = type_bits;
+            br.bits(2);
             br.bits(3);
             if header.pict_type != 1 {
-                let _ = br.bits(3);
+                br.bits(3);
             }
             if header.pict_type == 3 {
-                let _ = br.bits(3);
+                br.bits(3);
             }
         }
         if qscale == 0 {
             qscale = header.qscale as i32;
         }
-        Ok(Some(qscale))
+        self.ac_y.fill([0; 16]);
+        self.ac_c.fill([[0; 16]; 2]);
+        self.last_mv = [[0; 2]; 2];
+        Ok(Some((qscale, mb_num % self.seq.mb_width, mb_num / self.seq.mb_width)))
     }
 
-    fn pred_motion(&self, mb_x: usize, mb_y: usize, block: usize) -> (i16, i16) {
+    fn clean_intra_entries(&mut self, mb_x: usize, mb_y: usize) {
+        let mb_index = self.frame.mb_index(mb_x, mb_y);
+        self.dc_c[mb_index] = [1024; 2];
+        self.ac_c[mb_index] = [[0; 16]; 2];
+        for n in 0..4 {
+            let bx = mb_x * 2 + (n & 1);
+            let by = mb_y * 2 + (n >> 1);
+            let dc_index = self.luma_dc_index(n);
+            self.dc_y[dc_index] = 1024;
+            if n != 0 {
+                let index = self.frame.mv_index(bx, by);
+                self.ac_y[index] = [0; 16];
+            }
+        }
+    }
+
+    fn pred_motion(&mut self, mb_x: usize, mb_y: usize, block: usize) -> (i16, i16) {
         let bx = mb_x * 2 + (block & 1);
         let by = mb_y * 2 + (block >> 1);
         let a = self.frame.mv_at(bx as isize - 1, by as isize);
-        let top = by as isize - 1;
-        let slice_top = (self.slice_start_row * 2) as isize;
-        let b = if by > 0 && top >= slice_top {
-            self.frame.mv_at(bx as isize, top)
-        } else {
-            [0, 0]
-        };
-        let c = if by > 0 && top >= slice_top {
-            self.frame.mv_at(bx as isize - 1, top)
-        } else {
-            [0, 0]
-        };
+        if self.first_slice_line && block < 3 {
+            if block == 0 {
+                if mb_x == self.resync_mb_x {
+                    return (0, 0);
+                }
+                if mb_x + 1 == self.resync_mb_x {
+                    let c = self.frame.mv_at(bx as isize + 2, by as isize - 1);
+                    if mb_x == 0 {
+                        return (c[0], c[1]);
+                    }
+                    return (mid_pred(a[0], 0, c[0]), mid_pred(a[1], 0, c[1]));
+                }
+                return (a[0], a[1]);
+            }
+            if block == 1 {
+                if mb_x + 1 == self.resync_mb_x {
+                    let c = self.frame.mv_at(bx as isize + 1, by as isize - 1);
+                    return (mid_pred(a[0], 0, c[0]), mid_pred(a[1], 0, c[1]));
+                }
+                return (a[0], a[1]);
+            }
+            let b = self.frame.mv_at(bx as isize, by as isize - 1);
+            let c = self.frame.mv_at(bx as isize + 1, by as isize - 1);
+            let a = if mb_x == self.resync_mb_x {
+                if bx > 0 {
+                    let index = self.frame.mv_index(bx - 1, by);
+                    self.frame.mv[index] = [0, 0];
+                }
+                [0, 0]
+            } else {
+                a
+            };
+            return (mid_pred(a[0], b[0], c[0]), mid_pred(a[1], b[1], c[1]));
+        }
+        let b = self.frame.mv_at(bx as isize, by as isize - 1);
+        let c = self.frame.mv_at(bx as isize + off_c(block), by as isize - 1);
         (mid_pred(a[0], b[0], c[0]), mid_pred(a[1], b[1], c[1]))
     }
 
@@ -866,7 +963,6 @@ impl<'a> Picture<'a> {
             for n in 0..6 {
                 let mut block = blocks[n];
                 self.unquant_intra(&mut block, n, self.qscale);
-
                 let (off, line) = block_offset(&self.frame, mb_x, mb_y, n);
                 if n < 4 {
                     idct::put(&mut block, &mut self.frame.y[off..], line);
@@ -938,17 +1034,22 @@ impl<'a> Picture<'a> {
 
     fn unquant_inter(&self, block: &mut [i16; 64], _n: usize, qscale: i32) {
         let q2 = qscale << 1;
+        let mut sum = -1i32;
         for i in 0..64 {
             let level = i32::from(block[i]);
             if level != 0 {
                 let matrix = i32::from(self.seq.inter_matrix[i]);
-                block[i] = if level < 0 {
-                    (-(((((-level) << 1) + 1) * q2 * matrix) >> 5)) as i16
+                let value = if level < 0 {
+                    -(((((-level) << 1) + 1) * q2 * matrix) >> 5)
                 } else {
-                    ((((level << 1) + 1) * q2 * matrix) >> 5) as i16
+                    (((level << 1) + 1) * q2 * matrix) >> 5
                 };
+                block[i] = value as i16;
+                sum += i32::from(block[i]);
             }
         }
+        let value = block[63] as i32 ^ (sum & 1);
+        block[63] = value as i16;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -962,25 +1063,40 @@ impl<'a> Picture<'a> {
         average: bool,
         no_rounding: bool,
     ) {
+        let width = self.seq.width as i32;
+        let height = self.seq.height as i32;
         let h_edge = self.seq.mb_width * 16;
         let v_edge = self.seq.mb_height * 16;
-        let stride = self.frame.stride();
+        let ystride = self.frame.stride();
+        let yref = reference.stride();
         let cstride = self.frame.cstride();
+        let cref = reference.cstride();
         if is_8x8 {
             for i in 0..4 {
-                let dx = (i & 1) * 8;
-                let dy = (i >> 1) * 8;
-                motion_block(
-                    &mut self.frame.y,
-                    stride,
+                let mx = i32::from(mvs[i][0]);
+                let my = i32::from(mvs[i][1]);
+                let mut src_x = (mb_x * 16 + (i & 1) * 8) as i32 + (mx >> 1);
+                let mut src_y = (mb_y * 16 + (i >> 1) * 8) as i32 + (my >> 1);
+                let mut dxy = 0usize;
+                src_x = src_x.clamp(-16, width);
+                if src_x != width {
+                    dxy |= (mx & 1) as usize;
+                }
+                src_y = src_y.clamp(-16, height);
+                if src_y != height {
+                    dxy |= ((my & 1) as usize) << 1;
+                }
+                let off = (mb_y * 16 + (i >> 1) * 8) * ystride + mb_x * 16 + (i & 1) * 8;
+                hpel_block(
+                    &mut self.frame.y[off..],
+                    ystride,
                     &reference.y,
-                    reference.stride(),
-                    (mb_x * 16 + dx) as i32,
-                    (mb_y * 16 + dy) as i32,
+                    yref,
+                    src_x,
+                    src_y,
+                    dxy,
                     8,
                     8,
-                    i32::from(mvs[i][0]),
-                    i32::from(mvs[i][1]),
                     h_edge,
                     v_edge,
                     average,
@@ -991,133 +1107,149 @@ impl<'a> Picture<'a> {
             let sum_y: i32 = mvs.iter().map(|mv| i32::from(mv[1])).sum();
             let mx = round_chroma(sum_x);
             let my = round_chroma(sum_y);
+            let mut dxy = (((my & 1) << 1) | (mx & 1)) as usize;
+            let mut src_x = (mb_x * 8) as i32 + (mx >> 1);
+            let mut src_y = (mb_y * 8) as i32 + (my >> 1);
+            src_x = src_x.clamp(-8, width >> 1);
+            if src_x == width >> 1 {
+                dxy &= !1;
+            }
+            src_y = src_y.clamp(-8, height >> 1);
+            if src_y == height >> 1 {
+                dxy &= !2;
+            }
             for plane in 0..2 {
-                let (dst, src) = if plane == 0 {
-                    (&mut self.frame.u, &reference.u)
+                let off = mb_y * 8 * cstride + mb_x * 8;
+                if plane == 0 {
+                    hpel_block(
+                        &mut self.frame.u[off..],
+                        cstride,
+                        &reference.u,
+                        cref,
+                        src_x,
+                        src_y,
+                        dxy,
+                        8,
+                        8,
+                        h_edge / 2,
+                        v_edge / 2,
+                        average,
+                        no_rounding,
+                    );
                 } else {
-                    (&mut self.frame.v, &reference.v)
-                };
-                choma_motion(
-                    dst,
-                    cstride,
-                    src,
-                    reference.cstride(),
-                    mb_x,
-                    mb_y,
-                    mx,
-                    my,
-                    average,
-                    no_rounding,
-                    h_edge,
-                    v_edge,
-                );
+                    hpel_block(
+                        &mut self.frame.v[off..],
+                        cstride,
+                        &reference.v,
+                        cref,
+                        src_x,
+                        src_y,
+                        dxy,
+                        8,
+                        8,
+                        h_edge / 2,
+                        v_edge / 2,
+                        average,
+                        no_rounding,
+                    );
+                }
             }
         } else {
-            motion_block(
-                &mut self.frame.y,
-                stride,
+            let mx = i32::from(mvs[0][0]);
+            let my = i32::from(mvs[0][1]);
+            let mut src_x = (mb_x * 16) as i32 + (mx >> 1);
+            let mut src_y = (mb_y * 16) as i32 + (my >> 1);
+            let mut dxy = 0usize;
+            src_x = src_x.clamp(-16, width);
+            if src_x != width {
+                dxy |= (mx & 1) as usize;
+            }
+            src_y = src_y.clamp(-16, height);
+            if src_y != height {
+                dxy |= ((my & 1) as usize) << 1;
+            }
+            let off = mb_y * 16 * ystride + mb_x * 16;
+            hpel_block(
+                &mut self.frame.y[off..],
+                ystride,
                 &reference.y,
-                reference.stride(),
-                (mb_x * 16) as i32,
-                (mb_y * 16) as i32,
+                yref,
+                src_x,
+                src_y,
+                dxy,
                 16,
                 16,
-                i32::from(mvs[0][0]),
-                i32::from(mvs[0][1]),
                 h_edge,
                 v_edge,
                 average,
                 no_rounding,
             );
+            let uvdxy = dxy | ((my & 2) as usize) | (((mx & 2) >> 1) as usize);
+            let uvsrc_x = ((mb_x * 16) as i32 + (mx >> 1)) >> 1;
+            let uvsrc_y = ((mb_y * 16) as i32 + (my >> 1)) >> 1;
             for plane in 0..2 {
-                let (dst, src) = if plane == 0 {
-                    (&mut self.frame.u, &reference.u)
+                let off = mb_y * 8 * cstride + mb_x * 8;
+                if plane == 0 {
+                    hpel_block(
+                        &mut self.frame.u[off..],
+                        cstride,
+                        &reference.u,
+                        cref,
+                        uvsrc_x,
+                        uvsrc_y,
+                        uvdxy,
+                        8,
+                        8,
+                        h_edge / 2,
+                        v_edge / 2,
+                        average,
+                        no_rounding,
+                    );
                 } else {
-                    (&mut self.frame.v, &reference.v)
-                };
-                choma_motion(
-                    dst,
-                    cstride,
-                    src,
-                    reference.cstride(),
-                    mb_x,
-                    mb_y,
-                    i32::from(mvs[0][0]) >> 1,
-                    i32::from(mvs[0][1]) >> 1,
-                    average,
-                    no_rounding,
-                    h_edge,
-                    v_edge,
-                );
+                    hpel_block(
+                        &mut self.frame.v[off..],
+                        cstride,
+                        &reference.v,
+                        cref,
+                        uvsrc_x,
+                        uvsrc_y,
+                        uvdxy,
+                        8,
+                        8,
+                        h_edge / 2,
+                        v_edge / 2,
+                        average,
+                        no_rounding,
+                    );
+                }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choma_motion(
-    dst: &mut [u8],
-    dstride: usize,
-    src: &[u8],
-    sstride: usize,
-    mb_x: usize,
-    mb_y: usize,
-    mx: i32,
-    my: i32,
-    average: bool,
-    no_rounding: bool,
-    h_edge: usize,
-    v_edge: usize,
-) {
-    let h = h_edge / 2;
-    let v = v_edge / 2;
-    motion_block(
-        dst,
-        dstride,
-        src,
-        sstride,
-        (mb_x * 8) as i32,
-        (mb_y * 8) as i32,
-        8,
-        8,
-        mx,
-        my,
-        h,
-        v,
-        average,
-        no_rounding,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn motion_block(
+fn hpel_block(
     dst: &mut [u8],
     dstride: usize,
     src: &[u8],
     sstride: usize,
     src_x: i32,
     src_y: i32,
+    dxy: usize,
     width: usize,
     height: usize,
-    mx: i32,
-    my: i32,
     h_edge: usize,
     v_edge: usize,
     average: bool,
     no_rounding: bool,
 ) {
-    let sx = src_x + (mx >> 1);
-    let sy = src_y + (my >> 1);
-    let dxy = (((my & 1) << 1) | (mx & 1)) as usize;
-    let frac_x = (mx & 1) as usize;
-    let frac_y = (my & 1) as usize;
-    let sxu = sx.max(0) as usize;
-    let syu = sy.max(0) as usize;
-    let edge = sx < 0
-        || sy < 0
-        || sxu + width - 1 + frac_x >= h_edge
-        || syu + height - 1 + frac_y >= v_edge;
-    if edge {
+    let frac_x = dxy & 1;
+    let frac_y = (dxy >> 1) & 1;
+    let emu = src_x < 0
+        || src_y < 0
+        || src_x as usize + width - 1 + frac_x >= h_edge
+        || src_y as usize + height - 1 + frac_y >= v_edge;
+    if emu {
         let mut buffer = [0u8; 17 * 17];
         emulate_edge(
             &mut buffer,
@@ -1126,8 +1258,8 @@ fn motion_block(
             sstride,
             width + 1,
             height + 1,
-            sx,
-            sy,
+            src_x,
+            src_y,
             h_edge,
             v_edge,
         );
@@ -1143,7 +1275,7 @@ fn motion_block(
             no_rounding,
         );
     } else {
-        let offset = syu * sstride + sxu;
+        let offset = src_y as usize * sstride + src_x as usize;
         blend(
             dst,
             dstride,
@@ -1248,6 +1380,14 @@ fn rounded_div(a: i32, b: i32) -> i32 {
         (a + (b >> 1)) / b
     } else {
         (a - (b >> 1)) / b
+    }
+}
+
+fn off_c(block: usize) -> isize {
+    match block {
+        0 => 2,
+        3 => -1,
+        _ => 1,
     }
 }
 

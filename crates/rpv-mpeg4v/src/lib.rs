@@ -55,6 +55,7 @@ pub(crate) struct Seq {
     pub num_sprite_warping_points: u8,
     pub new_pred: bool,
     pub scalability: bool,
+    pub low_delay: bool,
 }
 
 impl Seq {
@@ -81,6 +82,7 @@ impl Seq {
             num_sprite_warping_points: 0,
             new_pred: false,
             scalability: false,
+            low_delay: false,
         }
     }
 
@@ -213,6 +215,7 @@ pub struct Decoder {
     buffer: Vec<u8>,
     buffer_pts: Option<i64>,
     flushed: bool,
+    draining: bool,
 }
 
 impl Default for Decoder {
@@ -232,6 +235,7 @@ impl Decoder {
             buffer: Vec::new(),
             buffer_pts: None,
             flushed: false,
+            draining: false,
         }
     }
 
@@ -288,43 +292,15 @@ impl Decoder {
         let mut picture = Picture::new(&seq, header.time, pts);
         picture.decode(&header, &mut br, forward, backward)?;
         let frame = Arc::new(picture.finish());
-
-        if header.pict_type == 3 {
-            self.queue.push_back(frame);
-        } else {
-            // Everything older than this reference can be presented now.
-            self.drain_ready(frame.time);
-            self.queue.push_back(frame.clone());
-            if header.pict_type == 1 {
-                self.ref_a = Some(frame);
-                self.ref_b = None;
-            } else {
-                self.ref_a = self.ref_b.take().or(self.ref_a.take());
-                self.ref_b = Some(frame);
-            }
+        self.queue.push_back(frame.clone());
+        if header.pict_type == 1 {
+            self.ref_a = Some(frame);
+            self.ref_b = None;
+        } else if header.pict_type != 3 {
+            self.ref_a = self.ref_b.take().or(self.ref_a.take());
+            self.ref_b = Some(frame);
         }
         Ok(())
-    }
-
-    fn drain_ready(&mut self, limit: i64) {
-        let mut ready: Vec<Arc<Frame>> = Vec::new();
-        let mut rest = VecDeque::new();
-        while let Some(frame) = self.queue.pop_front() {
-            if frame.time < limit {
-                ready.push(frame);
-            } else {
-                rest.push_back(frame);
-            }
-        }
-        ready.sort_by_key(|frame| frame.time);
-        for frame in ready {
-            self.queue.push_back(frame);
-        }
-        self.queue.append(&mut rest);
-        // The two groups above must be globally ordered by time.
-        let mut all: Vec<_> = self.queue.drain(..).collect();
-        all.sort_by_key(|frame| frame.time);
-        self.queue.extend(all);
     }
 
     fn parse_buffer(&mut self) -> Result<()> {
@@ -406,12 +382,36 @@ impl VideoDecoder for Decoder {
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
-        while let Some(frame) = self.queue.pop_front() {
+        loop {
+            let index = if self.seq.as_ref().is_some_and(|seq| seq.low_delay) {
+                if self.queue.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                }
+            } else if self.draining {
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, frame)| frame.time)
+                    .map(|(index, _)| index)
+            } else {
+                let limit = self.time.last_non_b_time;
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| frame.time < limit)
+                    .min_by_key(|(_, frame)| frame.time)
+                    .map(|(index, _)| index)
+            };
+            let Some(index) = index else {
+                return Ok(None);
+            };
+            let frame = self.queue.remove(index).expect("index in range");
             if let Some(frame) = Self::convert(&frame) {
                 return Ok(Some(frame));
             }
         }
-        Ok(None)
     }
 
     fn flush(&mut self) {
@@ -422,9 +422,12 @@ impl VideoDecoder for Decoder {
         if !self.buffer.is_empty() {
             let _ = self.parse_buffer();
         }
-        let mut all: Vec<_> = self.queue.drain(..).collect();
-        all.sort_by_key(|frame| frame.time);
-        self.queue.extend(all);
+        self.draining = true;
+        if !self.seq.as_ref().is_some_and(|seq| seq.low_delay) {
+            let mut all: Vec<_> = self.queue.drain(..).collect();
+            all.sort_by_key(|frame| frame.time);
+            self.queue.extend(all);
+        }
     }
 }
 
@@ -448,7 +451,7 @@ fn parse_vol_header(data: &[u8]) -> Result<Seq> {
     let mut br = Bits::new(data);
     br.skip(1);
     let vo_type = br.bits(8);
-    if matches!(vo_type, 17 | 18 | 19) {
+    if matches!(vo_type, 14 | 15) {
         return Err(Error::Unsupported("MPEG-4 studio profile".into()));
     }
     let ver = if br.bit() != 0 {
@@ -465,7 +468,7 @@ fn parse_vol_header(data: &[u8]) -> Result<Seq> {
     let control = br.bit() != 0;
     if control {
         br.bits(2);
-        br.bit();
+        seq.low_delay = br.bit() != 0;
         if br.bit() != 0 {
             br.skip(15);
             br.bit();
@@ -479,6 +482,8 @@ fn parse_vol_header(data: &[u8]) -> Result<Seq> {
             br.skip(15);
             br.bit();
         }
+    } else {
+        seq.low_delay = matches!(vo_type, 1 | 17);
     }
     let shape = br.bits(2);
     if shape != 0 {
@@ -721,17 +726,7 @@ fn parse_vop_header(
     let coded = br.bit() != 0;
     if !coded {
         state.picture_number += 1;
-        return Ok(Some(VopHeader {
-            pict_type,
-            time,
-            no_rounding: false,
-            qscale: 0,
-            f_code: 0,
-            b_code: 0,
-            intra_dc_threshold: 99,
-            pp_time: state.pp_time,
-            pb_time: state.pb_time,
-        }));
+        return Ok(None);
     }
     if seq.new_pred {
         let _ = br.bits(1);
@@ -771,9 +766,6 @@ fn parse_vop_header(
         if b_code == 0 {
             return Err(Error::Invalid("zero b_code".into()));
         }
-    }
-    if !seq.scalability && pict_type != 1 {
-        br.bit();
     }
     state.picture_number += 1;
     Ok(Some(VopHeader {

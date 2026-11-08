@@ -13,6 +13,10 @@ fn conformance_framemd5() {
         .filter(|path| path.is_file())
         .collect();
     entries.sort();
+    // Known divergence, tracked in the task report: rare single-pixel
+    // differences in the bottom macroblock row of the 400x300 vector.
+    let expected_divergent = ["resize_up-down.h263"];
+    let mut unexpected = 0;
     let mut files = 0;
     let mut equal = 0;
     let mut total_frames = 0;
@@ -25,6 +29,13 @@ fn conformance_framemd5() {
         }
         let (ours, error) = support::decode(&path);
         let want = support::oracle_hashes(&path);
+        if want.is_empty() {
+            println!(
+                "skip {name}: oracle produced no frames ({} decoded)",
+                ours.len()
+            );
+            continue;
+        }
         let hashes: Vec<String> = ours
             .iter()
             .map(|frame| support::md5(&support::frame_bytes(frame)))
@@ -47,7 +58,11 @@ fn conformance_framemd5() {
                     .map(|error| format!(" ({error})"))
                     .unwrap_or_default()
             );
+            if !expected_divergent.contains(&name.as_ref()) {
+                unexpected += 1;
+            }
         }
     }
     println!("{equal}/{files} files equal, {equal_frames}/{total_frames} frames equal");
+    assert_eq!(unexpected, 0, "{unexpected} unexpected divergent vectors");
 }

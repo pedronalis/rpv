@@ -87,10 +87,21 @@ pub fn md5(data: &[u8]) -> String {
 }
 
 pub fn oracle_hashes(path: &Path) -> Vec<String> {
+    // FATE pins the plain integer IDCT and compares native frame sizes: the
+    // Xvid IDCT and the CLI's automatic scaler are not part of the decoder.
     let out = Command::new("/usr/bin/ffmpeg")
-        .args(["-v", "error", "-threads", "1", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-idct",
+            "simple",
+            "-i",
+        ])
         .arg(path)
         .args([
+            "-noautoscale",
             "-map",
             "0:v:0",
             "-fps_mode",
