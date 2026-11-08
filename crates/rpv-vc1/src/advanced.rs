@@ -105,6 +105,9 @@ pub struct AdvancedFrameHeader {
     pub ttfrm: u8,
     pub mv_table_index: u8,
     pub cbptab: u8,
+    pub c_ac_table_index: u8,
+    pub y_ac_table_index: u8,
+    pub dc_table_index: u8,
     /// Number of payload bits consumed by the header and its planes.
     pub bits: usize,
     pub acpred: Option<Bitplane>,
@@ -211,6 +214,9 @@ pub fn parse_advanced_frame_header(
             ttfrm: 0,
             mv_table_index: 0,
             cbptab: 0,
+            c_ac_table_index: 0,
+            y_ac_table_index: 0,
+            dc_table_index: 0,
             bits: br.bits_used(),
             acpred: None,
             condover: CONDOVER_NONE,
@@ -270,6 +276,9 @@ pub fn parse_advanced_frame_header(
         ttfrm: 0,
         mv_table_index: 0,
         cbptab: 0,
+        c_ac_table_index: 0,
+        y_ac_table_index: 0,
+        dc_table_index: 0,
         bits: 0,
         acpred: None,
         condover: CONDOVER_NONE,
@@ -292,6 +301,10 @@ pub fn parse_advanced_frame_header(
                     header.over_flags = Some(read_plane(&mut br, geometry)?);
                 }
             }
+            // AC/DC syntax (common to intra pictures).
+            header.c_ac_table_index = decode012(&mut br)?;
+            header.y_ac_table_index = decode012(&mut br)?;
+            header.dc_table_index = u8::from(br.read_bool()?);
         }
         PictureType::P => {
             if entry.extended_mv {

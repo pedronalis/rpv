@@ -9,7 +9,7 @@ use crate::bits::BitReader;
 use rpv_core::{Error, Result};
 
 /// Longest code in any VC-1 table used here.
-const MAX_CODE_LEN: u32 = 25;
+const MAX_CODE_LEN: u32 = 32;
 
 /// Decode one symbol from `table`.
 pub fn decode(br: &mut BitReader, table: &[(u32, u8)]) -> Result<usize> {

@@ -9,8 +9,10 @@
 
 mod bitplane;
 mod bits;
+mod acdata;
 pub mod advanced;
 pub mod dsp;
+pub mod intra;
 pub mod tables;
 mod vlc;
 

@@ -55,4 +55,18 @@ impl<'a> BitReader<'a> {
         Ok(self.read(1)? != 0)
     }
 
+    /// Discard `n` bits.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        if n > self.bits_left() {
+            return Err(Error::Invalid("vc1: bitstream ended".into()));
+        }
+        let byte = n / 8;
+        let bit = n % 8;
+        self.pos += byte;
+        if bit > 0 {
+            self.read(bit as u32)?;
+        }
+        Ok(())
+    }
+
 }
