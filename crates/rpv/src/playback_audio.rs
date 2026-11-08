@@ -1,0 +1,989 @@
+//! Audio backend selection shared by opening, seeking and track changes.
+#[cfg(test)]
+#[path = "playback_audio_oracle.rs"]
+mod oracle;
+use rpv_bridge::BridgeAudioDecoder;
+use rpv_core::*;
+use std::collections::VecDeque;
+
+enum Inner {
+    Aac(Box<rpv_aac::Decoder>),
+    Opus(Box<rpv_opus::Decoder>),
+    Ac3(Box<rpv_ac3::Decoder>),
+    Dts(Box<rpv_dts::Decoder>),
+    TrueHd(Box<rpv_truehd::Decoder>),
+    Vorbis(Box<rpv_vorbis::Decoder>),
+    Native(Box<dyn AudioDecoder>),
+    Bridge(BridgeAudioDecoder),
+}
+impl Inner {
+    fn decoder(&mut self) -> &mut dyn AudioDecoder {
+        match self {
+            Self::Aac(d) => d.as_mut(),
+            Self::Opus(d) => d.as_mut(),
+            Self::Ac3(d) => d.as_mut(),
+            Self::Dts(d) => d.as_mut(),
+            Self::TrueHd(d) => d.as_mut(),
+            Self::Vorbis(d) => d.as_mut(),
+            Self::Native(d) => d.as_mut(),
+            Self::Bridge(d) => d,
+        }
+    }
+}
+
+pub(super) struct Decoder {
+    inner: Inner,
+    info: StreamInfo,
+    trim: Option<AudioTrim>,
+    pending: VecDeque<AudioFrame>,
+    head_skip: u64,
+    packet_padding: Option<u64>,
+    vorbis_priming: bool,
+    end_pts: Option<i64>,
+}
+
+impl Decoder {
+    pub fn from_demux(info: &StreamInfo, demux: &dyn Demuxer, at_start: bool) -> Result<Self> {
+        let mut decoder = Self::new(info, demux.audio_trim(info.index), at_start)?;
+        decoder.end_pts = demux.audio_presentation_end(info.index);
+        Ok(decoder)
+    }
+    pub fn new(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Self> {
+        if info.time_base.num <= 0 || info.time_base.den <= 0 {
+            return Err(Error::Invalid("invalid audio time base".into()));
+        }
+        let inner = match Self::native(info, trim, at_start) {
+            Ok(inner) => inner,
+            Err(Error::Unsupported(_)) => Inner::Bridge(Self::bridge(info)?),
+            Err(error) => return Err(error),
+        };
+        let head_skip = if at_start {
+            if info.codec == Codec::Opus
+                && info.extradata.starts_with(b"OpusHead")
+                && info.extradata.len() >= 12
+            {
+                u64::from(u16::from_le_bytes(
+                    info.extradata[10..12].try_into().unwrap(),
+                ))
+                .max(trim.map_or(0, |trim| trim.start))
+            } else {
+                trim.map_or(0, |trim| trim.start)
+            }
+        } else {
+            0
+        };
+        Ok(Self {
+            inner,
+            info: info.clone(),
+            trim,
+            pending: VecDeque::new(),
+            head_skip,
+            packet_padding: None,
+            vorbis_priming: at_start && info.codec == Codec::Vorbis,
+            end_pts: None,
+        })
+    }
+    fn bridge(info: &StreamInfo) -> Result<BridgeAudioDecoder> {
+        let mut info = info.clone();
+        // The wrapper carries the remaining pre-skip across a native fallback.
+        // FFmpeg also reads it from OpusHead, so leave a single owner of the trim.
+        if info.codec == Codec::Opus
+            && info.extradata.starts_with(b"OpusHead")
+            && info.extradata.len() >= 12
+        {
+            info.extradata[10..12].fill(0);
+        }
+        BridgeAudioDecoder::new(&info)
+    }
+    fn native(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Inner> {
+        Ok(match &info.codec {
+            Codec::Aac => {
+                let mut decoder = rpv_aac::Decoder::new(info)?;
+                if at_start && let Some(trim) = trim {
+                    decoder.set_trim(
+                        0,
+                        trim.end
+                            .map(usize::try_from)
+                            .transpose()
+                            .map_err(|_| Error::Invalid("AAC trim overflow".into()))?,
+                    );
+                }
+                Inner::Aac(Box::new(decoder))
+            }
+            Codec::Opus => {
+                let mut info = info.clone();
+                if info.extradata.starts_with(b"OpusHead") && info.extradata.len() >= 12 {
+                    info.extradata[10..12].fill(0);
+                }
+                Inner::Opus(Box::new(rpv_opus::Decoder::new(&info)?))
+            }
+            Codec::Ac3 | Codec::Eac3 => Inner::Ac3(Box::new(rpv_ac3::Decoder::new(info)?)),
+            Codec::Flac => Inner::Native(Box::new(rpv_flac::Decoder::new(info)?)),
+            Codec::Mp3 | Codec::Mp2 => {
+                let mut decoder = rpv_mp3::Decoder::new(info)?;
+                if trim.is_some() || !at_start {
+                    decoder.set_gapless(false);
+                }
+                Inner::Native(Box::new(decoder))
+            }
+            Codec::Vorbis => Inner::Vorbis(Box::new(rpv_vorbis::Decoder::new(info)?)),
+            Codec::Alac => Inner::Native(Box::new(rpv_alac::Decoder::new(info)?)),
+            Codec::Dts => Inner::Dts(Box::new(rpv_dts::Decoder::new(info)?)),
+            Codec::TrueHd => Inner::TrueHd(Box::new(rpv_truehd::Decoder::new(info)?)),
+            Codec::Pcm => Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?)),
+            Codec::Other(name) if name.starts_with("pcm_") => {
+                Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
+            }
+            codec => return Err(Error::Unsupported(format!("native audio {codec:?}"))),
+        })
+    }
+    pub fn backend(&self) -> &'static str {
+        if matches!(self.inner, Inner::Bridge(_)) {
+            "ffmpeg"
+        } else {
+            "native"
+        }
+    }
+    pub fn send(&mut self, packet: &Packet, padding: Option<u64>) -> Result<()> {
+        // Bound single-packet allocations as well as retained decoded output.
+        if packet.data.len() > 8 * 1024 * 1024 {
+            return Err(Error::Invalid("audio input packet limit".into()));
+        }
+        if self.pending.len() >= 64 {
+            return Err(Error::Invalid("audio output queue full".into()));
+        }
+        self.packet_padding = padding;
+        if let Inner::Opus(decoder) = &mut self.inner
+            && let Some(padding) = padding
+        {
+            decoder.set_discard_padding_ns(padding);
+        }
+        let head_skip = self.head_skip;
+        let result = self.inner.decoder().send(packet).and_then(|()| {
+            if self.vorbis_priming
+                && let Inner::Vorbis(decoder) = &self.inner
+            {
+                self.head_skip = self
+                    .head_skip
+                    .saturating_sub(decoder.initial_padding() as u64);
+                self.vorbis_priming = false;
+            }
+            self.collect()
+        });
+        let result = if matches!(result, Err(Error::Unsupported(_))) && self.backend() == "native" {
+            self.fallback(packet, head_skip)
+        } else {
+            result
+        };
+        if result.is_err() {
+            self.recover();
+        }
+        result
+    }
+    fn fallback(&mut self, packet: &Packet, head_skip: u64) -> Result<()> {
+        let mut bridge = Self::bridge(&self.info)?;
+        bridge.send(packet)?;
+        self.inner = Inner::Bridge(bridge);
+        self.head_skip = head_skip;
+        eprintln!(
+            "rpv: audio fallback for unsupported native variant {:?}",
+            self.info.codec
+        );
+        self.collect()
+    }
+    fn recover(&mut self) {
+        if self.backend() == "native"
+            && let Ok(inner) = Self::native(&self.info, self.trim, false)
+        {
+            self.inner = inner;
+        } else {
+            self.inner.decoder().flush();
+        }
+        self.head_skip = 0;
+        self.packet_padding = None;
+        self.vorbis_priming = false;
+    }
+    fn layout(&self, channels: u16) -> Option<u64> {
+        let common = || match channels {
+            1 => Some(4),
+            2 => Some(3),
+            3 => Some(7),
+            4 => Some(0x33),
+            5 => Some(0x37),
+            6 => Some(0x3f),
+            7 => Some(0x70f),
+            8 => Some(0x63f),
+            _ => None,
+        };
+        match &self.inner {
+            Inner::Aac(decoder) => Some(decoder.channel_mask()),
+            Inner::Ac3(decoder) => Some(decoder.channel_mask()),
+            Inner::Dts(decoder) => Some(decoder.channel_mask()),
+            Inner::TrueHd(decoder) => Some(decoder.channel_mask()),
+            Inner::Opus(decoder) if decoder.head().mapping_family == 255 => None,
+            Inner::Opus(_) => common(),
+            Inner::Vorbis(_) => common(),
+            Inner::Native(_) => match self.info.codec {
+                Codec::Alac if channels == 4 => Some(0x107),
+                Codec::Alac | Codec::Flac | Codec::Vorbis | Codec::Mp2 | Codec::Mp3 => common(),
+                _ if channels <= 2 => common(),
+                _ => None,
+            },
+            Inner::Bridge(_) => Some(3),
+        }
+    }
+    fn collect(&mut self) -> Result<()> {
+        let mut frames = Vec::new();
+        let mut samples: usize = self.pending.iter().map(|f| f.samples.len()).sum();
+        while let Some(mut frame) = self.inner.decoder().receive()? {
+            if frame.channels == 0
+                || frame.sample_rate == 0
+                || !frame.samples.len().is_multiple_of(frame.channels as usize)
+            {
+                return Err(Error::Invalid("invalid decoded audio shape".into()));
+            }
+            if let Some(end) = self.end_pts {
+                let ticks = i128::from(end) - i128::from(frame.pts);
+                let keep = (ticks.max(0)
+                    * i128::from(frame.sample_rate)
+                    * i128::from(self.info.time_base.num)
+                    + i128::from(self.info.time_base.den) / 2)
+                    / i128::from(self.info.time_base.den);
+                let keep = usize::try_from(keep)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(frame.channels as usize);
+                frame.samples.truncate(keep);
+                if frame.samples.is_empty() {
+                    continue;
+                }
+            }
+            if self.head_skip > 0 && frame.channels > 0 && frame.sample_rate > 0 {
+                let dropped = self
+                    .head_skip
+                    .min((frame.samples.len() / frame.channels as usize) as u64);
+                self.head_skip -= dropped;
+                frame
+                    .samples
+                    .drain(..dropped as usize * frame.channels as usize);
+                let denominator =
+                    i128::from(frame.sample_rate) * i128::from(self.info.time_base.num);
+                let pts = i128::from(frame.pts)
+                    + ((i128::from(dropped) * i128::from(self.info.time_base.den)
+                        + denominator / 2)
+                        / denominator);
+                frame.pts = i64::try_from(pts)
+                    .map_err(|_| Error::Invalid("trimmed audio timestamp overflow".into()))?;
+                if frame.samples.is_empty() {
+                    continue;
+                }
+            }
+            if self.backend() == "native" {
+                let layout = self
+                    .layout(frame.channels)
+                    .ok_or_else(|| Error::Unsupported("native audio speaker layout".into()))?;
+                stereo(&mut frame, layout)?;
+            }
+            samples = samples.saturating_add(frame.samples.len());
+            if frames.len() + self.pending.len() >= 64 || samples > 16 * 1024 * 1024 {
+                return Err(Error::Invalid("audio output queue limit".into()));
+            }
+            frames.push(frame);
+        }
+        if !matches!(self.inner, Inner::Opus(_))
+            && let Some(padding) = self.packet_padding.take()
+            && let Some(last) = frames.last()
+        {
+            let mut remaining =
+                (u128::from(padding) * u128::from(last.sample_rate) + 500_000_000) / 1_000_000_000;
+            for frame in frames.iter_mut().rev() {
+                let samples = frame.samples.len() / frame.channels.max(1) as usize;
+                let drop = remaining.min(samples as u128) as usize;
+                frame
+                    .samples
+                    .truncate((samples - drop) * frame.channels as usize);
+                remaining -= drop as u128;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        self.packet_padding = None;
+        self.pending
+            .extend(frames.into_iter().filter(|frame| !frame.samples.is_empty()));
+        Ok(())
+    }
+    pub fn receive(&mut self) -> Result<Option<AudioFrame>> {
+        Ok(self.pending.pop_front())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        let result = match &mut self.inner {
+            Inner::Bridge(decoder) => decoder.finish(),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.collect());
+        if result.is_err() {
+            self.recover();
+        }
+        result
+    }
+}
+
+/// Float stereo matrix with the bridge's default center/surround gains and no LFE.
+fn stereo(frame: &mut AudioFrame, layout: u64) -> Result<()> {
+    if layout.count_ones() != u32::from(frame.channels)
+        || layout & !0x7ff != 0
+        || frame.channels == 0
+    {
+        return Err(Error::Unsupported("native audio speaker layout".into()));
+    }
+    if frame.channels == 2 && layout == 3 {
+        return Ok(());
+    }
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    let weights: Vec<_> = (0..11)
+        .filter(|bit| layout & (1 << bit) != 0)
+        .map(|bit| match bit {
+            0 | 6 => (1.0, 0.0),
+            1 | 7 => (0.0, 1.0),
+            2 => (q, q),
+            4 | 9 => (q, 0.0),
+            5 | 10 => (0.0, q),
+            8 => (0.5, 0.5),
+            _ => (0.0, 0.0),
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(frame.samples.len() / frame.channels as usize * 2);
+    for input in frame.samples.chunks_exact(frame.channels as usize) {
+        let (mut left, mut right) = (0.0, 0.0);
+        for (&value, &(l, r)) in input.iter().zip(&weights) {
+            left += value * l;
+            right += value * r;
+        }
+        samples.extend_from_slice(&[left, right]);
+    }
+    frame.channels = 2;
+    frame.samples = samples;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn trim_timestamp_overflow_is_recoverable_without_stale_samples() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pcm.mka");
+        let demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.time_base = Rational { num: 1, den: 48000 };
+        let mut decoder = Decoder::new(
+            &stream,
+            Some(AudioTrim {
+                start: 1,
+                end: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let mut packet = Packet {
+            stream: stream.index,
+            pts: Some(i64::MAX),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: vec![0; 12],
+        };
+        assert!(matches!(
+            decoder.send(&packet, None),
+            Err(Error::Invalid(_))
+        ));
+        assert!(decoder.receive().unwrap().is_none());
+        packet.pts = Some(100);
+        decoder.send(&packet, None).unwrap();
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.pts, 100);
+        assert_eq!(frame.samples.len(), 4);
+    }
+
+    #[test]
+    fn finishing_the_bridge_applies_the_same_edit_end_to_delayed_output() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-tail.m4a");
+        let mut demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
+        let mut bridge = Decoder::bridge(&stream).unwrap();
+        bridge.send(&demux.read_packet().unwrap().unwrap()).unwrap();
+        decoder.inner = Inner::Bridge(bridge);
+        decoder.finish().unwrap();
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.samples.len() / 2, 2880);
+        assert!(decoder.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn container_mp3_trim_does_not_add_xing_lame_priming_twice() {
+        let data = include_bytes!("../../rpv-mp3/tests/data/sine.mp3");
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset + 4 <= data.len() {
+            let Some(header) = rpv_mp3::Header::parse(&data[offset..]) else {
+                offset += 1;
+                continue;
+            };
+            if offset + header.frame_size > data.len() {
+                break;
+            }
+            frames.push((offset, header.frame_size));
+            offset += header.frame_size;
+        }
+        let header = rpv_mp3::Header::parse(&data[frames[0].0..]).unwrap();
+        let mut payload = data[frames[0].0..frames[0].0 + frames[0].1].to_vec();
+        let tag = 4 + header.side_info_len();
+        payload[tag..tag + 4].copy_from_slice(b"Info");
+        payload[tag + 4..tag + 8].copy_from_slice(&1u32.to_be_bytes());
+        payload[tag + 8..tag + 12].copy_from_slice(&4u32.to_be_bytes());
+        payload[tag + 12..tag + 16].copy_from_slice(b"LAME");
+        payload[tag + 33..tag + 36].copy_from_slice(&((100u32 << 12) | 1000).to_be_bytes()[1..]);
+        for &(at, size) in &frames[1..5] {
+            payload.extend_from_slice(&data[at..at + size]);
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/mp3.mka");
+        let demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.sample_rate = 44100;
+        stream.channels = header.channels;
+        stream.time_base = Rational { num: 1, den: 44100 };
+        let packet = Packet {
+            stream: stream.index,
+            pts: Some(0),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: payload,
+        };
+        let mut decoder = Decoder::new(
+            &stream,
+            Some(AudioTrim {
+                start: 2000,
+                end: None,
+            }),
+            true,
+        )
+        .unwrap();
+        decoder.send(&packet, None).unwrap();
+        let mut count = 0;
+        while let Some(frame) = decoder.receive().unwrap() {
+            count += frame.samples.len() / 2;
+        }
+        assert_eq!(count, 5 * 1152 - 2000);
+    }
+
+    #[test]
+    fn oversized_pcm_input_is_rejected_before_decode_and_keeps_prior_output() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pcm.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        let packet = demux.read_packet().unwrap().unwrap();
+        let mut decoder = Decoder::new(&stream, None, true).unwrap();
+        decoder.send(&packet, None).unwrap();
+        let mut huge = packet.clone();
+        huge.data = vec![0; 8 * 1024 * 1024 + 4];
+        assert!(decoder.send(&huge, None).is_err());
+        assert_eq!(decoder.receive().unwrap().unwrap().pts, packet.pts.unwrap());
+        assert!(decoder.receive().unwrap().is_none());
+        decoder.send(&packet, None).unwrap();
+        assert!(decoder.receive().unwrap().is_some());
+    }
+
+    #[test]
+    fn mp4_edit_end_cuts_audio_and_keeps_leading_empty_time() {
+        for (name, pts) in [("alac-tail.m4a", 0), ("alac-leading-tail.m4a", 960)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio")
+                .join(name);
+            let mut demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+            let stream = demux.streams()[0].clone();
+            let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
+            while let Some(packet) = demux.read_packet().unwrap() {
+                decoder.send(&packet, None).unwrap();
+            }
+            decoder.finish().unwrap();
+            let first = decoder.receive().unwrap().unwrap();
+            assert_eq!(first.pts, pts, "{name}");
+            assert_eq!(first.samples.len() / 2, 2880, "{name}");
+            assert!(decoder.receive().unwrap().is_none(), "{name}");
+            // Reconstructing after a seek must retain the edited presentation end.
+            let mut demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+            demux.read_packet().unwrap(); // The late packet a seek would resume from.
+            let mut decoder = Decoder::from_demux(&stream, &demux, false).unwrap();
+            while let Some(packet) = demux.read_packet().unwrap() {
+                decoder.send(&packet, None).unwrap();
+            }
+            decoder.finish().unwrap();
+            assert!(
+                decoder.receive().unwrap().is_none(),
+                "{name}: audio beyond edit after seek"
+            );
+        }
+    }
+
+    #[test]
+    fn container_edits_beyond_intrinsic_opus_and_vorbis_delay_are_applied() {
+        for (name, trim, extra) in [("opus.mka", 1272, 960), ("vorbis.mka", 384, 256)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio")
+                .join(name);
+            let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+            let stream = demux.streams()[0].clone();
+            let mut baseline = Decoder::from_demux(&stream, &demux, true).unwrap();
+            let mut edited = Decoder::new(
+                &stream,
+                Some(AudioTrim {
+                    start: trim,
+                    end: None,
+                }),
+                true,
+            )
+            .unwrap();
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            while let Some(packet) = demux.read_packet().unwrap() {
+                for (decoder, samples) in
+                    [(&mut baseline, &mut reference), (&mut edited, &mut actual)]
+                {
+                    decoder
+                        .send(&packet, demux.packet_discard_padding())
+                        .unwrap();
+                    while let Some(frame) = decoder.receive().unwrap() {
+                        samples.extend(frame.samples);
+                    }
+                }
+            }
+            assert_eq!(actual.len() + extra * 2, reference.len(), "{name}");
+            assert_eq!(actual, reference[extra * 2..], "{name}");
+        }
+    }
+
+    #[test]
+    fn unsupported_opus_mapping_fallback_preserves_priming_padding_and_seek() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/opus.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.time_base = Rational { num: 1, den: 48000 };
+        assert_eq!(stream.extradata.len(), 19);
+        stream.extradata[18] = 255;
+        stream.extradata.extend_from_slice(&[1, 1, 0, 1]);
+        let mut packet = demux.read_packet().unwrap().unwrap();
+        packet.pts = Some(0);
+        packet.duration = None;
+        for (at_start, pts, count) in [(true, 312, 552), (false, 0, 864)] {
+            let mut decoder = Decoder::new(&stream, None, at_start).unwrap();
+            decoder.send(&packet, Some(2_000_000)).unwrap();
+            assert_eq!(decoder.backend(), "ffmpeg");
+            let frame = decoder.receive().unwrap().unwrap();
+            assert_eq!(frame.pts, pts);
+            assert_eq!(frame.samples.len() / 2, count);
+            assert!(decoder.receive().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn mp4_edit_ticks_are_converted_to_samples_before_audio_trim() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-timescale.m4a");
+        let mut demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        assert_eq!(stream.time_base.den, 96000);
+        assert_eq!(stream.sample_rate, 48000);
+        let trim = demux.audio_trim(stream.index).unwrap();
+        assert_eq!(trim.start, 4800);
+        let mut decoder = Decoder::new(&stream, Some(trim), true).unwrap();
+        while let Some(packet) = demux.read_packet().unwrap() {
+            decoder.send(&packet, None).unwrap();
+        }
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.samples.len() / 2, 960);
+        assert_eq!(frame.pts, 0);
+        assert!(decoder.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn native_multi_au_packets_reject_unbounded_expansion() {
+        for name in ["ac3.mka", "flac.mka", "mp3.mka", "dts.mka", "truehd.mka"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio")
+                .join(name);
+            let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+            let stream = demux.streams()[0].clone();
+            let mut decoder: Box<dyn AudioDecoder> = match stream.codec {
+                Codec::Ac3 => Box::new(rpv_ac3::Decoder::new(&stream).unwrap()),
+                Codec::Flac => Box::new(rpv_flac::Decoder::new(&stream).unwrap()),
+                Codec::Mp3 => Box::new(rpv_mp3::Decoder::new(&stream).unwrap()),
+                Codec::Dts => Box::new(rpv_dts::Decoder::new(&stream).unwrap()),
+                Codec::TrueHd => Box::new(rpv_truehd::Decoder::new(&stream).unwrap()),
+                _ => unreachable!(),
+            };
+            let mut packet = demux.read_packet().unwrap().unwrap();
+            packet.data = packet.data.repeat(66);
+            assert!(decoder.send(&packet).is_err(), "{name}");
+            let mut frames = 0;
+            while decoder.receive().unwrap().is_some() {
+                frames += 1;
+            }
+            assert!(frames <= 64, "{name}: {frames}");
+        }
+    }
+
+    #[test]
+    fn same_channel_count_layout_changes_keep_each_frames_center() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let mut center = rpv_mkv::MkvDemuxer::open(&root.join("center30.mka")).unwrap();
+        let mut lfe = rpv_mkv::MkvDemuxer::open(&root.join("lfe21.mka")).unwrap();
+        let stream = center.streams()[0].clone();
+        let mut packet = center.read_packet().unwrap().unwrap();
+        packet
+            .data
+            .extend_from_slice(&lfe.read_packet().unwrap().unwrap().data);
+        let mut decoder = Decoder::new(&stream, None, true).unwrap();
+        decoder.send(&packet, None).unwrap();
+        assert_eq!(decoder.backend(), "native");
+        let first = decoder.receive().unwrap().unwrap();
+        let second = decoder.receive().unwrap().unwrap();
+        assert!(first.samples.iter().any(|sample| sample.abs() > 0.01));
+        let mut bridge = BridgeAudioDecoder::new(&stream).unwrap();
+        bridge.send(&packet).unwrap();
+        let reference_first = bridge.receive().unwrap().unwrap();
+        let reference_second = bridge.receive().unwrap().unwrap();
+        for (frame, reference) in [(&first, &reference_first), (&second, &reference_second)] {
+            assert_eq!(frame.samples.len(), reference.samples.len());
+            assert!(
+                frame
+                    .samples
+                    .iter()
+                    .zip(&reference.samples)
+                    .all(|(a, b)| (a - b).abs() < 3e-5)
+            );
+        }
+        assert!(decoder.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn overflowing_aac_packet_cannot_leak_samples_into_the_next_packet() {
+        let adts = include_bytes!("../../rpv-aac/tests/data/mono.aac");
+        let length = (usize::from(adts[3] & 3) << 11)
+            | (usize::from(adts[4]) << 3)
+            | usize::from(adts[5] >> 5);
+        let frame = &adts[..length];
+        let stream = StreamInfo {
+            index: 0,
+            kind: StreamKind::Audio,
+            codec: Codec::Aac,
+            time_base: Rational { num: 1, den: 48000 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 48000,
+            channels: 2,
+        };
+        for (count, queued) in [(66, false), (64, true)] {
+            let mut decoder = Decoder::new(&stream, None, true).unwrap();
+            let mut packet = Packet {
+                stream: 0,
+                pts: Some(0),
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data: frame.to_vec(),
+            };
+            if queued {
+                decoder.send(&packet, None).unwrap();
+            }
+            packet.data = frame.repeat(count);
+            assert!(decoder.send(&packet, None).is_err());
+            if queued {
+                assert_eq!(decoder.receive().unwrap().unwrap().pts, 0);
+            }
+            assert!(decoder.receive().unwrap().is_none());
+            packet.data = frame.to_vec();
+            packet.pts = Some(100000);
+            decoder.send(&packet, None).unwrap();
+            let output = decoder.receive().unwrap().unwrap();
+            assert_eq!(output.pts, 100000);
+            assert!(decoder.receive().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn missing_aac_pts_continue_in_a_non_unit_time_base() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/aac.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.time_base = Rational { num: 2, den: 48000 };
+        let mut decoder = Decoder::new(&stream, None, true).unwrap();
+        let packet = demux.read_packet().unwrap().unwrap();
+        let mut first = packet.clone();
+        first.pts = Some(512);
+        decoder.send(&first, None).unwrap();
+        decoder.receive().unwrap();
+        let mut second = packet;
+        second.pts = None;
+        decoder.send(&second, None).unwrap();
+        assert_eq!(decoder.receive().unwrap().unwrap().pts, 1024);
+    }
+
+    #[test]
+    fn partial_aac_priming_moves_pts_by_the_trimmed_samples() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/aac.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.time_base = Rational { num: 1, den: 48000 };
+        let mut decoder = rpv_aac::Decoder::new(&stream).unwrap();
+        decoder.set_trim(2112, None);
+        for index in 0..3 {
+            let mut packet = demux.read_packet().unwrap().unwrap();
+            packet.pts = Some(index * 1024);
+            decoder.send(&packet).unwrap();
+        }
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.pts, 2112);
+        assert_eq!(frame.samples.len() / 2, 960);
+    }
+
+    #[test]
+    fn unsupported_layout_fallback_does_not_lose_head_trim() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pcm.mka");
+        let demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let mut stream = demux.streams()[0].clone();
+        stream.channels = 6;
+        stream.time_base = Rational { num: 1, den: 48000 };
+        let mut decoder = Decoder::new(
+            &stream,
+            Some(AudioTrim {
+                start: 256,
+                end: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let packet = Packet {
+            stream: 0,
+            pts: Some(0),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: vec![0; 512 * 6 * 3],
+        };
+        decoder.send(&packet, None).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.samples.len() / 2, 256);
+        assert_eq!(frame.pts, 256);
+    }
+
+    #[test]
+    fn native_surround_preserves_the_center_in_the_stereo_mix() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/center51.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        let mut decoder = Decoder::new(&stream, None, true).unwrap();
+        let packet = demux.read_packet().unwrap().unwrap();
+        decoder.send(&packet, None).unwrap();
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!(frame.channels, 2);
+        assert!(
+            frame
+                .samples
+                .iter()
+                .all(|sample| (*sample - 0.088388346).abs() < 1e-7)
+        );
+    }
+
+    #[test]
+    #[ignore = "CPU PCM oracle needs system FFmpeg; inputs are versioned fixtures"]
+    fn native_audio_samples_match_the_bridge_oracle() {
+        for name in [
+            "aac.mka",
+            "ac3.mka",
+            "eac3.mka",
+            "flac.mka",
+            "mp3.mka",
+            "mp2.mka",
+            "vorbis.mka",
+            "opus.mka",
+            "opus.ogg",
+            "pcm.mka",
+            "alac.m4a",
+            "alac-timescale.m4a",
+            "dts.mka",
+            "truehd.mka",
+            "center51.mka",
+            "mono.mka",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio")
+                .join(name);
+            let mut source = crate::playback_source::open(&path).unwrap();
+            let stream = source
+                .demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            let mut decoder = Decoder::from_demux(&stream, source.demux.as_ref(), true).unwrap();
+            let mut samples = Vec::new();
+            while let Some(packet) = source.demux.read_packet().unwrap() {
+                decoder
+                    .send(&packet, source.demux.packet_discard_padding())
+                    .unwrap();
+                assert_eq!(decoder.backend(), "native", "{name}");
+                while let Some(frame) = decoder.receive().unwrap() {
+                    assert_eq!(frame.channels, 2);
+                    samples.extend(frame.samples);
+                }
+            }
+            decoder.finish().unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                samples.extend(frame.samples);
+            }
+            let mut command = std::process::Command::new(
+                std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
+            );
+            command.args(["-v", "error", "-threads", "1"]);
+            // MOV's edit-list skip counter uses ticks as samples in FFmpeg 8/9.
+            // Decode the unedited payload, then apply the independently specified
+            // 100 ms / 4800-sample edit instead of inheriting that demuxer bug.
+            if name == "alac-timescale.m4a" {
+                command.args(["-ignore_editlist", "1"]);
+            }
+            if name.starts_with("opus.") {
+                command.args(["-c:a", "opus"]);
+            }
+            command.arg("-i").arg(&path);
+            if name == "alac-timescale.m4a" {
+                command.args(["-af", "atrim=start_sample=4800"]);
+            }
+            let output = command
+                .args(["-map", "0:a:0", "-ac", "2", "-f", "f32le", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let reference: Vec<f32> = output
+                .stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            assert_eq!(samples.len(), reference.len(), "{name}: sample count");
+            assert!(!samples.is_empty());
+            assert!(
+                samples
+                    .iter()
+                    .chain(&reference)
+                    .all(|sample| sample.is_finite())
+            );
+            let peak = samples
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let mse = samples
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / samples.len() as f64;
+            let energy = reference
+                .iter()
+                .map(|sample| f64::from(*sample).powi(2))
+                .sum::<f64>()
+                / reference.len() as f64;
+            let limit = if name.starts_with("mp2") {
+                1e-4
+            } else if name.starts_with("mp3") {
+                1.0 / 32768.0 + 1e-7
+            } else if name.starts_with("aac") {
+                2e-5
+            } else if name.starts_with("ac3") {
+                3e-5
+            } else if name.starts_with("opus") {
+                0.02
+            } else {
+                2e-6
+            };
+            eprintln!(
+                "{name}: samples={}, peak={peak:.9}, rms={:.9}, relative={:.9}",
+                samples.len(),
+                mse.sqrt(),
+                (mse / energy.max(1e-30)).sqrt()
+            );
+            assert!(peak <= limit, "{name}: peak {peak}");
+            if name.starts_with("mp2") {
+                assert!(mse.sqrt() < 2e-5);
+                assert!(samples.iter().zip(&reference).all(|(a, b)| {
+                    ((a * 32768.0).round() as i32 - (b * 32768.0).round() as i32).abs() <= 1
+                }));
+            }
+            if name.starts_with("opus") {
+                assert!(mse.sqrt() < 1e-4 && (mse / energy.max(1e-30)).sqrt() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn all_approved_audio_codecs_use_native_decoders() {
+        for name in [
+            "aac.mka",
+            "ac3.mka",
+            "eac3.mka",
+            "flac.mka",
+            "mp3.mka",
+            "mp2.mka",
+            "vorbis.mka",
+            "opus.mka",
+            "opus.ogg",
+            "pcm.mka",
+            "alac.m4a",
+            "dts.mka",
+            "truehd.mka",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio")
+                .join(name);
+            let mut demux = crate::playback_source::open(&path).unwrap().demux;
+            let stream = demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            let mut decoder = Decoder::from_demux(&stream, demux.as_ref(), true).unwrap();
+            assert_eq!(decoder.backend(), "native", "{name}");
+            let mut samples = 0;
+            while let Some(packet) = demux.read_packet().unwrap() {
+                decoder
+                    .send(&packet, demux.packet_discard_padding())
+                    .unwrap();
+                while let Some(frame) = decoder.receive().unwrap() {
+                    assert!(frame.samples.iter().all(|sample| sample.is_finite()));
+                    assert!(frame.sample_rate > 0 && frame.channels > 0);
+                    samples += frame.samples.len();
+                }
+            }
+            decoder.finish().unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                samples += frame.samples.len();
+            }
+            assert!(samples > 0, "{name}");
+        }
+    }
+}

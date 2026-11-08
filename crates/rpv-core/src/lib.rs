@@ -113,6 +113,11 @@ pub trait Demuxer: Send {
     fn audio_trim(&self, _stream: u32) -> Option<AudioTrim> {
         None
     }
+    /// Exclusive end of a continuous audio edit, in the stream's presentation time base.
+    /// Unlike sample-count trim, this limit remains valid after seeking or an empty edit.
+    fn audio_presentation_end(&self, _stream: u32) -> Option<i64> {
+        None
+    }
     /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
     fn packet_discard_padding(&self) -> Option<u64> {
         None

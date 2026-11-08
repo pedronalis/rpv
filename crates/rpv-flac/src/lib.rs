@@ -135,9 +135,17 @@ impl Decoder {
     ) -> Result<Vec<(i64, DecodedFrame)>> {
         let mut offset = 0;
         let mut decoded_frames = Vec::new();
+        let mut retained_samples: usize =
+            self.pending.iter().map(|frame| frame.samples.len()).sum();
         let mut current_pts = pts.or(self.next_pts).unwrap_or(0);
         while offset + 2 <= data.len() && frame::is_sync(&data[offset..]) {
+            if decoded_frames.len() + self.pending.len() >= 64
+                || retained_samples >= 16 * 1024 * 1024
+            {
+                return Err(Error::Invalid("FLAC output queue limit".into()));
+            }
             let (decoded, consumed) = self.frames.decode(&data[offset..])?;
+            retained_samples = retained_samples.saturating_add(decoded.samples.len());
             let duration = self.duration(decoded.block_size as u64);
             decoded_frames.push((current_pts, decoded));
             current_pts = current_pts.saturating_add(duration);
@@ -189,5 +197,35 @@ impl AudioDecoder for Decoder {
     fn flush(&mut self) {
         self.pending.clear();
         self.next_pts = None;
+    }
+}
+
+#[cfg(test)]
+mod output_budget_tests {
+    use super::*;
+    #[test]
+    fn byte_budget_rejects_more_decoding_with_one_large_pending_frame() {
+        let data = include_bytes!("../tests/data/tiny.flac");
+        let info = StreamInfo::parse(data).unwrap();
+        let mut decoder = Decoder::from_streaminfo(info, Rational { num: 1, den: 48000 }).unwrap();
+        decoder.pending.push_back(AudioFrame {
+            pts: 0,
+            sample_rate: 48000,
+            channels: 2,
+            samples: vec![0.0; 16 * 1024 * 1024],
+        });
+        let mut offset = 4;
+        loop {
+            let last = data[offset] & 0x80 != 0;
+            let size = (usize::from(data[offset + 1]) << 16)
+                | (usize::from(data[offset + 2]) << 8)
+                | usize::from(data[offset + 3]);
+            offset += 4 + size;
+            if last {
+                break;
+            }
+        }
+        assert!(decoder.decode_packet(&data[offset..], Some(0)).is_err());
+        assert_eq!(decoder.pending.len(), 1);
     }
 }

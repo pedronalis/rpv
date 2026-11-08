@@ -479,6 +479,7 @@ pub fn adts_crc(frame: &[u8], header_len: usize) -> u16 {
 }
 
 struct Layout {
+    mask: u64,
     /// Output channel -> (element kind, element id, channel in element).
     channels: Vec<(u8, u8, u8)>,
     /// Every allocated element.
@@ -776,7 +777,31 @@ fn build_layout(map: &[(u8, u8, u8, u8)]) -> Result<Layout> {
             channels.len()
         )));
     }
-    Ok(Layout { channels, elements })
+    let mut mapped = Vec::new();
+    let mut cursor = 0;
+    for layer in 0..3u8 {
+        for position in [FRONT, SIDE, BACK, LFE_POS] {
+            if !assign_channels(map, &mut mapped, layer, position, &mut cursor) {
+                return Ok(Layout {
+                    channels,
+                    elements,
+                    mask: 0,
+                });
+            }
+        }
+        while map
+            .get(cursor)
+            .is_some_and(|&(_, _, pos, height)| pos == CC_POS && height == layer)
+        {
+            cursor += 1;
+        }
+    }
+    let mask = mapped.iter().fold(0, |mask, entry| mask | entry.av);
+    Ok(Layout {
+        channels,
+        elements,
+        mask,
+    })
 }
 
 /// Decoder state.
@@ -803,7 +828,8 @@ pub struct Decoder {
     synthesis_out: Vec<f32>,
     windows: WindowSet,
     random_state: u32,
-    queue: VecDeque<AudioFrame>,
+    queue: VecDeque<(AudioFrame, u64)>,
+    received_mask: u64,
     next_pts: i64,
     time_base: Rational,
     trim_start: usize,
@@ -889,6 +915,7 @@ impl Decoder {
             windows: WindowSet::new(m),
             random_state: 0x1f2e_3d4c,
             queue: VecDeque::new(),
+            received_mask: 0,
             next_pts: 0,
             time_base: stream.time_base,
             trim_start: 0,
@@ -912,6 +939,11 @@ impl Decoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Speaker mask in the same native order as the decoded samples.
+    pub fn channel_mask(&self) -> u64 {
+        self.received_mask
     }
 
     pub fn channels(&self) -> usize {
@@ -1403,24 +1435,49 @@ impl Decoder {
         }
         let begin = (from - first) * channels;
         let stop = (to - first) * channels;
-        let pts = base + offset as i64 * self.time_base.den / self.sample_rate as i64;
-        self.queue.push_back(AudioFrame {
-            pts,
-            sample_rate: self.sample_rate,
-            channels: channels as u16,
-            samples: samples[begin..stop].to_vec(),
-        });
+        let pts = base
+            + (offset + from - first) as i64 * self.time_base.den
+                / (self.sample_rate as i64 * self.time_base.num);
+        self.queue.push_back((
+            AudioFrame {
+                pts,
+                sample_rate: self.sample_rate,
+                channels: channels as u16,
+                samples: samples[begin..stop].to_vec(),
+            },
+            if self.ps_enabled { 3 } else { self.layout.mask },
+        ));
     }
 }
 
 impl AudioDecoder for Decoder {
     fn send(&mut self, pkt: &Packet) -> Result<()> {
+        if self.queue.len() >= 64
+            || self
+                .queue
+                .iter()
+                .map(|(frame, _)| frame.samples.len())
+                .sum::<usize>()
+                >= 16 * 1024 * 1024
+        {
+            return Err(Error::Invalid("AAC output queue limit".into()));
+        }
         let base = pkt.pts.unwrap_or(self.next_pts);
         let mut consumed = 0usize;
         if self.adts {
             let data = &pkt.data;
             let mut pos = 0;
             while pos < data.len() {
+                if self.queue.len() >= 64
+                    || self
+                        .queue
+                        .iter()
+                        .map(|(frame, _)| frame.samples.len())
+                        .sum::<usize>()
+                        >= 16 * 1024 * 1024
+                {
+                    return Err(Error::Invalid("AAC output queue limit".into()));
+                }
                 if data.len() - pos < 7 || data[pos] != 0xff || data[pos + 1] & 0xf6 != 0xf0 {
                     pos += 1;
                     continue;
@@ -1448,21 +1505,26 @@ impl AudioDecoder for Decoder {
                 pos += header.frame_length;
             }
             if consumed > 0 {
-                self.next_pts =
-                    base + consumed as i64 * self.time_base.den / self.sample_rate as i64;
+                self.next_pts = base
+                    + consumed as i64 * self.time_base.den
+                        / (self.sample_rate as i64 * self.time_base.num);
             }
         } else {
             let samples = self.decode_raw_block(&pkt.data)?;
             let frame_samples = samples.len() / self.output_channels.max(1);
             self.push_frame(samples, base, 0);
-            self.next_pts =
-                base + frame_samples as i64 * self.time_base.den / self.sample_rate as i64;
+            self.next_pts = base
+                + frame_samples as i64 * self.time_base.den
+                    / (self.sample_rate as i64 * self.time_base.num);
         }
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
-        Ok(self.queue.pop_front())
+        Ok(self.queue.pop_front().map(|(frame, mask)| {
+            self.received_mask = mask;
+            frame
+        }))
     }
 
     fn flush(&mut self) {

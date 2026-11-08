@@ -36,7 +36,8 @@ pub use decode::{Header, find_sync, parse_header};
 /// AC-3/E-AC-3 decoder state.
 pub struct Decoder {
     inner: decode::Decoder,
-    queue: VecDeque<AudioFrame>,
+    queue: VecDeque<(AudioFrame, u64)>,
+    received_mask: u64,
 }
 
 impl Decoder {
@@ -44,7 +45,13 @@ impl Decoder {
         Ok(Self {
             inner: decode::Decoder::new(stream)?,
             queue: VecDeque::new(),
+            received_mask: 0,
         })
+    }
+
+    /// Speaker mask associated with the last frame returned by receive.
+    pub fn channel_mask(&self) -> u64 {
+        self.received_mask
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -72,9 +79,12 @@ impl AudioDecoder for Decoder {
 
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
         if self.queue.is_empty() {
-            self.queue = self.inner.take_frames().into();
+            self.queue = self.inner.take_frames_with_layout().into();
         }
-        Ok(self.queue.pop_front())
+        Ok(self.queue.pop_front().map(|(frame, mask)| {
+            self.received_mask = mask;
+            frame
+        }))
     }
 
     fn flush(&mut self) {

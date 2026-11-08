@@ -1510,6 +1510,16 @@ impl Demuxer for TsDemuxer {
     }
 }
 
+/// Recognizes all packet sizes and resynchronization prefixes accepted by the demuxer.
+pub fn is_transport_stream(path: &Path) -> Result<bool> {
+    let mut reader = Reader::new(Input::open(path)?);
+    match detect(&mut reader) {
+        Ok(_) => Ok(true),
+        Err(Error::Unsupported(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn detect(reader: &mut Reader) -> Result<(usize, usize, u64)> {
     let take = reader.len().min(512 << 10) as usize;
     let block = reader.read(0, take)?.to_vec();

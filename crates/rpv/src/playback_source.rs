@@ -1,0 +1,205 @@
+//! Container selection shared by the player's opening path.
+use rpv_core::*;
+use std::path::Path;
+
+pub(super) struct Source {
+    pub demux: Box<dyn Demuxer>,
+    pub matroska: bool,
+    pub backend: &'static str,
+}
+#[derive(Clone, Copy)]
+enum Kind {
+    Mkv,
+    Mp4,
+    Ts,
+    Ps,
+    Avi,
+    Flv,
+    Asf,
+    Ogg,
+}
+
+fn detect(path: &Path) -> Result<Option<Kind>> {
+    use std::io::Read;
+    let mut header = [0; 512];
+    let length = std::fs::File::open(path)?.read(&mut header)?;
+    let header = &header[..length];
+    Ok(if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some(Kind::Mkv)
+    } else if header.starts_with(b"OggS") {
+        Some(Kind::Ogg)
+    } else if header.starts_with(b"FLV") {
+        Some(Kind::Flv)
+    } else if header.starts_with(&[
+        0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c,
+    ]) {
+        Some(Kind::Asf)
+    } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"AVI ") {
+        Some(Kind::Avi)
+    } else if header.starts_with(&[0, 0, 1, 0xba]) {
+        Some(Kind::Ps)
+    } else if rpv_ts::is_transport_stream(path)? {
+        Some(Kind::Ts)
+    } else if header.get(4..8).is_some_and(|tag| {
+        [b"ftyp", b"moov", b"mdat", b"free", b"wide"]
+            .iter()
+            .any(|kind| tag == *kind)
+    }) {
+        Some(Kind::Mp4)
+    } else {
+        None
+    })
+}
+fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
+    Ok(match kind {
+        Kind::Mkv => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+        Kind::Mp4 => {
+            let demux = rpv_mp4::Mp4Demuxer::open(path)?;
+            if demux.has_unsupported_edits() {
+                return Err(Error::Unsupported("non-continuous MP4 edit program".into()));
+            }
+            Box::new(demux)
+        }
+        Kind::Ts => Box::new(rpv_ts::TsDemuxer::open(path)?),
+        Kind::Ps => Box::new(rpv_ps::PsDemuxer::open(path)?),
+        Kind::Avi => Box::new(rpv_avi::AviDemuxer::open_unpacked(path)?),
+        Kind::Flv => Box::new(rpv_flv::FlvDemuxer::open(path)?),
+        Kind::Asf => Box::new(rpv_asf::AsfDemuxer::open(path)?),
+        Kind::Ogg => {
+            let demux = rpv_ogg::OggDemuxer::open(path)?;
+            if demux.has_unsupported_streams() {
+                return Err(Error::Unsupported(
+                    "Ogg catalog contains unsupported codecs".into(),
+                ));
+            }
+            Box::new(demux)
+        }
+    })
+}
+pub(super) fn open(path: &Path) -> Result<Source> {
+    if let Some(kind) = detect(path)? {
+        match native(kind, path) {
+            Ok(demux) => {
+                return Ok(Source {
+                    demux,
+                    matroska: matches!(kind, Kind::Mkv),
+                    backend: "native",
+                });
+            }
+            Err(Error::Unsupported(_)) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Source {
+        demux: Box::new(rpv_bridge::BridgeDemuxer::open(path)?),
+        matroska: false,
+        backend: "ffmpeg",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    #[test]
+    fn rate_adjusted_mp4_edits_delegate_without_dropping_the_track() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-tail.m4a");
+        let mut bytes = fs::read(path).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
+        bytes[at + 20..at + 24].copy_from_slice(&0x20000u32.to_be_bytes());
+        let tmp = std::env::temp_dir().join(format!("rpv-edit-rate-{}.mp4", std::process::id()));
+        fs::write(&tmp, bytes).unwrap();
+        let source = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let source = source.unwrap();
+        assert_eq!(source.backend, "ffmpeg");
+        assert_eq!(source.demux.streams().len(), 1);
+    }
+    #[test]
+    fn dvhs_and_prefixed_transport_streams_ignore_the_wrong_extension() {
+        let fixture = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/container.ts"),
+        )
+        .unwrap();
+        for (size, prefix) in [(204, 0), (188, 511)] {
+            let mut bytes = vec![0; prefix];
+            for packet in fixture.as_chunks::<188>().0 {
+                bytes.extend_from_slice(packet);
+                bytes.resize(bytes.len() + size - 188, 0);
+            }
+            let tmp = std::env::temp_dir()
+                .join(format!("rpv-transport-{}-{size}.mp4", std::process::id()));
+            fs::write(&tmp, bytes).unwrap();
+            assert!(rpv_ts::TsDemuxer::open(&tmp).is_ok());
+            let source = open(&tmp);
+            fs::remove_file(tmp).unwrap();
+            assert_eq!(source.unwrap().backend, "native");
+        }
+    }
+
+    #[test]
+    fn valid_ogg_with_an_unknown_codec_uses_bridge_without_hiding_tracks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let source = open(&root.join("unsupported.spx")).unwrap();
+        assert_eq!(source.backend, "ffmpeg");
+        assert_eq!(source.demux.streams().len(), 1);
+    }
+
+    #[test]
+    fn unsupported_container_uses_the_bridge_but_known_bad_input_fails() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
+        let source = open(&path).unwrap();
+        assert_eq!(source.backend, "ffmpeg");
+        let tmp = std::env::temp_dir().join(format!("rpv-native-bad-{}.flv", std::process::id()));
+        fs::write(&tmp, b"FLV").unwrap();
+        let result = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn an_unsupported_container_renamed_mp4_still_uses_the_bridge() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
+        let tmp = std::env::temp_dir().join(format!("rpv-renamed-wave-{}.mp4", std::process::id()));
+        fs::copy(path, &tmp).unwrap();
+        let result = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let source = result.unwrap();
+        assert_eq!(source.backend, "ffmpeg");
+        assert_eq!(source.demux.streams().len(), 1);
+        assert_eq!(source.demux.streams()[0].kind, StreamKind::Audio);
+    }
+
+    #[test]
+    fn approved_containers_use_native_demuxing_even_with_a_wrong_extension() {
+        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"] {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/audio/container.{extension}"));
+            let tmp = std::env::temp_dir().join(format!(
+                "rpv-native-{}-{}.mp4",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::copy(&fixture, &tmp).unwrap();
+            let result = open(&tmp);
+            fs::remove_file(&tmp).unwrap();
+            let mut source = result.unwrap();
+            assert_eq!(source.backend, "native", "{extension}");
+            assert!(
+                source
+                    .demux
+                    .streams()
+                    .iter()
+                    .any(|s| s.kind == StreamKind::Video),
+                "{extension}"
+            );
+            assert!(source.demux.read_packet().unwrap().is_some(), "{extension}");
+        }
+    }
+}

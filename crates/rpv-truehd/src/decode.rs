@@ -237,6 +237,14 @@ impl Decoder {
         self.sample_rate
     }
 
+    pub fn channel_mask(&self) -> u64 {
+        if self.params_valid {
+            self.substream[self.max_decoded_substream as usize].mask
+        } else {
+            0
+        }
+    }
+
     pub fn channels(&self) -> usize {
         if !self.params_valid {
             return 0;

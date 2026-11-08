@@ -118,12 +118,16 @@ impl Track {
                 if kind == 3 {
                     timing.b_frames = true;
                 }
+                // A decoder delay is already visible before the first B picture.
+                if pts.zip(dts).is_some_and(|(p, d)| p != d) {
+                    timing.b_frames = true;
+                }
                 if let Some(code) = frame_rate_code(&data) {
                     timing.frame_duration = frame_rate_duration(code);
                 }
                 if pts.is_none() && dts.is_none() {
                     if timing.b_frames && kind != 3 {
-                        dts = timing.last_ip_pts;
+                        dts = timing.last_ip_pts.or(timing.cur_dts);
                         if let Some(value) = dts {
                             timing.cur_dts = Some(value.saturating_add(timing.last_ip_duration));
                         }
@@ -926,9 +930,9 @@ fn is_i_picture(data: &[u8]) -> bool {
 
 fn frame_rate_code(data: &[u8]) -> Option<u8> {
     let mut at = 0;
-    while at + 5 <= data.len() {
+    while at + 8 <= data.len() {
         if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 && data[at + 3] == 0xb3 {
-            return Some(data[at + 4] & 0x0f);
+            return Some(data[at + 7] & 0x0f);
         }
         at += 1;
     }

@@ -106,6 +106,8 @@ struct Track {
     shift: i64,
     /// Container-declared priming, in media samples.
     trim_start: u64,
+    edit_end: Option<i64>,
+    unsupported_edits: bool,
     /// A non-negative edit list exists; it overrides `iTunSMPB`, as in FFmpeg.
     uses_edit_list: bool,
     samples: Vec<Sample>,
@@ -160,6 +162,10 @@ fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
     Ok((kind, at + prefix, end))
 }
 impl Mp4Demuxer {
+    /// The player must delegate discontinuous/repeated or rate-adjusted edits.
+    pub fn has_unsupported_edits(&self) -> bool {
+        self.tracks.iter().any(|track| track.unsupported_edits)
+    }
     pub fn open(path: &Path) -> Result<Self> {
         Self::parse(Input::open(path)?)
     }
@@ -337,6 +343,12 @@ impl Demuxer for Mp4Demuxer {
     }
     fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
         Mp4Demuxer::audio_trim(self, stream)
+    }
+    fn audio_presentation_end(&self, stream: u32) -> Option<i64> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)
+            .and_then(|t| t.edit_end)
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
@@ -520,6 +532,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     parse_description(child(stbl, b"stsd")?, &mut info)?;
     let mut shift = 0;
     let mut trim_start = 0u64;
+    let mut edit_end = None;
+    let mut unsupported_edits = false;
     let mut uses_edit_list = false;
     if let Some(edts) = optional(data, b"edts")? {
         let elst = child(edts, b"elst")?;
@@ -527,10 +541,21 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         if v > 1 {
             return Err(invalid("edit version"));
         }
-        // Leading empty edits and the first media edit position the track. Later edits (trims,
-        // repeats) and playback rates are ignored: the whole media plays instead of the track dropping.
+        // Direct demuxing keeps its resilient first-edit behavior. The player delegates
+        // discontinuous or rate-adjusted edits rather than silently changing the program.
         let n = if v == 1 { 8 } else { 4 };
-        for row in entries(elst, if v == 1 { 20 } else { 12 })? {
+        let rows = entries(elst, if v == 1 { 20 } else { 12 })?;
+        let mut segments = 0;
+        for row in &rows {
+            if signed(row, n, n)? >= 0 {
+                segments += 1;
+            }
+            if be(row, n * 2, 4)? != 0x10000 {
+                unsupported_edits = true;
+            }
+        }
+        unsupported_edits |= segments > 1;
+        for row in rows {
             let duration = be(row, 0, n)?;
             let media_time = signed(row, n, n)?;
             if media_time == -1 {
@@ -539,7 +564,21 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
                 shift = sum(shift, converted)?;
             } else if media_time >= 0 {
                 uses_edit_list = true;
-                trim_start = media_time as u64;
+                if info.kind == StreamKind::Audio && !unsupported_edits {
+                    let ticks = (duration as u128 * scale as u128 + movie_scale as u128 / 2)
+                        / movie_scale as u128;
+                    edit_end = Some(sum(
+                        shift,
+                        i64::try_from(ticks).map_err(|_| invalid("edit end overflow"))?,
+                    )?);
+                }
+                trim_start = if info.kind == StreamKind::Audio {
+                    ((media_time as u128 * info.sample_rate as u128 + scale as u128 / 2)
+                        / scale as u128)
+                        .min(u64::MAX as u128) as u64
+                } else {
+                    0
+                };
                 shift = sum(shift, -media_time)?;
                 break;
             }
@@ -550,6 +589,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         info,
         shift,
         trim_start,
+        edit_end,
+        unsupported_edits,
         uses_edit_list,
         samples: Vec::new(),
         next_dts: 0,

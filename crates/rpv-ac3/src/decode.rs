@@ -215,7 +215,7 @@ pub struct Decoder {
     parse_aht_info: bool,
     channel_map: u16,
 
-    queue: std::collections::VecDeque<rpv_core::AudioFrame>,
+    queue: std::collections::VecDeque<(rpv_core::AudioFrame, u64)>,
     downmixed: bool,
     different_transforms: bool,
     next_pts: i64,
@@ -296,8 +296,11 @@ impl Decoder {
         self.sample_rate
     }
 
-    pub fn take_frames(&mut self) -> Vec<rpv_core::AudioFrame> {
+    pub fn take_frames_with_layout(&mut self) -> Vec<(rpv_core::AudioFrame, u64)> {
         self.queue.drain(..).collect()
+    }
+    pub fn take_frames(&mut self) -> Vec<rpv_core::AudioFrame> {
+        self.queue.drain(..).map(|(frame, _)| frame).collect()
     }
 
     pub fn flush(&mut self) {
@@ -326,6 +329,16 @@ impl Decoder {
         let mut consumed = 0i64;
         let mut pending: Option<AudioFrameParts> = None;
         while pos + 7 <= data.len() {
+            if self.queue.len() + usize::from(pending.is_some()) >= 64
+                || self
+                    .queue
+                    .iter()
+                    .map(|(frame, _)| frame.samples.len())
+                    .sum::<usize>()
+                    >= 16 * 1024 * 1024
+            {
+                return Err(Error::Invalid("AC-3 output queue limit".into()));
+            }
             let frame = &data[pos..];
             let header = match parse_header(frame) {
                 Ok(header) => header,
@@ -380,12 +393,15 @@ impl Decoder {
             }
         }
         let pts = base + consumed * self.time_base.den / self.sample_rate.max(1) as i64;
-        self.queue.push_back(rpv_core::AudioFrame {
-            pts,
-            sample_rate: parts.sample_rate,
-            channels: channels as u16,
-            samples,
-        });
+        self.queue.push_back((
+            rpv_core::AudioFrame {
+                pts,
+                sample_rate: parts.sample_rate,
+                channels: channels as u16,
+                samples,
+            },
+            parts.layout,
+        ));
     }
 
     /// Decode one substream frame.
@@ -421,6 +437,8 @@ impl Decoder {
         }
         let order = output_order(header.channel_mode, header.lfe_on);
         Ok(AudioFrameParts {
+            layout: AC3_LAYOUT[header.channel_mode as usize & 7]
+                | if header.lfe_on { 8 } else { 0 },
             channels: blocks,
             num_blocks: header.num_blocks,
             sample_rate: self.sample_rate,
@@ -1763,6 +1781,7 @@ impl Decoder {
 }
 
 pub struct AudioFrameParts {
+    pub layout: u64,
     pub channels: Vec<Vec<f32>>,
     pub num_blocks: usize,
     pub sample_rate: u32,
@@ -1852,6 +1871,7 @@ fn merge_dependent(ind: AudioFrameParts, dep: AudioFrameParts) -> AudioFramePart
         }
     }
     AudioFrameParts {
+        layout,
         order: (0..count).collect(),
         channels: buffers,
         num_blocks: ind.num_blocks,

@@ -313,6 +313,16 @@ impl Decoder {
         }
         let mut packet_pts = pts;
         while offset + 4 <= data.len() {
+            if self.pending.len() >= 64
+                || self
+                    .pending
+                    .iter()
+                    .map(|frame| frame.samples.len())
+                    .sum::<usize>()
+                    >= 16 * 1024 * 1024
+            {
+                return Err(Error::Invalid("MPEG audio output queue limit".into()));
+            }
             let Some(mut header) = Header::parse(&data[offset..]) else {
                 // Like the MP3 demuxer, resynchronize on the next valid header instead of
                 // giving up on a corrupt or tagged tail.

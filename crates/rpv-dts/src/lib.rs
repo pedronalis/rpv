@@ -60,13 +60,15 @@ pub struct IntFrame {
 pub struct Decoder {
     inner: Box<decode::CoreDecoder>,
     xll: xll::XllDecoder,
-    queue: VecDeque<AudioFrame>,
+    queue: VecDeque<(AudioFrame, u64)>,
     int_queue: VecDeque<IntFrame>,
     time_base: rpv_core::Rational,
     sample_rate: u32,
     next_pts: i64,
     core_only: bool,
     fixed_core: bool,
+    decoded_mask: u64,
+    received_mask: u64,
 }
 
 impl Decoder {
@@ -81,7 +83,14 @@ impl Decoder {
             next_pts: 0,
             core_only: false,
             fixed_core: false,
+            decoded_mask: 0,
+            received_mask: 0,
         })
+    }
+
+    /// Speaker mask in decoded native channel order, including XLL extensions.
+    pub fn channel_mask(&self) -> u64 {
+        self.received_mask
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -113,7 +122,7 @@ impl Decoder {
         let result = self.send_packet(data, pts);
         self.int_queue.clear();
         result?;
-        Ok(self.queue.drain(..).collect())
+        Ok(self.queue.drain(..).map(|(frame, _)| frame).collect())
     }
 
     /// Decode a packet and return the lossless frames with integer samples.
@@ -147,6 +156,16 @@ impl Decoder {
         let mut pos = 0usize;
         let mut consumed = 0i64;
         while pos + 18 <= buf.len() {
+            if self.queue.len() >= 64
+                || self
+                    .queue
+                    .iter()
+                    .map(|(frame, _)| frame.samples.len())
+                    .sum::<usize>()
+                    >= 16 * 1024 * 1024
+            {
+                return Err(rpv_core::Error::Invalid("DTS output queue limit".into()));
+            }
             let marker = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
             if marker != CORE_SYNC {
                 if marker == SUBSTREAM_SYNC
@@ -254,6 +273,7 @@ impl Decoder {
         match self.xll.decode(xll_data, asset, Some(&core)) {
             Ok(decoded) => {
                 self.sample_rate = decoded.sample_rate;
+                self.decoded_mask = decoded.channel_mask;
                 let channels = decoded.channels.max(1) as usize;
                 let nsamples = decoded.samples.len() / channels;
                 let scale = if decoded.storage_bits > 16 {
@@ -285,6 +305,7 @@ impl Decoder {
                         }
                     }
                 }
+                self.decoded_mask = self.inner.wav_channel_mask();
                 self.push_float(pts, float, channels);
                 Ok(nsamples)
             }
@@ -292,6 +313,7 @@ impl Decoder {
     }
 
     fn produce_core(&mut self, pts: i64) -> Result<usize> {
+        self.decoded_mask = self.inner.wav_channel_mask();
         if self.fixed_core {
             let core = self.inner.filter_core_fixed(false)?;
             let nsamples = core.nsamples;
@@ -326,12 +348,15 @@ impl Decoder {
     }
 
     fn push_float(&mut self, pts: i64, samples: Vec<f32>, channels: usize) {
-        self.queue.push_back(AudioFrame {
-            pts,
-            sample_rate: self.sample_rate,
-            channels: channels as u16,
-            samples,
-        });
+        self.queue.push_back((
+            AudioFrame {
+                pts,
+                sample_rate: self.sample_rate,
+                channels: channels as u16,
+                samples,
+            },
+            self.decoded_mask,
+        ));
     }
 }
 
@@ -366,7 +391,10 @@ impl AudioDecoder for Decoder {
     }
 
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
-        Ok(self.queue.pop_front())
+        Ok(self.queue.pop_front().map(|(frame, mask)| {
+            self.received_mask = mask;
+            frame
+        }))
     }
 
     fn flush(&mut self) {
@@ -399,6 +427,14 @@ mod output_lifetime_tests {
         }
     }
     const FIXTURE: &[u8] = include_bytes!("../tests/data/surround.dts");
+
+    #[test]
+    fn byte_budget_rejects_more_decoding_with_one_large_pending_frame() {
+        let mut decoder = Decoder::new(&stream()).unwrap();
+        decoder.push_float(0, vec![0.0; 16 * 1024 * 1024], 6);
+        assert!(decoder.decode_frames(FIXTURE, Some(0)).is_err());
+        assert_eq!(decoder.queue.len(), 1);
+    }
 
     #[test]
     fn float_api_does_not_retain_unused_integer_pcm() {

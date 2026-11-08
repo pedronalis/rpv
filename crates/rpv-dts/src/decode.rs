@@ -367,6 +367,14 @@ impl CoreDecoder {
     }
 
     /// Speaker layout mask including LFE and decoded core extensions.
+    pub fn wav_channel_mask(&self) -> u64 {
+        DCA2WAV
+            .iter()
+            .enumerate()
+            .filter(|(speaker, _)| self.ch_mask & (1 << speaker) != 0)
+            .fold(0, |mask, (_, channel)| mask | (1u64 << channel))
+    }
+
     pub fn channel_mask(&self) -> u32 {
         self.ch_mask
     }

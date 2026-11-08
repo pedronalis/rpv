@@ -132,3 +132,32 @@ fn zero_length_subpicture_does_not_loop() {
     }
     assert_eq!(packets, 1);
 }
+
+#[test]
+fn delayed_mpeg_video_keeps_missing_pts_and_interpolates_dts_at_sequence_rate() {
+    let mut track = Track {
+        index: 0,
+        kind: StreamKind::Video,
+        codec: Codec::Mpeg2,
+        parser: Parser::Video(VideoSplitter::new()),
+        timing: Some(Timing::default()),
+        audio_cur: None,
+        audio_last_ts: None,
+        audio_bytes: 0,
+        audio_bytes_per_tick: None,
+        pcm: None,
+    };
+    // 64x48, square pixels, frame_rate_code 2 = exactly 24 Hz.
+    let first = vec![0, 0, 1, 0xb3, 0x04, 0x00, 0x30, 0x12, 0, 0, 1, 0, 0, 8];
+    let p = vec![0, 0, 1, 0, 0, 16];
+    let mut frames = vec![(first, Some(48750), Some(45000), None)];
+    frames.extend((0..5).map(|_| (p.clone(), None, None, None)));
+    let mut out = VecDeque::new();
+    track.emit(frames, &mut out);
+    assert_eq!(out[0].pts, Some(48750));
+    assert_eq!(out[0].dts, Some(45000));
+    for (packet, dts) in out.iter().skip(1).zip([48750, 52500, 56250, 60000, 63750]) {
+        assert_eq!(packet.pts, None);
+        assert_eq!(packet.dts, Some(dts));
+    }
+}

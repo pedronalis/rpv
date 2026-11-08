@@ -335,3 +335,34 @@ RPV_CONFORMANCE_MAX=2 RPV_THREADS=4 quiet-run nice -n 19 taskset -c 0-3 \
 ```
 
 Omitir `RPV_CONFORMANCE_MAX` compara cada arquivo integralmente. `RPV_CONFORMANCE_FILTER` restringe nomes explicitamente; a contagem final exige todos os vetores selecionados e nunca aceita seleção vazia. Desempenho4K10bits2,4q/s/8threads é a medição histórica aprovada, insuficiente para tempo real; não habilitar no player por esta importação. Fuzz longo não repetido nesta integração.
+
+## Player: native audio and containers (08/11)
+
+Normal CPU regressions use versioned synthetic data, including priming, padding,
+per-frame speaker positions, limits, recovery, MP4 edit end and track/seek controls.
+Fixture provenance and hashes: `crates/rpv/tests/fixtures/audio/README.md`.
+
+Short PCM oracles (16 cases, requires system FFmpeg):
+
+```sh
+PATH=/usr/bin:$PATH CARGO_TARGET_DIR=target/fase3-build quiet-run python3 -c 'import os; os.setpriority(os.PRIO_PROCESS,0,19); os.sched_setaffinity(0,{0,1,2,3}); os.execvp("cargo",["cargo","test","-j","4","-p","rpv","--lib","playback_audio::tests","--","--include-ignored","--nocapture"])'
+```
+
+The whole-file PCM oracle streams both outputs without retaining an episode in
+memory. Set an **absolute** `RPV_AUDIO_FILE`; `RPV_AUDIO_ORDINAL` is the zero-based
+audio ordinal, not the container stream id. It checks lengths, finite samples,
+monotonic PTS, native backend and the existing per-codec peak/RMS/relative limits.
+It does not open Vulkan, a window or an audio device, and does not prove timing.
+
+```sh
+RPV_AUDIO_FILE=/absolute/episode.mkv RPV_AUDIO_ORDINAL=0 PATH=/usr/bin:$PATH CARGO_TARGET_DIR=target/fase3-build quiet-run python3 -c 'import os; os.setpriority(os.PRIO_PROCESS,0,19); os.sched_setaffinity(0,{0,1,2,3}); os.execvp("cargo",["cargo","test","--release","-j","4","-p","rpv","--lib","playback_audio::oracle::whole_file_pcm_matches_ffmpeg","--","--ignored","--exact","--nocapture"])'
+```
+
+Native Opus is compared with FFmpeg's `opus` decoder, as in its crate oracle.
+All other codecs use the system default decoder. Non-unit MP4 edit-list fixture
+has an explicit sample-cut reference described in its README; the generic
+whole-file command uses FFmpeg's normal container edits.
+
+`rpv-pktcmp` accepts **one file per invocation**. Run each TS, PS, AVI, FLV, ASF
+and Ogg input separately; passing six arguments only compares the first file.
+GPU/timing proof remains gated by `docs/plans/2026-11-08-audio-conteineres-player.md`.

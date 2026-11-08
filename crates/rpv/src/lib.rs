@@ -4,6 +4,8 @@ pub mod osd;
 pub mod overlay;
 pub mod planar;
 pub mod playback;
+mod playback_audio;
+mod playback_source;
 pub mod rich_subtitle;
 pub mod selection;
 pub mod subtitle;

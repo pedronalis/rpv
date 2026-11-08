@@ -1,0 +1,45 @@
+# Áudio e contêineres próprios no player
+
+Objetivo: substituir a ponte nas rotas já suportadas pelos crates aprovados, preservando amostras, timestamps, controles e apresentação. Autorização: fila do Claude/Pedro de 08/11; execução local, sem push.
+
+## Contratos
+
+- `AudioDecoder`, `StreamInfo`, `Packet`, `AudioFrame`, `AudioTrim` e `packet_discard_padding()` mantêm seus formatos públicos. `Demuxer` ganha `audio_presentation_end(stream: u32) -> Option<i64>` com default `None`: fim exclusivo de uma edição contínua, em PTS já editado, válido após busca e leading empty edit.
+- Uma seleção compartilhada cobre abertura, restauração, troca de faixa e busca. AAC/HE-AAC, AC-3/E-AC-3, FLAC, MP3/MP2, Vorbis, Opus, PCM/ALAC, DTS e TrueHD usam os decodificadores próprios quando suportados.
+- MKV/MP4 existentes e TS/PS/AVI/FLV/ASF/Ogg próprios: identificar conteúdo antes de confiar na extensão. A ponte atende formato/variante sem suporte; erro de arquivo inválido não vira sucesso silencioso.
+- Fim de arquivo drena a ponte; busca descarta saída e histórico anteriores. Priming e descarte final do contêiner não podem ser duplicados. Corrupção de um pacote não condena o filme inteiro à ponte.
+- O worker de mídia mantém o trabalho pesado fora da apresentação; filas limitadas e áudio como relógio mestre preservados. Nenhuma ligação de vídeo por software nesta etapa.
+- Guarda 3.8 tem prioridade: CPU NI19 absoluto/quatro núcleos/j4/quiet-run; nenhuma prova GPU concorrente. Candidatos congelados e provas anteriores permanecem intactos.
+
+## Etapas
+
+- [x] A.1 🔍 Seleção de contêiner por assinatura e integração no player, com regressões de extensão trocada, suporte ausente, dados inválidos, busca e catálogo. Prova: testes CPU do player e `rpv-pktcmp` nos formatos próprios. Medido 08/11: TS 17, PS 17, AVI 18, FLV 18, ASF 12, Ogg 20 pacotes idênticos; assinatura TS cobre 188/192/204 e prefixo; Ogg desconhecido e programa de edição MP4 descontínuo/rate vão para a ponte.
+- [x] A.2 🔍 Seleção de áudio própria compartilhada, incluindo AAC trim, Opus padding, EOF e reconstrução na busca/troca. Prova: fixtures pequenas versionadas, PCM/timestamps contra a ponte, regressões de saída pendente e priming após busca. Medido 08/11: 17 testes do wrapper verdes, incluindo 16 comparações PCM curtas; abertura/busca/restauração/troca de AAC/FLAC/Opus e EOF verdes. Revisão independente final sem bloqueador. **Isso não fecha a integral A.3.**
+- [ ] A.3 🔍 Prova real por codec: episódio completo com gate original de timing, PCM igual à ponte dentro da tolerância já fixada nos oráculos de cada crate, CPU/memória e backend registrados. Usar remux/transcode CPU de episódio real se faltar codec no acervo; geração e hashes documentados. Prova gráfica só quando guarda e isolado permitirem; pendência ambiental continua explícita.
+- [ ] A.4 Fechamento: testes pertinentes, Clippy workspace/all-targets/-Dwarnings e fmt, revisão independente dos deltas de motor, plano mestre/handoff e commits locais.
+
+## Riscos
+
+- Os decodificadores têm semânticas diferentes para flush/priming. Reconstruir estado na busca deve preservar o contrato do contêiner e não repetir pre-skip no meio do áudio.
+- Metadados PCM e áudio em TS/PS podem representar variantes não suportadas; a queda precisa manter o índice/PTS original, sem converter corrupção em fallback permanente.
+- Dados reais e FFmpeg são opt-in; suíte normal usa só fixtures pequenas geradas aqui. Comparar comprimento, canais, taxa e valores finitos antes do erro amostral.
+- As integrais dependem da guarda 3.8 e do isolado livre; compilar não prova timing nem som físico. Hardware/áudio real continuam na 1.12 com Pedro.
+
+## Decisões
+
+- A fila foi autorizada enquanto 3.8 aguarda tela ligada; não esperar essa prova para implementar CPU. Ao ligar, voltar à 3.8.
+- Não integrar vídeo por software ao player nesta frente; crates de vídeo aprovados já importados têm provas próprias e limitações de desempenho registradas.
+- Comparações usam FFmpeg do sistema (`RPV_FFMPEG=/usr/bin/ffmpeg`, PATH começando em `/usr/bin`), evitando a diferença de versão da instalação Homebrew.
+- Mistura estéreo conserva o centro e os surrounds pelas posições de cada quadro. AAC/AC-3/DTS/TrueHD carregam a máscara junto do PCM enfileirado; contar canais não basta (3.0 e 2.1 têm três canais). PCM multicanal sem posição conhecida e posições não suportadas caem para a ponte, preservando o som.
+- O wrapper é o dono do pre-skip Opus; `OpusHead` é zerado para ambos os motores e o corte declarado maior prevalece. Vorbis desconta o atraso intrínseco da primeira janela; MP3 com trim do contêiner desativa Xing/LAME interno. Todos têm regressão; o teste de Opus reproduziu PTS 624 em vez de 312 antes da correção.
+- Fim de edição é PTS, separado de priming em amostras: vale na abertura, reconstrução após busca, fallback e drenagem de EOF. A edição MP4 não unitária usa timescale 96000 para 48000 Hz, sem arredondar fronteira de pacote. FFmpeg 8/9 tratam ticks como skip samples nesse caso; oráculo decodifica sem edit e aplica `atrim=start_sample=4800`, verificando exatamente as 960 amostras restantes. Fonte: [mov.c da FFmpeg](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0/libavformat/mov.c), [ISO 14496-12, 8.6.6.3](https://b.goeswhere.com/ISO_IEC_14496-12_2015.pdf).
+- Recursos: entrada de áudio ≤8 MiB; saída retida ≤64 quadros/16 milhões de floats, com guardas também durante expansão multi-AU nos motores. Erro descarta a chamada atual e reconstrói histórico nativo, preservando só PCM de chamadas anteriores. Testes independentes de quantidade/bytes e do vazamento após erro passaram em vermelho→verde. Overflow do PTS ajustado retorna `Invalid`, sem pânico.
+- A comparação PS achou dois defeitos anteriores: frame-rate lido no byte de largura e DTS/PTS inventados antes do primeiro B. Regressão literal 24 Hz falhou antes; correção passou no novo VOB e nos oito arquivos do oráculo PS, com 1.769 pacotes idênticos.
+
+## Evidência CPU de 08/11
+
+- Fixtures sintéticas versionadas: origem em `crates/rpv/tests/fixtures/audio/README.md`, hashes conferidos, pasta de fixtures do player inteira abaixo de 1 MiB.
+- Wrapper/oráculos: `/tmp/quiet-run-0locc437.log`, 17 testes verdes. PCM lossless exato nos sintéticos; limites com perdas são os já fixados pelos crates. MP2 tem comparação de PCM quantizado com no máximo 1 LSB, além de pico/RMS. Opus confere pico/RMS/erro relativo contra o decoder nativo da FFmpeg.
+- Player/legendas CPU: `/tmp/quiet-run-5pi_injt.log`, 126 passaram/2 opt-in. Suíte inicial de 19 crates CPU: `/tmp/quiet-run-49410qx7.log`, 263 passaram/98 opt-in; rodada ampliada final registrada no handoff.
+- PS externo: `/tmp/quiet-run-2kmd83_g.log`; Clippy workspace/all-targets/-Dwarnings e check Windows all-targets verdes. Fmt/checks finais no handoff.
+- 3.8 continua usando seu candidato congelado; 16 arquivos e SHA do candidato conferidos. Nenhum desses testes de CPU prova apresentação ou som físico.

@@ -1,4 +1,4 @@
-use rpv_bridge::{BridgeAudioDecoder, BridgeDemuxer};
+use crate::playback_audio::Decoder as AudioDecoder;
 use rpv_core::*;
 use rpv_vkvideo::{DeviceContext, GpuFrame, VkDecoder};
 use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
@@ -60,26 +60,16 @@ pub(super) struct Decoder {
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
     sidecar: Vec<crate::subtitle::Cue>,
     pub audio: crate::audio::Audio,
-    pub audio_decoder: Option<BridgeAudioDecoder>,
+    pub audio_decoder: Option<AudioDecoder>,
     pub audio_index: Option<u32>,
     pub audio_time_base: Rational,
 }
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut subtitle_source = None;
-        let demux: Box<dyn Demuxer> = match path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("mkv" | "mka" | "webm") => {
-                subtitle_source = Some(path.to_owned());
-                Box::new(rpv_mkv::MkvDemuxer::open(path)?)
-            }
-            Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
-            _ => Box::new(BridgeDemuxer::open(path)?),
-        };
+        let source = crate::playback_source::open(path)?;
+        eprintln!("rpv: demux={}", source.backend);
+        let subtitle_source = source.matroska.then(|| path.to_owned());
+        let demux = source.demux;
         let info = demux
             .streams()
             .iter()
@@ -94,7 +84,12 @@ impl Decoder {
             .streams()
             .iter()
             .find(|s| Some(s.index) == audio_index);
-        let audio_decoder = audio_info.map(BridgeAudioDecoder::new).transpose()?;
+        let audio_decoder = audio_info
+            .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
+            .transpose()?;
+        if let Some(decoder) = &audio_decoder {
+            eprintln!("rpv: audio={}", decoder.backend());
+        }
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(
@@ -211,7 +206,11 @@ impl Decoder {
                 }
                 Some(packet) if Some(packet.stream) == self.audio_index => {
                     if let Some(decoder) = &mut self.audio_decoder {
-                        if recover_decode(decoder.send(&packet))?.is_none() {
+                        if recover_decode(
+                            decoder.send(&packet, self.demux.packet_discard_padding()),
+                        )?
+                        .is_none()
+                        {
                             continue;
                         }
                         while let Some(mut frame) = recover_decode(decoder.receive())?.flatten() {
@@ -318,7 +317,6 @@ impl Decoder {
             .iter()
             .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
         {
-            self.audio_decoder = Some(BridgeAudioDecoder::new(info)?);
             self.audio_index = Some(info.index);
             self.audio_time_base = info.time_base;
         }
@@ -340,9 +338,13 @@ impl Decoder {
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         self.video.flush();
-        if let Some(a) = &mut self.audio_decoder {
-            a.flush();
-        }
+        self.audio_decoder = self
+            .demux
+            .streams()
+            .iter()
+            .find(|info| Some(info.index) == self.audio_index)
+            .map(|info| AudioDecoder::from_demux(info, self.demux.as_ref(), time <= 0.0))
+            .transpose()?;
         if !self.subtitle_cues.is_empty() {
             self.subtitle_cues.clear();
             self.cues_version = self.cues_version.wrapping_add(1);
@@ -370,7 +372,6 @@ impl Decoder {
             .iter()
             .find(|s| s.index == index && s.kind == StreamKind::Audio)
             .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
-        self.audio_decoder = Some(BridgeAudioDecoder::new(info)?);
         self.audio_index = Some(index);
         self.audio_time_base = info.time_base;
         self.seek(self.audio.clock())
@@ -530,5 +531,45 @@ fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
             Ok(None)
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod native_audio_tests {
+    use super::*;
+    #[test]
+    fn native_audio_survives_open_seek_restore_and_track_changes() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/player.mkv");
+        let mut media = Decoder::open(&path).unwrap();
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(0.0).unwrap();
+        let tracks: Vec<_> = media
+            .demux
+            .streams()
+            .iter()
+            .filter(|stream| stream.kind == StreamKind::Audio)
+            .map(|stream| stream.index)
+            .collect();
+        assert_eq!(tracks.len(), 3);
+        for index in tracks {
+            media.select_audio(index).unwrap();
+            assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+            media.seek(1.0).unwrap();
+            assert_eq!(media.audio_index, Some(index));
+            assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+            assert!(media.audio.clock() >= 1.0);
+            media
+                .restore(&crate::controls::Position {
+                    path: path.clone(),
+                    seconds: 0.0,
+                    audio_idx: index as i32,
+                    sub_idx: -1,
+                })
+                .unwrap();
+            assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+            media.advance(3.0).unwrap();
+            assert!(media.eof);
+        }
     }
 }

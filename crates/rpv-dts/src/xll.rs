@@ -81,6 +81,7 @@ impl Default for CoreOutput {
 
 /// One decoded lossless frame.
 pub struct DecodedFrame {
+    pub channel_mask: u64,
     pub sample_rate: u32,
     pub channels: u16,
     pub storage_bits: u32,
@@ -1064,6 +1065,17 @@ impl XllDecoder {
             }
         }
         Ok(DecodedFrame {
+            channel_mask: {
+                let table =
+                    if output_mask == LAYOUT_7POINT0_WIDE || output_mask == LAYOUT_7POINT1_WIDE {
+                        &DCA2WAV_WIDE
+                    } else {
+                        &DCA2WAV_NORM
+                    };
+                order
+                    .iter()
+                    .fold(0, |mask, &speaker| mask | (1u64 << table[speaker]))
+            },
             sample_rate: chsets[0].freq << (nfreqbands - 1),
             channels: channels as u16,
             storage_bits: storage,

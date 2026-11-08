@@ -121,6 +121,13 @@ pub struct OggDemuxer {
 }
 
 impl OggDemuxer {
+    /// Allows a player to preserve the full catalog through its fallback demuxer.
+    pub fn has_unsupported_streams(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|stream| stream.kind == Kind::Unknown)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::parse(Input::open(path)?)
     }
@@ -154,7 +161,11 @@ impl OggDemuxer {
         };
         this.scan_headers()?;
         if this.public.is_empty() {
-            return Err(invalid("no supported Ogg streams"));
+            return Err(if this.has_unsupported_streams() {
+                Error::Unsupported("Ogg stream codec".into())
+            } else {
+                invalid("no supported Ogg streams")
+            });
         }
         this.duration = this.scan_duration();
         Ok(this)

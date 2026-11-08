@@ -686,6 +686,28 @@ struct Meta {
     duration_ticks: Option<f64>,
 }
 impl Demuxer for MkvDemuxer {
+    fn audio_trim(&self, stream: u32) -> Option<rpv_core::AudioTrim> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.info.index == stream)?;
+        // OpusHead already carries pre-skip. Other codecs need CodecDelay
+        // forwarded separately from the timestamp offset applied by the demuxer.
+        if track.info.kind != StreamKind::Audio
+            || track.info.codec == Codec::Opus
+            || track.delay_ns == 0
+        {
+            return None;
+        }
+        let samples = (u128::from(track.delay_ns) * u128::from(track.info.sample_rate)
+            + 500_000_000)
+            / 1_000_000_000;
+        Some(rpv_core::AudioTrim {
+            start: samples.min(u128::from(u64::MAX)) as u64,
+            end: None,
+        })
+    }
+
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }

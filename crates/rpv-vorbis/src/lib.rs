@@ -110,6 +110,7 @@ pub struct Decoder {
     active: [bool; 8],
     previous_block: usize,
     first_packet: bool,
+    initial_padding: usize,
     queue: VecDeque<f32>,
     pending: VecDeque<AudioFrame>,
     next_pts: Option<i64>,
@@ -172,6 +173,7 @@ impl Decoder {
             time_base,
             previous_block: 0,
             first_packet: true,
+            initial_padding: 0,
             queue: VecDeque::new(),
             pending: VecDeque::new(),
             next_pts: None,
@@ -180,6 +182,12 @@ impl Decoder {
 
     pub fn identification(&self) -> &IdentHeader {
         &self.ident
+    }
+
+    /// Intrinsic samples consumed by the first overlap block, known after its packet.
+    /// Containers may declare this same delay; subtract it before applying extra trim.
+    pub fn initial_padding(&self) -> usize {
+        self.initial_padding
     }
 
     pub fn comments(&self) -> &Comments {
@@ -423,6 +431,7 @@ impl Decoder {
         }
         if self.first_packet {
             self.first_packet = false;
+            self.initial_padding = block / 2;
             self.previous_block = block;
             self.next_pts = Some(pts.saturating_add(self.duration(samples_per_channel)));
             return Ok(None);
@@ -482,6 +491,7 @@ impl AudioDecoder for Decoder {
         self.queue.clear();
         self.previous_block = 0;
         self.first_packet = true;
+        self.initial_padding = 0;
         for channel in &mut self.previous {
             channel.clear();
         }

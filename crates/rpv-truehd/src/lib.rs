@@ -41,7 +41,8 @@ pub fn access_unit_length(data: &[u8]) -> Option<usize> {
 pub struct Decoder {
     inner: decode::Decoder,
     time_base: Rational,
-    queue: VecDeque<AudioFrame>,
+    queue: VecDeque<(AudioFrame, u64)>,
+    received_mask: u64,
     next_pts: i64,
     sample_rate: u32,
     channels: u16,
@@ -67,6 +68,7 @@ impl Decoder {
             inner: decode::Decoder::new(is_truehd),
             time_base,
             queue: VecDeque::new(),
+            received_mask: 0,
             next_pts: 0,
             sample_rate: 0,
             channels: 0,
@@ -75,6 +77,11 @@ impl Decoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.max(self.inner.sample_rate())
+    }
+
+    /// Speaker mask in decoded native channel order.
+    pub fn channel_mask(&self) -> u64 {
+        self.received_mask
     }
 
     pub fn channels(&self) -> u16 {
@@ -107,6 +114,16 @@ impl Decoder {
         let mut consumed = 0i64;
 
         while pos + 2 <= data.len() {
+            if self.queue.len() >= 64
+                || self
+                    .queue
+                    .iter()
+                    .map(|(frame, _)| frame.samples.len())
+                    .sum::<usize>()
+                    >= 16 * 1024 * 1024
+            {
+                return Err(Error::Invalid("TrueHD output queue limit".into()));
+            }
             let Some(length) = access_unit_length(&data[pos..]) else {
                 break;
             };
@@ -132,12 +149,15 @@ impl Decoder {
                         .collect();
                     let frame_pts =
                         base + consumed * self.time_base.den / self.sample_rate.max(1) as i64;
-                    self.queue.push_back(AudioFrame {
-                        pts: frame_pts,
-                        sample_rate: frame.sample_rate,
-                        channels: frame.channels,
-                        samples,
-                    });
+                    self.queue.push_back((
+                        AudioFrame {
+                            pts: frame_pts,
+                            sample_rate: frame.sample_rate,
+                            channels: frame.channels,
+                            samples,
+                        },
+                        self.inner.channel_mask(),
+                    ));
                     consumed += count as i64;
                 }
                 None => {
@@ -154,7 +174,11 @@ impl Decoder {
     /// Decodes every complete access unit in `data` and returns the resulting audio frames.
     pub fn decode_packet(&mut self, data: &[u8], pts: Option<i64>) -> Result<Vec<AudioFrame>> {
         self.send_packet(data, pts)?;
-        Ok(self.queue.drain(..).collect::<Vec<_>>())
+        Ok(self
+            .queue
+            .drain(..)
+            .map(|(frame, _)| frame)
+            .collect::<Vec<_>>())
     }
 }
 
@@ -167,7 +191,10 @@ impl AudioDecoder for Decoder {
     }
 
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
-        Ok(self.queue.pop_front())
+        Ok(self.queue.pop_front().map(|(frame, mask)| {
+            self.received_mask = mask;
+            frame
+        }))
     }
 
     fn flush(&mut self) {
