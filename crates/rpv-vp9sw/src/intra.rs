@@ -88,20 +88,45 @@ fn ff_hor_down(above: &[i32], al: i32, left: &[i32], n: usize, pred: &mut [i32])
 }
 
 fn ff_vert_left(above: &[i32], _al: i32, _left: &[i32], n: usize, pred: &mut [i32]) {
-    let mut ve = [0i32; 64];
-    let mut vo = [0i32; 64];
-    for i in 0..n - 2 {
-        ve[i] = avg2(above[i], above[i + 1]);
-        vo[i] = avg3(above[i], above[i + 1], above[i + 2]);
+    // VERT_LEFT (D63). The 4x4 variant uses samples up to above[6], while the
+    // larger blocks follow the generic construction.
+    if n == 4 {
+        let a = above;
+        pred[0] = avg2(a[0], a[1]);
+        pred[1] = avg2(a[1], a[2]);
+        pred[2] = avg2(a[2], a[3]);
+        pred[3] = avg2(a[3], a[4]);
+        pred[8] = avg2(a[1], a[2]);
+        pred[9] = avg2(a[2], a[3]);
+        pred[10] = avg2(a[3], a[4]);
+        pred[11] = avg2(a[4], a[5]);
+        pred[4] = avg3(a[0], a[1], a[2]);
+        pred[5] = avg3(a[1], a[2], a[3]);
+        pred[6] = avg3(a[2], a[3], a[4]);
+        pred[7] = avg3(a[3], a[4], a[5]);
+        pred[12] = avg3(a[1], a[2], a[3]);
+        pred[13] = avg3(a[2], a[3], a[4]);
+        pred[14] = avg3(a[3], a[4], a[5]);
+        pred[15] = avg3(a[4], a[5], a[6]);
+        return;
     }
-    ve[n - 2] = avg2(above[n - 2], above[n - 1]);
-    vo[n - 2] = (above[n - 2] + 3 * above[n - 1] + 2) >> 2;
-    for j in 0..n / 2 {
-        let len = n - j - 1;
-        pred[(2 * j) * n..(2 * j) * n + len].copy_from_slice(&ve[j..j + len]);
-        pred[(2 * j) * n + len..(2 * j) * n + n].fill(above[n - 1]);
-        pred[(2 * j + 1) * n..(2 * j + 1) * n + len].copy_from_slice(&vo[j..j + len]);
-        pred[(2 * j + 1) * n + len..(2 * j + 1) * n + n].fill(above[n - 1]);
+    for c in 0..n {
+        pred[c] = avg2(above[c], above[c + 1]);
+        pred[n + c] = avg3(above[c], above[c + 1], above[c + 2]);
+    }
+    let mut size = n - 2;
+    let mut r = 2;
+    while r < n {
+        for c in 0..size {
+            pred[r * n + c] = pred[(r >> 1) + c];
+            pred[(r + 1) * n + c] = pred[n + (r >> 1) + c];
+        }
+        for c in size..n {
+            pred[r * n + c] = above[n - 1];
+            pred[(r + 1) * n + c] = above[n - 1];
+        }
+        r += 2;
+        size -= 1;
     }
 }
 
@@ -357,7 +382,13 @@ pub(crate) fn predict(
 
     let dst = frame.plane_mut(plane);
     for i in 0..size {
+        if y + i > max_y {
+            break;
+        }
         for j in 0..size {
+            if x + j > max_x {
+                break;
+            }
             dst[(y + i) * stride + x + j] = pred[at(i, j)].clamp(0, 255) as u8;
         }
     }

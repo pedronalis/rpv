@@ -107,6 +107,16 @@ pub(crate) fn put(
     h: usize,
     src: &[u8],
 ) {
+    let (pw, ph) = if plane == 0 {
+        (frame.stride, frame.mi_rows * 8)
+    } else {
+        (frame.cw, frame.ch)
+    };
+    if x >= pw || y >= ph {
+        return;
+    }
+    let w = w.min(pw - x);
+    let h = h.min(ph - y);
     let stride = frame.pstride(plane);
     let dst = frame.plane_mut(plane);
     for r in 0..h {

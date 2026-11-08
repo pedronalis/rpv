@@ -13,7 +13,7 @@ fn vectors() -> Vec<PathBuf> {
         .filter(|p| !p.to_string_lossy().ends_with("md5sum"))
         .filter(|p| {
             std::env::var("RPV_CONFORMANCE_FILTER")
-                .is_ok_and(|f| p.file_name().unwrap().to_string_lossy().contains(&f))
+                .map_or(true, |f| p.file_name().unwrap().to_string_lossy().contains(&f))
         })
         .collect()
 }
@@ -97,41 +97,50 @@ fn pack(f: &rpv_core::VideoFrame) -> Vec<u8> {
 #[test]
 #[ignore = "all VP9 profile-0 vectors against ffmpeg framemd5"]
 fn framemd5() {
-    let (mut equal, mut different, mut outside) = (0, 0, 0);
+    let (mut equal, mut different, mut outside, mut errors) = (0, 0, 0, 0);
     for path in vectors() {
         let want = oracle(&path);
-        let mut demux = match BridgeDemuxer::open(&path) {
-            Ok(d) => d,
-            Err(e) => {
-                println!("fora {}: demux {e}", path.display());
-                outside += 1;
+        let decoded: Result<Result<Vec<String>, String>, _> =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut demux = BridgeDemuxer::open(&path).map_err(|e| e.to_string())?;
+            let info = demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Video)
+                .ok_or_else(|| "no video stream".to_string())?
+                .clone();
+            let mut dec = Decoder::new();
+            let mut got = Vec::new();
+            while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
+                if pkt.stream != info.index {
+                    continue;
+                }
+                dec.send(&pkt).map_err(|e| e.to_string())?;
+                while let Some(f) = dec.receive().map_err(|e| e.to_string())? {
+                    got.push(md5(&pack(&f)));
+                }
+            }
+            Ok(got)
+        }));
+        let got = match decoded {
+            Ok(Ok(got)) => got,
+            Ok(Err(e)) => {
+                if e.contains("profile") {
+                    println!("fora {}: {e}", path.display());
+                    outside += 1;
+                } else {
+                    println!("erro {}: {e}", path.display());
+                    errors += 1;
+                }
+                continue;
+            }
+            Err(_) => {
+                println!("erro {}: panic", path.display());
+                errors += 1;
                 continue;
             }
         };
-        let info = demux
-            .streams()
-            .iter()
-            .find(|s| s.kind == StreamKind::Video)
-            .unwrap()
-            .clone();
-        let mut dec = Decoder::new();
-        let (mut got, mut error) = (Vec::new(), None);
-        while let Some(pkt) = demux.read_packet().unwrap() {
-            if pkt.stream != info.index {
-                continue;
-            }
-            if let Err(e) = dec.send(&pkt) {
-                error = Some(e.to_string());
-                break;
-            }
-            while let Some(f) = dec.receive().unwrap() {
-                got.push(md5(&pack(&f)));
-            }
-        }
-        if let Some(e) = error {
-            println!("fora {}: {e}", path.display());
-            outside += 1;
-        } else if got == want {
+        if got == want {
             println!("igual {}: {} quadros", path.display(), got.len());
             equal += 1;
         } else {
@@ -145,5 +154,5 @@ fn framemd5() {
             different += 1;
         }
     }
-    println!("{equal} iguais, {different} diferentes, {outside} fora");
+    println!("{equal} iguais, {different} diferentes, {outside} fora, {errors} erros");
 }

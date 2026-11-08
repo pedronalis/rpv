@@ -405,7 +405,13 @@ pub(crate) fn add_block(
     inverse(coef, n, tx_type, lossless);
     for row in 0..n0 {
         for col in 0..n0 {
+            if col >= stride {
+                continue;
+            }
             let p = row * stride + col;
+            if p >= dst.len() {
+                continue;
+            }
             dst[p] = (i32::from(dst[p]) + coef[row * n0 + col]).clamp(0, 255) as u8;
         }
     }

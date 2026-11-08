@@ -720,8 +720,8 @@ impl<'a> Tile<'a> {
                 }
             }
         }
-        let bw = w4;
-        let bh = h4;
+        let bw = w4.min(self.frame.mi_cols.saturating_sub(self.col));
+        let bh = h4.min(self.frame.mi_rows.saturating_sub(self.row));
         for y in 0..bh {
             for x in 0..bw {
                 let idx = (self.row + y) * self.frame.mi_cols + self.col + x;
@@ -793,8 +793,10 @@ impl<'a> Tile<'a> {
             }
         }
         if self.cfg.seg_update_map || self.cfg.keyframe || self.cfg.intra {
-            for y in 0..h4 {
-                for x in 0..w4 {
+            let bw = w4.min(self.frame.mi_cols.saturating_sub(col));
+            let bh = h4.min(self.frame.mi_rows.saturating_sub(row));
+            for y in 0..bh {
+                for x in 0..bw {
                     self.frame.segmap[(row + y) * self.frame.mi_cols + col + x] = seg;
                 }
             }
@@ -1073,6 +1075,8 @@ impl<'a> Tile<'a> {
                         } else {
                             scan::intra_type(b.mode[0])
                         }
+                    } else if tx == 3 {
+                        0
                     } else {
                         scan::intra_type(b.mode[0])
                     }
@@ -1168,7 +1172,11 @@ impl<'a> Tile<'a> {
                                 stride,
                                 &mut block,
                                 b.tx as u32 + 2,
-                                scan::intra_type(mode),
+                                if b.tx == 3 {
+                                    0
+                                } else {
+                                    scan::intra_type(mode)
+                                },
                                 self.cfg.lossless,
                             );
                         }

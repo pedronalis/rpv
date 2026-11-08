@@ -188,7 +188,6 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             } else {
                                 edge % (1usize << tx) == 0
                             };
-                            let is32 = edge % 2 == 0;
                             let on_screen = !(x >= frame.mi_cols * 8
                                 || y >= frame.mi_rows * 8
                                 || (pass == 0 && x == 0)
@@ -198,7 +197,7 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             if !apply {
                                 continue;
                             }
-                            let base = if tx == 0 && is32 { 1 } else { tx.min(2) };
+                            let base = tx.min(2);
                             let mut filter_size = base;
                             if base == 2
                                 && ((pass == 0
