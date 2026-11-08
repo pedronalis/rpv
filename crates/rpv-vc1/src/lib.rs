@@ -273,3 +273,103 @@ pub fn find_start_code(data: &[u8], code: u8) -> Option<&[u8]> {
     }
     None
 }
+
+/// Picture type from an Advanced-profile frame header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureType {
+    I,
+    P,
+    B,
+    Bi,
+    SkippedP,
+}
+
+/// Fields of the Advanced-profile frame header that do not need the block
+/// layer: frame coding mode and picture type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// 0 progressive, 1 frame-interlace, 2 field-interlace.
+    pub fcm: u8,
+    pub field_mode: bool,
+    pub picture_type: PictureType,
+}
+
+fn decode012(br: &mut BitReader) -> Result<u8> {
+    if !br.read_bool()? {
+        Ok(0)
+    } else {
+        Ok(br.read(1)? as u8 + 1)
+    }
+}
+
+fn get_unary(br: &mut BitReader, len: u32) -> Result<u32> {
+    let mut i = 0;
+    while i < len && br.read_bool()? {
+        i += 1;
+    }
+    Ok(i)
+}
+
+/// Parse an Advanced-profile frame header payload (without the start code).
+pub fn parse_frame_header(payload: &[u8], sequence: &SequenceHeader) -> Result<FrameHeader> {
+    if sequence.profile != PROFILE_ADVANCED {
+        return Err(invalid("frame headers are only parsed for Advanced profile"));
+    }
+    let mut br = BitReader::new(payload);
+    let (fcm, field_mode) = if sequence.interlace {
+        let fcm = decode012(&mut br)?;
+        (fcm, fcm == 2)
+    } else {
+        (0, false)
+    };
+    let picture_type = if field_mode {
+        let fptype = br.read(3)? as u8;
+        if fptype & 4 != 0 {
+            if fptype & 2 != 0 {
+                PictureType::Bi
+            } else {
+                PictureType::B
+            }
+        } else if fptype & 2 != 0 {
+            PictureType::P
+        } else {
+            PictureType::I
+        }
+    } else {
+        match get_unary(&mut br, 4)? {
+            0 => PictureType::P,
+            1 => PictureType::B,
+            2 => PictureType::I,
+            3 => PictureType::Bi,
+            4 => PictureType::SkippedP,
+            _ => return Err(invalid("invalid picture type")),
+        }
+    };
+    Ok(FrameHeader {
+        fcm,
+        field_mode,
+        picture_type,
+    })
+}
+
+/// Split an Annex-G elementary stream into `(start code, payload)` pieces.
+pub fn split_start_codes(data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut pieces = Vec::new();
+    let mut index = 0;
+    let mut current: Option<(u8, usize)> = None;
+    while index + 4 <= data.len() {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
+            if let Some((code, start)) = current.take() {
+                pieces.push((code, &data[start..index]));
+            }
+            current = Some((data[index + 3], index + 4));
+            index += 4;
+        } else {
+            index += 1;
+        }
+    }
+    if let Some((code, start)) = current {
+        pieces.push((code, &data[start..]));
+    }
+    pieces
+}

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rpv_vc1::{find_start_code, parse_entry_point, parse_sequence_header};
+use rpv_vc1::{find_start_code, parse_entry_point, parse_frame_header, parse_sequence_header, split_start_codes};
 
 const SEED: u64 = 0x2545_f491_4f6c_dd1d;
 
@@ -40,6 +40,12 @@ fn fuzz_for(seconds: u64) {
         let data = std::fs::read(&path).expect("read vector");
         let sequence = find_start_code(&data, 0x0f).expect("sequence header");
         let entry = find_start_code(&data, 0x0e).expect("entry point");
+        let frames: Vec<&[u8]> = split_start_codes(&data)
+            .into_iter()
+            .filter(|(code, _)| *code == 0x0d)
+            .map(|(_, payload)| payload)
+            .collect();
+        assert!(!frames.is_empty(), "{name} has no frame headers");
         while Instant::now() < deadline {
             let mut mutated = sequence[..sequence.len().min(24)].to_vec();
             for _ in 0..rng.below(4) + 1 {
@@ -54,6 +60,12 @@ fn fuzz_for(seconds: u64) {
             }
             if let Ok(header) = parse_sequence_header(sequence) {
                 let _ = parse_entry_point(&mutated_entry, &header);
+                let frame = frames[rng.below(frames.len())];
+                let mut mutated_frame = frame[..frame.len().min(8)].to_vec();
+                if let Some(byte) = mutated_frame.first_mut() {
+                    *byte ^= 1 << rng.below(8);
+                }
+                let _ = parse_frame_header(&mutated_frame, &header);
             }
             iterations += 1;
         }
