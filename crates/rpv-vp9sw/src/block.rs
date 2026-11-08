@@ -158,7 +158,7 @@ pub(crate) struct Tile<'a> {
     probs: &'a Probs,
     counts: &'a mut Counts,
     frame: &'a mut Frame,
-    refs: &'a [Option<Arc<Frame>>; 8],
+    refs: &'a [Option<Arc<Frame>>; 16],
     prev: Option<&'a Frame>,
     above_part: Vec<u8>,
     above_skip: Vec<u8>,
@@ -421,7 +421,7 @@ impl<'a> Tile<'a> {
         probs: &'a Probs,
         counts: &'a mut Counts,
         frame: &'a mut Frame,
-        refs: &'a [Option<Arc<Frame>>; 8],
+        refs: &'a [Option<Arc<Frame>>; 16],
         prev: Option<&'a Frame>,
     ) -> Self {
         let sb8 = frame.sb_cols * 8;

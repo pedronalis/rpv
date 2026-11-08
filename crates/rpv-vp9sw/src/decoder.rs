@@ -15,8 +15,11 @@ use std::sync::Arc;
 
 pub struct Decoder {
     parser: Option<Parser>,
-    frames: [Option<Arc<Frame>>; 8],
-    colors: [Option<ColorInfo>; 8],
+    // The parser hands out physical slots from a pool of 16; frames that
+    // stay alive for long stretches (show-existing-frame vectors) use them
+    // all, so the store must cover the whole pool.
+    frames: [Option<Arc<Frame>>; 16],
+    colors: [Option<ColorInfo>; 16],
     ctx: [Probs; 4],
     last_frame: Option<Arc<Frame>>,
     last_key: bool,
@@ -34,7 +37,7 @@ impl Decoder {
         Self {
             parser: None,
             frames: std::array::from_fn(|_| None),
-            colors: [None; 8],
+            colors: [None; 16],
             ctx: std::array::from_fn(|_| Probs::defaults()),
             last_frame: None,
             last_key: false,
