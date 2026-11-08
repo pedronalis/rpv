@@ -155,4 +155,12 @@ fn framemd5() {
         }
     }
     println!("{equal} iguais, {different} diferentes, {outside} fora, {errors} erros");
+    // A sweep that never fails proves nothing: a missing vector or a read
+    // error must be a hard failure, and every supported vector must match.
+    assert_eq!(errors, 0, "{errors} vectors failed to decode");
+    assert_eq!(different, 0, "{different} supported vectors differ from ffmpeg");
+    assert!(
+        equal >= 427,
+        "only {equal} equal vectors, expected at least 427"
+    );
 }
