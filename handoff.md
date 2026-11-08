@@ -1,3 +1,10 @@
+## Estado ativo — 08/11 19h28: CPU7.1 concluída; transporte aberto
+
+- Nova ordem Claude19h15: executar as peçasCPU7.1–7.4 antes atribuídas às filas encerradas, um commit por peça/oráculo independente/zero diferentes. ÁudioA.1/A.2 e13PCM/cinco contêineres já têm provaCPU; A.3/apresentação eA.4 continuam abertos, serviçoáudio parado para prioridade3.8. Não há outra implementaçãoCPU aberta no planoáudio.
+- `rpv-image` novo CPU puro: cor absoluta/preset203nits/PQ/HLG/matrizes/primárias/faixa/chroma e metadata aditiva com origem. H.2732024 eBT2100-3fixados porhash.888vetoresDecimal80 independentes iguais/0diferentes,6testes; Clippyalltargets-Dwarnings/Windows/fmt verdes. Revisão independente achou e fechou gammaHLG/preto e código13sYCC/limiar exato, cada qual discriminado por teste. PeçaCPU7.1fechada; transporte pelo core/ponte/Vulkan continua aberto. README limitações/receitas; nenhumplayer/GPU alterado.
+- Próximo: CPU7.2filtros, depois7.3tom/pico e7.4noise. Filtros preparados só em target/phase7/*pending* e scriptCoráculo ainda não commitado. Build/test sempre /tmp/rpv-cpu (quiet-run,NI19,0–3,j4,target/fase3-build).
+- Guardas3.8final-short ewait-sequence intactas/ativas, últimasleituras WAITING/WAITING_SHORT por isolado alheio/telaapagada. Candidato57472a9/SHAa79f9ab1,33pins e manifestscongelados preservados. Não editarhelperspinados, não rearmaráudio nem usarGPU. Provasautomáticas também incluemCPU/RSS SEM validation; medidas anteriores COM layer ficam separadas. Fase2aceita intacta. Sempush; preservar scripts/__pycache__ alheio.
+
 ## Estado ativo — 08/11 18h43: curta e sequência de provas armadas, GPU ainda indisponível
 
 - Causa ASS corrigida em09f92df/57472a9; perfil mostrou56,79% dos ciclos principais no layer de validação. Medida comparável com layer:73,773%→23,046% na primeira correção, zero perdas e desvio3,716ms; curta119,716s foi ERROR por cobertura, não aprovada. Final esparso57472a9/SHAa79f9ab1 continua congelado,33pins, aguardando120s completos. O checker usa os PTS independentes dos três episódios e mantém o gate original. NÃO tocar no candidato/supervisor aceito da fase2.

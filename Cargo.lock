@@ -1690,6 +1690,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-image"
+version = "0.1.0"
+
+[[package]]
 name = "rpv-mkv"
 version = "0.1.0"
 dependencies = [

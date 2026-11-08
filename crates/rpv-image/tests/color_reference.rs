@@ -1,0 +1,180 @@
+use rpv_image::{
+    color::{Reference, Transform},
+    *,
+};
+fn spec(transfer: u16) -> ColorSpec {
+    ColorSpec {
+        matrix: 1,
+        primaries: 1,
+        transfer,
+        range: Range::Limited,
+        chroma_location: None,
+        bit_depth: 10,
+    }
+}
+fn close(a: f64, b: f64, t: f64) {
+    assert!(
+        a.is_finite() && (a - b).abs() <= t,
+        "actual={a} expected={b} tolerance={t}"
+    );
+}
+#[test]
+fn absolute_pq_and_sdr_anchors() {
+    let pq = Transform::new(spec(16), Target::sdr(203.0)).unwrap();
+    close(pq.decode_rgb([1.0; 3])[0], 10000.0, 1e-7);
+    close(pq.decode_rgb([0.508078421517399; 3])[0], 100.0, 1e-8);
+    let sdr = Transform::with_reference(
+        spec(8),
+        Target::sdr(203.0),
+        Reference {
+            sdr_white_nits: 100.0,
+            ..Reference::default()
+        },
+    )
+    .unwrap();
+    close(sdr.decode_rgb([1.0; 3])[0], 100.0, 1e-9);
+}
+#[test]
+fn unknown_codes_and_nonfinite_parameters_are_rejected_without_inference() {
+    for field in 0..3 {
+        for code in [2, 3, 255, 65535] {
+            let mut s = spec(16);
+            match field {
+                0 => s.matrix = code,
+                1 => s.primaries = code,
+                _ => s.transfer = code,
+            };
+            assert!(Transform::new(s, Target::sdr(203.0)).is_err());
+            assert_eq!(s.bit_depth, 10);
+        }
+    }
+    for n in [f64::NAN, f64::INFINITY, -1.0, 0.0, 10001.0] {
+        assert!(Transform::new(spec(16), Target::sdr(n)).is_err());
+    }
+}
+#[test]
+fn decimal_normative_vectors_minimum_888_different_zero() {
+    let mut count = 0;
+    for line in include_str!("fixtures/color.csv").lines().skip(1) {
+        let p: Vec<_> = line.split(',').collect();
+        let code = p[1].parse::<u16>().unwrap();
+        let aux = p[2].parse::<u16>().unwrap();
+        let v: Vec<f64> = p[3..].iter().map(|s| s.parse().unwrap()).collect();
+        let input = [v[0], v[1], v[2]];
+        let actual = match p[0] {
+            "transfer" => Transform::new(spec(code), Target::sdr(203.0))
+                .unwrap()
+                .decode_rgb(input),
+            "sycc" => {
+                let mut s = spec(13);
+                s.matrix = 5;
+                Transform::new(s, Target::sdr(203.0))
+                    .unwrap()
+                    .decode_rgb(input)
+            }
+            "hlg" => {
+                let mut s = spec(18);
+                s.primaries = 9;
+                let mut t = Target::sdr(1000.0);
+                t.primaries = 9;
+                Transform::new(s, t).unwrap().decode_rgb(input)
+            }
+            "gamut" => {
+                let mut s = spec(8);
+                s.primaries = code;
+                let mut t = Target::sdr(203.0);
+                t.primaries = aux;
+                Transform::new(s, t).unwrap().decode_rgb(input)
+            }
+            "yuv" => {
+                let mut s = spec(8);
+                s.matrix = code;
+                s.bit_depth = (aux % 100) as u8;
+                s.range = if aux >= 100 {
+                    Range::Full
+                } else {
+                    Range::Limited
+                };
+                Transform::new(s, Target::sdr(203.0))
+                    .unwrap()
+                    .ycbcr_to_rgb(input)
+            }
+            _ => panic!("unknown vector"),
+        };
+        for i in 0..3 {
+            close(actual[i], v[i + 3], 1e-8_f64.max(v[i + 3].abs() * 2e-11));
+        }
+        count += 1;
+    }
+    assert!(count >= 888);
+    eprintln!("color: equal={count}, different=0");
+}
+#[test]
+fn roundtrip_and_output_black_are_explicit() {
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
+        let mut t = Target::sdr(if transfer == 16 {
+            10000.0
+        } else if transfer == 18 {
+            1000.0
+        } else {
+            203.0
+        });
+        t.transfer = OutputTransfer::H273(transfer);
+        let tr = Transform::new(spec(transfer), t).unwrap();
+        for input in [[0.1, 0.3, 0.8], [0.7, 0.4, 0.2], [0.5; 3]] {
+            let output = tr.encode_rgb(tr.decode_rgb(input));
+            for i in 0..3 {
+                close(output[i], input[i], 1e-7);
+            }
+        }
+    }
+    let mut t = Target::sdr(203.0);
+    t.black_nits = 0.1;
+    let tr = Transform::new(spec(8), t).unwrap();
+    close(tr.encode_rgb([0.1; 3])[0], 0.0, 1e-9);
+    close(tr.encode_rgb([203.0; 3])[0], 1.0, 1e-9);
+    assert_eq!(tr.decode_rgb([f64::NAN; 3]), [0.0; 3]);
+    assert_eq!(tr.encode_rgb([f64::INFINITY; 3]), [0.0; 3]);
+}
+#[test]
+fn metadata_absence_zero_and_provenance_remain_distinct() {
+    use rpv_image::color::{ContentLight, FrameMetadata, Origin, Tagged};
+    let a = FrameMetadata {
+        color: Tagged {
+            value: spec(16),
+            origin: Origin::Bitstream,
+        },
+        mastering: None,
+        light: None,
+    };
+    let mut b = a;
+    b.light = Some(Tagged {
+        value: ContentLight {
+            max_cll: 0,
+            max_fall: 0,
+        },
+        origin: Origin::Container,
+    });
+    assert_ne!(a, b);
+    assert_eq!(ChromaLocation::Center.offset([1, 1]).unwrap(), [0.5, 0.5]);
+    assert_eq!(
+        ChromaLocation::BottomLeft.offset([1, 0]).unwrap(),
+        [0.0, 0.0]
+    );
+    assert_eq!(ChromaLocation::Top.offset([0, 0]).unwrap(), [0.0, 0.0]);
+}
+#[test]
+fn hlg_target_rejects_unimplemented_black_and_extended_gamma() {
+    for peak in [1.0, 100.0, 203.0, 4000.0] {
+        let mut t = Target::sdr(peak);
+        t.transfer = OutputTransfer::H273(18);
+        assert!(Transform::new(spec(18), t).is_err());
+    }
+    for peak in [400.0, 1000.0, 2000.0] {
+        let mut t = Target::sdr(peak);
+        t.transfer = OutputTransfer::H273(18);
+        assert!(Transform::new(spec(18), t).is_ok());
+        t.black_nits = 0.01;
+        assert!(Transform::new(spec(18), t).is_err());
+    }
+}

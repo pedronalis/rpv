@@ -18,6 +18,8 @@ Objetivo: substituir a ponte nas rotas já suportadas pelos crates aprovados, pr
 - [ ] A.3 🔍 Prova real por codec: episódio completo com gate original de timing, PCM igual à ponte dentro da tolerância já fixada nos oráculos de cada crate, CPU/memória e backend registrados. Usar remux/transcode CPU de episódio real se faltar codec no acervo; geração e hashes documentados. Prova gráfica só quando guarda e isolado permitirem; pendência ambiental continua explícita.
 - [ ] A.4 Fechamento: testes pertinentes, Clippy workspace/all-targets/-Dwarnings e fmt, revisão independente dos deltas de motor, plano mestre/handoff e commits locais.
 
+Rechecagem08/11 às19h15: A.1/A.2 e a parte PCM de A.3 já têm provas CPU completas abaixo. A.3 ainda depende das13 integrais de apresentação; A.4 depende desses resultados. Não há outra implementação CPU aberta neste plano. Áudio permanece parado por prioridade da3.8; avançar CPU7.1–7.4 conforme nova ordem, sem marcar timing como concluído.
+
 ## Riscos
 
 - Os decodificadores têm semânticas diferentes para flush/priming. Reconstruir estado na busca deve preservar o contrato do contêiner e não repetir pre-skip no meio do áudio.

@@ -1,0 +1,27 @@
+{
+  "bt2100-3.pdf": {
+    "url": "https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.2100-3-202502-I!!PDF-E.pdf",
+    "sha256": "f0668803dce2cd67e3780efbe97494c776b7d6b680733c8237fee364f2d412c3",
+    "bytes": 678999
+  },
+  "h273-2024.pdf": {
+    "url": "https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.273-202407-I!!PDF-E&lang=e&type=items",
+    "sha256": "c63016c5859b7c7f9e21e6791e14c57a36db7c8a1aa5f5851fe3323408359b24",
+    "bytes": 2831446
+  },
+  "bt2390-12.pdf": {
+    "url": "https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2390-12-2025-PDF-E.pdf",
+    "sha256": "ef662eaf6a17458a521fcbbcb71e74faa55f47da1958a9a782881ee44e8ec036",
+    "bytes": 3975153
+  },
+  "libplacebo-tone.c": {
+    "url": "https://raw.githubusercontent.com/haasn/libplacebo/v7.360.1/src/tone_mapping.c",
+    "sha256": "c1ba640990c049230e6bb16d5d5881b22fae4a53036c1e02ec1e4667492f185d",
+    "bytes": 27012
+  },
+  "libplacebo-color.c": {
+    "url": "https://raw.githubusercontent.com/haasn/libplacebo/v7.360.1/src/colorspace.c",
+    "sha256": "ae7486faacb18dbd5a94d165396bea19a3f2d0f99acc909852a88700b6f1071a",
+    "bytes": 65641
+  }
+}

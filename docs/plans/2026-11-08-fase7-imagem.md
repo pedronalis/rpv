@@ -1,7 +1,7 @@
 # Fase 7: imagem, escala e HDR
 
 Objetivo: reconstruir croma e escalar sem serrilhado desnecessário, preservar cor e detalhe em SDR/HDR e quantizar sem faixas visíveis. Processamento de vídeo na GPU; CPU fornece parâmetros, referências e controle da saída.
-Autorização: fila do Pedro/Claude de 08/11. Este arquivo prepara as peças de CPU para as filas; não autoriza sobrepor uma prova gráfica em andamento nem mudar as telas reais sem Pedro presente.
+Autorização: fila do Pedro/Claude de 08/11, atualizada às19h15: peças CPU7.1–7.4 agora executadas pelo Codex, uma por commit. Não autoriza sobrepor prova gráfica nem mudar as telas reais sem Pedro presente.
 
 ## Contratos
 
@@ -22,6 +22,8 @@ Autorização: fila do Pedro/Claude de 08/11. Este arquivo prepara as peças de 
 
 - [ ] 7.0 Fixar preset, corpus e orçamento antes do código GPU. Identificar mpv/libplacebo/driver/compositor e opções exatas; capturas com mesmo quadro, crop, saída, escala e transformação de cor. Gerar barras/rampas/impulsos/textura/croma deslocado, 8/10/12 bits, faixas completa/limitada, 601/709/2020, PQ/HLG e tamanhos ímpares. Registrar referência e hashes em `target/phase7/manifest.json`. Prova: `quiet-run python3 scripts/phase7-reference.py --verify-manifest`. O script nasce nesta etapa; manifestos incompletos falham.
 - [ ] 7.1 🔍 **CPU — pronta para fila: cor e metadados.** Dono de `rpv-image/src/color.rs` e testes de cor; contratos acima primeiro. Matrizes/transferências/primárias, posição de croma, valores ausentes/reservados e validação finita. Referências normativas independentes, extremos e round-trip sem clipping. Codex transporta os metadados pelos produtores do player depois da revisão. Prova: `quiet-run cargo test -j 4 -p rpv-image --test color_reference`; metadados: testes dos crates produtores, inclusive quadros GPU e ponte. Sem prova do transporte, só a peça CPU pode ser marcada.
+  - [x] Peça CPU: `rpv-image`, cor absoluta e contrato aditivo de metadata,888 vetores iguais/zero diferentes; revisão independente concluída08/11. Evidência abaixo.
+  - [ ] Transporte de posição do croma/HDR/origem em todos os produtores, inclusive ponte e quadros Vulkan. Nenhum produtor foi migrado nesta peça CPU.
 - [ ] 7.2 🔍 **CPU — pronta para fila: filtros e pesos.** Dono de `rpv-image/src/filter.rs` e testes. Catmull-Rom e Lanczos3 com antiringing parametrizado; bilinear de compatibilidade. Croma 420/422/444, up/downscale, um pixel, ímpares/crop e overflow. DC deve permanecer constante; impulso permite conferir suporte/normalização; redução de padrão alternado mede alias. Prova: `quiet-run cargo test -j 4 -p rpv-image --test filter_reference`.
 - [ ] 7.3 🔍 **CPU — pronta para fila: tom e pico.** Dono de `rpv-image/src/tone.rs` e testes. BT.2390 e spline nomeada/documentada, PQ/HLG, destinos 100/203/600/1000 nits, histograma limitado, percentil e suavização dependente do tempo. Monotonicidade, preto/branco, continuidade, metadado ausente/inválido, corte de cena e seek. Prova: `quiet-run cargo test -j 4 -p rpv-image --test tone_reference`; vetores de luminância derivados das equações normativas, não da função sob teste.
 - [ ] 7.4 🔍 **CPU — pronta para fila: dither/deband.** Dono de `rpv-image/src/noise.rs` e testes. Dither espacial determinístico por quadro, quantização 8/10 bits e deband conservador parametrizado. Medir viés, amplitude, distribuição e preservação de borda/textura, com seed fixo. Prova: `quiet-run cargo test -j 4 -p rpv-image --test noise_reference`. Aceleração/fusão de passadas fica na integração GPU.
@@ -49,7 +51,7 @@ Os comandos de ferramentas específicas de fase 7 acima são contratos de entreg
 - HDR real só fecha com negociação e restauração medidas; profundidade 10 bits ou metadata enviada isoladamente não prova saída HDR.
 - Planos de áudio/contêineres e 3.8 continuam abertos até as provas próprias; a preparação da fila CPU da fase 7 não os marca como concluídos.
 
-- 08/11, coordenação do Claude: CPU7.1–7.4 (`rpv-image`: color/filter/tone/noise) pertencem à fila DeepSeek, um módulo/teste por tarefa. Não implementar essas peças em paralelo. A cota Ollama parou as filas às13h07; esperar entregas revisadas, mantendo a integração GPU no player nesta sessão e as guardas da3.8.
+- 08/11, coordenação do Claude às19h15: filas encerradas; CPU7.1–7.4 (`rpv-image`: color/filter/tone/noise) passam ao Codex, em sequência, com oráculo independente e commit por peça. As guardas da3.8 e os candidatos congelados continuam intactos.
 
 ## Referências primárias
 
@@ -60,6 +62,12 @@ Os comandos de ferramentas específicas de fase 7 acima são contratos de entreg
 - [Vulkan HDR metadata: não altera espaço de cor](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_hdr_metadata.html).
 
 Ao iniciar 7.0, fixar edição/hash dos documentos e versões locais; não trocar de referência no meio da prova.
+
+## Peça CPU7.1 — 08/11 19h28
+
+- Contratos públicos fixados em `rpv-image`: códigos H.273 brutos, `OutputTransfer` separa BT.1886 de códigos de sinal; branco SDR203nits e pico HLG1000nits são parâmetros explícitos. Matrizes0/1/5/6/9, primárias1/5/6/9/12, transferências1/4/5/6/8/13/14/15/16/18; desconhecidos retornam Unsupported. Não inferirHDR pela profundidade. Gamut linear conserva negativos; sYCC13 não é cortado como RGB0. HLG400–2000nits/preto0 implementado; gamma estendido/preto positivo são recusados explicitamente.
+- Oráculo versionado: `scripts/phase7-color-vectors.py`, Decimal80dígitos sem importarRust, resolve alpha/beta e matrizes independentemente. H.2732024/BT.2100-3(2025), URLs/hashes em `tests/fixtures/reference-sources.json`; PDFs locais preservados em target/phase7/normative. Mínimo888 casos,888 iguais/zero diferentes, tolerância max(1e-8nits,2e-11relativo); faixas/matrizes1e-8absoluto. Fixture SHA64c7a0e8b20fe841ec2516344c2914c15e88e8d5edd8802bbbc939593f833ec9.
+- Vermelho→verde: brancoPQ1vs10000; constantes709arredondadas4,241199vs4,253174nits; gammaHLGfora do domínio; limiar13arredondado0,743109vs0,743278. Revisão fechou HLG/preto e extensão sYCC com vetores negativos/superbranco. Seis testes verdes `/tmp/quiet-run-stq_ldhw.log`; Clippyalltargets-Dwarnings, Windowsalltargets e fmt verdes. Sem dependências normais, crate245377bytes incluindo oráculos. GPU/player não alterados e nenhum transporte foi implicitamente aprovado.
 
 ## Preparação independente das peças CPU — 08/11
 
