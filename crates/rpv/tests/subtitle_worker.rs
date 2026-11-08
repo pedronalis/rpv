@@ -769,3 +769,155 @@ fn webvtt_minmax_zero_and_invalid_sizes_keep_visibility_and_cascade() {
         "temporal selector changed font size"
     );
 }
+
+fn assert_same_cpu_raster(
+    actual: &rpv::rich_subtitle::Frame,
+    expected: &rpv::rich_subtitle::Frame,
+) {
+    assert_eq!(actual.images.len(), expected.images.len(), "image count");
+    for (actual, expected) in actual.images.iter().zip(expected.images.iter()) {
+        assert_eq!(
+            (
+                actual.x,
+                actual.y,
+                actual.width,
+                actual.height,
+                actual.color
+            ),
+            (
+                expected.x,
+                expected.y,
+                expected.width,
+                expected.height,
+                expected.color
+            )
+        );
+        assert_eq!(
+            actual.pixels().unwrap(),
+            expected.pixels().unwrap(),
+            "visible mask pixels"
+        );
+    }
+}
+
+#[test]
+fn webvtt_absolute_font_size_keywords_match_the_fixed_medium_table() {
+    for (keyword, pixels) in [
+        ("xx-small", "9.6"),
+        ("x-small", "12"),
+        ("small", "14.222222222222221"),
+        ("medium", "16"),
+        ("large", "19.2"),
+        ("X-LaRgE", "24"),
+        ("xx-large", "32"),
+        ("xxx-large", "48"),
+    ] {
+        let viewport = [800, 600];
+        let actual = vtt_sized_frame(
+            &format!("::cue {{font-size:28px; font-size:{keyword}}}"),
+            viewport,
+        );
+        let expected = vtt_sized_frame(&format!("::cue {{font-size:{pixels}px}}"), viewport);
+        assert!(
+            white_ink_height(&actual) > 0,
+            "keyword must render: {keyword}"
+        );
+        assert_same_cpu_raster(&actual, &expected);
+        if let Some(directory) = std::env::var_os("RPV_KEYWORD_CAPTURE") {
+            let directory = std::path::Path::new(&directory);
+            std::fs::create_dir_all(directory).unwrap();
+            write_cpu_capture_size(&actual, &directory.join(format!("{keyword}.ppm")), viewport);
+            write_cpu_capture_size(
+                &expected,
+                &directory.join(format!("{keyword}-control.ppm")),
+                viewport,
+            );
+        }
+    }
+}
+
+#[test]
+fn webvtt_relative_size_keywords_scale_the_computed_parent_and_inherit() {
+    let css = "::cue {font-size:32px} ::cue(.up) {font-size:larger} ::cue(.down) {font-size:smaller} ::cue(.inherit) {font-size:inherit} ::cue(.reset) {font-size:initial}";
+    for (text, pixels) in [
+        ("<c.up>MMMM</c>", "38.4"),
+        ("<c.down>MMMM</c>", "26.666666666666668"),
+        ("<c.up><c.up><c.inherit>MMMM</c></c></c>", "46.08"),
+        ("<c.up><c.down>MMMM</c></c>", "32"),
+        ("<c.up><c.reset>MMMM</c></c>", "16"),
+    ] {
+        let actual = vtt_sized_text_frame(css, text, [800, 600]);
+        let expected = vtt_sized_frame(&format!("::cue {{font-size:{pixels}px}}"), [800, 600]);
+        assert_same_cpu_raster(&actual, &expected);
+    }
+}
+
+#[test]
+fn webvtt_relative_keywords_keep_the_viewport_basis_after_resize() {
+    let mut scene = (*ruby_scene(
+        "<c.up>MMMM</c>",
+        "::cue {font-size:5vh} ::cue(.up) {font-size:larger}",
+    ))
+    .clone();
+    scene.screen = [800, 600];
+    scene.video = [800, 600];
+    let mut worker = SubtitleWorker::new();
+    let first = ruby_frame(&mut worker, Arc::new(scene.clone()), 1500);
+    assert_same_cpu_raster(
+        &first,
+        &vtt_sized_frame("::cue {font-size:36px}", [800, 600]),
+    );
+    scene.id += 1;
+    scene.screen = [800, 1200];
+    scene.video = [800, 1200];
+    let expected = vtt_sized_frame("::cue {font-size:72px}", [800, 1200]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let scene = Arc::new(scene);
+    loop {
+        if let Some(frame) = worker.request(scene.clone(), 1500, 6)
+            && frame
+                .images
+                .first()
+                .is_some_and(|image| !Arc::ptr_eq(&image.bytes, &first.images[0].bytes))
+        {
+            assert_same_cpu_raster(&frame, &expected);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "relative keyword resize never became ready"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn webvtt_keyword_size_cascade_preserves_important_reset_and_zero() {
+    for (css, text, pixels) in [
+        (
+            "::cue {font-size:0} ::cue(.up) {font-size:larger}",
+            "<c.up>MMMM</c>",
+            "0",
+        ),
+        (
+            "::cue {font-size:28px; font-size:x-large!important; font-size:larger}",
+            "MMMM",
+            "24",
+        ),
+        (
+            "::cue {font-size:50px} ::cue(.a) {font-size:x-large} ::cue(.b) {font-size:150%}",
+            "<c.a><c.b>MMMM</c></c>",
+            "36",
+        ),
+        ("::cue {font-size:28px; font-size:large-size}", "MMMM", "28"),
+        (
+            "::cue {font-size:28px} ::cue(.a:future) {font-size:larger!important}",
+            "<c.a>MMMM</c>",
+            "28",
+        ),
+    ] {
+        let actual = vtt_sized_text_frame(css, text, [800, 600]);
+        let expected = vtt_sized_frame(&format!("::cue {{font-size:{pixels}px}}"), [800, 600]);
+        assert_same_cpu_raster(&actual, &expected);
+    }
+}

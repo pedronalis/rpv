@@ -16,6 +16,26 @@ pub(super) enum Specified {
 }
 impl Specified {
     pub(super) fn parse(value: &str) -> Option<Self> {
+        // CSS Fonts 4 permits a UA-defined absolute table and a simple ratio
+        // for relative keywords. Keep medium at our existing 16 CSS pixels;
+        // use its recommended table and a uniform 1.2 ratio for relatives.
+        // https://www.w3.org/TR/css-fonts-4/#font-size-prop
+        let absolute = match value {
+            "xx-small" => Some(16.0 * 3.0 / 5.0),
+            "x-small" => Some(12.0),
+            "small" => Some(16.0 * 8.0 / 9.0),
+            "medium" => Some(16.0),
+            "large" => Some(16.0 * 6.0 / 5.0),
+            "x-large" => Some(24.0),
+            "xx-large" => Some(32.0),
+            "xxx-large" => Some(48.0),
+            "larger" => return Some(Self::Relative(1.2)),
+            "smaller" => return Some(Self::Relative(1.0 / 1.2)),
+            _ => None,
+        };
+        if let Some(pixels) = absolute {
+            return Some(Self::Length(Size::pixels(pixels)));
+        }
         if super::color::css_number(value) == Some(0.0) {
             return Some(Self::Length(Size::default()));
         }
@@ -66,7 +86,7 @@ impl Specified {
                 });
             }
         }
-        (value == "medium").then_some(Self::Length(Size::pixels(16.0)))
+        None
     }
     pub(super) fn resolve(self, parent: Size) -> Size {
         match self {

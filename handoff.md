@@ -1,3 +1,11 @@
+## Estado ativo — 08/11 13h55: palavras-chave de tamanho WebVTT verificadas em CPU
+
+- Importações anteriores commitadas: Ogg `c0a543e`, VC-1/HEVC `1fd8f2b`, Opus `9012c8a`. Sem novas rotas de vídeo no player. Esta fatia só muda `crates/rpv/src/subtitle_vtt/size.rs` e testes do worker: oito tamanhos absolutos com medium16px e relativos pela razão1,2 permitida em CSS Fonts4. Os demais contratos de fonte/custo/cascata permanecem; nenhum interior de assrender foi alterado.
+- Quatro vermelhos→verdes com raster real completo: tabela/maiúsculas, pai/aninhamento/initial/inherit, resize do mesmo worker com vh, cascata/important/zero/inválido/temporal. Gate155 player/legendas verdes/3opt-in (`/tmp/quiet-run-bkrlezsi.log`) +132 ASS/assrender/text verdes/9opt-in (`/tmp/quiet-run-9iqqpghk.log`). Clippyworkspace/alltargets-Dwarnings, Windowscheck/alltargets e fmt verdes. Revisão independente sem bloqueador.
+- Captura CPU `target/phase3-8/keyword-capture/keyword-cpu.png` pessoalmente inspecionada: oito pares de800×600 pixel-idênticos aos controles px; métricas JSON ao lado. Não é prova normativa contra navegador/GPU. Plano3 registra escolha de tabela/razão e limitações restantes; 3.8 continua aberta.
+- Supervisores3.8 e áudio ativos/WAITING, mesmos candidatos e848/c9 e16/25pins conferidos13h54. A tentativa13h23 por ENOSPC foi preservada, serviços rearmados após liberar só cache incremental próprio; áudio exige3.8 completa. Baseline histórico10h27 é o único aprovado, integrais interrompidas não aprovam timing. O novo código não foi promovido aos candidatos antigos.
+- Próximo: WebVTT avançado e integrais3.8 quando a guarda qualificar; CPU7.1–7.4 segue com as filas DeepSeek paradas por cota. GPU7.5/7.6 depende dessas peças aprovadas e da guarda. Sem push/instalação, sem tocar em telas/sessões alheias. Preservar scripts/__pycache__ alheio.
+
 ## Estado ativo — 08/11 13h48: VC-1/HEVC aprovados e conferidos em CPU
 
 - Ogg commitado em `c0a543e`, Opus em `9012c8a`. Deltas novos somente nos crates VC-1 (`f213784`) e HEVC software (`cf436cb`), mais dependência libc de teste/lock. Nenhuma rota nova no player. HEVC conserva filas64/64MiB, send/drain transacionais, cores por slot e scaling owned nos dois caminhos; aceita420/422/444 e8/10/12bits. Desempenho pendente, sem alegar tempo real.
