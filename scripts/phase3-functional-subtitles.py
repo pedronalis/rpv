@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Functional subtitle proof; persist failures before guarded cleanup can interrupt."""
+import datetime,importlib.util,json,os,signal,subprocess,sys,time
+from pathlib import Path
+
+
+def run_functional(e,folder):
+    R=e.ROOT;folder.mkdir(exist_ok=True)
+    owned=False;runtime=None
+    started=datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+    
+    def kernel():
+        log=e.run('journalctl','-k','--since',started).stdout
+        (folder/'kernel.log').write_text(log)
+        if 'xid' in log.lower():
+            (R/'target/GPU-XID-STOP').write_text(log);raise RuntimeError('Xid')
+    
+    def env(state):
+        return ['env','RPV_TEST_AUDIO_CLOCK=1',f'XDG_STATE_HOME={state}',
+            f'VK_LAYER_PATH={R}/target/vulkan-validation/usr/share/vulkan/explicit_layer.d',
+            f'LD_LIBRARY_PATH={R}/target/vulkan-validation/usr/lib64','RPV_VKVIDEO_VALIDATION=1',
+            'VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation']
+    
+    def record_error(error, field):
+        path=folder/'result.json'
+        result=json.loads(path.read_text()) if path.exists() else {}
+        interrupted=isinstance(error,(KeyboardInterrupt,e.GpuUnavailable))
+        if result.get('state') not in ('FAILED','ERROR'):
+            result['state']='INTERRUPTED' if interrupted else 'FAILED'
+        result[field]=repr(error)
+        e.save(path,result)
+    
+    try:
+        e.require_gpu_available();kernel()
+        try:
+            e.run(*e.isolate_command(folder))
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 75:
+                raise e.GpuUnavailable('another isolated session owns the GPU') from error
+            raise
+        owned=True
+        runtime=Path((folder/'runtime.txt').read_text());sid=(runtime/'host.pid').read_text().strip()
+        e.configure_compositors(sid,folder);e.highrate_mode(folder);e.require_gpu_available(owns_isolate=True)
+        candidate=json.loads((R/'target/phase3-8/startup-final-candidate/manifest.json').read_text());e.verify_candidate(candidate)
+        test=R/'target/phase3-8/startup-final-candidate/rpv-tests'
+        marker=folder/'test-exit.txt'
+        wrapper='import pathlib,subprocess,sys; r=subprocess.run(sys.argv[2:]); pathlib.Path(sys.argv[1]).write_text(str(r.returncode)); sys.exit(r.returncode)'
+        e.run('hypr-isolado','run','mask-memory','--','sh','-c','renice -n 0 -p $$ >/dev/null || exit; exec "$@"','proof',
+            *env(folder/'unit-state'),'python3','-c',wrapper,marker,'/home/pedro/.local/bin/quiet-run','--full',test,
+            '--ignored','--exact','gpu::subtitle::tests::gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video','--nocapture','--test-threads=1')
+        deadline=time.monotonic()+60
+        while not marker.exists():
+            e.require_gpu_available(owns_isolate=True)
+            assert time.monotonic()<deadline,'GPU unit timed out';time.sleep(.1)
+        log=e.run('hypr-isolado','logs','mask-memory').stdout;(folder/'gpu-unit.log').write_text(log)
+        assert marker.read_text()=='0',log
+        assert 'accepted=8192 dropped=0' in log,log
+        assert not any(x in log for x in ('VUID-','Validation Error','Vulkan validation error')),log
+        old=R/'target/phase3-8/candidate/rpv';new=Path(candidate['binary'])
+        cases=[('ass-old',old,'static.mkv'),('ass-new',new,'static.mkv'),('ass-libass',new,'libass.mkv'),('pgs-old',old,'pgs.mkv'),('pgs-new',new,'pgs.mkv')]
+        for name,binary,fixture in cases:
+            e.require_gpu_available(owns_isolate=True)
+            state=folder/name;state.mkdir(exist_ok=True)
+            e.run('hypr-isolado','run',name,'--','sh','-c','renice -n 0 -p $$ >/dev/null || exit; exec "$@"','proof',
+                *env(state),binary,R/'target/phase3-subtitles/fixtures'/fixture,'--duration','15','--log-timing',folder/(name+'.csv'))
+            e.run('hypr-isolado','wait','rpv','20')
+            end=time.monotonic()+4
+            while time.monotonic()<end:e.require_gpu_available(owns_isolate=True);time.sleep(.1)
+            e.run('hypr-isolado','shot',name,'rpv')
+            e.run('hypr-isolado','key','-k','q');e.run('hypr-isolado','wait-gone','rpv','15')
+            log=e.run('hypr-isolado','logs',name).stdout;(folder/(name+'.log')).write_text(log)
+            assert not any(x in log for x in ('VUID-','Validation Error','Vulkan validation error')),log
+            assert 'degraded_frames=0 dropped_images=0' in log,log
+            kernel()
+        e.save(folder/'result.json',{'state':'PASSED','kind':'functional and static captures; no timing acceptance'})
+    except BaseException as error:
+        record_error(error,'error')
+        raise
+    finally:
+        if not owned and (folder/'runtime.txt').exists():runtime=Path((folder/'runtime.txt').read_text());owned=runtime.is_dir()
+        try:
+            e.cleanup(owned,runtime,folder)
+        except BaseException as error:
+            record_error(error,'cleanup_error')
+            raise
+        finally:
+            try:kernel()
+            except BaseException as error:
+                record_error(error,'kernel_error')
+                raise
+
+
+def main(sequence=None):
+    root=Path('/home/pedro/dev/active/rpv')
+    if sequence is None:
+        spec=importlib.util.spec_from_file_location('sequence',root/'scripts/phase3-startup-sequence.py')
+        sequence=importlib.util.module_from_spec(spec);spec.loader.exec_module(sequence)
+    sequence.verify()
+    if os.environ.get('RPV_PHASE3_EPISODE_GUARDED') != '1':
+        environment=dict(os.environ,RPV_PHASE3_EPISODE_GUARDED='1')
+        os.execve(sys.executable,[sys.executable,str(sequence.TOOLS/'screen-guard.py'),
+                                 sys.executable,str(Path(__file__).resolve())],environment)
+    proof=sequence.load('functional_proof',sequence.TOOLS/'check-startup.py')
+    signal.signal(signal.SIGINT,proof.stop);signal.signal(signal.SIGTERM,proof.stop)
+    run_functional(proof,root/'target/phase3-8/startup-mask-final-visual')
+
+
+if __name__=='__main__':
+    main()
