@@ -86,3 +86,38 @@ fn failed_packet_preserves_previously_queued_frames() {
     }
     assert_eq!(count, 5);
 }
+
+#[test]
+fn h263_pending_frames_obey_the_same_queue_limit_as_mpeg4() {
+    let data = include_bytes!("data/h263-intra.bin").to_vec();
+    let mut decoder = rpv_mpeg4v::Decoder::new();
+    for pts in 0..64 {
+        let packet = Packet {
+            stream: 0,
+            pts: Some(pts),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data: data.clone(),
+        };
+        decoder.send(&packet).unwrap();
+    }
+    assert!(
+        decoder
+            .send(&Packet {
+                stream: 0,
+                pts: Some(64),
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data
+            })
+            .is_err()
+    );
+    decoder.drain().unwrap();
+    let mut frames = 0;
+    while decoder.receive().unwrap().is_some() {
+        frames += 1;
+    }
+    assert_eq!(frames, 64);
+}

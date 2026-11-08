@@ -1,9 +1,10 @@
 //! Software MPEG-4 Part 2 (DivX/Xvid, Advanced Simple Profile) video decoder.
 //!
 //! The decoder reads the elementary stream itself: VOL/VOP headers, I/P/B macroblocks
-//! with AC/DC prediction, H.263 and MPEG-4 quantization, half-pel motion compensation
-//! and the integer IDCT FFmpeg uses by default. Packed DivX B-frames (two VOPs in one
-//! container packet) are split internally.
+//! with AC/DC prediction, H.263 and MPEG-4 quantization, half-pel and quarter-pel motion
+//! compensation (including field motion), data partitioning with video packets, GMC
+//! sprites, the H.263 short header and the integer IDCT FFmpeg uses by default. Packed
+//! DivX B-frames (two VOPs in one container packet) are split internally.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -44,6 +45,7 @@ pub(crate) struct Seq {
     pub mpeg_quant: bool,
     pub quarter_sample: bool,
     pub data_partitioning: bool,
+    pub rvlc: bool,
     pub resync_marker: bool,
     pub quant_precision: u32,
     pub intra_matrix: [u16; 64],
@@ -52,6 +54,7 @@ pub(crate) struct Seq {
     pub cplx_p: u32,
     pub cplx_b: u32,
     pub vol_sprite_usage: u8,
+    pub sprite_warping_accuracy: u8,
     pub num_sprite_warping_points: u8,
     pub new_pred: bool,
     pub scalability: bool,
@@ -71,6 +74,7 @@ impl Seq {
             mpeg_quant: false,
             quarter_sample: false,
             data_partitioning: false,
+            rvlc: false,
             resync_marker: true,
             quant_precision: 5,
             intra_matrix: tables::DEFAULT_INTRA_MATRIX,
@@ -79,6 +83,7 @@ impl Seq {
             cplx_p: 0,
             cplx_b: 0,
             vol_sprite_usage: 0,
+            sprite_warping_accuracy: 0,
             num_sprite_warping_points: 0,
             new_pred: false,
             scalability: false,
@@ -116,7 +121,14 @@ pub(crate) struct Frame {
     pub skip: Vec<bool>,
     pub intra: Vec<bool>,
     pub is_8x8: Vec<bool>,
+    pub gmc: Vec<bool>,
+    pub interlaced_dct: Vec<bool>,
+    pub field_motion: Vec<bool>,
+    pub field_select: Vec<[bool; 2]>,
+    pub field_mv: Vec<[[i16; 2]; 2]>,
     pub qscale: Vec<u8>,
+    pub cbp: Vec<u8>,
+    pub ac_pred: Vec<bool>,
     /// Motion vectors in half-pel units, one per 8x8 block.
     pub mv: Vec<[i16; 2]>,
 }
@@ -144,7 +156,14 @@ impl Frame {
             skip: vec![false; mb_count],
             intra: vec![false; mb_count],
             is_8x8: vec![false; mb_count],
+            gmc: vec![false; mb_count],
+            interlaced_dct: vec![false; mb_count],
+            field_motion: vec![false; mb_count],
+            field_select: vec![[false; 2]; mb_count],
+            field_mv: vec![[[0; 2]; 2]; mb_count],
             qscale: vec![0; mb_count],
+            cbp: vec![0; mb_count],
+            ac_pred: vec![false; mb_count],
             mv: vec![[0, 0]; (seq.mb_width * 2) * (seq.mb_height * 2)],
         })
     }
@@ -188,6 +207,8 @@ struct TimeState {
     last_non_b_time: i64,
     pp_time: i64,
     pb_time: i64,
+    pp_field_time: i64,
+    pb_field_time: i64,
     t_frame: i64,
     picture_number: u64,
 }
@@ -201,6 +222,8 @@ impl TimeState {
             last_non_b_time: 0,
             pp_time: 0,
             pb_time: 0,
+            pp_field_time: 0,
+            pb_field_time: 0,
             t_frame: 0,
             picture_number: 0,
         }
@@ -219,6 +242,7 @@ pub struct Decoder {
     flushed: bool,
     draining: bool,
     decoded_pictures: usize,
+    h263: bool,
 }
 
 impl Default for Decoder {
@@ -240,6 +264,7 @@ impl Decoder {
             flushed: false,
             draining: false,
             decoded_pictures: 0,
+            h263: false,
         }
     }
 
@@ -273,19 +298,13 @@ impl Decoder {
         let Some(header) = header else {
             return Ok(());
         };
-        if seq.data_partitioning {
-            return Err(Error::Unsupported("MPEG-4 data partitioning".into()));
+        if seq.data_partitioning && seq.rvlc {
+            return Err(Error::Unsupported("MPEG-4 RVLC".into()));
         }
-        if seq.quarter_sample {
-            return Err(Error::Unsupported("MPEG-4 quarter-pel motion".into()));
+        if seq.vol_sprite_usage == 1 {
+            return Err(Error::Unsupported("MPEG-4 static sprite".into()));
         }
-        if seq.num_sprite_warping_points != 0 {
-            return Err(Error::Unsupported("MPEG-4 GMC sprite".into()));
-        }
-        if !seq.progressive {
-            return Err(Error::Unsupported("MPEG-4 interlaced picture".into()));
-        }
-        let forward = if header.pict_type == 2 {
+        let forward = if header.pict_type == 2 || header.pict_type == 4 {
             self.ref_b.as_deref().or(self.ref_a.as_deref())
         } else if header.pict_type == 3 {
             self.ref_a.as_deref()
@@ -302,8 +321,25 @@ impl Decoder {
         }
         self.decoded_pictures += 1;
         let mut picture = Picture::new(&seq, header.time, pts);
-        picture.decode(&header, &mut br, forward, backward)?;
+        if seq.data_partitioning && header.pict_type != 3 {
+            picture.decode_partitioned(&header, &mut br, forward)?;
+        } else {
+            picture.decode(&header, &mut br, forward, backward)?;
+        }
         let frame = Arc::new(picture.finish());
+        self.queue_frame(frame.clone())?;
+        if header.pict_type != 3 {
+            // Keep the two-reference pipeline: the previous future reference
+            // becomes the past reference, and the new picture is the future
+            // one. I pictures need this too because B pictures that follow the
+            // new I picture in decode order still predict from the old P.
+            self.ref_a = self.ref_b.take().or(self.ref_a.take());
+            self.ref_b = Some(frame);
+        }
+        Ok(())
+    }
+
+    fn queue_frame(&mut self, frame: Arc<Frame>) -> Result<()> {
         let bytes = |f: &Frame| {
             f.y.len()
                 + f.u.len()
@@ -311,18 +347,21 @@ impl Decoder {
                 + f.skip.len()
                 + f.intra.len()
                 + f.is_8x8.len()
+                + f.gmc.len()
+                + f.interlaced_dct.len()
+                + f.field_motion.len()
                 + f.qscale.len()
-                + f.mv.len() * std::mem::size_of::<[i16; 2]>()
+                + f.cbp.len()
+                + f.ac_pred.len()
+                + std::mem::size_of_val(f.field_select.as_slice())
+                + std::mem::size_of_val(f.field_mv.as_slice())
+                + std::mem::size_of_val(f.mv.as_slice())
         };
         let queued: usize = self.queue.iter().map(|f| bytes(f)).sum();
         if self.queue.len() >= 64 || queued.saturating_add(bytes(&frame)) > MAX_FRAME_BYTES {
             return Err(Error::Invalid("MPEG-4 unconsumed output limit".into()));
         }
-        self.queue.push_back(frame.clone());
-        if header.pict_type != 3 {
-            self.ref_a = self.ref_b.take().or(self.ref_a.take());
-            self.ref_b = Some(frame);
-        }
+        self.queue.push_back(frame);
         Ok(())
     }
 
@@ -343,6 +382,79 @@ impl Decoder {
                 }
                 _ => pos = at + 4,
             }
+        }
+        Ok(())
+    }
+
+    fn parse_h263_buffer(&mut self, data: &[u8]) -> Result<()> {
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i + 3 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] & 0xfc == 0x80 {
+                starts.push(i);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        if starts.is_empty() {
+            return Ok(());
+        }
+        for (index, &start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(data.len());
+            self.decode_h263_frame(&data[start..end])?;
+        }
+        Ok(())
+    }
+
+    fn decode_h263_frame(&mut self, data: &[u8]) -> Result<()> {
+        let mut br = Bits::new(data);
+        let header = parse_h263_header(&mut br)?;
+        let width = header.width;
+        let height = header.height;
+        let resized = self
+            .seq
+            .as_ref()
+            .is_none_or(|seq| seq.width != width || seq.height != height);
+        if resized {
+            let mut seq = Seq::new();
+            seq.progressive = true;
+            seq.quant_precision = 5;
+            seq.resync_marker = false;
+            seq.time_increment_resolution = 1;
+            seq.set_size(width, height)?;
+            self.seq = Some(seq);
+            self.ref_a = None;
+            self.ref_b = None;
+        }
+        let seq = self.seq.clone().expect("H.263 sequence");
+        let forward = self.ref_b.as_deref().or(self.ref_a.as_deref());
+        let time = self.time.picture_number as i64;
+        self.time.picture_number += 1;
+        self.time.last_non_b_time = time;
+        let vop = VopHeader {
+            pict_type: header.pict_type,
+            time,
+            no_rounding: header.no_rounding,
+            qscale: header.qscale,
+            f_code: 1,
+            b_code: 1,
+            intra_dc_threshold: 99,
+            pp_time: 0,
+            pb_time: 0,
+            pp_field_time: 0,
+            pb_field_time: 0,
+            top_field_first: false,
+            alternate_scan: false,
+            sprite: None,
+        };
+        let mut picture = Picture::new(&seq, time, self.buffer_pts);
+        picture.decode_h263(&vop, &mut br, forward)?;
+        let frame = Arc::new(picture.finish());
+        self.queue_frame(frame.clone())?;
+        if header.pict_type != 3 {
+            self.ref_a = self.ref_b.take().or(self.ref_a.take());
+            self.ref_b = Some(frame);
         }
         Ok(())
     }
@@ -406,9 +518,22 @@ impl VideoDecoder for Decoder {
         // References and queued pictures are Arc-backed; rollback copies no pixels.
         let mut next = self.clone();
         next.flushed = false;
-        next.buffer.extend_from_slice(&pkt.data);
+        if !next.h263
+            && next.seq.is_none()
+            && pkt.data.len() >= 4
+            && pkt.data[0] == 0
+            && pkt.data[1] == 0
+            && pkt.data[2] & 0xfc == 0x80
+        {
+            next.h263 = true;
+        }
         next.buffer_pts = pkt.pts;
-        next.parse_buffer()?;
+        if next.h263 {
+            next.parse_h263_buffer(&pkt.data)?;
+        } else {
+            next.buffer.extend_from_slice(&pkt.data);
+            next.parse_buffer()?;
+        }
         *self = next;
         Ok(())
     }
@@ -475,6 +600,186 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, u8)> {
 
 fn find_next_marker(data: &[u8], from: usize) -> Option<usize> {
     find_start_code(data, from).map(|(at, _)| at)
+}
+
+struct H263Header {
+    width: usize,
+    height: usize,
+    pict_type: u8,
+    qscale: u8,
+    no_rounding: bool,
+}
+
+fn h263_format(format: u32) -> Option<(usize, usize)> {
+    match format {
+        1 => Some((128, 96)),
+        2 => Some((176, 144)),
+        3 => Some((352, 288)),
+        4 => Some((704, 576)),
+        5 => Some((1408, 1152)),
+        _ => None,
+    }
+}
+
+/// H.263 short header picture layer (ITU-T Recommendation H.263, 5.1).
+fn parse_h263_header(br: &mut Bits<'_>) -> Result<H263Header> {
+    if br.bits(22) != 0x20 {
+        return Err(Error::Invalid("bad H.263 picture start code".into()));
+    }
+    let _temporal_reference = br.bits(8);
+    if br.bit() != 1 || br.bit() != 0 {
+        return Err(Error::Invalid("bad H.263 PTYPE".into()));
+    }
+    br.skip(3); // split screen, camera, freeze picture release
+    let mut format = br.bits(3);
+    let pict_type;
+    let qscale;
+    let mut no_rounding = false;
+    if format != 6 && format != 7 {
+        if format == 0 {
+            return Err(Error::Invalid("forbidden H.263 source format".into()));
+        }
+        pict_type = 1 + br.bit() as u8;
+        let _long_vectors = br.bit();
+        if br.bit() != 0 {
+            return Err(Error::Unsupported("H.263 arithmetic coding".into()));
+        }
+        let _advanced_prediction = br.bit();
+        if br.bit() != 0 {
+            return Err(Error::Unsupported("H.263 PB frames".into()));
+        }
+        qscale = br.bits(5) as u8;
+        br.bit(); // continuous presence multipoint
+    } else {
+        let ufep = br.bits(3);
+        let mut custom_pcf = false;
+        let mut umvplus = false;
+        let mut structured_slices = false;
+        if ufep == 1 {
+            format = br.bits(3);
+            custom_pcf = br.bit() != 0;
+            umvplus = br.bit() != 0;
+            let _sac = br.bit();
+            let _obmc = br.bit();
+            let _aic = br.bit();
+            let _loop_filter = br.bit();
+            structured_slices = br.bit() != 0;
+            let _rps = br.bit();
+            let _isd = br.bit();
+            let _aiv = br.bit();
+            let _modq = br.bit();
+            br.bit();
+            br.skip(3);
+        } else if ufep != 0 {
+            return Err(Error::Invalid("bad H.263 UFEP".into()));
+        }
+        pict_type = match br.bits(3) {
+            0 | 7 => 1,
+            1 => 2,
+            2 => return Err(Error::Unsupported("H.263 PB frames".into())),
+            3 => 3,
+            _ => return Err(Error::Invalid("bad H.263 picture type".into())),
+        };
+        br.skip(2);
+        no_rounding = br.bit() != 0;
+        br.skip(4);
+        let mut width = 0usize;
+        let mut height = 0usize;
+        if ufep == 1 {
+            if format == 6 {
+                let aspect = br.bits(4);
+                width = (br.bits(9) as usize + 1) * 4;
+                br.bit();
+                height = br.bits(9) as usize * 4;
+                if aspect == 15 {
+                    br.skip(16);
+                }
+            } else {
+                let (w, h) = h263_format(format)
+                    .ok_or_else(|| Error::Invalid("bad H.263 source format".into()))?;
+                width = w;
+                height = h;
+            }
+            if width == 0 || height == 0 {
+                return Err(Error::Invalid("zero H.263 dimensions".into()));
+            }
+            if custom_pcf {
+                br.skip(8);
+            }
+        }
+        if custom_pcf {
+            br.skip(2);
+        }
+        if ufep == 1 {
+            if umvplus {
+                if br.bit() == 0 {
+                    br.bit();
+                }
+            }
+            if structured_slices {
+                let rectangular = br.bit();
+                let unordered = br.bit();
+                if rectangular != 0 || unordered != 0 {
+                    return Err(Error::Unsupported("H.263 rectangular slices".into()));
+                }
+            }
+            if pict_type == 3 {
+                br.skip(8);
+            }
+        }
+        if width == 0 {
+            let (w, h) = h263_format(format)
+                .ok_or_else(|| Error::Invalid("bad H.263 source format".into()))?;
+            width = w;
+            height = h;
+        }
+        qscale = br.bits(5) as u8;
+        if qscale == 0 {
+            return Err(Error::Invalid("zero H.263 qscale".into()));
+        }
+        let (width, height) = (width, height);
+        let pei = br.bit();
+        if pei != 0 {
+            let mut guard = 0;
+            while br.bit() != 0 {
+                br.skip(8);
+                guard += 1;
+                if guard > 1024 {
+                    return Err(Error::Invalid("runaway H.263 PEI".into()));
+                }
+            }
+        }
+        return Ok(H263Header {
+            width,
+            height,
+            pict_type,
+            qscale,
+            no_rounding,
+        });
+    }
+    let (width, height) =
+        h263_format(format).ok_or_else(|| Error::Invalid("bad H.263 source format".into()))?;
+    let pei = br.bit();
+    if pei != 0 {
+        let mut guard = 0;
+        while br.bit() != 0 {
+            br.skip(8);
+            guard += 1;
+            if guard > 1024 {
+                return Err(Error::Invalid("runaway H.263 PEI".into()));
+            }
+        }
+    }
+    if qscale == 0 {
+        return Err(Error::Invalid("zero H.263 qscale".into()));
+    }
+    Ok(H263Header {
+        width,
+        height,
+        pict_type,
+        qscale,
+        no_rounding,
+    })
 }
 
 fn parse_vol_header(data: &[u8]) -> Result<Seq> {
@@ -556,7 +861,7 @@ fn parse_vol_header(data: &[u8]) -> Result<Seq> {
             br.skip(1);
         }
         seq.num_sprite_warping_points = br.bits(6) as u8;
-        br.bits(2);
+        seq.sprite_warping_accuracy = br.bits(2) as u8;
         br.bit();
         if seq.vol_sprite_usage == 1 {
             br.bit();
@@ -657,7 +962,7 @@ fn parse_vol_header(data: &[u8]) -> Result<Seq> {
     seq.resync_marker = br.bit() == 0;
     seq.data_partitioning = br.bit() != 0;
     if seq.data_partitioning {
-        br.bit();
+        seq.rvlc = br.bit() != 0;
     }
     if ver != 1 {
         seq.new_pred = br.bit() != 0;
@@ -688,6 +993,264 @@ pub(crate) struct VopHeader {
     pub intra_dc_threshold: u8,
     pub pp_time: i64,
     pub pb_time: i64,
+    pub pp_field_time: i64,
+    pub pb_field_time: i64,
+    pub top_field_first: bool,
+    pub alternate_scan: bool,
+    pub sprite: Option<Sprite>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sprite {
+    pub offset: [[i64; 2]; 2],
+    pub delta: [[i64; 2]; 2],
+    pub shift: [i32; 2],
+    pub real_points: u8,
+    pub accuracy: u8,
+}
+
+fn rounded_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    (a + (b >> 1)) / b
+}
+
+/// Trajectory of a GMC sprite for the current VOP (ISO/IEC 14496-2 7.8.4).
+fn decode_sprite_trajectory(br: &mut Bits<'_>, seq: &Seq) -> Result<Sprite> {
+    let accuracy = seq.sprite_warping_accuracy;
+    let points = seq.num_sprite_warping_points.min(3) as usize;
+    let a = 2i64 << accuracy;
+    let rho = 3i64 - i64::from(accuracy);
+    let r = 16 / a;
+    let width = seq.width as i64;
+    let height = seq.height as i64;
+    let vop_ref = [[0i64, 0], [width, 0], [0, height], [width, height]];
+    let mut d = [[0i64; 2]; 4];
+    for entry in d.iter_mut().take(points) {
+        let length = vlc::SPRITE_TRAJECTORY
+            .decode(br)
+            .ok_or_else(|| Error::Invalid("bad sprite trajectory VLC".into()))?;
+        let x = if length > 0 {
+            i64::from(br.xbits(length as u32))
+        } else {
+            0
+        };
+        let _ = br.bit();
+        let length = vlc::SPRITE_TRAJECTORY
+            .decode(br)
+            .ok_or_else(|| Error::Invalid("bad sprite trajectory VLC".into()))?;
+        let y = if length > 0 {
+            i64::from(br.xbits(length as u32))
+        } else {
+            0
+        };
+        let _ = br.bit();
+        *entry = [x, y];
+    }
+    let mut alpha = 1i64;
+    while (1i64 << alpha) < width {
+        alpha += 1;
+    }
+    let mut beta = 0i64;
+    while (1i64 << beta) < height {
+        beta += 1;
+    }
+    let w2 = 1i64 << alpha;
+    let h2 = 1i64 << beta;
+    let mut sprite_ref = [[0i64; 2]; 3];
+    for i in 0..3 {
+        sprite_ref[i][0] =
+            (a >> 1) * (2 * vop_ref[i][0] + d[0][0] + if i >= 1 { d[i][0] } else { 0 });
+        sprite_ref[i][1] =
+            (a >> 1) * (2 * vop_ref[i][1] + d[0][1] + if i >= 1 { d[i][1] } else { 0 });
+    }
+    let virtual_ref = [
+        [
+            16 * (vop_ref[0][0] + w2)
+                + rounded_div(
+                    (width - w2) * (r * sprite_ref[0][0] - 16 * vop_ref[0][0])
+                        + w2 * (r * sprite_ref[1][0] - 16 * vop_ref[1][0]),
+                    width,
+                ),
+            16 * vop_ref[0][1]
+                + rounded_div(
+                    (width - w2) * (r * sprite_ref[0][1] - 16 * vop_ref[0][1])
+                        + w2 * (r * sprite_ref[1][1] - 16 * vop_ref[1][1]),
+                    width,
+                ),
+        ],
+        [
+            16 * vop_ref[0][0]
+                + rounded_div(
+                    (height - h2) * (r * sprite_ref[0][0] - 16 * vop_ref[0][0])
+                        + h2 * (r * sprite_ref[2][0] - 16 * vop_ref[2][0]),
+                    height,
+                ),
+            16 * (vop_ref[0][1] + h2)
+                + rounded_div(
+                    (height - h2) * (r * sprite_ref[0][1] - 16 * vop_ref[0][1])
+                        + h2 * (r * sprite_ref[2][1] - 16 * vop_ref[2][1]),
+                    height,
+                ),
+        ],
+    ];
+    let mut offset = [[0i64; 2]; 2];
+    let mut delta = [[0i64; 2]; 2];
+    let mut shift = [0i32; 2];
+    match points {
+        0 => {
+            delta[0][0] = a;
+            delta[1][1] = a;
+        }
+        1 => {
+            offset[0][0] = sprite_ref[0][0] - a * vop_ref[0][0];
+            offset[0][1] = sprite_ref[0][1] - a * vop_ref[0][1];
+            offset[1][0] =
+                ((sprite_ref[0][0] >> 1) | (sprite_ref[0][0] & 1)) - a * (vop_ref[0][0] / 2);
+            offset[1][1] =
+                ((sprite_ref[0][1] >> 1) | (sprite_ref[0][1] & 1)) - a * (vop_ref[0][1] / 2);
+            delta[0][0] = a;
+            delta[1][1] = a;
+        }
+        2 => {
+            offset[0][0] = sprite_ref[0][0] * (1 << (alpha + rho))
+                + (-r * sprite_ref[0][0] + virtual_ref[0][0]) * (-vop_ref[0][0])
+                + (r * sprite_ref[0][1] - virtual_ref[0][1]) * (-vop_ref[0][1])
+                + (1 << (alpha + rho - 1));
+            offset[0][1] = sprite_ref[0][1] * (1 << (alpha + rho))
+                + (-r * sprite_ref[0][1] + virtual_ref[0][1]) * (-vop_ref[0][0])
+                + (-r * sprite_ref[0][0] + virtual_ref[0][0]) * (-vop_ref[0][1])
+                + (1 << (alpha + rho - 1));
+            offset[1][0] = (-r * sprite_ref[0][0] + virtual_ref[0][0]) * (-2 * vop_ref[0][0] + 1)
+                + (r * sprite_ref[0][1] - virtual_ref[0][1]) * (-2 * vop_ref[0][1] + 1)
+                + 2 * w2 * r * sprite_ref[0][0]
+                - 16 * w2
+                + (1 << (alpha + rho + 1));
+            offset[1][1] = (-r * sprite_ref[0][1] + virtual_ref[0][1]) * (-2 * vop_ref[0][0] + 1)
+                + (-r * sprite_ref[0][0] + virtual_ref[0][0]) * (-2 * vop_ref[0][1] + 1)
+                + 2 * w2 * r * sprite_ref[0][1]
+                - 16 * w2
+                + (1 << (alpha + rho + 1));
+            delta[0][0] = -r * sprite_ref[0][0] + virtual_ref[0][0];
+            delta[0][1] = r * sprite_ref[0][1] - virtual_ref[0][1];
+            delta[1][0] = -r * sprite_ref[0][1] + virtual_ref[0][1];
+            delta[1][1] = -r * sprite_ref[0][0] + virtual_ref[0][0];
+            shift[0] = (alpha + rho) as i32;
+            shift[1] = (alpha + rho + 2) as i32;
+        }
+        _ => {
+            let min_ab = alpha.min(beta);
+            let w3 = w2 >> min_ab;
+            let h3 = h2 >> min_ab;
+            offset[0][0] = sprite_ref[0][0] * (1 << (alpha + beta + rho - min_ab))
+                + (-r * sprite_ref[0][0] + virtual_ref[0][0]) * h3 * (-vop_ref[0][0])
+                + (-r * sprite_ref[0][0] + virtual_ref[1][0]) * w3 * (-vop_ref[0][1])
+                + (1 << (alpha + beta + rho - min_ab - 1));
+            offset[0][1] = sprite_ref[0][1] * (1 << (alpha + beta + rho - min_ab))
+                + (-r * sprite_ref[0][1] + virtual_ref[0][1]) * h3 * (-vop_ref[0][0])
+                + (-r * sprite_ref[0][1] + virtual_ref[1][1]) * w3 * (-vop_ref[0][1])
+                + (1 << (alpha + beta + rho - min_ab - 1));
+            offset[1][0] =
+                (-r * sprite_ref[0][0] + virtual_ref[0][0]) * h3 * (-2 * vop_ref[0][0] + 1)
+                    + (-r * sprite_ref[0][0] + virtual_ref[1][0]) * w3 * (-2 * vop_ref[0][1] + 1)
+                    + 2 * w2 * h3 * r * sprite_ref[0][0]
+                    - 16 * w2 * h3
+                    + (1 << (alpha + beta + rho - min_ab + 1));
+            offset[1][1] =
+                (-r * sprite_ref[0][1] + virtual_ref[0][1]) * h3 * (-2 * vop_ref[0][0] + 1)
+                    + (-r * sprite_ref[0][1] + virtual_ref[1][1]) * w3 * (-2 * vop_ref[0][1] + 1)
+                    + 2 * w2 * h3 * r * sprite_ref[0][1]
+                    - 16 * w2 * h3
+                    + (1 << (alpha + beta + rho - min_ab + 1));
+            delta[0][0] = (-r * sprite_ref[0][0] + virtual_ref[0][0]) * h3;
+            delta[0][1] = (-r * sprite_ref[0][0] + virtual_ref[1][0]) * w3;
+            delta[1][0] = (-r * sprite_ref[0][1] + virtual_ref[0][1]) * h3;
+            delta[1][1] = (-r * sprite_ref[0][1] + virtual_ref[1][1]) * w3;
+            shift[0] = (alpha + beta + rho - min_ab) as i32;
+            shift[1] = (alpha + beta + rho - min_ab + 2) as i32;
+        }
+    }
+    let mut real_points = points as u8;
+    if delta[0][0] == a << shift[0]
+        && delta[0][1] == 0
+        && delta[1][0] == 0
+        && delta[1][1] == a << shift[0]
+    {
+        offset[0][0] >>= shift[0];
+        offset[0][1] >>= shift[0];
+        offset[1][0] >>= shift[1];
+        offset[1][1] >>= shift[1];
+        delta[0][0] = a;
+        delta[0][1] = 0;
+        delta[1][0] = 0;
+        delta[1][1] = a;
+        shift = [0, 0];
+        real_points = 1;
+    } else {
+        let shift_y = 16 - shift[0];
+        let shift_c = 16 - shift[1];
+        if shift_y < 0 || shift_c < 0 {
+            return Err(Error::Invalid("sprite shift overflow".into()));
+        }
+        for plane in 0..2 {
+            offset[0][plane] *= 1 << shift_y;
+            offset[1][plane] *= 1 << shift_c;
+            delta[0][plane] *= 1 << shift_y;
+            delta[1][plane] *= 1 << shift_y;
+        }
+        shift = [16, 16];
+    }
+    Ok(Sprite {
+        offset,
+        delta,
+        shift,
+        real_points,
+        accuracy,
+    })
+}
+
+/// Average motion vector of a GMC macroblock (ISO/IEC 14496-2 7.6.4).
+pub(crate) fn sprite_amv(
+    sprite: &Sprite,
+    f_code: u8,
+    mb_x: usize,
+    mb_y: usize,
+    n: usize,
+    quarter_sample: bool,
+) -> i16 {
+    let a = i32::from(sprite.accuracy);
+    let len = 1i64 << (f_code + 4);
+    let mut sum: i64;
+    if sprite.real_points == 1 {
+        sum = (sprite.offset[0][n] * (1 << i32::from(quarter_sample))) >> a;
+    } else {
+        let mut dx = sprite.delta[n][0];
+        let mut dy = sprite.delta[n][1];
+        let shift = sprite.shift[0];
+        if n == 1 {
+            dy -= 1i64 << (shift + a + 1);
+        } else {
+            dx -= 1i64 << (shift + a + 1);
+        }
+        let mut mb_v = sprite.offset[0][n] + dx * (mb_x as i64) * 16 + dy * (mb_y as i64) * 16;
+        sum = 0;
+        for _y in 0..16 {
+            let mut v = mb_v;
+            for _x in 0..16 {
+                sum += v >> shift;
+                v += dx;
+            }
+            mb_v += dy;
+        }
+        sum >>= a + 8;
+    }
+    if sum < -len {
+        sum = -len;
+    } else if sum >= len {
+        sum = len - 1;
+    }
+    sum as i16
 }
 
 fn parse_vop_header(
@@ -751,6 +1314,19 @@ fn parse_vop_header(
         if state.t_frame == 0 {
             state.t_frame = 1;
         }
+        state.pp_field_time = (rounded_div(state.last_non_b_time, state.t_frame)
+            - rounded_div(state.last_non_b_time - state.pp_time, state.t_frame))
+            * 2;
+        state.pb_field_time = (rounded_div(time, state.t_frame)
+            - rounded_div(state.last_non_b_time - state.pp_time, state.t_frame))
+            * 2;
+        if state.pp_field_time <= state.pb_field_time || state.pb_field_time <= 1 {
+            state.pb_field_time = 2;
+            state.pp_field_time = 4;
+            if !seq.progressive {
+                return Ok(None);
+            }
+        }
         time
     };
     br.bit();
@@ -776,10 +1352,17 @@ fn parse_vop_header(
     }
     let threshold = br.bits(3) as usize & 7;
     let intra_dc_threshold = tables::DC_THRESHOLD[threshold];
+    let mut top_field_first = false;
+    let mut alternate_scan = false;
     if !seq.progressive {
-        br.bit();
-        br.bit();
+        top_field_first = br.bit() != 0;
+        alternate_scan = br.bit() != 0;
     }
+    let sprite = if pict_type == 4 && (seq.vol_sprite_usage == 1 || seq.vol_sprite_usage == 2) {
+        Some(decode_sprite_trajectory(br, seq)?)
+    } else {
+        None
+    };
     let qscale = br.bits(seq.quant_precision) as u8;
     if qscale == 0 {
         return Err(Error::Invalid("zero MPEG-4 qscale".into()));
@@ -809,6 +1392,11 @@ fn parse_vop_header(
         intra_dc_threshold,
         pp_time: state.pp_time,
         pb_time: state.pb_time,
+        pp_field_time: state.pp_field_time,
+        pb_field_time: state.pb_field_time,
+        top_field_first,
+        alternate_scan,
+        sprite,
     }))
 }
 

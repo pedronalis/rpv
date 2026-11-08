@@ -1,3 +1,9 @@
+## Atualização CPU — MPEG-4 tarefa 281, 08/11
+
+- Importada somente a árvore MPEG-4 de `f1688b2`, preservando rollback transacional, limites de fila/bytes e DPB locais. H.263 usa a mesma guarda; 65º quadro retido é recusado com os 64 anteriores preservados. Nenhuma rota nova no player.
+- 13/13 arquivos e 865/865 quadros iguais; AVI Xvid real 3.000/3.000. Corpus de recursos tem hashes fixos e rejeita substituição; erro após o último quadro também reprova. Logs `/tmp/quiet-run-7sjlrmdp.log` e `/tmp/quiet-run-n0sf7e13.log`; testes normais MPEG-4/TrueHD `/tmp/quiet-run-7yjvbxg5.log`, fmt e Clippy verdes. Revisão independente sem bloqueadores.
+- HEVC `5bc03bc` e VP9 desempenho `e7096be` aprovados, ainda pendentes de importação. 3.8 WAITING, candidato intacto; áudio: 13 PCM integrais verdes, apresentação ainda pendente.
+
 ## Estado ativo — 08/11, áudio e contêineres nativos
 
 - Branch `main`, local, sem push/instalação. Crates de vídeo aprovados já integrados em `3898f22`/`6450d0f`, sem rotas novas de vídeo no player. HEVC `5bc03bc` e conclusão MPEG-4 `f1688b2` aprovados depois: integração pendente nesta fila.

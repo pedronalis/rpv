@@ -386,4 +386,8 @@ pub const INTER_RL: [(u16, u8, u8, i8); 102] = [
     (0x5e, 12, 39, 1),
     (0x5f, 12, 40, 1),
 ];
+/// ISO/IEC 14496-2 sprite trajectory codeword lengths; the symbol is the
+/// number of magnitude bits that follows.
+pub const SPRITE_TRAJECTORY_LENS: [u8; 15] = [2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+
 pub const CHROMA_ROUND: [u8; 16] = [0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1];

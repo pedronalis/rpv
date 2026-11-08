@@ -41,6 +41,29 @@ impl Vlc {
     }
 }
 
+impl Vlc {
+    /// Canonical code assignment from codeword lengths, in the order the
+    /// reference decoder's from-lengths initializer uses.
+    pub fn from_lengths(lengths: &[u8], max_bits: u32) -> Self {
+        let mut order: Vec<usize> = (0..lengths.len()).collect();
+        order.sort_by_key(|&symbol| (lengths[symbol], symbol));
+        let mut codes = vec![(0u16, 0u8); lengths.len()];
+        let mut code = 0u32;
+        let mut previous = 0u8;
+        for symbol in order {
+            let length = lengths[symbol];
+            if length == 0 {
+                continue;
+            }
+            code <<= u32::from(length - previous);
+            codes[symbol] = (code as u16, length);
+            code += 1;
+            previous = length;
+        }
+        Self::new(&codes, max_bits)
+    }
+}
+
 pub(crate) static INTRA_MCBPC: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::INTRA_MCBPC, 9));
 pub(crate) static INTER_MCBPC: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::INTER_MCBPC, 9));
 pub(crate) static CBPY: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::CBPY, 6));
@@ -48,6 +71,8 @@ pub(crate) static MB_TYPE_B: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::
 pub(crate) static MV: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::MV, 12));
 pub(crate) static DC_LUM: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::DC_LUM, 11));
 pub(crate) static DC_CHROM: LazyLock<Vlc> = LazyLock::new(|| Vlc::new(&tables::DC_CHROM, 12));
+pub(crate) static SPRITE_TRAJECTORY: LazyLock<Vlc> =
+    LazyLock::new(|| Vlc::from_lengths(&tables::SPRITE_TRAJECTORY_LENS, 12));
 
 fn rl_codes(table: &[(u16, u8, u8, i8)]) -> Vec<(u16, u8)> {
     let mut codes: Vec<(u16, u8)> = table.iter().map(|&(code, len, _, _)| (code, len)).collect();
