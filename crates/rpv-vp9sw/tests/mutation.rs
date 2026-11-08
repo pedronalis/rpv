@@ -5,10 +5,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "mutation fuzz; RPV_FUZZ_SECS=600 in the full run"]
+#[ignore = "mutation fuzz over the 10-bit 4:4:4 path; RPV_FUZZ_SECS=600 in the full run"]
 fn mutation_fuzz() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join("test-data/conformance/vp9/libvpx/vp90-2-00-quantizer-63.webm");
+    let path = root.join("test-data/conformance/vp9/fate/vp93-2-20-10bit-yuv444.webm");
     let mut demux = BridgeDemuxer::open(&path).unwrap();
     let info = demux
         .streams()

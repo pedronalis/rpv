@@ -123,10 +123,16 @@ pub trait Demuxer: Send {
 pub enum PixelFormat {
     Yuv420p,
     Yuv420p10,
+    Yuv420p12,
     Yuv422p,
     Yuv422p10,
+    Yuv422p12,
+    Yuv440p,
+    Yuv440p10,
+    Yuv440p12,
     Yuv444p,
     Yuv444p10,
+    Yuv444p12,
     Nv12,
     P010,
 }

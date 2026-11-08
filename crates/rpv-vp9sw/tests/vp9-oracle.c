@@ -1,6 +1,6 @@
 /*
  * VP9 frame oracle: decode a file with libavcodec and print one MD5 per
- * displayed frame, over the visible samples of a yuv420p picture.
+ * displayed frame, over the visible samples of the decoded picture.
  *
  * This exists because the ffmpeg CLI muxers (framemd5/rawvideo) drop or
  * rescale frames when a VP9 stream changes coded size mid-stream (resize and
@@ -14,24 +14,37 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/md5.h>
+#include <libavutil/pixdesc.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 static void md5_frame(const AVFrame *frame, char out[33], int *w, int *h) {
   struct AVMD5 *ctx = av_md5_alloc();
   unsigned char digest[16];
+  const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
+  int bytes;
   if (!ctx) {
     fprintf(stderr, "out of memory\n");
     exit(2);
   }
+  if (!desc) {
+    fprintf(stderr, "unknown pixel format\n");
+    exit(2);
+  }
+  bytes = desc->comp[0].depth > 8 ? 2 : 1;
   av_md5_init(ctx);
   *w = frame->width;
   *h = frame->height;
   for (int plane = 0; plane < 3; plane++) {
-    int pw = plane == 0 ? frame->width : (frame->width + 1) / 2;
-    int ph = plane == 0 ? frame->height : (frame->height + 1) / 2;
+    int pw = plane == 0 ? frame->width
+                        : (frame->width + (1 << desc->log2_chroma_w) - 1) >>
+                              desc->log2_chroma_w;
+    int ph = plane == 0 ? frame->height
+                        : (frame->height + (1 << desc->log2_chroma_h) - 1) >>
+                              desc->log2_chroma_h;
     for (int y = 0; y < ph; y++)
-      av_md5_update(ctx, frame->data[plane] + (ptrdiff_t)y * frame->linesize[plane], pw);
+      av_md5_update(ctx, frame->data[plane] + (ptrdiff_t)y * frame->linesize[plane],
+                    pw * bytes);
   }
   av_md5_final(ctx, digest);
   av_free(ctx);
@@ -90,11 +103,8 @@ int main(int argc, char **argv) {
       while (avcodec_receive_frame(dec, frame) >= 0) {
         char hex[33];
         int w, h;
-        /* Only profile 0 yuv420p is the software decoder's contract. */
-        if (frame->format == AV_PIX_FMT_YUV420P) {
-          md5_frame(frame, hex, &w, &h);
-          printf("%d,%d,%s\n", w, h, hex);
-        }
+        md5_frame(frame, hex, &w, &h);
+        printf("%d,%d,%s\n", w, h, hex);
         av_frame_unref(frame);
       }
     } else {
@@ -105,10 +115,8 @@ int main(int argc, char **argv) {
   while (avcodec_receive_frame(dec, frame) >= 0) {
     char hex[33];
     int w, h;
-    if (frame->format == AV_PIX_FMT_YUV420P) {
-      md5_frame(frame, hex, &w, &h);
-      printf("%d,%d,%s\n", w, h, hex);
-    }
+    md5_frame(frame, hex, &w, &h);
+    printf("%d,%d,%s\n", w, h, hex);
     av_frame_unref(frame);
   }
   av_frame_free(&frame);

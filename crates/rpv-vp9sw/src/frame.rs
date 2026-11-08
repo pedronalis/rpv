@@ -20,6 +20,12 @@ pub(crate) struct Mi {
 pub(crate) struct Frame {
     pub width: usize,
     pub height: usize,
+    /// Coded bit depth (8, 10 or 12).
+    pub depth: u8,
+    /// Chroma subsampling shifts.
+    pub ss_x: u8,
+    pub ss_y: u8,
+    pub max: i32,
     pub mi_cols: usize,
     pub mi_rows: usize,
     pub sb_cols: usize,
@@ -27,9 +33,9 @@ pub(crate) struct Frame {
     pub uv_stride: usize,
     pub cw: usize,
     pub ch: usize,
-    pub y: Vec<u8>,
-    pub u: Vec<u8>,
-    pub v: Vec<u8>,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
     pub segmap: Vec<u8>,
     pub mi: Vec<Mi>,
     pub mv: Vec<[Mv; 2]>,
@@ -38,20 +44,26 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn new(width: usize, height: usize, depth: u8, ss_x: u8, ss_y: u8) -> Self {
         let mi_cols = width.div_ceil(8);
         let mi_rows = height.div_ceil(8);
         let sb_cols = width.div_ceil(64);
-        let cw = mi_cols * 4;
-        let ch = mi_rows * 4;
+        let cw = (width + usize::from(ss_x)) >> ss_x;
+        let ch = (height + usize::from(ss_y)) >> ss_y;
         // A block may overhang the visible frame by up to one whole block
         // (64 pixels luma, 32 chroma). Pad the row stride so those writes
         // land in the padding instead of wrapping into the next row.
         let stride = (mi_cols * 8).div_ceil(64) * 64;
-        let uv_stride = cw.div_ceil(32) * 32;
+        let uv_stride = ((mi_cols * 8) >> ss_x).div_ceil(32) * 32;
+        let uv_rows = (mi_rows * 8) >> ss_y;
+        let max = (1i32 << depth) - 1;
         Self {
             width,
             height,
+            depth,
+            ss_x,
+            ss_y,
+            max,
             mi_cols,
             mi_rows,
             sb_cols,
@@ -60,8 +72,8 @@ impl Frame {
             cw,
             ch,
             y: vec![0; stride * mi_rows * 8],
-            u: vec![0; uv_stride * ch],
-            v: vec![0; uv_stride * ch],
+            u: vec![0; uv_stride * uv_rows],
+            v: vec![0; uv_stride * uv_rows],
             segmap: vec![0; mi_cols * mi_rows],
             mi: vec![
                 Mi {
@@ -81,7 +93,7 @@ impl Frame {
     }
 
     #[inline]
-    pub(crate) fn plane(&self, plane: usize) -> &[u8] {
+    pub(crate) fn plane(&self, plane: usize) -> &[u16] {
         match plane {
             0 => &self.y,
             1 => &self.u,
@@ -90,7 +102,7 @@ impl Frame {
     }
 
     #[inline]
-    pub(crate) fn plane_mut(&mut self, plane: usize) -> &mut [u8] {
+    pub(crate) fn plane_mut(&mut self, plane: usize) -> &mut [u16] {
         match plane {
             0 => &mut self.y,
             1 => &mut self.u,
@@ -100,28 +112,73 @@ impl Frame {
 
     #[inline]
     pub(crate) fn pstride(&self, plane: usize) -> usize {
-        if plane == 0 { self.stride } else { self.uv_stride }
+        if plane == 0 {
+            self.stride
+        } else {
+            self.uv_stride
+        }
+    }
+
+    /// Visible plane width in samples.
+    #[inline]
+    pub(crate) fn pw(&self, plane: usize) -> usize {
+        if plane == 0 { self.width } else { self.cw }
+    }
+
+    /// Visible plane height in samples.
+    #[inline]
+    pub(crate) fn ph(&self, plane: usize) -> usize {
+        if plane == 0 { self.height } else { self.ch }
+    }
+
+    pub(crate) fn format(&self) -> PixelFormat {
+        match (self.depth, self.ss_x, self.ss_y) {
+            (8, 1, 0) => PixelFormat::Yuv422p,
+            (8, 0, 1) => PixelFormat::Yuv440p,
+            (8, 0, 0) => PixelFormat::Yuv444p,
+            (10, 1, 1) => PixelFormat::Yuv420p10,
+            (10, 1, 0) => PixelFormat::Yuv422p10,
+            (10, 0, 1) => PixelFormat::Yuv440p10,
+            (10, 0, 0) => PixelFormat::Yuv444p10,
+            (12, 1, 1) => PixelFormat::Yuv420p12,
+            (12, 1, 0) => PixelFormat::Yuv422p12,
+            (12, 0, 1) => PixelFormat::Yuv440p12,
+            (12, 0, 0) => PixelFormat::Yuv444p12,
+            _ => PixelFormat::Yuv420p,
+        }
     }
 
     pub(crate) fn to_video(&self, pts: i64, color: ColorInfo) -> VideoFrame {
-        let (w, h) = (self.width, self.height);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let mut planes = Vec::with_capacity(3);
+        let bytes = if self.depth > 8 { 2 } else { 1 };
         for plane in 0..3 {
-            let (pw, ph) = if plane == 0 { (w, h) } else { (cw, ch) };
+            let (pw, ph) = (self.pw(plane), self.ph(plane));
             let src = self.plane(plane);
             let stride = self.pstride(plane);
-            let mut data = vec![0u8; pw * ph];
+            let mut data = vec![0u8; pw * ph * bytes];
             for row in 0..ph {
-                data[row * pw..row * pw + pw].copy_from_slice(&src[row * stride..row * stride + pw]);
+                let line = &src[row * stride..row * stride + pw];
+                let out = &mut data[row * pw * bytes..(row + 1) * pw * bytes];
+                if bytes == 1 {
+                    for (d, &s) in out.iter_mut().zip(line) {
+                        *d = s as u8;
+                    }
+                } else {
+                    for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(line) {
+                        *d = s.to_le_bytes();
+                    }
+                }
             }
-            planes.push(Plane { stride: pw, data });
+            planes.push(Plane {
+                stride: pw * bytes,
+                data,
+            });
         }
         VideoFrame {
             pts,
-            width: w as u32,
-            height: h as u32,
-            format: PixelFormat::Yuv420p,
+            width: self.width as u32,
+            height: self.height as u32,
+            format: self.format(),
             color,
             planes,
         }

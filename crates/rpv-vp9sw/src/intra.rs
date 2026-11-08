@@ -18,7 +18,6 @@ fn round2(x: i32, n: u32) -> i32 {
     (x + (1 << (n - 1))) >> n
 }
 
-
 #[inline]
 fn avg2(a: i32, b: i32) -> i32 {
     (a + b + 1) >> 1
@@ -62,8 +61,7 @@ fn ff_vert_right(above: &[i32], al: i32, left: &[i32], n: usize, pred: &mut [i32
         vo[n / 2 + i] = avg3(prev, above[i], above[i + 1]);
     }
     for j in 0..n / 2 {
-        pred[(2 * j) * n..(2 * j) * n + n]
-            .copy_from_slice(&ve[n / 2 - 1 - j..n / 2 - 1 - j + n]);
+        pred[(2 * j) * n..(2 * j) * n + n].copy_from_slice(&ve[n / 2 - 1 - j..n / 2 - 1 - j + n]);
         pred[(2 * j + 1) * n..(2 * j + 1) * n + n]
             .copy_from_slice(&vo[n / 2 - 1 - j..n / 2 - 1 - j + n]);
     }
@@ -148,7 +146,6 @@ fn ff_hor_up(_above: &[i32], _al: i32, left: &[i32], n: usize, pred: &mut [i32])
         pred[j * n + len..j * n + n].fill(l(n - 1));
     }
 }
-
 
 #[allow(dead_code)]
 fn ff_diag_downright_4(t: &[i32], al: i32, l: &[i32], p: &mut [i32]) {
@@ -274,9 +271,15 @@ pub(crate) fn predict(
     let (max_x, max_y) = if plane == 0 {
         (frame.mi_cols * 8 - 1, frame.mi_rows * 8 - 1)
     } else {
-        (frame.cw - 1, frame.ch - 1)
+        (
+            ((frame.mi_cols * 8) >> frame.ss_x) - 1,
+            ((frame.mi_rows * 8) >> frame.ss_y) - 1,
+        )
     };
     let stride = frame.pstride(plane);
+    // Section 8.5.1: the unavailable-sample fill values are centred on the
+    // bit-depth midpoint, which is 127/129 only at 8 bits.
+    let mid = 128i32 << (frame.depth - 8);
     let mut above = [0i32; 64];
     let mut left = [0i32; 32];
     {
@@ -285,12 +288,12 @@ pub(crate) fn predict(
             above[i] = if have_above {
                 i32::from(src[(y - 1) * stride + (x + i).min(max_x)])
             } else {
-                127
+                mid - 1
             };
             left[i] = if have_left {
                 i32::from(src[(y + i).min(max_y) * stride + x - 1])
             } else {
-                129
+                mid + 1
             };
         }
         for i in size..2 * size {
@@ -305,9 +308,9 @@ pub(crate) fn predict(
         let src = frame.plane(plane);
         i32::from(src[(y - 1) * stride + (x - 1).min(max_x)])
     } else if have_above {
-        129
+        mid + 1
     } else {
-        127
+        mid - 1
     };
 
     let mut pred = [0i32; 32 * 32];
@@ -346,7 +349,7 @@ pub(crate) fn predict(
         TM => {
             for i in 0..size {
                 for j in 0..size {
-                    pred[at(i, j)] = (above[j] + left[i] - above_left).clamp(0, 255);
+                    pred[at(i, j)] = (above[j] + left[i] - above_left).clamp(0, frame.max);
                 }
             }
         }
@@ -370,7 +373,7 @@ pub(crate) fn predict(
                 }
                 (sum + (1 << (size.trailing_zeros() - 1))) >> size.trailing_zeros()
             } else {
-                128
+                128i32 << (frame.depth - 8)
             };
             for i in 0..size {
                 for j in 0..size {
@@ -380,6 +383,7 @@ pub(crate) fn predict(
         }
     }
 
+    let max = frame.max;
     let dst = frame.plane_mut(plane);
     for i in 0..size {
         if y + i > max_y {
@@ -389,7 +393,7 @@ pub(crate) fn predict(
             if x + j > max_x {
                 break;
             }
-            dst[(y + i) * stride + x + j] = pred[at(i, j)].clamp(0, 255) as u8;
+            dst[(y + i) * stride + x + j] = pred[at(i, j)].clamp(0, max) as u16;
         }
     }
 }

@@ -200,11 +200,23 @@ impl Default for Counts {
 }
 
 #[inline]
-pub(crate) fn coef_count_index(tx: usize, plane: usize, intra: bool, band: usize, ctx: usize) -> usize {
+pub(crate) fn coef_count_index(
+    tx: usize,
+    plane: usize,
+    intra: bool,
+    band: usize,
+    ctx: usize,
+) -> usize {
     ((((tx * 2 + plane) * 2 + usize::from(!intra)) * BANDS + band) * CTXS + ctx) * 3
 }
 
 #[inline]
-pub(crate) fn eob_count_index(tx: usize, plane: usize, intra: bool, band: usize, ctx: usize) -> usize {
+pub(crate) fn eob_count_index(
+    tx: usize,
+    plane: usize,
+    intra: bool,
+    band: usize,
+    ctx: usize,
+) -> usize {
     ((((tx * 2 + plane) * 2 + usize::from(!intra)) * BANDS + band) * CTXS + ctx) * 2
 }

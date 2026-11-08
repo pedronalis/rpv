@@ -13,24 +13,26 @@ fn round2(x: i32, n: u32) -> i32 {
 }
 
 #[inline]
-fn filter4(v: i32) -> i32 {
-    v.clamp(-128, 127)
+fn filter4(v: i32, lo: i32, hi: i32) -> i32 {
+    v.clamp(lo, hi)
 }
 
 #[inline]
-fn get(plane: &[u8], stride: usize, w: usize, h: usize, x: i32, y: i32) -> i32 {
-    i32::from(plane[clip3(0, h as i32 - 1, y) as usize * stride + clip3(0, w as i32 - 1, x) as usize])
+fn get(plane: &[u16], stride: usize, w: usize, h: usize, x: i32, y: i32) -> i32 {
+    i32::from(
+        plane[clip3(0, h as i32 - 1, y) as usize * stride + clip3(0, w as i32 - 1, x) as usize],
+    )
 }
 
 #[inline]
-fn set(plane: &mut [u8], stride: usize, w: usize, h: usize, x: i32, y: i32, v: i32) {
+fn set(plane: &mut [u16], stride: usize, w: usize, h: usize, x: i32, y: i32, v: i32, max: i32) {
     let idx = clip3(0, h as i32 - 1, y) as usize * stride + clip3(0, w as i32 - 1, x) as usize;
-    plane[idx] = v.clamp(0, 255) as u8;
+    plane[idx] = v.clamp(0, max) as u16;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn filter_edge(
-    plane: &mut [u8],
+    plane: &mut [u16],
     stride: usize,
     w: usize,
     h: usize,
@@ -38,11 +40,22 @@ fn filter_edge(
     y: i32,
     dx: i32,
     dy: i32,
-    limit: i32,
-    blimit: i32,
-    thresh: i32,
+    limit8: i32,
+    blimit8: i32,
+    thresh8: i32,
     size: u8,
+    depth: u8,
+    max: i32,
 ) {
+    // Section 8.8.5.1: strengths and flat thresholds scale with bit depth.
+    let shift = i32::from(depth - 8);
+    let limit = limit8 << shift;
+    let blimit = blimit8 << shift;
+    let thresh = thresh8 << shift;
+    let flat_thresh = 1i32 << shift;
+    let lo = -(1i32 << (depth - 1));
+    let hi = (1i32 << (depth - 1)) - 1;
+    let mid = 0x80 << shift;
     let p = |d: i32| get(plane, stride, w, h, x - dx * d, y - dy * d);
     let q = |d: i32| get(plane, stride, w, h, x + dx * d, y + dy * d);
     let (p0, p1, p2, p3) = (p(1), p(2), p(3), p(4));
@@ -61,41 +74,77 @@ fn filter_edge(
     }
     let mut flat = true;
     if size >= 1 {
-        flat = (p1 - p0).abs() <= 1
-            && (q1 - q0).abs() <= 1
-            && (p2 - p0).abs() <= 1
-            && (q2 - q0).abs() <= 1
-            && (p3 - p0).abs() <= 1
-            && (q3 - q0).abs() <= 1;
+        flat = (p1 - p0).abs() <= flat_thresh
+            && (q1 - q0).abs() <= flat_thresh
+            && (p2 - p0).abs() <= flat_thresh
+            && (q2 - q0).abs() <= flat_thresh
+            && (p3 - p0).abs() <= flat_thresh
+            && (q3 - q0).abs() <= flat_thresh;
     }
     let mut flat2 = true;
     if size >= 2 {
         let (p4, p5, p6, p7) = (p(5), p(6), p(7), p(8));
         let (q4, q5, q6, q7) = (q(4), q(5), q(6), q(7));
-        flat2 = (p7 - p0).abs() <= 1
-            && (q7 - q0).abs() <= 1
-            && (p6 - p0).abs() <= 1
-            && (q6 - q0).abs() <= 1
-            && (p5 - p0).abs() <= 1
-            && (q5 - q0).abs() <= 1
-            && (p4 - p0).abs() <= 1
-            && (q4 - q0).abs() <= 1;
+        flat2 = (p7 - p0).abs() <= flat_thresh
+            && (q7 - q0).abs() <= flat_thresh
+            && (p6 - p0).abs() <= flat_thresh
+            && (q6 - q0).abs() <= flat_thresh
+            && (p5 - p0).abs() <= flat_thresh
+            && (q5 - q0).abs() <= flat_thresh
+            && (p4 - p0).abs() <= flat_thresh
+            && (q4 - q0).abs() <= flat_thresh;
     }
     if size == 0 || !flat {
-        let ps1 = p1 - 128;
-        let ps0 = p0 - 128;
-        let qs0 = q0 - 128;
-        let qs1 = q1 - 128;
-        let mut f = if hev { filter4(ps1 - qs1) } else { 0 };
-        f = filter4(f + 3 * (qs0 - ps0));
-        let f1 = filter4(f + 4) >> 3;
-        let f2 = filter4(f + 3) >> 3;
-        set(plane, stride, w, h, x, y, filter4(qs0 - f1) + 128);
-        set(plane, stride, w, h, x - dx, y - dy, filter4(ps0 + f2) + 128);
+        let ps1 = p1 - mid;
+        let ps0 = p0 - mid;
+        let qs0 = q0 - mid;
+        let qs1 = q1 - mid;
+        let mut f = if hev { filter4(ps1 - qs1, lo, hi) } else { 0 };
+        f = filter4(f + 3 * (qs0 - ps0), lo, hi);
+        let f1 = filter4(f + 4, lo, hi) >> 3;
+        let f2 = filter4(f + 3, lo, hi) >> 3;
+        set(
+            plane,
+            stride,
+            w,
+            h,
+            x,
+            y,
+            filter4(qs0 - f1, lo, hi) + mid,
+            max,
+        );
+        set(
+            plane,
+            stride,
+            w,
+            h,
+            x - dx,
+            y - dy,
+            filter4(ps0 + f2, lo, hi) + mid,
+            max,
+        );
         if !hev {
             let f = round2(f1, 1);
-            set(plane, stride, w, h, x + dx, y + dy, filter4(qs1 - f) + 128);
-            set(plane, stride, w, h, x - dx * 2, y - dy * 2, filter4(ps1 + f) + 128);
+            set(
+                plane,
+                stride,
+                w,
+                h,
+                x + dx,
+                y + dy,
+                filter4(qs1 - f, lo, hi) + mid,
+                max,
+            );
+            set(
+                plane,
+                stride,
+                w,
+                h,
+                x - dx * 2,
+                y - dy * 2,
+                filter4(ps1 + f, lo, hi) + mid,
+                max,
+            );
         }
     } else {
         let log2 = if size == 1 || !flat2 { 3 } else { 4 };
@@ -118,6 +167,7 @@ fn filter_edge(
                 x + dx * i,
                 y + dy * i,
                 f[(i + n) as usize],
+                max,
             );
         }
     }
@@ -130,7 +180,11 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
     for row in (0..frame.mi_rows).step_by(8) {
         for col in (0..frame.mi_cols).step_by(8) {
             for plane in 0..3usize {
-                let (sub_x, sub_y) = if plane == 0 { (0, 0) } else { (1, 1) };
+                let (sub_x, sub_y) = if plane == 0 {
+                    (0u8, 0u8)
+                } else {
+                    (frame.ss_x, frame.ss_y)
+                };
                 for pass in 0..2 {
                     let (dx, dy, sub, edge_len) = if pass == 0 {
                         (1, 0, sub_x, 64usize >> sub_y)
@@ -141,15 +195,9 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                     for edge in 0..edge_count {
                         for i in 0..edge_len {
                             let (x, y) = if pass == 0 {
-                                (
-                                    col * 8 + edge * (4 << sub_x),
-                                    row * 8 + (i << sub_y),
-                                )
+                                (col * 8 + edge * (4 << sub_x), row * 8 + (i << sub_y))
                             } else {
-                                (
-                                    col * 8 + (i << sub_x),
-                                    row * 8 + edge * (4 << sub_y),
-                                )
+                                (col * 8 + (i << sub_x), row * 8 + edge * (4 << sub_y))
                             };
                             if x >= frame.mi_cols * 8 || y >= frame.mi_rows * 8 {
                                 continue;
@@ -164,8 +212,10 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             let tx = if plane > 0 {
                                 let t = mi.tx;
                                 t - u8::from(
-                                    (crate::block::bwh4(size)[0] * 2 == (1usize << t))
-                                        || (crate::block::bwh4(size)[1] * 2 == (1usize << t)),
+                                    (sub_x == 1
+                                        && crate::block::bwh4(size)[0] * 2 == (1usize << t))
+                                        || (sub_y == 1
+                                            && crate::block::bwh4(size)[1] * 2 == (1usize << t)),
                                 )
                             } else {
                                 mi.tx
@@ -192,25 +242,16 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                                 || y >= frame.mi_rows * 8
                                 || (pass == 0 && x == 0)
                                 || (pass == 1 && y == 0));
-                            let apply = on_screen
-                                && (block_edge || (tx_edge && (intra || !skip)));
+                            let apply = on_screen && (block_edge || (tx_edge && (intra || !skip)));
                             if !apply {
                                 continue;
                             }
                             let is32_edge = edge.is_multiple_of(8);
-                            let base = if tx == 0 && is32_edge {
-                                1
-                            } else {
-                                tx.min(2)
-                            };
+                            let base = if tx == 0 && is32_edge { 1 } else { tx.min(2) };
                             let mut filter_size = base;
                             if base == 2
-                                && ((pass == 0
-                                    && sub_x == 1
-                                    && (x >> 3) == frame.mi_cols - 1)
-                                    || (pass == 1
-                                        && sub_y == 1
-                                        && (y >> 3) == frame.mi_rows - 1))
+                                && ((pass == 0 && sub_x == 1 && (x >> 3) == frame.mi_cols - 1)
+                                    || (pass == 1 && sub_y == 1 && (y >> 3) == frame.mi_rows - 1))
                             {
                                 filter_size = 1;
                             }
@@ -240,9 +281,13 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             let (pw, ph) = if plane == 0 {
                                 (frame.mi_cols * 8, frame.mi_rows * 8)
                             } else {
-                                (frame.cw, frame.ch)
+                                (
+                                    (frame.mi_cols * 8) >> frame.ss_x,
+                                    (frame.mi_rows * 8) >> frame.ss_y,
+                                )
                             };
                             let stride = frame.pstride(plane);
+                            let (depth, max) = (frame.depth, frame.max);
                             let plane_data = frame.plane_mut(plane);
                             filter_edge(
                                 plane_data,
@@ -257,6 +302,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                                 blimit,
                                 thresh,
                                 filter_size,
+                                depth,
+                                max,
                             );
                         }
                     }

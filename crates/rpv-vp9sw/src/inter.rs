@@ -3,11 +3,6 @@ use crate::frame::{Frame, Mv};
 use crate::subpel::SUBPEL;
 
 #[inline]
-fn clip1(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
-}
-
-#[inline]
 fn round2(x: i32, n: u32) -> i32 {
     (x + (1 << (n - 1))) >> n
 }
@@ -17,7 +12,7 @@ fn scale_mv(v: i32, scale: i32) -> i32 {
     ((i64::from(v) * i64::from(scale)) >> 14) as i32
 }
 
-/// Computes one reference prediction into `out` (`w * h` bytes).
+/// Computes one reference prediction into `out` (`w * h` samples).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict(
     rf: &Frame,
@@ -31,46 +26,80 @@ pub(crate) fn predict(
     scaled: bool,
     scale: [i32; 2],
     _step: [i32; 2],
-    out: &mut [u8],
+    out: &mut [u16],
     scratch: &mut [i32],
     cur_mi: [usize; 2],
 ) {
+    let (sub_x, sub_y) = if plane == 0 {
+        (0u8, 0u8)
+    } else {
+        (rf.ss_x, rf.ss_y)
+    };
     let (start_x, start_y, step_x, step_y);
     if !scaled {
-        let m = if plane == 0 { 2 } else { 1 };
-        start_x = ((x as i32) << 4) + mv.x * m;
-        start_y = ((y as i32) << 4) + mv.y * m;
+        let mx = 1i32 << (1 - sub_x);
+        let my = 1i32 << (1 - sub_y);
+        start_x = ((x as i32) << 4) + mv.x * mx;
+        start_y = ((y as i32) << 4) + mv.y * my;
         step_x = 16;
         step_y = 16;
     } else if plane == 0 {
-        let mx = mv.x.clamp(-((x as i32 + w as i32 + 4) * 8), (cur_mi[0] as i32 * 8 - x as i32 + 3) * 8);
-        let my = mv.y.clamp(-((y as i32 + h as i32 + 4) * 8), (cur_mi[1] as i32 * 8 - y as i32 + 3) * 8);
+        let mx = mv.x.clamp(
+            -((x as i32 + w as i32 + 4) * 8),
+            (cur_mi[0] as i32 * 8 - x as i32 + 3) * 8,
+        );
+        let my = mv.y.clamp(
+            -((y as i32 + h as i32 + 4) * 8),
+            (cur_mi[1] as i32 * 8 - y as i32 + 3) * 8,
+        );
         start_x = scale_mv(mx * 2, scale[0]) + scale_mv((x as i32) * 16, scale[0]);
         start_y = scale_mv(my * 2, scale[1]) + scale_mv((y as i32) * 16, scale[1]);
         step_x = (16 * scale[0]) >> 14;
         step_y = (16 * scale[1]) >> 14;
     } else {
-        let mx = mv.x.clamp(-((x as i32 + w as i32 + 4) * 16), (cur_mi[0] as i32 * 4 - x as i32 + 3) * 16);
-        let my = mv.y.clamp(-((y as i32 + h as i32 + 4) * 16), (cur_mi[1] as i32 * 4 - y as i32 + 3) * 16);
-        start_x = scale_mv(mx, scale[0])
-            + (scale_mv((x as i32) * 16, scale[0]) & !15)
-            + (scale_mv((x as i32) * 32, scale[0]) & 15);
-        start_y = scale_mv(my, scale[1])
-            + (scale_mv((y as i32) * 16, scale[1]) & !15)
-            + (scale_mv((y as i32) * 32, scale[1]) & 15);
+        // libvpx scales the two chroma axes differently depending on the
+        // subsampling (see FFmpeg's mc_chroma_scaled).
+        if sub_x == 1 {
+            let mx = mv.x.clamp(
+                -((x as i32 + w as i32 + 4) * 16),
+                (cur_mi[0] as i32 * 4 - x as i32 + 3) * 16,
+            );
+            start_x = scale_mv(mx, scale[0])
+                + (scale_mv((x as i32) * 16, scale[0]) & !15)
+                + (scale_mv((x as i32) * 32, scale[0]) & 15);
+        } else {
+            let mx = mv.x.clamp(
+                -((x as i32 + w as i32 + 4) * 8),
+                (cur_mi[0] as i32 * 8 - x as i32 + 3) * 8,
+            );
+            start_x = scale_mv(mx * 2, scale[0]) + scale_mv((x as i32) * 16, scale[0]);
+        }
+        if sub_y == 1 {
+            let my = mv.y.clamp(
+                -((y as i32 + h as i32 + 4) * 16),
+                (cur_mi[1] as i32 * 4 - y as i32 + 3) * 16,
+            );
+            start_y = scale_mv(my, scale[1])
+                + (scale_mv((y as i32) * 16, scale[1]) & !15)
+                + (scale_mv((y as i32) * 32, scale[1]) & 15);
+        } else {
+            let my = mv.y.clamp(
+                -((y as i32 + h as i32 + 4) * 8),
+                (cur_mi[1] as i32 * 8 - y as i32 + 3) * 8,
+            );
+            start_y = scale_mv(my * 2, scale[1]) + scale_mv((y as i32) * 16, scale[1]);
+        }
         step_x = (16 * scale[0]) >> 14;
         step_y = (16 * scale[1]) >> 14;
     }
     let sub = &SUBPEL[usize::from(filter.min(3))];
-    let (rw, rh) = if plane == 0 {
-        (rf.width as i32, rf.height as i32)
-    } else {
-        (rf.width.div_ceil(2) as i32, rf.height.div_ceil(2) as i32)
-    };
+    let rw = rf.pw(plane) as i32;
+    let rh = rf.ph(plane) as i32;
     let last_x = rw - 1;
     let last_y = rh - 1;
     let stride = rf.pstride(plane);
     let src = rf.plane(plane);
+    let max = rf.max;
     let rows = ((((h as i32 - 1) * step_y + 15) >> 4) + 8) as usize;
     let base_y = start_y >> 4;
     for r in 0..rows {
@@ -83,7 +112,7 @@ pub(crate) fn predict(
                 let sx = ((p >> 4) + t as i32 - 3).clamp(0, last_x) as usize;
                 s += i32::from(f[t]) * i32::from(src[sy * stride + sx]);
             }
-            scratch[r * w + c] = i32::from(clip1(round2(s, 7)));
+            scratch[r * w + c] = round2(s, 7).clamp(0, max);
         }
     }
     for r in 0..h {
@@ -94,7 +123,7 @@ pub(crate) fn predict(
             for t in 0..8 {
                 s += i32::from(f[t]) * scratch[((p >> 4) + t as i32) as usize * w + c];
             }
-            out[r * w + c] = clip1(round2(s, 7));
+            out[r * w + c] = round2(s, 7).clamp(0, max) as u16;
         }
     }
 }
@@ -106,12 +135,17 @@ pub(crate) fn put(
     y: usize,
     w: usize,
     h: usize,
-    src: &[u8],
+    src: &[u16],
 ) {
+    // Write the coded (padded) extent: blocks at the frame edge overhang the
+    // visible size, and the loop filter reads those padding samples.
     let (pw, ph) = if plane == 0 {
-        (frame.stride, frame.mi_rows * 8)
+        (frame.mi_cols * 8, frame.mi_rows * 8)
     } else {
-        (frame.cw, frame.ch)
+        (
+            (frame.mi_cols * 8) >> frame.ss_x,
+            (frame.mi_rows * 8) >> frame.ss_y,
+        )
     };
     if x >= pw || y >= ph {
         return;
@@ -128,8 +162,8 @@ pub(crate) fn put(
     }
 }
 
-pub(crate) fn average(dst: &mut [u8], other: &[u8], len: usize) {
+pub(crate) fn average(dst: &mut [u16], other: &[u16], len: usize) {
     for i in 0..len {
-        dst[i] = ((i32::from(dst[i]) + i32::from(other[i]) + 1) >> 1) as u8;
+        dst[i] = ((i32::from(dst[i]) + i32::from(other[i]) + 1) >> 1) as u16;
     }
 }

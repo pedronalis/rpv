@@ -12,8 +12,9 @@ fn vectors() -> Vec<PathBuf> {
         .filter(|p| p.starts_with(root.join("test-data/conformance/vp9/")))
         .filter(|p| !p.to_string_lossy().ends_with("md5sum"))
         .filter(|p| {
-            std::env::var("RPV_CONFORMANCE_FILTER")
-                .map_or(true, |f| p.file_name().unwrap().to_string_lossy().contains(&f))
+            std::env::var("RPV_CONFORMANCE_FILTER").map_or(true, |f| {
+                p.file_name().unwrap().to_string_lossy().contains(&f)
+            })
         })
         .collect()
 }
@@ -137,46 +138,66 @@ fn md5(data: &[u8]) -> String {
 }
 
 fn pack(f: &rpv_core::VideoFrame) -> Vec<u8> {
+    use rpv_core::PixelFormat;
+    let (sx, sy, bytes) = match f.format {
+        PixelFormat::Yuv420p => (2, 2, 1),
+        PixelFormat::Yuv420p10 => (2, 2, 2),
+        PixelFormat::Yuv420p12 => (2, 2, 2),
+        PixelFormat::Yuv422p => (2, 1, 1),
+        PixelFormat::Yuv422p10 => (2, 1, 2),
+        PixelFormat::Yuv422p12 => (2, 1, 2),
+        PixelFormat::Yuv440p => (1, 2, 1),
+        PixelFormat::Yuv440p10 => (1, 2, 2),
+        PixelFormat::Yuv440p12 => (1, 2, 2),
+        PixelFormat::Yuv444p => (1, 1, 1),
+        PixelFormat::Yuv444p10 => (1, 1, 2),
+        PixelFormat::Yuv444p12 => (1, 1, 2),
+        _ => panic!("unexpected VP9 output format {:?}", f.format),
+    };
     let (w, h) = (f.width as usize, f.height as usize);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut out = Vec::new();
     for (i, p) in f.planes.iter().enumerate() {
-        let (pw, ph) = if i == 0 { (w, h) } else { (cw, ch) };
+        let (pw, ph) = if i == 0 {
+            (w, h)
+        } else {
+            (w.div_ceil(sx), h.div_ceil(sy))
+        };
         for row in 0..ph {
-            out.extend_from_slice(&p.data[row * p.stride..row * p.stride + pw]);
+            let start = row * p.stride;
+            out.extend_from_slice(&p.data[start..start + pw * bytes]);
         }
     }
     out
 }
 
 #[test]
-#[ignore = "all VP9 profile-0 vectors against ffmpeg framemd5"]
+#[ignore = "all VP9 vectors against the ffmpeg framemd5 oracle"]
 fn framemd5() {
     let (mut equal, mut different, mut outside, mut errors) = (0, 0, 0, 0);
     for path in vectors() {
         let want = oracle(&path);
         let decoded: Result<Result<Vec<String>, String>, _> =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut demux = BridgeDemuxer::open(&path).map_err(|e| e.to_string())?;
-            let info = demux
-                .streams()
-                .iter()
-                .find(|s| s.kind == StreamKind::Video)
-                .ok_or_else(|| "no video stream".to_string())?
-                .clone();
-            let mut dec = Decoder::new();
-            let mut got = Vec::new();
-            while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
-                if pkt.stream != info.index {
-                    continue;
+                let mut demux = BridgeDemuxer::open(&path).map_err(|e| e.to_string())?;
+                let info = demux
+                    .streams()
+                    .iter()
+                    .find(|s| s.kind == StreamKind::Video)
+                    .ok_or_else(|| "no video stream".to_string())?
+                    .clone();
+                let mut dec = Decoder::new();
+                let mut got = Vec::new();
+                while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
+                    if pkt.stream != info.index {
+                        continue;
+                    }
+                    dec.send(&pkt).map_err(|e| e.to_string())?;
+                    while let Some(f) = dec.receive().map_err(|e| e.to_string())? {
+                        got.push(md5(&pack(&f)));
+                    }
                 }
-                dec.send(&pkt).map_err(|e| e.to_string())?;
-                while let Some(f) = dec.receive().map_err(|e| e.to_string())? {
-                    got.push(md5(&pack(&f)));
-                }
-            }
-            Ok(got)
-        }));
+                Ok(got)
+            }));
         let got = match decoded {
             Ok(Ok(got)) => got,
             Ok(Err(e)) => {
@@ -213,9 +234,12 @@ fn framemd5() {
     // A sweep that never fails proves nothing: a missing vector or a read
     // error must be a hard failure, and every supported vector must match.
     assert_eq!(errors, 0, "{errors} vectors failed to decode");
-    assert_eq!(different, 0, "{different} supported vectors differ from ffmpeg");
+    assert_eq!(
+        different, 0,
+        "{different} supported vectors differ from ffmpeg"
+    );
     assert!(
-        equal >= 566,
-        "only {equal} equal vectors, expected at least 566"
+        equal >= 578,
+        "only {equal} equal vectors, expected at least 578"
     );
 }

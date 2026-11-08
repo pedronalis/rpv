@@ -72,12 +72,17 @@ impl Decoder {
 
     fn decode_picture(&mut self, pic: &Picture) -> Result<()> {
         let h = &pic.header;
-        if h.data.profile != 0 || h.color.BitDepth != 8 {
+        let depth = h.color.BitDepth;
+        // Profile 1/3 may still signal RGB (color_space 7); the YUV planes
+        // and the pixel format contract do not cover it.
+        if !matches!(depth, 8 | 10 | 12) || h.color.color_space == 7 {
             return Err(Error::Unsupported(format!(
-                "VP9 profile {} {} bit",
-                h.data.profile, h.color.BitDepth
+                "VP9 profile {} {} bit colour space {}",
+                h.data.profile, depth, h.color.color_space
             )));
         }
+        let (ss_x, ss_y) = (h.color.subsampling_x, h.color.subsampling_y);
+
         let width = h.width as usize;
         let height = h.height as usize;
         if width == 0 || height == 0 {
@@ -179,10 +184,11 @@ impl Decoder {
             let ydc = (base + i32::from(h.data.delta_q_y_dc)).clamp(0, 255);
             let uvdc = (base + i32::from(h.data.delta_q_uv_dc)).clamp(0, 255);
             let uvac = (base + i32::from(h.data.delta_q_uv_ac)).clamp(0, 255);
-            cfg.qmul[i][0][0] = tables::DC_QLOOKUP[ydc as usize];
-            cfg.qmul[i][0][1] = tables::AC_QLOOKUP[base as usize];
-            cfg.qmul[i][1][0] = tables::DC_QLOOKUP[uvdc as usize];
-            cfg.qmul[i][1][1] = tables::AC_QLOOKUP[uvac as usize];
+            let (dcq, acq) = quant_tables(depth);
+            cfg.qmul[i][0][0] = dcq[ydc as usize];
+            cfg.qmul[i][0][1] = acq[base as usize];
+            cfg.qmul[i][1][0] = dcq[uvdc as usize];
+            cfg.qmul[i][1][1] = acq[uvac as usize];
             let sh = u32::from(cfg.lf_level >= 32);
             let lflvl = if cfg.seg_enabled && cfg.feat_enabled[i][1] {
                 let v = if cfg.seg_abs {
@@ -200,11 +206,9 @@ impl Decoder {
                 let v = (lflvl + i32::from(rd[0]) * (1 << sh)).clamp(0, 63) as u8;
                 cfg.lflvl[i][0] = [v, v];
                 for j in 1..4 {
-                    cfg.lflvl[i][j][0] = (lflvl
-                        + (i32::from(rd[j]) + i32::from(md[0])) * (1 << sh))
+                    cfg.lflvl[i][j][0] = (lflvl + (i32::from(rd[j]) + i32::from(md[0])) * (1 << sh))
                         .clamp(0, 63) as u8;
-                    cfg.lflvl[i][j][1] = (lflvl
-                        + (i32::from(rd[j]) + i32::from(md[1])) * (1 << sh))
+                    cfg.lflvl[i][j][1] = (lflvl + (i32::from(rd[j]) + i32::from(md[1])) * (1 << sh))
                         .clamp(0, 63) as u8;
                 }
             } else {
@@ -228,7 +232,7 @@ impl Decoder {
         if refreshctx && parallel {
             self.ctx[ctx_idx] = probs.clone();
         }
-        let mut frame = Frame::new(width, height);
+        let mut frame = Frame::new(width, height, depth, ss_x, ss_y);
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
         let mut counts = Counts::default();
@@ -322,6 +326,21 @@ impl Decoder {
             });
             self.out.push_back(frame.to_video(pts, color));
         }
+    }
+}
+
+/// Quantizer lookup for the coded bit depth (specification section 8.6.1).
+fn quant_tables(depth: u8) -> (&'static [i32; 256], &'static [i32; 256]) {
+    match depth {
+        10 => (
+            &crate::tables_q::DC_QLOOKUP_BD_10,
+            &crate::tables_q::AC_QLOOKUP_BD_10,
+        ),
+        12 => (
+            &crate::tables_q::DC_QLOOKUP_BD_12,
+            &crate::tables_q::AC_QLOOKUP_BD_12,
+        ),
+        _ => (&tables::DC_QLOOKUP, &tables::AC_QLOOKUP),
     }
 }
 
@@ -478,8 +497,7 @@ fn read_compressed_header(
                 probs.intra[i] = update_prob(dec, probs.intra[i]);
             }
         }
-        let allow_comp = cfg.signbias[0] != cfg.signbias[1]
-            || cfg.signbias[0] != cfg.signbias[2];
+        let allow_comp = cfg.signbias[0] != cfg.signbias[1] || cfg.signbias[0] != cfg.signbias[2];
         cfg.comp_mode = if allow_comp {
             let mut m = u8::from(dec.bit(128));
             if m != 0 {
@@ -556,8 +574,7 @@ fn read_compressed_header(
             for j in 0..2 {
                 for k in 0..3 {
                     if dec.bit(252) {
-                        probs.mv_comp[i].class0_fp[j][k] =
-                            ((dec.uint(7) << 1) | 1) as u8;
+                        probs.mv_comp[i].class0_fp[j][k] = ((dec.uint(7) << 1) | 1) as u8;
                     }
                 }
             }
@@ -636,19 +653,43 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
         return;
     }
     for i in 0..3 {
-        adapt_prob(&mut ctx.skip[i], counts.skip[i][0], counts.skip[i][1], 20, 128);
+        adapt_prob(
+            &mut ctx.skip[i],
+            counts.skip[i][0],
+            counts.skip[i][1],
+            20,
+            128,
+        );
     }
     for i in 0..4 {
-        adapt_prob(&mut ctx.intra[i], counts.intra[i][0], counts.intra[i][1], 20, 128);
+        adapt_prob(
+            &mut ctx.intra[i],
+            counts.intra[i][0],
+            counts.intra[i][1],
+            20,
+            128,
+        );
     }
     if cfg.comp_mode == 2 {
         for i in 0..5 {
-            adapt_prob(&mut ctx.comp[i], counts.comp[i][0], counts.comp[i][1], 20, 128);
+            adapt_prob(
+                &mut ctx.comp[i],
+                counts.comp[i][0],
+                counts.comp[i][1],
+                20,
+                128,
+            );
         }
     }
     if cfg.comp_mode != 0 {
         for i in 0..5 {
-            adapt_prob(&mut ctx.comp_ref[i], counts.comp_ref[i][0], counts.comp_ref[i][1], 20, 128);
+            adapt_prob(
+                &mut ctx.comp_ref[i],
+                counts.comp_ref[i][0],
+                counts.comp_ref[i][1],
+                20,
+                128,
+            );
         }
     }
     if cfg.comp_mode != 1 {
@@ -672,14 +713,26 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
     for i in 0..4 {
         for j in 0..4 {
             let c = counts.partition[i][j];
-            adapt_prob(&mut ctx.partition[i][j][0], c[0], c[1] + c[2] + c[3], 20, 128);
+            adapt_prob(
+                &mut ctx.partition[i][j][0],
+                c[0],
+                c[1] + c[2] + c[3],
+                20,
+                128,
+            );
             adapt_prob(&mut ctx.partition[i][j][1], c[1], c[2] + c[3], 20, 128);
             adapt_prob(&mut ctx.partition[i][j][2], c[2], c[3], 20, 128);
         }
     }
     if cfg.tx_mode == 4 {
         for i in 0..2 {
-            adapt_prob(&mut ctx.tx8p[i], counts.tx8p[i][0], counts.tx8p[i][1], 20, 128);
+            adapt_prob(
+                &mut ctx.tx8p[i],
+                counts.tx8p[i][0],
+                counts.tx8p[i][1],
+                20,
+                128,
+            );
             adapt_prob(
                 &mut ctx.tx16p[i][0],
                 counts.tx16p[i][0],
@@ -751,7 +804,13 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
             20,
             128,
         );
-        adapt_prob(&mut ctx.mv_comp[i].classes[3], c.classes[2], c.classes[3], 20, 128);
+        adapt_prob(
+            &mut ctx.mv_comp[i].classes[3],
+            c.classes[2],
+            c.classes[3],
+            20,
+            128,
+        );
         rest -= c.classes[4] + c.classes[5];
         adapt_prob(
             &mut ctx.mv_comp[i].classes[4],
@@ -760,7 +819,13 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
             20,
             128,
         );
-        adapt_prob(&mut ctx.mv_comp[i].classes[5], c.classes[4], c.classes[5], 20, 128);
+        adapt_prob(
+            &mut ctx.mv_comp[i].classes[5],
+            c.classes[4],
+            c.classes[5],
+            20,
+            128,
+        );
         rest -= c.classes[6];
         adapt_prob(&mut ctx.mv_comp[i].classes[6], c.classes[6], rest, 20, 128);
         adapt_prob(
@@ -770,9 +835,27 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
             20,
             128,
         );
-        adapt_prob(&mut ctx.mv_comp[i].classes[8], c.classes[7], c.classes[8], 20, 128);
-        adapt_prob(&mut ctx.mv_comp[i].classes[9], c.classes[9], c.classes[10], 20, 128);
-        adapt_prob(&mut ctx.mv_comp[i].class0, c.class0[0], c.class0[1], 20, 128);
+        adapt_prob(
+            &mut ctx.mv_comp[i].classes[8],
+            c.classes[7],
+            c.classes[8],
+            20,
+            128,
+        );
+        adapt_prob(
+            &mut ctx.mv_comp[i].classes[9],
+            c.classes[9],
+            c.classes[10],
+            20,
+            128,
+        );
+        adapt_prob(
+            &mut ctx.mv_comp[i].class0,
+            c.class0[0],
+            c.class0[1],
+            20,
+            128,
+        );
         for j in 0..10 {
             adapt_prob(
                 &mut ctx.mv_comp[i].bits[j],
@@ -801,11 +884,23 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
             adapt_prob(&mut ctx.mv_comp[i].class0_fp[j][2], cc[2], cc[3], 20, 128);
         }
         let cc = c.fp;
-        adapt_prob(&mut ctx.mv_comp[i].fp[0], cc[0], cc[1] + cc[2] + cc[3], 20, 128);
+        adapt_prob(
+            &mut ctx.mv_comp[i].fp[0],
+            cc[0],
+            cc[1] + cc[2] + cc[3],
+            20,
+            128,
+        );
         adapt_prob(&mut ctx.mv_comp[i].fp[1], cc[1], cc[2] + cc[3], 20, 128);
         adapt_prob(&mut ctx.mv_comp[i].fp[2], cc[2], cc[3], 20, 128);
         if cfg.allow_hp {
-            adapt_prob(&mut ctx.mv_comp[i].class0_hp, c.class0_hp[0], c.class0_hp[1], 20, 128);
+            adapt_prob(
+                &mut ctx.mv_comp[i].class0_hp,
+                c.class0_hp[0],
+                c.class0_hp[1],
+                20,
+                128,
+            );
             adapt_prob(&mut ctx.mv_comp[i].hp, c.hp[0], c.hp[1], 20, 128);
         }
     }

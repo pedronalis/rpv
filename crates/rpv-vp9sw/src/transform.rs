@@ -4,8 +4,8 @@
 
 const COS64: [i32; 33] = [
     16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623,
-    13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756,
-    3981, 3196, 2404, 1606, 804, 0,
+    13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756, 3981,
+    3196, 2404, 1606, 804, 0,
 ];
 
 const SINPI_1_9: i64 = 5283;
@@ -285,7 +285,14 @@ fn adst16(t: &mut [i32]) {
     }
     for i in 0..2 {
         for j in 0..2 {
-            sb(t, &mut s, 4 + 8 * i + 3 * j, 5 + 8 * i + j, 24 - 16 * j as i32, true);
+            sb(
+                t,
+                &mut s,
+                4 + 8 * i + 3 * j,
+                5 + 8 * i + j,
+                24 - 16 * j as i32,
+                true,
+            );
         }
     }
     for i in 0..2 {
@@ -385,12 +392,13 @@ pub(crate) fn inverse(coef: &mut [i32], n: u32, tx_type: u8, lossless: bool) {
 
 /// Adds a transformed block to `dst`.
 pub(crate) fn add_block(
-    dst: &mut [u8],
+    dst: &mut [u16],
     stride: usize,
     coef: &mut [i32],
     n: u32,
     tx_type: u8,
     lossless: bool,
+    max: i32,
 ) {
     let n0 = 1usize << n;
     // Coefficient scan positions use the specification's column-major
@@ -412,7 +420,7 @@ pub(crate) fn add_block(
             if p >= dst.len() {
                 continue;
             }
-            dst[p] = (i32::from(dst[p]) + coef[row * n0 + col]).clamp(0, 255) as u8;
+            dst[p] = (i32::from(dst[p]) + coef[row * n0 + col]).clamp(0, max) as u16;
         }
     }
 }
