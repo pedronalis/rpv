@@ -172,7 +172,7 @@ fn fuzz_for(seconds: u64) {
                 let _ = decoder.send(&packet);
                 while decoder.receive().expect("receive must not fail").is_some() {}
                 iterations += 1;
-                if iterations % 2000 == 0 {
+                if iterations.is_multiple_of(2000) {
                     println!("... {iterations} mutated packets");
                 }
             }
