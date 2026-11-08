@@ -83,11 +83,17 @@ fn decode_elementary(path: &Path) -> Vec<VideoFrame> {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("path");
-    let limit = std::env::args()
-        .nth(2)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(usize::MAX);
+    let mut args = std::env::args().skip(1);
+    let path = args.next().expect("path");
+    let mut limit = usize::MAX;
+    let mut raw = false;
+    for arg in args {
+        if arg == "--raw" {
+            raw = true;
+        } else if let Ok(value) = arg.parse() {
+            limit = value;
+        }
+    }
     let path = Path::new(&path);
     let frames = if path
         .extension()
@@ -97,7 +103,7 @@ fn main() {
     } else {
         decode_elementary(path)
     };
-    if std::env::args().nth(2).as_deref() == Some("--raw") {
+    if raw {
         let mut out = Vec::new();
         for frame in &frames {
             out.extend_from_slice(&frame_bytes(frame));

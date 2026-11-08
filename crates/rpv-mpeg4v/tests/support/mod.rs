@@ -13,7 +13,8 @@ pub fn decode(path: &Path) -> (Vec<VideoFrame>, Option<String>) {
     {
         return decode_avi(path);
     }
-    let data = std::fs::read(path).expect("read elementary stream");
+    let data = std::fs::read(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let mut decoder = Decoder::new();
     let packet = Packet {
         stream: 0,
@@ -86,19 +87,18 @@ pub fn md5(data: &[u8]) -> String {
         .to_string()
 }
 
-pub fn oracle_hashes(path: &Path) -> Vec<String> {
+pub fn oracle_hashes(path: &Path, bitexact: bool) -> Result<Vec<String>, String> {
     // FATE pins the plain integer IDCT and compares native frame sizes: the
     // Xvid IDCT and the CLI's automatic scaler are not part of the decoder.
-    let out = Command::new("/usr/bin/ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-idct",
-            "simple",
-            "-i",
-        ])
+    let mut command = Command::new("/usr/bin/ffmpeg");
+    command.args(["-v", "error", "-threads", "1"]);
+    if bitexact {
+        // FATE pins bit-exact output. Without this flag FFmpeg deliberately
+        // picks faster, inexact half-pel kernels that differ by one LSB.
+        command.args(["-flags", "+bitexact"]);
+    }
+    let out = command
+        .args(["-idct", "simple", "-i"])
         .arg(path)
         .args([
             "-noautoscale",
@@ -111,11 +111,18 @@ pub fn oracle_hashes(path: &Path) -> Vec<String> {
             "-",
         ])
         .output()
-        .expect("ffmpeg");
-    String::from_utf8_lossy(&out.stdout)
+        .map_err(|error| format!("run ffmpeg on {}: {error}", path.display()))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return Err(format!(
+            "ffmpeg failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.split(',').next_back())
         .map(|hash| hash.trim().to_string())
-        .collect()
+        .collect())
 }

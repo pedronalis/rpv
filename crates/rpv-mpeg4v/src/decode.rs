@@ -1155,19 +1155,13 @@ impl<'a> Picture<'a> {
                 }
             }
         } else {
+            // The 16x16 path does not clip the source position to the picture:
+            // FFmpeg hands the raw position to the edge emulator, which clamps it.
             let mx = i32::from(mvs[0][0]);
             let my = i32::from(mvs[0][1]);
-            let mut src_x = (mb_x * 16) as i32 + (mx >> 1);
-            let mut src_y = (mb_y * 16) as i32 + (my >> 1);
-            let mut dxy = 0usize;
-            src_x = src_x.clamp(-16, width);
-            if src_x != width {
-                dxy |= (mx & 1) as usize;
-            }
-            src_y = src_y.clamp(-16, height);
-            if src_y != height {
-                dxy |= ((my & 1) as usize) << 1;
-            }
+            let src_x = (mb_x * 16) as i32 + (mx >> 1);
+            let src_y = (mb_y * 16) as i32 + (my >> 1);
+            let dxy = (((my & 1) as usize) << 1) | (mx & 1) as usize;
             let off = mb_y * 16 * ystride + mb_x * 16;
             hpel_block(
                 &mut self.frame.y[off..],

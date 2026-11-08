@@ -216,6 +216,7 @@ pub struct Decoder {
     buffer_pts: Option<i64>,
     flushed: bool,
     draining: bool,
+    decoded_pictures: usize,
 }
 
 impl Default for Decoder {
@@ -236,6 +237,7 @@ impl Decoder {
             buffer_pts: None,
             flushed: false,
             draining: false,
+            decoded_pictures: 0,
         }
     }
 
@@ -289,6 +291,7 @@ impl Decoder {
         if header.pict_type == 3 && (forward.is_none() || backward.is_none()) {
             return Ok(());
         }
+        self.decoded_pictures += 1;
         let mut picture = Picture::new(&seq, header.time, pts);
         picture.decode(&header, &mut br, forward, backward)?;
         let frame = Arc::new(picture.finish());
