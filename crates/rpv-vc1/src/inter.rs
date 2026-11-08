@@ -475,7 +475,7 @@ fn mc_chroma(
     let b = hmode * (8 - vmode);
     let c = (8 - hmode) * vmode;
     let d = hmode * vmode;
-    let bias = if rnd { 32 } else { 32 - 4 };
+    let bias = if rnd { 32 - 4 } else { 32 };
     for row in 0..8 {
         for col in 0..8 {
             let s = &src[(sy + row) * src_stride + sx + col..];
@@ -630,20 +630,43 @@ pub fn decode_p_frame(
 
             intra_state.set_qscale(mbx, mby, if skipped { 0 } else { mquant as i16 });
             if skipped {
-                for n in 0..4 {
+                // A skipped macroblock still uses the MV mode selected by the
+                // per-macroblock 4MV bit: 1MV duplicates one predictor, 4MV
+                // predicts each luma block separately.
+                if fourmv {
+                    for n in 0..4 {
+                        pred_mv(
+                            &mut br,
+                            &mut mv_grid,
+                            mbx,
+                            mby,
+                            n,
+                            0,
+                            0,
+                            false,
+                            header.k_x,
+                            header.k_y,
+                        )?;
+                    }
+                } else {
                     pred_mv(
                         &mut br,
                         &mut mv_grid,
                         mbx,
                         mby,
-                        n,
                         0,
                         0,
-                        false,
+                        0,
+                        true,
                         header.k_x,
                         header.k_y,
                     )?;
                 }
+                for n in 0..4 {
+                    let index = mv_grid.index(n, mbx, mby);
+                    mv_grid.intra[index] = 0;
+                }
+                mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
                 for n in 0..4 {
                     let index = mv_grid.index(n, mbx, mby);
                     let mv = mv_grid.mv[index];
@@ -858,8 +881,8 @@ pub fn decode_p_frame(
                         )?;
                     }
                 }
+                mv_grid.chroma_intra[mby * geom.width + mbx] = u8::from(is_intra[4]);
                 if intra_count > 0 {
-                    mv_grid.chroma_intra[mby * geom.width + mbx] = u8::from(is_intra[4]);
                     intra_records.push((mbx, mby, is_intra));
                 }
                 continue;
@@ -924,10 +947,11 @@ pub fn decode_p_frame(
                 0
             };
             let index = mv_grid.index(0, mbx, mby);
-            for n in 1..4 {
+            for n in 0..4 {
                 let intra_index = mv_grid.index(n, mbx, mby);
                 mv_grid.intra[intra_index] = 0;
             }
+            mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
             let mv = mv_grid.mv[index];
             for n in 0..4usize {
                 mc_luma(

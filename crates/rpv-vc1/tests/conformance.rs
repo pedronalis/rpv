@@ -104,8 +104,11 @@ fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
 #[ignore = "external FATE VC-1 corpus against the FFmpeg framemd5 oracle"]
 fn conformance_framemd5() {
     let root = vectors();
-    // Progressive Advanced-profile vectors. The other FATE vectors are listed
-    // as out of scope in the task report (interlaced field pairs, Simple/Main).
+    // Progressive Advanced-profile vector with one slice per picture. The
+    // other FATE vectors are out of scope in the task report: SA00040 needs
+    // the 8x4/4x8/4x4 transforms, SA10091 and SA20021 use resync-marker
+    // slices (0x0B) inside a picture, SA10143/ilaced_twomv are interlaced,
+    // and SMM0005/SMM0015 are Simple/Main profile.
     let corpus = ["SA00050.vc1"];
     let mut files = 0;
     let mut frames = 0;
