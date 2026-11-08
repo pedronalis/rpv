@@ -113,9 +113,10 @@ pub(crate) struct State<'a> {
     pub(crate) entry: &'a EntryPoint,
     pub(crate) grids: Grids,
     pub(crate) coded_block: Vec<u8>,
-    /// `esc3_level_length` / `esc3_run_length` persist for the picture.
-    esc3_level_length: u32,
-    esc3_run_length: u32,
+    /// `esc3_level_length` / `esc3_run_length` persist for the picture and
+    /// are shared with the inter blocks of a P picture.
+    pub(crate) esc3_level_length: u32,
+    pub(crate) esc3_run_length: u32,
     y_dc_scale: i32,
     ac_pred_bit: bool,
     /// For intra blocks inside a P picture the reference restricts DC/AC

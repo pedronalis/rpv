@@ -101,99 +101,91 @@ fn popcount4(value: usize) -> usize {
     (value & 1) + ((value >> 1) & 1) + ((value >> 2) & 1) + ((value >> 3) & 1)
 }
 
-struct AcDecoder {
-    esc3_level_length: u32,
-    esc3_run_length: u32,
-}
-
-impl AcDecoder {
-    fn new() -> Self {
-        Self {
-            esc3_level_length: 0,
-            esc3_run_length: 0,
-        }
+/// Decode one AC coefficient.
+///
+/// `esc3_level_length` / `esc3_run_length` are shared by every block of a
+/// picture, intra or inter (SMPTE 421M 7.1.1.6); they are only defined by the
+/// first full escape of the picture.
+pub(crate) fn decode_ac_coeff(
+    br: &mut BitReader,
+    header: &AdvancedFrameHeader,
+    codingset: usize,
+    esc3_level_length: &mut u32,
+    esc3_run_length: &mut u32,
+) -> Result<(bool, usize, i16)> {
+    let size = acdata::AC_SIZES[codingset];
+    let mut index = vlc::decode(br, &acdata::AC_TABLES[codingset])?;
+    if index >= size {
+        return Err(invalid("invalid AC VLC symbol"));
     }
-
-    fn decode(
-        &mut self,
-        br: &mut BitReader,
-        header: &AdvancedFrameHeader,
-        codingset: usize,
-    ) -> Result<(bool, usize, i16)> {
-        let size = acdata::AC_SIZES[codingset];
-        let mut index = vlc::decode(br, &acdata::AC_TABLES[codingset])?;
-        if index >= size {
-            return Err(invalid("invalid AC VLC symbol"));
+    let mut run;
+    let mut level;
+    let last;
+    if index != size - 1 {
+        let (r, l) = acdata::INDEX_DECODE[codingset][index];
+        run = r as usize;
+        level = l as i32;
+        last = index >= acdata::LAST_DECODE[codingset];
+        if br.read_bool()? {
+            level = -level;
         }
-        let mut run;
-        let mut level;
-        let last;
-        if index != size - 1 {
+    } else {
+        let escape = if br.read_bool()? {
+            0
+        } else if br.read_bool()? {
+            1
+        } else {
+            2
+        };
+        if escape != 2 {
+            index = vlc::decode(br, &acdata::AC_TABLES[codingset])?;
+            if index >= size - 1 {
+                return Err(invalid("invalid AC escape symbol"));
+            }
             let (r, l) = acdata::INDEX_DECODE[codingset][index];
             run = r as usize;
             level = l as i32;
             last = index >= acdata::LAST_DECODE[codingset];
+            if escape == 0 {
+                if last {
+                    level += acdata::LAST_DELTA_LEVEL[codingset][run] as i32;
+                } else {
+                    level += acdata::DELTA_LEVEL[codingset][run] as i32;
+                }
+            } else if last {
+                run += acdata::LAST_DELTA_RUN[codingset][level as usize] as usize + 1;
+            } else {
+                run += acdata::DELTA_RUN[codingset][level as usize] as usize + 1;
+            }
             if br.read_bool()? {
                 level = -level;
             }
         } else {
-            let escape = if br.read_bool()? {
-                0
-            } else if br.read_bool()? {
-                1
-            } else {
-                2
-            };
-            if escape != 2 {
-                index = vlc::decode(br, &acdata::AC_TABLES[codingset])?;
-                if index >= size - 1 {
-                    return Err(invalid("invalid AC escape symbol"));
-                }
-                let (r, l) = acdata::INDEX_DECODE[codingset][index];
-                run = r as usize;
-                level = l as i32;
-                last = index >= acdata::LAST_DECODE[codingset];
-                if escape == 0 {
-                    if last {
-                        level += acdata::LAST_DELTA_LEVEL[codingset][run] as i32;
-                    } else {
-                        level += acdata::DELTA_LEVEL[codingset][run] as i32;
+            last = br.read_bool()?;
+            if *esc3_level_length == 0 {
+                if header.pq < 8 || header.dquantfrm {
+                    *esc3_level_length = br.read(3)?;
+                    if *esc3_level_length == 0 {
+                        *esc3_level_length = br.read(2)? + 8;
                     }
-                } else if last {
-                    run += acdata::LAST_DELTA_RUN[codingset][level as usize] as usize + 1;
                 } else {
-                    run += acdata::DELTA_RUN[codingset][level as usize] as usize + 1;
-                }
-                if br.read_bool()? {
-                    level = -level;
-                }
-            } else {
-                last = br.read_bool()?;
-                if self.esc3_level_length == 0 {
-                    if header.pq < 8 || header.dquantfrm {
-                        self.esc3_level_length = br.read(3)?;
-                        if self.esc3_level_length == 0 {
-                            self.esc3_level_length = br.read(2)? + 8;
-                        }
-                    } else {
-                        let mut n = 0;
-                        while n < 6 && br.read_bool()? {
-                            n += 1;
-                        }
-                        self.esc3_level_length = n + 2;
+                    let mut n = 0;
+                    while n < 6 && br.read_bool()? {
+                        n += 1;
                     }
-                    self.esc3_run_length = 3 + br.read(2)?;
+                    *esc3_level_length = n + 2;
                 }
-                run = br.read(self.esc3_run_length)? as usize;
-                let sign = br.read_bool()?;
-                level = br.read(self.esc3_level_length)? as i32;
-                if sign {
-                    level = -level;
-                }
+                *esc3_run_length = 3 + br.read(2)?;
+            }
+            run = br.read(*esc3_run_length)? as usize;
+            let sign = br.read_bool()?;
+            level = br.read(*esc3_level_length)? as i32;
+            if sign {
+                level = -level;
             }
         }
-        Ok((last, run, level as i16))
     }
+    Ok((last, run, level as i16))
 }
 
 /// Predict and store one motion vector (`n` is the 8x8 block index).
@@ -391,10 +383,12 @@ fn add_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usiz
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_inter_block(
     br: &mut BitReader,
     header: &AdvancedFrameHeader,
-    ac: &mut AcDecoder,
+    esc3_level_length: &mut u32,
+    esc3_run_length: &mut u32,
     mquant: i32,
     codingset: usize,
     dst: &mut [u8],
@@ -413,7 +407,8 @@ fn decode_inter_block(
     let mut last = false;
     let mut i = 0usize;
     while !last {
-        let (l, skip, value) = ac.decode(br, header, codingset)?;
+        let (l, skip, value) =
+            decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
         last = l;
         i += skip;
         if i > 63 {
@@ -613,7 +608,6 @@ pub fn decode_p_frame(
         v: vec![0u8; uv_width * uv_height],
     };
     let mut mv_grid = MvGrid::new(geom.width, geom.height);
-    let mut ac = AcDecoder::new();
     let codingset = intra::ac_codingset(true, header.c_ac_table_index, header.pqindex);
     let luma_intra_codingset = intra::ac_codingset(false, header.c_ac_table_index, header.pqindex);
     let mquant = header.pq as i32;
@@ -827,7 +821,8 @@ pub fn decode_p_frame(
                         decode_inter_block(
                             &mut br,
                             header,
-                            &mut ac,
+                            &mut intra_state.esc3_level_length,
+                            &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
                             &mut output.y,
@@ -839,7 +834,8 @@ pub fn decode_p_frame(
                         decode_inter_block(
                             &mut br,
                             header,
-                            &mut ac,
+                            &mut intra_state.esc3_level_length,
+                            &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
                             &mut output.u,
@@ -851,7 +847,8 @@ pub fn decode_p_frame(
                         decode_inter_block(
                             &mut br,
                             header,
-                            &mut ac,
+                            &mut intra_state.esc3_level_length,
+                            &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
                             &mut output.v,
@@ -978,7 +975,8 @@ pub fn decode_p_frame(
                     decode_inter_block(
                         &mut br,
                         header,
-                        &mut ac,
+                        &mut intra_state.esc3_level_length,
+                        &mut intra_state.esc3_run_length,
                         mquant,
                         codingset,
                         &mut output.y,
@@ -990,7 +988,8 @@ pub fn decode_p_frame(
                     decode_inter_block(
                         &mut br,
                         header,
-                        &mut ac,
+                        &mut intra_state.esc3_level_length,
+                        &mut intra_state.esc3_run_length,
                         mquant,
                         codingset,
                         &mut output.u,
@@ -1002,7 +1001,8 @@ pub fn decode_p_frame(
                     decode_inter_block(
                         &mut br,
                         header,
-                        &mut ac,
+                        &mut intra_state.esc3_level_length,
+                        &mut intra_state.esc3_run_length,
                         mquant,
                         codingset,
                         &mut output.v,
