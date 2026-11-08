@@ -186,10 +186,12 @@ impl<'a> State<'a> {
             b = 0;
             c = 0;
         }
-        if (a - b).abs() <= (b - c).abs() {
+        if c_avail && (!a_avail || (a - b).abs() <= (b - c).abs()) {
             (c, true)
-        } else {
+        } else if a_avail {
             (a, false)
+        } else {
+            (0, true)
         }
     }
 
@@ -292,7 +294,14 @@ impl<'a> State<'a> {
         });
         let q2 = match pred_index {
             Some(pi) => {
-                let same_mb = if dir_left { bx & 1 == 1 } else { by & 1 == 1 };
+                // Only luma blocks that share the current macroblock reuse its
+                // quantizer; chroma always takes the neighbour's (7.1.3.4).
+                let same_mb = match plane {
+                    Plane::Luma => {
+                        if dir_left { bx & 1 == 1 } else { by & 1 == 1 }
+                    }
+                    _ => false,
+                };
                 if same_mb || n == 3 {
                     q1
                 } else if dir_left {
@@ -929,8 +938,8 @@ fn loop_filter_block(
     pad: usize,
     mode: u8,
 ) {
-    let luma = (pad + mby * 16 * luma_stride + pad + mbx * 16) as isize;
-    let chroma = (pad + mby * 8 * chroma_stride + pad + mbx * 8) as isize;
+    let luma = ((pad + mby * 16) * luma_stride + pad + mbx * 16) as isize;
+    let chroma = ((pad + mby * 8) * chroma_stride + pad + mbx * 8) as isize;
     let (start, end) = match mode {
         1 => (0, 4),
         2 => (4, 6),

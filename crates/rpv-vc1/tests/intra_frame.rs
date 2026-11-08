@@ -21,10 +21,20 @@ fn first_intra_frame_matches_ffmpeg() {
     ours.extend_from_slice(&planes.v);
     let mut diff = 0usize;
     let mut max = 0i32;
+    let ylen = planes.y.len();
+    let ulen = planes.u.len();
     for (i, (a, b)) in ours.iter().zip(&reference).enumerate() {
         if a != b {
-            if diff < 5 {
-                eprintln!("diff at {i}: ours {a} ref {b}");
+            let (plane, off) = if i < ylen {
+                ("Y", i)
+            } else if i < ylen + ulen {
+                ("U", i - ylen)
+            } else {
+                ("V", i - ylen - ulen)
+            };
+            let stride = if plane == "Y" { planes.width } else { planes.width / 2 };
+            if diff < 40 {
+                eprintln!("diff {plane} row {} col {}: ours {a} ref {b}", off / stride, off % stride);
             }
             diff += 1;
             max = max.max((*a as i32 - *b as i32).abs());
