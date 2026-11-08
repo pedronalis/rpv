@@ -1,3 +1,11 @@
+## Estado ativo — 07/11, 22h29: Windows 27 integrado; 4K rejeitado e supervisor rearmado pelo Claude
+
+- Merge da tarefa 27 aprovado, fixado em `4d4e75e17247653e58901046548522041ea154f5`, sem conflitos. Fonte da ponte Linux movida byte a byte; DTS/MPEG-2/interior do worker/legendas preservados. Sem push ou instalação.
+- Check workspace/all-targets Windows GNU e Clippy nos dois alvos/fmt verdes. 144 testes CPU Linux verdes: 111 player (lib e testes selecionados, sem janela/Vulkan), texto29, ponte4; `/tmp/quiet-run-8lmc6m9f.log`. Trace sem dispositivo GPU. Incompatibilidade da 3.8 com compilação Windows reproduzida e corrigida com cfg no teste gráfico Wayland. Parsing de caminho de fonte e hash vazio também vermelho→verde; revisão final sem bloqueadores. Windows ainda exige ponte real e prova nativa; fase8 aberta.
+- **Prova fase2/tentativa4 REJECTED**, rodada inteira 20h43–22h26:1.025.565 apresentações,29 atualizações sem quadro novo,15 cadências,zero relatórios ausentes,desvio39,682ms;48 reancoragens. Fonte8ba2d5b preservada. `target/phase2-dpms-supervisor/run/attempt-0004/outcome.json` guarda os números; não relaxar gate nem reinterpretar explicado=true como aprovação.
+- Claude rearmou fase2 às22h28 com captura por segundo de processosGPU; fonte/frozen supervisor agora SHA `4022aa1faed5ce995c7b6d5c7d015535ba492afa82fbdaa95d3a45df8c89d593`. Mudança autorizada em `scripts/phase2-dpms-supervisor.py` ainda separada para commit próprio. Fase2 WAITING,sem filho,isolado com savagewind segundo orquestrador. Waiter3.8 continua WAITING/zero aprovações; seu pin do supervisor precisa acompanhar esse novo hash antes de outra prova.
+- **Próximo imediato autorizado:** conferir/commitar a mudança do supervisor e ajustar a guarda própria; analisar o residual15,726802ms em seq678194 no CSV da tentativa4, confrontando apresentação anterior e reancoragens, sem alterar o candidato. Depois retomar WebVTT/3.8. HEVC60/601 eVP9 51 continuam bloqueados.
+
 ## Estado ativo — 07/11, 22h23: MPEG-1/2 integrado; Windows 27 a seguir
 
 - Merge local fixado em `22345d854c8aeb0061b480d24e4b6e76d3e280f7`, tarefas 26+261 aprovadas (inclui `bd15386`, cujo bloqueio histórico foi revogado). Conflitos dos testes DTS resolvidos preservando HEAD integral; fonte DTS e player sem delta. HEVC 60/601 e VP9 51 continuam bloqueados. Sem push/instalação/ligação no player.

@@ -72,7 +72,7 @@ mod tests {
 use rpv_core::{Error, Result};
 use std::{
     cmp::Ordering,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -224,7 +224,7 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
         file.sync_all()?;
         fs::rename(&temp, store)?;
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -235,8 +235,13 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
 pub fn state_path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
-        .unwrap_or_default();
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|profile| PathBuf::from(profile).join(r"AppData\Local"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)

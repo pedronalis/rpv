@@ -274,17 +274,14 @@ impl Catalog {
     }
 
     fn add_system_fonts(&mut self) {
-        let mut roots = vec![];
         #[cfg(windows)]
-        if let Some(windir) = std::env::var_os("WINDIR") {
-            roots.push(PathBuf::from(windir).join("Fonts"));
-        }
+        let roots = windows_font_dirs();
         #[cfg(not(windows))]
-        {
-            roots.extend([
+        let roots = {
+            let mut roots = vec![
                 PathBuf::from("/usr/share/fonts"),
                 PathBuf::from("/usr/local/share/fonts"),
-            ]);
+            ];
             if let Some(home) = std::env::var_os("HOME") {
                 roots.push(PathBuf::from(&home).join(".local/share/fonts"));
                 roots.push(PathBuf::from(home).join(".fonts"));
@@ -292,10 +289,20 @@ impl Catalog {
             if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
                 roots.push(PathBuf::from(data).join("fonts"));
             }
-        }
+            roots
+        };
         let mut files = BTreeSet::new();
-        for root in roots {
-            discover(&root, &mut files);
+        for root in &roots {
+            discover(root, &mut files);
+        }
+        // Fonts installed outside the Fonts directory (per-user or custom locations) are only
+        // listed in the registry. `reg.exe` is used instead of a Win32 binding to keep the
+        // workspace free of a new crate and of unsafe code.
+        #[cfg(windows)]
+        if let Some(fonts) = roots.first() {
+            for path in windows_registry_fonts(fonts) {
+                files.insert(path);
+            }
         }
         for path in files {
             if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
@@ -667,6 +674,115 @@ fn postscript_outlines(font: &FontRef) -> bool {
     font.table_data(Tag::new(b"CFF ")).is_some() || font.table_data(Tag::new(b"CFF2")).is_some()
 }
 
+fn is_font_file(path: &FilePath) -> bool {
+    path.extension().is_some_and(|e| {
+        ["ttf", "otf", "ttc", "otc"].contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+    })
+}
+
+/// Standard Windows font roots: the machine Fonts directory and the per-user one.
+#[cfg(windows)]
+fn windows_font_dirs() -> Vec<PathBuf> {
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut roots = vec![windir.join("Fonts")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+    } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(profile).join(r"AppData\Local\Microsoft\Windows\Fonts"));
+    }
+    roots
+}
+
+#[cfg(any(windows, test))]
+fn windows_registry_value(line: &str) -> Option<&str> {
+    let (_, typed_value) = line.trim().split_once("    REG_")?;
+    let (kind, value) = typed_value.split_once("    ")?;
+    if !matches!(kind, "SZ" | "EXPAND_SZ") {
+        return None;
+    }
+    let value = value.trim().trim_matches('"');
+    (!value.is_empty()).then_some(value)
+}
+
+#[cfg(test)]
+mod windows_registry_tests {
+    #[test]
+    fn font_path_preserves_four_consecutive_spaces() {
+        assert_eq!(
+            super::windows_registry_value(r"Font    REG_SZ    C:\Fonts\My    Font.ttf"),
+            Some(r"C:\Fonts\My    Font.ttf")
+        );
+    }
+}
+
+/// Reads the machine and per-user font registry keys through `reg.exe`.
+///
+/// Values are `(display name, type, path)`; a bare file name is relative to the machine Fonts
+/// directory and `REG_EXPAND_SZ` values may contain `%VARIABLE%` placeholders. A missing
+/// `reg.exe`, key or value only means fewer fonts, never a failure to start.
+#[cfg(windows)]
+fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut found = vec![];
+    for key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts",
+    ] {
+        let Ok(output) = std::process::Command::new("reg")
+            .args(["query", key])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(value) = windows_registry_value(line) else {
+                continue;
+            };
+            let path = expand_windows_env(value);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                fonts.join(path)
+            };
+            if is_font_file(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(windows)]
+fn expand_windows_env(value: &str) -> PathBuf {
+    let mut out = String::new();
+    let mut rest = value;
+    loop {
+        let Some(start) = rest.find('%') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let Some(offset) = rest[start + 1..].find('%') else {
+            out.push_str(&rest[start..]);
+            break;
+        };
+        let end = start + 1 + offset;
+        match std::env::var(&rest[start + 1..end]) {
+            Ok(expanded) => out.push_str(&expanded),
+            Err(_) => out.push_str(&rest[start..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    PathBuf::from(out)
+}
+
 fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
@@ -678,10 +794,7 @@ fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>) {
         };
         if kind.is_dir() {
             discover(&path, files);
-        } else if path.extension().is_some_and(|e| {
-            ["ttf", "otf", "ttc", "otc"]
-                .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
-        }) {
+        } else if is_font_file(&path) {
             files.insert(path);
         }
     }

@@ -105,8 +105,13 @@ impl Gpu {
             inst_exts.push(ext::debug_utils::NAME.as_ptr());
         }
         inst_exts.push(match display {
+            // Wayland/X11 code is only built where it can be the native display; Windows uses
+            // the Win32 surface below, so the Unix loaders disappear from that binary.
+            #[cfg(unix)]
             RawDisplayHandle::Wayland(_) => khr::wayland_surface::NAME.as_ptr(),
+            #[cfg(unix)]
             RawDisplayHandle::Xlib(_) => khr::xlib_surface::NAME.as_ptr(),
+            #[cfg(unix)]
             RawDisplayHandle::Xcb(_) => khr::xcb_surface::NAME.as_ptr(),
             RawDisplayHandle::Windows(_) => khr::win32_surface::NAME.as_ptr(),
             other => return Err(format!("sistema de janelas não suportado: {other:?}").into()),
@@ -1010,6 +1015,9 @@ unsafe fn create_surface(
 ) -> Res<vk::SurfaceKHR> {
     unsafe {
         Ok(match (display, window) {
+            // Wayland/X11 branches are compiled only on Unix; on Windows the Win32 arm below is
+            // the only native path and the Unix loaders are a documented no-op (absent).
+            #[cfg(unix)]
             (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => {
                 khr::wayland_surface::Instance::load(entry, instance).create_wayland_surface(
                     &vk::WaylandSurfaceCreateInfoKHR::default()
@@ -1018,6 +1026,7 @@ unsafe fn create_surface(
                     None,
                 )?
             }
+            #[cfg(unix)]
             (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
                 let dpy = d.display.ok_or("Xlib sem display")?.as_ptr();
                 khr::xlib_surface::Instance::load(entry, instance).create_xlib_surface(
@@ -1027,6 +1036,7 @@ unsafe fn create_surface(
                     None,
                 )?
             }
+            #[cfg(unix)]
             (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
                 let conn = d.connection.ok_or("XCB sem conexão")?.as_ptr();
                 khr::xcb_surface::Instance::load(entry, instance).create_xcb_surface(

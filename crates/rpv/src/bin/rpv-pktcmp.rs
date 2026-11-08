@@ -21,7 +21,15 @@ fn same_codec(a: &Codec, b: &Codec) -> bool {
 }
 
 fn ffprobe_bin() -> OsString {
-    std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "/usr/bin/ffprobe".into())
+    if let Some(path) = std::env::var_os("RPV_FFPROBE") {
+        return path;
+    }
+    // Windows has no /usr/bin; rely on ffprobe.exe from PATH (or RPV_FFPROBE).
+    if cfg!(windows) {
+        "ffprobe".into()
+    } else {
+        "/usr/bin/ffprobe".into()
+    }
 }
 
 /// Metadata FFmpeg derives by probing one stream.

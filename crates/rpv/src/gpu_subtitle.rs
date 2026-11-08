@@ -728,6 +728,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[ignore = "requires guarded isolated Hyprland and real Vulkan; run --ignored --nocapture"]
     fn gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video() {
         use winit::platform::wayland::EventLoopBuilderExtWayland;

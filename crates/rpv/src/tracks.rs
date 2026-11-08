@@ -106,7 +106,11 @@ impl Preferences {
         #[cfg(windows)]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .unwrap_or_default();
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
         #[cfg(not(windows))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)

@@ -279,3 +279,16 @@ quiet-run nice -n 19 taskset -c 0-3 \
 python3 -c 'import os,sys; os.setpriority(os.PRIO_PROCESS,0,19); os.execvp(sys.argv[1],sys.argv[1:])' \
 cargo test -j 4 --release -p rpv-mpeg2v --test framemd5 -- --ignored --nocapture
 ```
+
+
+## Preparação Windows — tarefa 27
+
+Merge fixado em `4d4e75e17247653e58901046548522041ea154f5`. `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` e Clippy-Dwarnings no mesmo alvo passaram. Inicialmente a prova falhou ao compilar o teste gráfico Wayland adicionado na 3.8; cfg Unix no teste corrigiu a incompatibilidade, preservando o teste Linux. Nada foi executado no Windows.
+
+Linux: 144 testes CPU passaram (111 do player selecionados por lib/formatos/worker/playback/checker; 29 de texto; quatro de ponte), Clippy workspace/all-targets/-D warnings e fmt verdes, log final `/tmp/quiet-run-8lmc6m9f.log`. O trace `target/phase3-8/windows27-linux-cpu-files.log` não abre `/dev/dri` ou `/dev/nvidia`; nenhum teste gráfico/Vulkan ou suíte workspace foi executado. A fonte FFmpeg movida para `rpv-bridge/src/ffmpeg.rs` é byte-idêntica à ponte Linux anterior. DTS, MPEG-2 e o interior do worker/render de legendas permanecem intactos.
+
+Duas regressões adicionais da revisão independente: o stub retornava hash vazio, permitindo sucesso falso no verificador de vídeo; agora falha explicitamente e o join do worker converte a falha em erro do CLI. O catálogo descartava caminho de fonte com quatro espaços consecutivos; o parser portátil preserva o valor integral. Ambos os testes foram vermelhos antes (`/tmp/quiet-run-yi1js0i1.log`) e verdes depois. Revisão final sem bloqueadores.
+
+A ponte Windows continua sendo stub aprovado: construtores retornam `Unsupported`, e não há checksum de oráculo sem a ponte. Não equivale a player funcional, link com bibliotecas FFmpeg Windows, áudio WASAPI ou prova gráfica real. Essas provas continuam na fase 8. O novo caminho de fontes/registro só teve parsing testado em Linux e compilação cruzada; ainda falta execução nativa.
+
+Todos os comandos de build/test usaram `CARGO_TARGET_DIR=target/fase3-build`, `quiet-run`, NI19 absoluto, afinidade0–3 e `-j4`. Compilação cruzada usa o target já instalado; não houve instalação nem push.
