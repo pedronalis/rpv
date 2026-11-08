@@ -389,3 +389,40 @@ rollback. Teste Linux nega clone/clone3 com EAGAIN só na thread de teste: repro
 pânico antes nos planos e tiles, depois retornou erro, reteve exatamente o quadro
 anterior e voltou a decodificar serial (`/tmp/quiet-run-0b30d9cj.log`). Fixture
 sintética pequena versionada, sem dados externos na suíte normal.
+
+## HEVC por software — aprovado5bc03bc, sem rota no player
+
+Importação somente do crate e dos campos adicionais de Slice necessários à CPU.
+As listas do parser compartilhado/native continuam em scan diagonal. O software
+converte apenas sua cópia owned para raster; Arcs compartilhados permanecem
+intactos. O parser retém pesos, SAO, deblock e entry points; a conversão EPB faz
+uma passagem linear (regressão:2.107.410leituras→no máximo4.096bytes).
+
+Contrato local: send transacional, entrada≤64MiB, saída≤64quadros/64MiB,
+flush descarta para busca e drain() entrega EOF explicitamente. Falha de send
+não vaza saída parcial; drain cheio pode ser repetido após consumir a fila.
+Cor/full-range pertencem ao quadro e sobrevivem a novos parâmetros. Nove
+regressões verdes, incluindo as três verificadas também com reversão temporária
+dos fixes. Exemplos e oráculos alimentam AUs e drenam entre sends.
+
+Normal autocontida:14testes/4opt-in, fixture sintética de4quadros reordenados
+com hashes literais,7.291bytes com README. Strace normal sem FATE,/media ou
+dispositivoGPU em `target/native-video-integration/hevcsw-normal-files.log`.
+Clippyworkspace/alltargets-Dwarnings, fmt e checkWindows/alltargets verdes.
+Prova final após a correção linear:162vetores completos iguais,0diferentes,
+26fora/188identidades SHA verificadas; `/tmp/quiet-run-je_ethms.log`,510,5s.
+Ordem do parser:186arquivos/9.511saídas iguais (`/tmp/quiet-run-v6u9thc2.log`).
+Fuzz externo curto:634mutações/5,01s/zero pânicos (`/tmp/quiet-run-51bmarup.log`);
+não é campanha600s nem novo benchmark. Limite aprovado:Main8bits420, desempenho
+1080p7q/s medido pelo Claude, sem nova promessa de tempo real.
+
+Comando reproduzível, em unidadeCPU para evitar que a prioridade do terminal
+seja reaplicada aos filhos:
+
+```sh
+systemd-run --user --wait --pipe --collect --working-directory="$PWD" --property=Nice=19 --property=CPUAffinity=0-3 --property=CPUQuota=300% --property=MemoryMax=4G --property=MemorySwapMax=0 --setenv=PATH="/usr/bin:$PATH" --setenv=CARGO_TARGET_DIR="$PWD/target/fase3-build" --setenv=RUST_TEST_THREADS=4 /home/pedro/.local/bin/quiet-run cargo test --release -j4 -p rpv-hevcsw --test conformance -- --ignored --nocapture
+```
+
+Os binários congelados3.8/áudio permanecem anteriores a esta importação e seus
+pins foram conferidos. A rotaVulkan do novo source tree não foi repetida enquanto
+as provas protegidas aguardam/rodam; não instalar nem atribuir-lhes essa provaCPU.

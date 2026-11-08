@@ -1680,6 +1680,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-hevcsw"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-hevc",
+]
+
+[[package]]
 name = "rpv-mkv"
 version = "0.1.0"
 dependencies = [
