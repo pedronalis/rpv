@@ -14,7 +14,8 @@ fn first_intra_frame_matches_ffmpeg() {
     let header = advanced::parse_advanced_frame_header(frame_payload, &sequence, &entry).unwrap();
     eprintln!("header {header:?}");
     let planes = intra::decode_intra_frame(frame_payload, &entry, &header).unwrap();
-    let reference = fs::read("../../target/sa40_f0.yuv").unwrap();
+    let reference = fs::read("../../target/sa40_all.yuv").unwrap();
+    let reference_frame = 176 * 144 * 3 / 2;
     let mut ours = Vec::new();
     ours.extend_from_slice(&planes.y);
     ours.extend_from_slice(&planes.u);
@@ -23,7 +24,8 @@ fn first_intra_frame_matches_ffmpeg() {
     let mut max = 0i32;
     let ylen = planes.y.len();
     let ulen = planes.u.len();
-    for (i, (a, b)) in ours.iter().zip(&reference).enumerate() {
+    let first = &reference[..reference_frame];
+    for (i, (a, b)) in ours.iter().zip(first).enumerate() {
         if a != b {
             let (plane, off) = if i < ylen {
                 ("Y", i)
@@ -40,6 +42,22 @@ fn first_intra_frame_matches_ffmpeg() {
             max = max.max((*a as i32 - *b as i32).abs());
         }
     }
-    eprintln!("differing samples: {diff}/{} max delta {max}", reference.len());
+    eprintln!("differing samples: {diff}/{reference_frame} max delta {max}");
     assert_eq!(diff, 0);
+
+    // The two whole-frame skipped P pictures repeat the intra reconstruction;
+    // the FFmpeg oracle emits the same pixels for them.
+    let frames = pieces.iter().filter(|(c, _)| *c == 0x0d).collect::<Vec<_>>();
+    let mut previous = planes;
+    for (index, frame) in frames.iter().take(3).enumerate().skip(1) {
+        let header =
+            advanced::parse_advanced_frame_header(frame.1, &sequence, &entry).unwrap();
+        if header.picture_type == rpv_vc1::PictureType::SkippedP {
+            previous = intra::decode_skipped_frame(&previous);
+            let start = index * reference_frame;
+            let expected = &reference[start..start + reference_frame];
+            let actual = [&previous.y[..], &previous.u[..], &previous.v[..]].concat();
+            assert_eq!(actual, expected, "skipped frame {index} differs");
+        }
+    }
 }

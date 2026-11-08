@@ -513,6 +513,15 @@ impl<'a> State<'a> {
     }
 }
 
+/// Reconstruct a whole-frame skipped P picture.
+///
+/// A skipped P frame carries no payload: the decoder repeats the previous
+/// reconstruction (SMPTE 421M 7.1.1.5).  Kept next to the intra path so the
+/// frame layer can build the first three pictures of a stream.
+pub fn decode_skipped_frame(previous: &Planes) -> Planes {
+    previous.clone()
+}
+
 /// Decode a progressive intra picture from the bits that follow the frame
 /// header and its coded bitplanes.
 pub fn decode_intra_frame(
