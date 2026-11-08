@@ -48,14 +48,29 @@ fn predict_fixed(
     let base_x = start_x >> 4;
     let base_y = start_y >> 4;
     let rows = h + 7;
-    let fx = &sub[(start_x & 15) as usize];
-    let lo = (3 - base_x).max(0).min(w as i32);
-    let hi = (last_x - base_x - 3).min(w as i32).max(lo);
+    let phase_x = (start_x & 15) as usize;
+    let phase_y = (start_y & 15) as usize;
+    let fx = &sub[phase_x];
+    let (lo, hi) = if phase_x == 0 {
+        (0usize, 0usize)
+    } else {
+        let lo = (3 - base_x).max(0).min(w as i32);
+        let hi = (last_x - base_x - 3).min(w as i32).max(lo);
+        (lo as usize, hi as usize)
+    };
     for r in 0..rows {
         let sy = (base_y + r as i32 - 3).clamp(0, last_y) as usize;
         let row = &src[sy * stride..];
         let dst = &mut scratch[r * w..r * w + w];
-        for c in 0..lo as usize {
+        if phase_x == 0 {
+            // Integer horizontal phase: the 8-tap kernel is a delta.
+            for c in 0..w {
+                let sx = (base_x + c as i32).clamp(0, last_x) as usize;
+                dst[c] = i32::from(row[sx]);
+            }
+            continue;
+        }
+        for c in 0..lo {
             let p = base_x + c as i32;
             let mut sum = 0i32;
             for (t, &fv) in fx.iter().enumerate() {
@@ -64,7 +79,7 @@ fn predict_fixed(
             }
             dst[c] = round2(sum, 7).clamp(0, max);
         }
-        for c in lo as usize..hi as usize {
+        for c in lo..hi {
             let sx = (base_x + c as i32 - 3) as usize;
             let s = &row[sx..sx + 8];
             let mut sum = 0i32;
@@ -73,7 +88,7 @@ fn predict_fixed(
             }
             dst[c] = round2(sum, 7).clamp(0, max);
         }
-        for c in hi as usize..w {
+        for c in hi..w {
             let p = base_x + c as i32;
             let mut sum = 0i32;
             for (t, &fv) in fx.iter().enumerate() {
@@ -83,15 +98,35 @@ fn predict_fixed(
             dst[c] = round2(sum, 7).clamp(0, max);
         }
     }
-    let fy = &sub[(start_y & 15) as usize];
-    for r in 0..h {
-        let rows4 = &scratch[r * w..(r + 8) * w];
-        for c in 0..w {
-            let mut sum = 0i32;
-            for (t, &fv) in fy.iter().enumerate() {
-                sum += i32::from(fv) * rows4[t * w + c];
+    let fy = &sub[phase_y];
+    if phase_y == 0 {
+        // Integer vertical phase: take the centre tap of the horizontal pass.
+        for r in 0..h {
+            let src = &scratch[(r + 3) * w..(r + 3) * w + w];
+            let dst = &mut out[r * w..r * w + w];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s as u16;
             }
-            out[r * w + c] = round2(sum, 7).clamp(0, max) as u16;
+        }
+        return;
+    }
+    // Accumulate one output row at a time so the inner loop walks contiguous
+    // rows: the previous per-column gather could not vectorize.
+    let mut acc = [0i32; 64];
+    for r in 0..h {
+        acc[..w].fill(0);
+        for (t, &fv) in fy.iter().enumerate() {
+            let fv = i32::from(fv);
+            if fv == 0 {
+                continue;
+            }
+            let rt = &scratch[(r + t) * w..(r + t) * w + w];
+            for c in 0..w {
+                acc[c] += fv * rt[c];
+            }
+        }
+        for c in 0..w {
+            out[r * w + c] = round2(acc[c], 7).clamp(0, max) as u16;
         }
     }
 }

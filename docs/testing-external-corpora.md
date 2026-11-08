@@ -426,3 +426,55 @@ systemd-run --user --wait --pipe --collect --working-directory="$PWD" --property
 Os binários congelados3.8/áudio permanecem anteriores a esta importação e seus
 pins foram conferidos. A rotaVulkan do novo source tree não foi repetida enquanto
 as provas protegidas aguardam/rodam; não instalar nem atribuir-lhes essa provaCPU.
+
+## VP9 row pipeline — approved task 54 through f80b23a
+
+Imported the source delta from `f80b23a9087fe7248ad54e2e3782b87f3b2ac586`
+without adding a player route. Existing pinned corpus membership, terminal-error
+checks, transactional output limits and full flush/reset remain in place.
+The row pipeline overlaps reconstruction with loop filtering; a requested single
+worker keeps the serial path.
+
+Integration regressions, observed failing before their fixes:
+
+- New filter/tile/plane thread creation uses fallible `Builder::spawn_scoped`;
+  Io reaches the existing rollback. The Linux seccomp regression rejects
+  clone/clone3 and verifies prior output plus serial recovery. Dropping the
+  coordinator's stripe sender also allows receiver shutdown after filter failure.
+- A pooled scratch frame retained its pre-filter shadow row across a switch to
+  serial decoding. A versioned single-tile keyframe reproduced different samples;
+  both frame and part pool checkout now invalidate that transient state.
+- Picture allocation is checked before compressed payload parsing: at most
+  64 MiB per working frame, including u16 planes, MI/motion metadata and shadows.
+  Dimensions use the format's 65536 bound and u64 budget arithmetic, retaining
+  valid wide/short scaling pictures (19200x108 and 20400x120). A first, overly
+  narrow 8192 dimension limit failed two existing vectors; that failed run is
+  retained in `/tmp/quiet-run-lrx6n2c0.log`, not counted as acceptance.
+
+Final normal VP8+VP9: 19 passed, 11 external opt-in;
+`/tmp/quiet-run-hxo9f70z.log`. Final integration prefix: 592 identities verified,
+up to two frames each, 8 workers restricted to four CPU cores, 592 equal,
+0 different/unsupported/errors; `/tmp/quiet-run-era66294.log` (74.6 s).
+This is a prefix check. Claude independently approved all frames of 592 vectors
+with 8 workers; the reported 37/84 fps at 1080p and 24.5 fps at 4K 10-bit were not remeasured
+here, nor independently confirmed on an idle machine.
+
+Short pipeline mutation run: 17563 cases/5 s/8 workers/zero panics,
+`/tmp/quiet-run-tisz3bx7.log`; this is not the 600 s campaign.
+The existing external mutation test now accepts `RPV_THREADS` explicitly.
+Independent concurrency review found the stale-shadow regression above and
+confirmed channel cleanup on early spawn errors after the fix. The seccomp
+regression denies the first clone; failure of the Nth clone after earlier workers
+start remains a test-coverage limitation, checked by reading ownership/drop order.
+No Vulkan/window tests, protected candidates, GPU proof criteria or player routes
+were changed by this import.
+
+```sh
+RPV_CONFORMANCE_MAX=2 RPV_THREADS=8 CARGO_TARGET_DIR=target/fase3-build \
+RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH quiet-run nice -n 19 taskset -c 0-3 \
+  cargo test --release -j 4 -p rpv-vp9sw --test conformance -- --ignored --nocapture
+```
+
+Use a separately owned CPU unit with Nice=19 when the terminal overrides process
+niceness. This integration ran with CPUAffinity=0-3, CPUQuota=300%, MemoryMax=4G,
+MemorySwapMax=0. Protected phase 3.8/native-audio manifests remain frozen.

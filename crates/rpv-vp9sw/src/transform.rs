@@ -8,6 +8,52 @@ const COS64: [i32; 33] = [
     3196, 2404, 1606, 804, 0,
 ];
 
+/// Cosine for every phase of the circle (angle modulo 128), built once at
+/// compile time so the butterfly has no branches.
+const fn make_cos128() -> [i32; 128] {
+    let mut t = [0i32; 128];
+    let mut a = 0usize;
+    while a < 128 {
+        t[a] = if a <= 32 {
+            COS64[a]
+        } else if a <= 64 {
+            -COS64[64 - a]
+        } else if a <= 96 {
+            -COS64[a - 64]
+        } else {
+            COS64[128 - a]
+        };
+        a += 1;
+    }
+    t
+}
+const COS128: [i32; 128] = make_cos128();
+
+const fn brev_const(n: u32, x: u32) -> usize {
+    let mut t = 0u32;
+    let mut i = 0;
+    while i < n {
+        t += ((x >> i) & 1) << (n - 1 - i);
+        i += 1;
+    }
+    t as usize
+}
+
+const fn make_brev_table() -> [[usize; 32]; 6] {
+    let mut t = [[0usize; 32]; 6];
+    let mut n = 0usize;
+    while n < 6 {
+        let mut i = 0usize;
+        while i < 32 {
+            t[n][i] = brev_const(n as u32, i as u32);
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+}
+const BREV: [[usize; 32]; 6] = make_brev_table();
+
 const SINPI_1_9: i64 = 5283;
 const SINPI_2_9: i64 = 9929;
 const SINPI_3_9: i64 = 13377;
@@ -21,35 +67,17 @@ pub(crate) const ADST_ADST: u8 = 3;
 
 #[inline]
 fn cos64(angle: i32) -> i32 {
-    let a = angle & 127;
-    if a <= 32 {
-        COS64[a as usize]
-    } else if a <= 64 {
-        -COS64[(64 - a) as usize]
-    } else if a <= 96 {
-        -COS64[(a - 64) as usize]
-    } else {
-        COS64[(128 - a) as usize]
-    }
+    COS128[(angle & 127) as usize]
 }
 
 #[inline]
 fn sin64(angle: i32) -> i32 {
-    cos64(angle - 32)
+    COS128[((angle - 32) & 127) as usize]
 }
 
 #[inline]
 fn round2(x: i64, n: u32) -> i32 {
     ((x + (1i64 << (n - 1))) >> n) as i32
-}
-
-#[inline]
-fn brev(n: u32, x: u32) -> usize {
-    let mut t = 0u32;
-    for i in 0..n {
-        t += ((x >> i) & 1) << (n - 1 - i);
-    }
-    t as usize
 }
 
 #[inline]
@@ -87,7 +115,7 @@ fn dct_core(t: &mut [i32], n: u32) {
     let n2 = 1usize << (n - 2);
     for i in 0..n2 {
         let a = n1 + i;
-        butterfly(t, a, n0 - 1 - i, 32 - brev(5, a as u32) as i32, false);
+        butterfly(t, a, n0 - 1 - i, 32 - BREV[5][a] as i32, false);
     }
     if n >= 3 {
         let n3 = 1usize << (n - 3);
@@ -154,7 +182,7 @@ fn dct(t: &mut [i32], n: u32) {
     let mut copy = [0i32; 32];
     copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n0 {
-        t[i] = copy[brev(n, i as u32)];
+        t[i] = copy[BREV[n as usize][i]];
     }
     dct_core(t, n);
 }
@@ -406,11 +434,11 @@ pub(crate) fn add_block(
     tx_type: u8,
     lossless: bool,
     max: i32,
+    tmp: &mut [i32],
 ) {
     let n0 = 1usize << n;
     // Coefficient scan positions use the specification's column-major
     // raster order while the reconstruction buffer is row-major.
-    let mut tmp = [0i32; 1024];
     for y in 0..n0 {
         for x in 0..n0 {
             tmp[y * n0 + x] = coef[x * n0 + y];

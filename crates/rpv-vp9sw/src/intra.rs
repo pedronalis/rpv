@@ -267,6 +267,7 @@ pub(crate) fn predict(
     have_left: bool,
     have_above: bool,
     not_right: bool,
+    above_shadow: bool,
 ) {
     let (max_x, max_y) = if plane == 0 {
         (frame.mi_cols * 8 - 1, frame.mi_rows * 8 - 1)
@@ -282,11 +283,20 @@ pub(crate) fn predict(
     let mid = 128i32 << (frame.depth - 8);
     let mut above = [0i32; 64];
     let mut left = [0i32; 32];
+    // At the top of a superblock row the frame's previous row may already be
+    // loop-filtered; the decoder keeps the pre-filter copy in `shadow`.
+    let use_shadow = above_shadow && frame.shadow_valid;
+    let above_base = if use_shadow {
+        0
+    } else {
+        y.saturating_sub(1) * stride
+    };
     {
         let src = frame.plane(plane);
+        let src_above = if use_shadow { frame.shadow(plane) } else { src };
         for i in 0..size {
             above[i] = if have_above {
-                i32::from(src[(y - 1) * stride + (x + i).min(max_x)])
+                i32::from(src_above[above_base + (x + i).min(max_x)])
             } else {
                 mid - 1
             };
@@ -298,15 +308,19 @@ pub(crate) fn predict(
         }
         for i in size..2 * size {
             above[i] = if have_above && not_right && tx_size == 0 {
-                i32::from(src[(y - 1) * stride + (x + i).min(max_x)])
+                i32::from(src_above[above_base + (x + i).min(max_x)])
             } else {
                 above[size - 1]
             };
         }
     }
     let above_left = if have_above && have_left {
-        let src = frame.plane(plane);
-        i32::from(src[(y - 1) * stride + (x - 1).min(max_x)])
+        let src = if use_shadow {
+            frame.shadow(plane)
+        } else {
+            frame.plane(plane)
+        };
+        i32::from(src[above_base + (x - 1).min(max_x)])
     } else if have_above {
         mid + 1
     } else {

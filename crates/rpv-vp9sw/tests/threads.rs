@@ -259,3 +259,39 @@ fn worker_creation_failure_is_recoverable_and_keeps_prior_frames() {
         assert!(decoder.receive().unwrap().is_some());
     }
 }
+
+#[test]
+fn pipeline_pool_can_be_reused_by_serial_decode_without_stale_shadow_rows() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/single-tile.webm");
+    let expected = decode(&path, 1, 1);
+    assert_eq!(expected.len(), 1);
+    let mut demux = BridgeDemuxer::open(&path).unwrap();
+    let packet = demux.read_packet().unwrap().unwrap();
+    let mut decoder = Decoder::new();
+    decoder.set_threads(4);
+    decoder.send(&packet).unwrap();
+    while decoder.receive().unwrap().is_some() {}
+    decoder.set_threads(1);
+    decoder.send(&packet).unwrap();
+    let actual = decoder.receive().unwrap().expect("serial keyframe");
+    let mut packed = Vec::new();
+    for (plane, (width, height)) in actual.planes.iter().zip([
+        (actual.width as usize, actual.height as usize),
+        (
+            (actual.width as usize).div_ceil(2),
+            (actual.height as usize).div_ceil(2),
+        ),
+        (
+            (actual.width as usize).div_ceil(2),
+            (actual.height as usize).div_ceil(2),
+        ),
+    ]) {
+        for row in 0..height {
+            packed.extend_from_slice(&plane.data[row * plane.stride..row * plane.stride + width]);
+        }
+    }
+    assert!(
+        packed == expected[0],
+        "serial keyframe reads the previous pipeline shadow rows"
+    );
+}

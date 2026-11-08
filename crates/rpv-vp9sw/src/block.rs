@@ -276,14 +276,7 @@ struct Block {
     bs: u8,
 }
 
-pub(crate) struct Tile<'a> {
-    cfg: &'a Cfg,
-    probs: &'a Probs,
-    counts: &'a mut Counts,
-    frame: &'a mut Frame,
-    refs: &'a [Option<Arc<Frame>>; 16],
-    prev: Option<&'a Frame>,
-    segmap: Option<&'a [u8]>,
+pub(crate) struct TileState {
     above_part: Vec<u8>,
     above_skip: Vec<u8>,
     above_tx: Vec<u8>,
@@ -318,6 +311,79 @@ pub(crate) struct Tile<'a> {
     min_mv: (i32, i32),
     max_mv: (i32, i32),
     scratch: Vec<i32>,
+    /// Reused prediction buffers: zero-filling 16 KiB per block showed up as
+    /// a third of the inter-prediction cost. `inter::predict` writes every
+    /// sample it later reads, so reuse needs no clear.
+    pred: Vec<u16>,
+    pred2: Vec<u16>,
+    /// Dequantized transform scratch, reused across blocks instead of a
+    /// zero-filled 4 KiB stack array per call.
+    tx_scratch: Vec<i32>,
+}
+
+impl TileState {
+    pub(crate) fn new(cfg: &Cfg, frame: &Frame) -> Self {
+        let sb8 = frame.sb_cols * 8;
+        let sb16 = frame.sb_cols * 16;
+        let sb8u = sb8 * 2;
+        Self {
+            above_part: vec![0; sb8],
+            above_skip: vec![0; sb8],
+            above_tx: vec![0; sb8],
+            above_mode: vec![
+                if cfg.keyframe || cfg.intra {
+                    intra::DC
+                } else {
+                    10
+                };
+                sb16
+            ],
+            above_intra: vec![0; sb8],
+            above_comp: vec![0; sb8],
+            above_ref: vec![0; sb8],
+            above_filter: vec![0; sb8],
+            above_segpred: vec![0; sb8],
+            above_y_nnz: vec![0; sb16],
+            above_uv_nnz: [vec![0; sb8u], vec![0; sb8u]],
+            above_mv: vec![[Mv::default(); 2]; sb16],
+            left_part: [0; 8],
+            left_skip: [0; 8],
+            left_tx: [0; 8],
+            left_mode: [0; 16],
+            left_intra: [0; 8],
+            left_comp: [0; 8],
+            left_ref: [0; 8],
+            left_filter: [0; 8],
+            left_segpred: [0; 8],
+            left_y_nnz: [0; 16],
+            left_uv_nnz: [[0; 32]; 2],
+            left_mv: [[Mv::default(); 2]; 16],
+            tile_col_start: 0,
+            bs: 0,
+            cur_refs: [1, 1],
+            row: 0,
+            col: 0,
+            row7: 0,
+            col7: 0,
+            min_mv: (0, 0),
+            max_mv: (0, 0),
+            scratch: vec![0; 64 * 340],
+            pred: vec![0; 64 * 64],
+            pred2: vec![0; 64 * 64],
+            tx_scratch: vec![0; 1024],
+        }
+    }
+}
+
+pub(crate) struct Tile<'a> {
+    cfg: &'a Cfg,
+    probs: &'a Probs,
+    counts: &'a mut Counts,
+    frame: &'a mut Frame,
+    refs: &'a [Option<Arc<Frame>>; 16],
+    prev: Option<&'a Frame>,
+    segmap: Option<&'a [u8]>,
+    state: &'a mut TileState,
 }
 
 #[inline]
@@ -567,6 +633,7 @@ fn decode_tokens(
 }
 
 impl<'a> Tile<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cfg: &'a Cfg,
         probs: &'a Probs,
@@ -575,12 +642,8 @@ impl<'a> Tile<'a> {
         refs: &'a [Option<Arc<Frame>>; 16],
         prev: Option<&'a Frame>,
         segmap: Option<&'a [u8]>,
+        state: &'a mut TileState,
     ) -> Self {
-        let sb8 = frame.sb_cols * 8;
-        let sb16 = frame.sb_cols * 16;
-        // Chroma entropy contexts are per 4x4 chroma block, so 4:4:4 needs
-        // two entries per luma mode-info column.
-        let sb8u = sb8 * 2;
         Self {
             cfg,
             probs,
@@ -589,47 +652,7 @@ impl<'a> Tile<'a> {
             refs,
             prev,
             segmap,
-            above_part: vec![0; sb8],
-            above_skip: vec![0; sb8],
-            above_tx: vec![0; sb8],
-            above_mode: vec![
-                if cfg.keyframe || cfg.intra {
-                    intra::DC
-                } else {
-                    10
-                };
-                sb16
-            ],
-            above_intra: vec![0; sb8],
-            above_comp: vec![0; sb8],
-            above_ref: vec![0; sb8],
-            above_filter: vec![0; sb8],
-            above_segpred: vec![0; sb8],
-            above_y_nnz: vec![0; sb16],
-            above_uv_nnz: [vec![0; sb8u], vec![0; sb8u]],
-            above_mv: vec![[Mv::default(); 2]; sb16],
-            left_part: [0; 8],
-            left_skip: [0; 8],
-            left_tx: [0; 8],
-            left_mode: [0; 16],
-            left_intra: [0; 8],
-            left_comp: [0; 8],
-            left_ref: [0; 8],
-            left_filter: [0; 8],
-            left_segpred: [0; 8],
-            left_y_nnz: [0; 16],
-            left_uv_nnz: [[0; 32]; 2],
-            left_mv: [[Mv::default(); 2]; 16],
-            tile_col_start: 0,
-            bs: 0,
-            cur_refs: [1, 1],
-            row: 0,
-            col: 0,
-            row7: 0,
-            col7: 0,
-            min_mv: (0, 0),
-            max_mv: (0, 0),
-            scratch: vec![0; 64 * 340],
+            state,
         }
     }
 
@@ -641,42 +664,117 @@ impl<'a> Tile<'a> {
         col_start: usize,
         col_end: usize,
     ) -> Result<()> {
-        self.tile_col_start = col_start;
         let mut row = row_start;
         while row < row_end {
-            self.left_part = [0; 8];
-            self.left_skip = [0; 8];
-            self.left_tx = [0; 8];
-            self.left_mode = if self.cfg.keyframe || self.cfg.intra {
-                [intra::DC; 16]
-            } else {
-                [10; 16]
-            };
-            self.left_intra = [0; 8];
-            self.left_comp = [0; 8];
-            self.left_ref = [0; 8];
-            self.left_filter = [0; 8];
-            self.left_segpred = [0; 8];
-            self.left_y_nnz = [0; 16];
-            self.left_uv_nnz = [[0; 32]; 2];
-            self.left_mv = [[Mv::default(); 2]; 16];
-            let mut col = col_start;
-            while col < col_end {
-                if dec.at_end() {
-                    return Err(Error::Invalid("VP9 tile truncated".into()));
-                }
-                self.decode_sb(dec, row, col, 0)?;
-                col += 8;
-            }
+            self.decode_row(dec, row, col_start, col_end)?;
             row += 8;
         }
         Ok(())
     }
 
+    /// Decodes one superblock row of a tile column, keeping the above entropy
+    /// contexts. Resuming at a row boundary is what lets the loop filter run
+    /// behind the reconstruction.
+    pub(crate) fn decode_row(
+        &mut self,
+        dec: &mut RangeDecoder,
+        row: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> Result<()> {
+        self.state.tile_col_start = col_start;
+        self.state.left_part = [0; 8];
+        self.state.left_skip = [0; 8];
+        self.state.left_tx = [0; 8];
+        self.state.left_mode = if self.cfg.keyframe || self.cfg.intra {
+            [intra::DC; 16]
+        } else {
+            [10; 16]
+        };
+        self.state.left_intra = [0; 8];
+        self.state.left_comp = [0; 8];
+        self.state.left_ref = [0; 8];
+        self.state.left_filter = [0; 8];
+        self.state.left_segpred = [0; 8];
+        self.state.left_y_nnz = [0; 16];
+        self.state.left_uv_nnz = [[0; 32]; 2];
+        self.state.left_mv = [[Mv::default(); 2]; 16];
+        let mut col = col_start;
+        while col < col_end {
+            if dec.at_end() {
+                return Err(Error::Invalid("VP9 tile truncated".into()));
+            }
+            self.decode_sb(dec, row, col, 0)?;
+            col += 8;
+        }
+        Ok(())
+    }
+
+    /// Saves the pre-filter boundary row for the next row's intra prediction.
+    pub(crate) fn save_shadow(&mut self, sb_row: usize) {
+        self.frame.save_shadow_row(sb_row);
+    }
+
+    /// Saves the pre-filter boundary row and copies the reconstructed
+    /// superblock row out for the loop-filter thread.
+    pub(crate) fn save_and_copy_row(&mut self, buf: &mut crate::frame::RowBuf, sb_row: usize) {
+        self.frame.save_shadow_row(sb_row);
+        buf.copy_from(self.frame, sb_row);
+    }
+
+    /// Copies this worker's column stripe of one superblock row.
+    pub(crate) fn copy_stripe(
+        &self,
+        stripe: &mut crate::frame::Stripe,
+        sb_row: usize,
+        col0: usize,
+        col1: usize,
+    ) {
+        let x0 = col0 * 8;
+        let x1 = (col1 * 8).min(self.frame.mi_cols * 8);
+        let y0 = sb_row * 64;
+        let y1 = (y0 + 64).min(self.frame.mi_rows * 8);
+        let stride = self.frame.stride;
+        let rows = y1 - y0;
+        for row in 0..rows {
+            stripe.y[row * stripe.w..row * stripe.w + stripe.w]
+                .copy_from_slice(&self.frame.y[(y0 + row) * stride + x0..][..stripe.w]);
+        }
+        let (ux0, ux1) = (x0 >> self.frame.ss_x, x1 >> self.frame.ss_x);
+        let cy0 = y0 >> self.frame.ss_y;
+        let cy1 = y1 >> self.frame.ss_y;
+        let uv_stride = self.frame.uv_stride;
+        for row in 0..(cy1 - cy0) {
+            let atu = (cy0 + row) * uv_stride + ux0;
+            stripe.u[row * stripe.uw..row * stripe.uw + stripe.uw]
+                .copy_from_slice(&self.frame.u[atu..atu + stripe.uw]);
+            stripe.v[row * stripe.uw..row * stripe.uw + stripe.uw]
+                .copy_from_slice(&self.frame.v[atu..atu + stripe.uw]);
+        }
+        let _ = ux1;
+        let miw = col1 - col0;
+        let m0 = sb_row * 8;
+        let m1 = (m0 + 8).min(self.frame.mi_rows);
+        for row in 0..(m1 - m0) {
+            let at = (m0 + row) * self.frame.mi_cols + col0;
+            stripe.mi[row * miw..row * miw + miw].copy_from_slice(&self.frame.mi[at..at + miw]);
+            stripe.segmap[row * miw..row * miw + miw]
+                .copy_from_slice(&self.frame.segmap[at..at + miw]);
+            stripe.mv[row * miw..row * miw + miw].copy_from_slice(&self.frame.mv[at..at + miw]);
+            stripe.sub_mv[row * miw..row * miw + miw]
+                .copy_from_slice(&self.frame.sub_mv[at..at + miw]);
+            stripe.sub_mode[row * miw..row * miw + miw]
+                .copy_from_slice(&self.frame.sub_mode[at..at + miw]);
+        }
+        stripe.row = sb_row;
+        stripe.col0 = col0;
+        stripe.col1 = col1;
+    }
+
     fn decode_sb(&mut self, dec: &mut RangeDecoder, row: usize, col: usize, bl: u8) -> Result<()> {
         let c = usize::from(
-            ((self.above_part[col] >> (3 - bl)) & 1)
-                | (((self.left_part[row & 7] >> (3 - bl)) & 1) << 1),
+            ((self.state.above_part[col] >> (3 - bl)) & 1)
+                | (((self.state.left_part[row & 7] >> (3 - bl)) & 1) << 1),
         );
         let p = if self.cfg.keyframe || self.cfg.intra {
             &tables::KF_PARTITION_PROBS[bl as usize][c]
@@ -744,18 +842,18 @@ impl<'a> Tile<'a> {
         bp: u8,
     ) -> Result<()> {
         let bs = bl * 3 + bp;
-        self.bs = bs;
+        self.state.bs = bs;
         let w4 = BWH4[bs as usize][0];
         let h4 = BWH4[bs as usize][1];
-        self.row = row;
-        self.col = col;
-        self.row7 = row & 7;
-        self.col7 = col & 7;
-        self.min_mv = (-(128 + (col * 64) as i32), -(128 + (row * 64) as i32));
+        self.state.row = row;
+        self.state.col = col;
+        self.state.row7 = row & 7;
+        self.state.col7 = col & 7;
+        self.state.min_mv = (-(128 + (col * 64) as i32), -(128 + (row * 64) as i32));
         // libvpx allows the block to overhang the frame by up to
         // MV_BORDER (16 pixels); overhanging blocks therefore get a
         // negative right/bottom margin instead of zero.
-        self.max_mv = (
+        self.state.max_mv = (
             (self.frame.mi_cols as i32 - col as i32 - w4 as i32) * 64 + 128,
             (self.frame.mi_rows as i32 - row as i32 - h4 as i32) * 64 + 128,
         );
@@ -798,95 +896,95 @@ impl<'a> Tile<'a> {
     }
 
     fn zero_nnz(&mut self, w4: usize, h4: usize) {
-        let col = self.col;
-        let row7 = self.row7;
+        let col = self.state.col;
+        let row7 = self.state.row7;
         let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
         for i in 0..w4 * 2 {
-            self.above_y_nnz[col * 2 + i] = 0;
+            self.state.above_y_nnz[col * 2 + i] = 0;
         }
         let cu = w4 << (1 - ssx);
         let base_col = col << (1 - ssx);
 
         for i in 0..cu {
-            self.above_uv_nnz[0][base_col + i] = 0;
-            self.above_uv_nnz[1][base_col + i] = 0;
+            self.state.above_uv_nnz[0][base_col + i] = 0;
+            self.state.above_uv_nnz[1][base_col + i] = 0;
         }
         for i in 0..h4 * 2 {
-            self.left_y_nnz[row7 * 2 + i] = 0;
+            self.state.left_y_nnz[row7 * 2 + i] = 0;
         }
         let cv = h4 << (1 - ssy);
         let base_row = row7 << (1 - ssy);
         for i in 0..cv {
-            self.left_uv_nnz[0][base_row + i] = 0;
-            self.left_uv_nnz[1][base_row + i] = 0;
+            self.state.left_uv_nnz[0][base_row + i] = 0;
+            self.state.left_uv_nnz[1][base_row + i] = 0;
         }
     }
 
     fn update_contexts(&mut self, b: &Block, w4: usize, h4: usize) {
-        let col = self.col;
-        let row7 = self.row7;
+        let col = self.state.col;
+        let row7 = self.state.row7;
         for i in 0..w4 {
-            self.above_skip[col + i] = b.skip as u8;
-            self.above_tx[col + i] = b.tx;
-            self.above_part[col + i] = ABOVE_CTX[b.bs as usize];
+            self.state.above_skip[col + i] = b.skip as u8;
+            self.state.above_tx[col + i] = b.tx;
+            self.state.above_part[col + i] = ABOVE_CTX[b.bs as usize];
             if !self.cfg.keyframe && !self.cfg.intra {
-                self.above_intra[col + i] = b.intra as u8;
-                self.above_comp[col + i] = b.comp as u8;
-                self.above_mode[col + i] = b.mode[3];
+                self.state.above_intra[col + i] = b.intra as u8;
+                self.state.above_comp[col + i] = b.comp as u8;
+                self.state.above_mode[col + i] = b.mode[3];
                 if !b.intra {
                     let vref = b.refs[if b.comp {
                         usize::from(self.cfg.signbias[self.cfg.varcomp[0] as usize])
                     } else {
                         0
                     }];
-                    self.above_ref[col + i] = vref.max(1) as u8 - 1;
+                    self.state.above_ref[col + i] = vref.max(1) as u8 - 1;
                     if self.cfg.filter_mode == 4 {
-                        self.above_filter[col + i] = b.filter;
+                        self.state.above_filter[col + i] = b.filter;
                     }
                 }
             }
         }
         for i in 0..h4 {
-            self.left_skip[row7 + i] = b.skip as u8;
-            self.left_tx[row7 + i] = b.tx;
-            self.left_part[row7 + i] = LEFT_CTX[b.bs as usize];
+            self.state.left_skip[row7 + i] = b.skip as u8;
+            self.state.left_tx[row7 + i] = b.tx;
+            self.state.left_part[row7 + i] = LEFT_CTX[b.bs as usize];
             if !self.cfg.keyframe && !self.cfg.intra {
-                self.left_intra[row7 + i] = b.intra as u8;
-                self.left_comp[row7 + i] = b.comp as u8;
-                self.left_mode[row7 + i] = b.mode[3];
+                self.state.left_intra[row7 + i] = b.intra as u8;
+                self.state.left_comp[row7 + i] = b.comp as u8;
+                self.state.left_mode[row7 + i] = b.mode[3];
                 if !b.intra {
                     let vref = b.refs[if b.comp {
                         usize::from(self.cfg.signbias[self.cfg.varcomp[0] as usize])
                     } else {
                         0
                     }];
-                    self.left_ref[row7 + i] = vref.max(1) as u8 - 1;
+                    self.state.left_ref[row7 + i] = vref.max(1) as u8 - 1;
                     if self.cfg.filter_mode == 4 {
-                        self.left_filter[row7 + i] = b.filter;
+                        self.state.left_filter[row7 + i] = b.filter;
                     }
                 }
             }
         }
         if !self.cfg.keyframe && !self.cfg.intra {
             if b.bs > BS_8X8 {
-                self.left_mv[row7 * 2] = b.mv[1];
-                self.left_mv[row7 * 2 + 1] = b.mv[3];
-                self.above_mv[col * 2] = b.mv[2];
-                self.above_mv[col * 2 + 1] = b.mv[3];
+                self.state.left_mv[row7 * 2] = b.mv[1];
+                self.state.left_mv[row7 * 2 + 1] = b.mv[3];
+                self.state.above_mv[col * 2] = b.mv[2];
+                self.state.above_mv[col * 2 + 1] = b.mv[3];
             } else {
                 for n in 0..w4 * 2 {
-                    self.above_mv[col * 2 + n] = b.mv[3];
+                    self.state.above_mv[col * 2 + n] = b.mv[3];
                 }
                 for n in 0..h4 * 2 {
-                    self.left_mv[row7 * 2 + n] = b.mv[3];
+                    self.state.left_mv[row7 * 2 + n] = b.mv[3];
                 }
             }
         }
-        let bw = w4.min(self.frame.mi_cols.saturating_sub(self.col));
-        let bh = h4.min(self.frame.mi_rows.saturating_sub(self.row));
+        let bw = w4.min(self.frame.mi_cols.saturating_sub(self.state.col));
+        let bh = h4.min(self.frame.mi_rows.saturating_sub(self.state.row));
         for y in 0..bh {
             for x in 0..bw {
-                let idx = (self.row + y) * self.frame.mi_cols + self.col + x;
+                let idx = (self.state.row + y) * self.frame.mi_cols + self.state.col + x;
                 let m = &mut self.frame.mi[idx];
                 m.skip = b.skip as u8;
                 m.tx = b.tx;
@@ -909,8 +1007,8 @@ impl<'a> Tile<'a> {
     }
 
     fn seg_id(&mut self, dec: &mut RangeDecoder, w4: usize, h4: usize) -> u8 {
-        let col = self.col;
-        let row = self.row;
+        let col = self.state.col;
+        let row = self.state.row;
         if !self.cfg.seg_enabled {
             return 0;
         }
@@ -961,24 +1059,25 @@ impl<'a> Tile<'a> {
             }
             if self.cfg.seg_temporal
                 && dec.bit(
-                    self.cfg.seg_pred
-                        [(self.above_segpred[col] + self.left_segpred[self.row7]) as usize],
+                    self.cfg.seg_pred[(self.state.above_segpred[col]
+                        + self.state.left_segpred[self.state.row7])
+                        as usize],
                 )
             {
                 for i in 0..w4 {
-                    self.above_segpred[col + i] = 1;
+                    self.state.above_segpred[col + i] = 1;
                 }
                 for i in 0..h4 {
-                    self.left_segpred[self.row7 + i] = 1;
+                    self.state.left_segpred[self.state.row7 + i] = 1;
                 }
                 seg = pred;
             } else {
                 seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
                 for i in 0..w4 {
-                    self.above_segpred[col + i] = 0;
+                    self.state.above_segpred[col + i] = 0;
                 }
                 for i in 0..h4 {
-                    self.left_segpred[self.row7 + i] = 0;
+                    self.state.left_segpred[self.state.row7 + i] = 0;
                 }
             }
         }
@@ -998,12 +1097,12 @@ impl<'a> Tile<'a> {
         };
         let w4 = BWH4[bs as usize][0];
         let h4 = BWH4[bs as usize][1];
-        let have_a = self.row > 0;
-        let have_l = self.col > self.tile_col_start;
+        let have_a = self.state.row > 0;
+        let have_l = self.state.col > self.state.tile_col_start;
         b.seg = self.seg_id(dec, w4, h4);
         b.skip = self.cfg.seg_enabled && self.cfg.feat_enabled[b.seg as usize][3];
         if !b.skip {
-            let c = self.left_skip[self.row7] + self.above_skip[self.col];
+            let c = self.state.left_skip[self.state.row7] + self.state.above_skip[self.state.col];
             let bit = dec.bit(self.probs.skip[c as usize]);
             self.counts.skip[c as usize][bit as usize] += 1;
             b.skip = bit;
@@ -1014,15 +1113,16 @@ impl<'a> Tile<'a> {
             b.intra = self.cfg.feat[b.seg as usize][2] == 0;
         } else {
             let c = if have_a && have_l {
-                let mut c = self.above_intra[self.col] + self.left_intra[self.row7];
+                let mut c =
+                    self.state.above_intra[self.state.col] + self.state.left_intra[self.state.row7];
                 if c == 2 {
                     c += 1;
                 }
                 c
             } else if have_a {
-                2 * self.above_intra[self.col]
+                2 * self.state.above_intra[self.state.col]
             } else if have_l {
-                2 * self.left_intra[self.row7]
+                2 * self.state.left_intra[self.state.row7]
             } else {
                 0
             };
@@ -1034,25 +1134,25 @@ impl<'a> Tile<'a> {
         if (b.intra || !b.skip) && self.cfg.tx_mode == 4 {
             let c = if have_a {
                 if have_l {
-                    ((if self.above_skip[self.col] != 0 {
+                    ((if self.state.above_skip[self.state.col] != 0 {
                         max_tx
                     } else {
-                        self.above_tx[self.col]
-                    }) + (if self.left_skip[self.row7] != 0 {
+                        self.state.above_tx[self.state.col]
+                    }) + (if self.state.left_skip[self.state.row7] != 0 {
                         max_tx
                     } else {
-                        self.left_tx[self.row7]
+                        self.state.left_tx[self.state.row7]
                     })) > max_tx
-                } else if self.above_skip[self.col] != 0 {
+                } else if self.state.above_skip[self.state.col] != 0 {
                     true
                 } else {
-                    self.above_tx[self.col] * 2 > max_tx
+                    self.state.above_tx[self.state.col] * 2 > max_tx
                 }
             } else if have_l {
-                if self.left_skip[self.row7] != 0 {
+                if self.state.left_skip[self.state.row7] != 0 {
                     true
                 } else {
-                    self.left_tx[self.row7] * 2 > max_tx
+                    self.state.left_tx[self.state.row7] * 2 > max_tx
                 }
             } else {
                 true
@@ -1092,12 +1192,12 @@ impl<'a> Tile<'a> {
             b.comp = false;
             if bs > BS_8X8 {
                 let mut a = [
-                    self.above_mode[self.col * 2],
-                    self.above_mode[self.col * 2 + 1],
+                    self.state.above_mode[self.state.col * 2],
+                    self.state.above_mode[self.state.col * 2 + 1],
                 ];
                 let mut l = [
-                    self.left_mode[self.row7 * 2],
-                    self.left_mode[self.row7 * 2 + 1],
+                    self.state.left_mode[self.state.row7 * 2],
+                    self.state.left_mode[self.state.row7 * 2 + 1],
                 ];
                 b.mode[0] = dec.tree(
                     &flatten2(&INTRA_TREE),
@@ -1140,13 +1240,13 @@ impl<'a> Tile<'a> {
                     a[1] = b.mode[1];
                     b.mode[3] = b.mode[1];
                 }
-                self.above_mode[self.col * 2] = a[0];
-                self.above_mode[self.col * 2 + 1] = a[1];
-                self.left_mode[self.row7 * 2] = l[0];
-                self.left_mode[self.row7 * 2 + 1] = l[1];
+                self.state.above_mode[self.state.col * 2] = a[0];
+                self.state.above_mode[self.state.col * 2 + 1] = a[1];
+                self.state.left_mode[self.state.row7 * 2] = l[0];
+                self.state.left_mode[self.state.row7 * 2 + 1] = l[1];
             } else {
-                let a = self.above_mode[self.col * 2];
-                let l = self.left_mode[self.row7 * 2];
+                let a = self.state.above_mode[self.state.col * 2];
+                let l = self.state.left_mode[self.state.row7 * 2];
                 b.mode[0] = dec.tree(
                     &flatten2(&INTRA_TREE),
                     &tables::KF_YMODE_PROBS[a as usize][l as usize][..9],
@@ -1155,10 +1255,10 @@ impl<'a> Tile<'a> {
                 b.mode[2] = b.mode[0];
                 b.mode[3] = b.mode[0];
                 for i in 0..BWH4[bs as usize][0] * 2 {
-                    self.above_mode[self.col * 2 + i] = b.mode[0];
+                    self.state.above_mode[self.state.col * 2 + i] = b.mode[0];
                 }
                 for i in 0..BWH4[bs as usize][1] * 2 {
-                    self.left_mode[self.row7 * 2 + i] = b.mode[0];
+                    self.state.left_mode[self.state.row7 * 2 + i] = b.mode[0];
                 }
             }
             b.uvmode = dec.tree(
@@ -1225,19 +1325,21 @@ impl<'a> Tile<'a> {
             tx = b.tx as usize;
             w4 = BWH4[b.bs as usize][0] * 2;
             h4 = BWH4[b.bs as usize][1] * 2;
-            end_x = (2 * (self.frame.mi_cols - self.col)).min(w4);
-            end_y = (2 * (self.frame.mi_rows - self.row)).min(h4);
-            base_col = self.col * 2;
-            base_row = self.row7 * 2;
+            end_x = (2 * (self.frame.mi_cols - self.state.col)).min(w4);
+            end_y = (2 * (self.frame.mi_rows - self.state.row)).min(h4);
+            base_col = self.state.col * 2;
+            base_row = self.state.row7 * 2;
         } else {
             let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
             tx = b.uvtx as usize;
             w4 = (BWH4[b.bs as usize][0] * 2) >> ssx;
             h4 = (BWH4[b.bs as usize][1] * 2) >> ssy;
-            end_x = (2 * (self.frame.mi_cols - self.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
-            end_y = (2 * (self.frame.mi_rows - self.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
-            base_col = self.col << (1 - ssx);
-            base_row = self.row7 << (1 - ssy);
+            end_x =
+                (2 * (self.frame.mi_cols - self.state.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
+            end_y =
+                (2 * (self.frame.mi_rows - self.state.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
+            base_col = self.state.col << (1 - ssx);
+            base_row = self.state.row7 << (1 - ssy);
         }
         let step = 1usize << tx;
         let nblocks = end_y.div_ceil(step) * end_x.div_ceil(step);
@@ -1251,11 +1353,11 @@ impl<'a> Tile<'a> {
         let mut l_buf;
         {
             if plane == 0 {
-                a_buf = self.above_y_nnz.clone();
-                l_buf = self.left_y_nnz.to_vec();
+                a_buf = self.state.above_y_nnz.clone();
+                l_buf = self.state.left_y_nnz.to_vec();
             } else {
-                a_buf = self.above_uv_nnz[plane - 1][..].to_vec();
-                l_buf = self.left_uv_nnz[plane - 1][..].to_vec();
+                a_buf = self.state.above_uv_nnz[plane - 1][..].to_vec();
+                l_buf = self.state.left_uv_nnz[plane - 1][..].to_vec();
             }
         }
         if tx != 0 {
@@ -1301,7 +1403,7 @@ impl<'a> Tile<'a> {
                     nb,
                     bands,
                     self.frame.depth,
-                    plane == 0 && self.row == 0 && self.col == 0 && n == 0,
+                    plane == 0 && self.state.row == 0 && self.state.col == 0 && n == 0,
                 );
                 a_buf[base_col + x] = u8::from(eob != 0);
                 l_buf[base_row + y] = u8::from(eob != 0);
@@ -1316,15 +1418,15 @@ impl<'a> Tile<'a> {
             splat_ctx(&mut l_buf[base_row..], end_y, step, end_y == h4);
         }
         if plane == 0 {
-            self.above_y_nnz[base_col..base_col + end_x.min(a_buf.len() - base_col)]
+            self.state.above_y_nnz[base_col..base_col + end_x.min(a_buf.len() - base_col)]
                 .copy_from_slice(&a_buf[base_col..base_col + end_x.min(a_buf.len() - base_col)]);
-            self.left_y_nnz[base_row..base_row + end_y.min(16 - base_row)]
+            self.state.left_y_nnz[base_row..base_row + end_y.min(16 - base_row)]
                 .copy_from_slice(&l_buf[base_row..base_row + end_y.min(16 - base_row)]);
         } else {
             let p = plane - 1;
-            self.above_uv_nnz[p][base_col..base_col + end_x.min(a_buf.len() - base_col)]
+            self.state.above_uv_nnz[p][base_col..base_col + end_x.min(a_buf.len() - base_col)]
                 .copy_from_slice(&a_buf[base_col..base_col + end_x.min(a_buf.len() - base_col)]);
-            self.left_uv_nnz[p][base_row..base_row + end_y.min(32 - base_row)]
+            self.state.left_uv_nnz[p][base_row..base_row + end_y.min(32 - base_row)]
                 .copy_from_slice(&l_buf[base_row..base_row + end_y.min(32 - base_row)]);
         }
         Ok((coefs, eobs))
@@ -1341,13 +1443,13 @@ impl<'a> Tile<'a> {
         ve: &[u8],
     ) -> Result<()> {
         let _ = (ue, ve);
-        let base_x = self.col * 8;
-        let base_y = self.row * 8;
+        let base_x = self.state.col * 8;
+        let base_y = self.state.row * 8;
         let max = self.frame.max;
         let w4 = BWH4[b.bs as usize][0] * 2;
         let h4 = BWH4[b.bs as usize][1] * 2;
-        let end_x = (2 * (self.frame.mi_cols - self.col)).min(w4);
-        let end_y = (2 * (self.frame.mi_rows - self.row)).min(h4);
+        let end_x = (2 * (self.frame.mi_cols - self.state.col)).min(w4);
+        let end_y = (2 * (self.frame.mi_rows - self.state.row)).min(h4);
         if b.intra {
             let step = 1usize << b.tx;
             let area = 1usize << (2 * b.tx as usize + 4);
@@ -1361,9 +1463,11 @@ impl<'a> Tile<'a> {
                     } else {
                         b.mode[0]
                     };
-                    let have_left = self.col > self.tile_col_start || x > 0;
-                    let have_above = self.row > 0 || y > 0;
+                    let have_left = self.state.col > self.state.tile_col_start || x > 0;
+                    let have_above = self.state.row > 0 || y > 0;
                     let not_right = x + step < end_x;
+                    let block_y = base_y + 4 * y;
+                    let above_shadow = block_y.is_multiple_of(64) && block_y > 0;
                     intra::predict(
                         self.frame,
                         0,
@@ -1375,6 +1479,7 @@ impl<'a> Tile<'a> {
                         have_left,
                         have_above,
                         not_right,
+                        above_shadow,
                     );
                     if !b.skip {
                         let block = &luma[n * area..(n + 1) * area];
@@ -1389,6 +1494,7 @@ impl<'a> Tile<'a> {
                                 if b.tx == 3 { 0 } else { scan::intra_type(mode) },
                                 self.cfg.lossless,
                                 max,
+                                &mut self.state.tx_scratch,
                             );
                         }
                     }
@@ -1402,11 +1508,11 @@ impl<'a> Tile<'a> {
             let area = 1usize << (2 * uvtx as usize + 4);
             let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
             let end_x =
-                (2 * (self.frame.mi_cols - self.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
+                (2 * (self.frame.mi_cols - self.state.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
             let end_y =
-                (2 * (self.frame.mi_rows - self.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
-            let base_x = (self.col * 8) >> ssx;
-            let base_y = (self.row * 8) >> ssy;
+                (2 * (self.frame.mi_rows - self.state.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
+            let base_x = (self.state.col * 8) >> ssx;
+            let base_y = (self.state.row * 8) >> ssy;
             for plane in 1..3 {
                 let coefs = if plane == 1 { u } else { v };
                 let mut n = 0;
@@ -1414,8 +1520,11 @@ impl<'a> Tile<'a> {
                 while y < end_y {
                     let mut x = 0;
                     while x < end_x {
-                        let have_left = self.col > self.tile_col_start || x > 0;
-                        let have_above = self.row > 0 || y > 0;
+                        let have_left = self.state.col > self.state.tile_col_start || x > 0;
+                        let have_above = self.state.row > 0 || y > 0;
+                        let csb = 64usize >> ssy;
+                        let block_y = base_y + 4 * y;
+                        let above_shadow = block_y.is_multiple_of(csb) && block_y > 0;
                         intra::predict(
                             self.frame,
                             plane,
@@ -1427,13 +1536,14 @@ impl<'a> Tile<'a> {
                             have_left,
                             have_above,
                             x + step < end_x,
+                            above_shadow,
                         );
                         if !b.skip {
                             let block = &coefs[n * area..(n + 1) * area];
                             if !block.iter().all(|&c| c == 0) {
                                 let stride = self.frame.pstride(plane);
-                                let off = (((self.row * 8) >> ssy) + 4 * y) * stride
-                                    + ((self.col * 8) >> ssx)
+                                let off = (((self.state.row * 8) >> ssy) + 4 * y) * stride
+                                    + ((self.state.col * 8) >> ssx)
                                     + 4 * x;
                                 transform::add_block(
                                     &mut self.frame.plane_mut(plane)[off..],
@@ -1443,6 +1553,7 @@ impl<'a> Tile<'a> {
                                     0,
                                     self.cfg.lossless,
                                     max,
+                                    &mut self.state.tx_scratch,
                                 );
                             }
                         }
@@ -1474,6 +1585,7 @@ impl<'a> Tile<'a> {
                                 0,
                                 self.cfg.lossless,
                                 max,
+                                &mut self.state.tx_scratch,
                             );
                         }
                         n += 1;
@@ -1485,10 +1597,12 @@ impl<'a> Tile<'a> {
                 let step = 1usize << uvtx;
                 let area = 1usize << (2 * uvtx as usize + 4);
                 let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
-                let end_x =
-                    (2 * (self.frame.mi_cols - self.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
-                let end_y =
-                    (2 * (self.frame.mi_rows - self.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
+                let end_x = (2 * (self.frame.mi_cols - self.state.col))
+                    .min(BWH4[b.bs as usize][0] * 2)
+                    >> ssx;
+                let end_y = (2 * (self.frame.mi_rows - self.state.row))
+                    .min(BWH4[b.bs as usize][1] * 2)
+                    >> ssy;
                 for plane in 1..3 {
                     let coefs = if plane == 1 { u } else { v };
                     let eobs = if plane == 1 { ue } else { ve };
@@ -1500,8 +1614,8 @@ impl<'a> Tile<'a> {
                             if eobs.get(n).copied().unwrap_or(0) != 0 {
                                 let block = &coefs[n * area..(n + 1) * area];
                                 let stride = self.frame.pstride(plane);
-                                let off = (((self.row * 8) >> ssy) + 4 * y) * stride
-                                    + ((self.col * 8) >> ssx)
+                                let off = (((self.state.row * 8) >> ssy) + 4 * y) * stride
+                                    + ((self.state.col * 8) >> ssx)
                                     + 4 * x;
                                 transform::add_block(
                                     &mut self.frame.plane_mut(plane)[off..],
@@ -1511,6 +1625,7 @@ impl<'a> Tile<'a> {
                                     0,
                                     self.cfg.lossless,
                                     max,
+                                    &mut self.state.tx_scratch,
                                 );
                             }
                             n += 1;
@@ -1556,8 +1671,8 @@ impl<'a> Tile<'a> {
                 let c = self.mode_context(
                     have_a,
                     have_l,
-                    self.above_mode[self.col + OFF[bs as usize]],
-                    self.left_mode[self.row7 + OFF[bs as usize]],
+                    self.state.above_mode[self.state.col + OFF[bs as usize]],
+                    self.state.left_mode[self.state.row7 + OFF[bs as usize]],
                 );
                 b.mode[0] = dec.tree(&flatten2(&INTER_MODE_TREE), &self.probs.mv_mode[c as usize]);
                 b.mode[1] = b.mode[0];
@@ -1567,18 +1682,20 @@ impl<'a> Tile<'a> {
             }
         }
         if self.cfg.filter_mode == 4 {
-            let c = if have_a && self.above_mode[self.col] >= 10 {
-                if have_l && self.left_mode[self.row7] >= 10 {
-                    if self.above_filter[self.col] == self.left_filter[self.row7] {
-                        self.left_filter[self.row7]
+            let c = if have_a && self.state.above_mode[self.state.col] >= 10 {
+                if have_l && self.state.left_mode[self.state.row7] >= 10 {
+                    if self.state.above_filter[self.state.col]
+                        == self.state.left_filter[self.state.row7]
+                    {
+                        self.state.left_filter[self.state.row7]
                     } else {
                         3
                     }
                 } else {
-                    self.above_filter[self.col]
+                    self.state.above_filter[self.state.col]
                 }
-            } else if have_l && self.left_mode[self.row7] >= 10 {
-                self.left_filter[self.row7]
+            } else if have_l && self.state.left_mode[self.state.row7] >= 10 {
+                self.state.left_filter[self.state.row7]
             } else {
                 3
             };
@@ -1594,8 +1711,8 @@ impl<'a> Tile<'a> {
             let c = self.mode_context(
                 have_a,
                 have_l,
-                self.above_mode[self.col],
-                self.left_mode[self.row7],
+                self.state.above_mode[self.state.col],
+                self.state.left_mode[self.state.row7],
             );
             for i in 0..4usize {
                 if i == 1 && bs == 10 {
@@ -1643,45 +1760,49 @@ impl<'a> Tile<'a> {
         } else {
             let c = if have_a {
                 if have_l {
-                    if self.above_comp[self.col] != 0 && self.left_comp[self.row7] != 0 {
+                    if self.state.above_comp[self.state.col] != 0
+                        && self.state.left_comp[self.state.row7] != 0
+                    {
                         4
-                    } else if self.above_comp[self.col] != 0 {
+                    } else if self.state.above_comp[self.state.col] != 0 {
                         2 + usize::from(
-                            self.left_intra[self.row7] != 0
-                                || i32::from(self.left_ref[self.row7])
+                            self.state.left_intra[self.state.row7] != 0
+                                || i32::from(self.state.left_ref[self.state.row7])
                                     == i32::from(self.cfg.fixcomp),
                         )
-                    } else if self.left_comp[self.row7] != 0 {
+                    } else if self.state.left_comp[self.state.row7] != 0 {
                         2 + usize::from(
-                            self.above_intra[self.col] != 0
-                                || i32::from(self.above_ref[self.col])
+                            self.state.above_intra[self.state.col] != 0
+                                || i32::from(self.state.above_ref[self.state.col])
                                     == i32::from(self.cfg.fixcomp),
                         )
                     } else {
                         usize::from(
-                            (self.above_intra[self.col] == 0
-                                && i32::from(self.above_ref[self.col])
+                            (self.state.above_intra[self.state.col] == 0
+                                && i32::from(self.state.above_ref[self.state.col])
                                     == i32::from(self.cfg.fixcomp))
-                                ^ (self.left_intra[self.row7] == 0
-                                    && i32::from(self.left_ref[self.row7])
+                                ^ (self.state.left_intra[self.state.row7] == 0
+                                    && i32::from(self.state.left_ref[self.state.row7])
                                         == i32::from(self.cfg.fixcomp)),
                         )
                     }
-                } else if self.above_comp[self.col] != 0 {
+                } else if self.state.above_comp[self.state.col] != 0 {
                     3
                 } else {
                     usize::from(
-                        self.above_intra[self.col] == 0
-                            && i32::from(self.above_ref[self.col]) == i32::from(self.cfg.fixcomp),
+                        self.state.above_intra[self.state.col] == 0
+                            && i32::from(self.state.above_ref[self.state.col])
+                                == i32::from(self.cfg.fixcomp),
                     )
                 }
             } else if have_l {
-                if self.left_comp[self.row7] != 0 {
+                if self.state.left_comp[self.state.row7] != 0 {
                     3
                 } else {
                     usize::from(
-                        self.left_intra[self.row7] == 0
-                            && i32::from(self.left_ref[self.row7]) == i32::from(self.cfg.fixcomp),
+                        self.state.left_intra[self.state.row7] == 0
+                            && i32::from(self.state.left_ref[self.state.row7])
+                                == i32::from(self.cfg.fixcomp),
                     )
                 }
             } else {
@@ -1699,20 +1820,22 @@ impl<'a> Tile<'a> {
             let v1 = self.cfg.varcomp[1];
             let c = if have_a {
                 if have_l {
-                    if self.above_intra[self.col] != 0 {
-                        if self.left_intra[self.row7] != 0 {
+                    if self.state.above_intra[self.state.col] != 0 {
+                        if self.state.left_intra[self.state.row7] != 0 {
                             2
                         } else {
-                            1 + 2 * usize::from(self.left_ref[self.row7] != v1)
+                            1 + 2 * usize::from(self.state.left_ref[self.state.row7] != v1)
                         }
-                    } else if self.left_intra[self.row7] != 0 {
-                        1 + 2 * usize::from(self.above_ref[self.col] != v1)
+                    } else if self.state.left_intra[self.state.row7] != 0 {
+                        1 + 2 * usize::from(self.state.above_ref[self.state.col] != v1)
                     } else {
-                        let refl = self.left_ref[self.row7];
-                        let refa = self.above_ref[self.col];
+                        let refl = self.state.left_ref[self.state.row7];
+                        let refa = self.state.above_ref[self.state.col];
                         if refl == refa && refl == v1 {
                             0
-                        } else if self.left_comp[self.row7] == 0 && self.above_comp[self.col] == 0 {
+                        } else if self.state.left_comp[self.state.row7] == 0
+                            && self.state.above_comp[self.state.col] == 0
+                        {
                             if (refa == self.cfg.fixcomp && refl == v0)
                                 || (refl == self.cfg.fixcomp && refa == v0)
                             {
@@ -1722,7 +1845,7 @@ impl<'a> Tile<'a> {
                             } else {
                                 1
                             }
-                        } else if self.left_comp[self.row7] == 0 {
+                        } else if self.state.left_comp[self.state.row7] == 0 {
                             if refa == v1 && refl != v1 {
                                 1
                             } else if refl == v1 && refa != v1 {
@@ -1730,7 +1853,7 @@ impl<'a> Tile<'a> {
                             } else {
                                 4
                             }
-                        } else if self.above_comp[self.col] == 0 {
+                        } else if self.state.above_comp[self.state.col] == 0 {
                             if refl == v1 && refa != v1 {
                                 1
                             } else if refa == v1 && refl != v1 {
@@ -1744,20 +1867,20 @@ impl<'a> Tile<'a> {
                             2
                         }
                     }
-                } else if self.above_intra[self.col] != 0 {
+                } else if self.state.above_intra[self.state.col] != 0 {
                     2
-                } else if self.above_comp[self.col] != 0 {
-                    4 * usize::from(self.above_ref[self.col] != v1)
+                } else if self.state.above_comp[self.state.col] != 0 {
+                    4 * usize::from(self.state.above_ref[self.state.col] != v1)
                 } else {
-                    3 * usize::from(self.above_ref[self.col] != v1)
+                    3 * usize::from(self.state.above_ref[self.state.col] != v1)
                 }
             } else if have_l {
-                if self.left_intra[self.row7] != 0 {
+                if self.state.left_intra[self.state.row7] != 0 {
                     2
-                } else if self.left_comp[self.row7] != 0 {
-                    4 * usize::from(self.left_ref[self.row7] != v1)
+                } else if self.state.left_comp[self.state.row7] != 0 {
+                    4 * usize::from(self.state.left_ref[self.state.row7] != v1)
                 } else {
-                    3 * usize::from(self.left_ref[self.row7] != v1)
+                    3 * usize::from(self.state.left_ref[self.state.row7] != v1)
                 }
             } else {
                 2
@@ -1766,40 +1889,47 @@ impl<'a> Tile<'a> {
             self.counts.comp_ref[c][bit as usize] += 1;
             b.refs[var_idx] = self.cfg.varcomp[usize::from(bit)] as i8 + 1;
         } else {
-            let c = if have_a && self.above_intra[self.col] == 0 {
-                if have_l && self.left_intra[self.row7] == 0 {
-                    if self.left_comp[self.row7] != 0 {
-                        if self.above_comp[self.col] != 0 {
+            let c = if have_a && self.state.above_intra[self.state.col] == 0 {
+                if have_l && self.state.left_intra[self.state.row7] == 0 {
+                    if self.state.left_comp[self.state.row7] != 0 {
+                        if self.state.above_comp[self.state.col] != 0 {
                             1 + usize::from(
                                 self.cfg.fixcomp == 0
-                                    || self.left_ref[self.row7] == 0
-                                    || self.above_ref[self.col] == 0,
+                                    || self.state.left_ref[self.state.row7] == 0
+                                    || self.state.above_ref[self.state.col] == 0,
                             )
                         } else {
-                            3 * usize::from(self.above_ref[self.col] == 0)
+                            3 * usize::from(self.state.above_ref[self.state.col] == 0)
                                 + usize::from(
-                                    self.cfg.fixcomp == 0 || self.left_ref[self.row7] == 0,
+                                    self.cfg.fixcomp == 0
+                                        || self.state.left_ref[self.state.row7] == 0,
                                 )
                         }
-                    } else if self.above_comp[self.col] != 0 {
-                        3 * usize::from(self.left_ref[self.row7] == 0)
-                            + usize::from(self.cfg.fixcomp == 0 || self.above_ref[self.col] == 0)
+                    } else if self.state.above_comp[self.state.col] != 0 {
+                        3 * usize::from(self.state.left_ref[self.state.row7] == 0)
+                            + usize::from(
+                                self.cfg.fixcomp == 0 || self.state.above_ref[self.state.col] == 0,
+                            )
                     } else {
-                        2 * usize::from(self.left_ref[self.row7] == 0)
-                            + 2 * usize::from(self.above_ref[self.col] == 0)
+                        2 * usize::from(self.state.left_ref[self.state.row7] == 0)
+                            + 2 * usize::from(self.state.above_ref[self.state.col] == 0)
                     }
-                } else if self.above_intra[self.col] != 0 {
+                } else if self.state.above_intra[self.state.col] != 0 {
                     2
-                } else if self.above_comp[self.col] != 0 {
-                    1 + usize::from(self.cfg.fixcomp == 0 || self.above_ref[self.col] == 0)
+                } else if self.state.above_comp[self.state.col] != 0 {
+                    1 + usize::from(
+                        self.cfg.fixcomp == 0 || self.state.above_ref[self.state.col] == 0,
+                    )
                 } else {
-                    4 * usize::from(self.above_ref[self.col] == 0)
+                    4 * usize::from(self.state.above_ref[self.state.col] == 0)
                 }
-            } else if have_l && self.left_intra[self.row7] == 0 {
-                if self.left_comp[self.row7] != 0 {
-                    1 + usize::from(self.cfg.fixcomp == 0 || self.left_ref[self.row7] == 0)
+            } else if have_l && self.state.left_intra[self.state.row7] == 0 {
+                if self.state.left_comp[self.state.row7] != 0 {
+                    1 + usize::from(
+                        self.cfg.fixcomp == 0 || self.state.left_ref[self.state.row7] == 0,
+                    )
                 } else {
-                    4 * usize::from(self.left_ref[self.row7] == 0)
+                    4 * usize::from(self.state.left_ref[self.state.row7] == 0)
                 }
             } else {
                 2
@@ -1823,74 +1953,78 @@ impl<'a> Tile<'a> {
         let fix = i32::from(self.cfg.fixcomp) == 1;
         if have_a {
             if have_l {
-                if self.left_intra[self.row7] != 0 {
-                    if self.above_intra[self.col] != 0 {
+                if self.state.left_intra[self.state.row7] != 0 {
+                    if self.state.above_intra[self.state.col] != 0 {
                         2
-                    } else if self.above_comp[self.col] != 0 {
-                        1 + 2 * usize::from(fix || self.above_ref[self.col] == 1)
-                    } else if self.above_ref[self.col] == 0 {
+                    } else if self.state.above_comp[self.state.col] != 0 {
+                        1 + 2 * usize::from(fix || self.state.above_ref[self.state.col] == 1)
+                    } else if self.state.above_ref[self.state.col] == 0 {
                         3
                     } else {
-                        4 * usize::from(self.above_ref[self.col] == 1)
+                        4 * usize::from(self.state.above_ref[self.state.col] == 1)
                     }
-                } else if self.above_intra[self.col] != 0 {
-                    if self.left_comp[self.row7] != 0 {
-                        1 + 2 * usize::from(fix || self.left_ref[self.row7] == 1)
-                    } else if self.left_ref[self.row7] == 0 {
+                } else if self.state.above_intra[self.state.col] != 0 {
+                    if self.state.left_comp[self.state.row7] != 0 {
+                        1 + 2 * usize::from(fix || self.state.left_ref[self.state.row7] == 1)
+                    } else if self.state.left_ref[self.state.row7] == 0 {
                         3
                     } else {
-                        4 * usize::from(self.left_ref[self.row7] == 1)
+                        4 * usize::from(self.state.left_ref[self.state.row7] == 1)
                     }
-                } else if self.above_comp[self.col] != 0 {
-                    if self.left_comp[self.row7] != 0 {
-                        if self.left_ref[self.row7] == self.above_ref[self.col] {
-                            3 * usize::from(fix || self.left_ref[self.row7] == 1)
+                } else if self.state.above_comp[self.state.col] != 0 {
+                    if self.state.left_comp[self.state.row7] != 0 {
+                        if self.state.left_ref[self.state.row7]
+                            == self.state.above_ref[self.state.col]
+                        {
+                            3 * usize::from(fix || self.state.left_ref[self.state.row7] == 1)
                         } else {
                             2
                         }
-                    } else if self.left_ref[self.row7] == 0 {
-                        1 + 2 * usize::from(fix || self.above_ref[self.col] == 1)
+                    } else if self.state.left_ref[self.state.row7] == 0 {
+                        1 + 2 * usize::from(fix || self.state.above_ref[self.state.col] == 1)
                     } else {
-                        3 * usize::from(self.left_ref[self.row7] == 1)
-                            + usize::from(fix || self.above_ref[self.col] == 1)
+                        3 * usize::from(self.state.left_ref[self.state.row7] == 1)
+                            + usize::from(fix || self.state.above_ref[self.state.col] == 1)
                     }
-                } else if self.left_comp[self.row7] != 0 {
-                    if self.above_ref[self.col] == 0 {
-                        1 + 2 * usize::from(fix || self.left_ref[self.row7] == 1)
+                } else if self.state.left_comp[self.state.row7] != 0 {
+                    if self.state.above_ref[self.state.col] == 0 {
+                        1 + 2 * usize::from(fix || self.state.left_ref[self.state.row7] == 1)
                     } else {
-                        3 * usize::from(self.above_ref[self.col] == 1)
-                            + usize::from(fix || self.left_ref[self.row7] == 1)
+                        3 * usize::from(self.state.above_ref[self.state.col] == 1)
+                            + usize::from(fix || self.state.left_ref[self.state.row7] == 1)
                     }
-                } else if self.above_ref[self.col] == 0 {
-                    if self.left_ref[self.row7] == 0 {
+                } else if self.state.above_ref[self.state.col] == 0 {
+                    if self.state.left_ref[self.state.row7] == 0 {
                         3
                     } else {
-                        4 * usize::from(self.left_ref[self.row7] == 1)
+                        4 * usize::from(self.state.left_ref[self.state.row7] == 1)
                     }
-                } else if self.left_ref[self.row7] == 0 {
-                    4 * usize::from(self.above_ref[self.col] == 1)
+                } else if self.state.left_ref[self.state.row7] == 0 {
+                    4 * usize::from(self.state.above_ref[self.state.col] == 1)
                 } else {
-                    2 * usize::from(self.left_ref[self.row7] == 1)
-                        + 2 * usize::from(self.above_ref[self.col] == 1)
+                    2 * usize::from(self.state.left_ref[self.state.row7] == 1)
+                        + 2 * usize::from(self.state.above_ref[self.state.col] == 1)
                 }
-            } else if self.above_intra[self.col] != 0
-                || (self.above_comp[self.col] == 0 && self.above_ref[self.col] == 0)
+            } else if self.state.above_intra[self.state.col] != 0
+                || (self.state.above_comp[self.state.col] == 0
+                    && self.state.above_ref[self.state.col] == 0)
             {
                 2
-            } else if self.above_comp[self.col] != 0 {
-                3 * usize::from(fix || self.above_ref[self.col] == 1)
+            } else if self.state.above_comp[self.state.col] != 0 {
+                3 * usize::from(fix || self.state.above_ref[self.state.col] == 1)
             } else {
-                4 * usize::from(self.above_ref[self.col] == 1)
+                4 * usize::from(self.state.above_ref[self.state.col] == 1)
             }
         } else if have_l {
-            if self.left_intra[self.row7] != 0
-                || (self.left_comp[self.row7] == 0 && self.left_ref[self.row7] == 0)
+            if self.state.left_intra[self.state.row7] != 0
+                || (self.state.left_comp[self.state.row7] == 0
+                    && self.state.left_ref[self.state.row7] == 0)
             {
                 2
-            } else if self.left_comp[self.row7] != 0 {
-                3 * usize::from(fix || self.left_ref[self.row7] == 1)
+            } else if self.state.left_comp[self.state.row7] != 0 {
+                3 * usize::from(fix || self.state.left_ref[self.state.row7] == 1)
             } else {
-                4 * usize::from(self.left_ref[self.row7] == 1)
+                4 * usize::from(self.state.left_ref[self.state.row7] == 1)
             }
         } else {
             2
@@ -1899,8 +2033,8 @@ impl<'a> Tile<'a> {
 
     fn clamp_mv(&self, mv: Mv) -> Mv {
         Mv {
-            x: mv.x.clamp(self.min_mv.0, self.max_mv.0),
-            y: mv.y.clamp(self.min_mv.1, self.max_mv.1),
+            x: mv.x.clamp(self.state.min_mv.0, self.state.max_mv.0),
+            y: mv.y.clamp(self.state.min_mv.1, self.state.max_mv.1),
         }
     }
 
@@ -2055,12 +2189,12 @@ impl<'a> Tile<'a> {
                     return r;
                 }
             }
-            if self.row > 0 {
-                let i = (self.row - 1) * self.frame.mi_cols + self.col;
+            if self.state.row > 0 {
+                let i = (self.state.row - 1) * self.frame.mi_cols + self.state.col;
                 let rf = self.frame.mi[i].refs;
                 if rf[0] == ref_frame {
                     if let Some(r) = return_mv(
-                        self.above_mv[2 * self.col + (sb as usize & 1)][0],
+                        self.state.above_mv[2 * self.state.col + (sb as usize & 1)][0],
                         &mut mem,
                         &mut mem_sub,
                     ) {
@@ -2068,7 +2202,7 @@ impl<'a> Tile<'a> {
                     }
                 } else if rf[1] == ref_frame {
                     if let Some(r) = return_mv(
-                        self.above_mv[2 * self.col + (sb as usize & 1)][1],
+                        self.state.above_mv[2 * self.state.col + (sb as usize & 1)][1],
                         &mut mem,
                         &mut mem_sub,
                     ) {
@@ -2076,12 +2210,12 @@ impl<'a> Tile<'a> {
                     }
                 }
             }
-            if self.col > self.tile_col_start {
-                let i = self.row * self.frame.mi_cols + self.col - 1;
+            if self.state.col > self.state.tile_col_start {
+                let i = self.state.row * self.frame.mi_cols + self.state.col - 1;
                 let rf = self.frame.mi[i].refs;
                 if rf[0] == ref_frame {
                     if let Some(r) = return_mv(
-                        self.left_mv[2 * self.row7 + ((sb as usize) >> 1)][0],
+                        self.state.left_mv[2 * self.state.row7 + ((sb as usize) >> 1)][0],
                         &mut mem,
                         &mut mem_sub,
                     ) {
@@ -2089,7 +2223,7 @@ impl<'a> Tile<'a> {
                     }
                 } else if rf[1] == ref_frame {
                     if let Some(r) = return_mv(
-                        self.left_mv[2 * self.row7 + ((sb as usize) >> 1)][1],
+                        self.state.left_mv[2 * self.state.row7 + ((sb as usize) >> 1)][1],
                         &mut mem,
                         &mut mem_sub,
                     ) {
@@ -2100,12 +2234,12 @@ impl<'a> Tile<'a> {
         }
         let cand = &MV_REF_BLK_OFF[0]; // replaced below by bs-specific table
         let _ = cand;
-        let offs = &MV_REF_BLK_OFF[self.bs as usize];
+        let offs = &MV_REF_BLK_OFF[self.state.bs as usize];
         let start = if sb >= 0 { 2 } else { 0 };
         for i in start..8 {
-            let c = offs[i][0] as i32 + self.col as i32;
-            let r = offs[i][1] as i32 + self.row as i32;
-            if c >= self.tile_col_start as i32
+            let c = offs[i][0] as i32 + self.state.col as i32;
+            let r = offs[i][1] as i32 + self.state.row as i32;
+            if c >= self.state.tile_col_start as i32
                 && c < self.frame.mi_cols as i32
                 && r >= 0
                 && r < self.frame.mi_rows as i32
@@ -2132,7 +2266,7 @@ impl<'a> Tile<'a> {
         }
         if self.cfg.use_prev_mvs {
             if let Some(prev) = self.prev {
-                let i = self.row * prev.mi_cols + self.col;
+                let i = self.state.row * prev.mi_cols + self.state.col;
                 if i < prev.mi.len() {
                     let rf = prev.mi[i].refs;
                     if rf[0] == ref_frame {
@@ -2156,9 +2290,9 @@ impl<'a> Tile<'a> {
         };
         let cur_bias = bias(ref_frame);
         for i in 0..8 {
-            let c = offs[i][0] as i32 + self.col as i32;
-            let r = offs[i][1] as i32 + self.row as i32;
-            if c >= self.tile_col_start as i32
+            let c = offs[i][0] as i32 + self.state.col as i32;
+            let r = offs[i][1] as i32 + self.state.row as i32;
+            if c >= self.state.tile_col_start as i32
                 && c < self.frame.mi_cols as i32
                 && r >= 0
                 && r < self.frame.mi_rows as i32
@@ -2188,7 +2322,7 @@ impl<'a> Tile<'a> {
         }
         if self.cfg.use_prev_mvs {
             if let Some(prev) = self.prev {
-                let i = self.row * prev.mi_cols + self.col;
+                let i = self.state.row * prev.mi_cols + self.state.col;
                 if i < prev.mi.len() {
                     let rf = prev.mi[i].refs;
                     let mvs = prev.mv[i];
@@ -2227,7 +2361,7 @@ impl<'a> Tile<'a> {
         let mut regions: [(usize, usize, usize, usize, usize); 4] = [(0, 0, 0, 0, 0); 4];
         let count;
         let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
-        self.cur_refs = b.refs;
+        self.state.cur_refs = b.refs;
         let mut cregions: [(usize, usize, usize, usize, Mv, Mv); 4] =
             [(0, 0, 0, 0, Mv::default(), Mv::default()); 4];
         let mut ccount = 1;
@@ -2361,27 +2495,32 @@ impl<'a> Tile<'a> {
                 }
             }
         }
-        let mut buf = [0u16; 64 * 64];
-        let mut buf2 = [0u16; 64 * 64];
-        for (x, y, w, h, bi) in regions[..count].iter().copied() {
-            self.mc_ref(0, 0, x, y, w, h, b.mv[bi][0], b.filter, &mut buf[..w * h])?;
-            if b.comp {
-                self.mc_ref(1, 0, x, y, w, h, b.mv[bi][1], b.filter, &mut buf2[..w * h])?;
-                inter::average(&mut buf[..w * h], &buf2[..w * h], w * h);
-            }
-            inter::put(self.frame, 0, x, y, w, h, &buf[..w * h]);
-        }
-        for (x, y, w, h, mv0, mv1) in cregions[..ccount].iter().copied() {
-            for plane in 1..3 {
-                self.mc_ref(0, plane, x, y, w, h, mv0, b.filter, &mut buf[..w * h])?;
+        let mut buf = std::mem::take(&mut self.state.pred);
+        let mut buf2 = std::mem::take(&mut self.state.pred2);
+        let result = (|| -> Result<()> {
+            for (x, y, w, h, bi) in regions[..count].iter().copied() {
+                self.mc_ref(0, 0, x, y, w, h, b.mv[bi][0], b.filter, &mut buf[..w * h])?;
                 if b.comp {
-                    self.mc_ref(1, plane, x, y, w, h, mv1, b.filter, &mut buf2[..w * h])?;
+                    self.mc_ref(1, 0, x, y, w, h, b.mv[bi][1], b.filter, &mut buf2[..w * h])?;
                     inter::average(&mut buf[..w * h], &buf2[..w * h], w * h);
                 }
-                inter::put(self.frame, plane, x, y, w, h, &buf[..w * h]);
+                inter::put(self.frame, 0, x, y, w, h, &buf[..w * h]);
             }
-        }
-        Ok(())
+            for (x, y, w, h, mv0, mv1) in cregions[..ccount].iter().copied() {
+                for plane in 1..3 {
+                    self.mc_ref(0, plane, x, y, w, h, mv0, b.filter, &mut buf[..w * h])?;
+                    if b.comp {
+                        self.mc_ref(1, plane, x, y, w, h, mv1, b.filter, &mut buf2[..w * h])?;
+                        inter::average(&mut buf[..w * h], &buf2[..w * h], w * h);
+                    }
+                    inter::put(self.frame, plane, x, y, w, h, &buf[..w * h]);
+                }
+            }
+            Ok(())
+        })();
+        self.state.pred = buf;
+        self.state.pred2 = buf2;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2397,7 +2536,7 @@ impl<'a> Tile<'a> {
         filter: u8,
         out: &mut [u16],
     ) -> Result<()> {
-        let slot = self.cfg.ref_slot[(self.cur_refs[j] - 1) as usize];
+        let slot = self.cfg.ref_slot[(self.state.cur_refs[j] - 1) as usize];
         if slot < 0 {
             return Err(Error::Invalid("VP9 missing reference".into()));
         }
@@ -2422,7 +2561,7 @@ impl<'a> Tile<'a> {
             scale,
             [16, 16],
             out,
-            &mut self.scratch,
+            &mut self.state.scratch,
             [self.frame.mi_cols, self.frame.mi_rows],
         );
         Ok(())

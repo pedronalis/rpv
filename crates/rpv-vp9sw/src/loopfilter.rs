@@ -13,38 +13,50 @@ fn round2(x: i32, n: u32) -> i32 {
     (x + (1 << (n - 1))) >> n
 }
 
-#[inline]
-fn filter4(v: i32, lo: i32, hi: i32) -> i32 {
-    v.clamp(lo, hi)
+/// Prefix sums of the mirrored window for the flat filter. `N` is a
+/// compile-time constant, so the boundary clamps fold into constant indices
+/// and the loops unroll.
+#[inline(always)]
+fn flat_sums<const N: i32>(vals: &[i32; 16], out: &mut [i32; 14]) {
+    let base_off = -2 * N;
+    let count = (4 * N) as usize;
+    let mut pref = [0i32; 29];
+    let mut acc = 0i32;
+    for k in 0..count {
+        let clamped = clip3(-(N + 1), N, base_off + k as i32);
+        acc += vals[(clamped + 8) as usize];
+        pref[k + 1] = acc;
+    }
+    for i in -N..N {
+        let lo_i = i - N;
+        let hi_i = i + N;
+        out[(i + N) as usize] = pref[(hi_i - base_off + 1) as usize]
+            - pref[(lo_i - base_off) as usize]
+            + vals[(i + 8) as usize];
+    }
 }
 
 /// Filters one edge pixel. `VERT` selects the sample direction: vertical
 /// edges read across columns in one row, horizontal edges across rows in one
 /// column. `idx` holds the clamped coordinates for the whole 8-tap reach,
-/// computed once per edge instead of once per pixel.
+/// computed once per edge instead of once per pixel. `SIZE` and `SHIFT` are
+/// compile-time so the size branches vanish and the flat filter unrolls.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn filter_pixel<const VERT: bool>(
+fn filter_pixel<const VERT: bool, const SIZE: u8, const SHIFT: u8>(
     plane: &mut [u16],
     stride: usize,
     idx: &[usize; 16],
     base: usize,
-    limit8: i32,
-    blimit8: i32,
-    thresh8: i32,
-    size: u8,
-    depth: u8,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
     max: i32,
 ) {
-    // Section 8.8.5.1: strengths and flat thresholds scale with bit depth.
-    let shift = i32::from(depth - 8);
-    let limit = limit8 << shift;
-    let blimit = blimit8 << shift;
-    let thresh = thresh8 << shift;
-    let flat_thresh = 1i32 << shift;
-    let lo = -(1i32 << (depth - 1));
-    let hi = (1i32 << (depth - 1)) - 1;
-    let mid = 0x80 << shift;
+    let lo = -(1i32 << (7 + SHIFT));
+    let hi = (1i32 << (7 + SHIFT)) - 1;
+    let mid = 0x80 << SHIFT;
+    let flat_thresh = 1i32 << SHIFT;
 
     macro_rules! get {
         ($o:expr) => {
@@ -81,7 +93,7 @@ fn filter_pixel<const VERT: bool>(
         return;
     }
     let mut flat = true;
-    if size >= 1 {
+    if SIZE >= 1 {
         flat = (p1 - p0).abs() <= flat_thresh
             && (q1 - q0).abs() <= flat_thresh
             && (p2 - p0).abs() <= flat_thresh
@@ -92,7 +104,7 @@ fn filter_pixel<const VERT: bool>(
     let mut flat2 = true;
     let (mut p4, mut p5, mut p6, mut p7) = (p3, p2, p1, p0);
     let (mut q4, mut q5, mut q6, mut q7) = (q3, q2, q1, q0);
-    if size >= 2 {
+    if SIZE >= 2 {
         (p4, p5, p6, p7) = (get!(-5), get!(-6), get!(-7), get!(-8));
         (q4, q5, q6, q7) = (get!(4), get!(5), get!(6), get!(7));
         flat2 = (p7 - p0).abs() <= flat_thresh
@@ -104,50 +116,128 @@ fn filter_pixel<const VERT: bool>(
             && (p4 - p0).abs() <= flat_thresh
             && (q4 - q0).abs() <= flat_thresh;
     }
-    if size == 0 || !flat {
+    if SIZE == 0 || !flat {
         let ps1 = p1 - mid;
         let ps0 = p0 - mid;
         let qs0 = q0 - mid;
         let qs1 = q1 - mid;
-        let mut f = if hev { filter4(ps1 - qs1, lo, hi) } else { 0 };
-        f = filter4(f + 3 * (qs0 - ps0), lo, hi);
-        let f1 = filter4(f + 4, lo, hi) >> 3;
-        let f2 = filter4(f + 3, lo, hi) >> 3;
-        put!(0, filter4(qs0 - f1, lo, hi) + mid);
-        put!(-1, filter4(ps0 + f2, lo, hi) + mid);
+        let mut f = if hev { clip3(lo, hi, ps1 - qs1) } else { 0 };
+        f = clip3(lo, hi, f + 3 * (qs0 - ps0));
+        let f1 = clip3(lo, hi, f + 4) >> 3;
+        let f2 = clip3(lo, hi, f + 3) >> 3;
+        put!(0, clip3(lo, hi, qs0 - f1) + mid);
+        put!(-1, clip3(lo, hi, ps0 + f2) + mid);
         if !hev {
             let f = round2(f1, 1);
-            put!(1, filter4(qs1 - f, lo, hi) + mid);
-            put!(-2, filter4(ps1 + f, lo, hi) + mid);
+            put!(1, clip3(lo, hi, qs1 - f) + mid);
+            put!(-2, clip3(lo, hi, ps1 + f) + mid);
         }
     } else {
-        let log2 = if size == 1 || !flat2 { 3 } else { 4 };
+        let log2 = if SIZE == 1 || !flat2 { 3 } else { 4 };
         let n = (1i32 << (log2 - 1)) - 1;
-        // The flat filter is a moving average of the same 2n+1 samples: build
-        // one prefix sum over the clamped reach instead of re-reading and
-        // re-adding the window for every output sample.
         let vals = [
             p7, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q7,
         ];
-        let base_off = -2 * n;
-        let count = (4 * n) as usize;
-        let mut ext = [0i32; 32];
-        for (k, slot) in ext.iter_mut().enumerate().take(count) {
-            let clamped = clip3(-(n + 1), n, base_off + k as i32);
-            *slot = vals[(clamped + 8) as usize];
+        let mut sums = [0i32; 14];
+        if log2 == 4 {
+            flat_sums::<7>(&vals, &mut sums);
+        } else {
+            flat_sums::<3>(&vals, &mut sums);
         }
-        let mut pref = [0i32; 33];
-        for k in 0..count {
-            pref[k + 1] = pref[k] + ext[k];
-        }
-        for i in -n..n {
-            let lo = i - n;
-            let hi = i + n;
-            let sum = pref[(hi - base_off + 1) as usize] - pref[(lo - base_off) as usize]
-                + vals[(i + 8) as usize];
-            put!(i, round2(sum, log2 as u32));
+        for k in 0..(2 * n) {
+            put!(k - n, round2(sums[k as usize], log2 as u32));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn filter_run<const VERT: bool, const SIZE: u8, const SHIFT: u8>(
+    plane: &mut [u16],
+    stride: usize,
+    idx: &[usize; 16],
+    base: usize,
+    count: usize,
+    step: usize,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
+    max: i32,
+) {
+    for k in 0..count {
+        filter_pixel::<VERT, SIZE, SHIFT>(
+            plane,
+            stride,
+            idx,
+            base + k * step,
+            limit,
+            blimit,
+            thresh,
+            max,
+        );
+    }
+}
+
+macro_rules! dispatch_size {
+    ($size:expr, $vert:expr, $shift:expr, $plane:expr, $stride:expr, $idx:expr, $base:expr, $count:expr, $step:expr, $limit:expr, $blimit:expr, $thresh:expr, $max:expr) => {
+        match ($size, $vert, $shift) {
+            (0, false, 0) => filter_run::<false, 0, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (0, false, 2) => filter_run::<false, 0, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (0, false, 4) => filter_run::<false, 0, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (0, true, 0) => filter_run::<true, 0, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (0, true, 2) => filter_run::<true, 0, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (0, true, 4) => filter_run::<true, 0, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, false, 0) => filter_run::<false, 1, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, false, 2) => filter_run::<false, 1, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, false, 4) => filter_run::<false, 1, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, true, 0) => filter_run::<true, 1, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, true, 2) => filter_run::<true, 1, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (1, true, 4) => filter_run::<true, 1, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, false, 0) => filter_run::<false, 2, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, false, 2) => filter_run::<false, 2, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, false, 4) => filter_run::<false, 2, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, true, 0) => filter_run::<true, 2, 0>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, true, 2) => filter_run::<true, 2, 2>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            (_, true, 4) => filter_run::<true, 2, 4>(
+                $plane, $stride, $idx, $base, $count, $step, $limit, $blimit, $thresh, $max,
+            ),
+            _ => unreachable!(),
+        }
+    };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,6 +258,8 @@ fn filter_plane(
     sb_col_start: usize,
     sb_col_end: usize,
     x_origin: usize,
+    sb_row_start: usize,
+    sb_row_end: usize,
 ) {
     let shift = if cfg.lf_sharp > 4 {
         2
@@ -176,8 +268,8 @@ fn filter_plane(
     } else {
         0
     };
-    let sb_rows = mi_rows.div_ceil(8);
-    for sb_row in 0..sb_rows {
+    let depth_shift = depth - 8;
+    for sb_row in sb_row_start..sb_row_end {
         let row = sb_row * 8;
         for sb_col in sb_col_start..sb_col_end {
             let col = sb_col * 8;
@@ -220,18 +312,26 @@ fn filter_plane(
                             };
                         }
                     }
-                    for i in 0..edge_len {
+                    let mut i = 0usize;
+                    while i < edge_len {
                         let (x, y) = if vert {
                             (col * 8 + edge * (4 << sub_x), row * 8 + (i << sub_y))
                         } else {
                             (col * 8 + (i << sub_x), row * 8 + edge * (4 << sub_y))
                         };
+                        // Pixels inside one 8x8 mode-info cell share every
+                        // threshold; run them as one fixed-size batch.
+                        let v_coord = if vert { y } else { x };
+                        let mut run = ((8 - (v_coord & 7)) >> sub).max(1);
+                        run = run.min(edge_len - i);
                         if x >= mi_cols * 8 || y >= mi_rows * 8 {
+                            i += run;
                             continue;
                         }
                         let loop_col = ((x >> 3) >> sub_x) << sub_x;
                         let loop_row = ((y >> 3) >> sub_y) << sub_y;
                         if loop_col >= mi_cols || loop_row >= mi_rows {
+                            i += run;
                             continue;
                         }
                         let m = mi[loop_row * mi_cols + loop_col];
@@ -254,12 +354,12 @@ fn filter_plane(
                         } else {
                             (y as usize).is_multiple_of(8 * crate::block::bwh4(sb_size)[1])
                         };
-                        let tx_edge = if !vert
+                        let tx_edge_special = !vert
                             && sub_x == 1
                             && mi_cols % 2 == 1
                             && edge % 2 == 1
-                            && x + 8 >= mi_cols * 8
-                        {
+                            && x + 8 >= mi_cols * 8;
+                        let tx_edge = if tx_edge_special {
                             false
                         } else {
                             edge % (1usize << tx) == 0
@@ -268,14 +368,19 @@ fn filter_plane(
                             || y >= mi_rows * 8
                             || (vert && x == 0)
                             || (!vert && y == 0));
-                        let apply = on_screen && (block_edge || (tx_edge && (intra || !skip)));
-                        if !apply {
+                        let apply_all = on_screen && tx_edge && (intra || !skip);
+                        let apply_first = on_screen && block_edge;
+                        if !apply_all && !apply_first {
+                            i += run;
                             continue;
                         }
+                        if tx_edge_special {
+                            run = 1;
+                        }
                         let is32_edge = edge.is_multiple_of(8);
-                        let base = if tx == 0 && is32_edge { 1 } else { tx.min(2) };
-                        let mut filter_size = base;
-                        if base == 2
+                        let base_size = if tx == 0 && is32_edge { 1 } else { tx.min(2) };
+                        let mut filter_size = base_size;
+                        if base_size == 2
                             && ((vert && sub_x == 1 && (x >> 3) == mi_cols - 1)
                                 || (!vert && sub_y == 1 && (y >> 3) == mi_rows - 1))
                         {
@@ -286,44 +391,56 @@ fn filter_plane(
                         let mode_type = usize::from(!intra && m.mode != 12);
                         let lvl = cfg.lflvl[seg][ref_idx.min(3)][mode_type] as i32;
                         if lvl <= 0 {
+                            i += run;
                             continue;
                         }
-                        let limit = if cfg.lf_sharp > 0 {
+                        let limit8 = if cfg.lf_sharp > 0 {
                             clip3(1, 9 - cfg.lf_sharp as i32, lvl >> shift)
                         } else {
                             (lvl >> shift).max(1)
                         };
-                        let blimit = 2 * (lvl + 2) + limit;
-                        let thresh = lvl >> 4;
+                        let blimit8 = 2 * (lvl + 2) + limit8;
+                        let thresh8 = lvl >> 4;
+                        let scale = 1i32 << depth_shift;
+                        let (limit, blimit, thresh) =
+                            (limit8 * scale, blimit8 * scale, thresh8 * scale);
+                        let count = 1;
                         let px = (x >> sub_x) - x_origin;
                         let py = y >> sub_y;
                         if vert {
-                            filter_pixel::<true>(
+                            dispatch_size!(
+                                filter_size,
+                                true,
+                                depth_shift,
                                 plane,
                                 stride,
                                 &v_idx,
                                 py as usize * stride,
+                                count,
+                                stride,
                                 limit,
                                 blimit,
                                 thresh,
-                                filter_size,
-                                depth,
-                                max,
+                                max
                             );
                         } else {
-                            filter_pixel::<false>(
+                            dispatch_size!(
+                                filter_size,
+                                false,
+                                depth_shift,
                                 plane,
                                 stride,
                                 &h_idx,
                                 px as usize,
+                                count,
+                                1,
                                 limit,
                                 blimit,
                                 thresh,
-                                filter_size,
-                                depth,
-                                max,
+                                max
                             );
                         }
+                        i += count;
                     }
                 }
             }
@@ -331,13 +448,12 @@ fn filter_plane(
     }
 }
 
-pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> {
+/// Applies the loop filter to one superblock row. Called by the pipeline
+/// thread while the decoder reconstructs the next row.
+pub(crate) fn apply_row(frame: &mut Frame, cfg: &Cfg, sb_row: usize) -> Result<()> {
     if cfg.lf_level == 0 {
         return Ok(());
     }
-    // Planes never interact, so they can be filtered concurrently. Edges of a
-    // single plane do interact across superblock boundaries (measured: a
-    // column-parallel version diverged), so the per-plane pass stays serial.
     let Frame {
         y,
         u,
@@ -361,6 +477,107 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
     let mi = mi.as_slice();
     let sb_cols = mi_cols.div_ceil(8);
     let (cw, ch) = (w >> ss_x, h >> ss_y);
+    // Planes are independent; filtering them concurrently keeps one row of
+    // luma and both chroma planes inside a single row's budget.
+    std::thread::scope(|scope| -> Result<()> {
+        let ul = std::thread::Builder::new().spawn_scoped(scope, move || {
+            filter_plane(
+                u.as_mut_slice(),
+                uv_stride,
+                cw,
+                ch,
+                ss_x,
+                ss_y,
+                true,
+                mi,
+                mi_cols,
+                mi_rows,
+                cfg,
+                depth,
+                max,
+                0,
+                sb_cols,
+                0,
+                sb_row,
+                sb_row + 1,
+            );
+        })?;
+        let vl = std::thread::Builder::new().spawn_scoped(scope, move || {
+            filter_plane(
+                v.as_mut_slice(),
+                uv_stride,
+                cw,
+                ch,
+                ss_x,
+                ss_y,
+                true,
+                mi,
+                mi_cols,
+                mi_rows,
+                cfg,
+                depth,
+                max,
+                0,
+                sb_cols,
+                0,
+                sb_row,
+                sb_row + 1,
+            );
+        })?;
+        filter_plane(
+            y.as_mut_slice(),
+            stride,
+            w,
+            h,
+            0,
+            0,
+            false,
+            mi,
+            mi_cols,
+            mi_rows,
+            cfg,
+            depth,
+            max,
+            0,
+            sb_cols,
+            0,
+            sb_row,
+            sb_row + 1,
+        );
+        ul.join().expect("VP9 loop-filter worker panicked");
+        vl.join().expect("VP9 loop-filter worker panicked");
+        Ok(())
+    })
+}
+
+pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> {
+    if cfg.lf_level == 0 {
+        return Ok(());
+    }
+    let Frame {
+        y,
+        u,
+        v,
+        mi,
+        mi_cols,
+        mi_rows,
+        stride,
+        uv_stride,
+        ss_x,
+        ss_y,
+        depth,
+        max,
+        ..
+    } = frame;
+    let (mi_cols, mi_rows, stride, uv_stride, ss_x, ss_y, depth, max) = (
+        *mi_cols, *mi_rows, *stride, *uv_stride, *ss_x, *ss_y, *depth, *max,
+    );
+    let w = mi_cols * 8;
+    let h = mi_rows * 8;
+    let mi = mi.as_slice();
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let (cw, ch) = (w >> ss_x, h >> ss_y);
     if threads <= 1 {
         filter_plane(
             y.as_mut_slice(),
@@ -379,6 +596,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
             0,
             sb_cols,
             0,
+            0,
+            sb_rows,
         );
         filter_plane(
             u.as_mut_slice(),
@@ -397,6 +616,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
             0,
             sb_cols,
             0,
+            0,
+            sb_rows,
         );
         filter_plane(
             v.as_mut_slice(),
@@ -415,6 +636,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
             0,
             sb_cols,
             0,
+            0,
+            sb_rows,
         );
         return Ok(());
     }
@@ -437,6 +660,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
                 0,
                 sb_cols,
                 0,
+                0,
+                sb_rows,
             );
         })?;
         let ul = std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -457,6 +682,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
                 0,
                 sb_cols,
                 0,
+                0,
+                sb_rows,
             );
         })?;
         filter_plane(
@@ -476,6 +703,8 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
             0,
             sb_cols,
             0,
+            0,
+            sb_rows,
         );
         yl.join()
             .map_err(|_| Error::Invalid("VP9 loop-filter worker panicked".into()))?;

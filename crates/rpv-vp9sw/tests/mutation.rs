@@ -48,6 +48,9 @@ fn mutation_fuzz() {
             }
         }
         let mut dec = Decoder::new();
+        if let Ok(threads) = std::env::var("RPV_THREADS") {
+            dec.set_threads(threads.parse().expect("RPV_THREADS must be an integer"));
+        }
         let _ = dec.send(&Packet {
             stream: 0,
             pts: Some(0),
