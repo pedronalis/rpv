@@ -1516,6 +1516,16 @@ impl AviDemuxer {
 }
 
 impl Demuxer for AviDemuxer {
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        self.tracks
+            .iter()
+            .find(|track| track.ff_index == stream && track.kind == StreamKind::Audio)
+            .map(|track| AudioCoding {
+                block_align: track.block_align,
+                bit_rate: u64::from(track.byte_rate) * 8,
+            })
+            .unwrap_or_default()
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }

@@ -212,6 +212,23 @@ impl BridgeDemuxer {
     }
 }
 impl Demuxer for BridgeDemuxer {
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        if !self
+            .streams
+            .iter()
+            .any(|s| s.index == stream && s.kind == StreamKind::Audio)
+        {
+            return AudioCoding::default();
+        }
+        // Stream indices are the raw indices of this uniquely owned format context.
+        unsafe {
+            let p = &*(*(*(*self.ctx).streams.add(stream as usize))).codecpar;
+            AudioCoding {
+                block_align: p.block_align.max(0) as u32,
+                bit_rate: p.bit_rate.max(0) as u64,
+            }
+        }
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -271,6 +288,13 @@ struct Decoder {
 unsafe impl Send for Decoder {}
 impl Decoder {
     fn new(info: &StreamInfo) -> Result<Self> {
+        Self::with_coding(info, AudioCoding::default())
+    }
+    fn with_coding(info: &StreamInfo, coding: AudioCoding) -> Result<Self> {
+        let block_align = i32::try_from(coding.block_align)
+            .map_err(|_| Error::Invalid("audio block alignment overflow".into()))?;
+        let bit_rate = i64::try_from(coding.bit_rate)
+            .map_err(|_| Error::Invalid("audio bitrate overflow".into()))?;
         unsafe {
             let name = CString::new(codec_name(&info.codec))
                 .map_err(|_| Error::Invalid("codec name".into()))?;
@@ -292,6 +316,8 @@ impl Decoder {
             (*ctx).width = info.width as i32;
             (*ctx).height = info.height as i32;
             (*ctx).sample_rate = info.sample_rate as i32;
+            (*ctx).block_align = block_align;
+            (*ctx).bit_rate = bit_rate;
             av::av_channel_layout_default(&mut (*ctx).ch_layout, info.channels as i32);
             (*ctx).pkt_timebase = av::AVRational {
                 num: info.time_base.num as i32,
@@ -457,6 +483,9 @@ pub struct BridgeAudioDecoder(Decoder, Rational, Option<i64>);
 impl BridgeAudioDecoder {
     pub fn new(info: &StreamInfo) -> Result<Self> {
         Decoder::new(info).map(|d| Self(d, info.time_base, None))
+    }
+    pub fn with_coding(info: &StreamInfo, coding: AudioCoding) -> Result<Self> {
+        Decoder::with_coding(info, coding).map(|d| Self(d, info.time_base, None))
     }
     pub fn finish(&mut self) -> Result<()> {
         self.0.finish()

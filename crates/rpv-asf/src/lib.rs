@@ -261,6 +261,7 @@ enum Step {
 pub struct AsfDemuxer {
     reader: Reader,
     streams: Vec<StreamInfo>,
+    audio_coding: Vec<AudioCoding>,
     tracks: Vec<Track>,
     asf_to_stream: Vec<Option<usize>>,
     duration: Option<Duration>,
@@ -310,6 +311,7 @@ impl AsfDemuxer {
         let mut this = Self {
             reader: Reader::new(input),
             streams: Vec::new(),
+            audio_coding: Vec::new(),
             tracks: (0..128).map(|_| Track::new()).collect(),
             asf_to_stream: vec![None; 128],
             duration: None,
@@ -472,11 +474,13 @@ impl AsfDemuxer {
         let mut sample_rate = 0u32;
         let mut channels = 0u16;
         let mut extradata = Vec::new();
+        let mut coding = AudioCoding::default();
         let mut supported = kind.is_some();
         let mut ds = (0u32, 0u32, 0u32);
         match kind {
             Some(StreamKind::Audio) if stream_type == GUID_AUDIO => {
-                let (name, rate, layout, extra) = self.wav_header(type_size)?;
+                let (name, rate, layout, extra, parameters) = self.wav_header(type_size)?;
+                coding = parameters;
                 codec = name;
                 sample_rate = rate;
                 channels = layout;
@@ -548,6 +552,7 @@ impl AsfDemuxer {
                 sample_rate,
                 channels,
             });
+            self.audio_coding.push(coding);
             Some(index as usize)
         } else {
             None
@@ -571,7 +576,7 @@ impl AsfDemuxer {
         Ok(())
     }
 
-    fn wav_header(&mut self, size: usize) -> Result<(Codec, u32, u16, Vec<u8>)> {
+    fn wav_header(&mut self, size: usize) -> Result<(Codec, u32, u16, Vec<u8>, AudioCoding)> {
         if size < 14 {
             return Err(invalid("ASF WAVEFORMATEX shorter than 14 bytes"));
         }
@@ -625,7 +630,11 @@ impl AsfDemuxer {
                 extra = data[extra_offset..extra_offset + len].to_vec();
             }
         }
-        Ok((wav_codec(tag, bits), rate, channels, extra))
+        let coding = AudioCoding {
+            block_align: u32::from(u16::from_le_bytes(data[12..14].try_into().unwrap())),
+            bit_rate: u64::from(u32::from_le_bytes(data[8..12].try_into().unwrap())) * 8,
+        };
+        Ok((wav_codec(tag, bits), rate, channels, extra, coding))
     }
 
     fn ext_stream_properties(&mut self) -> Result<()> {
@@ -1335,6 +1344,12 @@ fn iso639_2(primary: &str) -> Option<&'static str> {
 }
 
 impl Demuxer for AsfDemuxer {
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        self.audio_coding
+            .get(stream as usize)
+            .copied()
+            .unwrap_or_default()
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }

@@ -21,6 +21,10 @@ fn whole_file_pcm_matches_ffmpeg() {
         .parse()
         .unwrap();
     let mut source = crate::playback_source::open(&path).unwrap();
+    assert_eq!(
+        source.backend, "native",
+        "container escaped the native proof"
+    );
     let stream = source
         .demux
         .streams()

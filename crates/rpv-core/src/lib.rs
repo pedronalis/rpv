@@ -112,6 +112,13 @@ pub struct PacketStreamInfo<'a> {
     pub at_start: bool,
 }
 
+/// Container parameters required by block-coded audio decoders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioCoding {
+    pub block_align: u32,
+    pub bit_rate: u64,
+}
+
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
@@ -126,6 +133,10 @@ pub trait Demuxer: Send {
     /// None means ordinary stream-index selection, not a new track to auto-select.
     fn packet_stream_info(&self, _selected: u32) -> Option<PacketStreamInfo<'_>> {
         None
+    }
+    /// Block alignment and coded bitrate; absent when the codec carries them itself.
+    fn audio_coding(&self, _stream: u32) -> AudioCoding {
+        AudioCoding::default()
     }
     /// Priming trim declared by the container for an audio stream (edit list, `iTunSMPB`).
     fn audio_trim(&self, _stream: u32) -> Option<AudioTrim> {

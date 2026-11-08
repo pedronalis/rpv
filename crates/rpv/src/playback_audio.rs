@@ -35,6 +35,7 @@ pub(super) struct Decoder {
     inner: Inner,
     info: StreamInfo,
     trim: Option<AudioTrim>,
+    coding: AudioCoding,
     pending: VecDeque<AudioFrame>,
     head_skip: u64,
     packet_padding: Option<u64>,
@@ -45,7 +46,12 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub fn from_demux(info: &StreamInfo, demux: &dyn Demuxer, at_start: bool) -> Result<Self> {
-        let mut decoder = Self::new(info, demux.audio_trim(info.index), at_start)?;
+        let mut decoder = Self::with_coding(
+            info,
+            demux.audio_trim(info.index),
+            at_start,
+            demux.audio_coding(info.index),
+        )?;
         decoder.end_pts = demux.audio_presentation_end(info.index);
         eprintln!(
             "rpv: audio stream={} codec={:?} backend={}",
@@ -55,13 +61,22 @@ impl Decoder {
         );
         Ok(decoder)
     }
+    #[cfg(test)]
     pub fn new(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Self> {
+        Self::with_coding(info, trim, at_start, AudioCoding::default())
+    }
+    fn with_coding(
+        info: &StreamInfo,
+        trim: Option<AudioTrim>,
+        at_start: bool,
+        coding: AudioCoding,
+    ) -> Result<Self> {
         if info.time_base.num <= 0 || info.time_base.den <= 0 {
             return Err(Error::Invalid("invalid audio time base".into()));
         }
         let inner = match Self::native(info, trim, at_start) {
             Ok(inner) => inner,
-            Err(Error::Unsupported(_)) => Inner::Bridge(Self::bridge(info)?),
+            Err(Error::Unsupported(_)) => Inner::Bridge(Self::bridge(info, coding)?),
             Err(error) => return Err(error),
         };
         let head_skip = if at_start {
@@ -83,6 +98,7 @@ impl Decoder {
             inner,
             info: info.clone(),
             trim,
+            coding,
             pending: VecDeque::new(),
             head_skip,
             packet_padding: None,
@@ -129,7 +145,7 @@ impl Decoder {
     pub fn time_base(&self) -> Rational {
         self.info.time_base
     }
-    fn bridge(info: &StreamInfo) -> Result<BridgeAudioDecoder> {
+    fn bridge(info: &StreamInfo, coding: AudioCoding) -> Result<BridgeAudioDecoder> {
         let mut info = info.clone();
         // The wrapper carries the remaining pre-skip across a native fallback.
         // FFmpeg also reads it from OpusHead, so leave a single owner of the trim.
@@ -139,7 +155,7 @@ impl Decoder {
         {
             info.extradata[10..12].fill(0);
         }
-        BridgeAudioDecoder::new(&info)
+        BridgeAudioDecoder::with_coding(&info, coding)
     }
     fn native(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Inner> {
         Ok(match &info.codec {
@@ -233,7 +249,7 @@ impl Decoder {
         result
     }
     fn fallback(&mut self, packet: &Packet, head_skip: u64, reason: &str) -> Result<()> {
-        let mut bridge = Self::bridge(&self.info)?;
+        let mut bridge = Self::bridge(&self.info, self.coding)?;
         bridge.send(packet)?;
         self.inner = Inner::Bridge(bridge);
         self.head_skip = head_skip;
@@ -576,6 +592,69 @@ mod tests {
     }
 
     #[test]
+    fn wave_block_audio_fallback_preserves_parameters_and_pcm_in_every_container() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in ["container.asf", "wma.avi", "wma.mka"] {
+            let path = root.join(name);
+            let mut source = crate::playback_source::open(&path).unwrap();
+            let mut reference = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+            let info = source
+                .demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            let expected = reference
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            assert_eq!(source.backend, "native");
+            assert_eq!(info.codec, Codec::Other("wmav2".into()));
+            let coding = source.demux.audio_coding(info.index);
+            assert!(
+                coding.block_align > 0 && coding.bit_rate > 0,
+                "{name}: {coding:?}"
+            );
+            assert_eq!(coding, reference.audio_coding(expected.index), "{name}");
+            assert_eq!(source.demux.audio_coding(u32::MAX), AudioCoding::default());
+            assert_eq!(reference.audio_coding(u32::MAX), AudioCoding::default());
+            let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+            let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
+            assert_eq!(actual.backend(), "ffmpeg");
+            let mut outputs = Vec::new();
+            for (decoder, demux, index) in [
+                (&mut actual, source.demux.as_mut(), info.index),
+                (
+                    &mut oracle,
+                    &mut reference as &mut dyn Demuxer,
+                    expected.index,
+                ),
+            ] {
+                let mut pcm = Vec::new();
+                while let Some(packet) = demux.read_packet().unwrap() {
+                    if packet.stream == index {
+                        decoder.send(&packet, None).unwrap();
+                        while let Some(frame) = decoder.receive().unwrap() {
+                            pcm.extend(frame.samples);
+                        }
+                    }
+                }
+                decoder.finish().unwrap();
+                while let Some(frame) = decoder.receive().unwrap() {
+                    pcm.extend(frame.samples);
+                }
+                outputs.push(pcm);
+            }
+            assert!(!outputs[0].is_empty(), "{name}");
+            assert!(outputs[0].iter().all(|value| value.is_finite()), "{name}");
+            assert_eq!(outputs[0], outputs[1], "{name}");
+        }
+    }
+
+    #[test]
     fn trim_timestamp_overflow_is_recoverable_without_stale_samples() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pcm.mka");
         let demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
@@ -616,7 +695,7 @@ mod tests {
         let mut demux = rpv_mp4::Mp4Demuxer::open(&path).unwrap();
         let stream = demux.streams()[0].clone();
         let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
-        let mut bridge = Decoder::bridge(&stream).unwrap();
+        let mut bridge = Decoder::bridge(&stream, AudioCoding::default()).unwrap();
         bridge.send(&demux.read_packet().unwrap().unwrap()).unwrap();
         decoder.inner = Inner::Bridge(bridge);
         decoder.finish().unwrap();

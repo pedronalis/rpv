@@ -597,6 +597,60 @@ fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
 mod native_audio_tests {
     use super::*;
     #[test]
+    fn native_container_audio_survives_seek_restore_and_eof() {
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"] {
+            let path = root.join(format!("container.{extension}"));
+            let mut media = Decoder::open(&path).unwrap();
+            let index = media.audio_index.expect(extension);
+            assert_eq!(
+                media.audio_decoder.as_ref().unwrap().backend(),
+                if extension == "asf" {
+                    "ffmpeg"
+                } else {
+                    "native"
+                },
+                "{extension}"
+            );
+            media.seek(0.1).unwrap();
+            assert_eq!(media.audio_index, Some(index), "{extension}");
+            assert_eq!(
+                media.audio_decoder.as_ref().unwrap().backend(),
+                if extension == "asf" {
+                    "ffmpeg"
+                } else {
+                    "native"
+                },
+                "{extension}"
+            );
+            media
+                .restore(&crate::controls::Position {
+                    path: path.clone(),
+                    seconds: 0.0,
+                    audio_idx: index as i32,
+                    sub_idx: -1,
+                })
+                .unwrap();
+            media.advance(3.0).unwrap();
+            assert!(media.eof, "{extension}");
+            assert!(
+                media.decoded_audio_end >= 0.2,
+                "{extension}: no decoded audio tail"
+            );
+            assert_eq!(
+                media.audio_decoder.as_ref().unwrap().backend(),
+                if extension == "asf" {
+                    "ffmpeg"
+                } else {
+                    "native"
+                },
+                "{extension}"
+            );
+        }
+    }
+
+    #[test]
     fn native_audio_survives_open_seek_restore_and_track_changes() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/audio/player.mkv");

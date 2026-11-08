@@ -105,6 +105,9 @@ impl VideoDecoder for BridgeVideoDecoder {
 
 pub struct BridgeAudioDecoder;
 impl BridgeAudioDecoder {
+    pub fn with_coding(_info: &StreamInfo, _coding: AudioCoding) -> Result<Self> {
+        unavailable()
+    }
     pub fn new(_info: &StreamInfo) -> Result<Self> {
         unavailable()
     }

@@ -44,6 +44,7 @@ enum Encoding {
 }
 struct Track {
     codec_id: String,
+    audio_coding: AudioCoding,
     number: u64,
     info: StreamInfo,
     default_ns: u64,
@@ -686,6 +687,13 @@ struct Meta {
     duration_ticks: Option<f64>,
 }
 impl Demuxer for MkvDemuxer {
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        self.tracks
+            .iter()
+            .find(|track| track.info.index == stream)
+            .map(|track| track.audio_coding)
+            .unwrap_or_default()
+    }
     fn audio_trim(&self, stream: u32) -> Option<rpv_core::AudioTrim> {
         let track = self
             .tracks
@@ -1050,6 +1058,19 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
             .map_or(core_rate, |r| r as u32);
         info.channels = info.channels.max(1);
     }
+    let audio_coding =
+        if info.kind == StreamKind::Audio && codec_id == "A_MS/ACM" && info.extradata.len() >= 14 {
+            AudioCoding {
+                block_align: u32::from(u16::from_le_bytes(
+                    info.extradata[12..14].try_into().unwrap(),
+                )),
+                bit_rate: u64::from(u32::from_le_bytes(
+                    info.extradata[8..12].try_into().unwrap(),
+                )) * 8,
+            }
+        } else {
+            AudioCoding::default()
+        };
     let (codec, extradata) = codec::resolve(
         &codec_id,
         &info.extradata,
@@ -1064,6 +1085,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     }
     Ok(Some(Track {
         codec_id,
+        audio_coding,
         number,
         info,
         default_ns,
