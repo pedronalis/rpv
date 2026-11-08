@@ -1,4 +1,5 @@
 //! Cue color cascade and timestamp state, kept separate from ASS control syntax.
+use super::font::{Declaration as FontDeclaration, Font};
 use rpv_ass::{AlphaTarget, Color, ColorTarget, Span, Tag, Transform};
 use rpv_webvtt::{Cue, CueNode};
 
@@ -27,8 +28,21 @@ impl SpecifiedColor {
 }
 struct Rule {
     selector: Selector,
-    color: SpecifiedColor,
+    value: Declaration,
     priority: (bool, usize, usize, usize, usize),
+}
+#[derive(Clone, Copy)]
+enum Declaration {
+    Color(SpecifiedColor),
+    Font(FontDeclaration),
+}
+impl Declaration {
+    fn key(self) -> u8 {
+        match self {
+            Self::Color(_) => 0,
+            Self::Font(value) => value.key(),
+        }
+    }
 }
 struct Node<'a> {
     tag: &'static str,
@@ -165,7 +179,7 @@ impl<'a> Tree<'a> {
 use super::palette::named;
 
 // CSS Values 4 numbers require digits after a decimal point and in an exponent.
-fn css_number(value: &str) -> Option<f64> {
+pub(super) fn css_number(value: &str) -> Option<f64> {
     let bytes = value.as_bytes();
     let mut i = usize::from(bytes.first().is_some_and(|b| matches!(b, b'+' | b'-')));
     let first = i;
@@ -353,40 +367,47 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                 break;
             };
             tail = rest;
-            let mut winner: Option<(SpecifiedColor, bool)> = None;
+            let mut winners: [Option<(Declaration, bool)>; 3] = [None; 3];
             for declaration in body.split(';') {
                 let Some((property, value)) = declaration.split_once(':') else {
                     continue;
                 };
-                if !property.trim().eq_ignore_ascii_case("color") {
-                    continue;
-                }
+                let property = property.trim();
                 let (value, important) = match value.rsplit_once('!') {
                     Some((value, suffix)) if suffix.trim().eq_ignore_ascii_case("important") => {
                         (value, true)
                     }
                     _ => (value, false),
                 };
-                let specified = if value.trim().eq_ignore_ascii_case("currentcolor") {
-                    Some(SpecifiedColor::Current)
+                let specified = if property.eq_ignore_ascii_case("color") {
+                    if value.trim().eq_ignore_ascii_case("currentcolor") {
+                        Some(Declaration::Color(SpecifiedColor::Current))
+                    } else {
+                        color(value).map(|c| Declaration::Color(SpecifiedColor::Value(c)))
+                    }
                 } else {
-                    color(value).map(SpecifiedColor::Value)
+                    FontDeclaration::parse(property, value).map(Declaration::Font)
                 };
-                if let Some(color) = specified
-                    && winner.is_none_or(|(_, old)| important || !old)
-                {
-                    winner = Some((color, important));
+                if let Some(value) = specified {
+                    let winner = &mut winners[usize::from(value.key())];
+                    if winner.is_none_or(|(_, old)| important || !old) {
+                        *winner = Some((value, important));
+                    }
                 }
             }
-            let Some((color, important)) = winner else {
-                continue;
-            };
             for source in selectors.split(',') {
-                if result.len() == 4096 {
-                    result.sort_by_key(|r: &Rule| r.priority);
-                    return result;
-                }
-                if let Some(selector) = selector(source) {
+                let Some(selector) = selector(source) else {
+                    continue;
+                };
+                for (value, important) in winners.into_iter().flatten() {
+                    // WebVTT §8.2.1 disallows font properties in temporal selectors.
+                    if matches!(value, Declaration::Font(_)) && (selector.past || selector.future) {
+                        continue;
+                    }
+                    if result.len() == 4096 {
+                        result.sort_by_key(|r: &Rule| r.priority);
+                        return result;
+                    }
                     let priority = (
                         important,
                         usize::from(selector.id.is_some()),
@@ -398,8 +419,8 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                         result.len(),
                     );
                     result.push(Rule {
-                        selector,
-                        color,
+                        selector: selector.clone(),
+                        value,
                         priority,
                     });
                 }
@@ -418,7 +439,7 @@ impl Sheet {
     pub(crate) fn new(blocks: &[String]) -> Self {
         let mut unique = std::collections::HashMap::new();
         for rule in rules(blocks) {
-            unique.insert(rule.selector.clone(), rule);
+            unique.insert((rule.selector.clone(), rule.value.key()), rule);
         }
         let mut compiled: Vec<_> = unique.into_values().collect();
         compiled.sort_by_key(|r| r.priority);
@@ -454,7 +475,8 @@ fn root_color(sheet: &Sheet, cue: &Cue) -> Color {
         .rev()
         .find(|r| {
             let s = &r.selector;
-            (s.root || s.tag == "*")
+            matches!(r.value, Declaration::Color(_))
+                && (s.root || s.tag == "*")
                 && (s.tag.is_empty() || s.tag == "*")
                 && s.classes.is_empty()
                 && !s.past
@@ -465,7 +487,10 @@ fn root_color(sheet: &Sheet, cue: &Cue) -> Color {
         })
         .map_or_else(
             || named("white").unwrap(),
-            |r| r.color.resolve(named("white").unwrap()),
+            |r| match r.value {
+                Declaration::Color(c) => c.resolve(named("white").unwrap()),
+                Declaration::Font(_) => unreachable!(),
+            },
         )
 }
 fn timeline(
@@ -489,7 +514,8 @@ fn timeline(
             break;
         }
         let s = &rule.selector;
-        if !s.root
+        if matches!(rule.value, Declaration::Color(_))
+            && !s.root
             && (s.tag.is_empty() || s.tag == "*" || s.tag == node.tag)
             && s.classes
                 .iter()
@@ -525,7 +551,10 @@ fn timeline(
                 (!s.past || after.is_some_and(|t| t < time))
                     && (!s.future || before.is_some_and(|t| t > time))
             })
-            .map(|r| r.color)
+            .map(|r| match r.value {
+                Declaration::Color(c) => c,
+                Declaration::Font(_) => unreachable!(),
+            })
             .or(fallback.map(SpecifiedColor::Value))
             // A winning currentcolor declaration inherits; it must suppress
             // earlier author colors and the UA class color, not be ignored.
@@ -554,6 +583,45 @@ fn timeline(
         }
     }
     std::sync::Arc::new(result)
+}
+fn font(sheet: &Sheet, cue: &Cue, node: Option<&Node<'_>>, parent: Font, work: &mut Work) -> Font {
+    let mut result = node.map_or(parent, |node| parent.element(node.tag));
+    let mut seen = [false; 3];
+    for rule in sheet.rules.iter().rev() {
+        if !work.step() {
+            break;
+        }
+        let Declaration::Font(value) = rule.value else {
+            continue;
+        };
+        let key = usize::from(value.key());
+        if seen[key] {
+            continue;
+        }
+        let s = &rule.selector;
+        let matches = if let Some(node) = node {
+            !s.root
+                && (s.tag.is_empty() || s.tag == "*" || s.tag == node.tag)
+                && s.classes
+                    .iter()
+                    .all(|c| work.step() && node.class_set.contains(c.as_str()))
+        } else {
+            (s.root || s.tag == "*")
+                && (s.tag.is_empty() || s.tag == "*")
+                && s.classes.is_empty()
+                && s.id
+                    .as_ref()
+                    .is_none_or(|id| cue.identifier.as_ref() == Some(id))
+        };
+        if matches {
+            result.apply(value, parent);
+            seen[key] = true;
+            if seen[1] && seen[2] {
+                break;
+            }
+        }
+    }
+    result
 }
 fn tags(color: Color) -> Vec<Tag> {
     vec![
@@ -589,20 +657,21 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     let root = std::sync::Arc::new(vec![(cue.start_ms, root_color(sheet, cue))]);
     let mut timelines: Vec<Timeline> = vec![];
     let mut work = Work::default();
+    let root_font = font(sheet, cue, None, Font::default(), &mut work);
+    let mut fonts: Vec<Font> = vec![];
     for node in &tree.nodes {
         let parent = node.parent.map_or(&root, |i| &timelines[i]);
         timelines.push(timeline(&tree, node, parent, sheet, cue, &mut work));
+        let parent_font = node.parent.map_or(root_font, |i| fonts[i]);
+        fonts.push(font(sheet, cue, Some(node), parent_font, &mut work));
     }
     if work.exhausted {
-        eprintln!("rpv: WebVTT color work budget exhausted; retaining inherited colors");
+        eprintln!("rpv: WebVTT style work budget exhausted; retaining inherited styles");
     }
     for text in &tree.text {
         let colors = text.parent.map_or(&root, |i| &timelines[i]);
-        let mut controls = vec![
-            Tag::Italic(Some(text.emphasis[0])),
-            Tag::Bold(Some(i32::from(text.emphasis[1]))),
-            Tag::Underline(Some(text.emphasis[2])),
-        ];
+        let mut controls = text.parent.map_or(root_font, |i| fonts[i]).tags();
+        controls.push(Tag::Underline(Some(text.emphasis[2])));
         controls.extend(tags(colors[0].1));
         for &(time, color) in colors.iter().skip(1) {
             let offset = time.saturating_sub(cue.start_ms).min(i32::MAX as u64) as i32;

@@ -743,3 +743,150 @@ fn webvtt_currentcolor_tracks_animated_parent_colors() {
     assert_eq!(vtt_fill_colors(&cue, 1500), vec![0xffffff, 0xff0000]);
     assert_eq!(vtt_fill_colors(&cue, 2001), vec![0x0000ff, 0xffffff]);
 }
+
+fn vtt_font_runs(style: &str, text: &str) -> Vec<(u16, bool)> {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = format!("WEBVTT\n\nSTYLE\n{style}\n\n").into_bytes();
+    let mut p = packet(text.as_bytes());
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    let script = rpv_ass::parse_script(rpv::subtitle_vtt::HEADER);
+    let mut renderer =
+        rpv_assrender::Renderer::new(&script, rpv_assrender::FontSelector::new(&[], &[]));
+    renderer.set_frame_size(1920, 1080, 1920, 1080);
+    renderer.push_event(cue.ass.as_ref().unwrap());
+    let frame = renderer.layout(1500);
+    frame
+        .events
+        .iter()
+        .flat_map(|e| &e.glyphs)
+        .map(|g| (g.bold_weight, g.italic))
+        .collect()
+}
+
+#[test]
+fn webvtt_author_fonts_override_ua_emphasis_and_restore_the_parent() {
+    assert_eq!(
+        vtt_font_runs(
+            "::cue { font-style: italic; font-weight: bold; } ::cue(.plain) { font-style: normal; font-weight: normal; }",
+            "A<c.plain>B<i>C</i><b>D</b></c>E",
+        ),
+        vec![
+            (700, true),
+            (400, false),
+            (400, true),
+            (700, false),
+            (700, true)
+        ]
+    );
+    assert_eq!(
+        vtt_font_runs(
+            "::cue(b) { font-weight: normal; } ::cue(i) { font-style: normal; }",
+            "<b>A<i>B</i></b>C"
+        ),
+        vec![(400, false), (400, false), (400, false)]
+    );
+}
+
+#[test]
+fn webvtt_font_cascade_is_per_property_with_specificity_and_important() {
+    assert_eq!(
+        vtt_font_runs(
+            "::cue(.a) { color: red; font-weight: bold !important; font-weight: normal; font-style: normal; } ::cue(c.a) { color: blue; font-weight: normal; font-style: italic; } ::cue(.a) { color: lime; }",
+            "<c.a>A</c>B",
+        ),
+        vec![(700, true), (400, false)]
+    );
+    assert_eq!(
+        vtt_font_runs(
+            "::cue(:root) { font-style: italic; } ::cue { font-style: normal; }",
+            "A"
+        ),
+        vec![(400, true)]
+    );
+}
+
+#[test]
+fn webvtt_relative_font_weights_resolve_against_the_parent() {
+    assert_eq!(
+        vtt_font_runs(
+            "::cue { font-weight: 500; } ::cue(.heavy) { font-weight: bolder; } ::cue(.light) { font-weight: lighter; }",
+            "A<c.heavy>B<c.heavy>C</c><c.light>D</c></c><c.light>E</c>F",
+        ),
+        vec![
+            (500, false),
+            (700, false),
+            (900, false),
+            (400, false),
+            (100, false),
+            (500, false)
+        ]
+    );
+}
+
+#[test]
+fn webvtt_font_inherit_and_initial_override_the_node_defaults() {
+    assert_eq!(
+        vtt_font_runs(
+            "::cue { font-style: italic; font-weight: bold; } ::cue(.inherit) { font-style: inherit; font-weight: inherit; } ::cue(.reset) { font-style: initial; font-weight: initial; } ::cue(.unset) { font-style: unset; font-weight: unset; }",
+            "<b.reset>A<i.inherit>B</i></b><i.reset>C<b.unset>D</b></i>E",
+        ),
+        vec![
+            (400, false),
+            (400, false),
+            (400, false),
+            (400, false),
+            (700, true)
+        ]
+    );
+}
+
+#[test]
+fn webvtt_temporal_selectors_cannot_change_fonts_or_erase_static_rules() {
+    assert_eq!(
+        vtt_font_runs(
+            "::cue(.a) { font-weight: bold; font-style: italic; } ::cue(.a:past), ::cue(.a:future) { font-weight: normal !important; font-style: normal !important; color: red; }",
+            "<00:01.100><c.a>A</c><00:03.000>",
+        ),
+        vec![(700, true)]
+    );
+}
+
+#[test]
+fn webvtt_font_weight_relative_boundaries_and_invalid_declarations() {
+    for (weight, bolder, lighter) in [
+        (100, 400, 100),
+        (349, 400, 100),
+        (350, 700, 100),
+        (549, 700, 100),
+        (550, 900, 400),
+        (749, 900, 400),
+        (750, 900, 700),
+        (899, 900, 700),
+        (900, 900, 700),
+        (1000, 1000, 700),
+    ] {
+        assert_eq!(
+            vtt_font_runs(
+                &format!(
+                    "::cue {{ font-weight: {weight}; }} ::cue(.b) {{ font-weight: bolder; }} ::cue(.l) {{ font-weight: lighter; }}"
+                ),
+                "<c.b>A</c><c.l>B</c>C",
+            ),
+            vec![(bolder, false), (lighter, false), (weight, false)],
+            "inherited {weight}"
+        );
+    }
+    for invalid in ["1001", "-700", "NaN", "inf", "700.", "700px"] {
+        assert_eq!(
+            vtt_font_runs(
+                &format!(
+                    "::cue {{ font-weight: BOLD; font-weight: {invalid}; font-style: ITALIC; font-style: upside-down; }}"
+                ),
+                "A"
+            ),
+            vec![(700, true)],
+            "{invalid}"
+        );
+    }
+}

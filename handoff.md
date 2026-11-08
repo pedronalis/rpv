@@ -1,3 +1,9 @@
+## Estado ativo — 08/11 10h55: WebVTT CPU; integral aguardando
+
+- Integral Bokurano18 iniciada10h38m46 foi INTERRUPTED10h42, preservada em `target/phase3-8/bokurano18-full-20261108-103846`; nenhuma integral aprovada. Baseline de10h27 continuaPASSED. Supervisor3.8WAITING; leitura real posteriorDP-4apagada/HDMIdesabilitada, sem atribuir retrospectivamente a causa exata da interrupção. Candidatoe848/16pins permanecem congelados. Áudio nativoWAITING/c9/25pins, ainda atrás de3.8completa.
+- Fatia WebVTT estilo/peso de fonte: cascata por propriedade, herança/initial/unset, UA b/i vs autor, pesos relativos e restrição de fontes temporais. Cinco vermelhos no antigo→verde, sexto teste de limiares;127testesCPU passaram/2opt-in, Clippyplayer/alltargets-Dwarnings e fmt verdes; revisão independente sem bloqueador. CapturaCPU pessoalmente conferida emtarget/phase3-8/font-capture/font-css-cpu.png. Nenhum rendererinterno/GPU/candidato modificado. Demais CSS/fontes/layout seguem pendentes;3.8não fechada.
+- Próximo: continuar correçõesWebVTT emCPU e voltar às integrais quando o supervisor qualificar a tela. NadaGPU concorrente comRUNNING; não marcar3.8[x] antes das três integrais/baselines+métricas+todas correções. CPU sempre pela unidadeNI19/afinidade0–3/quota300%/memória4GiB/j4/quiet-run. Cachealheio`scripts/__pycache__/`intocado; sem push/instalação.
+
 ## Run em voo — 08/11 10h39
 
 - HEVC importado/commitado em7515c40; worktree só tem o cache alheio não versionado. Nenhum push/instalação.

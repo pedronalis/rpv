@@ -1,6 +1,7 @@
 //! WebVTT text and cue placement projected into the shared subtitle rasterizer.
 use rpv_webvtt::{Align, Cue, CueNode};
 mod color;
+mod font;
 mod palette;
 mod ruby;
 pub(crate) use color::Sheet;
