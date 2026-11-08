@@ -13,10 +13,10 @@ use rpv_core::Result;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Imode {
     Raw = 0,
-    Diff2 = 1,
-    Norm2 = 2,
-    Diff6 = 3,
-    Norm6 = 4,
+    Norm2 = 1,
+    Diff2 = 2,
+    Norm6 = 3,
+    Diff6 = 4,
     RowSkip = 5,
     ColSkip = 6,
 }
@@ -154,10 +154,10 @@ pub fn decode(br: &mut BitReader, width: usize, height: usize) -> Result<Bitplan
     let invert = br.read_bool()?;
     let imode = match vlc::decode(br, &IMODE_TABLE)? {
         0 => Imode::Raw,
-        1 => Imode::Diff2,
-        2 => Imode::Norm2,
-        3 => Imode::Diff6,
-        4 => Imode::Norm6,
+        1 => Imode::Norm2,
+        2 => Imode::Diff2,
+        3 => Imode::Norm6,
+        4 => Imode::Diff6,
         5 => Imode::RowSkip,
         6 => Imode::ColSkip,
         _ => unreachable!(),
@@ -324,8 +324,8 @@ mod tests {
 
     #[test]
     fn norm2_fills_pairs_in_order() {
-        // invert=0, imode NORM2 (001), pair code 3 (11) then code 0 (0).
-        let mut br = BitReader::new(&[0x1c]);
+        // invert=0, imode NORM2 (10), pair code 3 (11) then code 0 (0).
+        let mut br = BitReader::new(&[0x58]);
         let decoded = decode(&mut br, 2, 2).unwrap();
         assert_eq!(decoded.imode, Imode::Norm2);
         assert_eq!(decoded.bits, vec![1, 1, 0, 0]);
@@ -341,8 +341,8 @@ mod tests {
 
     #[test]
     fn differential_plane_is_reconstructed() {
-        // invert=0, imode DIFF2 (10): pair code 3 (11), then code 0 (0).
-        let mut br = BitReader::new(&[0x58]);
+        // invert=0, imode DIFF2 (001): pair code 3 (11), then code 0 (0).
+        let mut br = BitReader::new(&[0x1c]);
         let decoded = decode(&mut br, 2, 2).unwrap();
         // Row 0: 1, 1^1 = 0. Row 1: 0^1 = 1; previous (1) differs from
         // above (0), so the last bit keeps the invert value 0.

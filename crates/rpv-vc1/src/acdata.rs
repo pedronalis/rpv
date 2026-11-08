@@ -518,7 +518,9 @@ pub static ZIGZAG: [[u8; 64]; 4] = [
     ],
 ];
 
-/// DC prediction floor indexed by the luma DC scale (Table 15).
+/// DC prediction floor indexed by the luma DC scale (Table 15).  Advanced
+/// profile uses a zero floor; the table remains for the Simple/Main path.
+#[allow(dead_code)]
 pub static DCPRED: [i32; 32] = [
     -1, 1024, 512, 341, 256, 205, 171, 146, 128, 114, 102, 93, 85, 79, 73, 68, 64, 60, 57, 54, 51, 49, 47, 45, 43, 41, 39, 38, 37, 35, 34, 33
 ];

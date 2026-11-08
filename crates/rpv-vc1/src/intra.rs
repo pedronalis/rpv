@@ -175,25 +175,16 @@ impl<'a> State<'a> {
             0
         };
         let mut c = if c_avail { dc[index - 1] as i32 } else { 0 };
-        if self.header.pq < 9 || !self.entry.overlap {
-            let floor = acdata::DCPRED[self.y_dc_scale as usize] as i32;
-            if !a_avail {
-                b = floor;
-                a = floor;
-            }
-            if !c_avail {
-                b = floor;
-                c = floor;
-            }
-        } else {
-            if !a_avail {
-                b = 0;
-                a = 0;
-            }
-            if !c_avail {
-                b = 0;
-                c = 0;
-            }
+        // Advanced-profile prediction uses zero for unavailable neighbours
+        // and rescales stored neighbours when their quantizer differs.  The
+        // DCPRED floor belongs to the Simple/Main I-frame path only.
+        if !a_avail {
+            b = 0;
+            a = 0;
+        }
+        if !c_avail {
+            b = 0;
+            c = 0;
         }
         if (a - b).abs() <= (b - c).abs() {
             (c, true)
@@ -348,15 +339,16 @@ impl<'a> State<'a> {
                     } else {
                         0
                     };
+                    let base = if dir_left { 0 } else { 8 };
                     if q2s != 0 && q1s != q2s {
                         for k in 1..8 {
                             block[k << sh] = block[k << sh].wrapping_add(
-                                (((pred_ac[k] as i32) * q2s * acdata::DQSCALE[(q1s - 1) as usize] + 0x20000) >> 18) as i16,
+                                (((pred_ac[base + k] as i32) * q2s * acdata::DQSCALE[(q1s - 1) as usize] + 0x20000) >> 18) as i16,
                             );
                         }
                     } else {
                         for k in 1..8 {
-                            block[k << sh] += pred_ac[k];
+                            block[k << sh] += pred_ac[base + k];
                         }
                     }
                 }
@@ -398,8 +390,9 @@ impl<'a> State<'a> {
                         0
                     };
                     let mut ac2 = [0i16; 16];
+                    let src_base = if dir_left { 0 } else { 8 };
                     for k in 1..8 {
-                        ac2[k] = pred_ac[k];
+                        ac2[k] = pred_ac[src_base + k];
                         if q2s != 0 && q1s != q2s {
                             ac2[k] = ((ac2[k] as i32 * q2s * acdata::DQSCALE[(q1s - 1) as usize] + 0x20000) >> 18) as i16;
                         }
@@ -556,9 +549,9 @@ pub fn decode_intra_frame(
                 return Err(invalid("invalid intra CBP symbol"));
             }
             let ac_pred = if acpred_plane.raw {
-                br.read_bool()? ^ acpred_plane.invert
+                br.read_bool()?
             } else {
-                acpred_plane.get(mbx, mby, geometry.width) ^ acpred_plane.invert
+                acpred_plane.get(mbx, mby, geometry.width)
             };
             state.set_ac_pred(ac_pred);
             let _ = condover;
@@ -584,7 +577,42 @@ pub fn decode_intra_frame(
                 let n = if k < 4 { k } else { 4 };
                 state.decode_block(&mut br, plane, mbx, mby, n, val != 0, mquant, codingset)?;
             }
-            overlap_mb(&mut state.grids, mbx, mby, geometry.width, geometry.height);
+            overlap_h(
+                &mut state.grids,
+                mbx,
+                mby,
+                geometry.width,
+                over_flags,
+                header.pq,
+                condover,
+            );
+            // Vertical overlap trails one macroblock column behind so that the
+            // horizontal pass of the next macroblock runs first, matching the
+            // reference decoder's edge order at block corners.
+            if mbx > 0 {
+                overlap_v(
+                    &mut state.grids,
+                    mbx - 1,
+                    mby,
+                    geometry.width,
+                    geometry.height,
+                    over_flags,
+                    header.pq,
+                    condover,
+                );
+            }
+            if mbx + 1 == geometry.width {
+                overlap_v(
+                    &mut state.grids,
+                    mbx,
+                    mby,
+                    geometry.width,
+                    geometry.height,
+                    over_flags,
+                    header.pq,
+                    condover,
+                );
+            }
         }
     }
     let grids = state.grids;
@@ -600,6 +628,9 @@ pub fn decode_intra_frame(
             put_block(&grids.u_blocks[ci], &mut u, width / 2, mbx * 8, mby * 8);
             put_block(&grids.v_blocks[ci], &mut v, width / 2, mbx * 8, mby * 8);
         }
+    }
+    if entry.loop_filter {
+        loop_filter_frame(&mut y, &mut u, &mut v, width, height, header.pq as i32);
     }
     Ok(Planes { width, height, y, u, v })
 }
@@ -630,26 +661,63 @@ fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u
     value
 }
 
-fn overlap_mb(grids: &mut Grids, mbx: usize, mby: usize, mbw: usize, mbh: usize) {
-    // Horizontal edges of this macroblock, then vertical edges, matching the
-    // order of the reference decoder (which is what makes overlap smoothing
-    // deterministic at block corners).
-    for n in [0usize, 1] {
-        // Left edge (previous macroblock) then the internal edge.
-        if mbx > 0 {
-            let mut left = block_pair_luma(grids, mbx - 1, mby, n + 2);
-            let mut right = block_pair_luma(grids, mbx, mby, n);
-            h_overlap(&mut left, &mut right);
-            store_pair_luma(grids, mbx - 1, mby, n + 2, left);
-            store_pair_luma(grids, mbx, mby, n, right);
-        }
-        let mut left = block_pair_luma(grids, mbx, mby, n);
-        let mut right = block_pair_luma(grids, mbx, mby, n + 1);
-        h_overlap(&mut left, &mut right);
-        store_pair_luma(grids, mbx, mby, n, left);
-        store_pair_luma(grids, mbx, mby, n + 1, right);
+fn over_bit(plane: Option<&crate::bitplane::Bitplane>, mbx: usize, mby: usize, width: usize) -> bool {
+    match plane {
+        Some(plane) => plane.get(mbx, mby, width),
+        None => true,
     }
-    if mbx > 0 {
+}
+
+fn overlap_h(
+    grids: &mut Grids,
+    mbx: usize,
+    mby: usize,
+    mbw: usize,
+    over_flags: Option<&crate::bitplane::Bitplane>,
+    pq: u8,
+    condover: u8,
+) {
+    use crate::advanced::CONDOVER_ALL;
+    let all = pq >= 9 || condover == CONDOVER_ALL;
+    let cur_over = over_bit(over_flags, mbx, mby, mbw);
+    let left_over = if mbx > 0 {
+        over_bit(over_flags, mbx - 1, mby, mbw)
+    } else {
+        false
+    };
+
+    let h_left = mbx > 0 && (all || (cur_over && left_over));
+    // Reference order: left/top, internal top, left/bottom, internal bottom,
+    // then chroma.
+    if h_left {
+        let mut left = block_pair_luma(grids, mbx - 1, mby, 1);
+        let mut right = block_pair_luma(grids, mbx, mby, 0);
+        h_overlap(&mut left, &mut right);
+        store_pair_luma(grids, mbx - 1, mby, 1, left);
+        store_pair_luma(grids, mbx, mby, 0, right);
+    }
+    if all || cur_over {
+        let mut left = block_pair_luma(grids, mbx, mby, 0);
+        let mut right = block_pair_luma(grids, mbx, mby, 1);
+        h_overlap(&mut left, &mut right);
+        store_pair_luma(grids, mbx, mby, 0, left);
+        store_pair_luma(grids, mbx, mby, 1, right);
+    }
+    if h_left {
+        let mut left = block_pair_luma(grids, mbx - 1, mby, 3);
+        let mut right = block_pair_luma(grids, mbx, mby, 2);
+        h_overlap(&mut left, &mut right);
+        store_pair_luma(grids, mbx - 1, mby, 3, left);
+        store_pair_luma(grids, mbx, mby, 2, right);
+    }
+    if all || cur_over {
+        let mut left = block_pair_luma(grids, mbx, mby, 2);
+        let mut right = block_pair_luma(grids, mbx, mby, 3);
+        h_overlap(&mut left, &mut right);
+        store_pair_luma(grids, mbx, mby, 2, left);
+        store_pair_luma(grids, mbx, mby, 3, right);
+    }
+    if h_left {
         for plane in [Plane::U, Plane::V] {
             let mut left = block_pair_chroma(grids, plane, mbx - 1, mby);
             let mut right = block_pair_chroma(grids, plane, mbx, mby);
@@ -658,30 +726,57 @@ fn overlap_mb(grids: &mut Grids, mbx: usize, mby: usize, mbw: usize, mbh: usize)
             store_pair_chroma(grids, plane, mbx, mby, right);
         }
     }
-    // Vertical: top edge (previous macroblock row) then the internal edge.
-    if mby > 0 {
+}
+
+fn overlap_v(
+    grids: &mut Grids,
+    mbx: usize,
+    mby: usize,
+    mbw: usize,
+    mbh: usize,
+    over_flags: Option<&crate::bitplane::Bitplane>,
+    pq: u8,
+    condover: u8,
+) {
+    use crate::advanced::CONDOVER_ALL;
+    let all = pq >= 9 || condover == CONDOVER_ALL;
+    let cur_over = over_bit(over_flags, mbx, mby, mbw);
+    let top_over = if mby > 0 {
+        over_bit(over_flags, mbx, mby - 1, mbw)
+    } else {
+        false
+    };
+
+    let v_top = mby > 0 && (all || (cur_over && top_over));
+    if v_top {
         let mut top = block_pair_luma(grids, mbx, mby - 1, 2);
         let mut bottom = block_pair_luma(grids, mbx, mby, 0);
         v_overlap(&mut top, &mut bottom);
         store_pair_luma(grids, mbx, mby - 1, 2, top);
         store_pair_luma(grids, mbx, mby, 0, bottom);
+    }
+    if v_top {
         let mut top = block_pair_luma(grids, mbx, mby - 1, 3);
         let mut bottom = block_pair_luma(grids, mbx, mby, 1);
         v_overlap(&mut top, &mut bottom);
         store_pair_luma(grids, mbx, mby - 1, 3, top);
         store_pair_luma(grids, mbx, mby, 1, bottom);
     }
-    let mut top = block_pair_luma(grids, mbx, mby, 0);
-    let mut bottom = block_pair_luma(grids, mbx, mby, 2);
-    v_overlap(&mut top, &mut bottom);
-    store_pair_luma(grids, mbx, mby, 0, top);
-    store_pair_luma(grids, mbx, mby, 2, bottom);
-    let mut top = block_pair_luma(grids, mbx, mby, 1);
-    let mut bottom = block_pair_luma(grids, mbx, mby, 3);
-    v_overlap(&mut top, &mut bottom);
-    store_pair_luma(grids, mbx, mby, 1, top);
-    store_pair_luma(grids, mbx, mby, 3, bottom);
-    if mby > 0 {
+    if all || cur_over {
+        let mut top = block_pair_luma(grids, mbx, mby, 0);
+        let mut bottom = block_pair_luma(grids, mbx, mby, 2);
+        v_overlap(&mut top, &mut bottom);
+        store_pair_luma(grids, mbx, mby, 0, top);
+        store_pair_luma(grids, mbx, mby, 2, bottom);
+    }
+    if all || cur_over {
+        let mut top = block_pair_luma(grids, mbx, mby, 1);
+        let mut bottom = block_pair_luma(grids, mbx, mby, 3);
+        v_overlap(&mut top, &mut bottom);
+        store_pair_luma(grids, mbx, mby, 1, top);
+        store_pair_luma(grids, mbx, mby, 3, bottom);
+    }
+    if v_top {
         for plane in [Plane::U, Plane::V] {
             let mut top = block_pair_chroma(grids, plane, mbx, mby - 1);
             let mut bottom = block_pair_chroma(grids, plane, mbx, mby);
@@ -690,7 +785,7 @@ fn overlap_mb(grids: &mut Grids, mbx: usize, mby: usize, mbw: usize, mbh: usize)
             store_pair_chroma(grids, plane, mbx, mby, bottom);
         }
     }
-    let _ = (mbw, mbh);
+    let _ = mbh;
 }
 
 fn block_pair_luma(grids: &Grids, mbx: usize, mby: usize, n: usize) -> [i16; 64] {
@@ -755,5 +850,202 @@ fn v_overlap(top: &mut [i16; 64], bottom: &mut [i16; 64]) {
         bottom[8 + col] = ((d * 8) + d1 + rnd2 >> 3) as i16;
         rnd2 = 7 - rnd2;
         rnd1 = 7 - rnd1;
+    }
+}
+
+// VC-1 in-loop deblocking filter (SMPTE 421M 8.6).  The reference decoder
+// runs it during the macroblock loop, trailing the reconstruction by two rows
+// and two columns; applying the same sequence to the completed frame gives the
+// same pixels.
+const LEFT_EDGE: u32 = 1 << 0;
+const RIGHT_EDGE: u32 = 1 << 1;
+const TOP_EDGE: u32 = 1 << 2;
+const BOTTOM_EDGE: u32 = 1 << 3;
+
+fn filter_line(buf: &mut [u8], off: isize, stride: isize, pq: i32) -> bool {
+    let get = |i: isize| buf[(off + i * stride) as usize] as i32;
+    let a0 = (2 * (get(-2) - get(1)) - 5 * (get(-1) - get(0)) + 4) >> 3;
+    let a0_sign = a0 >> 31;
+    let a0_abs = (a0 ^ a0_sign) - a0_sign;
+    if a0_abs < pq {
+        let a1 = ((2 * (get(-4) - get(-1)) - 5 * (get(-3) - get(-2)) + 4) >> 3).abs();
+        let a2 = ((2 * (get(0) - get(3)) - 5 * (get(1) - get(2)) + 4) >> 3).abs();
+        if a1 < a0_abs || a2 < a0_abs {
+            let clip = get(-1) - get(0);
+            let clip_sign = clip >> 31;
+            let clip_abs = ((clip ^ clip_sign) - clip_sign) >> 1;
+            if clip_abs != 0 {
+                let a3 = a1.min(a2);
+                let d = 5 * (a3 - a0_abs);
+                let mut d_sign = d >> 31;
+                let mut d = ((d ^ d_sign) - d_sign) >> 3;
+                d_sign ^= a0_sign;
+                if (d_sign ^ clip_sign) == 0 {
+                    d = d.min(clip_abs);
+                    d = (d ^ d_sign) - d_sign;
+                    let left = (get(-1) - d).clamp(0, 255) as u8;
+                    let right = (get(0) + d).clamp(0, 255) as u8;
+                    buf[(off - stride) as usize] = left;
+                    buf[off as usize] = right;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn loop_filter_edge(buf: &mut [u8], base: isize, step: isize, stride: isize, len: usize, pq: i32) {
+    for i in (0..len).step_by(4) {
+        let off = base + i as isize * step;
+        if filter_line(buf, off + 2 * step, stride, pq) {
+            filter_line(buf, off, stride, pq);
+            filter_line(buf, off + step, stride, pq);
+            filter_line(buf, off + 3 * step, stride, pq);
+        }
+    }
+}
+
+fn v_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
+    loop_filter_edge(buf, base, 1, stride as isize, len, pq);
+}
+
+fn h_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
+    loop_filter_edge(buf, base, stride as isize, 1, len, pq);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_filter_block(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    luma_stride: usize,
+    chroma_stride: usize,
+    mbx: usize,
+    mby: usize,
+    flags: u32,
+    vertical: bool,
+    pq: i32,
+    pad: usize,
+    mode: u8,
+) {
+    let luma = (pad + mby * 16 * luma_stride + pad + mbx * 16) as isize;
+    let chroma = (pad + mby * 8 * chroma_stride + pad + mbx * 8) as isize;
+    let (start, end) = match mode {
+        1 => (0, 4),
+        2 => (4, 6),
+        _ => (0, 6),
+    };
+    for i in start..end {
+        if vertical {
+            if (i & 5) == 1 {
+                continue;
+            }
+            if (flags & TOP_EDGE) != 0 && (i & 2) == 0 {
+                continue;
+            }
+            if i < 4 {
+                let base = luma + ((i & 2) * 4 * luma_stride + (i & 1) * 8) as isize;
+                v_filter(y, base, luma_stride, 16, pq);
+            } else {
+                v_filter(if i == 4 { u } else { v }, chroma, chroma_stride, 8, pq);
+            }
+        } else {
+            if (i & 2) != 0 {
+                continue;
+            }
+            if (flags & LEFT_EDGE) != 0 && (i & 5) != 1 {
+                continue;
+            }
+            if i < 4 {
+                let base = luma + ((i & 2) * 4 * luma_stride + (i & 1) * 8) as isize;
+                h_filter(y, base, luma_stride, 16, pq);
+            } else {
+                h_filter(if i == 4 { u } else { v }, chroma, chroma_stride, 8, pq);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_filter_frame(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    height: usize,
+    pq: i32,
+) {
+    let mbw = width.div_ceil(16);
+    let mbh = height.div_ceil(16);
+    let cw = width / 2;
+    let ch = height / 2;
+    let pad = 8usize;
+    let cstride = cw.next_multiple_of(128);
+    let cbuf = cstride * (ch + 2 * pad);
+    let mut up = vec![0u8; cbuf];
+    let mut vp = vec![0u8; cbuf];
+    for yy in 0..ch {
+        let src = yy * cw;
+        let dst = (yy + pad) * cstride + pad;
+        up[dst..dst + cw].copy_from_slice(&u[src..src + cw]);
+        vp[dst..dst + cw].copy_from_slice(&v[src..src + cw]);
+    }
+
+    let mut run = |mbx: usize, mby: usize, flags: u32, vertical: bool| {
+        loop_filter_block(y, u, v, width, cw, mbx, mby, flags, vertical, pq, 0, 1);
+        loop_filter_block(y, &mut up, &mut vp, width, cstride, mbx, mby, flags, vertical, pq, pad, 2);
+    };
+
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            if mby > 0 {
+                let flags = if mby == 1 { TOP_EDGE } else { 0 };
+                if mbx > 0 { run(mbx - 1, mby - 1, flags, true); }
+                if mbx + 1 == mbw { run(mbx, mby - 1, flags, true); }
+            }
+            if mby + 1 == mbh {
+                let flags = if mbh == 1 { TOP_EDGE | BOTTOM_EDGE } else { BOTTOM_EDGE };
+                if mbx > 0 { run(mbx - 1, mby, flags, true); }
+                if mbx + 1 == mbw { run(mbx, mby, flags, true); }
+            }
+            if mby >= 2 {
+                if mbx > 0 {
+                    let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                    run(mbx - 1, mby - 2, flags, false);
+                }
+                if mbx + 1 == mbw {
+                    let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                    run(mbx, mby - 2, flags, false);
+                }
+            }
+            if mby + 1 == mbh {
+                if mby >= 1 {
+                    if mbx > 0 {
+                        let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                        run(mbx - 1, mby - 1, flags, false);
+                    }
+                    if mbx + 1 == mbw {
+                        let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                        run(mbx, mby - 1, flags, false);
+                    }
+                }
+                if mbx > 0 {
+                    let flags = if mbx == 1 { LEFT_EDGE } else { 0 };
+                    run(mbx - 1, mby, flags, false);
+                }
+                if mbx + 1 == mbw {
+                    let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                    run(mbx, mby, flags, false);
+                }
+            }
+        }
+    }
+
+    for yy in 0..ch {
+        let src = (yy + pad) * cstride + pad;
+        let dst = yy * cw;
+        u[dst..dst + cw].copy_from_slice(&up[src..src + cw]);
+        v[dst..dst + cw].copy_from_slice(&vp[src..src + cw]);
     }
 }
