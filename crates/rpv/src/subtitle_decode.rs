@@ -157,13 +157,21 @@ impl SubtitleDecoder {
                     event.margin_r = projection.margins[1];
                     // Vertical ruby still uses the legacy projection until its
                     // side placement and upright glyph metrics are implemented.
-                    if vtt.settings.vertical.is_none() {
-                        cue.webvtt = crate::subtitle_vtt::RubyLayout::new(
+                    cue.webvtt = if vtt.settings.vertical.is_none() {
+                        crate::subtitle_vtt::RubyLayout::new(
                             cue.ass.as_ref().unwrap(),
                             projection.base_spans,
                             projection.ruby,
-                        );
-                    }
+                            projection.base_sizing,
+                        )
+                    } else {
+                        crate::subtitle_vtt::RubyLayout::new(
+                            cue.ass.as_ref().unwrap(),
+                            cue.ass.as_ref().unwrap().event.spans.clone(),
+                            vec![],
+                            projection.sizing,
+                        )
+                    };
                     cue.text = text;
                     return Some(cue);
                 }

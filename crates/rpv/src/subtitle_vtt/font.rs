@@ -1,5 +1,6 @@
 //! Static WebVTT font properties. Temporal selectors cannot change geometry.
-use rpv_ass::Tag;
+use super::size::{Size, Specified as SpecifiedSize};
+use rpv_ass::{FontSizeChange, Tag};
 
 #[derive(Clone, Copy)]
 enum Specified<T> {
@@ -19,6 +20,7 @@ pub(super) struct Declaration(Value);
 enum Value {
     Italic(Specified<bool>),
     Weight(Specified<Weight>),
+    Size(Specified<SpecifiedSize>),
 }
 impl Declaration {
     pub(super) fn parse(property: &str, value: &str) -> Option<Self> {
@@ -51,6 +53,8 @@ impl Declaration {
                     .filter(|n| (100.0..=1000.0).contains(n) && n.fract() == 0.0)
                     .map(|n| Weight::Number(n as i32)),
             })?)
+        } else if property.eq_ignore_ascii_case("font-size") {
+            Value::Size(specified(&value, SpecifiedSize::parse)?)
         } else {
             return None;
         }))
@@ -60,6 +64,7 @@ impl Declaration {
         match self.0 {
             Value::Italic(_) => 1,
             Value::Weight(_) => 2,
+            Value::Size(_) => 3,
         }
     }
 }
@@ -68,12 +73,14 @@ impl Declaration {
 pub(super) struct Font {
     italic: bool,
     weight: i32,
+    pub(super) size: Size,
 }
 impl Default for Font {
     fn default() -> Self {
         Self {
             italic: false,
             weight: 400,
+            size: Size::pixels(16.0),
         }
     }
 }
@@ -83,6 +90,10 @@ impl Font {
             self.italic = true;
         } else if tag == "b" {
             self.weight = 700;
+        } else if tag == "rt" {
+            self.size = self.size.scaled(0.5);
+        } else if tag.is_empty() {
+            self.size = Size::cue_default();
         }
         self
     }
@@ -116,10 +127,24 @@ impl Font {
                     },
                 }
             }
+            Value::Size(value) => {
+                self.size = match value {
+                    Specified::Inherit => parent.size,
+                    Specified::Initial => Size::pixels(16.0),
+                    Specified::Value(value) => value.resolve(parent.size),
+                };
+            }
         }
     }
 
     pub(super) fn tags(self) -> Vec<Tag> {
-        vec![Tag::Italic(Some(self.italic)), Tag::Bold(Some(self.weight))]
+        let size = self.size.script_pixels([1920, 1080]);
+        vec![
+            Tag::Italic(Some(self.italic)),
+            Tag::Bold(Some(self.weight)),
+            Tag::FontSize(FontSizeChange::Em(size.max(f64::MIN_POSITIVE))),
+            Tag::ScaleX(Some(if size == 0.0 { 0.0 } else { 1.0 })),
+            Tag::ScaleY(Some(if size == 0.0 { 0.0 } else { 1.0 })),
+        ]
     }
 }

@@ -240,6 +240,9 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             generation = Some(s.generation);
             scene = None;
         }
+        if ruby.set_frame_size(size) {
+            scene = None;
+        }
         if scene != Some(s.id) {
             ruby.sync_events(r, &s.cues);
             scene = Some(s.id);

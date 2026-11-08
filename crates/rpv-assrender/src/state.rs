@@ -178,6 +178,7 @@ pub(crate) struct RenderState {
     pub pre_fade: [Color; 4],
     pub family: String,
     pub font_size: f64,
+    pub font_size_em: bool,
     pub bold: i32,
     pub italic: i32,
     pub flags: Flags,
@@ -233,6 +234,7 @@ impl RenderState {
             pre_fade: style.colors,
             family: style.font_name.clone(),
             font_size: style.font_size,
+            font_size_em: false,
             bold: style.bold,
             italic: style.italic,
             flags: style.flags,
@@ -295,6 +297,7 @@ impl RenderState {
         GlyphStyle {
             family: self.family.clone(),
             font_size: self.font_size,
+            font_size_em: self.font_size_em,
             bold: self.bold,
             italic: self.italic,
             colors,
@@ -336,6 +339,7 @@ impl RenderState {
         self.refresh_pre_fade();
         self.family = style.font_name.clone();
         self.font_size = style.font_size;
+        self.font_size_em = false;
         self.bold = style.bold;
         self.italic = style.italic;
         self.flags = style.flags;
@@ -446,8 +450,15 @@ impl RenderState {
                 };
             }
             Tag::FontSize(change) => {
+                self.font_size_em = match change {
+                    FontSizeChange::Em(_) => true,
+                    FontSizeChange::Set(_) | FontSizeChange::Style => false,
+                    FontSizeChange::Scale(_) => self.font_size_em,
+                };
                 let value = match change {
-                    FontSizeChange::Set(value) => lerp(self.font_size, *value, pwr),
+                    FontSizeChange::Set(value) | FontSizeChange::Em(value) => {
+                        lerp(self.font_size, *value, pwr)
+                    }
                     FontSizeChange::Scale(tenths) => self.font_size * (1.0 + pwr * tenths / 10.0),
                     FontSizeChange::Style => self.style.font_size,
                 };
@@ -778,6 +789,7 @@ pub(crate) fn mult_alpha(a: u8, b: u8) -> u8 {
 pub(crate) struct GlyphStyle {
     pub family: String,
     pub font_size: f64,
+    pub font_size_em: bool,
     pub bold: i32,
     pub italic: i32,
     pub colors: [Color; 4],
@@ -826,6 +838,7 @@ impl GlyphStyle {
             || (self.effect_kind != EffectKind::None && self.effect_kind != last.effect_kind)
             || self.family != last.family
             || self.font_size != last.font_size
+            || self.font_size_em != last.font_size_em
             || self.colors != last.colors
             || self.be != last.be
             || self.blur != last.blur

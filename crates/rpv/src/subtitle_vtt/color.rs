@@ -1,5 +1,6 @@
 //! Cue color cascade and timestamp state, kept separate from ASS control syntax.
 use super::font::{Declaration as FontDeclaration, Font};
+use super::size::Sizing;
 use rpv_ass::{AlphaTarget, Color, ColorTarget, Span, Tag, Transform};
 use rpv_webvtt::{Cue, CueNode};
 
@@ -154,6 +155,7 @@ impl<'a> Tree<'a> {
                     start,
                     end: self.base_chars,
                     spans: vec![],
+                    sizing: Sizing::default(),
                 });
                 ruby_start = Some(self.base_chars);
                 child_roles.1 = Some(group);
@@ -367,7 +369,7 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                 break;
             };
             tail = rest;
-            let mut winners: [Option<(Declaration, bool)>; 3] = [None; 3];
+            let mut winners: [Option<(Declaration, bool)>; 4] = [None; 4];
             for declaration in body.split(';') {
                 let Some((property, value)) = declaration.split_once(':') else {
                     continue;
@@ -585,8 +587,8 @@ fn timeline(
     std::sync::Arc::new(result)
 }
 fn font(sheet: &Sheet, cue: &Cue, node: Option<&Node<'_>>, parent: Font, work: &mut Work) -> Font {
-    let mut result = node.map_or(parent, |node| parent.element(node.tag));
-    let mut seen = [false; 3];
+    let mut result = parent.element(node.map_or("", |node| node.tag));
+    let mut seen = [false; 4];
     for rule in sheet.rules.iter().rev() {
         if !work.step() {
             break;
@@ -616,7 +618,7 @@ fn font(sheet: &Sheet, cue: &Cue, node: Option<&Node<'_>>, parent: Font, work: &
         if matches {
             result.apply(value, parent);
             seen[key] = true;
-            if seen[1] && seen[2] {
+            if seen[1] && seen[2] && seen[3] {
                 break;
             }
         }
@@ -640,12 +642,15 @@ pub(crate) struct Ruby {
     pub start: usize,
     pub end: usize,
     pub spans: Vec<Span>,
+    pub sizing: Sizing,
 }
 #[derive(Default)]
 pub(super) struct Parts {
     pub all: Vec<Span>,
     pub base: Vec<Span>,
     pub ruby: Vec<Ruby>,
+    pub sizing: Sizing,
+    pub base_sizing: Sizing,
 }
 pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     let mut result = Parts::default();
@@ -670,10 +675,19 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     }
     for text in &tree.text {
         let colors = text.parent.map_or(&root, |i| &timelines[i]);
-        let mut controls = text.parent.map_or(root_font, |i| fonts[i]).tags();
+        let font = text.parent.map_or(root_font, |i| fonts[i]);
+        let mut controls = font.tags();
+        controls.push(Tag::Alpha {
+            target: AlphaTarget::All,
+            alpha: None,
+        });
         controls.push(Tag::Underline(Some(text.emphasis[2])));
         controls.extend(tags(colors[0].1));
-        for &(time, color) in colors.iter().skip(1) {
+        for &(time, color) in colors
+            .iter()
+            .skip(1)
+            .filter(|_| font.size.script_pixels([1920, 1080]) != 0.0)
+        {
             let offset = time.saturating_sub(cue.start_ms).min(i32::MAX as u64) as i32;
             controls.push(Tag::Transform(Transform {
                 start_ms: offset,
@@ -681,6 +695,12 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
                 accel: 1.0,
                 tags: tags(color),
             }));
+        }
+        if font.size.script_pixels([1920, 1080]) == 0.0 {
+            controls.push(Tag::Alpha {
+                target: AlphaTarget::All,
+                alpha: Some(255),
+            });
         }
         let mut out = vec![Span::Tags(controls)];
         for (i, line) in text.value.split('\n').enumerate() {
@@ -691,10 +711,14 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
                 out.push(Span::Text(line.to_owned()));
             }
         }
+        result.sizing.0.push((result.all.len(), font.size));
         result.all.extend(out.iter().cloned());
         if let Some(group) = text.annotation {
+            let offset = tree.ruby[group].spans.len();
+            tree.ruby[group].sizing.0.push((offset, font.size));
             tree.ruby[group].spans.extend(out);
         } else {
+            result.base_sizing.0.push((result.base.len(), font.size));
             result.base.extend(out);
         }
     }

@@ -4,9 +4,11 @@ mod color;
 mod font;
 mod palette;
 mod ruby;
+mod size;
 pub(crate) use color::Sheet;
 pub(crate) use ruby::RubyFrames;
 pub use ruby::RubyLayout;
+pub(crate) use size::Sizing;
 pub const HEADER: &str = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 1\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV\nStyle: Default,Arial,48,&H00FFFFFF,&H00000000,&H80000000,1,2,1,2,0,0,0\n[Events]\n";
 pub struct Projection {
     pub text: String,
@@ -14,6 +16,8 @@ pub struct Projection {
     pub margins: [i32; 2],
     pub(crate) base_spans: Vec<rpv_ass::Span>,
     pub(crate) ruby: Vec<color::Ruby>,
+    pub(crate) sizing: Sizing,
+    pub(crate) base_sizing: Sizing,
 }
 pub fn project(cue: &Cue, regions: &[rpv_webvtt::Region]) -> Projection {
     project_with_sheet(cue, regions, &Sheet::new(&[]))
@@ -28,6 +32,7 @@ pub(crate) fn project_with_sheet(
     append(&cue.text, &mut text);
     let mut spans = rpv_ass::parse_text(&prefix);
     let parts = color::parts(cue, sheet);
+    let prefix_len = spans.len();
     let mut base_spans = spans.clone();
     spans.extend(parts.all);
     base_spans.extend(parts.base);
@@ -37,6 +42,8 @@ pub(crate) fn project_with_sheet(
         margins,
         base_spans,
         ruby: parts.ruby,
+        sizing: parts.sizing.shifted(prefix_len),
+        base_sizing: parts.base_sizing.shifted(prefix_len),
     }
 }
 fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {

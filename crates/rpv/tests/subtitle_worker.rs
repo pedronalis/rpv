@@ -385,6 +385,153 @@ fn ruby_frame(
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+fn vtt_sized_frame(css: &str, viewport: [u32; 2]) -> rpv::rich_subtitle::Frame {
+    vtt_sized_text_frame(css, "MMMM", viewport)
+}
+fn vtt_sized_text_frame(css: &str, text: &str, viewport: [u32; 2]) -> rpv::rich_subtitle::Frame {
+    let mut scene = (*ruby_scene(text, css)).clone();
+    scene.screen = viewport;
+    scene.video = viewport;
+    ruby_frame(&mut SubtitleWorker::new(), Arc::new(scene), 1500)
+}
+
+fn white_ink_height(frame: &rpv::rich_subtitle::Frame) -> i32 {
+    let mut top = i32::MAX;
+    let mut bottom = i32::MIN;
+    for image in frame.images.iter().filter(|i| i.color == 0xffffff00) {
+        for y in 0..image.height as usize {
+            if image.bytes
+                [y * image.stride as usize..y * image.stride as usize + image.width as usize]
+                .iter()
+                .any(|v| *v != 0)
+            {
+                top = top.min(image.y + y as i32);
+                bottom = bottom.max(image.y + y as i32);
+            }
+        }
+    }
+    if top > bottom { 0 } else { bottom - top + 1 }
+}
+
+#[test]
+fn webvtt_css_pixel_font_size_survives_viewport_resize() {
+    let small = white_ink_height(&vtt_sized_frame("::cue { font-size: 28px; }", [1280, 720]));
+    let large = white_ink_height(&vtt_sized_frame("::cue { font-size: 28px; }", [1920, 1080]));
+    assert!(small > 10, "missing sized text");
+    assert!(
+        (small - large).abs() <= 1,
+        "px font scaled with viewport: {small} -> {large}"
+    );
+    let doubled = white_ink_height(&vtt_sized_frame("::cue { font-size: 56px; }", [1920, 1080]));
+    assert!(
+        (doubled - 2 * large).abs() <= 2,
+        "font-size declaration was ignored: {large}/{doubled}"
+    );
+}
+
+#[test]
+fn webvtt_viewport_font_units_follow_the_actual_video_rectangle() {
+    let short = white_ink_height(&vtt_sized_frame("::cue { font-size: 5vw; }", [800, 600]));
+    let tall = white_ink_height(&vtt_sized_frame("::cue { font-size: 5vw; }", [800, 1200]));
+    assert!(
+        (short - tall).abs() <= 1,
+        "vw used script width instead of viewport: {short}/{tall}"
+    );
+    let short = white_ink_height(&vtt_sized_frame("::cue { font-size: 5vh; }", [800, 600]));
+    let tall = white_ink_height(&vtt_sized_frame("::cue { font-size: 5vh; }", [800, 1200]));
+    assert!(
+        (tall - 2 * short).abs() <= 2,
+        "vh did not follow height: {short}/{tall}"
+    );
+    let default = white_ink_height(&vtt_sized_frame("", [800, 600]));
+    assert!(
+        (default - short).abs() <= 1,
+        "default font is not 5vh: {default}/{short}"
+    );
+}
+
+#[test]
+fn webvtt_zero_font_size_produces_no_ink() {
+    for zero in ["0", "-0", "+0", ".0", "0e0", "0px", "0em", "0%"] {
+        let frame = vtt_sized_frame(&format!("::cue {{ font-size: {zero}; }}"), [800, 600]);
+        assert!(
+            frame.images.is_empty(),
+            "zero-size CSS font {zero} fell back to the ASS default"
+        );
+    }
+}
+
+#[test]
+fn webvtt_text_after_zero_size_restores_its_outline_and_shadow() {
+    let css = "::cue {font-size:28px} ::cue(.zero) {font-size:0}";
+    let control = vtt_sized_text_frame(css, "MMMM", [800, 600]);
+    let restored = vtt_sized_text_frame(css, "<c.zero>X</c>MMMM", [800, 600]);
+    assert_eq!(
+        control.images.len(),
+        restored.images.len(),
+        "zero-size span leaked transparent outline/shadow to following text"
+    );
+    for (a, b) in control.images.iter().zip(restored.images.iter()) {
+        assert_eq!(
+            (a.color, a.x, a.y, a.width, a.height),
+            (b.color, b.x, b.y, b.width, b.height)
+        );
+        assert_eq!(a.bytes, b.bytes);
+    }
+}
+
+#[test]
+fn webvtt_css_pixel_size_is_recomputed_on_the_same_worker_resize() {
+    let mut scene = (*ruby_scene("MMMM", "::cue {font-size:28px}")).clone();
+    scene.screen = [800, 600];
+    scene.video = [800, 600];
+    let mut worker = SubtitleWorker::new();
+    let initial = ruby_frame(&mut worker, Arc::new(scene.clone()), 1500);
+    let height = white_ink_height(&initial);
+    scene.id += 1;
+    scene.screen = [1600, 1200];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let scene = Arc::new(scene);
+    loop {
+        if let Some(frame) = worker.request(scene.clone(), 1500, 6)
+            && frame.images.iter().any(|i| i.y > 1000)
+        {
+            assert!(
+                (white_ink_height(&frame) - height).abs() <= 1,
+                "resize retained the previous viewport's script font size"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resize never rendered the new viewport"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn webvtt_relative_and_initial_font_sizes_use_the_computed_parent() {
+    let css = "::cue {font-size:32px} ::cue(.big) {font-size:200%} ::cue(.twice) {font-size:2em} ::cue(.reset) {font-size:initial} ::cue(.inherit) {font-size:inherit}";
+    let height = |text| white_ink_height(&vtt_sized_text_frame(css, text, [1600, 1200]));
+    let base = height("MMMM");
+    let doubled = height("<c.big>MMMM</c>");
+    let quadrupled = height("<c.big><c.twice><i.inherit>MMMM</i></c></c>");
+    let initial = height("<c.big><c.reset>MMMM</c></c>");
+    assert!(
+        (doubled - 2 * base).abs() <= 2,
+        "percentage ignored: {base}/{doubled}"
+    );
+    assert!(
+        (quadrupled - 4 * base).abs() <= 4,
+        "em/inherit ignored: {base}/{quadrupled}"
+    );
+    assert!(
+        (initial * 2 - base).abs() <= 2,
+        "initial used the parent's size: {base}/{initial}"
+    );
+}
 #[test]
 fn webvtt_ruby_annotation_is_smaller_and_above_its_base() {
     let scene = ruby_scene("<ruby>WIDE<rt>read</rt></ruby>", "::cue(rt){color:red}");

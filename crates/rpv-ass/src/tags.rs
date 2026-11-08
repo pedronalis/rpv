@@ -68,11 +68,14 @@ pub enum Alignment {
     Legacy(u8),
 }
 
-/// Argument of `\fs`.
+/// Font sizing. ASS syntax produces Set/Scale/Style; Em is for CSS projections.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FontSizeChange {
     /// Absolute size.
     Set(f64),
+    /// Size of the EM square, independent of a font's ASS/FreeType REAL_DIM span.
+    /// This host-side variant has no ASS text syntax.
+    Em(f64),
     /// Relative change in tenths, as written with a leading sign.
     Scale(f64),
     /// Reset to the style's size.

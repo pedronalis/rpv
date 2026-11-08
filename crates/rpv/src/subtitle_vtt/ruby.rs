@@ -1,5 +1,6 @@
 //! Ruby geometry is prepared and positioned only by the low-priority subtitle worker.
 use super::color::Ruby;
+use super::size::Sizing;
 use crate::subtitle::Cue;
 use rpv_ass::{Alignment, FontSizeChange, PacketEvent, Span, Tag};
 use rpv_assrender::{Clip, LayoutFrame, Rect};
@@ -12,12 +13,14 @@ use std::{
 pub struct RubyLayout {
     base: Arc<PacketEvent>,
     annotations: Vec<Ruby>,
+    sizing: Sizing,
 }
 impl RubyLayout {
     pub(crate) fn new(
         source: &Arc<PacketEvent>,
         spans: Vec<Span>,
         annotations: Vec<Ruby>,
+        sizing: Sizing,
     ) -> Option<Arc<Self>> {
         let annotations: Vec<_> = annotations
             .into_iter()
@@ -28,7 +31,7 @@ impl RubyLayout {
                         .any(|s| matches!(s,Span::Text(t) if !t.is_empty()))
             })
             .collect();
-        if annotations.is_empty() {
+        if annotations.is_empty() && sizing.0.is_empty() {
             return None;
         }
         let mut base = source.as_ref().clone();
@@ -36,6 +39,7 @@ impl RubyLayout {
         Some(Arc::new(Self {
             base: Arc::new(base),
             annotations,
+            sizing,
         }))
     }
 }
@@ -49,6 +53,9 @@ pub(crate) struct RubyFrames {
     ids: HashMap<(u32, usize), u32>,
     next: Option<u32>,
     placements: Vec<Placement>,
+    viewport: [u32; 2],
+    resized: bool,
+    sized: HashMap<usize, (Arc<PacketEvent>, Arc<PacketEvent>)>,
 }
 impl Default for RubyFrames {
     fn default() -> Self {
@@ -56,6 +63,9 @@ impl Default for RubyFrames {
             ids: HashMap::new(),
             next: Some(u32::MAX),
             placements: vec![],
+            viewport: [1920, 1080],
+            resized: false,
+            sized: HashMap::new(),
         }
     }
 }
@@ -139,11 +149,21 @@ impl IntervalBudget {
     }
 }
 impl RubyFrames {
+    pub(crate) fn set_frame_size(&mut self, viewport: [u32; 2]) -> bool {
+        if self.viewport == viewport {
+            return false;
+        }
+        self.viewport = viewport;
+        self.sized.clear();
+        self.resized = true;
+        true
+    }
     fn prepare(&mut self, cues: &[Cue]) -> Vec<Arc<PacketEvent>> {
         self.placements.clear();
         // The overwhelmingly common ASS path needs no ruby bookkeeping.
         if cues.iter().all(|cue| cue.webvtt.is_none()) {
             self.ids.clear();
+            self.sized.clear();
             return cues.iter().filter_map(|cue| cue.ass.clone()).collect();
         }
         let base_ids: HashSet<_> = cues
@@ -154,15 +174,43 @@ impl RubyFrames {
             .retain(|(id, _), annotation| base_ids.contains(id) && !base_ids.contains(annotation));
         // Native layout admits 512 simultaneous events in insertion order. Put
         // every original cue first; supplemental ruby can only use spare slots.
+        let active: HashSet<_> = cues
+            .iter()
+            .filter_map(|c| c.webvtt.as_ref())
+            .map(|r| Arc::as_ptr(&r.base) as usize)
+            .collect();
+        self.sized.retain(|key, _| active.contains(key));
         let mut packets: Vec<_> = cues
             .iter()
             .filter_map(|cue| {
                 cue.webvtt
                     .as_ref()
-                    .map(|r| r.base.clone())
+                    .map(|r| {
+                        let key = Arc::as_ptr(&r.base) as usize;
+                        self.sized
+                            .entry(key)
+                            .or_insert_with(|| {
+                                let packet = if r.sizing.changes_at(self.viewport) {
+                                    let mut packet = r.base.as_ref().clone();
+                                    r.sizing.apply(&mut packet.event.spans, self.viewport);
+                                    Arc::new(packet)
+                                } else {
+                                    r.base.clone()
+                                };
+                                (r.base.clone(), packet)
+                            })
+                            .1
+                            .clone()
+                    })
                     .or_else(|| cue.ass.clone())
             })
             .collect();
+        if cues
+            .iter()
+            .all(|c| c.webvtt.as_ref().is_none_or(|r| r.annotations.is_empty()))
+        {
+            return packets;
+        }
         let mut budget = IntervalBudget::new(&packets);
         for cue in cues {
             let Some(ruby) = &cue.webvtt else { continue };
@@ -190,6 +238,11 @@ impl RubyFrames {
                     Tag::FontSize(FontSizeChange::Set(24.0)),
                 ])];
                 spans.extend(annotation.spans.iter().cloned());
+                annotation
+                    .sizing
+                    .clone()
+                    .shifted(1)
+                    .apply(&mut spans, self.viewport);
                 // Do not clone the base text/spans: large ruby cues have many RTs.
                 packets.push(Arc::new(PacketEvent {
                     read_order: id,
@@ -223,7 +276,8 @@ impl RubyFrames {
     pub fn sync_events(&mut self, renderer: &mut rpv_assrender::Renderer, cues: &[Cue]) {
         let had_annotations = !self.placements.is_empty();
         let packets = self.prepare(cues);
-        if had_annotations || !self.placements.is_empty() {
+        let resized = std::mem::take(&mut self.resized) && !self.sized.is_empty();
+        if had_annotations || !self.placements.is_empty() || resized {
             // ReadOrder deduplication assumes an event never changes identity.
             // Supplemental IDs can yield to newly arriving original cues, so
             // reset only ruby snapshots; keep fonts and renderer mask caches.
@@ -395,7 +449,9 @@ mod tests {
                 start: 0,
                 end: 4,
                 spans: vec![Span::Text("note".into())],
+                sizing: Sizing::default(),
             }],
+            Sizing::default(),
         );
         cue
     }

@@ -1919,10 +1919,18 @@ fn build_chars(
             let style = state.snapshot();
             let starts_new_run = last.as_ref().is_none_or(|last| style.starts_new_run(last));
             last = Some(style.clone());
-            let size = style.font_size.abs() * screen_scale_y;
             // libass carries a font for the `\N` glyph too; it contributes line metrics even
             // though it never gets a bitmap.
             let face = fonts.face_for(&style, if ch == '\n' { ' ' } else { ch });
+            let mut size = style.font_size.abs() * screen_scale_y;
+            if style.font_size_em
+                && let Some(face) = &face
+            {
+                // CSS sizes the em square. Keep the native libass REAL_DIM
+                // raster/shaper contract and compensate per selected face,
+                // including cmap fallbacks with different vertical metrics.
+                size /= fonts.em_ratio(face).filter(|r| *r > 0.0).unwrap_or(1.0);
+            }
             chars.push(StyledChar {
                 ch,
                 style,
@@ -3237,6 +3245,7 @@ mod tests {
         let style = GlyphStyle {
             family: "Arial".into(),
             font_size: 20.0,
+            font_size_em: false,
             bold: 400,
             italic: 0,
             colors: [rpv_ass::Color::default(); 4],

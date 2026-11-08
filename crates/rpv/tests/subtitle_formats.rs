@@ -495,6 +495,98 @@ fn webvtt_text_is_inherited_and_cannot_match_element_selectors() {
     }
 }
 
+fn projection_child_status(test: &str, variable: &str, mode: &str) -> std::process::ExitStatus {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", test])
+        .env(variable, mode)
+        .stdout(std::process::Stdio::null());
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::os::unix::process::CommandExt;
+        #[repr(C)]
+        struct Limit {
+            soft: u64,
+            hard: u64,
+        }
+        unsafe extern "C" {
+            fn setrlimit(resource: i32, limit: *const Limit) -> i32;
+        }
+        // SAFETY: this child-only pre_exec hook calls the async-signal-safe
+        // setrlimit syscall on scalar stack data, without locks/allocation.
+        unsafe {
+            command.pre_exec(|| {
+                if setrlimit(4, &Limit { soft: 0, hard: 0 }) != 0
+                    || setrlimit(0, &Limit { soft: 2, hard: 3 }) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().unwrap();
+    // Linux enforces 2 seconds of actual CPU work, independent of nice19
+    // scheduler waits. A separate watchdog still terminates blocked children.
+    let seconds = if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+        30
+    } else {
+        2
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            return child.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn projection_work_budget_does_not_charge_time_without_cpu() {
+    const CHILD: &str = "RPV_TEST_PROJECTION_CPU_SLEEP";
+    if std::env::var_os(CHILD).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        return;
+    }
+    assert!(
+        projection_child_status(
+            "projection_work_budget_does_not_charge_time_without_cpu",
+            CHILD,
+            "1"
+        )
+        .success(),
+        "scheduler/wait time was charged as projection work"
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn projection_work_budget_still_terminates_excess_cpu_work() {
+    use std::os::unix::process::ExitStatusExt;
+    const CHILD: &str = "RPV_TEST_PROJECTION_CPU_SPIN";
+    if std::env::var_os(CHILD).is_some() {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+    let status = projection_child_status(
+        "projection_work_budget_still_terminates_excess_cpu_work",
+        CHILD,
+        "1",
+    );
+    assert_eq!(
+        status.signal(),
+        Some(24),
+        "CPU budget did not deliver SIGXCPU: {status}"
+    );
+}
+
 #[test]
 fn webvtt_deep_static_styles_have_bounded_projection_work() {
     const CHILD: &str = "RPV_TEST_DEEP_VTT_CHILD";
@@ -517,28 +609,15 @@ fn webvtt_deep_static_styles_have_bounded_projection_work() {
         assert_eq!(cue.text.len(), 1000);
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
+    assert!(
+        projection_child_status(
             "webvtt_deep_static_styles_have_bounded_projection_work",
-        ])
-        .env(CHILD, "1")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("static CSS projection exceeded two seconds for a 12 KiB cue");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+            CHILD,
+            "1"
+        )
+        .success(),
+        "static CSS projection exceeded its CPU/watchdog budget for a 12 KiB cue"
+    );
 }
 
 #[test]
@@ -603,28 +682,15 @@ fn webvtt_many_classes_cannot_multiply_selector_matching_work() {
         assert_eq!(cue.text.len(), 1000);
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
+    assert!(
+        projection_child_status(
             "webvtt_many_classes_cannot_multiply_selector_matching_work",
-        ])
-        .env(CHILD, "1")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("class matching exceeded two seconds for a 4 MiB cue");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+            CHILD,
+            "1"
+        )
+        .success(),
+        "class matching exceeded its CPU/watchdog budget for a 4 MiB cue"
+    );
 }
 
 #[test]
@@ -887,6 +953,101 @@ fn webvtt_font_weight_relative_boundaries_and_invalid_declarations() {
             ),
             vec![(700, true)],
             "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn webvtt_css_font_size_scales_the_em_instead_of_ass_real_dimensions() {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = b"WEBVTT\n\nSTYLE\n::cue {font-size:28px}\n\n".to_vec();
+    let mut p = packet("M\u{10fffd}".as_bytes());
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    let header = rpv::subtitle_vtt::HEADER.replace("Default,Arial,", "Default,RPV CSS Metrics,");
+    let script = rpv_ass::parse_script(&header);
+    let font = Attachment {
+        name: "css-metrics.ttf".into(),
+        mime: "application/x-truetype-font".into(),
+        data: include_bytes!("fixtures/fonts/css-metrics.ttf").to_vec(),
+    };
+    let fallback = Attachment {
+        name: "css-fallback.ttf".into(),
+        mime: "application/x-truetype-font".into(),
+        data: include_bytes!("fixtures/fonts/css-fallback.ttf").to_vec(),
+    };
+    let mut renderer = rpv_assrender::Renderer::new(
+        &script,
+        rpv_assrender::FontSelector::new(&[font, fallback], &[]),
+    );
+    renderer.set_frame_size(1920, 1080, 1920, 1080);
+    renderer.push_event(cue.ass.as_ref().unwrap());
+    let layout = renderer.layout(1500);
+    let glyph = &layout.events[0].glyphs[0];
+    assert_eq!(glyph.font.family, "RPV CSS Metrics");
+    // The synthetic M advances 1000 units in a 1000-unit em, while its win
+    // ascender/descender span is 1250. CSS therefore advances 28px, not 22.4px.
+    assert!(
+        (glyph.advance - 28.0).abs() < 0.05,
+        "CSS28px M advanced {}px",
+        glyph.advance
+    );
+    assert_eq!(layout.events[0].glyphs.len(), 2);
+    let fallback = &layout.events[0].glyphs[1];
+    assert_eq!(fallback.font.family, "RPV CSS Fallback");
+    assert!(
+        (fallback.advance - 28.0).abs() < 0.1,
+        "CSS fallback reused primary face's metrics: {}",
+        fallback.advance
+    );
+    let mut ass = cue.ass.as_ref().unwrap().as_ref().clone();
+    ass.read_order += 1;
+    ass.event.spans = vec![
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Set(
+            28.0,
+        ))]),
+        rpv_ass::Span::Text("M".into()),
+    ];
+    renderer.clear_events();
+    renderer.push_event(&ass);
+    let layout = renderer.layout(1500);
+    assert!(
+        (layout.events[0].glyphs[0].advance - 22.4).abs() < 0.05,
+        "ASS REAL_DIM sizing changed"
+    );
+    ass.event.spans = vec![
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Em(
+            28.0,
+        ))]),
+        rpv_ass::Span::Text("M".into()),
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Set(
+            28.0,
+        ))]),
+        rpv_ass::Span::Text("M".into()),
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Em(
+            28.0,
+        ))]),
+        rpv_ass::Span::Text("M".into()),
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::Reset(None)]),
+        rpv_ass::Span::Text("M".into()),
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Em(
+            28.0,
+        ))]),
+        rpv_ass::Span::Text("M".into()),
+        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontSize(rpv_ass::FontSizeChange::Style)]),
+        rpv_ass::Span::Text("M".into()),
+    ];
+    renderer.clear_events();
+    renderer.push_event(&ass);
+    let layout = renderer.layout(1500);
+    let glyphs = &layout.events[0].glyphs;
+    assert_eq!(glyphs.len(), 6);
+    for (glyph, advance) in glyphs.iter().zip([28.0, 22.4, 28.0, 38.4, 28.0, 38.4]) {
+        assert!(
+            (glyph.advance - advance).abs() < 0.05,
+            "CSS mode leaked across an ASS reset: {}/{}",
+            glyph.advance,
+            advance
         );
     }
 }
