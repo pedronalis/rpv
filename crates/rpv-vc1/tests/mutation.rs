@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rpv_vc1::{find_start_code, parse_entry_point, parse_frame_header, parse_sequence_header, split_start_codes};
+use rpv_vc1::{
+    find_start_code, parse_entry_point, parse_frame_header, parse_sequence_header,
+    split_start_codes,
+};
 
 const SEED: u64 = 0x2545_f491_4f6c_dd1d;
 

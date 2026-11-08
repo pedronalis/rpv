@@ -68,5 +68,4 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
-
 }

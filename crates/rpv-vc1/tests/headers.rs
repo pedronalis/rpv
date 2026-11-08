@@ -19,12 +19,16 @@ fn advanced_sequence_headers_match_oracle() {
         let path = root.join(name);
         assert!(path.exists(), "missing FATE vector {}", path.display());
         let data = std::fs::read(&path).expect("read vector");
-        let sequence = parse_sequence_header(find_start_code(&data, 0x0f).expect("sequence header"))
-            .expect("parse sequence header");
+        let sequence =
+            parse_sequence_header(find_start_code(&data, 0x0f).expect("sequence header"))
+                .expect("parse sequence header");
         assert_eq!(sequence.profile, rpv_vc1::PROFILE_ADVANCED);
         assert_eq!(sequence.chroma_format, 1);
-        let entry = parse_entry_point(find_start_code(&data, 0x0e).expect("entry point"), &sequence)
-            .expect("parse entry point");
+        let entry = parse_entry_point(
+            find_start_code(&data, 0x0e).expect("entry point"),
+            &sequence,
+        )
+        .expect("parse entry point");
         assert_eq!(
             (entry.coded_width, entry.coded_height),
             (width, height),
@@ -36,8 +40,7 @@ fn advanced_sequence_headers_match_oracle() {
 
 #[test]
 fn interlaced_vector_reports_interlace() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fate/vc1/ilaced_twomv.vc1");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fate/vc1/ilaced_twomv.vc1");
     assert!(path.exists(), "missing FATE vector {}", path.display());
     let data = std::fs::read(&path).expect("read vector");
     let sequence = parse_sequence_header(find_start_code(&data, 0x0f).expect("sequence header"))

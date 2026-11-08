@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rpv_vc1::{parse_frame_header, parse_sequence_header, split_start_codes, PictureType};
+use rpv_vc1::{PictureType, parse_frame_header, parse_sequence_header, split_start_codes};
 
 #[test]
 fn advanced_picture_types_match_oracle() {
@@ -33,7 +33,11 @@ fn advanced_picture_types_match_oracle() {
             .filter(|(code, _)| *code == 0x0d)
             .map(|(_, payload)| parse_frame_header(payload, &sequence).expect("frame header"))
             .collect();
-        assert!(frames.len() >= expected.len(), "{name}: {} frames", frames.len());
+        assert!(
+            frames.len() >= expected.len(),
+            "{name}: {} frames",
+            frames.len()
+        );
         let got: Vec<&str> = frames
             .iter()
             .map(|frame| match frame.picture_type {

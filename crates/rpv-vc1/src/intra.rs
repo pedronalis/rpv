@@ -22,7 +22,7 @@ use crate::bits::BitReader;
 use crate::dsp;
 use crate::tables::{DC_TABLES, MB_I_TABLE};
 use crate::vlc;
-use crate::{invalid, EntryPoint};
+use crate::{EntryPoint, invalid};
 use rpv_core::{Error, Result};
 
 /// Decoded picture planes (4:2:0).
@@ -35,14 +35,14 @@ pub struct Planes {
     pub v: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Plane {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plane {
     Luma,
     U,
     V,
 }
 
-struct Grids {
+pub(crate) struct Grids {
     mbw: usize,
     mbh: usize,
     luma_dc: Vec<i16>,
@@ -58,7 +58,7 @@ struct Grids {
 }
 
 impl Grids {
-    fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn new(width: usize, height: usize) -> Self {
         let mbw = width.div_ceil(16);
         let mbh = height.div_ceil(16);
         Self {
@@ -108,37 +108,28 @@ impl Grids {
     }
 }
 
-struct State<'a> {
-    header: &'a AdvancedFrameHeader,
-    entry: &'a EntryPoint,
-    grids: Grids,
-    coded_block: Vec<u8>,
+pub(crate) struct State<'a> {
+    pub(crate) header: &'a AdvancedFrameHeader,
+    pub(crate) entry: &'a EntryPoint,
+    pub(crate) grids: Grids,
+    pub(crate) coded_block: Vec<u8>,
     /// `esc3_level_length` / `esc3_run_length` persist for the picture.
     esc3_level_length: u32,
     esc3_run_length: u32,
     y_dc_scale: i32,
     ac_pred_bit: bool,
+    /// For intra blocks inside a P picture the reference restricts DC/AC
+    /// prediction to intra-coded neighbours; `None` means normal availability.
+    avail_override: Option<(bool, bool)>,
 }
 
-fn ac_codingset(inter: bool, table_index: u8, pqindex: u8) -> usize {
+pub fn ac_codingset(inter: bool, table_index: u8, pqindex: u8) -> usize {
     if table_index == 1 {
-        if inter {
-            1
-        } else {
-            0
-        }
+        if inter { 1 } else { 0 }
     } else if table_index == 2 {
-        if inter {
-            5
-        } else {
-            4
-        }
+        if inter { 5 } else { 4 }
     } else if inter {
-        if pqindex <= 8 {
-            7
-        } else {
-            3
-        }
+        if pqindex <= 8 { 7 } else { 3 }
     } else if pqindex <= 8 {
         6
     } else {
@@ -147,15 +138,28 @@ fn ac_codingset(inter: bool, table_index: u8, pqindex: u8) -> usize {
 }
 
 impl<'a> State<'a> {
+    pub(crate) fn new(
+        header: &'a AdvancedFrameHeader,
+        entry: &'a EntryPoint,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        Self {
+            header,
+            entry,
+            grids: Grids::new(width, height),
+            coded_block: vec![0; width.div_ceil(16) * 2 * height.div_ceil(16) * 2],
+            esc3_level_length: 0,
+            esc3_run_length: 0,
+            y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
+            ac_pred_bit: false,
+            avail_override: None,
+        }
+    }
+
     /// DC prediction and AC predictor storage for one block.
     #[allow(clippy::too_many_arguments)]
-    fn predict_dc(
-        &mut self,
-        plane: Plane,
-        mbx: usize,
-        mby: usize,
-        n: usize,
-    ) -> (i32, bool) {
+    fn predict_dc(&mut self, plane: Plane, mbx: usize, mby: usize, n: usize) -> (i32, bool) {
         let (bx, by, lw) = match plane {
             Plane::Luma => (mbx * 2 + (n & 1), mby * 2 + (n >> 1), self.grids.mbw * 2),
             _ => (mbx, mby, self.grids.mbw),
@@ -166,8 +170,7 @@ impl<'a> State<'a> {
             Plane::U => &self.grids.u_dc,
             Plane::V => &self.grids.v_dc,
         };
-        let a_avail = by > 0;
-        let c_avail = bx > 0;
+        let (a_avail, c_avail) = self.avail_override.unwrap_or((by > 0, bx > 0));
         let mut a = if a_avail { dc[index - lw] as i32 } else { 0 };
         let mut b = if a_avail && c_avail {
             dc[index - lw - 1] as i32
@@ -175,9 +178,6 @@ impl<'a> State<'a> {
             0
         };
         let mut c = if c_avail { dc[index - 1] as i32 } else { 0 };
-        // Advanced-profile prediction uses zero for unavailable neighbours
-        // and rescales stored neighbours when their quantizer differs.  The
-        // DCPRED floor belongs to the Simple/Main I-frame path only.
         if !a_avail {
             b = 0;
             a = 0;
@@ -185,6 +185,47 @@ impl<'a> State<'a> {
         if !c_avail {
             b = 0;
             c = 0;
+        }
+        // Rescale neighbours whose macroblock quantizer differs (7.1.3.3).
+        let mb_pos = mby * self.grids.mbw + mbx;
+        let q1 = (self.grids.qscale[mb_pos] as i32).abs();
+        let dqscale_index = if q1 > 0 {
+            acdata::DC_SCALE[q1 as usize] as i32 - 1
+        } else {
+            -1
+        };
+        if dqscale_index < 0 {
+            return (0, false);
+        }
+        let rescale = |value: i32, q2: i32| -> i32 {
+            if q2 != 0 && q2 != q1 {
+                ((value as i64
+                    * acdata::DC_SCALE[q2 as usize] as i64
+                    * acdata::DQSCALE[dqscale_index as usize] as i64
+                    + 0x20000)
+                    >> 18) as i32
+            } else {
+                value
+            }
+        };
+        if c_avail && n != 1 && n != 3 {
+            let q2 = (self.grids.qscale[mby * self.grids.mbw + mbx - 1] as i32).abs();
+            c = rescale(c, q2);
+        }
+        if a_avail && n != 2 && n != 3 {
+            let q2 = (self.grids.qscale[(mby - 1) * self.grids.mbw + mbx] as i32).abs();
+            a = rescale(a, q2);
+        }
+        if a_avail && c_avail && n != 3 {
+            let mut off = mb_pos;
+            if n != 1 {
+                off -= 1;
+            }
+            if n != 2 {
+                off -= self.grids.mbw;
+            }
+            let q2 = (self.grids.qscale[off] as i32).abs();
+            b = rescale(b, q2);
         }
         if c_avail && (!a_avail || (a - b).abs() <= (b - c).abs()) {
             (c, true)
@@ -208,7 +249,7 @@ impl<'a> State<'a> {
         self.decode_block(br, Plane::Luma, mbx, mby, n, coded, mquant, codingset)
     }
 
-    fn decode_block(
+    pub(crate) fn decode_block(
         &mut self,
         br: &mut BitReader,
         plane: Plane,
@@ -238,8 +279,18 @@ impl<'a> State<'a> {
                 dcdiff = -dcdiff;
             }
         }
-        let (pred, dir_left) = self.predict_dc(plane, mbx, mby, n);
+        let (pred, mut dir_left) = self.predict_dc(plane, mbx, mby, n);
         let dcdiff = dcdiff + pred;
+        // Intra blocks inside a P picture refine the prediction direction from
+        // the neighbour availability (7.1.3.3).
+        if let Some((a_avail, c_avail)) = self.avail_override {
+            if !a_avail {
+                dir_left = true;
+            }
+            if !c_avail {
+                dir_left = false;
+            }
+        }
 
         let (bx, by, lw) = match plane {
             Plane::Luma => (mbx * 2 + (n & 1), mby * 2 + (n >> 1), self.grids.mbw * 2),
@@ -258,8 +309,7 @@ impl<'a> State<'a> {
         let mut block = [0i16; 64];
         block[0] = (dcdiff * self.y_dc_scale) as i16;
 
-        let a_avail = by > 0;
-        let c_avail = bx > 0;
+        let (a_avail, c_avail) = self.avail_override.unwrap_or((by > 0, bx > 0));
         let use_pred = self.ac_pred() && (a_avail || c_avail);
 
         let halfpq = i32::from(self.header.halfpq);
@@ -277,11 +327,7 @@ impl<'a> State<'a> {
         };
         // Predictor source block, matching the DC direction.
         let pred_index = if dir_left {
-            if c_avail {
-                Some(ac_index - 1)
-            } else {
-                None
-            }
+            if c_avail { Some(ac_index - 1) } else { None }
         } else if a_avail {
             Some(ac_index - lw)
         } else {
@@ -298,7 +344,11 @@ impl<'a> State<'a> {
                 // quantizer; chroma always takes the neighbour's (7.1.3.4).
                 let same_mb = match plane {
                     Plane::Luma => {
-                        if dir_left { bx & 1 == 1 } else { by & 1 == 1 }
+                        if dir_left {
+                            bx & 1 == 1
+                        } else {
+                            by & 1 == 1
+                        }
                     }
                     _ => false,
                 };
@@ -313,7 +363,11 @@ impl<'a> State<'a> {
             None => 0,
         };
 
-        let zz = if self.ac_pred() {
+        let zz = if self.avail_override.is_some() {
+            // Intra blocks inside a P picture always use the inter 8x8 scan
+            // for progressive frames (7.1.4.3).
+            &acdata::ZIGZAG[0]
+        } else if self.ac_pred() {
             if dir_left {
                 &acdata::ZIGZAG[3]
             } else {
@@ -352,7 +406,11 @@ impl<'a> State<'a> {
                     if q2s != 0 && q1s != q2s {
                         for k in 1..8 {
                             block[k << sh] = block[k << sh].wrapping_add(
-                                (((pred_ac[base + k] as i32) * q2s * acdata::DQSCALE[(q1s - 1) as usize] + 0x20000) >> 18) as i16,
+                                (((pred_ac[base + k] as i32)
+                                    * q2s
+                                    * acdata::DQSCALE[(q1s - 1) as usize]
+                                    + 0x20000)
+                                    >> 18) as i16,
                             );
                         }
                     } else {
@@ -376,7 +434,11 @@ impl<'a> State<'a> {
                 if block[k] != 0 {
                     block[k] *= scale as i16;
                     if !self.header.pquantizer {
-                        block[k] += if block[k] < 0 { -quant as i16 } else { quant as i16 };
+                        block[k] += if block[k] < 0 {
+                            -quant as i16
+                        } else {
+                            quant as i16
+                        };
                     }
                 }
             }
@@ -403,19 +465,31 @@ impl<'a> State<'a> {
                     for k in 1..8 {
                         ac2[k] = pred_ac[src_base + k];
                         if q2s != 0 && q1s != q2s {
-                            ac2[k] = ((ac2[k] as i32 * q2s * acdata::DQSCALE[(q1s - 1) as usize] + 0x20000) >> 18) as i16;
+                            ac2[k] = ((ac2[k] as i32 * q2s * acdata::DQSCALE[(q1s - 1) as usize]
+                                + 0x20000)
+                                >> 18) as i16;
                         }
                     }
                     let base = if dir_left { 0 } else { 8 };
                     match plane {
-                        Plane::Luma => self.grids.luma_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8]),
-                        Plane::U => self.grids.u_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8]),
-                        Plane::V => self.grids.v_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8]),
+                        Plane::Luma => {
+                            self.grids.luma_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8])
+                        }
+                        Plane::U => {
+                            self.grids.u_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8])
+                        }
+                        Plane::V => {
+                            self.grids.v_ac[ac_index][base..base + 8].copy_from_slice(&ac2[..8])
+                        }
                     }
                     for k in 1..8 {
                         block[k << sh] = ac2[k] * scale as i16;
                         if !self.header.pquantizer && block[k << sh] != 0 {
-                            block[k << sh] += if block[k << sh] < 0 { -quant as i16 } else { quant as i16 };
+                            block[k << sh] += if block[k << sh] < 0 {
+                                -quant as i16
+                            } else {
+                                quant as i16
+                            };
                         }
                     }
                 }
@@ -431,7 +505,11 @@ impl<'a> State<'a> {
         self.ac_pred_bit
     }
 
-    fn decode_ac_coeff(&mut self, br: &mut BitReader, codingset: usize) -> Result<(bool, usize, i16)> {
+    fn decode_ac_coeff(
+        &mut self,
+        br: &mut BitReader,
+        codingset: usize,
+    ) -> Result<(bool, usize, i16)> {
         let size = acdata::AC_SIZES[codingset];
         let mut index = vlc::decode(br, &acdata::AC_TABLES[codingset])?;
         if index >= size {
@@ -508,8 +586,24 @@ impl<'a> State<'a> {
         Ok((last, run, level as i16))
     }
 
-    fn set_ac_pred(&mut self, value: bool) {
+    pub(crate) fn set_ac_pred(&mut self, value: bool) {
         self.ac_pred_bit = value;
+    }
+
+    pub(crate) fn set_avail(&mut self, above: bool, left: bool) {
+        self.avail_override = Some((above, left));
+    }
+
+    pub(crate) fn clear_avail(&mut self) {
+        self.avail_override = None;
+    }
+
+    pub(crate) fn set_qscale(&mut self, mbx: usize, mby: usize, qscale: i16) {
+        self.grids.qscale[mby * self.grids.mbw + mbx] = qscale;
+    }
+
+    pub(crate) fn block(&self, plane: Plane, mbx: usize, mby: usize, n: usize) -> [i16; 64] {
+        self.grids.block_ref(plane, mbx, mby, n)
     }
 }
 
@@ -532,7 +626,8 @@ pub fn decode_intra_frame(
     let geometry = MbGeometry::new(entry.coded_width, entry.coded_height);
     let width = entry.coded_width as usize;
     let height = entry.coded_height as usize;
-    let mut br = BitReader::new(payload);
+    let unescaped = crate::unescape(payload);
+    let mut br = BitReader::new(&unescaped);
     br.skip(header.bits)?;
 
     let acpred_plane = header
@@ -551,6 +646,7 @@ pub fn decode_intra_frame(
         esc3_run_length: 0,
         y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
         ac_pred_bit: false,
+        avail_override: None,
     };
 
     for mby in 0..geometry.height {
@@ -640,7 +736,13 @@ pub fn decode_intra_frame(
     for mby in 0..grids.mbh {
         for mbx in 0..grids.mbw {
             for n in 0..4 {
-                put_block(&grids.luma_blocks[grids.luma_index(mbx, mby, n)], &mut y, width, mbx * 16 + (n & 1) * 8, mby * 16 + (n >> 1) * 8);
+                put_block(
+                    &grids.luma_blocks[grids.luma_index(mbx, mby, n)],
+                    &mut y,
+                    width,
+                    mbx * 16 + (n & 1) * 8,
+                    mby * 16 + (n >> 1) * 8,
+                );
             }
             let ci = grids.chroma_index(mbx, mby);
             put_block(&grids.u_blocks[ci], &mut u, width / 2, mbx * 8, mby * 8);
@@ -650,10 +752,16 @@ pub fn decode_intra_frame(
     if entry.loop_filter {
         loop_filter_frame(&mut y, &mut u, &mut v, width, height, header.pq as i32);
     }
-    Ok(Planes { width, height, y, u, v })
+    Ok(Planes {
+        width,
+        height,
+        y,
+        u,
+        v,
+    })
 }
 
-fn put_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usize) {
+pub(crate) fn put_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usize) {
     for row in 0..8 {
         for col in 0..8 {
             let value = block[row * 8 + col] as i32 + 128;
@@ -671,7 +779,11 @@ fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u
     let idx = by * lw + bx;
     let cb = &mut state.coded_block;
     let a = if bx > 0 { cb[idx - 1] } else { 0 };
-    let b = if bx > 0 && by > 0 { cb[idx - lw - 1] } else { 0 };
+    let b = if bx > 0 && by > 0 {
+        cb[idx - lw - 1]
+    } else {
+        0
+    };
     let c = if by > 0 { cb[idx - lw] } else { 0 };
     let pred = if b == c { a } else { c };
     let value = pred ^ diff;
@@ -679,7 +791,12 @@ fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u
     value
 }
 
-fn over_bit(plane: Option<&crate::bitplane::Bitplane>, mbx: usize, mby: usize, width: usize) -> bool {
+fn over_bit(
+    plane: Option<&crate::bitplane::Bitplane>,
+    mbx: usize,
+    mby: usize,
+    width: usize,
+) -> bool {
     match plane {
         Some(plane) => plane.get(mbx, mby, width),
         None => true,
@@ -1012,20 +1129,34 @@ fn loop_filter_frame(
 
     let mut run = |mbx: usize, mby: usize, flags: u32, vertical: bool| {
         loop_filter_block(y, u, v, width, cw, mbx, mby, flags, vertical, pq, 0, 1);
-        loop_filter_block(y, &mut up, &mut vp, width, cstride, mbx, mby, flags, vertical, pq, pad, 2);
+        loop_filter_block(
+            y, &mut up, &mut vp, width, cstride, mbx, mby, flags, vertical, pq, pad, 2,
+        );
     };
 
     for mby in 0..mbh {
         for mbx in 0..mbw {
             if mby > 0 {
                 let flags = if mby == 1 { TOP_EDGE } else { 0 };
-                if mbx > 0 { run(mbx - 1, mby - 1, flags, true); }
-                if mbx + 1 == mbw { run(mbx, mby - 1, flags, true); }
+                if mbx > 0 {
+                    run(mbx - 1, mby - 1, flags, true);
+                }
+                if mbx + 1 == mbw {
+                    run(mbx, mby - 1, flags, true);
+                }
             }
             if mby + 1 == mbh {
-                let flags = if mbh == 1 { TOP_EDGE | BOTTOM_EDGE } else { BOTTOM_EDGE };
-                if mbx > 0 { run(mbx - 1, mby, flags, true); }
-                if mbx + 1 == mbw { run(mbx, mby, flags, true); }
+                let flags = if mbh == 1 {
+                    TOP_EDGE | BOTTOM_EDGE
+                } else {
+                    BOTTOM_EDGE
+                };
+                if mbx > 0 {
+                    run(mbx - 1, mby, flags, true);
+                }
+                if mbx + 1 == mbw {
+                    run(mbx, mby, flags, true);
+                }
             }
             if mby >= 2 {
                 if mbx > 0 {
@@ -1033,7 +1164,11 @@ fn loop_filter_frame(
                     run(mbx - 1, mby - 2, flags, false);
                 }
                 if mbx + 1 == mbw {
-                    let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                    let flags = if mbx == 0 {
+                        LEFT_EDGE | RIGHT_EDGE
+                    } else {
+                        RIGHT_EDGE
+                    };
                     run(mbx, mby - 2, flags, false);
                 }
             }
@@ -1044,7 +1179,11 @@ fn loop_filter_frame(
                         run(mbx - 1, mby - 1, flags, false);
                     }
                     if mbx + 1 == mbw {
-                        let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                        let flags = if mbx == 0 {
+                            LEFT_EDGE | RIGHT_EDGE
+                        } else {
+                            RIGHT_EDGE
+                        };
                         run(mbx, mby - 1, flags, false);
                     }
                 }
@@ -1053,7 +1192,11 @@ fn loop_filter_frame(
                     run(mbx - 1, mby, flags, false);
                 }
                 if mbx + 1 == mbw {
-                    let flags = if mbx == 0 { LEFT_EDGE | RIGHT_EDGE } else { RIGHT_EDGE };
+                    let flags = if mbx == 0 {
+                        LEFT_EDGE | RIGHT_EDGE
+                    } else {
+                        RIGHT_EDGE
+                    };
                     run(mbx, mby, flags, false);
                 }
             }

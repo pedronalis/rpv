@@ -7,11 +7,13 @@
 //! so the crate deliberately exposes no `VideoDecoder`.
 #![forbid(unsafe_code)]
 
-mod bitplane;
-mod bits;
 mod acdata;
 pub mod advanced;
+mod bitplane;
+mod bits;
 pub mod dsp;
+pub mod inter;
+mod interdata;
 pub mod intra;
 pub mod tables;
 mod vlc;
@@ -63,6 +65,25 @@ pub struct EntryPoint {
     pub quantizer_mode: u8,
     pub range_mapy: Option<u8>,
     pub range_mapuv: Option<u8>,
+}
+
+/// Remove Annex-G emulation-prevention bytes (`00 00 03` -> `00 00`).
+pub fn unescape(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0usize;
+    for &byte in data {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -280,7 +301,10 @@ pub fn parse_entry_point(payload: &[u8], sequence: &SequenceHeader) -> Result<En
 pub fn find_start_code(data: &[u8], code: u8) -> Option<&[u8]> {
     let mut index = 0;
     while index + 4 <= data.len() {
-        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 && data[index + 3] == code
+        if data[index] == 0
+            && data[index + 1] == 0
+            && data[index + 2] == 1
+            && data[index + 3] == code
         {
             return Some(&data[index + 4..]);
         }
@@ -328,7 +352,9 @@ fn get_unary(br: &mut BitReader, len: u32) -> Result<u32> {
 /// Parse an Advanced-profile frame header payload (without the start code).
 pub fn parse_frame_header(payload: &[u8], sequence: &SequenceHeader) -> Result<FrameHeader> {
     if sequence.profile != PROFILE_ADVANCED {
-        return Err(invalid("frame headers are only parsed for Advanced profile"));
+        return Err(invalid(
+            "frame headers are only parsed for Advanced profile",
+        ));
     }
     let mut br = BitReader::new(payload);
     let (fcm, field_mode) = if sequence.interlace {

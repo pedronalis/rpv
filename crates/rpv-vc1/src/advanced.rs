@@ -8,7 +8,7 @@
 
 use crate::bitplane::{self, Bitplane, Imode};
 use crate::bits::BitReader;
-use crate::{invalid, EntryPoint, PictureType, SequenceHeader};
+use crate::{EntryPoint, PictureType, SequenceHeader, invalid};
 use rpv_core::{Error, Result};
 
 /// Frame coding mode.
@@ -34,8 +34,8 @@ pub enum MvMode {
 /// Quantizer table from the specification (§7.1.1.32).
 const PQUANT_TABLE: [[u8; 32]; 2] = [
     [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-        22, 23, 24, 25, 27, 29, 31,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+        23, 24, 25, 27, 29, 31,
     ],
     [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
@@ -63,8 +63,18 @@ const MV_PMODE_TABLE: [[MvMode; 5]; 2] = [
 
 /// Second motion compensation mode, used after intensity compensation.
 const MV_PMODE_TABLE2: [[MvMode; 4]; 2] = [
-    [MvMode::HpelBilin, MvMode::OneMv, MvMode::Hpel, MvMode::MixedMv],
-    [MvMode::OneMv, MvMode::MixedMv, MvMode::Hpel, MvMode::HpelBilin],
+    [
+        MvMode::HpelBilin,
+        MvMode::OneMv,
+        MvMode::Hpel,
+        MvMode::MixedMv,
+    ],
+    [
+        MvMode::OneMv,
+        MvMode::MixedMv,
+        MvMode::Hpel,
+        MvMode::HpelBilin,
+    ],
 ];
 
 fn get_unary_stop(br: &mut BitReader, stop: u32, len: u32) -> Result<u32> {
@@ -158,6 +168,8 @@ pub fn parse_advanced_frame_header(
     if sequence.profile != crate::PROFILE_ADVANCED {
         return Err(invalid("advanced frame header on a non-Advanced stream"));
     }
+    let unescaped = crate::unescape(payload);
+    let payload = unescaped.as_slice();
     let mut br = BitReader::new(payload);
     let (fcm, field_mode) = if sequence.interlace {
         let fcm = decode012(&mut br)?;
@@ -191,7 +203,9 @@ pub fn parse_advanced_frame_header(
         }
     }
     if entry.panscan {
-        return Err(Error::Unsupported("vc1: pan-scan is not implemented".into()));
+        return Err(Error::Unsupported(
+            "vc1: pan-scan is not implemented".into(),
+        ));
     }
     if picture_type == PictureType::SkippedP {
         return Ok(AdvancedFrameHeader {
@@ -243,11 +257,7 @@ pub fn parse_advanced_frame_header(
     } else {
         PQUANT_TABLE[1][pqindex as usize]
     };
-    let halfpq = if pqindex < 9 {
-        br.read_bool()?
-    } else {
-        false
-    };
+    let halfpq = if pqindex < 9 { br.read_bool()? } else { false };
     let pquantizer = match entry.quantizer_mode {
         0 => pqindex < 9,
         2 => false,
@@ -301,10 +311,6 @@ pub fn parse_advanced_frame_header(
                     header.over_flags = Some(read_plane(&mut br, geometry)?);
                 }
             }
-            // AC/DC syntax (common to intra pictures).
-            header.c_ac_table_index = decode012(&mut br)?;
-            header.y_ac_table_index = decode012(&mut br)?;
-            header.dc_table_index = u8::from(br.read_bool()?);
         }
         PictureType::P => {
             if entry.extended_mv {
@@ -323,8 +329,8 @@ pub fn parse_advanced_frame_header(
                 let _lumscale = br.read(6)? as u8;
                 let _lumshift = br.read(6)? as u8;
             }
-            let mixed = header.mv_mode2 == Some(MvMode::MixedMv)
-                || header.mv_mode == Some(MvMode::MixedMv);
+            let mixed =
+                header.mv_mode2 == Some(MvMode::MixedMv) || header.mv_mode == Some(MvMode::MixedMv);
             let _ = mixed;
             if mode == MvMode::MixedMv
                 || (mode == MvMode::IntensityComp && header.mv_mode2 == Some(MvMode::MixedMv))
@@ -332,6 +338,7 @@ pub fn parse_advanced_frame_header(
                 header.mv_type = Some(read_plane(&mut br, geometry)?);
             }
             header.skip = Some(read_plane(&mut br, geometry)?);
+
             header.mv_table_index = br.read(2)? as u8;
             header.cbptab = br.read(2)? as u8;
             if entry.dquant != 0 {
@@ -380,6 +387,12 @@ pub fn parse_advanced_frame_header(
         }
         PictureType::SkippedP => unreachable!(),
     }
+    // AC/DC syntax, shared by all picture types (SMPTE 421M 7.1.1).
+    header.c_ac_table_index = decode012(&mut br)?;
+    if matches!(picture_type, PictureType::I | PictureType::Bi) {
+        header.y_ac_table_index = decode012(&mut br)?;
+    }
+    header.dc_table_index = u8::from(br.read_bool()?);
     header.bits = br.bits_used();
     Ok(header)
 }

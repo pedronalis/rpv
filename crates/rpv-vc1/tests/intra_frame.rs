@@ -1,4 +1,4 @@
-use rpv_vc1::{advanced, intra, split_start_codes, parse_entry_point, parse_sequence_header};
+use rpv_vc1::{advanced, intra, parse_entry_point, parse_sequence_header, split_start_codes};
 use std::fs;
 
 #[test]
@@ -34,9 +34,17 @@ fn first_intra_frame_matches_ffmpeg() {
             } else {
                 ("V", i - ylen - ulen)
             };
-            let stride = if plane == "Y" { planes.width } else { planes.width / 2 };
+            let stride = if plane == "Y" {
+                planes.width
+            } else {
+                planes.width / 2
+            };
             if diff < 40 {
-                eprintln!("diff {plane} row {} col {}: ours {a} ref {b}", off / stride, off % stride);
+                eprintln!(
+                    "diff {plane} row {} col {}: ours {a} ref {b}",
+                    off / stride,
+                    off % stride
+                );
             }
             diff += 1;
             max = max.max((*a as i32 - *b as i32).abs());
@@ -47,11 +55,13 @@ fn first_intra_frame_matches_ffmpeg() {
 
     // The two whole-frame skipped P pictures repeat the intra reconstruction;
     // the FFmpeg oracle emits the same pixels for them.
-    let frames = pieces.iter().filter(|(c, _)| *c == 0x0d).collect::<Vec<_>>();
+    let frames = pieces
+        .iter()
+        .filter(|(c, _)| *c == 0x0d)
+        .collect::<Vec<_>>();
     let mut previous = planes;
     for (index, frame) in frames.iter().take(3).enumerate().skip(1) {
-        let header =
-            advanced::parse_advanced_frame_header(frame.1, &sequence, &entry).unwrap();
+        let header = advanced::parse_advanced_frame_header(frame.1, &sequence, &entry).unwrap();
         if header.picture_type == rpv_vc1::PictureType::SkippedP {
             previous = intra::decode_skipped_frame(&previous);
             let start = index * reference_frame;
