@@ -1,3 +1,9 @@
+## Run em voo — 08/11 10h39
+
+- HEVC importado/commitado em7515c40; worktree só tem o cache alheio não versionado. Nenhum push/instalação.
+- O bb-probe liberou a janela:3.8RUNNING/Bokurano18FULL desde10h38m46, pasta `target/phase3-8/bokurano18-full-20261108-103846`, playerPID474421. Baseline anterior estáPASSED. Candidatoe848/16pins intactos; não compilar/testarGPU nem ocupar o isolado. Fonte de áudio c9/25pins/serviço3827521 segueWAITING até3.8completa.
+- Durante a integral, continuar apenas correçõesWebVTT emCPU (NI19 na unidade/afinidade0–3/quota300%/memória4GiB/j4/quiet-run); não tocar no rendererCPU internamente sem aviso e não mexer no candidato da integral. Demais gates/tempos/limitações no estado abaixo.
+
 ## Importações CPU aprovadas concluídas — 08/11
 
 - MPEG4tarefa281 eme519663, VP9desempenhoe709 em8500a9c; HEVC5bc03bc integrado em árvore, sem nenhuma ligação nova de vídeo no player. HEVC final:162vetores completos/8287quadros iguais,0diferentes/26fora; `/tmp/quiet-run-je_ethms.log`,510,5s. Parser186/9511saídas iguais. Normal software14/4opt-in autocontido/trace limpo;9regressões transação/fila/EOF/cor/escala, mais conversãoEPB linear, vermelho→verde; revisão independente final sem bloqueador. Clippyworkspace/alltargets-Dwarnings, Windowscheck/alltargets e fmt verdes. Fuzz curto634/5,01s, não600s.
