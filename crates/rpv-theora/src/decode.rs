@@ -24,7 +24,7 @@ const SB_FULLY_CODED: u8 = 2;
 const MAXIMUM_LONG_BIT_RUN: i32 = 4129;
 /// Hard ceiling on coded dimensions, so a corrupt header cannot make the
 /// decoder allocate an unbounded frame.
-const MAX_DIMENSION: usize = 8192;
+const MAX_DIMENSION: usize = 4096;
 
 const HILBERT: [[usize; 2]; 16] = [
     [0, 0],
