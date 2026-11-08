@@ -123,6 +123,9 @@ def validate_audio_log(text, item):
 def phase3_snapshot(manifest):
     state_path = ROOT / 'target/phase3-8/wait-state.json'
     try:
+        plan_path = ROOT / 'docs/plans/2026-11-06-fase3-legendas.md'
+        plan = plan_path.read_text()
+        assert re.search(r'^- \[x\] 3\.8 ', plan, re.MULTILINE), 'phase 3.8 still open'
         before = json.loads(state_path.read_text())
         assert phase3_finished(before, manifest['phase3_candidate'])
         command = ['systemctl', '--user', 'show', 'rpv-phase3-8-wait.service',
@@ -132,6 +135,7 @@ def phase3_snapshot(manifest):
         assert all(fields.get(k) == v for k, v in dict(ActiveState='inactive', MainPID='0', Result='success').items())
         assert bounded_run(*command).stdout == status
         assert json.loads(state_path.read_text()) == before
+        assert plan_path.read_text() == plan
         return before
     except (OSError, ValueError, TypeError, AssertionError, episode.subprocess.SubprocessError) as error:
         raise episode.GpuUnavailable('phase 3.8 has not finished and stopped successfully') from error

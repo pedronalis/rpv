@@ -47,8 +47,13 @@ class CompletedProofSnapshot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);path=root/'target/phase3-8/wait-state.json';path.parent.mkdir(parents=True)
             state=NativeAudioGate().complete();path.write_text(json.dumps(state))
+            plan=root/'docs/plans/2026-11-06-fase3-legendas.md';plan.parent.mkdir(parents=True);plan.write_text('- [x] 3.8 Fechamento\n')
             with patch.object(proof,'ROOT',root),patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=status)):
                 self.assertEqual(proof.phase3_snapshot(dict(phase3_candidate='abc')),state)
+            plan.write_text('- [ ] 3.8 Fechamento\n')
+            with patch.object(proof,'ROOT',root),patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=status)):
+                with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
+            plan.write_text('- [x] 3.8 Fechamento\n')
             for changed in ('ActiveState=active\nMainPID=7\nResult=success\n',status.replace('success','exit-code')):
                 with patch.object(proof,'ROOT',root),patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=changed)):
                     with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))

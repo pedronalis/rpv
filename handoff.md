@@ -1,3 +1,9 @@
+## Prioridade3.8 — tela ligada, 08/11 10h27
+
+- Baseline Bokurano18 de10h27m34 passou:14931apresentações/165,985Hz/zero perdas/cadências/relatórios ausentes/desvio3,364ms. O supervisor qualifica a integral; candidatoASS congelado preservado. Nenhuma GPU concorrente. Novo áudio continuouWAITING, então seu serviço foi parado sem filho para reforçar a admissão: além das seis provas/serviço parado, exigir3.8 marcada feita no plano. As diferenças WebVTT também precisam fechar antes de áudio monopolizar o isolado. Regressão reproduziu liberação prematura; helper próprio revisado sem bloqueador, será repinado e rearmado, sem tocar16pins3.8.
+- CPU: a prioridade de um teste sob o terminal voltou aNI-4 apesar do setpriority inicial. Rebaixados apenas nossos PIDs/TIDs e confirmadosNI19. Novos comandos usam unidades systemd próprias comNI19/afinidade0–3/quota300%/memória4GiB/zero swap e quiet-run; limites confirmados no processo. Nenhum processo alheio foi modificado, nenhuma provaGPU foi contaminada (3.8 aindaWAITING durante esse intervalo).
+- HEVC: primeira conformidade completa162iguais/0diferentes/26fora, três testes externos verdes (`/tmp/quiet-run-62y6v9i_.log`); parser186arquivos/9511saídas/0falhas após a conversão linear (`/tmp/quiet-run-v6u9thc2.log`). Repetição final de6min sóCPU em curso.9contratos verdes, revisão final sem bloqueadores; importação ainda não commitada.
+
 ## VP9 tarefa53 integrada — 08/11
 
 - Delta aprovado `e7096be` aplicado ao VP9 CPU, mantendo os oráculos reforçados locais e sem rota no player. Normal VP8+VP9:16 testes verdes/11 externos opt-in; Clippyworkspace/alltargets-Dwarnings/fmt verdes (`/tmp/quiet-run-qs8ht6dj.log`). Verificação local final de PREFIXO de dois quadros em cada um dos592vetores com4threads:592iguais/zero diferentes/fora/erros (`/tmp/quiet-run-8f6ip7g2.log`). A integral592/592 foi conferida independentemente pelo Claude; não confundir com nosso prefixo.
