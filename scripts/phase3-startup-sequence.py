@@ -50,6 +50,11 @@ def short_verdict(state, candidate):
     if state.get('state') in ('WAITING', 'RUNNING'):
         return 'pending'
     result = state.get('outcome') or {}
+    # The short waiter publishes STOPPED before requalifying a guard retry.
+    # Preserve measured failures even if the guard subsequently returns 75.
+    if (state.get('state') == 'STOPPED' and result.get('state') not in ('FAILED', 'ERROR')
+            and (state.get('exit_code') == 75 or result.get('state') == 'INTERRUPTED')):
+        return 'pending'
     valid = (state.get('state') == 'STOPPED' and state.get('exit_code') == 0
              and result.get('state') == 'PASSED' and result.get('checker_exit') == 0
              and result.get('candidate', {}).get('sha256') == candidate

@@ -35,6 +35,15 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(sequence.short_verdict(state, 'expected'), 'failed')
         self.assertEqual(sequence.short_verdict({'state': 'WAITING'}, 'expected'), 'pending')
 
+    def test_short_retry_publication_is_pending_but_a_measured_failure_is_terminal(self):
+        self.assertEqual(sequence.short_verdict({'state': 'STOPPED', 'exit_code': 75, 'outcome': None}, 'expected'), 'pending')
+        state = self.state()
+        state['exit_code'] = 75
+        state['outcome']['state'] = 'INTERRUPTED'
+        self.assertEqual(sequence.short_verdict(state, 'expected'), 'pending')
+        state['outcome']['state'] = 'FAILED'
+        self.assertEqual(sequence.short_verdict(state, 'expected'), 'failed')
+
     def test_normal_use_unsets_validation_including_inherited_environment(self):
         original = ['hypr-isolado', 'run', 'phase3', '--', 'sh', '-c', 'renice; exec "$@"',
             'proof', 'env', 'RPV_TEST_AUDIO_CLOCK=1', 'XDG_STATE_HOME=/tmp/proof',
