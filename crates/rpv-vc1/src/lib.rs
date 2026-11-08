@@ -7,8 +7,12 @@
 //! so the crate deliberately exposes no `VideoDecoder`.
 #![forbid(unsafe_code)]
 
+mod bitplane;
 mod bits;
+pub mod advanced;
 pub mod dsp;
+pub mod tables;
+mod vlc;
 
 use bits::BitReader;
 use rpv_core::{Error, Result};
@@ -41,6 +45,10 @@ pub struct SequenceHeader {
 /// Advanced-profile entry point (`0x0000010E`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryPoint {
+    pub broken_link: bool,
+    pub closed_entry: bool,
+    pub panscan: bool,
+    pub refdist_flag: bool,
     pub coded_width: u32,
     pub coded_height: u32,
     pub loop_filter: bool,
@@ -216,10 +224,10 @@ pub fn parse_entry_point(payload: &[u8], sequence: &SequenceHeader) -> Result<En
         return Err(invalid("entry point only exists for Advanced profile"));
     }
     let mut br = BitReader::new(payload);
-    let _broken_link = br.read_bool()?;
-    let _closed_entry = br.read_bool()?;
-    let _panscanflag = br.read_bool()?;
-    let _refdist_flag = br.read_bool()?;
+    let broken_link = br.read_bool()?;
+    let closed_entry = br.read_bool()?;
+    let panscan = br.read_bool()?;
+    let refdist_flag = br.read_bool()?;
     let loop_filter = br.read_bool()?;
     let fastuvmc = br.read_bool()?;
     let extended_mv = br.read_bool()?;
@@ -247,6 +255,10 @@ pub fn parse_entry_point(payload: &[u8], sequence: &SequenceHeader) -> Result<En
         None
     };
     Ok(EntryPoint {
+        broken_link,
+        closed_entry,
+        panscan,
+        refdist_flag,
         coded_width,
         coded_height,
         loop_filter,

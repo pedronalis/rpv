@@ -17,6 +17,11 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Bits consumed so far.
+    pub fn bits_used(&self) -> usize {
+        self.pos * 8 + self.bit as usize
+    }
+
     pub fn bits_left(&self) -> usize {
         (self.data.len() - self.pos) * 8 - self.bit as usize
     }
