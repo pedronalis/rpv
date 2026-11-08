@@ -44,19 +44,24 @@ impl Frame {
         let sb_cols = width.div_ceil(64);
         let cw = mi_cols * 4;
         let ch = mi_rows * 4;
+        // A block may overhang the visible frame by up to one whole block
+        // (64 pixels luma, 32 chroma). Pad the row stride so those writes
+        // land in the padding instead of wrapping into the next row.
+        let stride = (mi_cols * 8).div_ceil(64) * 64;
+        let uv_stride = cw.div_ceil(32) * 32;
         Self {
             width,
             height,
             mi_cols,
             mi_rows,
             sb_cols,
-            stride: mi_cols * 8,
-            uv_stride: cw,
+            stride,
+            uv_stride,
             cw,
             ch,
-            y: vec![0; mi_cols * 8 * mi_rows * 8],
-            u: vec![0; cw * ch],
-            v: vec![0; cw * ch],
+            y: vec![0; stride * mi_rows * 8],
+            u: vec![0; uv_stride * ch],
+            v: vec![0; uv_stride * ch],
             segmap: vec![0; mi_cols * mi_rows],
             mi: vec![
                 Mi {

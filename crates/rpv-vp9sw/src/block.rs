@@ -160,6 +160,7 @@ pub(crate) struct Tile<'a> {
     frame: &'a mut Frame,
     refs: &'a [Option<Arc<Frame>>; 16],
     prev: Option<&'a Frame>,
+    segmap: Option<&'a [u8]>,
     above_part: Vec<u8>,
     above_skip: Vec<u8>,
     above_tx: Vec<u8>,
@@ -423,6 +424,7 @@ impl<'a> Tile<'a> {
         frame: &'a mut Frame,
         refs: &'a [Option<Arc<Frame>>; 16],
         prev: Option<&'a Frame>,
+        segmap: Option<&'a [u8]>,
     ) -> Self {
         let sb8 = frame.sb_cols * 8;
         let sb16 = frame.sb_cols * 16;
@@ -434,6 +436,7 @@ impl<'a> Tile<'a> {
             frame,
             refs,
             prev,
+            segmap,
             above_part: vec![0; sb8],
             above_skip: vec![0; sb8],
             above_tx: vec![0; sb8],
@@ -755,53 +758,80 @@ impl<'a> Tile<'a> {
         if !self.cfg.seg_enabled {
             return 0;
         }
-        let seg;
-        if self.cfg.keyframe || self.cfg.intra {
-            seg = if !self.cfg.seg_update_map {
-                0
-            } else {
-                dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree)
-            };
-        } else if !self.cfg.seg_update_map
-            || (self.cfg.seg_temporal
-                && dec.bit(
-                    self.cfg.seg_pred[(self.above_segpred[col] + self.left_segpred[self.row7])
-                        as usize],
-                ))
-        {
+        let bw = w4.min(self.frame.mi_cols.saturating_sub(col));
+        let bh = h4.min(self.frame.mi_rows.saturating_sub(row));
+        let predicted = |map: Option<&[u8]>, mi_cols: usize| {
             let mut pred = 7u8;
-            if !self.cfg.errorres {
-                if let Some(prev) = self.prev {
-                    for y in 0..h4.min(prev.mi_rows.saturating_sub(row)) {
-                        for x in 0..w4.min(prev.mi_cols.saturating_sub(col)) {
-                            pred = pred.min(prev.segmap[(row + y) * prev.mi_cols + col + x]);
-                        }
+            if let Some(map) = map {
+                for y in 0..bh {
+                    for x in 0..bw {
+                        pred = pred.min(map[(row + y) * mi_cols + col + x]);
                     }
                 }
             }
-            seg = if pred == 7 { 0 } else { pred };
-            for i in 0..w4 {
-                self.above_segpred[col + i] = 1;
-            }
-            for i in 0..h4 {
-                self.left_segpred[self.row7 + i] = 1;
-            }
-        } else {
-            seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
-            for i in 0..w4 {
-                self.above_segpred[col + i] = 0;
-            }
-            for i in 0..h4 {
-                self.left_segpred[self.row7 + i] = 0;
-            }
-        }
-        if self.cfg.seg_update_map || self.cfg.keyframe || self.cfg.intra {
-            let bw = w4.min(self.frame.mi_cols.saturating_sub(col));
-            let bh = h4.min(self.frame.mi_rows.saturating_sub(row));
+            if pred == 7 { 0 } else { pred }
+        };
+        // Section 7.3.4: when the map is not updated it is copied from the
+        // last *segmented* frame byte for byte; the block's segment id is
+        // the minimum over the copied area.
+        let copy_map = |dst: &mut [u8], src: Option<&[u8]>, mi_cols: usize| {
             for y in 0..bh {
                 for x in 0..bw {
-                    self.frame.segmap[(row + y) * self.frame.mi_cols + col + x] = seg;
+                    let v = src
+                        .map(|m| m[(row + y) * mi_cols + col + x])
+                        .unwrap_or(0);
+                    dst[(row + y) * mi_cols + col + x] = v;
                 }
+            }
+        };
+        let seg;
+        if self.cfg.keyframe || self.cfg.intra {
+            if !self.cfg.seg_update_map {
+                let src = self.segmap;
+                let mi_cols = self.frame.mi_cols;
+                copy_map(&mut self.frame.segmap, src, mi_cols);
+                return 0;
+            }
+            seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
+        } else {
+            let pred = if self.cfg.errorres {
+                0
+            } else {
+                predicted(self.segmap, self.frame.mi_cols)
+            };
+            if !self.cfg.seg_update_map {
+                let src = self.segmap;
+                let mi_cols = self.frame.mi_cols;
+                copy_map(&mut self.frame.segmap, src, mi_cols);
+                return pred;
+            }
+            if self.cfg.seg_temporal
+                && dec.bit(
+                    self.cfg.seg_pred[(self.above_segpred[col] + self.left_segpred[self.row7])
+                        as usize],
+                )
+            {
+                for i in 0..w4 {
+                    self.above_segpred[col + i] = 1;
+                }
+                for i in 0..h4 {
+                    self.left_segpred[self.row7 + i] = 1;
+                }
+                seg = pred;
+            } else {
+                seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
+                for i in 0..w4 {
+                    self.above_segpred[col + i] = 0;
+                }
+                for i in 0..h4 {
+                    self.left_segpred[self.row7 + i] = 0;
+                }
+            }
+        }
+        let mi_cols = self.frame.mi_cols;
+        for y in 0..bh {
+            for x in 0..bw {
+                self.frame.segmap[(row + y) * mi_cols + col + x] = seg;
             }
         }
         seg

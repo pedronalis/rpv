@@ -23,6 +23,10 @@ fn throughput_1080p() {
         }
     }
     let n = packets.len();
+    let limit = std::env::var("RPV_PERF_FRAMES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
     let start = Instant::now();
     let mut dec = Decoder::new();
     let mut frames = 0usize;
@@ -30,6 +34,12 @@ fn throughput_1080p() {
         dec.send(p).unwrap();
         while VideoDecoder::receive(&mut dec).unwrap().is_some() {
             frames += 1;
+            if frames >= limit {
+                break;
+            }
+        }
+        if frames >= limit {
+            break;
         }
     }
     let secs = start.elapsed().as_secs_f64();

@@ -22,6 +22,9 @@ pub struct Decoder {
     colors: [Option<ColorInfo>; 16],
     ctx: [Probs; 4],
     last_frame: Option<Arc<Frame>>,
+    // Section 7.3.4: the segmentation map only advances on frames where
+    // segmentation is enabled; otherwise the previous map stays current.
+    last_segmap: Option<(usize, usize, Vec<u8>)>,
     last_key: bool,
     out: VecDeque<VideoFrame>,
 }
@@ -40,6 +43,7 @@ impl Decoder {
             colors: [None; 16],
             ctx: std::array::from_fn(|_| Probs::defaults()),
             last_frame: None,
+            last_segmap: None,
             last_key: false,
             out: VecDeque::new(),
         }
@@ -227,19 +231,23 @@ impl Decoder {
         let mut frame = Frame::new(width, height);
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
-        if cfg.seg_enabled && !cfg.seg_update_map {
-            if let Some(p) = &prev {
-                if p.segmap.len() == frame.segmap.len() {
-                    frame.segmap.copy_from_slice(&p.segmap);
-                }
-            }
-        }
         let mut counts = Counts::default();
         let tile_cols = 1usize << h.data.tile_cols_log2;
         let tile_rows = 1usize << h.data.tile_rows_log2;
         let mi_cols = frame.mi_cols;
         let mi_rows = frame.mi_rows;
-        let mut tile = Tile::new(&cfg, &probs, &mut counts, &mut frame, &refs, prev.as_deref());
+        let mut tile = Tile::new(
+            &cfg,
+            &probs,
+            &mut counts,
+            &mut frame,
+            &refs,
+            prev.as_deref(),
+            self.last_segmap
+                .as_ref()
+                .filter(|(cols, rows, _)| *cols == mi_cols && *rows == mi_rows)
+                .map(|(_, _, map)| map.as_slice()),
+        );
         for tr in 0..tile_rows {
             let row_start = tile_offset(tr, mi_rows, h.data.tile_rows_log2);
             let row_end = tile_offset(tr + 1, mi_rows, h.data.tile_rows_log2);
@@ -294,6 +302,9 @@ impl Decoder {
             self.ctx[ctx_idx] = probs;
         }
         self.last_key = keyframe;
+        if cfg.seg_enabled {
+            self.last_segmap = Some((mi_cols, mi_rows, frame.segmap.clone()));
+        }
         let frame = Arc::new(frame);
         self.frames[pic.slot as usize] = Some(frame.clone());
         self.colors[pic.slot as usize] = Some(color_info(&h.color));
@@ -845,7 +856,16 @@ impl VideoDecoder for Decoder {
         let events = self.parser().push(pkt)?;
         for event in events {
             match event {
-                Event::Decode(pic) => self.decode_picture(&pic)?,
+                // FFmpeg drops pictures that fail to decode instead of
+                // aborting the stream; keep the same behaviour, but still
+                // report unsupported profiles so callers can tell them apart.
+                Event::Decode(pic) => {
+                    if let Err(e) = self.decode_picture(&pic) {
+                        if matches!(e, Error::Unsupported(_)) {
+                            return Err(e);
+                        }
+                    }
+                }
                 Event::Output { slot, pts } => self.output(slot, pts),
                 Event::Free { slot } => {
                     self.frames[slot as usize] = None;

@@ -30,7 +30,10 @@ fn mutation_fuzz() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(5u64);
     let start = Instant::now();
-    let mut state = 0x5650_3900_0000_0001u64;
+    let mut state = std::env::var("RPV_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0x5650_3900_0000_0001);
     let mut cases = 0u64;
     while start.elapsed() < Duration::from_secs(secs) {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

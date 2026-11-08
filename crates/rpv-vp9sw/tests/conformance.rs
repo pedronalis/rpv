@@ -18,16 +18,71 @@ fn vectors() -> Vec<PathBuf> {
         .collect()
 }
 
+/// FFmpeg's VP9 decoder through libavcodec. The CLI muxers drop or rescale
+/// frames when the coded size changes mid-stream, so the oracle is a small C
+/// program (tests/vp9-oracle.c) that hashes every decoded frame as-is.
+fn oracle_bin() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vp9-oracle.c");
+    let output = root.join("target/vp9-oracle");
+    let stale = match (std::fs::metadata(&output), std::fs::metadata(&source)) {
+        (Ok(binary), Ok(source)) => match (binary.modified(), source.modified()) {
+            (Ok(binary), Ok(source)) => binary < source,
+            _ => true,
+        },
+        _ => true,
+    };
+    if stale {
+        let flags = std::process::Command::new("pkg-config")
+            .args([
+                "--cflags",
+                "--libs",
+                "libavformat",
+                "libavcodec",
+                "libavutil",
+            ])
+            .output()
+            .expect("pkg-config is required to build the FFmpeg oracle");
+        assert!(
+            flags.status.success(),
+            "pkg-config failed; install the FFmpeg development headers"
+        );
+        let flags = String::from_utf8_lossy(&flags.stdout);
+        let mut command = std::process::Command::new("cc");
+        command
+            .arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-o")
+            .arg(&output)
+            .arg(&source);
+        for flag in flags.split_whitespace() {
+            command.arg(flag);
+        }
+        let status = command
+            .status()
+            .expect("cc is required for the FFmpeg oracle");
+        assert!(status.success(), "could not build the FFmpeg oracle");
+    }
+    output
+}
+
 fn oracle(path: &Path) -> Vec<String> {
     let out = std::process::Command::new("nice")
-        .args(["-n", "19", "/usr/bin/ffmpeg", "-v", "error", "-threads", "2", "-i"])
+        .args(["-n", "19"])
+        .arg(oracle_bin())
         .arg(path)
-        .args(["-map", "0:v:0", "-f", "framemd5", "-pix_fmt", "yuv420p", "-"])
         .output()
         .unwrap();
+    assert!(
+        out.status.success(),
+        "oracle failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .filter(|l| !l.is_empty())
         .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
         .collect()
 }
@@ -160,7 +215,7 @@ fn framemd5() {
     assert_eq!(errors, 0, "{errors} vectors failed to decode");
     assert_eq!(different, 0, "{different} supported vectors differ from ffmpeg");
     assert!(
-        equal >= 428,
-        "only {equal} equal vectors, expected at least 428"
+        equal >= 563,
+        "only {equal} equal vectors, expected at least 563"
     );
 }
