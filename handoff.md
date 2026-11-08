@@ -1,3 +1,9 @@
+## Estado ativo — 08/11 20h42:7.0 sondada sem janela
+
+- 7.1–7.4 marcadas após revisão Claude;7.0 prepara24 entradas e preset/hash, agora com capacidade realRTX3080Ti/615.78.08: RGBA16F/32F combinam sampled/storage/attachment/blend/transfer, validação0, janela/superfície0. Relatório/hash no plano fase7. Capturas transferidas explicitamente para7.8; precisão/tempo real/HDR ainda não provados.
+- Novo `rpv-image-vk` só harness, semplayer. Guarda standalone compartilha `.gpu.lock`, concessão/cgroup, cancela todos os descendentes, kernel cursor/Xid e bloqueio global emcleanup incerto.11testes CPU verdes e revisão independente sem bloqueador antes daGPU. Primeiro probe recusou camada ausente; segundo com camada local passou0,6s. Clippy/Windows/test/fmt conferidos. Não usarVulkan fora dessa guarda.
+- Próximo:7.5/7.6offscreen contra referênciasCPU aprovadas. Produção/metadata/cache/visual/timing permanecem abertos.3.8WAITING/sequenceWAITING_SHORT preservadas; áudioA.3parado, candidatos/helpers congelados intactos. Sempush. Build `/tmp/rpv-cpu`, preservar `scripts/__pycache__` alheio.
+
 ## Estado ativo — 08/11 19h50: quatro peças CPU da fase 7 verificadas
 
 - Commits locais: `3d14062` (cor e contrato de metadados), `7c86a48` (filtros e croma), `fe211f5` (tom e pico); dither/deband entra no commit desta entrada. `rpv-image` é CPU puro e ainda não está ligado ao player. As quatro peças CPU passaram; **o transporte de metadados da 7.1 continua aberto**, assim como 7.0 e GPU 7.5–7.8. Deband fica desligado até a prova com textura real.

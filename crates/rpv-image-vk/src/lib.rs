@@ -1,0 +1,208 @@
+//! Windowless Vulkan image kernels. Standalone execution requires a guarded lease.
+mod permit;
+use ash::vk;
+use ash::vk::TaggedStructure;
+pub use permit::Permit;
+use std::{
+    ffi::CStr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Guard(String),
+    Invalid(&'static str),
+    Vulkan(vk::Result),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+impl From<vk::Result> for Error {
+    fn from(e: vk::Result) -> Self {
+        Self::Vulkan(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub struct Context {
+    _entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    pub(crate) physical: vk::PhysicalDevice,
+    pub(crate) device: Option<ash::Device>,
+    pub(crate) family: u32,
+    debug: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+    errors: Arc<AtomicUsize>,
+    permit: Permit,
+}
+impl Context {
+    pub fn new(permit: Permit) -> Result<Arc<Self>> {
+        permit.check()?;
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Guard(e.to_string()))?;
+        let layers = unsafe { entry.enumerate_instance_layer_properties() }?;
+        if !layers.iter().any(|p| {
+            p.layer_name_as_c_str()
+                .is_ok_and(|s| s == c"VK_LAYER_KHRONOS_validation")
+        }) {
+            return Err(Error::Invalid("validation layer required"));
+        }
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"rpv-image-offscreen")
+            .api_version(vk::API_VERSION_1_3);
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default()
+                    .application_info(&app)
+                    .enabled_layer_names(&[c"VK_LAYER_KHRONOS_validation".as_ptr()])
+                    .enabled_extension_names(&[ash::ext::debug_utils::NAME.as_ptr()]),
+                None,
+            )
+        }?;
+        let debug = ash::ext::debug_utils::Instance::load(&entry, &instance);
+        let mut ctx = Self {
+            _entry: entry,
+            instance,
+            physical: vk::PhysicalDevice::null(),
+            device: None,
+            family: 0,
+            debug,
+            messenger: vk::DebugUtilsMessengerEXT::null(),
+            errors: Arc::new(AtomicUsize::new(0)),
+            permit,
+        };
+        let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+            .message_type(
+                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            )
+            .pfn_user_callback(Some(validation))
+            .user_data(Arc::as_ptr(&ctx.errors) as *mut std::ffi::c_void);
+        ctx.messenger = unsafe { ctx.debug.create_debug_utils_messenger(&info, None) }?;
+        let mut devices = unsafe { ctx.instance.enumerate_physical_devices() }?;
+        devices.sort_by_key(|&p| unsafe { ctx.instance.get_physical_device_properties(p) }.device_type != vk::PhysicalDeviceType::DISCRETE_GPU);
+        for physical in devices {
+            if unsafe { ctx.instance.get_physical_device_properties(physical) }.device_type
+                == vk::PhysicalDeviceType::CPU
+            {
+                continue;
+            }
+            let families = unsafe {
+                ctx.instance
+                    .get_physical_device_queue_family_properties(physical)
+            };
+            if let Some(family) = families
+                .iter()
+                .position(|f| f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            {
+                ctx.physical = physical;
+                ctx.family = family as u32;
+                break;
+            }
+        }
+        if ctx.physical == vk::PhysicalDevice::null() {
+            return Err(Error::Invalid("no compute queue"));
+        }
+        let supported = unsafe { ctx.instance.get_physical_device_features(ctx.physical) };
+        let features = vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(
+            supported.shader_storage_image_extended_formats != 0,
+        );
+        let priority = [1.0];
+        let queue = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(ctx.family)
+            .queue_priorities(&priority);
+        ctx.device = Some(unsafe {
+            ctx.instance.create_device(
+                ctx.physical,
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&[queue])
+                    .enabled_features(&features),
+                None,
+            )
+        }?);
+        ctx.check()?;
+        Ok(Arc::new(ctx))
+    }
+    pub fn check(&self) -> Result<()> {
+        self.permit.check()?;
+        if self.errors.load(Ordering::SeqCst) > 0 {
+            return Err(Error::Invalid("Vulkan validation error"));
+        }
+        Ok(())
+    }
+    pub fn capabilities(&self) -> Result<serde_json::Value> {
+        self.check()?;
+        let p = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        let features = unsafe { self.instance.get_physical_device_features(self.physical) };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut driver);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut properties)
+        };
+        let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::STORAGE_IMAGE
+            | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        let formats:Vec<_>=[vk::Format::R16G16B16A16_SFLOAT,vk::Format::R32G32B32A32_SFLOAT].into_iter().map(|f|{
+            let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,f)};
+            let usage=vk::ImageUsageFlags::STORAGE|vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+            let image=unsafe{self.instance.get_physical_device_image_format_properties(self.physical,f,vk::ImageType::TYPE_2D,vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())};
+            serde_json::json!({"format":format!("{f:?}"),"code":f.as_raw(),"optimal_features":props.optimal_tiling_features.as_raw(),"required_features":required.as_raw(),"features_usable":props.optimal_tiling_features.contains(required),"image_usable":image.is_ok(),"max_extent":image.ok().map(|i|[i.max_extent.width,i.max_extent.height]),"linear_filter":props.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)})
+        }).collect();
+        Ok(
+            serde_json::json!({"device":unsafe{CStr::from_ptr(p.device_name.as_ptr())}.to_string_lossy(),"vendor_id":p.vendor_id,"device_id":p.device_id,"driver_version_raw":p.driver_version,"driver_info":driver.driver_info_as_c_str().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),"api_version":p.api_version,"compute_family":self.family,"timestamp_period_ns":p.limits.timestamp_period,"storage_image_extended_formats":features.shader_storage_image_extended_formats!=0,"max_storage_buffer_range":p.limits.max_storage_buffer_range,"max_image_dimension_2d":p.limits.max_image_dimension2_d,"formats":formats,"validation_errors":self.errors.load(Ordering::SeqCst),"window_created":false,"surface_created":false,"presentation_proven":false}),
+        )
+    }
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(d) = self.device.take() {
+                let _ = d.device_wait_idle();
+                d.destroy_device(None);
+            }
+            if self.messenger != vk::DebugUtilsMessengerEXT::null() {
+                self.debug
+                    .destroy_debug_utils_messenger(self.messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+unsafe extern "system" fn validation(
+    _: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    unsafe {
+        (*(user as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        eprintln!(
+            "Vulkan validation error: {}",
+            CStr::from_ptr((*data).p_message).to_string_lossy()
+        );
+    }
+    vk::FALSE
+}

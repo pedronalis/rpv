@@ -1,0 +1,13 @@
+[package]
+name = "rpv-image-vk"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+rpv-image = { path = "../rpv-image" }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
