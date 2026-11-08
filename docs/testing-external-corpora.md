@@ -220,3 +220,29 @@ RPV_FUZZ_SECS=600 cargo test -j 4 --release -p rpv-truehd --test fuzz external_m
 Entradas externas obrigatórias: `target/fate/truehd/atmos.thd`, `target/fate/lossless-audio/luckynight-partial.mlp`, `target/truehd-real-60s.thd` e o remux somente leitura `/media/SSD/Filmes/Dragonslayer.1981.1080p.BluRay.Remux.AVC.TrueHD.7.1.Atmos-oldtime.Dual-CM.mkv`. Aqui os três primeiros são referências por symlink ao clone DSH, usados apenas para leitura. O remux raw foi extraído pelo DSH com `ffmpeg -ss 300 -t 60 -i <remux> -map 0:3 -c:a copy -f truehd target/truehd-real-60s.thd`. O oráculo raw exige oito canais e pelo menos60s de PCM, além da igualdade exata; o teste MKV exige60s desde o início e compara a mesma janela bruta contra FFmpeg.
 
 O fuzz usa semente `0x5250565448443234`, valida que cada seed decodifica PCM e aquece o prefixo de major sync antes de mutar minor AUs. A operação de reparo escreve o comprimento nos12bits baixos, preservando os4bits altos; limita a8190bytes e tamanho par. O log inclui contagem por fonte e rejeita corpus vazio/ilegível. O teste normal usa só as duas fixtures; a campanha externa exige os três arquivos, sem omitir fontes ausentes.
+
+
+## VP8 por software — tarefa 50
+
+Integrado do commit aprovado `bb1e7add892695a365486020fd7671c58e2107e2`, do clone `~/dev/worktrees/rpv-dsh2`, branch `dsh2/video-vp`. Nenhuma ligação no player; a rota por software sai da ponte em uma etapa posterior.
+
+A suíte normal usa a fixture gerada e versionada `crates/rpv-vp8/tests/data/tiny.ivf` (1.987 bytes, quatro quadros, 65×49, YUV420). Os quatro framemd5 são literais da FFmpeg, com contagem, PTS e dimensões verificadas; smoke de mutação usa apenas essa fixture. O manifesto FATE é só metadado versionado, sem payload externo. Seis testes passaram e sete externos ficaram ignorados explicitamente; strace `target/phase3-8/vp8-normal-final-files.log` não acessa `target/vp8fate`, WebM externo ou `/media`. Geração, SHA e hashes de referência no README da fixture.
+
+A integração corrigiu `flush`, que era vazio: agora descarta saída pendente, referências, estado de segmentação/entropia e exige novo keyframe. Teste real reproduziu o quadro pré-busca sobrevivendo no antigo e passou após reset, incluindo rejeição do interframe e recuperação pelo keyframe. Não alteramos a aritmética da decodificação aprovada.
+
+Oráculos opt-in falham com dados ausentes; não há retorno silencioso. `tests/data/fate-manifest.tsv` fixa nome, MD5 de todos os bytes, quantidade de pacotes e quadros mostrados de cada um dos 17 vetores. O gate exige cada contagem e o total de 844; não basta haver 17 arquivos. Regressão com 17 cópias da fixture sob os nomes esperados foi aceita pelo gate antigo e rejeitada pelo novo. O fuzzer externo e demais consumidores compartilham essa validação.
+
+Prova final repetida aqui: 17 vetores/844 quadros com framemd5 igual e zero diferentes; WebM externo do clone, mais 120 quadros iguais (`/tmp/quiet-run-gbmgpgb2.log`). Suíte normal final: `/tmp/quiet-run-a5ex5drr.log`. Clippy workspace/all-targets/-D warnings e fmt verdes. Somente CPU, prioridade NI19 absoluta, afinidade 0–3 e j4, durante a tentativa 4 da prova GPU da fase 2; nenhuma GPU ou janela concorrente foi iniciada.
+
+Corpus disponível localmente por links somente para leitura dos testes (criar apenas se os destinos ainda não existirem):
+
+```sh
+ln -s "$HOME/dev/worktrees/rpv-dsh2/target/vp8fate" target/vp8fate
+ln -s "$HOME/dev/worktrees/rpv-dsh2/target/vp8-720p.webm" target/vp8-720p.webm
+CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 RPV_FFMPEG=/usr/bin/ffmpeg \
+quiet-run nice -n 19 taskset -c 0-3 \
+python3 -c 'import os,sys; os.setpriority(os.PRIO_PROCESS,0,19); os.execvp(sys.argv[1],sys.argv[1:])' \
+cargo test -j 4 --release -p rpv-vp8 --test conformance --test webm -- --ignored --nocapture
+```
+
+Fuzz de integração repetido: 1.100 mutações/3 s, 17 fontes, semente `0x5eed1234abcd0001`, zero pânicos (`/tmp/quiet-run-s89ag9k_.log`). A campanha de 600 s aprovada pelo orquestrador está em `~/dev/worktrees/rpv-dsh2/target/fuzz2.log`: 17.393 mutações/600,15 s, zero pânicos; não foi repetida nesta integração. Para uma nova campanha, usar o mesmo launcher e `RPV_FUZZ_SECS=600 cargo test -j 4 --release -p rpv-vp8 --test mutation mutation_fuzz -- --ignored --nocapture`. Medições opcionais de throughput continuam ignoradas e exigem seus dados; não há alegação nova de desempenho em tempo real.
