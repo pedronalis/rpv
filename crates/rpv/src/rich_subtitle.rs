@@ -33,11 +33,69 @@ pub struct Image {
     pub color: u32,
     pub format: Format,
 }
+#[derive(Debug)]
+pub struct PackedMasks {
+    pub bytes: Arc<[u8]>,
+    pub offsets: Vec<u32>,
+    pub dropped: u64,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub images: Arc<Vec<Image>>,
+    pub packed: Option<Arc<PackedMasks>>,
 }
 impl Frame {
+    /// Run on the raster worker, before publishing the immutable frame.
+    pub fn prepare(&mut self, previous: &Self) {
+        if previous.packed.is_some()
+            && self.images.len() == previous.images.len()
+            && self
+                .images
+                .iter()
+                .zip(previous.images.iter())
+                .all(|(a, b)| {
+                    Arc::ptr_eq(&a.bytes, &b.bytes)
+                        && (a.width, a.height, a.stride, a.format)
+                            == (b.width, b.height, b.stride, b.format)
+                })
+        {
+            self.packed = previous.packed.clone();
+            return;
+        }
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::new();
+        let mut accepted = Vec::new();
+        let mut dropped = 0;
+        for image in self.images.iter() {
+            let Ok(size) = image.packed_len() else {
+                dropped += 1;
+                continue;
+            };
+            let start = bytes.len().next_multiple_of(4);
+            let end = start.saturating_add(size).next_multiple_of(4);
+            if end > rpv_assrender::MAX_FRAME_MASK_BYTES
+                || accepted.len() >= rpv_assrender::MAX_IMAGES
+            {
+                dropped += 1;
+                continue;
+            }
+            bytes.resize(start, 0);
+            let row = size / image.height as usize;
+            for y in 0..image.height as usize {
+                let at = y * image.stride as usize;
+                bytes.extend_from_slice(&image.bytes[at..at + row]);
+            }
+            offsets.push(start as u32);
+            accepted.push(image.clone());
+        }
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        self.images = Arc::new(accepted);
+        self.packed = Some(Arc::new(PackedMasks {
+            bytes: bytes.into(),
+            offsets,
+            dropped,
+        }));
+    }
     pub fn same_images(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.images, &other.images)
             || (self.images.len() == other.images.len()
@@ -259,6 +317,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             };
             let [x, y, _, _] = video_rect(s.screen, s.video);
             let mut next = Frame {
+                packed: None,
                 images: Arc::new(
                     ass.images
                         .iter()
@@ -304,6 +363,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             }
             next.images = Arc::new(images);
             if !next.same_images(&previous) {
+                next.prepare(&previous);
                 previous = next;
             }
             // Do not hold a past image across the start/end of any event, even if the worker is late.
@@ -438,6 +498,7 @@ mod boundary_tests {
                 time: 1000,
                 until: 2000,
                 frame: Frame {
+                    packed: None,
                     images: Arc::new(vec![Image {
                         x: 30,
                         y: 720,
@@ -512,6 +573,7 @@ mod boundary_tests {
             format: Format::Rgba,
         };
         let frame = Frame {
+            packed: None,
             images: Arc::new(vec![image]),
         };
         let s = Arc::new(Scene {
@@ -560,5 +622,115 @@ mod boundary_tests {
             worker.request(s, 1101, 1).is_none(),
             "a delayed rasterizer must not hold an expired bitmap"
         );
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+    fn image(bytes: &[u8], stride: u32, format: Format) -> Image {
+        Image {
+            x: -3,
+            y: 7,
+            width: 1,
+            height: 2,
+            stride,
+            display: [4, 8],
+            bytes: Arc::from(bytes),
+            color: 0x10203040,
+            format,
+        }
+    }
+    #[test]
+    fn packed_r8_and_rgba_strip_padding_and_keep_exact_draw_order() {
+        let mut frame = Frame {
+            images: Arc::new(vec![
+                image(&[17, 99, 88, 77, 255], 4, Format::R8),
+                image(
+                    &[10, 20, 30, 40, 0, 0, 0, 0, 50, 60, 70, 80],
+                    8,
+                    Format::Rgba,
+                ),
+            ]),
+            ..Default::default()
+        };
+        frame.prepare(&Frame::default());
+        let p = frame.packed.as_ref().unwrap();
+        assert_eq!(p.offsets, [0, 4]);
+        assert_eq!(&*p.bytes, &[17, 255, 0, 0, 10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!((frame.images[0].x, frame.images[0].display), (-3, [4, 8]));
+        let mut moved = frame.clone();
+        let images = Arc::make_mut(&mut moved.images);
+        images[0].x = 50;
+        images[0].color = 0xff0000ff;
+        moved.prepare(&frame);
+        assert!(
+            Arc::ptr_eq(moved.packed.as_ref().unwrap(), p),
+            "color/position copied pixels again"
+        );
+        let images = Arc::make_mut(&mut moved.images);
+        images[0].bytes = Arc::from([0, 0, 0, 0, 0]);
+        moved.prepare(&frame);
+        assert!(!Arc::ptr_eq(moved.packed.as_ref().unwrap(), p));
+        assert_eq!(moved.packed.as_ref().unwrap().bytes[0], 0);
+    }
+    #[test]
+    fn real_128_mib_limit_counts_alignment_before_accepting_a_mask() {
+        let large = Image {
+            width: 8191,
+            height: 8191,
+            stride: 8191,
+            display: [8191, 8191],
+            bytes: Arc::from(vec![17; 8191 * 8191]),
+            ..image(&[255, 255], 1, Format::R8)
+        };
+        let tail = Image {
+            width: 8190,
+            height: 4,
+            stride: 8190,
+            display: [8190, 4],
+            bytes: Arc::from(vec![33; 8190 * 4]),
+            ..large.clone()
+        };
+        let extra = Image {
+            width: 1,
+            height: 1,
+            stride: 1,
+            display: [1, 1],
+            bytes: Arc::from([44]),
+            ..large.clone()
+        };
+        let mut frame = Frame {
+            images: Arc::new(vec![large.clone(), large, tail, extra]),
+            ..Default::default()
+        };
+        frame.prepare(&Frame::default());
+        let p = frame.packed.as_ref().unwrap();
+        assert_eq!(frame.images.len(), 3);
+        assert_eq!(p.offsets, [0, 67_092_484, 134_184_968]);
+        assert_eq!(p.bytes.len(), 128 * 1024 * 1024);
+        assert_eq!(&p.bytes[67_092_481..67_092_484], &[0, 0, 0]);
+        assert_eq!(*p.bytes.last().unwrap(), 33);
+        assert_eq!(p.dropped, 1);
+    }
+    #[test]
+    fn packed_batches_keep_8192_masks_and_count_all_invalid_excess() {
+        let i = image(&[255, 255], 1, Format::R8);
+        let mut frame = Frame {
+            images: Arc::new(vec![i; 9000]),
+            ..Default::default()
+        };
+        frame.prepare(&Frame::default());
+        assert_eq!(frame.images.len(), 8192);
+        assert_eq!(frame.packed.as_ref().unwrap().dropped, 808);
+        let mut bad = frame.images[0].clone();
+        bad.stride = 0;
+        let mut invalid = Frame {
+            images: Arc::new(vec![bad]),
+            ..Default::default()
+        };
+        invalid.prepare(&Frame::default());
+        assert!(invalid.images.is_empty());
+        assert_eq!(invalid.packed.as_ref().unwrap().dropped, 1);
     }
 }

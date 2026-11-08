@@ -1,6 +1,6 @@
-struct Params { screen:vec2<f32>, origin:vec2<f32>, display:vec2<f32>, size:vec2<f32>, color:vec4<f32>, rgba:u32, pad0:u32, pad1:u32, pad2:u32 }
+struct Params { screen:vec2<f32>, origin:vec2<f32>, display:vec2<f32>, size:vec2<f32>, color:vec4<f32>, rgba:u32, offset:u32, pad1:u32, pad2:u32 }
 var<immediate> p:Params;
-@group(0) @binding(0) var bitmap:texture_2d<f32>;
+@group(0) @binding(0) var<storage,read> bitmap:array<u32>;
 struct Vertex { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
 @vertex fn vertex(@builtin(vertex_index) index:u32)->Vertex {
     let corners=array(vec2(0.0,0.0),vec2(1.0,0.0),vec2(0.0,1.0),vec2(0.0,1.0),vec2(1.0,0.0),vec2(1.0,1.0));
@@ -9,8 +9,13 @@ struct Vertex { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>
 }
 @fragment fn fragment(v:Vertex)->@location(0) vec4<f32> {
     let at=clamp(vec2<i32>(v.uv*p.size),vec2(0),vec2<i32>(p.size)-vec2(1));
-    let pixel=textureLoad(bitmap,at,0);
-    if p.rgba!=0u { return vec4(pixel.rgb*pixel.a,pixel.a); }
-    let alpha=pixel.r*p.color.a;
+    let index=u32(at.y)*u32(p.size.x)+u32(at.x);
+    if p.rgba!=0u {
+        let pixel=unpack4x8unorm(bitmap[p.offset/4u+index]);
+        return vec4(pixel.rgb*pixel.a,pixel.a);
+    }
+    let byte=p.offset+index;
+    let coverage=f32((bitmap[byte/4u] >> ((byte%4u)*8u)) & 255u)/255.0;
+    let alpha=coverage*p.color.a;
     return vec4(p.color.rgb*alpha,alpha);
 }

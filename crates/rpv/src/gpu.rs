@@ -351,6 +351,9 @@ impl Gpu {
         };
         gpu.recreate(size.width, size.height)?;
         gpu.osd = Some(gpu.create_osd()?);
+        // Prewarm the bounded mask store before the media clock starts. Failures
+        // degrade subtitles, never video playback or the presentation loop.
+        gpu.subtitles = gpu.create_subtitles().ok();
         Ok(gpu)
     }
 
@@ -364,6 +367,15 @@ impl Gpu {
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
+            if self
+                .subtitles
+                .as_ref()
+                .is_some_and(|s| s.format != self.sc.format)
+            {
+                self.subtitles = None;
+                self.subtitles = self.create_subtitles().ok();
+                self.subtitle_dirty = true;
+            }
         }
         if log_timing {
             eprintln!(

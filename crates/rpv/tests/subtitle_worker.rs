@@ -921,3 +921,22 @@ fn webvtt_keyword_size_cascade_preserves_important_reset_and_zero() {
         assert_same_cpu_raster(&actual, &expected);
     }
 }
+
+#[test]
+fn worker_prepares_mask_bytes_before_presentation() {
+    let frame = vtt_sized_text_frame("font-size: 30px", "Worker packing", [800, 600]);
+    let packed = frame
+        .packed
+        .as_ref()
+        .expect("worker must pack before publishing");
+    assert!(!frame.images.is_empty());
+    assert_eq!(packed.offsets.len(), frame.images.len());
+    assert_eq!(packed.dropped, 0);
+    for (image, &offset) in frame.images.iter().zip(&packed.offsets) {
+        let pixels = image.pixels().unwrap();
+        assert_eq!(
+            &packed.bytes[offset as usize..offset as usize + pixels.len()],
+            pixels
+        );
+    }
+}

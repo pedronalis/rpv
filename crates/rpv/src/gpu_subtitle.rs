@@ -1,16 +1,21 @@
 use super::*;
-use rpv::rich_subtitle::{Format, Frame, Image};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
-const LIMIT: u64 = 128 * 1024 * 1024;
+#[cfg(test)]
+use rpv::rich_subtitle::Image;
+use rpv::rich_subtitle::{Format, Frame, PackedMasks};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::sync::Arc;
+const LIMIT: u64 = rpv_assrender::MAX_FRAME_MASK_BYTES as u64;
+#[cfg(test)]
 use rpv_assrender::{MAX_FRAME_MASK_BYTES, MAX_IMAGES};
+#[cfg(test)]
 type Key = (usize, u32, u32, u32, Format);
+#[cfg(test)]
 struct Packed {
     images: Vec<(Image, Vec<u8>)>,
     dropped: u64,
 }
+#[cfg(test)]
 fn pack_subtitles(frame: &Frame, resident: impl Fn(&Key) -> bool) -> Packed {
     let mut packed = Packed {
         images: vec![],
@@ -41,6 +46,7 @@ fn pack_subtitles(frame: &Frame, resident: impl Fn(&Key) -> bool) -> Packed {
     }
     packed
 }
+#[cfg(test)]
 fn key(i: &Image) -> Key {
     (
         i.bytes.as_ptr() as usize,
@@ -50,78 +56,68 @@ fn key(i: &Image) -> Key {
         i.format,
     )
 }
-struct Texture {
-    device: ash::Device,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
-    set: vk::DescriptorSet,
-    _bytes: Arc<[u8]>,
-    allocation: u64,
-    pool: vk::DescriptorPool,
-}
-impl Drop for Texture {
-    fn drop(&mut self) {
-        unsafe {
-            if self.set != vk::DescriptorSet::null() {
-                let _ = self.device.free_descriptor_sets(self.pool, &[self.set]);
-            }
-            self.device.destroy_image_view(self.view, None);
-            self.device.destroy_image(self.image, None);
-            self.device.free_memory(self.memory, None);
-        }
-    }
-}
-struct Upload {
-    key: Key,
-    offset: u64,
-    width: u32,
-    height: u32,
-}
+
 pub(super) struct Subtitles {
     device: ash::Device,
-    textures: HashMap<Key, Texture>,
-    uploads: Vec<Upload>,
     staging: Option<super::video::Buffer>,
+    storage: Option<super::video::Buffer>,
+    mapped: *mut u8,
+    upload_len: u64,
+    resident: Option<Arc<PackedMasks>>,
+    set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    format: vk::Format,
+    pub(super) format: vk::Format,
     pub uploaded_bytes: u64,
     frame: Frame,
 }
 impl Drop for Subtitles {
     fn drop(&mut self) {
-        self.textures.clear();
         unsafe {
+            if !self.mapped.is_null() {
+                self.device
+                    .unmap_memory(self.staging.as_ref().unwrap().memory);
+            }
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
-            if let Some(b) = self.staging.take() {
-                self.device.destroy_buffer(b.handle, None);
-                self.device.free_memory(b.memory, None);
+            for buffer in [&self.staging, &self.storage].into_iter().flatten() {
+                self.device.destroy_buffer(buffer.handle, None);
+                self.device.free_memory(buffer.memory, None);
             }
         }
     }
 }
 impl Gpu {
     pub fn set_subtitles(&mut self, frame: Frame) {
-        if !frame.same_images(&self.subtitle_frame) {
+        let new_rejection = frame.packed.as_ref().is_some_and(|p| {
+            p.dropped > 0
+                && self
+                    .subtitle_frame
+                    .packed
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, p))
+        });
+        if !frame.same_images(&self.subtitle_frame) || new_rejection {
             self.subtitle_frame = frame;
             self.subtitle_dirty = true;
             self.overlay_dirty = true;
         }
     }
-    fn create_subtitles(&self) -> Res<Subtitles> {
+    pub(super) fn create_subtitles(&self) -> Res<Subtitles> {
         unsafe {
             let mut out = Subtitles {
                 device: self.device.clone(),
-                textures: HashMap::new(),
-                uploads: vec![],
                 staging: None,
+                storage: None,
+                mapped: std::ptr::null_mut(),
+                upload_len: 0,
+                resident: None,
+                set: vk::DescriptorSet::null(),
                 pool: vk::DescriptorPool::null(),
                 descriptor_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
@@ -132,7 +128,7 @@ impl Gpu {
             };
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
             out.descriptor_layout = self.device.create_descriptor_set_layout(
@@ -150,16 +146,48 @@ impl Gpu {
                 None,
             )?;
             let sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: MAX_IMAGES as u32,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 1,
             }];
             out.pool = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(MAX_IMAGES as u32)
+                    .max_sets(1)
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .pool_sizes(&sizes),
                 None,
             )?;
+            out.storage = Some(super::resources::buffer(
+                &self.device,
+                LIMIT,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                |bits| self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            )?);
+            out.staging = Some(self.buffer(LIMIT, vk::BufferUsageFlags::TRANSFER_SRC)?);
+            out.mapped = self
+                .device
+                .map_memory(
+                    out.staging.as_ref().unwrap().memory,
+                    0,
+                    LIMIT,
+                    vk::MemoryMapFlags::empty(),
+                )?
+                .cast();
+            out.set = self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(out.pool)
+                    .set_layouts(&[out.descriptor_layout]),
+            )?[0];
+            let buffers = [vk::DescriptorBufferInfo::default()
+                .buffer(out.storage.as_ref().unwrap().handle)
+                .range(LIMIT)];
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(out.set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffers)],
+                &[],
+            );
             let shaders = super::resources::Shaders::new(
                 &self.device,
                 &[
@@ -231,266 +259,109 @@ impl Gpu {
             Ok(out)
         }
     }
-    fn subtitle_texture(
-        &self,
-        s: &mut Subtitles,
-        i: &Image,
-        active: &HashSet<Key>,
-    ) -> Res<Texture> {
-        unsafe {
-            let mut t = Texture {
-                device: self.device.clone(),
-                image: vk::Image::null(),
-                memory: vk::DeviceMemory::null(),
-                view: vk::ImageView::null(),
-                set: vk::DescriptorSet::null(),
-                _bytes: i.bytes.clone(),
-                allocation: 0,
-                pool: s.pool,
-            };
-            let format = if i.format == Format::R8 {
-                vk::Format::R8_UNORM
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            };
-            t.image = self.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width: i.width,
-                        height: i.height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = self.device.get_image_memory_requirements(t.image);
-            t.allocation = req.size;
-            let allocated = s.textures.values().map(|t| t.allocation).sum();
-            if needs_eviction(allocated, req.size, s.textures.len()) {
-                s.textures.retain(|key, _| active.contains(key));
-            }
-            if needs_eviction(
-                s.textures.values().map(|t| t.allocation).sum(),
-                req.size,
-                s.textures.len(),
-            ) {
-                return Err("active subtitle textures exceed GPU budget".into());
-            }
 
-            if req.size > LIMIT {
-                return Err("subtitle texture allocation exceeds limit".into());
-            }
-            t.memory = self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(self.memory_type(
-                        req.memory_type_bits,
-                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    )?),
-                None,
-            )?;
-            self.device.bind_image_memory(t.image, t.memory, 0)?;
-            t.view = self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(t.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(COLOR_RANGE),
-                None,
-            )?;
-            t.set = self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(s.pool)
-                    .set_layouts(&[s.descriptor_layout]),
-            )?[0];
-            let infos = [vk::DescriptorImageInfo::default()
-                .image_view(t.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(t.set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&infos)],
-                &[],
-            );
-            Ok(t)
-        }
-    }
     pub(super) fn prepare_subtitles(&mut self) {
-        let dropped = match self.try_prepare_subtitles() {
-            Ok(dropped) => dropped,
-            Err(_) => {
-                // An upload may have created textures that are still UNDEFINED.
-                // Discard the batch before recording any commands or drawing it.
-                self.subtitles.take();
-                self.subtitle_dirty = false;
-                self.overlay_dirty = true;
-                self.subtitle_frame.images.len() as u64
+        if let Some(s) = &mut self.subtitles {
+            s.upload_len = 0;
+        }
+        if !self.subtitle_dirty {
+            return;
+        }
+        self.subtitle_dirty = false;
+        let frame = &self.subtitle_frame;
+        if frame.images.is_empty() {
+            if let Some(s) = &mut self.subtitles {
+                s.frame = Frame::default();
             }
-        };
+            let dropped = frame.packed.as_ref().map_or(0, |p| p.dropped);
+            if dropped > 0 {
+                self.subtitle_degraded_frames = self.subtitle_degraded_frames.saturating_add(1);
+                self.subtitle_dropped_images = self.subtitle_dropped_images.saturating_add(dropped);
+            }
+            return;
+        }
+        let dropped = self.prepare_packed_subtitles().unwrap_or_else(|| {
+            if let Some(s) = &mut self.subtitles {
+                s.frame = Frame::default();
+            }
+            self.subtitle_frame.images.len() as u64
+        });
         if dropped > 0 {
             self.subtitle_degraded_frames = self.subtitle_degraded_frames.saturating_add(1);
             self.subtitle_dropped_images = self.subtitle_dropped_images.saturating_add(dropped);
         }
     }
-    fn try_prepare_subtitles(&mut self) -> Res<u64> {
-        if self
-            .subtitles
-            .as_ref()
-            .is_some_and(|s| s.format != self.sc.format)
+    fn prepare_packed_subtitles(&mut self) -> Option<u64> {
+        let frame = &self.subtitle_frame;
+        let packed = frame.packed.as_ref()?;
+        let s = self.subtitles.as_mut()?;
+        if s.format != self.sc.format
+            || packed.bytes.len() as u64 > LIMIT
+            || packed.bytes.len() % 4 != 0
+            || packed.offsets.len() != frame.images.len()
+            || frame.images.len() > rpv_assrender::MAX_IMAGES
         {
-            self.subtitles.take();
-            self.subtitle_dirty = true;
+            return None;
         }
-        if let Some(s) = &mut self.subtitles {
-            s.uploads.clear();
-        }
-        if !self.subtitle_dirty {
-            return Ok(0);
-        }
-        self.subtitle_dirty = false;
-        if self.subtitle_frame.images.is_empty() {
-            if let Some(s) = &mut self.subtitles {
-                s.frame = Frame::default();
+        for (image, &offset) in frame.images.iter().zip(&packed.offsets) {
+            let size = image.packed_len().ok()?;
+            if offset % 4 != 0 || (offset as usize).checked_add(size)? > packed.bytes.len() {
+                return None;
             }
-            return Ok(0);
         }
-        // Validate every upload and the whole batch before allocating or touching GPU memory.
-        let packed = pack_subtitles(&self.subtitle_frame, |k| {
-            self.subtitles
-                .as_ref()
-                .is_some_and(|s| s.textures.contains_key(k))
-        });
-        let images = packed.images;
-        let mut dropped = packed.dropped;
-        if self.subtitles.is_none() {
-            self.subtitles = Some(self.create_subtitles()?);
+        if s.resident
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, packed))
+        {
+            // Packing and allocation happened on the raster worker. All graphics
+            // readers have completed before draw_video calls this method.
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed.bytes.as_ptr(), s.mapped, packed.bytes.len());
+            }
+            s.upload_len = packed.bytes.len() as u64;
+            s.uploaded_bytes += s.upload_len;
+            s.resident = Some(packed.clone());
         }
-        let mut s = self.subtitles.take().unwrap();
-        // Only actual VkMemoryRequirements sizes decide eviction; tiny masks can be heavily padded.
-        // All graphics readers have completed. Active textures, including this batch's uploads, stay alive.
-        let active: HashSet<Key> = images.iter().map(|(i, _)| key(i)).collect();
-        let result = (|| -> Res<u64> {
-            let mut uploads = Vec::new();
-            let mut bytes = Vec::new();
-            let mut accepted = Vec::new();
-            for (i, pixels) in images {
-                let k = key(&i);
-                if s.textures.contains_key(&k) {
-                    accepted.push(i);
-                    continue;
-                }
-                let Ok(texture) = self.subtitle_texture(&mut s, &i, &active) else {
-                    dropped += 1;
-                    continue;
-                };
-                bytes.resize(bytes.len().next_multiple_of(4), 0);
-                uploads.push(Upload {
-                    key: k,
-                    offset: bytes.len() as u64,
-                    width: i.width,
-                    height: i.height,
-                });
-                bytes.extend(pixels);
-                s.textures.insert(k, texture);
-                accepted.push(i);
-            }
-            if !bytes.is_empty() {
-                if s.staging
-                    .as_ref()
-                    .is_none_or(|b| b.size < bytes.len() as u64)
-                {
-                    let new =
-                        self.buffer(bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                    if let Some(old) = s.staging.replace(new) {
-                        unsafe {
-                            self.device.destroy_buffer(old.handle, None);
-                            self.device.free_memory(old.memory, None);
-                        }
-                    }
-                }
-                let b = s.staging.as_ref().unwrap();
-                unsafe {
-                    let mapped =
-                        self.device
-                            .map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())?;
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
-                    self.device.unmap_memory(b.memory);
-                }
-                s.uploaded_bytes += bytes.len() as u64;
-            }
-            s.uploads = uploads;
-            s.frame = Frame {
-                images: Arc::new(accepted),
-            };
-            Ok(dropped)
-        })();
-        self.subtitles = Some(s);
-        result
+        s.frame = frame.clone();
+        Some(packed.dropped)
     }
     pub(super) fn record_subtitle_uploads(&self, cb: vk::CommandBuffer) {
         let Some(s) = &self.subtitles else { return };
-        for u in &s.uploads {
-            let t = &s.textures[&u.key];
-            unsafe {
-                barrier(
-                    &self.device,
-                    cb,
-                    t.image,
-                    (
-                        vk::ImageLayout::UNDEFINED,
-                        vk::PipelineStageFlags2::NONE,
-                        vk::AccessFlags2::NONE,
-                    ),
-                    (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                    ),
-                );
-                let copy = [vk::BufferImageCopy::default()
-                    .buffer_offset(u.offset)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D {
-                        width: u.width,
-                        height: u.height,
-                        depth: 1,
-                    })];
-                self.device.cmd_copy_buffer_to_image(
-                    cb,
-                    s.staging.as_ref().unwrap().handle,
-                    t.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copy,
-                );
-                barrier(
-                    &self.device,
-                    cb,
-                    t.image,
-                    (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                    ),
-                    (
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    ),
-                );
-            }
+        if s.upload_len == 0 {
+            return;
+        }
+        let storage = s.storage.as_ref().unwrap().handle;
+        unsafe {
+            let before = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .buffer(storage)
+                .offset(0)
+                .size(s.upload_len)];
+            self.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().buffer_memory_barriers(&before),
+            );
+            self.device.cmd_copy_buffer(
+                cb,
+                s.staging.as_ref().unwrap().handle,
+                storage,
+                &[vk::BufferCopy::default().size(s.upload_len)],
+            );
+            let after = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                .buffer(storage)
+                .offset(0)
+                .size(s.upload_len)];
+            self.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().buffer_memory_barriers(&after),
+            );
         }
     }
     pub(super) fn draw_subtitles(&self, cb: vk::CommandBuffer) {
@@ -498,10 +369,18 @@ impl Gpu {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, s.pipeline);
-            for i in s.frame.images.iter() {
-                let Some(t) = s.textures.get(&key(i)) else {
-                    continue;
-                };
+            let Some(packed) = &s.frame.packed else {
+                return;
+            };
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                s.layout,
+                0,
+                &[s.set],
+                &[],
+            );
+            for (i, &offset) in s.frame.images.iter().zip(&packed.offsets) {
                 let p = [
                     self.sc.extent.width as f32,
                     self.sc.extent.height as f32,
@@ -516,18 +395,10 @@ impl Gpu {
                     ((i.color >> 8) & 255) as f32 / 255.0,
                     1.0 - (i.color & 255) as f32 / 255.0,
                     f32::from_bits(u32::from(i.format == Format::Rgba)),
-                    0.0,
+                    f32::from_bits(offset),
                     0.0,
                     0.0,
                 ];
-                self.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    s.layout,
-                    0,
-                    &[t.set],
-                    &[],
-                );
                 self.device.cmd_push_constants(
                     cb,
                     s.layout,
@@ -547,6 +418,7 @@ impl Gpu {
     }
 }
 
+#[cfg(test)]
 fn needs_eviction(used: u64, required: u64, entries: usize) -> bool {
     used.saturating_add(required) > LIMIT || entries >= MAX_IMAGES
 }
@@ -566,6 +438,7 @@ mod tests {
             format: Format::R8,
         };
         Frame {
+            packed: None,
             images: Arc::new(vec![image; count]),
         }
     }
@@ -612,6 +485,7 @@ mod tests {
         images.insert(0, invalid);
         let packed = pack_subtitles(
             &Frame {
+                packed: None,
                 images: Arc::new(images),
             },
             |_| false,
@@ -657,6 +531,7 @@ mod tests {
                 continue;
             }
             let frame = Frame {
+                packed: None,
                 images: Arc::new(
                     raster
                         .images
@@ -738,6 +613,14 @@ mod tests {
             event_loop::{ActiveEventLoop, EventLoop},
             window::{Window, WindowId},
         };
+        unsafe extern "system" fn deny_allocation(
+            _: vk::Device,
+            _: *const vk::MemoryAllocateInfo<'_>,
+            _: *const vk::AllocationCallbacks,
+            _: *mut vk::DeviceMemory,
+        ) -> vk::Result {
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        }
         unsafe extern "system" fn fail_map(
             _: vk::Device,
             _: vk::DeviceMemory,
@@ -791,12 +674,9 @@ mod tests {
                             original.handle(),
                         )
                     };
-                    gpu.set_subtitles(masks(1));
-                    gpu.prepare_subtitles();
-                    assert_eq!(gpu.subtitle_degradation(), (1, 1));
                     assert!(
-                        gpu.subtitles.is_none(),
-                        "failed upload must discard UNDEFINED textures"
+                        gpu.create_subtitles().is_err(),
+                        "failed prewarm must roll back"
                     );
                     gpu.device = original;
                     let images: Vec<_> = (0..8192)
@@ -809,9 +689,42 @@ mod tests {
                             ..masks(1).images[0].clone()
                         })
                         .collect();
-                    gpu.set_subtitles(Frame {
+                    let mut batch = Frame {
+                        packed: None,
                         images: Arc::new(images),
-                    });
+                    };
+                    batch.prepare(&Frame::default());
+                    gpu.set_subtitles(batch);
+                    let original = gpu.device.clone();
+                    gpu.device = unsafe {
+                        ash::Device::load_with(
+                            |name| {
+                                if name.to_bytes() == b"vkAllocateMemory" {
+                                    deny_allocation as *const () as *const std::ffi::c_void
+                                } else {
+                                    gpu.instance
+                                        .get_device_proc_addr(original.handle(), name.as_ptr())
+                                        .map_or(std::ptr::null(), |f| {
+                                            f as *const () as *const std::ffi::c_void
+                                        })
+                                }
+                            },
+                            original.handle(),
+                        )
+                    };
+                    gpu.prepare_subtitles();
+                    assert_eq!(
+                        gpu.subtitle_degradation(),
+                        (0, 0),
+                        "presentation tried allocating mask memory"
+                    );
+                    assert!(gpu.subtitle_uploaded_bytes() > 0);
+                    gpu.device = original;
+                    // The test called preparation outside draw_video. Force its
+                    // first real draw to record the pending copy as usual.
+                    gpu.subtitles.as_mut().unwrap().resident = None;
+                    gpu.subtitle_dirty = true;
+
                     self.gpu = Some(gpu);
                 }
                 let gpu = self.gpu.as_mut().unwrap();
@@ -849,21 +762,15 @@ mod tests {
                 });
                 gpu.draw_video(&frame, None).unwrap();
                 if self.presented == 0 {
-                    let (frames, dropped) = gpu.subtitle_degradation();
-                    assert_eq!(frames, 2);
-                    let dropped = dropped - 1;
-                    assert!(
-                        dropped > 0 && dropped < 8192,
-                        "expected actual GPU padding pressure, dropped={dropped}"
-                    );
+                    assert_eq!(gpu.subtitle_degradation(), (0, 0));
                     let store = gpu.subtitles.as_ref().unwrap();
-                    let allocation: u64 = store.textures.values().map(|t| t.allocation).sum();
-                    assert!(allocation <= LIMIT);
-                    assert_eq!(store.frame.images.len() as u64, 8192 - dropped);
-                    eprintln!(
-                        "GPU pressure: accepted={} dropped={dropped} allocation={allocation}",
-                        store.frame.images.len()
+                    assert_eq!(store.frame.images.len(), 8192);
+                    assert_eq!(store.storage.as_ref().unwrap().size, LIMIT);
+                    assert_eq!(
+                        store.frame.packed.as_ref().unwrap().bytes.len(),
+                        8192 * (129 * 65 + 3) / 4 * 4
                     );
+                    eprintln!("GPU packed masks: accepted=8192 dropped=0 capacity={LIMIT}");
                 }
                 if self.presented == 1 {
                     assert_eq!(
