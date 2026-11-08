@@ -153,7 +153,6 @@ fn conformance_framemd5() {
             "ilaced_twomv.vc1",
             "interlaced frame pictures and B pictures",
         ),
-        ("SMM0005.rcv", "B pictures in Main profile"),
     ];
 
     let mut files = 0;
@@ -167,6 +166,14 @@ fn conformance_framemd5() {
         let want = oracle_hashes(&path).unwrap_or_else(|error| panic!("{error}"));
         let hashes: Vec<String> = ours.iter().map(|frame| md5(frame)).collect();
         let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
+        if matching != want.len() {
+            for (i, (a, b)) in hashes.iter().zip(&want).enumerate() {
+                if a != b {
+                    println!("{name}: first differing frame {i}");
+                    break;
+                }
+            }
+        }
         println!(
             "{name}: {} decoded, {} oracle, {matching} equal",
             hashes.len(),
@@ -259,38 +266,90 @@ fn decode_simple(path: &Path) -> Result<Vec<Vec<u8>>, String> {
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let mbw = width.div_ceil(16);
     let mbh = height.div_ceil(16);
-    let mut frames = Vec::new();
-    let mut previous: Option<rpv_vc1::intra::Planes> = None;
+    let mut decoded: Vec<(rpv_vc1::PictureType, Vec<u8>)> = Vec::new();
+    let mut last: Option<rpv_vc1::simple::PPicture> = None;
+    let mut upcoming: Option<rpv_vc1::simple::PPicture> = None;
     let mut rnd = false;
     for (index, packet) in packets.iter().enumerate() {
         let mut header = rpv_vc1::simple::parse_frame_header(packet, &sequence, mbw, mbh)
             .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
         header.update_rnd(rnd);
         rnd = header.rnd;
-        let planes = match header.picture_type {
+        let picture_type = header.picture_type;
+        let picture = match picture_type {
             rpv_vc1::PictureType::I => {
-                rpv_vc1::simple::decode_i_frame(packet, &sequence, &header, width, height)
+                let planes =
+                    rpv_vc1::simple::decode_i_frame(packet, &sequence, &header, width, height)
+                        .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
+                rpv_vc1::simple::PPicture {
+                    planes,
+                    motion: vec![[0, 0]; mbw * mbh],
+                }
             }
             rpv_vc1::PictureType::P => {
-                let reference = previous.as_ref().ok_or_else(|| {
+                let reference = upcoming.as_ref().ok_or_else(|| {
                     format!("{}: frame {index}: P without reference", path.display())
                 })?;
                 rpv_vc1::simple::decode_p_frame(
+                    packet, &sequence, &header, &reference.planes, width, height,
+                )
+                .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?
+            }
+            rpv_vc1::PictureType::B => {
+                let previous = last.as_ref().ok_or_else(|| {
+                    format!("{}: frame {index}: B without previous reference", path.display())
+                })?;
+                let following = upcoming.as_ref().ok_or_else(|| {
+                    format!("{}: frame {index}: B without next reference", path.display())
+                })?;
+                let planes = rpv_vc1::simple::decode_b_frame(
                     packet,
                     &sequence,
                     &header,
-                    reference,
+                    previous,
+                    following,
                     width,
                     height,
                 )
+                .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
+                decoded.push((picture_type, [&planes.y[..], &planes.u[..], &planes.v[..]].concat()));
+                continue;
             }
-            other => Err(rpv_core::Error::Unsupported(format!(
-                "Simple/Main {other:?} pictures"
-            ))),
+            other => {
+                return Err(format!(
+                    "{}: frame {index}: unsupported {other:?} picture",
+                    path.display()
+                ))
+            }
+        };
+        decoded.push((
+            picture_type,
+            [
+                &picture.planes.y[..],
+                &picture.planes.u[..],
+                &picture.planes.v[..],
+            ]
+            .concat(),
+        ));
+        last = upcoming.take();
+        upcoming = Some(picture);
+    }
+    // Display order: the first anchor, then for every following anchor the B
+    // pictures that follow it in decode order, then the anchor itself.
+    let mut frames = Vec::new();
+    let mut index = 0;
+    if let Some((_, bytes)) = decoded.first() {
+        frames.push(bytes.clone());
+        index = 1;
+    }
+    while index < decoded.len() {
+        let anchor = index;
+        index += 1;
+        while index < decoded.len() && decoded[index].0 == rpv_vc1::PictureType::B {
+            frames.push(decoded[index].1.clone());
+            index += 1;
         }
-        .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
-        frames.push([&planes.y[..], &planes.u[..], &planes.v[..]].concat());
-        previous = Some(planes);
+        frames.push(decoded[anchor].1.clone());
     }
     Ok(frames)
 }
@@ -299,9 +358,9 @@ fn decode_simple(path: &Path) -> Result<Vec<Vec<u8>>, String> {
 #[ignore = "external FATE WMV3 corpus against the FFmpeg framemd5 oracle"]
 fn conformance_simple_framemd5() {
     let root = vectors();
-    // Main-profile I/P pictures are proven; B pictures are not implemented yet.
-    let supported = ["SMM0015.rcv"];
-    let unsupported = [("SMM0005.rcv", "B pictures in Main profile")];
+    // Main-profile I, P and B pictures are proved against the oracle.
+    let supported = ["SMM0005.rcv", "SMM0015.rcv"];
+    let unsupported: [(&str, &str); 0] = [];
     let mut files = 0;
     let mut frames = 0;
     let mut different = 0;
@@ -312,6 +371,14 @@ fn conformance_simple_framemd5() {
         let want = oracle_hashes(&path).unwrap_or_else(|error| panic!("{error}"));
         let hashes: Vec<String> = ours.iter().map(|frame| md5(frame)).collect();
         let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
+        if matching != want.len() {
+            for (i, (a, b)) in hashes.iter().zip(&want).enumerate() {
+                if a != b {
+                    println!("{name}: first differing frame {i}");
+                    break;
+                }
+            }
+        }
         println!(
             "{name}: {} decoded, {} oracle, {matching} equal",
             hashes.len(),
@@ -330,9 +397,10 @@ fn conformance_simple_framemd5() {
     }
     println!("{files} files equal, {different} different, {frames} frames");
     assert_eq!(different, 0, "{different} divergent Simple/Main vectors");
-    assert!(files >= 1, "expected at least one proved vector");
+    assert!(files >= 2, "expected at least two proved Simple/Main vectors");
     assert!(
-        frames >= 25,
-        "expected at least 25 oracle frames, got {frames}"
+        frames >= 49,
+        "expected at least 49 oracle frames, got {frames}"
     );
 }
+

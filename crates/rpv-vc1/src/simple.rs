@@ -210,9 +210,9 @@ const PQUANT_TABLE: [[u8; 32]; 2] = [
     ],
 ];
 
-const BFRACTION_LUT: [u8; 32] = [
-    0, 0, 64, 32, 96, 16, 48, 80, 112, 8, 24, 40, 56, 72, 88, 104, 120, 4, 12, 20, 28, 0, 36, 44,
-    52, 60, 68, 76, 84, 92, 100, 108,
+const BFRACTION_LUT: [i16; 23] = [
+    128, 85, 170, 64, 192, 51, 102, 153, 204, 43, 215, 37, 74, 111, 148, 185, 222, 32, 96, 160,
+    224, -1, 0,
 ];
 
 fn read_bfraction(br: &mut BitReader) -> Result<u8> {
@@ -220,11 +220,14 @@ fn read_bfraction(br: &mut BitReader) -> Result<u8> {
     if index == 7 {
         index = 7 + br.read(4)? as usize;
     }
-    let value = BFRACTION_LUT.get(index).copied().ok_or_else(|| invalid("bfraction"))?;
-    if index == 21 {
+    if index >= BFRACTION_LUT.len() {
+        return Err(invalid("bfraction index"));
+    }
+    let value = BFRACTION_LUT[index];
+    if value < 0 {
         return Err(invalid("invalid bfraction"));
     }
-    Ok(value)
+    Ok(value as u8)
 }
 
 /// Unary code that counts bits until `stop` (or `len`) is reached.
@@ -534,13 +537,32 @@ fn mc_luma(
     w: usize,
     h: usize,
 ) {
+    mc_luma_at(r, dst, dst_stride, 0, 0, x, y, mx, my, mspel, rnd, w, h);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_at(
+    r: &Padded,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    x: usize,
+    y: usize,
+    mx: i32,
+    my: i32,
+    mspel: bool,
+    rnd: bool,
+    w: usize,
+    h: usize,
+) {
     let src_x = (x as i32 + (mx >> 2)).clamp(-16, r.width as i32);
     let src_y = (y as i32 + (my >> 2)).clamp(-16, r.height as i32);
     let sx = (src_x + PAD as i32) as usize;
     let sy = (src_y + PAD as i32) as usize;
     if mspel {
         crate::dsp::mspel_mc8(
-            dst,
+            &mut dst[dst_y * dst_stride + dst_x..],
             dst_stride,
             &r.y,
             r.y_stride,
@@ -552,7 +574,13 @@ fn mc_luma(
         );
     } else {
         let dxy = (((my & 2) | ((mx & 2) >> 1)) & 3) as usize;
-        hpel(dst, dst_stride, &r.y, r.y_stride, sx, sy, dxy, rnd, w, h);
+        let mut temp = vec![0u8; w * h];
+        hpel(&mut temp, w, &r.y, r.y_stride, sx, sy, dxy, rnd, w, h);
+        for row in 0..h {
+            for col in 0..w {
+                dst[(dst_y + row) * dst_stride + dst_x + col] = temp[row * w + col];
+            }
+        }
     }
 }
 
@@ -565,6 +593,27 @@ fn mc_chroma(
     uv_height: usize,
     dst: &mut [u8],
     dst_stride: usize,
+    x: usize,
+    y: usize,
+    uvmx: i32,
+    uvmy: i32,
+    rnd: bool,
+) {
+    mc_chroma_at(
+        src, src_stride, uv_width, uv_height, dst, dst_stride, x, y, x, y, uvmx, uvmy, rnd,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_at(
+    src: &[u8],
+    src_stride: usize,
+    uv_width: usize,
+    uv_height: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
     x: usize,
     y: usize,
     uvmx: i32,
@@ -589,7 +638,7 @@ fn mc_chroma(
                 + d * s[src_stride + 1] as i32
                 + bias)
                 >> 6;
-            dst[(y + row) * dst_stride + x + col] = value.clamp(0, 255) as u8;
+            dst[(dst_y + row) * dst_stride + dst_x + col] = value.clamp(0, 255) as u8;
         }
     }
 }
@@ -915,7 +964,7 @@ pub fn decode_i_frame(
     state.esc3_level_length = 0;
     state.esc3_run_length = 0;
     let mut br = BitReader::new_at(payload, frame.bits)?;
-    let y_codingset = crate::intra::ac_codingset(false, frame.y_ac_table_index, frame.pqindex);
+    let y_codingset = crate::intra::ac_codingset(false, frame.c_ac_table_index, frame.pqindex);
     let c_codingset = crate::intra::ac_codingset(true, frame.c_ac_table_index, frame.pqindex);
     let mut blocks = vec![[[0i16; 64]; 6]; mbw * mbh];
 
@@ -1085,7 +1134,7 @@ pub fn decode_p_frame(
     reference: &Planes,
     width: usize,
     height: usize,
-) -> Result<Planes> {
+) -> Result<PPicture> {
     let (mbw, mbh) = picture_geometry(seq, width, height);
     let uv_width = width / 2;
     let uv_height = height / 2;
@@ -1111,6 +1160,8 @@ pub fn decode_p_frame(
     let mut tt_rec = vec![0u32; mbw * mbh];
     let mut mv_rec = vec![[[0i16; 2]; 4]; mbw * mbh];
     let mut cmv_rec = vec![[0i16; 2]; mbw * mbh];
+    let mut fourmv_rec = vec![false; mbw * mbh];
+    let mut luma_cmv_rec = vec![[0i16; 2]; mbw * mbh];
 
     for mby in 0..mbh {
         for mbx in 0..mbw {
@@ -1136,6 +1187,7 @@ pub fn decode_p_frame(
             } else {
                 false
             };
+            fourmv_rec[mb_pos] = fourmv;
             let cbp;
             let mut intra_mask = 0u8;
             let mut tt = 0u32;
@@ -1260,6 +1312,7 @@ pub fn decode_p_frame(
                             let stride = if i < 4 { width } else { uv_width };
                             let (pat, ttblk) = crate::inter::decode_inter_block(
                                 &mut br,
+                                true,
                                 &header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1370,19 +1423,25 @@ pub fn decode_p_frame(
                             } else {
                                 (0, 0, false, false)
                             };
-                            pred_mv(
-                                &mut br,
-                                &mut state,
-                                seq,
-                                frame,
-                                mbx,
-                                mby,
-                                i,
-                                dmv_x,
-                                dmv_y,
-                                false,
-                            )?;
                             let idx_i = state.index(i, mbx, mby);
+                            if is_intra_block {
+                                // An intra block has no motion data and reads no
+                                // hybrid-prediction bit.
+                                state.mv[idx_i] = [0, 0];
+                            } else {
+                                pred_mv(
+                                    &mut br,
+                                    &mut state,
+                                    seq,
+                                    frame,
+                                    mbx,
+                                    mby,
+                                    i,
+                                    dmv_x,
+                                    dmv_y,
+                                    false,
+                                )?;
+                            }
                             state.intra[idx_i] = u8::from(is_intra_block);
                             if !is_intra_block {
                                 let mv = state.mv[state.index(i, mbx, mby)];
@@ -1415,6 +1474,7 @@ pub fn decode_p_frame(
                         {
                                 let (uvmx, uvmy) = chroma_mv(tx, ty, seq.fastuvmc);
                                 cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                                luma_cmv_rec[mb_pos] = [tx as i16, ty as i16];
                                 mc_chroma(
                                     &padded.u,
                                     padded.uv_stride,
@@ -1516,6 +1576,7 @@ pub fn decode_p_frame(
                             let stride = if i < 4 { width } else { uv_width };
                             let (pat, ttblk) = crate::inter::decode_inter_block(
                                 &mut br,
+                                true,
                                 &header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1564,6 +1625,7 @@ pub fn decode_p_frame(
                     if let Some((tx, ty)) = chroma_mv_from_grid(&state, mbx, mby) {
                         let (uvmx, uvmy) = chroma_mv(tx, ty, seq.fastuvmc);
                         cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                        luma_cmv_rec[mb_pos] = [tx as i16, ty as i16];
                         mc_chroma(
                             &padded.u,
                             padded.uv_stride,
@@ -1617,7 +1679,32 @@ pub fn decode_p_frame(
         }
     }
     let _ = (&cbp_rec, &tt_rec, &mv_rec, &cmv_rec);
-    Ok(output)
+    let mut vectors = vec![[0i16; 2]; mbw * mbh];
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            let pos = mby * mbw + mbx;
+            // FFmpeg stores the 1MV luma vector, but for a 4MV macroblock the
+            // chroma motion vector overwrites the top-left entry, even when
+            // some of the four luma blocks are intra, and B direct prediction
+            // reads that entry.
+            if fourmv_rec[pos] {
+                vectors[pos] = luma_cmv_rec[pos];
+            } else if intra_rec[pos] == 0 {
+                vectors[pos] = state.mv[state.index(0, mbx, mby)];
+            }
+        }
+    }
+    Ok(PPicture {
+        planes: output,
+        motion: vectors,
+    })
+}
+
+/// A decoded P picture together with the per-macroblock motion vectors that a
+/// following B picture uses for direct prediction.
+pub struct PPicture {
+    pub planes: Planes,
+    pub motion: Vec<[i16; 2]>,
 }
 
 impl SimpleFrame {
@@ -1633,5 +1720,642 @@ impl SimpleFrame {
 
     fn tt_index(&self) -> usize {
         usize::from(self.pq > 4) + usize::from(self.pq > 12)
+    }
+}
+
+/// Bidirectional prediction used by B pictures.
+fn scale_mv(value: i32, bfrac: i32, inverse: bool, quarter_sample: bool) -> i32 {
+    let mut n = bfrac;
+    if inverse {
+        n -= 256;
+    }
+    if !quarter_sample {
+        2 * ((value * n + 255) >> 9)
+    } else {
+        (value * n + 128) >> 8
+    }
+}
+
+/// 0 = backward (next reference), 1 = forward (last reference),
+/// 2 = interpolated (SMPTE 421M 7.1.2.3).
+fn bmv_type(code: u8, bfrac: u8) -> u8 {
+    match code {
+        0 => u8::from(bfrac < 128),
+        1 => u8::from(bfrac >= 128),
+        _ => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pred_b_mv(
+    state: &mut MvGrid,
+    mv0: &mut [[i16; 2]],
+    mv1: &mut [[i16; 2]],
+    next_motion: &[[i16; 2]],
+    frame: &SimpleFrame,
+    mbx: usize,
+    mby: usize,
+    dmv: [i32; 2],
+    dmv1: [i32; 2],
+    direct: bool,
+    mvtype: u8,
+    intra: bool,
+) -> Result<()> {
+    let mbw = state.mbw;
+    let mbh = state.mbh;
+    let pos = mby * mbw + mbx;
+    if intra {
+        mv0[pos] = [0, 0];
+        mv1[pos] = [0, 0];
+        return Ok(());
+    }
+    let (mut dmv_x, mut dmv_y) = (dmv[0], dmv[1]);
+    let (mut dmv1_x, mut dmv1_y) = (dmv1[0], dmv1[1]);
+    if !frame.quarter_sample {
+        dmv_x *= 2;
+        dmv_y *= 2;
+        dmv1_x *= 2;
+        dmv1_y *= 2;
+    }
+    // Every B macroblock seeds both directions with the direct prediction
+    // derived from the next picture's motion vector. A direction the block
+    // does not code keeps that seeded value, and the value is visible to the
+    // neighbours' predictor (SMPTE 421M 8.4.5.4).
+    let bfrac = i32::from(frame.bfraction);
+    let (qx, qy) = ((mbx as i32) << 6, (mby as i32) << 6);
+    let (max_x, max_y) = (((mbw as i32) << 6) - 4, ((mbh as i32) << 6) - 4);
+    let seed = |inverse: bool| {
+        let x = scale_mv(
+            next_motion[pos][0] as i32,
+            bfrac,
+            inverse,
+            frame.quarter_sample,
+        );
+        let y = scale_mv(
+            next_motion[pos][1] as i32,
+            bfrac,
+            inverse,
+            frame.quarter_sample,
+        );
+        [
+            x.clamp(-60 - qx, max_x - qx) as i16,
+            y.clamp(-60 - qy, max_y - qy) as i16,
+        ]
+    };
+    let seed0 = seed(false);
+    let seed1 = seed(true);
+    mv0[pos] = seed0;
+    mv1[pos] = seed1;
+    if direct {
+        let idx = state.index(0, mbx, mby);
+        state.mv[idx] = seed0;
+        return Ok(());
+    }
+    let stride = state.stride();
+    let index = mby * 2 * stride + mbx * 2;
+    for direction in 0..2usize {
+        // direction 0 is the forward (last) prediction, 1 the backward one.
+        if (direction == 0 && mvtype == 0) || (direction == 1 && mvtype == 1) {
+            continue;
+        }
+        let motion = if direction == 0 { &*mv0 } else { &*mv1 };
+        let a = if mby > 0 {
+            motion[(mby - 1) * mbw + mbx]
+        } else {
+            [0, 0]
+        };
+        let b = if mby > 0 {
+            if mbx + 1 < mbw {
+                motion[(mby - 1) * mbw + mbx + 1]
+            } else {
+                motion[(mby - 1) * mbw + mbx - 1]
+            }
+        } else {
+            [0, 0]
+        };
+        let c = if mbx > 0 { motion[mby * mbw + mbx - 1] } else { [0, 0] };
+        let (mut px, mut py) = if mby > 0 {
+            if mbw == 1 {
+                (a[0] as i32, a[1] as i32)
+            } else {
+                (
+                    mid_pred(a[0] as i32, b[0] as i32, c[0] as i32),
+                    mid_pred(a[1] as i32, b[1] as i32, c[1] as i32),
+                )
+            }
+        } else if mbx > 0 {
+            (c[0] as i32, c[1] as i32)
+        } else {
+            (0, 0)
+        };
+        let (qx, qy) = ((mbx as i32) << 5, (mby as i32) << 5);
+        let (max_x, max_y) = (((mbw as i32) << 5) - 4, ((mbh as i32) << 5) - 4);
+        if qx + px < -28 {
+            px = -28 - qx;
+        }
+        if qy + py < -28 {
+            py = -28 - qy;
+        }
+        if qx + px > max_x {
+            px = max_x - qx;
+        }
+        if qy + py > max_y {
+            py = max_y - qy;
+        }
+        let range_x = frame.range_x;
+        let range_y = frame.range_y;
+        let (dx, dy) = if direction == 0 {
+            (dmv_x, dmv_y)
+        } else {
+            (dmv1_x, dmv1_y)
+        };
+        let mx = ((px + dx + range_x) & ((range_x << 1) - 1)) - range_x;
+        let my = ((py + dy + range_y) & ((range_y << 1) - 1)) - range_y;
+        if direction == 0 {
+            mv0[pos] = [mx as i16, my as i16];
+        } else {
+            mv1[pos] = [mx as i16, my as i16];
+        }
+        state.mv[index] = [mx as i16, my as i16];
+    }
+    Ok(())
+}
+
+/// Put one luma half-block and both chroma blocks with a single macroblock
+/// motion vector.
+#[allow(clippy::too_many_arguments)]
+fn mc_1mv(
+    padded: &Padded,
+    output: &mut Planes,
+    mbx: usize,
+    mby: usize,
+    mv: [i16; 2],
+    seq: &SimpleSequence,
+    frame: &SimpleFrame,
+    uv_width: usize,
+    uv_height: usize,
+    average: bool,
+) {
+    let (uvmx, uvmy) = chroma_mv(mv[0] as i32, mv[1] as i32, seq.fastuvmc);
+    for n in 0..4usize {
+        let x = mbx * 16 + (n & 1) * 8;
+        let y = mby * 16 + (n >> 1) * 8;
+        if average {
+            let mut temp = [0u8; 64];
+            mc_luma_at(
+                padded,
+                &mut temp,
+                8,
+                0,
+                0,
+                mbx * 16 + (n & 1) * 8,
+                mby * 16 + (n >> 1) * 8,
+                mv[0] as i32,
+                mv[1] as i32,
+                frame.mspel,
+                frame.rnd,
+                8,
+                8,
+            );
+            for row in 0..8 {
+                for col in 0..8 {
+                    let at = (y + row) * output.width + x + col;
+                    let value = temp[row * 8 + col];
+                    if x + col < output.width && y + row < output.height {
+                        output.y[at] =
+                            ((output.y[at] as u16 + value as u16 + 1u16) >> 1) as u8;
+                    }
+                }
+            }
+        } else {
+            mc_luma(
+                padded,
+                &mut output.y[y * output.width + x..],
+                output.width,
+                x,
+                y,
+                mv[0] as i32,
+                mv[1] as i32,
+                frame.mspel,
+                frame.rnd,
+                8,
+                8,
+            );
+        }
+    }
+    for plane in 0..2usize {
+        let (src, dst) = if plane == 0 {
+            (&padded.u, &mut output.u)
+        } else {
+            (&padded.v, &mut output.v)
+        };
+        if average {
+            let mut temp = [0u8; 64];
+            mc_chroma_at(
+                src,
+                padded.uv_stride,
+                uv_width,
+                uv_height,
+                &mut temp,
+                8,
+                0,
+                0,
+                mbx * 8,
+                mby * 8,
+                uvmx,
+                uvmy,
+                frame.rnd,
+            );
+            for row in 0..8 {
+                for col in 0..8 {
+                    let at = (mby * 8 + row) * uv_width + mbx * 8 + col;
+                    let value = temp[row * 8 + col];
+                    dst[at] = ((dst[at] as u16 + value as u16 + 1u16) >> 1) as u8;
+                }
+            }
+        } else {
+            mc_chroma(
+                src,
+                padded.uv_stride,
+                uv_width,
+                uv_height,
+                dst,
+                uv_width,
+                mbx * 8,
+                mby * 8,
+                uvmx,
+                uvmy,
+                frame.rnd,
+            );
+        }
+    }
+}
+
+/// Decode one Simple/Main B picture.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_b_frame(
+    payload: &[u8],
+    seq: &SimpleSequence,
+    frame: &SimpleFrame,
+    previous: &PPicture,
+    next: &PPicture,
+    width: usize,
+    height: usize,
+) -> Result<Planes> {
+    let (mbw, mbh) = picture_geometry(seq, width, height);
+    let uv_width = width / 2;
+    let uv_height = height / 2;
+    let last = Padded::new(&previous.planes);
+    let upcoming = Padded::new(&next.planes);
+    let entry = synthetic_entry(width, height);
+    let header = synthetic_header(frame);
+    let mut intra_state = crate::intra::State::new(&header, &entry, width, height);
+    intra_state.esc3_level_length = 0;
+    intra_state.esc3_run_length = 0;
+    let y_codingset = crate::intra::ac_codingset(false, frame.c_ac_table_index, frame.pqindex);
+    let c_codingset = crate::intra::ac_codingset(true, frame.c_ac_table_index, frame.pqindex);
+    let mut state = MvGrid::new(mbw, mbh);
+    let mut output = Planes {
+        width,
+        height,
+        y: vec![0u8; width * height],
+        u: vec![0u8; uv_width * uv_height],
+        v: vec![0u8; uv_width * uv_height],
+    };
+    let mut br = BitReader::new_at(payload, frame.bits)?;
+    let mut mv0 = vec![[0i16; 2]; mbw * mbh];
+    let mut mv1 = vec![[0i16; 2]; mbw * mbh];
+    let mut cbp_rec = vec![0u32; mbw * mbh];
+    let mut intra_rec = vec![0u8; mbw * mbh];
+    let mut tt_rec = vec![0u32; mbw * mbh];
+    let mut mv_rec = vec![[[0i16; 2]; 4]; mbw * mbh];
+    let mut cmv_rec = vec![[0i16; 2]; mbw * mbh];
+
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            let mb_pos = mby * mbw + mbx;
+            let direct = match frame.direct.as_ref() {
+                Some(plane) if frame.direct_raw => {
+                    let _ = plane;
+                    br.read_bool()?
+                }
+                Some(plane) => plane.get(mbx, mby, mbw),
+                None => false,
+            };
+            let skipped = match frame.skip.as_ref() {
+                Some(plane) if frame.skip_raw => {
+                    let _ = plane;
+                    br.read_bool()?
+                }
+                Some(plane) => plane.get(mbx, mby, mbw),
+                None => false,
+            };
+            let mut dmv = [0i32; 2];
+            let mut dmv1 = [0i32; 2];
+            let mut has_coeffs = false;
+            let mut intra = false;
+            let mut mvtype = 0u8; // backward
+            if !direct {
+                if !skipped {
+                    let (dx, dy, coeffs, is_intra) = decode_mvdata(&mut br, frame)?;
+                    dmv = [dx, dy];
+                    dmv1 = [dx, dy];
+                    has_coeffs = coeffs;
+                    intra = is_intra;
+                }
+                if skipped || !intra {
+                    let code = decode012(&mut br)?;
+                    mvtype = bmv_type(code, frame.bfraction);
+                    if mvtype == 2 {
+                        dmv = [0, 0];
+                    }
+                }
+            }
+            if skipped {
+                pred_b_mv(
+                    &mut state,
+                    &mut mv0,
+                    &mut mv1,
+                    &next.motion,
+                    frame,
+                    mbx,
+                    mby,
+                    dmv,
+                    dmv1,
+                    direct,
+                    mvtype,
+                    intra,
+                )?;
+                b_motion(
+                    &mut output, &last, &upcoming, mbx, mby, &mv0, &mv1, seq, frame, uv_width,
+                    uv_height, direct, mvtype, mb_pos,
+                );
+                let idx = state.index(0, mbx, mby);
+                state.intra[idx] = 0;
+                continue;
+            }
+            let cbp;
+            let mut ac_pred = false;
+            let mquant = frame.pq;
+            let mut ttmb = frame.ttfrm as i32;
+            if direct {
+                cbp = decode_cbp(&mut br, frame)?;
+                if !frame.ttmbf {
+                    ttmb = vlc::decode(&mut br, &interdata::vc1_ttmb[frame.tt_index()])? as i32;
+                }
+                dmv = [0, 0];
+                pred_b_mv(
+                    &mut state,
+                    &mut mv0,
+                    &mut mv1,
+                    &next.motion,
+                    frame,
+                    mbx,
+                    mby,
+                    dmv,
+                    dmv1,
+                    true,
+                    mvtype,
+                    false,
+                )?;
+                b_motion(
+                    &mut output, &last, &upcoming, mbx, mby, &mv0, &mv1, seq, frame, uv_width,
+                    uv_height, true, mvtype, mb_pos,
+                );
+            } else if !has_coeffs && !intra {
+                pred_b_mv(
+                    &mut state,
+                    &mut mv0,
+                    &mut mv1,
+                    &next.motion,
+                    frame,
+                    mbx,
+                    mby,
+                    dmv,
+                    dmv1,
+                    false,
+                    mvtype,
+                    false,
+                )?;
+                b_motion(
+                    &mut output, &last, &upcoming, mbx, mby, &mv0, &mv1, seq, frame, uv_width,
+                    uv_height, false, mvtype, mb_pos,
+                );
+                continue;
+            } else if intra && !has_coeffs {
+                intra_state.set_qscale(mbx, mby, mquant as i16);
+                intra_state.set_y_dc_scale(mquant);
+                ac_pred = br.read_bool()?;
+                cbp = 0;
+                pred_b_mv(
+                    &mut state,
+                    &mut mv0,
+                    &mut mv1,
+                    &next.motion,
+                    frame,
+                    mbx,
+                    mby,
+                    dmv,
+                    dmv1,
+                    false,
+                    mvtype,
+                    true,
+                )?;
+            } else {
+                if mvtype == 2 {
+                    let (dx, dy, coeffs, _) = decode_mvdata(&mut br, frame)?;
+                    dmv = [dx, dy];
+                    has_coeffs = coeffs;
+                    if !has_coeffs {
+                        pred_b_mv(
+                            &mut state,
+                            &mut mv0,
+                            &mut mv1,
+                                    &next.motion,
+                            frame,
+                            mbx,
+                            mby,
+                            dmv,
+                            dmv1,
+                            false,
+                            mvtype,
+                            false,
+                        )?;
+                        b_motion(
+                            &mut output, &last, &upcoming, mbx, mby, &mv0, &mv1, seq, frame,
+                            uv_width, uv_height, false, mvtype, mb_pos,
+                        );
+                        continue;
+                    }
+                }
+                pred_b_mv(
+                    &mut state,
+                    &mut mv0,
+                    &mut mv1,
+                    &next.motion,
+                    frame,
+                    mbx,
+                    mby,
+                    dmv,
+                    dmv1,
+                    false,
+                    mvtype,
+                    intra,
+                )?;
+                if !intra {
+                    b_motion(
+                        &mut output, &last, &upcoming, mbx, mby, &mv0, &mv1, seq, frame,
+                        uv_width, uv_height, false, mvtype, mb_pos,
+                    );
+                } else {
+                    ac_pred = br.read_bool()?;
+                }
+                cbp = decode_cbp(&mut br, frame)?;
+                if !frame.ttmbf && !intra && has_coeffs {
+                    ttmb = vlc::decode(&mut br, &interdata::vc1_ttmb[frame.tt_index()])? as i32;
+                }
+            }
+            let _ = &mut dmv;
+            intra_state.set_qscale(mbx, mby, mquant as i16);
+            intra_state.set_y_dc_scale(mquant);
+            let mut block_cbp = 0u32;
+            let mut tt = 0u32;
+            let mut intra_mask = 0u8;
+            state.chroma_intra[mby * mbw + mbx] = u8::from(intra);
+            if intra {
+                intra_mask = 0x3F;
+                // The block availability of the DC/AC predictor is based on
+                // the neighbour's intra flag, including the blocks of this
+                // macroblock decoded earlier in the same loop.
+                for n in 0..4 {
+                    let idx = state.index(n, mbx, mby);
+                    state.intra[idx] = 1;
+                }
+                intra_state.set_ac_pred(ac_pred);
+                for (i, _) in [0usize; 6].iter().enumerate() {
+                    let coded = (cbp >> (5 - i)) & 1 != 0;
+                    let plane = match i {
+                        0..=3 => crate::intra::Plane::Luma,
+                        4 => crate::intra::Plane::U,
+                        _ => crate::intra::Plane::V,
+                    };
+                    let n = if i < 4 { i } else { 4 };
+                    let (a, c) = block_avail(&state, mbx, mby, i);
+                    intra_state.set_avail(a, c);
+                    let codingset = if i < 4 { y_codingset } else { c_codingset };
+                    intra_state.decode_block(
+                        &mut br, plane, mbx, mby, n, coded, mquant, codingset,
+                    )?;
+                    intra_state.clear_avail();
+                }
+                for n in 0..4usize {
+                    let block = intra_state.block(crate::intra::Plane::Luma, mbx, mby, n);
+                    crate::intra::put_block(
+                        &block,
+                        &mut output.y,
+                        width,
+                        mbx * 16 + (n & 1) * 8,
+                        mby * 16 + (n >> 1) * 8,
+                    );
+                }
+                let block = intra_state.block(crate::intra::Plane::U, mbx, mby, 4);
+                crate::intra::put_block(&block, &mut output.u, uv_width, mbx * 8, mby * 8);
+                let block = intra_state.block(crate::intra::Plane::V, mbx, mby, 4);
+                crate::intra::put_block(&block, &mut output.v, uv_width, mbx * 8, mby * 8);
+            } else {
+                let mut first_block = true;
+                for i in 0..6usize {
+                    if (cbp >> (5 - i)) & 1 == 0 {
+                        continue;
+                    }
+                    let dst = match i {
+                        0..=3 => {
+                            let x = mbx * 16 + (i & 1) * 8;
+                            let y = mby * 16 + (i >> 1) * 8;
+                            &mut output.y[y * width + x..]
+                        }
+                        4 => &mut output.u[(mby * 8) * uv_width + mbx * 8..],
+                        _ => &mut output.v[(mby * 8) * uv_width + mbx * 8..],
+                    };
+                    let stride = if i < 4 { width } else { uv_width };
+                    let (pat, ttblk) = crate::inter::decode_inter_block(
+                        &mut br,
+                        true,
+                        &header,
+                        &mut intra_state.esc3_level_length,
+                        &mut intra_state.esc3_run_length,
+                        mquant,
+                        c_codingset,
+                        ttmb,
+                        first_block,
+                        dst,
+                        stride,
+                        frame.tt_index(),
+                    )?;
+                    if !frame.ttmbf && ttmb < 8 {
+                        ttmb = -1;
+                    }
+                    first_block = false;
+                    block_cbp |= pat << (i * 4);
+                    tt |= u32::from(ttblk) << (i * 4);
+                }
+            }
+            let motion = if intra {
+                [0, 0]
+            } else {
+                [mv0[mb_pos][0], mv0[mb_pos][1]]
+            };
+            mv_rec[mb_pos].fill(motion);
+            cmv_rec[mb_pos] = [0, 0];
+            cbp_rec[mb_pos] = block_cbp;
+            intra_rec[mb_pos] = intra_mask;
+            tt_rec[mb_pos] = tt;
+        }
+    }
+    let _ = (&cbp_rec, &tt_rec, &mv_rec, &cmv_rec);
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn b_motion(
+    output: &mut Planes,
+    last: &Padded,
+    upcoming: &Padded,
+    mbx: usize,
+    mby: usize,
+    mv0: &[[i16; 2]],
+    mv1: &[[i16; 2]],
+    seq: &SimpleSequence,
+    frame: &SimpleFrame,
+    uv_width: usize,
+    uv_height: usize,
+    direct: bool,
+    mvtype: u8,
+    mb_pos: usize,
+) {
+    if direct {
+        mc_1mv(
+            last, output, mbx, mby, mv0[mb_pos], seq, frame, uv_width, uv_height, false,
+        );
+        mc_1mv(
+            upcoming, output, mbx, mby, mv1[mb_pos], seq, frame, uv_width, uv_height, true,
+        );
+        return;
+    }
+    match mvtype {
+        1 => mc_1mv(
+            last, output, mbx, mby, mv0[mb_pos], seq, frame, uv_width, uv_height, false,
+        ),
+        0 => mc_1mv(
+            upcoming, output, mbx, mby, mv1[mb_pos], seq, frame, uv_width, uv_height, false,
+        ),
+        _ => {
+            mc_1mv(
+                last, output, mbx, mby, mv0[mb_pos], seq, frame, uv_width, uv_height, false,
+            );
+            mc_1mv(
+                upcoming, output, mbx, mby, mv1[mb_pos], seq, frame, uv_width, uv_height, true,
+            );
+        }
     }
 }

@@ -404,6 +404,7 @@ fn decode012(br: &mut BitReader) -> Result<u8> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_inter_block(
     br: &mut BitReader,
+    simple_scans: bool,
     header: &AdvancedFrameHeader,
     esc3_level_length: &mut u32,
     esc3_run_length: &mut u32,
@@ -417,6 +418,16 @@ pub(crate) fn decode_inter_block(
 ) -> Result<(u32, u8)> {
     use interdata::{
         TT_4X4, TT_4X8, TT_4X8_LEFT, TT_4X8_RIGHT, TT_8X4, TT_8X4_BOTTOM, TT_8X4_TOP, TT_8X8,
+    };
+    let zz_8x4 = if simple_scans {
+        &interdata::zz_8x4_simple
+    } else {
+        &interdata::zz_8x4
+    };
+    let zz_4x8 = if simple_scans {
+        &interdata::zz_4x8_simple
+    } else {
+        &interdata::zz_4x8
     };
     let mut block = [0i16; 64];
     let quant = mquant.unsigned_abs() as i32;
@@ -538,7 +549,7 @@ pub(crate) fn decode_inter_block(
                     if !header.pquantizer {
                         coefficient += if coefficient < 0 { -quant } else { quant };
                     }
-                    block[off + interdata::zz_8x4[i] as usize] = coefficient as i16;
+                    block[off + zz_8x4[i] as usize] = coefficient as i16;
                     i += 1;
                 }
                 if !last {
@@ -570,7 +581,7 @@ pub(crate) fn decode_inter_block(
                     if !header.pquantizer {
                         coefficient += if coefficient < 0 { -quant } else { quant };
                     }
-                    block[off + interdata::zz_4x8[i] as usize] = coefficient as i16;
+                    block[off + zz_4x8[i] as usize] = coefficient as i16;
                     i += 1;
                 }
                 if !last {
@@ -1105,6 +1116,7 @@ pub fn decode_p_frame_slices_state(
                         let (pat, tt_value) = if i < 4 {
                             decode_inter_block(
                                 &mut br,
+                                false,
                                 header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1120,6 +1132,7 @@ pub fn decode_p_frame_slices_state(
                         } else if i == 4 {
                             decode_inter_block(
                                 &mut br,
+                                false,
                                 header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1134,6 +1147,7 @@ pub fn decode_p_frame_slices_state(
                         } else {
                             decode_inter_block(
                                 &mut br,
+                                false,
                                 header,
                                 &mut intra_state.esc3_level_length,
                                 &mut intra_state.esc3_run_length,
@@ -1296,6 +1310,7 @@ pub fn decode_p_frame_slices_state(
                     let (pat, tt_value) = if i < 4 {
                         decode_inter_block(
                             &mut br,
+                            false,
                             header,
                             &mut intra_state.esc3_level_length,
                             &mut intra_state.esc3_run_length,
@@ -1311,6 +1326,7 @@ pub fn decode_p_frame_slices_state(
                     } else if i == 4 {
                         decode_inter_block(
                             &mut br,
+                            false,
                             header,
                             &mut intra_state.esc3_level_length,
                             &mut intra_state.esc3_run_length,
@@ -1325,6 +1341,7 @@ pub fn decode_p_frame_slices_state(
                     } else {
                         decode_inter_block(
                             &mut br,
+                            false,
                             header,
                             &mut intra_state.esc3_level_length,
                             &mut intra_state.esc3_run_length,
