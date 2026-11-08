@@ -1769,6 +1769,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-theora"
+version = "0.1.0"
+dependencies = [
+ "rpv-avi",
+ "rpv-core",
+ "rpv-mkv",
+ "rpv-ogg",
+]
+
+[[package]]
 name = "rpv-truehd"
 version = "0.1.0"
 dependencies = [
