@@ -1,0 +1,821 @@
+//! Software MPEG-1 and MPEG-2 video decoder.
+//!
+//! The decoder parses the elementary stream itself: sequence, GOP, picture and slice
+//! headers, macroblocks with I/P/B prediction (frame and field pictures), and the exact
+//! integer IDCT selected by FFmpeg for MPEG-2. Output frames are 8-bit 4:2:0 or 4:2:2
+//! planes in presentation order.
+
+#![forbid(unsafe_code)]
+
+mod bits;
+mod decode;
+mod idct;
+mod tables;
+mod vlc;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use bits::{Bits, find_start_code};
+use rpv_core::{Codec, ColorInfo, Packet, PixelFormat, Plane, Result, VideoDecoder, VideoFrame};
+
+pub(crate) const MAX_FRAME_BYTES: usize = 64 << 20;
+
+#[derive(Clone)]
+pub(crate) struct Seq {
+    pub width: usize,
+    pub height: usize,
+    pub mb_width: usize,
+    /// Frame macroblock rows: twice the number of rows of one field in an
+    /// interlaced sequence, as in the reference decoder.
+    pub mb_height: usize,
+    pub chroma_format: u8,
+    pub progressive_sequence: bool,
+    pub mpeg2: bool,
+    pub intra: [[u8; 64]; 2],
+    pub inter: [[u8; 64]; 2],
+}
+
+impl Seq {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            mb_width: 0,
+            mb_height: 0,
+            chroma_format: 1,
+            progressive_sequence: true,
+            mpeg2: false,
+            intra: [tables::DEFAULT_INTRA_MATRIX; 2],
+            inter: [tables::DEFAULT_INTER_MATRIX; 2],
+        }
+    }
+
+    fn dimensions(&mut self) {
+        self.mb_width = self.width.div_ceil(16);
+        self.mb_height = if self.mpeg2 && !self.progressive_sequence {
+            self.height.div_ceil(32) * 2
+        } else {
+            self.height.div_ceil(16)
+        };
+    }
+
+    fn chroma_width(&self) -> usize {
+        self.mb_width * 8
+    }
+
+    fn chroma_height(&self) -> usize {
+        let full = self.mb_height * 16;
+        if self.chroma_format == 1 {
+            full / 2
+        } else {
+            full
+        }
+    }
+}
+
+pub(crate) struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub cwidth: usize,
+    pub cheight: usize,
+    pub chroma_format: u8,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+    pub tr: u16,
+    pub top: bool,
+    pub bottom: bool,
+    pub pts: Option<i64>,
+    pub dummy: bool,
+}
+
+impl Frame {
+    pub fn new(seq: &Seq) -> Option<Self> {
+        let width = seq.mb_width * 16;
+        let height = seq.mb_height * 16;
+        let cwidth = seq.chroma_width();
+        let cheight = seq.chroma_height();
+        let bytes = width * height + 2 * cwidth * cheight;
+        if width == 0 || height == 0 || bytes > MAX_FRAME_BYTES {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            cwidth,
+            cheight,
+            chroma_format: seq.chroma_format,
+            y: vec![0; width * height],
+            u: vec![0; cwidth * cheight],
+            v: vec![0; cwidth * cheight],
+            tr: 0,
+            top: false,
+            bottom: false,
+            pts: None,
+            dummy: false,
+        })
+    }
+
+    pub fn stride(&self, plane: usize) -> usize {
+        if plane == 0 { self.width } else { self.cwidth }
+    }
+
+    pub fn plane(&self, plane: usize) -> &[u8] {
+        match plane {
+            0 => &self.y,
+            1 => &self.u,
+            _ => &self.v,
+        }
+    }
+
+    pub fn plane_mut(&mut self, plane: usize) -> &mut [u8] {
+        match plane {
+            0 => &mut self.y,
+            1 => &mut self.u,
+            _ => &mut self.v,
+        }
+    }
+
+    fn dummy(seq: &Seq) -> Self {
+        let mut frame = Self::new(seq).expect("dummy frame dimensions");
+        frame.y.fill(0x80);
+        frame.u.fill(0x80);
+        frame.v.fill(0x80);
+        frame.top = true;
+        frame.bottom = true;
+        frame.dummy = true;
+        frame
+    }
+
+    fn clone_frame(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            cwidth: self.cwidth,
+            cheight: self.cheight,
+            chroma_format: self.chroma_format,
+            y: self.y.clone(),
+            u: self.u.clone(),
+            v: self.v.clone(),
+            tr: self.tr,
+            top: self.top,
+            bottom: self.bottom,
+            pts: self.pts,
+            dummy: self.dummy,
+        }
+    }
+}
+
+pub(crate) struct Refs<'a> {
+    pub last: Option<&'a Frame>,
+    pub next: Option<&'a Frame>,
+    /// First field of the frame currently being completed, when decoding its second field.
+    pub current: Option<&'a Frame>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Picture {
+    pub tr: u16,
+    pub ptype: u8,
+    pub structure: u8,
+    pub top_field_first: bool,
+    pub frame_pred_frame_dct: bool,
+    pub concealment_motion_vectors: bool,
+    pub q_scale_type: bool,
+    pub intra_vlc_format: bool,
+    pub alternate_scan: bool,
+    pub repeat_first_field: bool,
+    pub progressive_frame: bool,
+    pub intra_dc_precision: u8,
+    pub f_code: [[u8; 2]; 2],
+    pub full_pel: [bool; 2],
+}
+
+impl Picture {
+    fn new() -> Self {
+        Self {
+            tr: 0,
+            ptype: 0,
+            structure: 3,
+            top_field_first: false,
+            frame_pred_frame_dct: true,
+            concealment_motion_vectors: false,
+            q_scale_type: false,
+            intra_vlc_format: false,
+            alternate_scan: false,
+            repeat_first_field: false,
+            progressive_frame: true,
+            intra_dc_precision: 0,
+            f_code: [[1, 1], [1, 1]],
+            full_pel: [false, false],
+        }
+    }
+}
+
+enum Flow {
+    Done,
+    NeedMore,
+}
+
+struct Decoded {
+    frame: Frame,
+    is_b: bool,
+    second_field: bool,
+    next: usize,
+}
+
+pub struct Decoder {
+    buf: Vec<u8>,
+    pos: usize,
+    seq: Seq,
+    /// Presentation timestamp of the packet that introduced each buffered byte offset.
+    markers: VecDeque<(usize, Option<i64>)>,
+    last_ref: Option<Arc<Frame>>,
+    next_ref: Option<Arc<Frame>>,
+    pending_field: Option<Arc<Frame>>,
+    output: VecDeque<VideoFrame>,
+    eof: bool,
+    flushed: bool,
+    synthetic_pts: i64,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            seq: Seq::new(),
+            markers: VecDeque::new(),
+            last_ref: None,
+            next_ref: None,
+            pending_field: None,
+            output: VecDeque::new(),
+            eof: false,
+            flushed: false,
+            synthetic_pts: 0,
+        }
+    }
+
+    fn pts_at(&self, offset: usize) -> Option<i64> {
+        let mut pts = None;
+        for &(at, value) in &self.markers {
+            if at > offset {
+                break;
+            }
+            pts = value;
+        }
+        pts
+    }
+
+    fn append(&mut self, data: &[u8], pts: Option<i64>) {
+        let at = self.buf.len();
+        self.markers.push_back((at, pts));
+        self.buf.extend_from_slice(data);
+    }
+
+    fn compact(&mut self) {
+        if self.pos < (1 << 20) {
+            return;
+        }
+        self.buf.drain(..self.pos);
+        let cut = self.pos;
+        self.pos = 0;
+        while let Some(&(at, _)) = self.markers.front() {
+            if at < cut {
+                self.markers.pop_front();
+            } else {
+                break;
+            }
+        }
+        for entry in &mut self.markers {
+            entry.0 -= cut;
+        }
+    }
+
+    fn pump(&mut self) -> Flow {
+        loop {
+            let Some((at, code)) = find_start_code(&self.buf, self.pos) else {
+                self.pos = self.buf.len().saturating_sub(3);
+                return Flow::NeedMore;
+            };
+            self.pos = at;
+            match code {
+                0x00 => match self.decode_picture(at) {
+                    Ok(decoded) => {
+                        self.pos = decoded.next;
+                        self.commit(decoded);
+                    }
+                    Err(Flow::NeedMore) => return Flow::NeedMore,
+                    Err(Flow::Done) => {
+                        // Damaged picture: skip its start code and keep scanning.
+                        self.pos = at + 4;
+                    }
+                },
+                0xb3 => match self.parse_sequence(at) {
+                    Some(next) => self.pos = next,
+                    None => {
+                        return Flow::NeedMore;
+                    }
+                },
+                0xb5 => match self.parse_extension_at(at) {
+                    Some(next) => self.pos = next,
+                    None => return Flow::NeedMore,
+                },
+                0xb8 => {
+                    if at + 8 <= self.buf.len() {
+                        self.pos = at + 8;
+                    } else {
+                        return Flow::NeedMore;
+                    }
+                }
+                0xb7 => {
+                    self.pos = at + 4;
+                    return Flow::Done;
+                }
+                _ => self.pos = at + 4,
+            }
+            self.compact();
+        }
+    }
+
+    fn commit(&mut self, decoded: Decoded) {
+        let Decoded {
+            frame,
+            is_b,
+            second_field,
+            ..
+        } = decoded;
+        let frame = Arc::new(frame);
+        if second_field {
+            self.pending_field = None;
+            if !is_b {
+                self.next_ref = Some(frame.clone());
+                if let Some(last) = self.last_ref.clone() {
+                    self.push_output(last);
+                }
+            } else {
+                self.push_output(frame);
+            }
+            return;
+        }
+        let structure = if frame.top && frame.bottom {
+            3
+        } else if frame.top {
+            1
+        } else {
+            2
+        };
+        if structure == 3 {
+            if !is_b {
+                self.last_ref = self.next_ref.take();
+                self.next_ref = Some(frame.clone());
+                if let Some(last) = self.last_ref.clone() {
+                    self.push_output(last);
+                }
+            } else {
+                self.push_output(frame);
+            }
+        } else {
+            if !is_b {
+                self.last_ref = self.next_ref.take();
+                self.next_ref = Some(frame.clone());
+            }
+            self.pending_field = Some(frame);
+        }
+    }
+
+    fn push_output(&mut self, frame: Arc<Frame>) {
+        if frame.dummy {
+            return;
+        }
+        let seq = &self.seq;
+        let width = seq.width.min(frame.width);
+        let height = seq.height.min(frame.height);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let chroma_format = frame.chroma_format;
+        let (cw, ch) = if chroma_format == 1 {
+            (width.div_ceil(2), height.div_ceil(2))
+        } else {
+            (width.div_ceil(2), height)
+        };
+        let mut planes = Vec::with_capacity(3);
+        for (plane, pw, ph) in [(0usize, width, height), (1, cw, ch), (2, cw, ch)] {
+            let source = frame.plane(plane);
+            let stride = frame.stride(plane);
+            let mut data = Vec::with_capacity(pw * ph);
+            for row in 0..ph {
+                let at = row * stride;
+                data.extend_from_slice(&source[at..at + pw]);
+            }
+            planes.push(Plane { stride: pw, data });
+        }
+        let pts = frame.pts.unwrap_or_else(|| {
+            let value = self.synthetic_pts;
+            self.synthetic_pts += 1;
+            value
+        });
+        self.output.push_back(VideoFrame {
+            pts,
+            width: width as u32,
+            height: height as u32,
+            format: if chroma_format == 1 {
+                PixelFormat::Yuv420p
+            } else {
+                PixelFormat::Yuv422p
+            },
+            color: ColorInfo {
+                matrix: if height > 576 { 1 } else { 5 },
+                primaries: 5,
+                transfer: 5,
+                full_range: false,
+            },
+            planes,
+        });
+    }
+
+    fn parse_sequence(&mut self, at: usize) -> Option<usize> {
+        let mut bits = Bits::at(&self.buf, at + 4);
+        let width = bits.read(12)? as usize;
+        let height = bits.read(12)? as usize;
+        let _aspect = bits.read(4)?;
+        let _frame_rate = bits.read(4)?;
+        let _bit_rate = bits.read(18)?;
+        if bits.read_bit()? != 1 {
+            return None;
+        }
+        let _vbv = bits.read(10)?;
+        let _constrained = bits.read_bit()?;
+        let mut seq = Seq::new();
+        seq.width = width;
+        seq.height = height;
+        seq.mpeg2 = false;
+        if bits.read_bit()? != 0 {
+            load_matrix(&mut bits, &mut seq.intra, true)?;
+            seq.intra[1] = seq.intra[0];
+        }
+        if bits.read_bit()? != 0 {
+            load_matrix(&mut bits, &mut seq.inter, false)?;
+            seq.inter[1] = seq.inter[0];
+        }
+        seq.dimensions();
+        let align = (bits.bit_pos()).div_ceil(8);
+        let next = find_start_code(&self.buf, align)?;
+        if self.seq.width != seq.width
+            || self.seq.height != seq.height
+            || self.seq.chroma_format != seq.chroma_format
+        {
+            self.last_ref = None;
+            self.next_ref = None;
+            self.pending_field = None;
+        }
+        self.seq = seq;
+        Some(next.0)
+    }
+
+    fn parse_extension_at(&mut self, at: usize) -> Option<usize> {
+        if at + 5 > self.buf.len() {
+            return None;
+        }
+        let mut bits = Bits::at(&self.buf, at + 4);
+        let id = bits.read(4)?;
+        match id {
+            1 => {
+                let _profile_and_level = bits.read(8)?;
+                let progressive = bits.read_bit()? != 0;
+                let chroma = bits.read(2)?;
+                let h_ext = bits.read(2)? as usize;
+                let v_ext = bits.read(2)? as usize;
+                let _rate_ext = bits.read(12)?;
+                if bits.read_bit()? != 1 {
+                    return None;
+                }
+                let _vbv = bits.read(8)?;
+                let _low_delay = bits.read_bit()?;
+                let _freq_num = bits.read(2)?;
+                let _freq_den = bits.read(5)?;
+                self.seq.mpeg2 = true;
+                self.seq.progressive_sequence = progressive;
+                self.seq.chroma_format = if chroma == 0 { 1 } else { chroma as u8 };
+                self.seq.width |= h_ext << 12;
+                self.seq.height |= v_ext << 12;
+                self.seq.dimensions();
+            }
+            2 => {
+                bits.skip(3)?;
+                if bits.read_bit()? != 0 {
+                    bits.skip(24)?;
+                }
+                bits.skip(14)?;
+                bits.skip(1)?;
+                bits.skip(14)?;
+            }
+            3 => {
+                if bits.read_bit()? != 0 {
+                    load_matrix(&mut bits, &mut self.seq.intra, true)?;
+                }
+                if bits.read_bit()? != 0 {
+                    load_matrix(&mut bits, &mut self.seq.inter, false)?;
+                }
+                if bits.read_bit()? != 0 {
+                    let mut matrix = [[0u8; 64]; 2];
+                    load_matrix(&mut bits, &mut matrix, true)?;
+                    self.seq.intra[1] = matrix[0];
+                }
+                if bits.read_bit()? != 0 {
+                    let mut matrix = [[0u8; 64]; 2];
+                    load_matrix(&mut bits, &mut matrix, false)?;
+                    self.seq.inter[1] = matrix[0];
+                }
+            }
+            _ => {}
+        }
+        let align = (bits.bit_pos()).div_ceil(8);
+        Some(find_start_code(&self.buf, align)?.0)
+    }
+
+    fn decode_picture(&mut self, at: usize) -> std::result::Result<Decoded, Flow> {
+        let mut bits = Bits::at(&self.buf, at + 4);
+        let tr = bits.read(10).ok_or(Flow::Done)? as u16;
+        let ptype = bits.read(3).ok_or(Flow::Done)? as u8;
+        if ptype == 0 || ptype > 3 {
+            return Err(Flow::Done);
+        }
+        let _vbv = bits.read(16).ok_or(Flow::Done)?;
+        let mut pic = Picture::new();
+        pic.tr = tr;
+        pic.ptype = ptype;
+        if ptype == 2 || ptype == 3 {
+            pic.full_pel[0] = bits.read_bit().ok_or(Flow::Done)? != 0;
+            let mut code = bits.read(3).ok_or(Flow::Done)? as u8;
+            if code == 0 {
+                code = 1;
+            }
+            pic.f_code[0] = [code, code];
+        }
+        if ptype == 3 {
+            pic.full_pel[1] = bits.read_bit().ok_or(Flow::Done)? != 0;
+            let mut code = bits.read(3).ok_or(Flow::Done)? as u8;
+            if code == 0 {
+                code = 1;
+            }
+            pic.f_code[1] = [code, code];
+        }
+        loop {
+            let extra = bits.read_bit().ok_or(Flow::Done)?;
+            if extra == 0 {
+                break;
+            }
+            bits.skip(8).ok_or(Flow::Done)?;
+        }
+        bits.align();
+        let mut cursor = find_start_code(&self.buf, bits.byte_pos()).ok_or(Flow::NeedMore)?;
+
+        let is_b = ptype == 3;
+        let mut seen_coding = false;
+        if cursor.1 == 0xb5 {
+            let mut ext = Bits::at(&self.buf, cursor.0 + 4);
+            let id = ext.read(4).ok_or(Flow::NeedMore)?;
+            if id == 8 {
+                pic.f_code[0][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                pic.f_code[0][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                pic.f_code[1][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                pic.f_code[1][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                for d in 0..2 {
+                    for c in 0..2 {
+                        if pic.f_code[d][c] == 0 {
+                            pic.f_code[d][c] = 1;
+                        }
+                    }
+                }
+                pic.intra_dc_precision = ext.read(2).ok_or(Flow::NeedMore)? as u8;
+                pic.structure = ext.read(2).ok_or(Flow::NeedMore)? as u8;
+                pic.top_field_first = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.frame_pred_frame_dct = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.concealment_motion_vectors = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.q_scale_type = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.intra_vlc_format = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.alternate_scan = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                pic.repeat_first_field = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                let _chroma_420_type = ext.read_bit().ok_or(Flow::NeedMore)?;
+                pic.progressive_frame = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                seen_coding = true;
+            }
+            let align = (ext.bit_pos()).div_ceil(8);
+            cursor = find_start_code(&self.buf, align).ok_or(Flow::NeedMore)?;
+        }
+        if self.seq.progressive_sequence && pic.structure != 3 {
+            pic.structure = 3;
+        }
+        if self.pending_field.is_some()
+            && pic.structure == 3
+            && let Some(pending) = self.pending_field.take()
+        {
+            self.push_output(pending);
+        }
+        let second_field = self.pending_field.is_some() && pic.structure != 3;
+        let mut frame = if second_field {
+            self.pending_field.as_ref().unwrap().clone_frame()
+        } else {
+            Frame::new(&self.seq).ok_or(Flow::Done)?
+        };
+        frame.tr = tr;
+        frame.pts = self.pts_at(at);
+        if second_field {
+            frame.pts = self.pending_field.as_ref().and_then(|f| f.pts);
+        }
+
+        loop {
+            let (code_at, code) = cursor;
+            match code {
+                0xb5 => {
+                    let mut ext = Bits::at(&self.buf, code_at + 4);
+                    let id = ext.read(4).ok_or(Flow::NeedMore)?;
+                    if id == 8 {
+                        pic.f_code[0][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                        pic.f_code[0][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                        pic.f_code[1][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                        pic.f_code[1][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
+                        for d in 0..2 {
+                            for c in 0..2 {
+                                if pic.f_code[d][c] == 0 {
+                                    pic.f_code[d][c] = 1;
+                                }
+                            }
+                        }
+                        pic.intra_dc_precision = ext.read(2).ok_or(Flow::NeedMore)? as u8;
+                        pic.structure = ext.read(2).ok_or(Flow::NeedMore)? as u8;
+                        pic.top_field_first = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.frame_pred_frame_dct = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.concealment_motion_vectors = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.q_scale_type = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.intra_vlc_format = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.alternate_scan = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        pic.repeat_first_field = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        let _chroma_420_type = ext.read_bit().ok_or(Flow::NeedMore)?;
+                        pic.progressive_frame = ext.read_bit().ok_or(Flow::NeedMore)? != 0;
+                        seen_coding = true;
+                    }
+                    let align = (ext.bit_pos()).div_ceil(8);
+                    cursor = find_start_code(&self.buf, align).ok_or(Flow::NeedMore)?;
+                }
+                code if (1..=0xaf).contains(&code) => {
+                    if !seen_coding {
+                        pic.structure = 3;
+                        pic.frame_pred_frame_dct = true;
+                    }
+                    if self.seq.progressive_sequence && pic.structure != 3 {
+                        pic.structure = 3;
+                    }
+                    if pic.ptype != 1 {
+                        if second_field && self.last_ref.is_none() {
+                            self.last_ref = Some(Arc::new(Frame::dummy(&self.seq)));
+                        } else if !second_field && !is_b && self.next_ref.is_none() {
+                            self.next_ref = Some(Arc::new(Frame::dummy(&self.seq)));
+                        }
+                    }
+                    let refs = if !is_b && !second_field {
+                        Refs {
+                            last: self.next_ref.as_deref(),
+                            next: None,
+                            current: self.pending_field.as_deref(),
+                        }
+                    } else {
+                        Refs {
+                            last: self.last_ref.as_deref(),
+                            next: self.next_ref.as_deref(),
+                            current: self.pending_field.as_deref(),
+                        }
+                    };
+                    let end = decode::decode_slice(
+                        &self.buf, code_at, code, &mut frame, &pic, &self.seq, &refs, self.eof,
+                    )
+                    .ok_or(Flow::NeedMore)?;
+                    match find_start_code(&self.buf, end) {
+                        Some(next) => cursor = next,
+                        None => {
+                            if self.eof {
+                                return Ok(self.finish_picture(
+                                    frame,
+                                    pic,
+                                    is_b,
+                                    second_field,
+                                    end,
+                                ));
+                            }
+                            return Err(Flow::NeedMore);
+                        }
+                    }
+                }
+                _ => {
+                    return Ok(self.finish_picture(frame, pic, is_b, second_field, code_at));
+                }
+            }
+        }
+    }
+
+    fn finish_picture(
+        &self,
+        mut frame: Frame,
+        pic: Picture,
+        is_b: bool,
+        second_field: bool,
+        next: usize,
+    ) -> Decoded {
+        if pic.structure == 3 {
+            frame.top = true;
+            frame.bottom = true;
+        } else if pic.structure == 1 {
+            frame.top = true;
+        } else {
+            frame.bottom = true;
+        }
+        Decoded {
+            frame,
+            is_b,
+            second_field,
+            next,
+        }
+    }
+
+    fn finish_stream(&mut self) {
+        if self.flushed {
+            return;
+        }
+        self.eof = true;
+        let _ = self.pump();
+        if self.next_ref.is_none()
+            && let Some(pending) = self.pending_field.take()
+        {
+            self.push_output(pending);
+        }
+        self.pending_field = None;
+        if let Some(last) = self.next_ref.take() {
+            self.push_output(last);
+        }
+        self.last_ref = None;
+        self.flushed = true;
+    }
+}
+
+fn load_matrix(bits: &mut Bits<'_>, matrices: &mut [[u8; 64]; 2], intra: bool) -> Option<()> {
+    for i in 0..64 {
+        let value = bits.read(8)? as u8;
+        if value == 0 {
+            return None;
+        }
+        let value = if intra && i == 0 { 8 } else { value };
+        matrices[0][tables::ZIGZAG[i]] = value;
+        matrices[1][tables::ZIGZAG[i]] = value;
+    }
+    Some(())
+}
+
+impl VideoDecoder for Decoder {
+    fn send(&mut self, pkt: &Packet) -> Result<()> {
+        if self.flushed {
+            return Ok(());
+        }
+        self.append(&pkt.data, pkt.pts);
+        match self.pump() {
+            Flow::Done | Flow::NeedMore => Ok(()),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        Ok(self.output.pop_front())
+    }
+
+    fn flush(&mut self) {
+        self.finish_stream();
+    }
+}
+
+/// Runs the internal IDCT on one block. Used by the transform's tests.
+#[doc(hidden)]
+pub fn debug_idct(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    idct::put(block, dest, stride);
+}
+
+/// The codec identifiers this decoder accepts.
+pub fn codecs() -> [Codec; 2] {
+    [Codec::Mpeg1, Codec::Mpeg2]
+}
+
+/// Parses the dimensions of an MPEG-1/2 sequence header without decoding pictures.
+pub fn sequence_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let (_, code) = find_start_code(data, 0)?;
+    if code != 0xb3 {
+        return None;
+    }
+    let mut bits = Bits::at(data, 4);
+    Some((bits.read(12)?, bits.read(12)?))
+}

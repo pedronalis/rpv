@@ -1681,6 +1681,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-mpeg2v"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-ogg"
 version = "0.1.0"
 dependencies = [
