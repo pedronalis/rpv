@@ -163,6 +163,7 @@ impl SubtitleDecoder {
                             projection.base_spans,
                             projection.ruby,
                             projection.base_sizing,
+                            projection.base_visibility,
                         )
                     } else {
                         crate::subtitle_vtt::RubyLayout::new(
@@ -170,6 +171,7 @@ impl SubtitleDecoder {
                             cue.ass.as_ref().unwrap().event.spans.clone(),
                             vec![],
                             projection.sizing,
+                            projection.visibility,
                         )
                     };
                     cue.text = text;

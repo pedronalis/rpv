@@ -1,5 +1,6 @@
 //! Ruby geometry is prepared and positioned only by the low-priority subtitle worker.
 use super::color::Ruby;
+use super::color::visibility::{self, PaintSpan};
 use super::size::Sizing;
 use crate::subtitle::Cue;
 use rpv_ass::{Alignment, FontSizeChange, PacketEvent, Span, Tag};
@@ -14,6 +15,8 @@ pub struct RubyLayout {
     base: Arc<PacketEvent>,
     annotations: Vec<Ruby>,
     sizing: Sizing,
+    visibility: Arc<Vec<PaintSpan>>,
+    boundaries: Vec<i64>,
 }
 impl RubyLayout {
     pub(crate) fn new(
@@ -21,6 +24,7 @@ impl RubyLayout {
         spans: Vec<Span>,
         annotations: Vec<Ruby>,
         sizing: Sizing,
+        visibility: Vec<PaintSpan>,
     ) -> Option<Arc<Self>> {
         let annotations: Vec<_> = annotations
             .into_iter()
@@ -31,16 +35,46 @@ impl RubyLayout {
                         .any(|s| matches!(s,Span::Text(t) if !t.is_empty()))
             })
             .collect();
-        if annotations.is_empty() && sizing.0.is_empty() {
+        if annotations.is_empty() && sizing.0.is_empty() && visibility.is_empty() {
             return None;
         }
         let mut base = source.as_ref().clone();
         base.event.spans = spans;
+        let mut boundaries: Vec<_> = visibility
+            .iter()
+            .chain(annotations.iter().flat_map(|r| &r.visibility))
+            .flat_map(|span| {
+                span.values
+                    .iter()
+                    .skip(1)
+                    .filter_map(|(time, _)| i64::try_from(*time).ok())
+            })
+            .collect();
+        for span in &source.event.spans {
+            if let Span::Tags(tags) = span {
+                for tag in tags {
+                    if let Tag::Transform(t) = tag {
+                        boundaries.push(source.start_ms.saturating_add(i64::from(t.start_ms)));
+                        boundaries.push(source.start_ms.saturating_add(i64::from(t.end_ms)));
+                    }
+                }
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
         Some(Arc::new(Self {
             base: Arc::new(base),
             annotations,
             sizing,
+            visibility: Arc::new(visibility),
+            boundaries,
         }))
+    }
+
+    pub(crate) fn next_boundary(&self, time: i64) -> Option<i64> {
+        self.boundaries
+            .get(self.boundaries.partition_point(|t| *t <= time))
+            .copied()
     }
 }
 struct Placement {
@@ -56,6 +90,7 @@ pub(crate) struct RubyFrames {
     viewport: [u32; 2],
     resized: bool,
     sized: HashMap<usize, (Arc<PacketEvent>, Arc<PacketEvent>)>,
+    visibility: HashMap<u32, Arc<Vec<PaintSpan>>>,
 }
 impl Default for RubyFrames {
     fn default() -> Self {
@@ -66,6 +101,7 @@ impl Default for RubyFrames {
             viewport: [1920, 1080],
             resized: false,
             sized: HashMap::new(),
+            visibility: HashMap::new(),
         }
     }
 }
@@ -160,6 +196,7 @@ impl RubyFrames {
     }
     fn prepare(&mut self, cues: &[Cue]) -> Vec<Arc<PacketEvent>> {
         self.placements.clear();
+        self.visibility.clear();
         // The overwhelmingly common ASS path needs no ruby bookkeeping.
         if cues.iter().all(|cue| cue.webvtt.is_none()) {
             self.ids.clear();
@@ -170,6 +207,12 @@ impl RubyFrames {
             .iter()
             .filter_map(|c| c.ass.as_ref().map(|e| e.read_order))
             .collect();
+        for ruby in cues.iter().filter_map(|cue| cue.webvtt.as_ref()) {
+            if !ruby.visibility.is_empty() {
+                self.visibility
+                    .insert(ruby.base.read_order, ruby.visibility.clone());
+            }
+        }
         self.ids
             .retain(|(id, _), annotation| base_ids.contains(id) && !base_ids.contains(annotation));
         // Native layout admits 512 simultaneous events in insertion order. Put
@@ -232,6 +275,10 @@ impl RubyFrames {
                     id
                 };
                 let base = ruby.base.as_ref();
+                if !annotation.visibility.is_empty() {
+                    self.visibility
+                        .insert(id, Arc::new(annotation.visibility.clone()));
+                }
                 let mut spans = vec![Span::Tags(vec![
                     Tag::Alignment(Some(Alignment::Numpad(7))),
                     Tag::Position { x: 0.0, y: 0.0 },
@@ -286,7 +333,26 @@ impl RubyFrames {
         renderer.sync_events(&packets.iter().map(Arc::as_ref).collect::<Vec<_>>());
     }
     pub fn is_empty(&self) -> bool {
-        self.placements.is_empty()
+        self.placements.is_empty() && self.visibility.is_empty()
+    }
+    pub(crate) fn paint(&self, frame: &mut LayoutFrame, time: i64) {
+        // Visibility must not split shaping runs or change line breaking. Keep
+        // the original collision/placement boxes and remove paint only after
+        // shaping, bidi and ruby placement have completed.
+        for event in &mut frame.events {
+            let Some(spans) = self.visibility.get(&(event.read_order as u32)) else {
+                continue;
+            };
+            let mut indexes = event.text_indexes.iter();
+            event.glyphs.retain(|_| {
+                indexes
+                    .next()
+                    .is_none_or(|index| visibility::visible(spans, *index, time.max(0) as u64))
+            });
+            event
+                .text_indexes
+                .retain(|index| visibility::visible(spans, *index, time.max(0) as u64));
+        }
     }
     pub fn place(&self, frame: &mut LayoutFrame) {
         let events: HashMap<_, _> = frame
@@ -450,8 +516,10 @@ mod tests {
                 end: 4,
                 spans: vec![Span::Text("note".into())],
                 sizing: Sizing::default(),
+                visibility: vec![],
             }],
             Sizing::default(),
+            vec![],
         );
         cue
     }

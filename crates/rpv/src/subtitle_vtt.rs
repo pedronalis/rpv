@@ -18,6 +18,8 @@ pub struct Projection {
     pub(crate) ruby: Vec<color::Ruby>,
     pub(crate) sizing: Sizing,
     pub(crate) base_sizing: Sizing,
+    pub(crate) visibility: Vec<color::visibility::PaintSpan>,
+    pub(crate) base_visibility: Vec<color::visibility::PaintSpan>,
 }
 pub fn project(cue: &Cue, regions: &[rpv_webvtt::Region]) -> Projection {
     project_with_sheet(cue, regions, &Sheet::new(&[]))
@@ -44,6 +46,8 @@ pub(crate) fn project_with_sheet(
         ruby: parts.ruby,
         sizing: parts.sizing.shifted(prefix_len),
         base_sizing: parts.base_sizing.shifted(prefix_len),
+        visibility: parts.visibility,
+        base_visibility: parts.base_visibility,
     }
 }
 fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {

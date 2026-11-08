@@ -313,6 +313,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             } else {
                 let mut layout = r.layout(cursor);
                 ruby.place(&mut layout);
+                ruby.paint(&mut layout, cursor);
                 r.render_layout(&layout)
             };
             let [x, y, _, _] = video_rect(s.screen, s.video);
@@ -443,6 +444,11 @@ fn next_boundary(s: &Scene, time: i64) -> i64 {
         .iter()
         .flat_map(|c| [c.start, c.end])
         .map(|t| (t * 1000.0).ceil() as i64)
+        .chain(
+            s.cues
+                .iter()
+                .filter_map(|c| c.webvtt.as_ref()?.next_boundary(time)),
+        )
         .filter(|&t| t > time)
         .min()
         .unwrap_or(i64::MAX)

@@ -3,6 +3,8 @@ use super::font::{Declaration as FontDeclaration, Font};
 use super::size::Sizing;
 use rpv_ass::{AlphaTarget, Color, ColorTarget, Span, Tag, Transform};
 use rpv_webvtt::{Cue, CueNode};
+#[path = "visibility.rs"]
+pub(super) mod visibility;
 
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 struct Selector {
@@ -36,12 +38,14 @@ struct Rule {
 enum Declaration {
     Color(SpecifiedColor),
     Font(FontDeclaration),
+    Visibility(Option<bool>),
 }
 impl Declaration {
     fn key(self) -> u8 {
         match self {
             Self::Color(_) => 0,
             Self::Font(value) => value.key(),
+            Self::Visibility(_) => 4,
         }
     }
 }
@@ -156,6 +160,7 @@ impl<'a> Tree<'a> {
                     end: self.base_chars,
                     spans: vec![],
                     sizing: Sizing::default(),
+                    visibility: vec![],
                 });
                 ruby_start = Some(self.base_chars);
                 child_roles.1 = Some(group);
@@ -369,7 +374,7 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                 break;
             };
             tail = rest;
-            let mut winners: [Option<(Declaration, bool)>; 4] = [None; 4];
+            let mut winners: [Option<(Declaration, bool)>; 5] = [None; 5];
             for declaration in body.split(';') {
                 let Some((property, value)) = declaration.split_once(':') else {
                     continue;
@@ -386,6 +391,13 @@ fn rules(blocks: &[String]) -> Vec<Rule> {
                         Some(Declaration::Color(SpecifiedColor::Current))
                     } else {
                         color(value).map(|c| Declaration::Color(SpecifiedColor::Value(c)))
+                    }
+                } else if property.eq_ignore_ascii_case("visibility") {
+                    match value.trim().to_ascii_lowercase().as_str() {
+                        "visible" | "initial" => Some(Declaration::Visibility(Some(true))),
+                        "hidden" | "collapse" => Some(Declaration::Visibility(Some(false))),
+                        "inherit" | "unset" => Some(Declaration::Visibility(None)),
+                        _ => None,
                     }
                 } else {
                     FontDeclaration::parse(property, value).map(Declaration::Font)
@@ -491,7 +503,7 @@ fn root_color(sheet: &Sheet, cue: &Cue) -> Color {
             || named("white").unwrap(),
             |r| match r.value {
                 Declaration::Color(c) => c.resolve(named("white").unwrap()),
-                Declaration::Font(_) => unreachable!(),
+                _ => unreachable!(),
             },
         )
 }
@@ -555,7 +567,7 @@ fn timeline(
             })
             .map(|r| match r.value {
                 Declaration::Color(c) => c,
-                Declaration::Font(_) => unreachable!(),
+                _ => unreachable!(),
             })
             .or(fallback.map(SpecifiedColor::Value))
             // A winning currentcolor declaration inherits; it must suppress
@@ -643,6 +655,7 @@ pub(crate) struct Ruby {
     pub end: usize,
     pub spans: Vec<Span>,
     pub sizing: Sizing,
+    pub visibility: Vec<visibility::PaintSpan>,
 }
 #[derive(Default)]
 pub(super) struct Parts {
@@ -651,6 +664,8 @@ pub(super) struct Parts {
     pub ruby: Vec<Ruby>,
     pub sizing: Sizing,
     pub base_sizing: Sizing,
+    pub visibility: Vec<visibility::PaintSpan>,
+    pub base_visibility: Vec<visibility::PaintSpan>,
 }
 pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     let mut result = Parts::default();
@@ -660,13 +675,22 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     let mut tree = Tree::default();
     tree.walk(&cue.text, None, [false; 3], cue, (None, None));
     let root = std::sync::Arc::new(vec![(cue.start_ms, root_color(sheet, cue))]);
+    let root_visibility = visibility::root(sheet, cue);
     let mut timelines: Vec<Timeline> = vec![];
+    let mut visible = vec![];
     let mut work = Work::default();
     let root_font = font(sheet, cue, None, Font::default(), &mut work);
     let mut fonts: Vec<Font> = vec![];
+    let mut all_chars = 0;
+    let mut base_chars = 0;
+    let mut annotation_chars = vec![0; tree.ruby.len()];
     for node in &tree.nodes {
         let parent = node.parent.map_or(&root, |i| &timelines[i]);
         timelines.push(timeline(&tree, node, parent, sheet, cue, &mut work));
+        let inherited = node.parent.map_or(&root_visibility, |i| &visible[i]);
+        visible.push(visibility::timeline(
+            &tree, node, inherited, sheet, cue, &mut work,
+        ));
         let parent_font = node.parent.map_or(root_font, |i| fonts[i]);
         fonts.push(font(sheet, cue, Some(node), parent_font, &mut work));
     }
@@ -675,6 +699,7 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
     }
     for text in &tree.text {
         let colors = text.parent.map_or(&root, |i| &timelines[i]);
+        let visibility = text.parent.map_or(&root_visibility, |i| &visible[i]);
         let font = text.parent.map_or(root_font, |i| fonts[i]);
         let mut controls = font.tags();
         controls.push(Tag::Alpha {
@@ -712,14 +737,35 @@ pub(super) fn parts(cue: &Cue, sheet: &Sheet) -> Parts {
             }
         }
         result.sizing.0.push((result.all.len(), font.size));
+        let count = text.value.chars().count();
+        let paint = |start| visibility::PaintSpan {
+            start,
+            end: start + count,
+            values: visibility.clone(),
+        };
+        let needs_visibility = visibility.iter().any(|(_, visible)| !visible);
+        if needs_visibility {
+            result.visibility.push(paint(all_chars));
+        }
+        all_chars += count;
         result.all.extend(out.iter().cloned());
         if let Some(group) = text.annotation {
             let offset = tree.ruby[group].spans.len();
             tree.ruby[group].sizing.0.push((offset, font.size));
             tree.ruby[group].spans.extend(out);
+            if needs_visibility {
+                tree.ruby[group]
+                    .visibility
+                    .push(paint(annotation_chars[group]));
+            }
+            annotation_chars[group] += count;
         } else {
             result.base_sizing.0.push((result.base.len(), font.size));
             result.base.extend(out);
+            if needs_visibility {
+                result.base_visibility.push(paint(base_chars));
+            }
+            base_chars += count;
         }
     }
     result.ruby = tree.ruby;

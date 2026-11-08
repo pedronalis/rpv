@@ -403,6 +403,80 @@ fn vtt_fill_colors(cue: &rpv::subtitle::Cue, time: i64) -> Vec<u32> {
     images.sort_by_key(|i| i.x);
     images.into_iter().map(|i| i.color >> 8).collect()
 }
+
+fn vtt_visibility_colors(style: &str, text: &str, time: i64) -> Vec<u32> {
+    let mut info = stream(Codec::WebVtt);
+    info.extradata = format!("WEBVTT\n\nSTYLE\n{style}\n\n").into_bytes();
+    let mut p = packet(text.as_bytes());
+    p.duration = Some(4000);
+    let cue = SubtitleDecoder::new(&info).decode(&info, &p).unwrap();
+    let scene = std::sync::Arc::new(rpv::rich_subtitle::Scene {
+        id: 1,
+        generation: 1,
+        header: rpv::subtitle_vtt::HEADER.to_owned(),
+        attachments: std::sync::Arc::new(vec![]),
+        cues: vec![cue],
+        screen: [1920, 1080],
+        video: [1920, 1080],
+    });
+    let mut worker = rpv::rich_subtitle::SubtitleWorker::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(frame) = worker.request(scene.clone(), time, 6) {
+            let mut images: Vec<_> = frame.images.iter().filter(|i| i.color >> 8 != 0).collect();
+            images.sort_by_key(|i| i.x);
+            return images.into_iter().map(|i| i.color >> 8).collect();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn webvtt_visibility_inherits_but_a_descendant_can_become_visible() {
+    assert_eq!(
+        vtt_visibility_colors(
+            "::cue { visibility: hidden; } ::cue(.show) { visibility: visible; color: red; }",
+            "A<c.show>B<c.hide>C</c>D</c>E",
+            1500,
+        ),
+        vec![0xff0000],
+    );
+    for hidden in ["hidden", "collapse", "HIDDEN"] {
+        assert!(
+            vtt_visibility_colors(
+                &format!("::cue {{ visibility: {hidden}; }}"),
+                "NO INK",
+                1500,
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn webvtt_visibility_cascade_resets_and_invalid_values_preserve_the_winner() {
+    assert_eq!(
+        vtt_visibility_colors(
+            "::cue { visibility: hidden; } ::cue(.reset) { visibility: initial; color: lime; } ::cue(.keep) { visibility: unset; } ::cue(.reset) { visibility: invalid; } ::cue(.forced) { visibility: hidden !important; } ::cue(c.forced) { visibility: visible; }",
+            "A<c.reset>B<c.keep>C</c></c><c.forced>D</c>E",
+            1500,
+        ),
+        vec![0x00ff00],
+    );
+}
+
+#[test]
+fn webvtt_temporal_visibility_keeps_color_changes_and_switches_at_boundaries() {
+    let css = "::cue(c:future) { visibility: hidden; } ::cue(c:past) { visibility: collapse; } ::cue(.red) { color: red; } ::cue(.green) { color: lime; }";
+    let text = "<c.red>BEFORE</c><00:02.000><c.green>AFTER</c>";
+    assert_eq!(vtt_visibility_colors(css, text, 1999), vec![0xff0000]);
+    assert_eq!(
+        vtt_visibility_colors(css, text, 2000),
+        vec![0xff0000, 0x00ff00]
+    );
+    assert_eq!(vtt_visibility_colors(css, text, 2001), vec![0x00ff00]);
+}
 #[test]
 fn webvtt_class_colors_reach_the_raster_and_restore_the_parent() {
     let mut info = stream(Codec::WebVtt);

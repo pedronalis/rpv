@@ -940,3 +940,110 @@ fn worker_prepares_mask_bytes_before_presentation() {
         );
     }
 }
+
+#[test]
+fn webvtt_visibility_removes_all_paint_but_keeps_the_hidden_text_advance() {
+    let hidden = vtt_sized_text_frame("::cue { visibility: hidden; }", "NO INK", [800, 600]);
+    assert!(
+        hidden.images.is_empty(),
+        "outline and shadow must also be hidden"
+    );
+    let text = "AAA<c.show>B</c>CCC";
+    let control = vtt_sized_text_frame("::cue(.show) { color: red; }", text, [800, 600]);
+    let actual = vtt_sized_text_frame(
+        "::cue { visibility: hidden; } ::cue(.show) { color: red; visibility: visible; }",
+        text,
+        [800, 600],
+    );
+    let red = |frame: &rpv::rich_subtitle::Frame| {
+        frame
+            .images
+            .iter()
+            .filter(|i| i.color == 0xff000000)
+            .map(|i| (i.x, i.y, i.width, i.height, i.bytes.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let expected = red(&control);
+    assert!(!expected.is_empty());
+    assert_eq!(red(&actual), expected);
+    assert!(!actual.images.iter().any(|i| i.color == 0xffffff00));
+    if let Some(directory) = std::env::var_os("RPV_VISIBILITY_CAPTURE") {
+        let directory = std::path::Path::new(&directory);
+        std::fs::create_dir_all(directory).unwrap();
+        for (name, frame) in [("hidden", hidden), ("control", control), ("actual", actual)] {
+            write_cpu_capture_size(&frame, &directory.join(format!("{name}.ppm")), [800, 600]);
+        }
+    }
+}
+
+#[test]
+fn webvtt_visibility_keeps_kerning_across_a_hidden_span() {
+    for text in [
+        "A<c.hide>V</c><c.show>X</c>",
+        "f<c.hide>i</c><c.show>X</c>",
+        "ل<c.hide>ا</c><c.show>X</c>",
+        "ب<c.hide>ب</c>ب<c.show>X</c>",
+    ] {
+        let control = vtt_sized_text_frame(
+            "::cue { font-family: Arial; font-size: 80px; } ::cue(.show) { color: red; }",
+            text,
+            [800, 600],
+        );
+        let hidden = vtt_sized_text_frame(
+            "::cue { font-family: Arial; font-size: 80px; } ::cue(.show) { color: red; } ::cue(.hide) { visibility: hidden; }",
+            text,
+            [800, 600],
+        );
+        let red = |frame: &rpv::rich_subtitle::Frame| {
+            frame
+                .images
+                .iter()
+                .filter(|i| i.color == 0xff000000)
+                .map(|i| (i.x, i.y, i.width, i.height, i.bytes.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert!(!red(&control).is_empty());
+        let actual = red(&hidden);
+        let expected = red(&control);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|i| (i.0, i.1, i.2, i.3))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|i| (i.0, i.1, i.2, i.3))
+                .collect::<Vec<_>>(),
+            "geometry: {text}"
+        );
+        assert!(actual == expected, "raster changed: {text}");
+    }
+}
+
+#[test]
+fn webvtt_split_required_ligatures_follow_their_first_character() {
+    // CSS Text §1.4 permits assigning a typographic unit split by inline
+    // boundaries to either side. Keep the existing shaped cluster and assign
+    // its paint to the first Unicode index, without changing any advances.
+    let text = "ل<c.hide>ا</c>";
+    let control = vtt_sized_text_frame("::cue { font-size:80px; }", text, [800, 600]);
+    let visible = vtt_sized_text_frame(
+        "::cue { font-size:80px; } ::cue(.hide) { visibility:hidden; }",
+        text,
+        [800, 600],
+    );
+    assert!(!control.images.is_empty());
+    assert_same_cpu_raster(&visible, &control);
+    let hidden = vtt_sized_text_frame(
+        "::cue { font-size:80px; } ::cue(.hide) { visibility:hidden; }",
+        "<c.hide>ل</c>ا",
+        [800, 600],
+    );
+    assert!(hidden.images.is_empty());
+    let entire_cluster = vtt_sized_text_frame(
+        "::cue { font-size:80px; } ::cue(.hide) { visibility:hidden; }",
+        "<c.hide>لا</c>",
+        [800, 600],
+    );
+    assert!(entire_cluster.images.is_empty());
+}
