@@ -1,5 +1,7 @@
 #[path = "gpu_osd.rs"]
 mod osd;
+#[path = "gpu_output.rs"]
+mod output;
 #[path = "gpu_profile.rs"]
 mod profile;
 #[path = "gpu_resources.rs"]
@@ -74,6 +76,8 @@ pub struct Gpu {
     surface_fn: khr::surface::Instance,
     caps2_fn: khr::get_surface_capabilities2::Instance,
     surface: vk::SurfaceKHR,
+    extended_color_spaces: bool,
+    log_image_caps: bool,
     pdev: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -94,13 +98,21 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(window: &Window) -> Res<Gpu> {
+    pub fn new(window: &Window, log_image_caps: bool) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
+        let extended_color_spaces = unsafe { entry.enumerate_instance_extension_properties(None)? }
+            .iter()
+            .any(|extension| {
+                extension.extension_name_as_c_str().ok() == Some(ext::swapchain_colorspace::NAME)
+            });
         let mut inst_exts = vec![
             khr::surface::NAME.as_ptr(),
             khr::get_surface_capabilities2::NAME.as_ptr(),
         ];
+        if extended_color_spaces {
+            inst_exts.push(ext::swapchain_colorspace::NAME.as_ptr());
+        }
         if std::env::var_os("RPV_VKVIDEO_VALIDATION").is_some() {
             inst_exts.push(ext::debug_utils::NAME.as_ptr());
         }
@@ -310,6 +322,8 @@ impl Gpu {
             surface_fn,
             caps2_fn,
             surface,
+            extended_color_spaces,
+            log_image_caps,
             pdev,
             device,
             queue,
@@ -408,13 +422,16 @@ impl Gpu {
             self.surface_fn
                 .get_physical_device_surface_formats(self.pdev, self.surface)?
         };
-        let format = formats
-            .iter()
-            .find(|f| {
-                f.format == vk::Format::B8G8R8A8_UNORM
-                    && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-            })
-            .unwrap_or(&formats[0]);
+        if self.log_image_caps {
+            output::report(
+                &self.instance,
+                self.pdev,
+                self.extended_color_spaces,
+                &formats,
+            );
+        }
+        let format = output::sdr_format(&formats)
+            .ok_or("the surface advertises no SDR color space supported by the active pipeline")?;
         let mut count = caps.min_image_count.max(3);
         if caps.max_image_count > 0 {
             count = count.min(caps.max_image_count);

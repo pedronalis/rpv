@@ -522,7 +522,7 @@ impl ApplicationHandler for App {
             Err(e) => return self.fail(el, e),
         };
         window.set_cursor_visible(false);
-        match gpu::Gpu::new(&window) {
+        match gpu::Gpu::new(&window, self.opts.log_timing.is_some()) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);
