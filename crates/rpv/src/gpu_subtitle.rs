@@ -57,12 +57,54 @@ fn key(i: &Image) -> Key {
     )
 }
 
+fn upload_regions(frame: &Frame, previous: &Frame) -> Vec<vk::BufferCopy> {
+    let packed = frame.packed.as_ref().unwrap();
+    if previous
+        .packed
+        .as_ref()
+        .is_some_and(|p| Arc::ptr_eq(p, packed))
+    {
+        return vec![];
+    }
+    let mut regions: Vec<vk::BufferCopy> = Vec::new();
+    for (index, (image, &offset)) in frame.images.iter().zip(&packed.offsets).enumerate() {
+        let resident = previous
+            .packed
+            .as_ref()
+            .is_some_and(|old| old.offsets.get(index) == Some(&offset))
+            && previous.images.get(index).is_some_and(|old| {
+                Arc::ptr_eq(&old.bytes, &image.bytes)
+                    && (old.width, old.height, old.stride, old.format)
+                        == (image.width, image.height, image.stride, image.format)
+            });
+        if resident {
+            continue;
+        }
+        let size = image.packed_len().unwrap().next_multiple_of(4) as u64;
+        let offset = offset as u64;
+        if let Some(last) = regions.last_mut()
+            && last.src_offset + last.size == offset
+        {
+            last.size += size;
+        } else {
+            regions.push(
+                vk::BufferCopy::default()
+                    .src_offset(offset)
+                    .dst_offset(offset)
+                    .size(size),
+            );
+        }
+    }
+    regions
+}
+
 pub(super) struct Subtitles {
     device: ash::Device,
     staging: Option<super::video::Buffer>,
     storage: Option<super::video::Buffer>,
     mapped: *mut u8,
     upload_len: u64,
+    uploads: Vec<vk::BufferCopy>,
     resident: Option<Arc<PackedMasks>>,
     set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
@@ -116,6 +158,7 @@ impl Gpu {
                 storage: None,
                 mapped: std::ptr::null_mut(),
                 upload_len: 0,
+                uploads: vec![],
                 resident: None,
                 set: vk::DescriptorSet::null(),
                 pool: vk::DescriptorPool::null(),
@@ -263,6 +306,7 @@ impl Gpu {
     pub(super) fn prepare_subtitles(&mut self) {
         if let Some(s) = &mut self.subtitles {
             s.upload_len = 0;
+            s.uploads.clear();
         }
         if !self.subtitle_dirty {
             return;
@@ -313,13 +357,30 @@ impl Gpu {
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, packed))
         {
-            // Packing and allocation happened on the raster worker. All graphics
-            // readers have completed before draw_video calls this method.
-            unsafe {
-                std::ptr::copy_nonoverlapping(packed.bytes.as_ptr(), s.mapped, packed.bytes.len());
+            // The raster worker packs pixels. Only ranges whose source mask or
+            // offset changed cross host/GPU memory; resident masks stay untouched.
+            let empty = Frame::default();
+            s.uploads = upload_regions(
+                frame,
+                if s.resident.is_some() {
+                    &s.frame
+                } else {
+                    &empty
+                },
+            );
+            for region in &s.uploads {
+                let at = region.src_offset as usize;
+                let size = region.size as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        packed.bytes.as_ptr().add(at),
+                        s.mapped.add(at),
+                        size,
+                    );
+                }
+                s.uploaded_bytes += region.size;
+                s.upload_len = s.upload_len.max(region.dst_offset + region.size);
             }
-            s.upload_len = packed.bytes.len() as u64;
-            s.uploaded_bytes += s.upload_len;
             s.resident = Some(packed.clone());
         }
         s.frame = frame.clone();
@@ -348,7 +409,7 @@ impl Gpu {
                 cb,
                 s.staging.as_ref().unwrap().handle,
                 storage,
-                &[vk::BufferCopy::default().size(s.upload_len)],
+                &s.uploads,
             );
             let after = [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -443,6 +504,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn changing_one_mask_does_not_recopy_resident_pixels() {
+        let mut before = masks(2);
+        before.prepare(&Frame::default());
+        let mut after = before.clone();
+        Arc::make_mut(&mut after.images)[1].bytes = Arc::from([42]);
+        after.prepare(&before);
+        let regions = upload_regions(&after, &before);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(
+            (
+                regions[0].src_offset,
+                regions[0].dst_offset,
+                regions[0].size
+            ),
+            (4, 4, 4)
+        );
+        assert!(upload_regions(&before, &before).is_empty());
+    }
     #[test]
     fn valid_raster_batches_above_2048_masks_are_accepted() {
         let packed = pack_subtitles(&masks(3000), |_| false);
@@ -734,6 +814,14 @@ mod tests {
                     Arc::make_mut(&mut resident.images)[0].color ^= 0x00ff0000;
                     gpu.set_subtitles(resident);
                 }
+                let before_partial = gpu.subtitle_uploaded_bytes();
+                if self.presented == 2 {
+                    let previous = gpu.subtitles.as_ref().unwrap().frame.clone();
+                    let mut changed = previous.clone();
+                    Arc::make_mut(&mut changed.images)[0].bytes = Arc::from(vec![42; 129 * 65]);
+                    changed.prepare(&previous);
+                    gpu.set_subtitles(changed);
+                }
                 let frame = rpv::playback::Frame::Cpu(rpv_core::VideoFrame {
                     pts: i64::from(self.presented),
                     width: 16,
@@ -771,6 +859,13 @@ mod tests {
                         8192 * (129 * 65 + 3) / 4 * 4
                     );
                     eprintln!("GPU packed masks: accepted=8192 dropped=0 capacity={LIMIT}");
+                }
+                if self.presented == 2 {
+                    assert_eq!(
+                        gpu.subtitle_uploaded_bytes() - before_partial,
+                        8_388,
+                        "resident masks copied again"
+                    );
                 }
                 if self.presented == 1 {
                     assert_eq!(

@@ -236,7 +236,26 @@ pub struct MediaReport {
     pub choice_presentations: usize,
     pub total_excesses: Vec<PhaseExcess>,
 }
+/// Validate VFR cadence against independently decoded source timestamps.
+/// The reference must never be derived from the presentations under test.
+pub fn analyze_media_with_source_pts(
+    rows: &[Row],
+    fps: f64,
+    source: &[i64],
+) -> Result<MediaReport, &'static str> {
+    if source.len() < 2
+        || source[0] < 0
+        || source.last().is_some_and(|p| *p > i64::MAX / 1000)
+        || source.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err("source PTS must be nonnegative and strictly increasing");
+    }
+    Ok(analyze_media_impl(rows, fps, Some(source)))
+}
 pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
+    analyze_media_impl(rows, fps, None)
+}
+fn analyze_media_impl(rows: &[Row], fps: f64, reference: Option<&[i64]>) -> MediaReport {
     let mut rows: Vec<_> = rows
         .iter()
         .filter(|r| r.source_pts_us >= 0 && r.audio_clock_ns >= 0 && r.actual_ns > 0)
@@ -268,14 +287,20 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
         total_excesses: Vec::new(),
     };
     let half_refresh = (vblank_interval_ns / 2) as i64;
-    let mut source_pts: Vec<_> = rows.iter().map(|r| r.source_pts_us).collect();
+    let mut source_pts: Vec<_> = reference.map_or_else(
+        || rows.iter().map(|r| r.source_pts_us).collect(),
+        |r| r.to_vec(),
+    );
     source_pts.sort_unstable();
     source_pts.dedup();
     for row in &rows {
         // The player selects the latest PTS <= presentation clock + half a refresh.
         // Repeated frames legitimately age for a whole source period; their raw phase is not an error.
         let phase = row.audio_clock_ns - row.source_pts_us * 1000 + half_refresh;
-        let at = source_pts.binary_search(&row.source_pts_us).unwrap();
+        let Ok(at) = source_pts.binary_search(&row.source_pts_us) else {
+            result.bad_cadence += 1;
+            continue;
+        };
         let early = if at > 0 { (-phase).max(0) } else { 0 };
         // At EOF the final frame has no successor; holding it is the only available choice.
         let late = source_pts.get(at + 1).map_or(0, |&next| {
@@ -301,15 +326,27 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
             continue;
         }
         let step = (pair[1].source_pts_us - pair[0].source_pts_us) as f64 / 1e6;
+        let (valid_step, expected_ratio) = if let Some(source) = reference {
+            let next = source
+                .binary_search(&pair[0].source_pts_us)
+                .ok()
+                .and_then(|i| source.get(i + 1));
+            (
+                next == Some(&pair[1].source_pts_us),
+                step * 1e9 / refresh.max(1) as f64,
+            )
+        } else {
+            ((step - 1.0 / fps).abs() <= 0.002, ratio)
+        };
+        let invalid_step = !valid_step && (reference.is_some() || result.transitions > 0);
+        let invalid_run = result.transitions > 0
+            && (run < expected_ratio.floor() as usize || run > expected_ratio.ceil() as usize);
+        if invalid_step || invalid_run {
+            result.bad_cadence += 1;
+        }
         if result.transitions > 0 {
             result.min_repeats = result.min_repeats.min(run);
             result.max_repeats = result.max_repeats.max(run);
-            if (step - 1.0 / fps).abs() > 0.002
-                || run < ratio.floor() as usize
-                || run > ratio.ceil() as usize
-            {
-                result.bad_cadence += 1;
-            }
         }
         let drift = pair[1].audio_clock_ns - pair[1].source_pts_us * 1000;
         let residual = drift - jitter;
@@ -327,8 +364,114 @@ pub fn analyze_media(rows: &[Row], fps: f64) -> MediaReport {
         result.transitions += 1;
         run = 1;
     }
+    if reference.is_some() && result.max_choice_error_ns > 10_000_000 {
+        result.bad_cadence += 1;
+    }
     if result.min_repeats == usize::MAX {
         result.min_repeats = 0;
     }
     result
+}
+
+#[cfg(test)]
+mod source_cadence_tests {
+    use super::*;
+    fn omitted_edge_rows(first: bool) -> (Vec<Row>, Vec<i64>) {
+        let source = vec![0, 42_000, 84_000, 126_000, 168_000, 210_000];
+        let rows = (0..if first { 35u64 } else { 41u64 })
+            .map(|i| {
+                let index = if first && i < 14 {
+                    0
+                } else {
+                    (i / 7).min(4) as usize
+                };
+                Row {
+                    seq: i + 1,
+                    source_pts_us: source[index],
+                    target_ns: 1 + i * 6_000_000,
+                    actual_ns: 1 + i * 6_000_000,
+                    refresh_ns: 6_000_000,
+                    audio_clock_ns: (i * 6_000_000) as i64,
+                }
+            })
+            .collect();
+        (rows, source)
+    }
+    #[test]
+    fn source_oracle_detects_omission_at_first_transition() {
+        let (rows, source) = omitted_edge_rows(true);
+        assert!(
+            analyze_media_with_source_pts(&rows, 1000.0 / 42.0, &source)
+                .unwrap()
+                .bad_cadence
+                > 0
+        );
+    }
+    #[test]
+    fn source_oracle_detects_a_last_frame_that_never_arrives() {
+        let (rows, source) = omitted_edge_rows(false);
+        assert!(
+            analyze_media_with_source_pts(&rows, 1000.0 / 42.0, &source)
+                .unwrap()
+                .bad_cadence
+                > 0
+        );
+    }
+    #[test]
+    fn invalid_source_timestamp_oracles_are_rejected() {
+        for source in [
+            vec![],
+            vec![0],
+            vec![-1, 0],
+            vec![0, 0],
+            vec![2, 1],
+            vec![0, i64::MAX],
+        ] {
+            assert!(analyze_media_with_source_pts(&[], 24.0, &source).is_err());
+        }
+    }
+    #[test]
+    fn real_55ms_source_interval_is_valid_but_a_skipped_source_frame_is_not() {
+        let source = [
+            90_882_000, 90_924_000, 90_966_000, 91_021_000, 91_063_000, 91_104_000,
+        ];
+        let period = 6_041_688u64;
+        let rows: Vec<_> = (0..45)
+            .map(|i| {
+                let clock = source[0] * 1000 + (i * period) as i64;
+                let at = source
+                    .partition_point(|pts| *pts * 1000 <= clock + (period / 2) as i64)
+                    .saturating_sub(1);
+                Row {
+                    seq: i + 1,
+                    source_pts_us: source[at],
+                    target_ns: 10_000_000_000 + i * period,
+                    actual_ns: 10_000_000_000 + i * period,
+                    refresh_ns: period,
+                    audio_clock_ns: clock,
+                }
+            })
+            .collect();
+        assert_eq!(
+            analyze_media_with_source_pts(&rows, 24000.0 / 1001.0, &source)
+                .unwrap()
+                .bad_cadence,
+            0
+        );
+        let bad: Vec<_> = rows
+            .into_iter()
+            .map(|mut r| {
+                if r.source_pts_us == 90_966_000 {
+                    r.source_pts_us = 90_924_000;
+                }
+                r
+            })
+            .collect();
+        assert!(
+            analyze_media_with_source_pts(&bad, 24000.0 / 1001.0, &source)
+                .unwrap()
+                .bad_cadence
+                > 0
+        );
+    }
 }

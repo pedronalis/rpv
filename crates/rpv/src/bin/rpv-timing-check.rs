@@ -2,7 +2,9 @@ use std::{fs::File, io::BufReader, process::ExitCode};
 
 fn main() -> ExitCode {
     let Some(path) = std::env::args().nth(1) else {
-        eprintln!("uso: rpv-timing-check <csv> [--fps <fonte>] [--isolated]");
+        eprintln!(
+            "uso: rpv-timing-check <csv> [--fps <fonte>] [--isolated] [--source-pts <microseconds.txt>]"
+        );
         return ExitCode::from(2);
     };
     let rows = match File::open(&path).and_then(|f| rpv::timing::read(BufReader::new(f))) {
@@ -28,7 +30,8 @@ fn main() -> ExitCode {
     );
     let args: Vec<_> = std::env::args().collect();
     let isolated = args.iter().any(|s| s == "--isolated");
-    if isolated && !args.iter().any(|s| s == "--fps") {
+    if (isolated || args.iter().any(|s| s == "--source-pts")) && !args.iter().any(|s| s == "--fps")
+    {
         eprintln!("--isolated exige --fps");
         return ExitCode::from(2);
     }
@@ -41,7 +44,43 @@ fn main() -> ExitCode {
         else {
             return ExitCode::from(2);
         };
-        let media = rpv::timing::analyze_media(&rows, fps);
+        let source = if let Some(i) = args.iter().position(|s| s == "--source-pts") {
+            let Some(path) = args.get(i + 1) else {
+                return ExitCode::from(2);
+            };
+            let parsed = std::fs::read_to_string(path).and_then(|s| {
+                s.lines()
+                    .map(|line| {
+                        line.parse::<i64>()
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            match parsed {
+                Ok(pts) => Some(pts),
+                Err(e) => {
+                    eprintln!("source PTS: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            None
+        };
+        let media = if let Some(source) = source.as_deref() {
+            println!(
+                "referência de cadência: {} PTS do arquivo-fonte",
+                source.len()
+            );
+            match rpv::timing::analyze_media_with_source_pts(&rows, fps, source) {
+                Ok(report) => report,
+                Err(e) => {
+                    eprintln!("source PTS: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            rpv::timing::analyze_media(&rows, fps)
+        };
         println!(
             "trocas: {} · repetições: {}–{} · cadência incorreta: {} · desvio máximo: {:.3} ms",
             media.transitions,
