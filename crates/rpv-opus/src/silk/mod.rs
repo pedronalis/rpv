@@ -9,12 +9,13 @@
 //!
 //! Integer arithmetic is used wherever the specification quantizes a parameter;
 //! the synthesis itself runs in `f32` with the same Q-domain scaling so the
-//! error stays far below one 16-bit step. Lost packets are not concealed: this
-//! decoder only sees packets the demuxer delivered, and an empty (DTX) frame is
-//! rendered as silence, which is what the reference decoder does when there is
-//! no previous frame to extrapolate from.
+//! error stays far below one 16-bit step. A lost packet is concealed with the
+//! reference LPC/LTP extrapolation and comfort noise ([`plc`]), and the LBRR
+//! frame of the following packet can reconstruct it through
+//! [`SilkDecoder::decode_fec`], as libopus does with `decode_fec`.
 
 pub mod lpc;
+mod plc;
 mod resample;
 mod synth;
 mod tables;
@@ -83,6 +84,7 @@ impl Default for Control {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ChannelState {
     pub fs_khz: usize,
     pub frame_length: usize,
@@ -106,6 +108,9 @@ pub(super) struct ChannelState {
     pub lbrr_flag: bool,
     pub lbrr_flags: [bool; 3],
     pub n_frames_decoded: usize,
+    pub loss_cnt: usize,
+    pub plc: plc::PlcState,
+    pub cng: plc::CngState,
     pub indices: Indices,
     pub ctrl: Control,
     pub resampler: Resampler,
@@ -136,6 +141,9 @@ impl ChannelState {
             lbrr_flag: false,
             lbrr_flags: [false; 3],
             n_frames_decoded: 0,
+            loss_cnt: 0,
+            plc: plc::PlcState::default(),
+            cng: plc::CngState::default(),
             indices: Indices::default(),
             ctrl: Control::default(),
             resampler: Resampler::new(),
@@ -188,6 +196,7 @@ struct StereoState {
     s_side: [i16; 2],
 }
 
+#[derive(Clone)]
 pub struct SilkDecoder {
     channels: usize,
     api_channels: usize,
@@ -376,69 +385,296 @@ impl SilkDecoder {
                 }
             }
 
-            if self.channels == 2 {
-                stereo_ms_to_lr(
-                    &mut self.stereo,
-                    &mut first,
-                    &mut second,
-                    pred,
-                    fs_khz,
-                    frame_length,
-                );
-                let out_len = frame_length * 48 / fs_khz;
-                let mut left = vec![0i16; out_len];
-                let mut right = vec![0i16; out_len];
-                self.state[0]
-                    .resampler
-                    .process(&mut left, &first[1..1 + frame_length]);
-                self.state[1]
-                    .resampler
-                    .process(&mut right, &second[1..1 + frame_length]);
-                if self.api_channels == 2 {
-                    for (&left, &right) in left.iter().zip(&right) {
-                        output.push(f32::from(left) / 32768.0);
-                        output.push(f32::from(right) / 32768.0);
-                    }
-                } else {
-                    for &left in &left {
-                        output.push(f32::from(left) / 32768.0);
-                    }
-                }
-            } else {
-                first[0] = self.stereo.s_mid[0];
-                first[1] = self.stereo.s_mid[1];
-                self.stereo.s_mid[0] = first[frame_length];
-                self.stereo.s_mid[1] = first[frame_length + 1];
-                let out_len = frame_length * 48 / fs_khz;
-                let mut mono = vec![0i16; out_len];
-                self.state[0]
-                    .resampler
-                    .process(&mut mono, &first[1..1 + frame_length]);
-                if self.api_channels == 2 {
-                    let mut right = vec![0i16; out_len];
-                    if stereo_to_mono {
-                        self.state[1]
-                            .resampler
-                            .process(&mut right, &first[1..1 + frame_length]);
-                    } else {
-                        right.copy_from_slice(&mono);
-                    }
-                    for sample in 0..out_len {
-                        output.push(f32::from(mono[sample]) / 32768.0);
-                        output.push(f32::from(right[sample]) / 32768.0);
-                    }
-                } else {
-                    for sample in mono {
-                        output.push(f32::from(sample) / 32768.0);
-                    }
-                }
-            }
+            self.push_output(
+                &mut output,
+                &mut first,
+                &mut second,
+                pred,
+                fs_khz,
+                frame_length,
+                stereo_to_mono,
+            );
             self.state[0].n_frames_decoded += 1;
             if self.channels == 2 {
                 self.state[1].n_frames_decoded += 1;
             }
             self.prev_decode_only_middle = mid_only;
         }
+        Ok(output)
+    }
+
+    /// Decodes the low-bit-rate redundancy of `range` to recover the previous lost frame.
+    ///
+    /// This is `opus_decode(..., decode_fec: 1)` from libopus: the VAD and LBRR flags of the
+    /// *current* packet are read first, then the internal LBRR frames are decoded and run
+    /// through the normal SILK synthesis. The decoder state advances as if the lost frame had
+    /// been decoded, so the caller can decode the current packet normally afterwards.
+    ///
+    /// When the packet carries no LBRR frame the reference falls back to concealment; the same
+    /// happens here. The returned vector has `frame_samples` samples per channel at 48 kHz.
+    pub fn decode_fec(
+        &mut self,
+        range: &mut RangeDecoder,
+        frame_samples: usize,
+        toc: &Toc,
+    ) -> Result<Vec<f32>> {
+        let channels = if toc.stereo { 2 } else { 1 };
+        self.channels = channels;
+        let fs_khz = match toc.bandwidth {
+            Bandwidth::Narrow => 8,
+            Bandwidth::Medium => 12,
+            Bandwidth::Wide | Bandwidth::SuperWide | Bandwidth::Full => 16,
+        };
+        let payload_ms = frame_samples / 48;
+        let n_frames = match payload_ms {
+            10 | 20 => 1,
+            40 => 2,
+            60 => 3,
+            _ => return Err(Error::Invalid("invalid SILK payload duration".into())),
+        };
+        let nb_subfr = if payload_ms == 10 { 2 } else { 4 };
+        let increased = self.channels > self.prev_channels;
+        if increased && self.channels == 2 {
+            self.state[1].reset();
+            self.stereo.pred_prev_q13 = [0; 2];
+            self.stereo.s_side = [0; 2];
+        }
+        for channel in 0..self.channels {
+            self.state[channel].n_frames_decoded = 0;
+            self.state[channel].set_fs(fs_khz, 48_000, nb_subfr);
+        }
+        if increased && self.channels == 2 {
+            let resampler = self.state[0].resampler;
+            self.state[1].resampler = resampler;
+        }
+        self.prev_channels = self.channels;
+
+        for channel in 0..self.channels {
+            for frame in 0..n_frames {
+                self.state[channel].vad_flags[frame] = range.decode_bit_logp(1);
+            }
+            self.state[channel].lbrr_flag = range.decode_bit_logp(1);
+        }
+        for channel in 0..self.channels {
+            self.state[channel].lbrr_flags = [false; 3];
+            if self.state[channel].lbrr_flag {
+                if n_frames == 1 {
+                    self.state[channel].lbrr_flags[0] = true;
+                } else {
+                    let table: &[u8] = if n_frames == 2 {
+                        &SILK_LBRR_FLAGS_2_ICDF
+                    } else {
+                        &SILK_LBRR_FLAGS_3_ICDF
+                    };
+                    let symbol = range.decode_icdf(table, 8) as u32 + 1;
+                    for frame in 0..n_frames {
+                        self.state[channel].lbrr_flags[frame] = (symbol >> frame) & 1 != 0;
+                    }
+                }
+            }
+        }
+
+        let mut output = Vec::new();
+        for frame in 0..n_frames {
+            let mut decode_only_middle = false;
+            let pred = if self.channels == 2 {
+                if self.state[0].lbrr_flags[frame] {
+                    let pred = decode_stereo_pred(range);
+                    if !self.state[1].lbrr_flags[frame] {
+                        decode_only_middle =
+                            range.decode_icdf(&SILK_STEREO_ONLY_CODE_MID_ICDF, 8) != 0;
+                    }
+                    pred
+                } else {
+                    self.stereo.pred_prev_q13
+                }
+            } else {
+                [0i32; 2]
+            };
+            let has_side = !self.prev_decode_only_middle
+                || (self.channels == 2 && self.state[1].lbrr_flags[frame]);
+
+            let frame_length = self.state[0].frame_length;
+            let mut first = vec![0i16; frame_length + 2];
+            let mut second = vec![0i16; frame_length + 2];
+            for channel in 0..self.channels {
+                if channel == 0 || has_side {
+                    let (state, buffer) = if channel == 0 {
+                        (&mut self.state[0], &mut first)
+                    } else {
+                        (&mut self.state[1], &mut second)
+                    };
+                    if state.lbrr_flags[frame] {
+                        let cond = if frame > 0 && state.lbrr_flags[frame - 1] {
+                            Cond::Conditionally
+                        } else {
+                            Cond::Independently
+                        };
+                        decode_frame(state, range, frame, true, cond, &mut buffer[2..])?;
+                    } else {
+                        plc::conceal(state, &mut buffer[2..]);
+                        state.loss_cnt += 1;
+                        let mv_len = state.ltp_mem_length - state.frame_length;
+                        if mv_len > 0 {
+                            state
+                                .out_buf
+                                .copy_within(state.frame_length..state.ltp_mem_length, 0);
+                        }
+                        let local = state.frame_length;
+                        state.out_buf[mv_len..mv_len + local]
+                            .copy_from_slice(&buffer[2..2 + local]);
+                        plc::cng(state, &mut buffer[2..], local);
+                        plc::glue_frames(state, &mut buffer[2..], local);
+                        state.lag_prev = state.ctrl.pitch_l[state.nb_subfr - 1];
+                    }
+                    state.n_frames_decoded += 1;
+                } else {
+                    second[2..2 + frame_length].fill(0);
+                }
+            }
+            self.prev_decode_only_middle = decode_only_middle;
+            self.push_output(
+                &mut output,
+                &mut first,
+                &mut second,
+                pred,
+                fs_khz,
+                frame_length,
+                false,
+            );
+        }
+        Ok(output)
+    }
+
+    /// Converts one internal-frame pair to 48 kHz PCM and appends it to `output`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_output(
+        &mut self,
+        output: &mut Vec<f32>,
+        first: &mut [i16],
+        second: &mut [i16],
+        pred: [i32; 2],
+        fs_khz: usize,
+        frame_length: usize,
+        stereo_to_mono: bool,
+    ) {
+        if self.channels == 2 {
+            stereo_ms_to_lr(&mut self.stereo, first, second, pred, fs_khz, frame_length);
+            let out_len = frame_length * 48 / fs_khz;
+            let mut left = vec![0i16; out_len];
+            let mut right = vec![0i16; out_len];
+            self.state[0]
+                .resampler
+                .process(&mut left, &first[1..1 + frame_length]);
+            self.state[1]
+                .resampler
+                .process(&mut right, &second[1..1 + frame_length]);
+            if self.api_channels == 2 {
+                for (&left, &right) in left.iter().zip(&right) {
+                    output.push(f32::from(left) / 32768.0);
+                    output.push(f32::from(right) / 32768.0);
+                }
+            } else {
+                for &left in &left {
+                    output.push(f32::from(left) / 32768.0);
+                }
+            }
+        } else {
+            first[0] = self.stereo.s_mid[0];
+            first[1] = self.stereo.s_mid[1];
+            self.stereo.s_mid[0] = first[frame_length];
+            self.stereo.s_mid[1] = first[frame_length + 1];
+            let out_len = frame_length * 48 / fs_khz;
+            let mut mono = vec![0i16; out_len];
+            self.state[0]
+                .resampler
+                .process(&mut mono, &first[1..1 + frame_length]);
+            if self.api_channels == 2 {
+                let mut right = vec![0i16; out_len];
+                if stereo_to_mono {
+                    self.state[1]
+                        .resampler
+                        .process(&mut right, &first[1..1 + frame_length]);
+                } else {
+                    right.copy_from_slice(&mono);
+                }
+                for sample in 0..out_len {
+                    output.push(f32::from(mono[sample]) / 32768.0);
+                    output.push(f32::from(right[sample]) / 32768.0);
+                }
+            } else {
+                for sample in mono {
+                    output.push(f32::from(sample) / 32768.0);
+                }
+            }
+        }
+    }
+
+    /// Conceals one lost SILK frame, as libopus `silk_Decode` with `FLAG_PACKET_LOST`.
+    ///
+    /// `samples` is the 48 kHz duration the caller wants (at least one internal 10 ms frame;
+    /// shorter requests are satisfied by truncating the concealed frame, exactly as the
+    /// reference does).
+    pub fn conceal_frame(&mut self, samples: usize) -> Result<Vec<f32>> {
+        if !(120..=960).contains(&samples) || !samples.is_multiple_of(120) {
+            return Err(Error::Invalid("invalid SILK concealment size".into()));
+        }
+        let channels = if self.prev_channels == 0 {
+            0
+        } else {
+            self.channels
+        };
+        if channels == 0 || self.state[0].fs_khz == 0 {
+            return Ok(vec![0.0; samples * self.api_channels]);
+        }
+        let fs_khz = self.state[0].fs_khz;
+        // payloadSize_ms = max(10, 1000 * audiosize / 48000), snapped to 10 or 20 ms.
+        let nb_subfr = if samples >= 960 { 4 } else { 2 };
+        for channel in 0..channels {
+            self.state[channel].set_fs(fs_khz, 48_000, nb_subfr);
+        }
+        let frame_length = self.state[0].frame_length;
+        let has_side = !self.prev_decode_only_middle;
+        let mut output = Vec::new();
+        let mut first = vec![0i16; frame_length + 2];
+        let mut second = vec![0i16; frame_length + 2];
+        for channel in 0..channels {
+            if channel == 0 || has_side {
+                let (state, buffer) = if channel == 0 {
+                    (&mut self.state[0], &mut first)
+                } else {
+                    (&mut self.state[1], &mut second)
+                };
+                plc::conceal(state, &mut buffer[2..]);
+                state.loss_cnt += 1;
+                let mv_len = state.ltp_mem_length - state.frame_length;
+                if mv_len > 0 {
+                    state
+                        .out_buf
+                        .copy_within(state.frame_length..state.ltp_mem_length, 0);
+                }
+                let frame_length_local = state.frame_length;
+                state.out_buf[mv_len..mv_len + frame_length_local]
+                    .copy_from_slice(&buffer[2..2 + frame_length_local]);
+                plc::cng(state, &mut buffer[2..], frame_length_local);
+                plc::glue_frames(state, &mut buffer[2..], frame_length_local);
+                state.lag_prev = state.ctrl.pitch_l[state.nb_subfr - 1];
+            } else {
+                second[2..2 + frame_length].fill(0);
+            }
+        }
+        let pred = self.stereo.pred_prev_q13;
+        self.push_output(
+            &mut output,
+            &mut first,
+            &mut second,
+            pred,
+            fs_khz,
+            frame_length,
+            false,
+        );
+        let wanted = (samples * self.api_channels).min(output.len());
+        output.truncate(wanted);
         Ok(output)
     }
 }
@@ -463,8 +699,12 @@ fn decode_frame(
             .copy_within(state.frame_length..state.ltp_mem_length, 0);
     }
     state.out_buf[mv_len..mv_len + state.frame_length].copy_from_slice(&out[..state.frame_length]);
-    state.prev_signal_type = state.indices.signal_type;
+    plc::update(state);
+    state.loss_cnt = 0;
     state.first_frame_after_reset = false;
+    plc::cng(state, out, state.frame_length);
+    plc::glue_frames(state, out, state.frame_length);
+    state.lag_prev = state.ctrl.pitch_l[state.nb_subfr - 1];
     Ok(())
 }
 

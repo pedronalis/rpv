@@ -384,7 +384,7 @@ fn lpc_inverse_pred_gain_qa(a_qa: &mut [i32], order: usize) -> i32 {
     inv_gain_q30
 }
 
-fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
+pub(super) fn lpc_inverse_pred_gain_q12(a_q12: &[i16], order: usize) -> i32 {
     let mut a_qa = [0i32; MAX_LPC_ORDER];
     let mut dc_resp = 0i32;
     for k in 0..order {
@@ -431,7 +431,7 @@ pub fn nlsf_to_lpc(a_q12: &mut [i16], nlsf: &[i16], order: usize) {
     }
     lpc_fit(a_q12, &mut a32_qa1, 12, QA + 1);
     let mut iteration = 0;
-    while lpc_inverse_pred_gain(a_q12, order) == 0 && iteration < 16 {
+    while lpc_inverse_pred_gain_q12(a_q12, order) == 0 && iteration < 16 {
         bwexpander_32(&mut a32_qa1, 65536 - (2 << iteration));
         for k in 0..order {
             a_q12[k] = rshift_round(a32_qa1[k], QA + 1 - 12) as i16;

@@ -17,6 +17,7 @@ pub mod allocation;
 pub mod bands;
 pub mod energy;
 mod fft;
+mod plc;
 pub mod pvq;
 mod tables;
 
@@ -33,6 +34,32 @@ use tables::{
 const MEMORY: usize = DECODE_BUFFER_SIZE + OVERLAP;
 
 /// A CELT decoder for one decoded stream (one or two channels).
+/// Audio history only; transform plans and overwritten scratch stay in place.
+#[derive(Clone)]
+pub(crate) struct Checkpoint {
+    channels: usize,
+    start: usize,
+    end: usize,
+    rng: u32,
+    postfilter_period: i32,
+    postfilter_period_old: i32,
+    postfilter_gain: f32,
+    postfilter_gain_old: f32,
+    postfilter_tapset: usize,
+    postfilter_tapset_old: usize,
+    preemph_mem: [f32; 2],
+    old_band_e: [f32; 2 * NB_EBANDS],
+    old_log_e: [f32; 2 * NB_EBANDS],
+    old_log_e2: [f32; 2 * NB_EBANDS],
+    background_log_e: [f32; 2 * NB_EBANDS],
+    decode_mem: [Vec<f32>; 2],
+    loss_duration: usize,
+    skip_plc: bool,
+    last_pitch_index: usize,
+    plc_lpc: [[f32; plc::CELT_LPC_ORDER]; 2],
+    prefilter_and_fold: bool,
+}
+
 pub struct CeltDecoder {
     channels: usize,
     start: usize,
@@ -52,9 +79,68 @@ pub struct CeltDecoder {
     old_log_e2: [f32; 2 * NB_EBANDS],
     background_log_e: [f32; 2 * NB_EBANDS],
     decode_mem: [Vec<f32>; 2],
+    /// Samples of loss, in 2.5 ms units, as the reference `loss_duration`.
+    loss_duration: usize,
+    /// Set after a noise-based concealment; the pitch search waits for two good packets.
+    skip_plc: bool,
+    /// Last pitch period found by the concealment pitch search.
+    last_pitch_index: usize,
+    /// LPC filter coefficients of the last concealment analysis, one per channel.
+    plc_lpc: [[f32; plc::CELT_LPC_ORDER]; 2],
+    /// A concealed frame still needs the TDAC pre-filter before the next synthesis.
+    prefilter_and_fold: bool,
 }
 
 impl CeltDecoder {
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            channels: self.channels,
+            start: self.start,
+            end: self.end,
+            rng: self.rng,
+            postfilter_period: self.postfilter_period,
+            postfilter_period_old: self.postfilter_period_old,
+            postfilter_gain: self.postfilter_gain,
+            postfilter_gain_old: self.postfilter_gain_old,
+            postfilter_tapset: self.postfilter_tapset,
+            postfilter_tapset_old: self.postfilter_tapset_old,
+            preemph_mem: self.preemph_mem,
+            old_band_e: self.old_band_e,
+            old_log_e: self.old_log_e,
+            old_log_e2: self.old_log_e2,
+            background_log_e: self.background_log_e,
+            decode_mem: self.decode_mem.clone(),
+            loss_duration: self.loss_duration,
+            skip_plc: self.skip_plc,
+            last_pitch_index: self.last_pitch_index,
+            plc_lpc: self.plc_lpc,
+            prefilter_and_fold: self.prefilter_and_fold,
+        }
+    }
+    pub(crate) fn restore(&mut self, state: Checkpoint) {
+        self.channels = state.channels;
+        self.start = state.start;
+        self.end = state.end;
+        self.rng = state.rng;
+        self.postfilter_period = state.postfilter_period;
+        self.postfilter_period_old = state.postfilter_period_old;
+        self.postfilter_gain = state.postfilter_gain;
+        self.postfilter_gain_old = state.postfilter_gain_old;
+        self.postfilter_tapset = state.postfilter_tapset;
+        self.postfilter_tapset_old = state.postfilter_tapset_old;
+        self.preemph_mem = state.preemph_mem;
+        self.old_band_e = state.old_band_e;
+        self.old_log_e = state.old_log_e;
+        self.old_log_e2 = state.old_log_e2;
+        self.background_log_e = state.background_log_e;
+        self.decode_mem = state.decode_mem;
+        self.loss_duration = state.loss_duration;
+        self.skip_plc = state.skip_plc;
+        self.last_pitch_index = state.last_pitch_index;
+        self.plc_lpc = state.plc_lpc;
+        self.prefilter_and_fold = state.prefilter_and_fold;
+    }
+
     pub fn new(channels: usize) -> Self {
         assert!(channels == 1 || channels == 2);
         let mut window = [0.0f32; OVERLAP];
@@ -82,6 +168,11 @@ impl CeltDecoder {
             old_log_e2: [-28.0; 2 * NB_EBANDS],
             background_log_e: [0.0; 2 * NB_EBANDS],
             decode_mem: [vec![0.0; MEMORY], vec![0.0; MEMORY]],
+            loss_duration: 0,
+            skip_plc: false,
+            last_pitch_index: 0,
+            plc_lpc: [[0.0; plc::CELT_LPC_ORDER]; 2],
+            prefilter_and_fold: false,
         };
         decoder.reset();
         decoder
@@ -104,6 +195,35 @@ impl CeltDecoder {
         for memory in &mut self.decode_mem {
             memory.fill(0.0);
         }
+        self.loss_duration = 0;
+        self.skip_plc = false;
+        self.last_pitch_index = 0;
+        self.plc_lpc = [[0.0; plc::CELT_LPC_ORDER]; 2];
+        self.prefilter_and_fold = false;
+    }
+
+    /// Conceals one lost frame of `frame_samples` (2.5, 5, 10 or 20 ms) and returns
+    /// interleaved floats, like [`Self::decode_frame`].
+    pub fn conceal_frame(&mut self, frame_samples: usize) -> Result<Vec<f32>> {
+        if !matches!(frame_samples, 120 | 240 | 480 | 960) {
+            return Err(Error::Invalid("invalid CELT frame size".into()));
+        }
+        Ok(plc::conceal(self, frame_samples))
+    }
+
+    /// Consecutive samples lost, in 2.5 ms units (the reference `loss_duration`).
+    pub fn loss_duration(&self) -> usize {
+        self.loss_duration
+    }
+
+    /// Selects the first band synthesized, as the hybrid mode does (band 17).
+    pub fn set_start_band(&mut self, start: usize) {
+        self.start = start.min(NB_EBANDS);
+    }
+
+    /// Selects the last band synthesized, from the packet bandwidth.
+    pub fn set_end_band(&mut self, end: usize) {
+        self.end = end.min(NB_EBANDS);
     }
 
     pub fn channels(&self) -> usize {
@@ -159,9 +279,16 @@ impl CeltDecoder {
             // overlap memory intact without pretending to reconstruct a lost packet.
             return Ok(vec![0.0; frame_size * output_channels]);
         }
+        // Two consecutive good packets are needed before the pitch-based concealment is
+        // trusted again.
+        if self.loss_duration == 0 {
+            self.skip_plc = false;
+        }
         for channel in 0..output_channels {
             let memory = &mut self.decode_mem[channel];
-            memory.copy_within(frame_size.., 0);
+            // The reference moves the overlap tail as well; the TDAC pre-filter of a frame
+            // that follows a concealment reads that region before the MDCT overwrites it.
+            memory.copy_within(frame_size..frame_size + MEMORY - frame_size, 0);
         }
         let total_bits = (decoder.storage() as i32) * 8;
         let mut tell = decoder.tell() as i32;
@@ -206,6 +333,33 @@ impl CeltDecoder {
             for band in 0..NB_EBANDS {
                 self.old_band_e[band] =
                     self.old_band_e[band].max(self.old_band_e[NB_EBANDS + band]);
+            }
+        }
+        // Coming out of a concealment the energy prediction can be far off the real signal.
+        // The reference clamps it against the last two frames before decoding, so a loud
+        // frame does not produce the "energy bounce" that the concealment was hiding.
+        if !intra && self.loss_duration != 0 {
+            let missing = (self.loss_duration >> lm).min(10) as f32;
+            let safety = match lm {
+                0 => 1.5f32,
+                1 => 0.5f32,
+                _ => 0.0f32,
+            };
+            for channel in 0..2 {
+                for band in self.start..self.end {
+                    let index = channel * NB_EBANDS + band;
+                    let e0 = self.old_band_e[index];
+                    let e1 = self.old_log_e[index];
+                    let e2 = self.old_log_e2[index];
+                    if e0 < e1.max(e2) {
+                        let slope = (e1 - e0).max(0.5 * (e2 - e0));
+                        let drop = ((1.0 + missing) * slope).max(0.0);
+                        self.old_band_e[index] = (e0 - drop).max(-20.0);
+                    } else {
+                        self.old_band_e[index] = e0.min(e1).min(e2);
+                    }
+                    self.old_band_e[index] -= safety;
+                }
             }
         }
         energy::unquant_coarse(
@@ -350,6 +504,9 @@ impl CeltDecoder {
         if silence {
             self.old_band_e.fill(-28.0);
         }
+        if self.prefilter_and_fold {
+            plc::prefilter_and_fold(self, frame_size);
+        }
         let output = self.synthesis(
             &spectrum,
             stream_channels,
@@ -359,6 +516,7 @@ impl CeltDecoder {
             postfilter_pitch,
             postfilter_gain,
             postfilter_tapset,
+            true,
         );
         if stream_channels == 1 {
             let mut mono = [0.0f32; NB_EBANDS];
@@ -373,7 +531,7 @@ impl CeltDecoder {
                 self.old_log_e[index] = self.old_log_e[index].min(self.old_band_e[index]);
             }
         }
-        let increase = (lm as f32 + 1.0) * 0.001;
+        let increase = (self.loss_duration + (1 << lm)).min(160) as f32 * 0.001;
         for index in 0..2 * NB_EBANDS {
             self.background_log_e[index] =
                 (self.background_log_e[index] + increase).min(self.old_band_e[index]);
@@ -391,6 +549,8 @@ impl CeltDecoder {
             }
         }
         self.rng = decoder.range();
+        self.loss_duration = 0;
+        self.prefilter_and_fold = false;
         if decoder.error() {
             return Err(Error::Invalid("CELT range decoder overflow".into()));
         }
@@ -408,6 +568,7 @@ impl CeltDecoder {
         postfilter_pitch: i32,
         postfilter_gain: f32,
         postfilter_tapset: usize,
+        apply_comb: bool,
     ) -> Vec<f32> {
         let frame_size = SHORT_MDCT_SIZE << lm;
         let m = 1usize << lm;
@@ -512,6 +673,9 @@ impl CeltDecoder {
         }
         for channel in 0..self.channels {
             let memory = &mut self.decode_mem[channel];
+            if !apply_comb {
+                continue;
+            }
             self.postfilter_period = self.postfilter_period.max(COMBFILTER_MINPERIOD);
             self.postfilter_period_old = self.postfilter_period_old.max(COMBFILTER_MINPERIOD);
             comb_filter(
@@ -543,17 +707,39 @@ impl CeltDecoder {
                 );
             }
         }
-        self.postfilter_period_old = self.postfilter_period;
-        self.postfilter_gain_old = self.postfilter_gain;
-        self.postfilter_tapset_old = self.postfilter_tapset;
-        self.postfilter_period = postfilter_pitch;
-        self.postfilter_gain = postfilter_gain;
-        self.postfilter_tapset = postfilter_tapset;
-        if lm != 0 {
+        if apply_comb {
             self.postfilter_period_old = self.postfilter_period;
             self.postfilter_gain_old = self.postfilter_gain;
             self.postfilter_tapset_old = self.postfilter_tapset;
+            self.postfilter_period = postfilter_pitch;
+            self.postfilter_gain = postfilter_gain;
+            self.postfilter_tapset = postfilter_tapset;
+            if lm != 0 {
+                self.postfilter_period_old = self.postfilter_period;
+                self.postfilter_gain_old = self.postfilter_gain;
+                self.postfilter_tapset_old = self.postfilter_tapset;
+            }
         }
+        let coefficient = PREEMPH;
+        for channel in 0..self.channels {
+            let mut memory = self.preemph_mem[channel];
+            for index in 0..frame_size {
+                let value = self.decode_mem[channel][out_start + index] + 1e-30 + memory;
+                memory = coefficient * value;
+                output[index * self.channels + channel] = value / 32768.0;
+            }
+            self.preemph_mem[channel] = memory;
+        }
+        output
+    }
+
+    /// Runs the de-emphasis filter over the last `frame_size` samples of `decode_mem`.
+    ///
+    /// The reference decoder uses this for a pitch-concealed frame, which is written straight
+    /// into the signal buffer without the MDCT and the post-filter.
+    fn deemphasis(&mut self, frame_size: usize) -> Vec<f32> {
+        let out_start = DECODE_BUFFER_SIZE - frame_size;
+        let mut output = vec![0.0f32; frame_size * self.channels];
         let coefficient = PREEMPH;
         for channel in 0..self.channels {
             let mut memory = self.preemph_mem[channel];

@@ -122,19 +122,22 @@ impl Resampler {
     ) -> usize {
         let mut written = 0usize;
         let mut index_q16 = 0i32;
-        while index_q16 < max_index_q16 {
+        while index_q16 < max_index_q16 && written < out.len() {
             let table_index = ((((index_q16 & 0xFFFF) as i64 * 12) >> 16) as usize).min(11);
             let base = (index_q16 >> 16) as usize;
             let first = &SILK_RESAMPLER_FRAC_FIR_12[table_index];
             let second = &SILK_RESAMPLER_FRAC_FIR_12[11 - table_index];
-            let mut res_q15 = i32::from(buf[base]) * i32::from(first[0]);
-            res_q15 += i32::from(buf[base + 1]) * i32::from(first[1]);
-            res_q15 += i32::from(buf[base + 2]) * i32::from(first[2]);
-            res_q15 += i32::from(buf[base + 3]) * i32::from(first[3]);
-            res_q15 += i32::from(buf[base + 4]) * i32::from(second[3]);
-            res_q15 += i32::from(buf[base + 5]) * i32::from(second[2]);
-            res_q15 += i32::from(buf[base + 6]) * i32::from(second[1]);
-            res_q15 += i32::from(buf[base + 7]) * i32::from(second[0]);
+            let tap = |offset: usize| -> i32 {
+                buf.get(base + offset).copied().map(i32::from).unwrap_or(0)
+            };
+            let mut res_q15 = tap(0) * i32::from(first[0]);
+            res_q15 += tap(1) * i32::from(first[1]);
+            res_q15 += tap(2) * i32::from(first[2]);
+            res_q15 += tap(3) * i32::from(first[3]);
+            res_q15 += tap(4) * i32::from(second[3]);
+            res_q15 += tap(5) * i32::from(second[2]);
+            res_q15 += tap(6) * i32::from(second[1]);
+            res_q15 += tap(7) * i32::from(second[0]);
             out[written] = sat16(rshift_round(res_q15, 15));
             written += 1;
             index_q16 = index_q16.wrapping_add(increment);

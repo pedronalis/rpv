@@ -165,7 +165,11 @@ impl Decoder {
             decoder.set_discard_padding_ns(padding);
         }
         let head_skip = self.head_skip;
-        let result = self.inner.decoder().send(packet).and_then(|()| {
+        let sent = match &mut self.inner {
+            Inner::Opus(decoder) => decoder.send_or_conceal(packet),
+            inner => inner.decoder().send(packet),
+        };
+        let result = sent.and_then(|()| {
             if self.vorbis_priming
                 && let Inner::Vorbis(decoder) = &self.inner
             {
@@ -378,6 +382,140 @@ fn stereo(frame: &mut AudioFrame, layout: u64) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn opus_packets() -> (StreamInfo, Vec<Packet>) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/opus.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let info = demux.streams()[0].clone();
+        let mut packets = Vec::new();
+        while let Some(packet) = demux.read_packet().unwrap() {
+            packets.push(packet);
+        }
+        assert!(packets.len() >= 6);
+        (info, packets)
+    }
+    fn drain_pcm(decoder: &mut Decoder) -> Vec<AudioFrame> {
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.receive().unwrap() {
+            frames.push(frame);
+        }
+        frames
+    }
+    #[test]
+    fn opus_corrupt_packet_uses_loss_history_and_keeps_the_next_frame() {
+        let (info, packets) = opus_packets();
+        let mut actual = Decoder::new(&info, None, true).unwrap();
+        let mut expected = Decoder::new(&info, None, true).unwrap();
+        for packet in &packets[..3] {
+            for decoder in [&mut actual, &mut expected] {
+                decoder.send(packet, None).unwrap();
+                drain_pcm(decoder);
+            }
+        }
+        let mut lost = packets[3].clone();
+        lost.data.clear();
+        expected.send(&lost, None).unwrap();
+        let mut corrupt = packets[3].clone();
+        corrupt.data = vec![0xff, 0xff];
+        actual
+            .send(&corrupt, None)
+            .expect("corrupt Opus packet must be concealed");
+        let a = drain_pcm(&mut actual);
+        let e = drain_pcm(&mut expected);
+        assert_eq!(a.len(), 1);
+        assert_eq!(e.len(), 1);
+        assert_eq!(a[0].samples, e[0].samples);
+        assert_eq!(a[0].pts, e[0].pts);
+        assert!(
+            a[0].samples.iter().any(|x| x.abs() > 1e-6),
+            "concealment became silence"
+        );
+        for decoder in [&mut actual, &mut expected] {
+            decoder.send(&packets[4], None).unwrap();
+        }
+        let a = drain_pcm(&mut actual);
+        let e = drain_pcm(&mut expected);
+        assert_eq!(a.len(), e.len());
+        assert_eq!(
+            a[0].samples, e[0].samples,
+            "corruption reset the Opus history"
+        );
+        assert_eq!(a[0].pts, e[0].pts);
+        assert_eq!(actual.backend(), "native");
+    }
+    #[test]
+    fn opus_corrupt_synthesis_rolls_back_before_loss_concealment() {
+        let (info, packets) = opus_packets();
+        let mut actual = Decoder::new(&info, None, true).unwrap();
+        let mut expected = Decoder::new(&info, None, true).unwrap();
+        for packet in &packets[..3] {
+            for decoder in [&mut actual, &mut expected] {
+                decoder.send(packet, None).unwrap();
+                drain_pcm(decoder);
+            }
+        }
+        let mut corrupt = packets[3].clone();
+        corrupt.data = vec![
+            252, 108, 43, 214, 111, 30, 16, 205, 140, 87, 203, 1, 37, 168, 196, 65, 83, 255, 208,
+            128, 129, 136, 209, 130, 96, 171, 66, 194, 123, 187, 154, 125, 92, 153, 131, 95, 80,
+        ];
+        let mut head = info.clone();
+        head.extradata[10..12].fill(0);
+        let mut probe = rpv_opus::Decoder::new(&head).unwrap();
+        assert!(
+            rpv_opus::packet::parse_streams(probe.head(), &corrupt.data).is_ok(),
+            "must reach synthesis"
+        );
+        assert!(
+            probe.send(&corrupt).is_err(),
+            "truncated entropy payload must fail"
+        );
+        let mut lost = packets[3].clone();
+        lost.data.clear();
+        expected.send(&lost, None).unwrap();
+        actual.send(&corrupt, None).unwrap();
+        let a = drain_pcm(&mut actual);
+        let e = drain_pcm(&mut expected);
+        assert!(
+            a[0].samples == e[0].samples,
+            "failed synthesis contaminated PLC history"
+        );
+        for decoder in [&mut actual, &mut expected] {
+            decoder.send(&packets[4], None).unwrap();
+        }
+        let a = drain_pcm(&mut actual);
+        let e = drain_pcm(&mut expected);
+        assert!(
+            a[0].samples == e[0].samples,
+            "failed synthesis contaminated the following frame"
+        );
+    }
+
+    #[test]
+    fn opus_missing_packet_gap_matches_explicit_loss_before_the_following_packet() {
+        let (info, packets) = opus_packets();
+        let mut actual = Decoder::new(&info, None, true).unwrap();
+        let mut expected = Decoder::new(&info, None, true).unwrap();
+        for packet in &packets[..3] {
+            for decoder in [&mut actual, &mut expected] {
+                decoder.send(packet, None).unwrap();
+                drain_pcm(decoder);
+            }
+        }
+        let mut lost = packets[3].clone();
+        lost.data.clear();
+        expected.send(&lost, None).unwrap();
+        expected.send(&packets[4], None).unwrap();
+        actual.send(&packets[4], None).unwrap();
+        let a = drain_pcm(&mut actual);
+        let e = drain_pcm(&mut expected);
+        assert_eq!(a.len(), 2, "missing packet left a timeline hole");
+        assert_eq!(a.len(), e.len());
+        for (a, e) in a.iter().zip(&e) {
+            assert_eq!(a.samples, e.samples);
+            assert_eq!(a.pts, e.pts);
+        }
+    }
 
     #[test]
     fn truehd_short_final_access_unit_keeps_its_speaker_layout() {

@@ -478,3 +478,65 @@ RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH quiet-run nice -n 19 taskset -c 0-3 \
 Use a separately owned CPU unit with Nice=19 when the terminal overrides process
 niceness. This integration ran with CPUAffinity=0-3, CPUQuota=300%, MemoryMax=4G,
 MemorySwapMax=0. Protected phase 3.8/native-audio manifests remain frozen.
+
+
+## Opus PLC/FEC integration — 2026-11-08
+
+Only the approved `rpv-opus` delta through `8d5a93d` (including its implementation
+parent `2d3dbdd`) was imported. The player now calls `send_or_conceal`: missing
+PTS intervals and invalid packets use PLC from the last valid synthesis state;
+failed synthesis is rolled back before PLC. Unsupported variants still reach
+the existing bridge route. Queues remain bounded at 64 outputs. No FEC is
+invented by the demuxer: callers with an identified loss can use
+`send_fec_for(packet, missing_samples)` with the actual missing 48 kHz duration.
+The reference contracts are the [Opus decoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__decoder.html)
+and [decoder source](https://raw.githubusercontent.com/xiph/opus/v1.5.2/src/opus_decoder.c).
+
+All commands below are CPU-only. In this session `/tmp/rpv-cpu` wraps quiet-run
+in a user transient unit with absolute Nice=19, affinity 0–3, CPUQuota=300%,
+MemoryMax=4G/MemorySwapMax=0, system FFmpeg and target/fase3-build. Equivalent
+resource limits are required when reproducing without that temporary helper.
+
+```sh
+/tmp/rpv-cpu cargo test --release -j 4 -p rpv-opus
+RPV_OPUS_PLC_FILES=/absolute/path/to/real-opus.txt /tmp/rpv-cpu cargo test --release -j 4 -p rpv-opus --test plc -- --ignored --nocapture --test-threads=1
+RPV_FUZZ_SECS=5 /tmp/rpv-cpu cargo test --release -j 4 -p rpv-opus --test plc_fuzz -- --ignored --nocapture
+/tmp/rpv-cpu cargo test --release -j 4 -p rpv --lib playback_audio::tests
+RPV_AUDIO_FILE=/absolute/path/to/bokurano18-matrix.mkv RPV_AUDIO_ORDINAL=7 /tmp/rpv-cpu cargo test --release -j 4 -p rpv --lib playback_audio::oracle::whole_file_pcm_matches_ffmpeg -- --ignored --exact --nocapture
+```
+
+The external PLC list contains one absolute Opus filename per line. This run used
+Lantern Alley, Softly the Night Falls and Autumn's Breath from Nine Cats One
+Life's Hocus Pocus: **first 2,000 packets only**, three loss patterns per file
+(1%, 5%, burst of three), not whole-track proofs. Nine patterns passed; worst
+peak0.0141206, RMS0.0001182 (`/tmp/quiet-run-v2mfo62n.log`). SILK/hybrid burst
+fixtures passed peak0.0061646/0.0079722, RMS0.0002292/0.0002828.
+
+Fresh-state FEC with pre-skip explicitly disabled compares all 1,920/3,840/5,760
+mono samples for paired 20/40/60 ms packets: all match libopus exactly. The
+40/60 ms 3-second streams both retain their complete 144,000 presented samples.
+**Clean SILK drift remains** on these sustained tones: clean peak/RMS
+0.02526855/0.00437592 (40 ms), 0.02413940/0.00392052 (60 ms). With loss they are
+0.02526855/0.00438046 and0.02499390/0.00398553. Warmed 60 ms FEC has a0.00054932
+peak in its first internal frame; the preceding clean packet already differs
+by0.00402832. Each post-loss window is checked against its own clean window
+with fixed peak2e-3/RMS1e-3 allowances; no old threshold was relaxed. These
+whole streams are **not** bit-exact. Oracle also rejects NaN/infinite PCM,
+truncated floats, missing packets and missing native suffixes.
+
+Regressions (red→green) cover duration/PTS/DiscardPadding, invalid loss bounds,
+TOC/short DTX, 40/60 ms FEC internal frames, per-stream PLC/FEC history, explicit
+FEC duration, initial FEC, cropped corrupt tails, coarse container ticks and
+post-mutation rollback. Normal tests are self-contained; new fixture provenance
+and hashes live in `crates/rpv-opus/tests/data/README.md`.
+Local short fuzz: seed0x5250565f504c43,17,038 decoders/76,645 packets/5s,
+zero panics or invalid output (`/tmp/quiet-run-ea_ok041.log`); this is not a new
+600-second proof. Original task32's long campaign is the Claude-reviewed run.
+
+Player whole Opus PCM recheck:134,206,464 samples, first PTS0/last1397974,
+peak0.003160726/RMS0.000013206/relative0.000221699, same as before this
+integration (`/tmp/quiet-run-qa_lznwj.log`); native backend through EOF.
+17 short-codec bridge comparisons passed (`/tmp/quiet-run-pop73x96.log`).
+No presentation, GPU or physical-audio proof was run for this delta. Both
+protected candidates retain their manifests; the new source is not promoted
+into either pending timing proof.

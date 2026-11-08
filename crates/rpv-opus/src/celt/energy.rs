@@ -75,17 +75,17 @@ pub fn unquant_coarse(
         for (channel, previous_value) in previous.iter_mut().enumerate().take(channels) {
             let index = channel * NB_EBANDS + band;
             let tell = decoder.tell();
-            let delta = if budget - tell >= 15 {
+            let delta = if budget.saturating_sub(tell) >= 15 {
                 let slot = 2 * band.min(20);
                 laplace_decode(
                     decoder,
                     u32::from(model[slot]) << 7,
                     u32::from(model[slot + 1]) << 6,
                 )
-            } else if budget - tell >= 2 {
+            } else if budget.saturating_sub(tell) >= 2 {
                 let symbol = decoder.decode_icdf(&SMALL_ENERGY_ICDF, 2);
                 ((symbol >> 1) as i32) ^ -((symbol & 1) as i32)
-            } else if budget - tell >= 1 {
+            } else if budget.saturating_sub(tell) >= 1 {
                 -i32::from(decoder.decode_bit_logp(1))
             } else {
                 -1
