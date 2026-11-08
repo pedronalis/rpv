@@ -1,15 +1,16 @@
 //! FATE framemd5 conformance for the VC-1/WMV3 vectors.
 //!
-//! Every supported vector must match the installed FFmpeg oracle frame for
-//! frame. A missing vector or a read error fails with its path instead of
-//! being counted as a divergence.
+//! Every vector listed as supported must match the installed FFmpeg oracle
+//! frame for frame. A missing vector or a read error fails with its path
+//! instead of being counted as a divergence. Vectors that still need a
+//! feature this decoder does not implement are reported by name.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rpv_vc1::{
-    PictureType, advanced, inter, intra, parse_entry_point, parse_sequence_header,
-    split_start_codes,
+    Esc3, PictureType, advanced, inter, intra, parse_entry_point, parse_sequence_header,
+    parse_slices, split_start_codes,
 };
 
 fn vectors() -> PathBuf {
@@ -59,7 +60,9 @@ fn oracle_hashes(path: &Path) -> Result<Vec<String>, String> {
     Ok(hashes)
 }
 
-fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+/// Decode an Advanced-profile elementary stream, including resync-marker
+/// slices, and return one concatenated Y/U/V frame per picture.
+fn decode_advanced(path: &Path) -> Result<Vec<Vec<u8>>, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let pieces = split_start_codes(&data);
     let sequence = parse_sequence_header(
@@ -69,7 +72,7 @@ fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
             .map(|(_, payload)| *payload)
             .ok_or_else(|| format!("{}: sequence header", path.display()))?,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("{}: {error}", path.display()))?;
     let entry = parse_entry_point(
         pieces
             .iter()
@@ -78,24 +81,56 @@ fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
             .ok_or_else(|| format!("{}: entry point", path.display()))?,
         &sequence,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+
     let mut frames = Vec::new();
     let mut previous: Option<intra::Planes> = None;
-    for (index, (_, payload)) in pieces.iter().filter(|(code, _)| *code == 0x0d).enumerate() {
+    let mut esc3 = Esc3::default();
+    let mut index = 0;
+    let mut picture = 0;
+    while index < pieces.len() {
+        let (code, payload) = pieces[index];
+        if code != 0x0d {
+            index += 1;
+            continue;
+        }
+        let mut next = index + 1;
+        let mut extras = Vec::new();
+        while next < pieces.len() && pieces[next].0 == 0x0b {
+            extras.push(pieces[next].1);
+            next += 1;
+        }
         let header = advanced::parse_advanced_frame_header(payload, &sequence, &entry)
-            .map_err(|error| format!("frame {index}: {error}"))?;
+            .map_err(|error| format!("{}: frame {picture}: {error}", path.display()))?;
+        let slices = parse_slices(&extras, &sequence, &entry, &header)
+            .map_err(|error| format!("{}: frame {picture}: {error}", path.display()))?;
         let planes = match header.picture_type {
-            PictureType::I | PictureType::Bi => intra::decode_intra_frame(payload, &entry, &header)
-                .map_err(|e| format!("frame {index}: {e}"))?,
-            PictureType::SkippedP => intra::decode_skipped_frame(previous.as_ref().unwrap()),
-            PictureType::P => {
-                inter::decode_p_frame(payload, &entry, &header, previous.as_ref().unwrap())
-                    .map_err(|e| format!("frame {index}: {e}"))?
+            PictureType::I | PictureType::Bi => {
+                intra::decode_intra_frame_slices_state(payload, &entry, &header, &slices, &mut esc3)
             }
-            PictureType::B => return Err("B pictures are not implemented".into()),
-        };
+            PictureType::SkippedP => Ok(intra::decode_skipped_frame(
+                previous.as_ref().ok_or_else(|| {
+                    format!(
+                        "{}: frame {picture}: skipped without reference",
+                        path.display()
+                    )
+                })?,
+            )),
+            PictureType::P => {
+                let reference = previous.as_ref().ok_or_else(|| {
+                    format!("{}: frame {picture}: P without reference", path.display())
+                })?;
+                inter::decode_p_frame_slices_state(
+                    payload, &entry, &header, reference, &slices, &mut esc3,
+                )
+            }
+            PictureType::B => Err(rpv_core::Error::Unsupported("B pictures".into())),
+        }
+        .map_err(|error| format!("{}: frame {picture}: {error}", path.display()))?;
         frames.push([&planes.y[..], &planes.u[..], &planes.v[..]].concat());
         previous = Some(planes);
+        picture += 1;
+        index = next;
     }
     Ok(frames)
 }
@@ -104,20 +139,35 @@ fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
 #[ignore = "external FATE VC-1 corpus against the FFmpeg framemd5 oracle"]
 fn conformance_framemd5() {
     let root = vectors();
-    // Progressive Advanced-profile vector with one slice per picture. The
-    // other FATE vectors are out of scope in the task report: SA00040 needs
-    // the 8x4/4x8/4x4 transforms, SA10091 and SA20021 use resync-marker
-    // slices (0x0B) inside a picture, SA10143/ilaced_twomv are interlaced,
-    // and SMM0005/SMM0015 are Simple/Main profile.
-    let corpus = ["SA00050.vc1"];
+    // The vectors this task proves exact. The remaining FATE files are
+    // reported below with the feature that is still missing.
+    let supported = ["SA00040.vc1", "SA00050.vc1"];
+    let unsupported = [
+        (
+            "SA10091.vc1",
+            "P pictures with resync-marker slices (intra pictures are exact)",
+        ),
+        (
+            "SA20021.vc1",
+            "P pictures with resync-marker slices (intra pictures are exact)",
+        ),
+        ("SA10143.vc1", "interlaced frame pictures and B pictures"),
+        (
+            "ilaced_twomv.vc1",
+            "interlaced frame pictures and B pictures",
+        ),
+        ("SMM0005.rcv", "Simple/Main profile and WMV3"),
+        ("SMM0015.rcv", "Simple/Main profile and WMV3"),
+    ];
+
     let mut files = 0;
     let mut frames = 0;
     let mut equal = 0;
     let mut different = 0;
-    for name in corpus {
+    for name in supported {
         let path = root.join(name);
         assert!(path.exists(), "missing FATE vector {}", path.display());
-        let ours = decode_progressive(&path).unwrap_or_else(|error| panic!("{error}"));
+        let ours = decode_advanced(&path).unwrap_or_else(|error| panic!("{error}"));
         let want = oracle_hashes(&path).unwrap_or_else(|error| panic!("{error}"));
         let hashes: Vec<String> = ours.iter().map(|frame| md5(frame)).collect();
         let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
@@ -134,11 +184,16 @@ fn conformance_framemd5() {
         files += 1;
         frames += want.len();
     }
+    for (name, reason) in unsupported {
+        let path = root.join(name);
+        assert!(path.exists(), "missing FATE vector {}", path.display());
+        println!("{name}: not proved ({reason})");
+    }
     println!("{equal} files equal, {different} different, {frames} frames");
-    assert!(files >= 1, "expected at least one FATE vector, saw {files}");
+    assert!(files >= 2, "expected at least two proved FATE vectors");
     assert_eq!(different, 0, "{different} divergent FATE vectors");
     assert!(
-        frames >= 30,
-        "expected at least 30 oracle frames, got {frames}"
+        frames >= 45,
+        "expected at least 45 oracle frames, got {frames}"
     );
 }

@@ -122,6 +122,9 @@ pub(crate) struct State<'a> {
     /// For intra blocks inside a P picture the reference restricts DC/AC
     /// prediction to intra-coded neighbours; `None` means normal availability.
     avail_override: Option<(bool, bool)>,
+    /// The current block row is the first row of a slice, so the row above is
+    /// not a valid predictor even though it belongs to the same picture.
+    slice_first_line: bool,
 }
 
 pub fn ac_codingset(inter: bool, table_index: u8, pqindex: u8) -> usize {
@@ -155,6 +158,7 @@ impl<'a> State<'a> {
             y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
             ac_pred_bit: false,
             avail_override: None,
+            slice_first_line: false,
         }
     }
 
@@ -171,7 +175,10 @@ impl<'a> State<'a> {
             Plane::U => &self.grids.u_dc,
             Plane::V => &self.grids.v_dc,
         };
-        let (a_avail, c_avail) = self.avail_override.unwrap_or((by > 0, bx > 0));
+        let (a_avail, c_avail) = self.avail_override.unwrap_or((
+            by > 0 && (!self.slice_first_line || n == 2 || n == 3),
+            bx > 0,
+        ));
         let mut a = if a_avail { dc[index - lw] as i32 } else { 0 };
         let mut b = if a_avail && c_avail {
             dc[index - lw - 1] as i32
@@ -310,7 +317,10 @@ impl<'a> State<'a> {
         let mut block = [0i16; 64];
         block[0] = (dcdiff * self.y_dc_scale) as i16;
 
-        let (a_avail, c_avail) = self.avail_override.unwrap_or((by > 0, bx > 0));
+        let (a_avail, c_avail) = self.avail_override.unwrap_or((
+            by > 0 && (!self.slice_first_line || n == 2 || n == 3),
+            bx > 0,
+        ));
         let use_pred = self.ac_pred() && (a_avail || c_avail);
 
         let halfpq = i32::from(self.header.halfpq);
@@ -569,7 +579,7 @@ impl<'a> State<'a> {
                         }
                     } else {
                         let mut n = 0;
-                        while n < 6 && br.read_bool()? {
+                        while n < 6 && !br.read_bool()? {
                             n += 1;
                         }
                         self.esc3_level_length = n + 2;
@@ -624,12 +634,35 @@ pub fn decode_intra_frame(
     entry: &EntryPoint,
     header: &AdvancedFrameHeader,
 ) -> Result<Planes> {
+    decode_intra_frame_slices(payload, entry, header, &[])
+}
+
+/// Decode an intra picture that may be split into resync-marker slices.
+pub fn decode_intra_frame_slices(
+    payload: &[u8],
+    entry: &EntryPoint,
+    header: &AdvancedFrameHeader,
+    slices: &[crate::Slice],
+) -> Result<Planes> {
+    let mut esc3 = crate::Esc3::default();
+    decode_intra_frame_slices_state(payload, entry, header, slices, &mut esc3)
+}
+
+/// Decode an intra picture with decoder-lifetime escape-3 state.
+pub fn decode_intra_frame_slices_state(
+    payload: &[u8],
+    entry: &EntryPoint,
+    header: &AdvancedFrameHeader,
+    slices: &[crate::Slice],
+    esc3: &mut crate::Esc3,
+) -> Result<Planes> {
     let geometry = MbGeometry::new(entry.coded_width, entry.coded_height);
     let width = entry.coded_width as usize;
     let height = entry.coded_height as usize;
+    // The reference clears the level width at every picture boundary while
+    // the run width survives in the decoder context.
+    esc3.level_length = 0;
     let unescaped = crate::unescape(payload);
-    let mut br = BitReader::new(&unescaped);
-    br.skip(header.bits)?;
 
     let acpred_plane = header
         .acpred
@@ -643,93 +676,127 @@ pub fn decode_intra_frame(
         entry,
         coded_block: vec![0; geometry.width * 2 * geometry.height * 2],
         grids: Grids::new(width, height),
-        esc3_level_length: 0,
-        esc3_run_length: 0,
+        esc3_level_length: esc3.level_length,
+        esc3_run_length: esc3.run_length,
         y_dc_scale: acdata::DC_SCALE[header.pq as usize] as i32,
         ac_pred_bit: false,
         avail_override: None,
+        slice_first_line: false,
     };
 
-    for mby in 0..geometry.height {
-        for mbx in 0..geometry.width {
-            if header.pquantizer {
-                // PQUANT is fixed for the picture in this stream.
-            }
-            let mquant = header.pq as i32;
-            state.y_dc_scale = acdata::DC_SCALE[mquant.unsigned_abs() as usize] as i32;
-            state.grids.qscale[mby * geometry.width + mbx] = mquant as i16;
-
-            let cbp_symbol = vlc::decode(&mut br, &MB_I_TABLE)?;
-            if cbp_symbol >= 64 {
-                return Err(invalid("invalid intra CBP symbol"));
-            }
-            let ac_pred = if acpred_plane.raw {
-                br.read_bool()?
-            } else {
-                acpred_plane.get(mbx, mby, geometry.width)
-            };
-            state.set_ac_pred(ac_pred);
-            let _ = condover;
-            let _ = over_flags;
-
-            let mut cbp = cbp_symbol as u32;
-            for k in 0..6usize {
-                let mut val = (cbp >> (5 - k)) & 1;
-                if k < 4 {
-                    val = u32::from(coded_block_pred(&mut state, mbx, mby, k, val as u8));
+    let mut parts: Vec<(usize, usize, &[u8], usize)> = Vec::new();
+    let first_end = slices
+        .first()
+        .map(|s| s.mby_start)
+        .unwrap_or(geometry.height)
+        .min(geometry.height);
+    if first_end > 0 {
+        parts.push((0, first_end, unescaped.as_slice(), header.bits));
+    }
+    for (index, slice) in slices.iter().enumerate() {
+        let start = slice.mby_start.min(geometry.height);
+        let end = slices
+            .get(index + 1)
+            .map(|s| s.mby_start)
+            .unwrap_or(geometry.height)
+            .min(geometry.height);
+        if start < end {
+            parts.push((start, end, slice.payload.as_slice(), slice.bit_offset));
+        }
+    }
+    let ranges: Vec<(usize, usize)> = parts
+        .iter()
+        .map(|(start, end, _, _)| (*start, *end))
+        .collect();
+    for (start_row, end_row, data, bit_offset) in parts {
+        let mut br = BitReader::new_at(data, bit_offset)?;
+        state.esc3_level_length = 0;
+        for mby in start_row..end_row {
+            state.slice_first_line = mby == start_row;
+            for mbx in 0..geometry.width {
+                if header.pquantizer {
+                    // PQUANT is fixed for the picture in this stream.
                 }
-                cbp |= val << (5 - k);
-                let codingset = if k < 4 {
-                    ac_codingset(false, header.y_ac_table_index, header.pqindex)
+                let mquant = header.pq as i32;
+                state.y_dc_scale = acdata::DC_SCALE[mquant.unsigned_abs() as usize] as i32;
+                state.grids.qscale[mby * geometry.width + mbx] = mquant as i16;
+
+                let cbp_symbol = vlc::decode(&mut br, &MB_I_TABLE)?;
+                if cbp_symbol >= 64 {
+                    return Err(invalid("invalid intra CBP symbol"));
+                }
+                let ac_pred = if acpred_plane.raw {
+                    br.read_bool()?
                 } else {
-                    ac_codingset(true, header.c_ac_table_index, header.pqindex)
+                    acpred_plane.get(mbx, mby, geometry.width)
                 };
-                let plane = match k {
-                    0..=3 => Plane::Luma,
-                    4 => Plane::U,
-                    _ => Plane::V,
-                };
-                let n = if k < 4 { k } else { 4 };
-                state.decode_block(&mut br, plane, mbx, mby, n, val != 0, mquant, codingset)?;
-            }
-            overlap_h(
-                &mut state.grids,
-                mbx,
-                mby,
-                geometry.width,
-                over_flags,
-                header.pq,
-                condover,
-            );
-            // Vertical overlap trails one macroblock column behind so that the
-            // horizontal pass of the next macroblock runs first, matching the
-            // reference decoder's edge order at block corners.
-            if mbx > 0 {
-                overlap_v(
-                    &mut state.grids,
-                    mbx - 1,
-                    mby,
-                    geometry.width,
-                    geometry.height,
-                    over_flags,
-                    header.pq,
-                    condover,
-                );
-            }
-            if mbx + 1 == geometry.width {
-                overlap_v(
+                state.set_ac_pred(ac_pred);
+                let _ = condover;
+                let _ = over_flags;
+
+                let mut cbp = cbp_symbol as u32;
+                for k in 0..6usize {
+                    let mut val = (cbp >> (5 - k)) & 1;
+                    if k < 4 {
+                        val = u32::from(coded_block_pred(&mut state, mbx, mby, k, val as u8));
+                    }
+                    cbp |= val << (5 - k);
+                    let codingset = if k < 4 {
+                        ac_codingset(false, header.y_ac_table_index, header.pqindex)
+                    } else {
+                        ac_codingset(true, header.c_ac_table_index, header.pqindex)
+                    };
+                    let plane = match k {
+                        0..=3 => Plane::Luma,
+                        4 => Plane::U,
+                        _ => Plane::V,
+                    };
+                    let n = if k < 4 { k } else { 4 };
+                    state.decode_block(&mut br, plane, mbx, mby, n, val != 0, mquant, codingset)?;
+                }
+                overlap_h(
                     &mut state.grids,
                     mbx,
                     mby,
                     geometry.width,
-                    geometry.height,
                     over_flags,
                     header.pq,
                     condover,
                 );
+                // Vertical overlap trails one macroblock column behind so that the
+                // horizontal pass of the next macroblock runs first, matching the
+                // reference decoder's edge order at block corners.
+                if mbx > 0 {
+                    overlap_v(
+                        &mut state.grids,
+                        mbx - 1,
+                        mby,
+                        geometry.width,
+                        geometry.height,
+                        over_flags,
+                        header.pq,
+                        condover,
+                        state.slice_first_line,
+                    );
+                }
+                if mbx + 1 == geometry.width {
+                    overlap_v(
+                        &mut state.grids,
+                        mbx,
+                        mby,
+                        geometry.width,
+                        geometry.height,
+                        over_flags,
+                        header.pq,
+                        condover,
+                        state.slice_first_line,
+                    );
+                }
             }
         }
     }
+    esc3.level_length = state.esc3_level_length;
+    esc3.run_length = state.esc3_run_length;
     let grids = state.grids;
     let mut y = vec![0u8; width * height];
     let mut u = vec![0u8; (width / 2) * (height / 2)];
@@ -751,7 +818,25 @@ pub fn decode_intra_frame(
         }
     }
     if entry.loop_filter {
-        loop_filter_frame(&mut y, &mut u, &mut v, width, height, header.pq as i32);
+        // The in-loop filter never crosses a resync-marker slice boundary;
+        // run the same filter on each slice as its own small picture.
+        for (start_row, end_row) in ranges {
+            let y0 = (start_row * 16).min(height);
+            let y1 = (end_row * 16).min(height);
+            if y0 >= y1 {
+                continue;
+            }
+            let c0 = y0 / 2;
+            let c1 = y1 / 2;
+            let cw = width / 2;
+            let mut sy = y[y0 * width..y1 * width].to_vec();
+            let mut su = u[c0 * cw..c1 * cw].to_vec();
+            let mut sv = v[c0 * cw..c1 * cw].to_vec();
+            loop_filter_frame(&mut sy, &mut su, &mut sv, width, y1 - y0, header.pq as i32);
+            y[y0 * width..y1 * width].copy_from_slice(&sy);
+            u[c0 * cw..c1 * cw].copy_from_slice(&su);
+            v[c0 * cw..c1 * cw].copy_from_slice(&sv);
+        }
     }
     Ok(Planes {
         width,
@@ -779,13 +864,10 @@ fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u
     let by = mby * 2 + (n >> 1);
     let idx = by * lw + bx;
     let cb = &mut state.coded_block;
+    let above = by > 0 && (!state.slice_first_line || n == 2 || n == 3);
     let a = if bx > 0 { cb[idx - 1] } else { 0 };
-    let b = if bx > 0 && by > 0 {
-        cb[idx - lw - 1]
-    } else {
-        0
-    };
-    let c = if by > 0 { cb[idx - lw] } else { 0 };
+    let b = if bx > 0 && above { cb[idx - lw - 1] } else { 0 };
+    let c = if above { cb[idx - lw] } else { 0 };
     let pred = if b == c { a } else { c };
     let value = pred ^ diff;
     cb[idx] = value;
@@ -813,7 +895,10 @@ fn overlap_h(
     pq: u8,
     condover: u8,
 ) {
-    use crate::advanced::CONDOVER_ALL;
+    use crate::advanced::{CONDOVER_ALL, CONDOVER_NONE};
+    if condover == CONDOVER_NONE && pq < 9 {
+        return;
+    }
     let all = pq >= 9 || condover == CONDOVER_ALL;
     let cur_over = over_bit(over_flags, mbx, mby, mbw);
     let left_over = if mbx > 0 {
@@ -873,8 +958,12 @@ fn overlap_v(
     over_flags: Option<&crate::bitplane::Bitplane>,
     pq: u8,
     condover: u8,
+    slice_first_line: bool,
 ) {
-    use crate::advanced::CONDOVER_ALL;
+    use crate::advanced::{CONDOVER_ALL, CONDOVER_NONE};
+    if condover == CONDOVER_NONE && pq < 9 {
+        return;
+    }
     let all = pq >= 9 || condover == CONDOVER_ALL;
     let cur_over = over_bit(over_flags, mbx, mby, mbw);
     let top_over = if mby > 0 {
@@ -883,7 +972,7 @@ fn overlap_v(
         false
     };
 
-    let v_top = mby > 0 && (all || (cur_over && top_over));
+    let v_top = mby > 0 && !slice_first_line && (all || (cur_over && top_over));
     if v_top {
         let mut top = block_pair_luma(grids, mbx, mby - 1, 2);
         let mut bottom = block_pair_luma(grids, mbx, mby, 0);
@@ -998,7 +1087,7 @@ const RIGHT_EDGE: u32 = 1 << 1;
 const TOP_EDGE: u32 = 1 << 2;
 const BOTTOM_EDGE: u32 = 1 << 3;
 
-fn filter_line(buf: &mut [u8], off: isize, stride: isize, pq: i32) -> bool {
+pub(crate) fn filter_line(buf: &mut [u8], off: isize, stride: isize, pq: i32) -> bool {
     let get = |i: isize| buf[(off + i * stride) as usize] as i32;
     let a0 = (2 * (get(-2) - get(1)) - 5 * (get(-1) - get(0)) + 4) >> 3;
     let a0_sign = a0 >> 31;
@@ -1031,7 +1120,14 @@ fn filter_line(buf: &mut [u8], off: isize, stride: isize, pq: i32) -> bool {
     false
 }
 
-fn loop_filter_edge(buf: &mut [u8], base: isize, step: isize, stride: isize, len: usize, pq: i32) {
+pub(crate) fn loop_filter_edge(
+    buf: &mut [u8],
+    base: isize,
+    step: isize,
+    stride: isize,
+    len: usize,
+    pq: i32,
+) {
     for i in (0..len).step_by(4) {
         let off = base + i as isize * step;
         if filter_line(buf, off + 2 * step, stride, pq) {
@@ -1042,11 +1138,11 @@ fn loop_filter_edge(buf: &mut [u8], base: isize, step: isize, stride: isize, len
     }
 }
 
-fn v_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
+pub(crate) fn v_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
     loop_filter_edge(buf, base, 1, stride as isize, len, pq);
 }
 
-fn h_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
+pub(crate) fn h_filter(buf: &mut [u8], base: isize, stride: usize, len: usize, pq: i32) {
     loop_filter_edge(buf, base, stride as isize, 1, len, pq);
 }
 

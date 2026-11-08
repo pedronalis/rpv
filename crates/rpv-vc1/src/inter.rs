@@ -34,6 +34,7 @@ struct MvGrid {
     mv: Vec<[i16; 2]>,
     intra: Vec<u8>,
     chroma_intra: Vec<u8>,
+    slice_first_line: bool,
 }
 
 impl MvGrid {
@@ -44,6 +45,7 @@ impl MvGrid {
             mv: vec![[0, 0]; (mbw * 2 + 1) * mbh * 2],
             intra: vec![0; (mbw * 2 + 1) * mbh * 2],
             chroma_intra: vec![0; mbw * mbh],
+            slice_first_line: false,
         }
     }
 
@@ -207,7 +209,7 @@ fn pred_mv(
     let width = state.mbw;
     let height = state.mbh;
 
-    let a_valid = mby > 0 || n == 2 || n == 3;
+    let a_valid = (mby > 0 || n == 2 || n == 3) && !(state.slice_first_line && n < 2);
     let mut b_valid = a_valid;
     let c_valid = mbx > 0 || n == 1 || n == 3;
     let off: isize;
@@ -383,6 +385,17 @@ fn add_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usiz
     }
 }
 
+fn decode012(br: &mut BitReader) -> Result<u8> {
+    if !br.read_bool()? {
+        Ok(0)
+    } else {
+        Ok(br.read(1)? as u8 + 1)
+    }
+}
+
+/// Decode the AC coefficients of one inter block and add its residual to the
+/// motion-compensated destination. Returns the block pattern used by the
+/// overlap and loop filters (one bit per 4x4 quadrant).
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_block(
     br: &mut BitReader,
@@ -391,11 +404,15 @@ fn decode_inter_block(
     esc3_run_length: &mut u32,
     mquant: i32,
     codingset: usize,
+    ttmb: i32,
+    first_block: bool,
     dst: &mut [u8],
     stride: usize,
-    x: usize,
-    y: usize,
-) -> Result<()> {
+    tt_index: usize,
+) -> Result<(u32, u8)> {
+    use interdata::{
+        TT_4X4, TT_4X8, TT_4X8_LEFT, TT_4X8_RIGHT, TT_8X4, TT_8X4_BOTTOM, TT_8X4_TOP, TT_8X8,
+    };
     let mut block = [0i16; 64];
     let quant = mquant.unsigned_abs() as i32;
     let scale = quant * 2
@@ -404,30 +421,166 @@ fn decode_inter_block(
         } else {
             0
         };
-    let mut last = false;
-    let mut i = 0usize;
-    while !last {
-        let (l, skip, value) =
-            decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
-        last = l;
-        i += skip;
-        if i > 63 {
-            break;
-        }
-        let mut coefficient = value as i32 * scale;
-        if !header.pquantizer {
-            coefficient += if coefficient < 0 { -quant } else { quant };
-        }
-        block[acdata::ZIGZAG[0][i] as usize] = coefficient as i16;
-        i += 1;
-    }
-    if i == 1 {
-        dsp::inv_trans_8x8_dc(&mut dst[y * stride + x..], stride, &block);
+    let mut ttblk = if ttmb == -1 {
+        interdata::ttblk_to_tt[tt_index][vlc::decode(br, &interdata::vc1_ttblk[tt_index])?]
     } else {
-        dsp::inv_trans_8x8(&mut block);
-        add_block(&block, dst, stride, x, y);
+        (ttmb & 7) as u8
+    };
+    let mut subblkpat = 0u8;
+    if ttblk == TT_4X4 {
+        subblkpat = !(vlc::decode(br, &interdata::vc1_subblkpat[tt_index])? as u8 + 1) & 0xF;
     }
-    Ok(())
+    if ttblk != TT_8X8
+        && ttblk != TT_4X4
+        && (header.ttmbf || (ttmb != -1 && (ttmb & 8) != 0 && !first_block))
+    {
+        subblkpat = decode012(br)?;
+        if subblkpat != 0 {
+            subblkpat ^= 3;
+        }
+        if ttblk == TT_8X4_TOP || ttblk == TT_8X4_BOTTOM {
+            ttblk = TT_8X4;
+        }
+        if ttblk == TT_4X8_RIGHT || ttblk == TT_4X8_LEFT {
+            ttblk = TT_4X8;
+        }
+    }
+    if ttblk == TT_8X4_TOP || ttblk == TT_8X4_BOTTOM {
+        subblkpat = 2 - u8::from(ttblk == TT_8X4_TOP);
+        ttblk = TT_8X4;
+    }
+    if ttblk == TT_4X8_RIGHT || ttblk == TT_4X8_LEFT {
+        subblkpat = 2 - u8::from(ttblk == TT_4X8_LEFT);
+        ttblk = TT_4X8;
+    }
+
+    let pat: u32;
+    match ttblk {
+        TT_8X8 => {
+            pat = 0xF;
+            let mut last = false;
+            let mut i = 0usize;
+            while !last {
+                let (l, skip, value) =
+                    decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
+                last = l;
+                i += skip;
+                if i > 63 {
+                    break;
+                }
+                let mut coefficient = value as i32 * scale;
+                if !header.pquantizer {
+                    coefficient += if coefficient < 0 { -quant } else { quant };
+                }
+                block[acdata::ZIGZAG[0][i] as usize] = coefficient as i16;
+                i += 1;
+            }
+            if i == 1 {
+                dsp::inv_trans_8x8_dc(dst, stride, &block);
+            } else {
+                dsp::inv_trans_8x8(&mut block);
+                add_block(&block, dst, stride, 0, 0);
+            }
+        }
+        TT_4X4 => {
+            pat = u32::from(!subblkpat & 0xF);
+            for j in 0..4usize {
+                let last = subblkpat & (1 << (3 - j)) != 0;
+                let off = (j & 1) * 4 + (j & 2) * 16;
+                let mut i = 0usize;
+                let mut ended = false;
+                while !ended && !last {
+                    let (l, skip, value) =
+                        decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
+                    ended = l;
+                    i += skip;
+                    if i > 15 {
+                        break;
+                    }
+                    let mut coefficient = value as i32 * scale;
+                    if !header.pquantizer {
+                        coefficient += if coefficient < 0 { -quant } else { quant };
+                    }
+                    block[off + interdata::zz_4x4[i] as usize] = coefficient as i16;
+                    i += 1;
+                }
+                if !last {
+                    let base = (j & 2) * 2 * stride + (j & 1) * 4;
+                    if i == 1 {
+                        dsp::inv_trans_4x4_dc(&mut dst[base..], stride, &block[off..]);
+                    } else {
+                        dsp::inv_trans_4x4(&mut dst[base..], stride, &mut block[off..]);
+                    }
+                }
+            }
+        }
+        TT_8X4 => {
+            pat = u32::from(!((subblkpat & 2) * 6 + (subblkpat & 1) * 3) & 0xF);
+            for j in 0..2usize {
+                let last = subblkpat & (1 << (1 - j)) != 0;
+                let off = j * 32;
+                let mut i = 0usize;
+                let mut ended = false;
+                while !ended && !last {
+                    let (l, skip, value) =
+                        decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
+                    ended = l;
+                    i += skip;
+                    if i > 31 {
+                        break;
+                    }
+                    let mut coefficient = value as i32 * scale;
+                    if !header.pquantizer {
+                        coefficient += if coefficient < 0 { -quant } else { quant };
+                    }
+                    block[off + interdata::zz_8x4[i] as usize] = coefficient as i16;
+                    i += 1;
+                }
+                if !last {
+                    let base = j * 4 * stride;
+                    if i == 1 {
+                        dsp::inv_trans_8x4_dc(&mut dst[base..], stride, &block[off..]);
+                    } else {
+                        dsp::inv_trans_8x4(&mut dst[base..], stride, &mut block[off..]);
+                    }
+                }
+            }
+        }
+        TT_4X8 => {
+            pat = u32::from(!(subblkpat * 5) & 0xF);
+            for j in 0..2usize {
+                let last = subblkpat & (1 << (1 - j)) != 0;
+                let off = j * 4;
+                let mut i = 0usize;
+                let mut ended = false;
+                while !ended && !last {
+                    let (l, skip, value) =
+                        decode_ac_coeff(br, header, codingset, esc3_level_length, esc3_run_length)?;
+                    ended = l;
+                    i += skip;
+                    if i > 31 {
+                        break;
+                    }
+                    let mut coefficient = value as i32 * scale;
+                    if !header.pquantizer {
+                        coefficient += if coefficient < 0 { -quant } else { quant };
+                    }
+                    block[off + interdata::zz_4x8[i] as usize] = coefficient as i16;
+                    i += 1;
+                }
+                if !last {
+                    let base = j * 4;
+                    if i == 1 {
+                        dsp::inv_trans_4x8_dc(&mut dst[base..], stride, &block[off..]);
+                    } else {
+                        dsp::inv_trans_4x8(&mut dst[base..], stride, &mut block[off..]);
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok((pat, ttblk))
 }
 
 fn mc_luma(
@@ -494,7 +647,7 @@ fn mc_chroma(
 fn block_avail(mv: &MvGrid, mbx: usize, mby: usize, i: usize) -> (bool, bool) {
     let (above_available, left_available) = if i < 4 {
         let index = mv.index(i, mbx, mby);
-        let above_available = mby > 0 || i == 2 || i == 3;
+        let above_available = (mby > 0 || i == 2 || i == 3) && !(mv.slice_first_line && i < 2);
         let left_available = mbx > 0 || i == 1 || i == 3;
         (
             above_available && mv.intra[index - mv.stride()] != 0,
@@ -577,14 +730,36 @@ pub fn decode_p_frame(
     header: &AdvancedFrameHeader,
     reference: &Planes,
 ) -> Result<Planes> {
+    decode_p_frame_slices(payload, entry, header, reference, &[])
+}
+
+/// Decode a P picture that may be split into resync-marker slices.
+pub fn decode_p_frame_slices(
+    payload: &[u8],
+    entry: &EntryPoint,
+    header: &AdvancedFrameHeader,
+    reference: &Planes,
+    slices: &[crate::Slice],
+) -> Result<Planes> {
+    let mut esc3 = crate::Esc3::default();
+    decode_p_frame_slices_state(payload, entry, header, reference, slices, &mut esc3)
+}
+
+/// Decode a P picture with decoder-lifetime escape-3 state.
+pub fn decode_p_frame_slices_state(
+    payload: &[u8],
+    entry: &EntryPoint,
+    header: &AdvancedFrameHeader,
+    reference: &Planes,
+    slices: &[crate::Slice],
+    esc3: &mut crate::Esc3,
+) -> Result<Planes> {
     if header.picture_type != crate::PictureType::P {
         return Err(invalid("decode_p_frame on a non-P picture"));
     }
-    if !header.ttmbf || header.ttfrm != 0 {
-        return Err(Error::Unsupported(
-            "vc1: P-picture block transforms other than 8x8".into(),
-        ));
-    }
+    // The reference clears the level width at every picture boundary while
+    // the run width survives in the decoder context.
+    esc3.level_length = 0;
     let geom = MbGeometry::new(entry.coded_width, entry.coded_height);
     let width = entry.coded_width as usize;
     let height = entry.coded_height as usize;
@@ -598,8 +773,6 @@ pub fn decode_p_frame(
         uv_stride: uv_width + PAD * 2,
     };
     let unescaped = crate::unescape(payload);
-    let mut br = BitReader::new(&unescaped);
-    br.skip(header.bits)?;
     let mut output = Planes {
         width,
         height,
@@ -612,147 +785,101 @@ pub fn decode_p_frame(
     let luma_intra_codingset = intra::ac_codingset(false, header.c_ac_table_index, header.pqindex);
     let mquant = header.pq as i32;
     let rnd = header.rnd;
+    let tt_index = header.tt_index();
     let mut intra_state = intra::State::new(header, entry, width, height);
+    intra_state.esc3_level_length = esc3.level_length;
+    intra_state.esc3_run_length = esc3.run_length;
     let mut intra_records: Vec<(usize, usize, [bool; 6])> = Vec::new();
+    let mb_count = geom.width * geom.height;
+    let mut p_cbp = vec![0u32; mb_count];
+    let mut p_intra = vec![0u8; mb_count];
+    let mut p_ttblk = vec![0u32; mb_count];
+    let mut p_mv = vec![[[0i16; 2]; 4]; mb_count];
+    let mut p_cmv = vec![[0i16; 2]; mb_count];
 
-    for mby in 0..geom.height {
-        for mbx in 0..geom.width {
-            let fourmv = match header.mv_type.as_ref() {
-                Some(plane) if plane.raw => br.read_bool()?,
-                Some(plane) => plane.get(mbx, mby, geom.width),
-                None => false,
-            };
-            let skipped = match header.skip.as_ref() {
-                Some(plane) if plane.raw => br.read_bool()?,
-                Some(plane) => plane.get(mbx, mby, geom.width),
-                None => false,
-            };
+    let mut parts: Vec<(usize, usize, &[u8], usize)> = Vec::new();
+    let first_end = slices
+        .first()
+        .map(|s| s.mby_start)
+        .unwrap_or(geom.height)
+        .min(geom.height);
+    if first_end > 0 {
+        parts.push((0, first_end, unescaped.as_slice(), header.bits));
+    }
+    for (index, slice) in slices.iter().enumerate() {
+        let start = slice.mby_start.min(geom.height);
+        let end = slices
+            .get(index + 1)
+            .map(|s| s.mby_start)
+            .unwrap_or(geom.height)
+            .min(geom.height);
+        if start < end {
+            parts.push((start, end, slice.payload.as_slice(), slice.bit_offset));
+        }
+    }
+    let slice_starts: Vec<usize> = slices.iter().map(|s| s.mby_start).collect();
+    for (start_row, end_row, data, bit_offset) in parts {
+        let mut br = BitReader::new_at(data, bit_offset)?;
+        intra_state.esc3_level_length = 0;
+        for mby in start_row..end_row {
+            mv_grid.slice_first_line = mby == start_row;
+            for mbx in 0..geom.width {
+                let mb_pos = mby * geom.width + mbx;
+                let mut block_cbp = 0u32;
+                let mut block_tt = 0u32;
+                let mut block_intra = 0u8;
+                let fourmv = match header.mv_type.as_ref() {
+                    Some(plane) if plane.raw => br.read_bool()?,
+                    Some(plane) => plane.get(mbx, mby, geom.width),
+                    None => false,
+                };
+                let skipped = match header.skip.as_ref() {
+                    Some(plane) if plane.raw => br.read_bool()?,
+                    Some(plane) => plane.get(mbx, mby, geom.width),
+                    None => false,
+                };
 
-            intra_state.set_qscale(mbx, mby, if skipped { 0 } else { mquant as i16 });
-            if skipped {
-                // A skipped macroblock still uses the MV mode selected by the
-                // per-macroblock 4MV bit: 1MV duplicates one predictor, 4MV
-                // predicts each luma block separately.
-                if fourmv {
-                    for n in 0..4 {
-                        pred_mv(
-                            &mut br,
-                            &mut mv_grid,
-                            mbx,
-                            mby,
-                            n,
-                            0,
-                            0,
-                            false,
-                            header.k_x,
-                            header.k_y,
-                        )?;
-                    }
-                } else {
-                    pred_mv(
-                        &mut br,
-                        &mut mv_grid,
-                        mbx,
-                        mby,
-                        0,
-                        0,
-                        0,
-                        true,
-                        header.k_x,
-                        header.k_y,
-                    )?;
-                }
-                for n in 0..4 {
-                    let index = mv_grid.index(n, mbx, mby);
-                    mv_grid.intra[index] = 0;
-                }
-                mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
-                for n in 0..4 {
-                    let index = mv_grid.index(n, mbx, mby);
-                    let mv = mv_grid.mv[index];
-                    mc_luma(
-                        &padded,
-                        &mut output.y,
-                        width,
-                        mbx * 16 + (n & 1) * 8,
-                        mby * 16 + (n >> 1) * 8,
-                        mv[0] as i32,
-                        mv[1] as i32,
-                        rnd,
-                    );
-                }
-                if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
-                    let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
-                    let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
-                    mc_chroma(
-                        &padded.u,
-                        padded.uv_stride,
-                        &mut output.u,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                        uvmx,
-                        uvmy,
-                        rnd,
-                    );
-                    mc_chroma(
-                        &padded.v,
-                        padded.uv_stride,
-                        &mut output.v,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                        uvmx,
-                        uvmy,
-                        rnd,
-                    );
-                }
-                continue;
-            }
-
-            if fourmv {
-                let cbp = decode_cbp_p(&mut br, header)?;
-                let mut intra_count = 0usize;
-                let mut is_intra = [false; 6];
-                let mut is_coded = [false; 6];
-                for n in 0..4usize {
-                    let val = (cbp >> (5 - n)) & 1 != 0;
-                    let (mut dmv_x, mut dmv_y) = (0, 0);
-                    let mut has_coeffs = false;
-                    let mut is_intra_block = false;
-                    if val {
-                        let (x, y, coeffs, intra_block) = decode_mvdata(&mut br, header)?;
-                        dmv_x = x;
-                        dmv_y = y;
-                        has_coeffs = coeffs;
-                        is_intra_block = intra_block;
-                    }
-                    if is_intra_block {
-                        intra_count += 1;
-                    }
-                    let index = mv_grid.index(n, mbx, mby);
-                    if is_intra_block {
-                        // An intra block has no motion vector and reads no
-                        // hybrid-prediction bit.
-                        mv_grid.mv[index] = [0, 0];
+                intra_state.set_qscale(mbx, mby, if skipped { 0 } else { mquant as i16 });
+                if skipped {
+                    // A skipped macroblock still uses the MV mode selected by the
+                    // per-macroblock 4MV bit: 1MV duplicates one predictor, 4MV
+                    // predicts each luma block separately.
+                    if fourmv {
+                        for n in 0..4 {
+                            pred_mv(
+                                &mut br,
+                                &mut mv_grid,
+                                mbx,
+                                mby,
+                                n,
+                                0,
+                                0,
+                                false,
+                                header.k_x,
+                                header.k_y,
+                            )?;
+                        }
                     } else {
                         pred_mv(
                             &mut br,
                             &mut mv_grid,
                             mbx,
                             mby,
-                            n,
-                            dmv_x,
-                            dmv_y,
-                            false,
+                            0,
+                            0,
+                            0,
+                            true,
                             header.k_x,
                             header.k_y,
                         )?;
                     }
-                    mv_grid.intra[index] = u8::from(is_intra_block);
-                    is_intra[n] = is_intra_block;
-                    is_coded[n] = has_coeffs;
-                    if !is_intra_block {
+                    for n in 0..4 {
+                        let index = mv_grid.index(n, mbx, mby);
+                        mv_grid.intra[index] = 0;
+                    }
+                    mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
+                    for n in 0..4 {
+                        let index = mv_grid.index(n, mbx, mby);
                         let mv = mv_grid.mv[index];
                         mc_luma(
                             &padded,
@@ -765,82 +892,376 @@ pub fn decode_p_frame(
                             rnd,
                         );
                     }
+                    if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
+                        let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
+                        let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
+                        p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                        mc_chroma(
+                            &padded.u,
+                            padded.uv_stride,
+                            &mut output.u,
+                            uv_width,
+                            mbx * 8,
+                            mby * 8,
+                            uvmx,
+                            uvmy,
+                            rnd,
+                        );
+                        mc_chroma(
+                            &padded.v,
+                            padded.uv_stride,
+                            &mut output.v,
+                            uv_width,
+                            mbx * 8,
+                            mby * 8,
+                            uvmx,
+                            uvmy,
+                            rnd,
+                        );
+                    }
+                    for n in 0..4 {
+                        p_mv[mb_pos][n] = mv_grid.mv[mv_grid.index(n, mbx, mby)];
+                    }
+                    p_cbp[mb_pos] = 0;
+                    p_intra[mb_pos] = 0;
+                    p_ttblk[mb_pos] = 0;
+                    continue;
                 }
-                is_intra[4] = intra_count >= 3;
-                is_intra[5] = intra_count >= 3;
-                is_coded[4] = (cbp >> 1) & 1 != 0;
-                is_coded[5] = cbp & 1 != 0;
-                if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
-                    let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
-                    let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
-                    mc_chroma(
-                        &padded.u,
-                        padded.uv_stride,
-                        &mut output.u,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                        uvmx,
-                        uvmy,
-                        rnd,
-                    );
-                    mc_chroma(
-                        &padded.v,
-                        padded.uv_stride,
-                        &mut output.v,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                        uvmx,
-                        uvmy,
-                        rnd,
-                    );
-                }
-                if intra_count > 0 {
-                    let mut intrapred = false;
-                    for i in 0..6usize {
-                        if !is_intra[i] {
-                            continue;
+
+                if fourmv {
+                    let cbp = decode_cbp_p(&mut br, header)?;
+                    let mut ttmb = header.ttfrm as i32;
+                    let mut first_block = true;
+                    let mut intra_count = 0usize;
+                    let mut is_intra = [false; 6];
+                    let mut is_coded = [false; 6];
+                    for n in 0..4usize {
+                        let val = (cbp >> (5 - n)) & 1 != 0;
+                        let (mut dmv_x, mut dmv_y) = (0, 0);
+                        let mut has_coeffs = false;
+                        let mut is_intra_block = false;
+                        if val {
+                            let (x, y, coeffs, intra_block) = decode_mvdata(&mut br, header)?;
+                            dmv_x = x;
+                            dmv_y = y;
+                            has_coeffs = coeffs;
+                            is_intra_block = intra_block;
                         }
-                        let (above, left) = block_avail(&mv_grid, mbx, mby, i);
-                        if above || left {
-                            intrapred = true;
-                            break;
+                        if is_intra_block {
+                            intra_count += 1;
+                        }
+                        let index = mv_grid.index(n, mbx, mby);
+                        if is_intra_block {
+                            // An intra block has no motion vector and reads no
+                            // hybrid-prediction bit.
+                            mv_grid.mv[index] = [0, 0];
+                        } else {
+                            pred_mv(
+                                &mut br,
+                                &mut mv_grid,
+                                mbx,
+                                mby,
+                                n,
+                                dmv_x,
+                                dmv_y,
+                                false,
+                                header.k_x,
+                                header.k_y,
+                            )?;
+                        }
+                        mv_grid.intra[index] = u8::from(is_intra_block);
+                        is_intra[n] = is_intra_block;
+                        is_coded[n] = has_coeffs;
+                        if !is_intra_block {
+                            let mv = mv_grid.mv[index];
+                            mc_luma(
+                                &padded,
+                                &mut output.y,
+                                width,
+                                mbx * 16 + (n & 1) * 8,
+                                mby * 16 + (n >> 1) * 8,
+                                mv[0] as i32,
+                                mv[1] as i32,
+                                rnd,
+                            );
                         }
                     }
-                    let ac_pred = if intrapred { br.read_bool()? } else { false };
+                    is_intra[4] = intra_count >= 3;
+                    is_intra[5] = intra_count >= 3;
+                    is_coded[4] = (cbp >> 1) & 1 != 0;
+                    is_coded[5] = cbp & 1 != 0;
+                    if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
+                        let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
+                        let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
+                        p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                        mc_chroma(
+                            &padded.u,
+                            padded.uv_stride,
+                            &mut output.u,
+                            uv_width,
+                            mbx * 8,
+                            mby * 8,
+                            uvmx,
+                            uvmy,
+                            rnd,
+                        );
+                        mc_chroma(
+                            &padded.v,
+                            padded.uv_stride,
+                            &mut output.v,
+                            uv_width,
+                            mbx * 8,
+                            mby * 8,
+                            uvmx,
+                            uvmy,
+                            rnd,
+                        );
+                    }
+                    for n in 0..4 {
+                        p_mv[mb_pos][n] = mv_grid.mv[mv_grid.index(n, mbx, mby)];
+                    }
+                    for i in 0..6 {
+                        if is_intra[i] {
+                            block_intra |= 1 << i;
+                            block_cbp |= 0xF << (i * 4);
+                        }
+                    }
+                    if intra_count > 0 {
+                        let mut intrapred = false;
+                        for i in 0..6usize {
+                            if !is_intra[i] {
+                                continue;
+                            }
+                            let (above, left) = block_avail(&mv_grid, mbx, mby, i);
+                            if above || left {
+                                intrapred = true;
+                                break;
+                            }
+                        }
+                        let ac_pred = if intrapred { br.read_bool()? } else { false };
+                        intra_state.set_ac_pred(ac_pred);
+                        intra_state.set_qscale(mbx, mby, mquant as i16);
+                    }
+                    let coded_inter = (0..6).any(|i| !is_intra[i] && is_coded[i]);
+                    if !header.ttmbf && coded_inter {
+                        ttmb = vlc::decode(&mut br, &interdata::vc1_ttmb[tt_index])? as i32;
+                    }
+                    for i in 0..6usize {
+                        if is_intra[i] {
+                            set_block_avail(&mut intra_state, &mv_grid, mbx, mby, i);
+                            let (plane, n) = match i {
+                                0..=3 => (intra::Plane::Luma, i),
+                                4 => (intra::Plane::U, 4),
+                                _ => (intra::Plane::V, 4),
+                            };
+                            let table = if i < 4 {
+                                luma_intra_codingset
+                            } else {
+                                codingset
+                            };
+                            intra_state.decode_block(
+                                &mut br,
+                                plane,
+                                mbx,
+                                mby,
+                                n,
+                                is_coded[i],
+                                mquant,
+                                table,
+                            )?;
+                            continue;
+                        }
+                        if !is_coded[i] {
+                            continue;
+                        }
+                        let (pat, tt_value) = if i < 4 {
+                            decode_inter_block(
+                                &mut br,
+                                header,
+                                &mut intra_state.esc3_level_length,
+                                &mut intra_state.esc3_run_length,
+                                mquant,
+                                codingset,
+                                ttmb,
+                                first_block,
+                                &mut output.y
+                                    [(mby * 16 + (i >> 1) * 8) * width + mbx * 16 + (i & 1) * 8..],
+                                width,
+                                tt_index,
+                            )?
+                        } else if i == 4 {
+                            decode_inter_block(
+                                &mut br,
+                                header,
+                                &mut intra_state.esc3_level_length,
+                                &mut intra_state.esc3_run_length,
+                                mquant,
+                                codingset,
+                                ttmb,
+                                first_block,
+                                &mut output.u[(mby * 8) * uv_width + mbx * 8..],
+                                uv_width,
+                                tt_index,
+                            )?
+                        } else {
+                            decode_inter_block(
+                                &mut br,
+                                header,
+                                &mut intra_state.esc3_level_length,
+                                &mut intra_state.esc3_run_length,
+                                mquant,
+                                codingset,
+                                ttmb,
+                                first_block,
+                                &mut output.v[(mby * 8) * uv_width + mbx * 8..],
+                                uv_width,
+                                tt_index,
+                            )?
+                        };
+                        block_cbp |= pat << (i * 4);
+                        block_tt |= u32::from(tt_value) << (i * 4);
+                        if !header.ttmbf && ttmb < 8 {
+                            ttmb = -1;
+                        }
+                        first_block = false;
+                    }
+                    mv_grid.chroma_intra[mby * geom.width + mbx] = u8::from(is_intra[4]);
+                    p_cbp[mb_pos] = block_cbp;
+                    p_intra[mb_pos] = block_intra;
+                    p_ttblk[mb_pos] = block_tt;
+                    if intra_count > 0 {
+                        intra_records.push((mbx, mby, is_intra));
+                    }
+                    continue;
+                }
+
+                let (dmv_x, dmv_y, has_coeffs, is_intra_block) = decode_mvdata(&mut br, header)?;
+                if is_intra_block {
+                    // An intra MB in 1MV mode has no motion data at all: the
+                    // reference predictor returns before reading the hybrid bit.
+                    for n in 0..4 {
+                        let index = mv_grid.index(n, mbx, mby);
+                        mv_grid.mv[index] = [0, 0];
+                        mv_grid.intra[index] = 1;
+                    }
+                    mv_grid.chroma_intra[mby * geom.width + mbx] = 1;
+                    let ac_pred = br.read_bool()?;
+                    // An intra MB without the "has coeffs" flag keeps CBP at zero
+                    // and reads no CBP VLC at all (7.1.1.6, table 17).
+                    let cbp = if has_coeffs {
+                        decode_cbp_p(&mut br, header)?
+                    } else {
+                        0
+                    };
                     intra_state.set_ac_pred(ac_pred);
                     intra_state.set_qscale(mbx, mby, mquant as i16);
-                }
-                for i in 0..6usize {
-                    if is_intra[i] {
-                        set_block_avail(&mut intra_state, &mv_grid, mbx, mby, i);
+                    let mut flags = [true; 6];
+                    for i in 0..6usize {
+                        let coded = (cbp >> (5 - i)) & 1 != 0;
+                        flags[i] = true;
                         let (plane, n) = match i {
                             0..=3 => (intra::Plane::Luma, i),
                             4 => (intra::Plane::U, 4),
                             _ => (intra::Plane::V, 4),
                         };
+                        set_block_avail(&mut intra_state, &mv_grid, mbx, mby, i);
                         let table = if i < 4 {
                             luma_intra_codingset
                         } else {
                             codingset
                         };
-                        intra_state.decode_block(
-                            &mut br,
-                            plane,
-                            mbx,
-                            mby,
-                            n,
-                            is_coded[i],
-                            mquant,
-                            table,
-                        )?;
+                        intra_state
+                            .decode_block(&mut br, plane, mbx, mby, n, coded, mquant, table)?;
+                    }
+                    intra_records.push((mbx, mby, flags));
+                    block_cbp = 0x00FF_FFFF;
+                    block_intra = 0x3F;
+                    p_cbp[mb_pos] = block_cbp;
+                    p_intra[mb_pos] = block_intra;
+                    p_ttblk[mb_pos] = 0;
+                    for n in 0..4 {
+                        p_mv[mb_pos][n] = [0, 0];
+                    }
+                    p_cmv[mb_pos] = [0, 0];
+                    let _ = (dmv_x, dmv_y);
+                    continue;
+                }
+                pred_mv(
+                    &mut br,
+                    &mut mv_grid,
+                    mbx,
+                    mby,
+                    0,
+                    dmv_x,
+                    dmv_y,
+                    true,
+                    header.k_x,
+                    header.k_y,
+                )?;
+                let cbp = if has_coeffs {
+                    decode_cbp_p(&mut br, header)?
+                } else {
+                    0
+                };
+                let mut ttmb = header.ttfrm as i32;
+                if !header.ttmbf && has_coeffs {
+                    ttmb = vlc::decode(&mut br, &interdata::vc1_ttmb[tt_index])? as i32;
+                }
+                let index = mv_grid.index(0, mbx, mby);
+                for n in 0..4 {
+                    let intra_index = mv_grid.index(n, mbx, mby);
+                    mv_grid.intra[intra_index] = 0;
+                }
+                mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
+                let mv = mv_grid.mv[index];
+                for n in 0..4usize {
+                    mc_luma(
+                        &padded,
+                        &mut output.y,
+                        width,
+                        mbx * 16 + (n & 1) * 8,
+                        mby * 16 + (n >> 1) * 8,
+                        mv[0] as i32,
+                        mv[1] as i32,
+                        rnd,
+                    );
+                }
+                let mx = mv[0] as i32;
+                let my = mv[1] as i32;
+                let uvmx = (mx + if mx & 3 == 3 { 1 } else { 0 }) >> 1;
+                let uvmy = (my + if my & 3 == 3 { 1 } else { 0 }) >> 1;
+                p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                for n in 0..4 {
+                    p_mv[mb_pos][n] = mv;
+                }
+                mc_chroma(
+                    &padded.u,
+                    padded.uv_stride,
+                    &mut output.u,
+                    uv_width,
+                    mbx * 8,
+                    mby * 8,
+                    uvmx,
+                    uvmy,
+                    rnd,
+                );
+                mc_chroma(
+                    &padded.v,
+                    padded.uv_stride,
+                    &mut output.v,
+                    uv_width,
+                    mbx * 8,
+                    mby * 8,
+                    uvmx,
+                    uvmy,
+                    rnd,
+                );
+                let mut first_block = true;
+                for i in 0..6usize {
+                    if (cbp >> (5 - i)) & 1 == 0 {
                         continue;
                     }
-                    if !is_coded[i] {
-                        continue;
-                    }
-                    if i < 4 {
+                    let (pat, tt_value) = if i < 4 {
                         decode_inter_block(
                             &mut br,
                             header,
@@ -848,11 +1269,13 @@ pub fn decode_p_frame(
                             &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
-                            &mut output.y,
+                            ttmb,
+                            first_block,
+                            &mut output.y
+                                [(mby * 16 + (i >> 1) * 8) * width + mbx * 16 + (i & 1) * 8..],
                             width,
-                            mbx * 16 + (i & 1) * 8,
-                            mby * 16 + (i >> 1) * 8,
-                        )?;
+                            tt_index,
+                        )?
                     } else if i == 4 {
                         decode_inter_block(
                             &mut br,
@@ -861,11 +1284,12 @@ pub fn decode_p_frame(
                             &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
-                            &mut output.u,
+                            ttmb,
+                            first_block,
+                            &mut output.u[(mby * 8) * uv_width + mbx * 8..],
                             uv_width,
-                            mbx * 8,
-                            mby * 8,
-                        )?;
+                            tt_index,
+                        )?
                     } else {
                         decode_inter_block(
                             &mut br,
@@ -874,167 +1298,23 @@ pub fn decode_p_frame(
                             &mut intra_state.esc3_run_length,
                             mquant,
                             codingset,
-                            &mut output.v,
+                            ttmb,
+                            first_block,
+                            &mut output.v[(mby * 8) * uv_width + mbx * 8..],
                             uv_width,
-                            mbx * 8,
-                            mby * 8,
-                        )?;
+                            tt_index,
+                        )?
+                    };
+                    block_cbp |= pat << (i * 4);
+                    block_tt |= u32::from(tt_value) << (i * 4);
+                    if !header.ttmbf && ttmb < 8 {
+                        ttmb = -1;
                     }
+                    first_block = false;
                 }
-                mv_grid.chroma_intra[mby * geom.width + mbx] = u8::from(is_intra[4]);
-                if intra_count > 0 {
-                    intra_records.push((mbx, mby, is_intra));
-                }
-                continue;
-            }
-
-            let (dmv_x, dmv_y, has_coeffs, is_intra_block) = decode_mvdata(&mut br, header)?;
-            if is_intra_block {
-                // An intra MB in 1MV mode has no motion data at all: the
-                // reference predictor returns before reading the hybrid bit.
-                for n in 0..4 {
-                    let index = mv_grid.index(n, mbx, mby);
-                    mv_grid.mv[index] = [0, 0];
-                    mv_grid.intra[index] = 1;
-                }
-                mv_grid.chroma_intra[mby * geom.width + mbx] = 1;
-                let ac_pred = br.read_bool()?;
-                // An intra MB without the "has coeffs" flag keeps CBP at zero
-                // and reads no CBP VLC at all (7.1.1.6, table 17).
-                let cbp = if has_coeffs {
-                    decode_cbp_p(&mut br, header)?
-                } else {
-                    0
-                };
-                intra_state.set_ac_pred(ac_pred);
-                intra_state.set_qscale(mbx, mby, mquant as i16);
-                let mut flags = [true; 6];
-                for i in 0..6usize {
-                    let coded = (cbp >> (5 - i)) & 1 != 0;
-                    flags[i] = true;
-                    let (plane, n) = match i {
-                        0..=3 => (intra::Plane::Luma, i),
-                        4 => (intra::Plane::U, 4),
-                        _ => (intra::Plane::V, 4),
-                    };
-                    set_block_avail(&mut intra_state, &mv_grid, mbx, mby, i);
-                    let table = if i < 4 {
-                        luma_intra_codingset
-                    } else {
-                        codingset
-                    };
-                    intra_state.decode_block(&mut br, plane, mbx, mby, n, coded, mquant, table)?;
-                }
-                intra_records.push((mbx, mby, flags));
-                let _ = (dmv_x, dmv_y);
-                continue;
-            }
-            pred_mv(
-                &mut br,
-                &mut mv_grid,
-                mbx,
-                mby,
-                0,
-                dmv_x,
-                dmv_y,
-                true,
-                header.k_x,
-                header.k_y,
-            )?;
-            let cbp = if has_coeffs {
-                decode_cbp_p(&mut br, header)?
-            } else {
-                0
-            };
-            let index = mv_grid.index(0, mbx, mby);
-            for n in 0..4 {
-                let intra_index = mv_grid.index(n, mbx, mby);
-                mv_grid.intra[intra_index] = 0;
-            }
-            mv_grid.chroma_intra[mby * geom.width + mbx] = 0;
-            let mv = mv_grid.mv[index];
-            for n in 0..4usize {
-                mc_luma(
-                    &padded,
-                    &mut output.y,
-                    width,
-                    mbx * 16 + (n & 1) * 8,
-                    mby * 16 + (n >> 1) * 8,
-                    mv[0] as i32,
-                    mv[1] as i32,
-                    rnd,
-                );
-            }
-            let mx = mv[0] as i32;
-            let my = mv[1] as i32;
-            let uvmx = (mx + if mx & 3 == 3 { 1 } else { 0 }) >> 1;
-            let uvmy = (my + if my & 3 == 3 { 1 } else { 0 }) >> 1;
-            mc_chroma(
-                &padded.u,
-                padded.uv_stride,
-                &mut output.u,
-                uv_width,
-                mbx * 8,
-                mby * 8,
-                uvmx,
-                uvmy,
-                rnd,
-            );
-            mc_chroma(
-                &padded.v,
-                padded.uv_stride,
-                &mut output.v,
-                uv_width,
-                mbx * 8,
-                mby * 8,
-                uvmx,
-                uvmy,
-                rnd,
-            );
-            for i in 0..6usize {
-                if (cbp >> (5 - i)) & 1 == 0 {
-                    continue;
-                }
-                if i < 4 {
-                    decode_inter_block(
-                        &mut br,
-                        header,
-                        &mut intra_state.esc3_level_length,
-                        &mut intra_state.esc3_run_length,
-                        mquant,
-                        codingset,
-                        &mut output.y,
-                        width,
-                        mbx * 16 + (i & 1) * 8,
-                        mby * 16 + (i >> 1) * 8,
-                    )?;
-                } else if i == 4 {
-                    decode_inter_block(
-                        &mut br,
-                        header,
-                        &mut intra_state.esc3_level_length,
-                        &mut intra_state.esc3_run_length,
-                        mquant,
-                        codingset,
-                        &mut output.u,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                    )?;
-                } else {
-                    decode_inter_block(
-                        &mut br,
-                        header,
-                        &mut intra_state.esc3_level_length,
-                        &mut intra_state.esc3_run_length,
-                        mquant,
-                        codingset,
-                        &mut output.v,
-                        uv_width,
-                        mbx * 8,
-                        mby * 8,
-                    )?;
-                }
+                p_cbp[mb_pos] = block_cbp;
+                p_intra[mb_pos] = block_intra;
+                p_ttblk[mb_pos] = block_tt;
             }
         }
     }
@@ -1069,5 +1349,535 @@ pub fn decode_p_frame(
         }
     }
     let _ = tables::MB_I_TABLE;
+    esc3.level_length = intra_state.esc3_level_length;
+    esc3.run_length = intra_state.esc3_run_length;
+    if entry.loop_filter {
+        p_loop_filter_frame(
+            &mut output.y,
+            &mut output.u,
+            &mut output.v,
+            width,
+            height,
+            geom.width,
+            geom.height,
+            header.pq as i32,
+            &p_cbp,
+            &p_intra,
+            &p_ttblk,
+            &p_mv,
+            &p_cmv,
+            Some(&slice_starts),
+        );
+    }
     Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn p_v_loop_filter(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    uv_width: usize,
+    mbx: usize,
+    mby: usize,
+    pq: i32,
+    cbp: &[u32],
+    intra: &[u8],
+    ttblk: &[u32],
+    mv: &[[[i16; 2]; 4]],
+    cmv: &[[i16; 2]],
+    mbw: usize,
+    skip_bottom: bool,
+) {
+    let mb = mby * mbw + mbx;
+    let cbp0 = cbp[mb];
+    let intra0 = intra[mb];
+    let tt = ttblk[mb];
+    for i in 0..6usize {
+        let top_cbp = (cbp0 >> (i * 4)) & 0xF;
+        let top_intra = intra0 & (1 << i) != 0;
+        let skip = skip_bottom && i >= 2;
+        let (buf, stride, x, ypos) = if i < 4 {
+            (
+                &mut *y,
+                width,
+                mbx * 16 + (i & 1) * 8,
+                mby * 16 + (i & 2) * 4,
+            )
+        } else if i == 4 {
+            (&mut *u, uv_width, mbx * 8, mby * 8)
+        } else {
+            (&mut *v, uv_width, mbx * 8, mby * 8)
+        };
+        let linesize = stride;
+        if !skip {
+            let (bottom_cbp, bottom_intra, same_mv) = if i < 2 {
+                (
+                    (cbp0 >> ((i + 2) * 4)) & 0xF,
+                    intra0 & (1 << (i + 2)) != 0,
+                    mv[mb][i] == mv[mb][i + 2],
+                )
+            } else if i < 4 {
+                let below = mb + mbw;
+                (
+                    (cbp[below] >> ((i - 2) * 4)) & 0xF,
+                    intra[below] & (1 << (i - 2)) != 0,
+                    mv[mb][i] == mv[below][i - 2],
+                )
+            } else {
+                let below = mb + mbw;
+                (
+                    (cbp[below] >> (i * 4)) & 0xF,
+                    intra[below] & (1 << i) != 0,
+                    cmv[mb] == cmv[below],
+                )
+            };
+            let base = ((ypos + 8) * stride + x) as isize;
+            if top_intra || bottom_intra || !same_mv {
+                intra::v_filter(buf, base, linesize, 8, pq);
+            } else {
+                let idx = (top_cbp | (bottom_cbp >> 2)) & 3;
+                if idx & 1 != 0 {
+                    intra::v_filter(buf, base + 4, linesize, 4, pq);
+                }
+                if idx & 2 != 0 {
+                    intra::v_filter(buf, base, linesize, 4, pq);
+                }
+            }
+        }
+        let block_tt = (tt >> (i * 4)) & 0xF;
+        if block_tt == u32::from(interdata::TT_4X4) || block_tt == u32::from(interdata::TT_8X4) {
+            let inner = ((ypos + 4) * stride + x) as isize;
+            if top_cbp & 5 != 0 {
+                intra::v_filter(buf, inner + 4, linesize, 4, pq);
+            }
+            if top_cbp & 10 != 0 {
+                intra::v_filter(buf, inner, linesize, 4, pq);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn p_h_loop_filter(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    uv_width: usize,
+    mbx: usize,
+    mby: usize,
+    pq: i32,
+    cbp: &[u32],
+    intra: &[u8],
+    ttblk: &[u32],
+    mv: &[[[i16; 2]; 4]],
+    cmv: &[[i16; 2]],
+    mbw: usize,
+    skip_right: bool,
+) {
+    let mb = mby * mbw + mbx;
+    let cbp0 = cbp[mb];
+    let intra0 = intra[mb];
+    let tt = ttblk[mb];
+    for i in 0..6usize {
+        let left_cbp = (cbp0 >> (i * 4)) & 0xF;
+        let left_intra = intra0 & (1 << i) != 0;
+        let skip = skip_right && (i & 1 != 0 || i >= 4);
+        let (buf, stride, x, ypos) = if i < 4 {
+            (
+                &mut *y,
+                width,
+                mbx * 16 + (i & 1) * 8,
+                mby * 16 + (i & 2) * 4,
+            )
+        } else if i == 4 {
+            (&mut *u, uv_width, mbx * 8, mby * 8)
+        } else {
+            (&mut *v, uv_width, mbx * 8, mby * 8)
+        };
+        let linesize = stride;
+        if !skip {
+            let (right_cbp, right_intra, same_mv) = if i < 4 {
+                if i & 1 != 0 {
+                    let right = mb + 1;
+                    (
+                        (cbp[right] >> ((i - 1) * 4)) & 0xF,
+                        intra[right] & (1 << (i - 1)) != 0,
+                        mv[mb][i] == mv[right][i - 1],
+                    )
+                } else {
+                    (
+                        (cbp0 >> ((i + 1) * 4)) & 0xF,
+                        intra0 & (1 << (i + 1)) != 0,
+                        mv[mb][i] == mv[mb][i + 1],
+                    )
+                }
+            } else {
+                let right = mb + 1;
+                (
+                    (cbp[right] >> (i * 4)) & 0xF,
+                    intra[right] & (1 << i) != 0,
+                    cmv[mb] == cmv[right],
+                )
+            };
+            let base = (ypos * stride + x + 8) as isize;
+            if left_intra || right_intra || !same_mv {
+                intra::h_filter(buf, base, linesize, 8, pq);
+            } else {
+                let idx = (left_cbp | (right_cbp >> 1)) & 5;
+                if idx & 1 != 0 {
+                    intra::h_filter(buf, base + 4 * linesize as isize, linesize, 4, pq);
+                }
+                if idx & 4 != 0 {
+                    intra::h_filter(buf, base, linesize, 4, pq);
+                }
+            }
+        }
+        let block_tt = (tt >> (i * 4)) & 0xF;
+        if block_tt == u32::from(interdata::TT_4X4) || block_tt == u32::from(interdata::TT_4X8) {
+            let inner = (ypos * stride + x + 4) as isize;
+            if left_cbp & 3 != 0 {
+                intra::h_filter(buf, inner + 4 * linesize as isize, linesize, 4, pq);
+            }
+            if left_cbp & 12 != 0 {
+                intra::h_filter(buf, inner, linesize, 4, pq);
+            }
+        }
+    }
+}
+
+/// Apply the progressive P-picture loop filter after the whole picture is
+/// reconstructed, in the same delayed order as the reference decoder.
+#[allow(clippy::too_many_arguments)]
+fn p_loop_filter_frame(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    height: usize,
+    mbw: usize,
+    mbh: usize,
+    pq: i32,
+    cbp: &[u32],
+    intra: &[u8],
+    ttblk: &[u32],
+    mv: &[[[i16; 2]; 4]],
+    cmv: &[[i16; 2]],
+    slice_starts: Option<&[usize]>,
+) {
+    let uv_width = width / 2;
+    let at_slice_start = |row: usize| -> bool {
+        match slice_starts {
+            Some(starts) => starts.contains(&row),
+            None => false,
+        }
+    };
+    let is_last_row = |row: usize| row + 1 >= mbh;
+    let skip_bottom = |row: usize| is_last_row(row) || at_slice_start(row + 1);
+    let skip_right = |col: usize| col + 1 >= mbw;
+
+    for mby in 0..mbh {
+        for mbx in 0..mbw {
+            if mby >= 2 {
+                if mbx > 0 {
+                    p_v_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 1,
+                        mby - 2,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_bottom(mby - 2),
+                    );
+                }
+                if mbx + 1 == mbw {
+                    p_v_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx,
+                        mby - 2,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_bottom(mby - 2),
+                    );
+                }
+            }
+            if mby + 1 == mbh {
+                if mby >= 1 {
+                    if mbx > 0 {
+                        p_v_loop_filter(
+                            y,
+                            u,
+                            v,
+                            width,
+                            uv_width,
+                            mbx - 1,
+                            mby - 1,
+                            pq,
+                            cbp,
+                            intra,
+                            ttblk,
+                            mv,
+                            cmv,
+                            mbw,
+                            skip_bottom(mby - 1),
+                        );
+                    }
+                    if mbx + 1 == mbw {
+                        p_v_loop_filter(
+                            y,
+                            u,
+                            v,
+                            width,
+                            uv_width,
+                            mbx,
+                            mby - 1,
+                            pq,
+                            cbp,
+                            intra,
+                            ttblk,
+                            mv,
+                            cmv,
+                            mbw,
+                            skip_bottom(mby - 1),
+                        );
+                    }
+                }
+                if mbx > 0 {
+                    p_v_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 1,
+                        mby,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_bottom(mby),
+                    );
+                }
+                if mbx + 1 == mbw {
+                    p_v_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx,
+                        mby,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_bottom(mby),
+                    );
+                }
+            }
+            if mby >= 2 {
+                if mbx >= 2 {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 2,
+                        mby - 2,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx - 2),
+                    );
+                }
+                if mbx + 1 == mbw && mbx >= 1 {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 1,
+                        mby - 2,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx - 1),
+                    );
+                }
+                if mbx + 1 == mbw {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx,
+                        mby - 2,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx),
+                    );
+                }
+            }
+            if mby + 1 == mbh {
+                if mby >= 1 {
+                    if mbx >= 2 {
+                        p_h_loop_filter(
+                            y,
+                            u,
+                            v,
+                            width,
+                            uv_width,
+                            mbx - 2,
+                            mby - 1,
+                            pq,
+                            cbp,
+                            intra,
+                            ttblk,
+                            mv,
+                            cmv,
+                            mbw,
+                            skip_right(mbx - 2),
+                        );
+                    }
+                    if mbx + 1 == mbw && mbx >= 1 {
+                        p_h_loop_filter(
+                            y,
+                            u,
+                            v,
+                            width,
+                            uv_width,
+                            mbx - 1,
+                            mby - 1,
+                            pq,
+                            cbp,
+                            intra,
+                            ttblk,
+                            mv,
+                            cmv,
+                            mbw,
+                            skip_right(mbx - 1),
+                        );
+                    }
+                    if mbx + 1 == mbw {
+                        p_h_loop_filter(
+                            y,
+                            u,
+                            v,
+                            width,
+                            uv_width,
+                            mbx,
+                            mby - 1,
+                            pq,
+                            cbp,
+                            intra,
+                            ttblk,
+                            mv,
+                            cmv,
+                            mbw,
+                            skip_right(mbx),
+                        );
+                    }
+                }
+                if mbx >= 2 {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 2,
+                        mby,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx - 2),
+                    );
+                }
+                if mbx + 1 == mbw && mbx >= 1 {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx - 1,
+                        mby,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx - 1),
+                    );
+                }
+                if mbx + 1 == mbw {
+                    p_h_loop_filter(
+                        y,
+                        u,
+                        v,
+                        width,
+                        uv_width,
+                        mbx,
+                        mby,
+                        pq,
+                        cbp,
+                        intra,
+                        ttblk,
+                        mv,
+                        cmv,
+                        mbw,
+                        skip_right(mbx),
+                    );
+                }
+            }
+        }
+    }
+    let _ = height;
 }

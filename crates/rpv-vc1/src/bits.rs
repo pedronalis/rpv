@@ -17,6 +17,19 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Reader positioned at an arbitrary bit offset (used by VC-1 slices,
+    /// whose headers do not start on a byte boundary).
+    pub fn new_at(data: &'a [u8], bit_offset: usize) -> Result<Self> {
+        if bit_offset > data.len() * 8 {
+            return Err(Error::Invalid("vc1: bit offset past end".into()));
+        }
+        Ok(Self {
+            data,
+            pos: bit_offset / 8,
+            bit: (bit_offset % 8) as u32,
+        })
+    }
+
     /// Bits consumed so far.
     pub fn bits_used(&self) -> usize {
         self.pos * 8 + self.bit as usize
@@ -53,19 +66,5 @@ impl<'a> BitReader<'a> {
 
     pub fn read_bool(&mut self) -> Result<bool> {
         Ok(self.read(1)? != 0)
-    }
-
-    /// Discard `n` bits.
-    pub fn skip(&mut self, n: usize) -> Result<()> {
-        if n > self.bits_left() {
-            return Err(Error::Invalid("vc1: bitstream ended".into()));
-        }
-        let byte = n / 8;
-        let bit = n % 8;
-        self.pos += byte;
-        if bit > 0 {
-            self.read(bit as u32)?;
-        }
-        Ok(())
     }
 }

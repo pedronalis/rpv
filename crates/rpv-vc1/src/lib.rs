@@ -70,17 +70,22 @@ pub struct EntryPoint {
 /// Remove Annex-G emulation-prevention bytes (`00 00 03` -> `00 00`).
 pub fn unescape(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    let mut zeros = 0usize;
-    for &byte in data {
-        if zeros >= 2 && byte == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        out.push(byte);
-        if byte == 0 {
-            zeros += 1;
+    let mut index = 0;
+    while index < data.len() {
+        // The escape is only removed when it is followed by a byte below 4;
+        // a 00 00 03 followed by anything else is ordinary payload.
+        if index >= 2
+            && data[index] == 0x03
+            && data[index - 1] == 0
+            && data[index - 2] == 0
+            && index + 1 < data.len()
+            && data[index + 1] < 4
+        {
+            out.push(data[index + 1]);
+            index += 2;
         } else {
-            zeros = 0;
+            out.push(data[index]);
+            index += 1;
         }
     }
     out
@@ -391,6 +396,67 @@ pub fn parse_frame_header(payload: &[u8], sequence: &SequenceHeader) -> Result<F
         field_mode,
         picture_type,
     })
+}
+
+/// Escape-3 run/level widths, which the reference keeps for the lifetime of
+/// the decoder rather than resetting per picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Esc3 {
+    pub level_length: u32,
+    pub run_length: u32,
+}
+
+/// One resync-marker slice (`0x0000010B`) of an Advanced-profile picture.
+///
+/// The payload is already unescaped and `bit_offset` points at the first
+/// macroblock bit after the slice start position and optional slice header.
+#[derive(Clone, Debug)]
+pub struct Slice {
+    pub mby_start: usize,
+    pub payload: Vec<u8>,
+    pub bit_offset: usize,
+}
+
+/// Parse the `0x0B` slices that follow a frame start code.
+///
+/// Slice headers are accepted when they repeat the picture parameters of the
+/// frame header; a slice that changes them is reported as unsupported because
+/// the macroblock state of the picture would have to be rebuilt.
+pub fn parse_slices(
+    extras: &[&[u8]],
+    sequence: &SequenceHeader,
+    entry: &EntryPoint,
+    first: &advanced::AdvancedFrameHeader,
+) -> Result<Vec<Slice>> {
+    let mut slices = Vec::with_capacity(extras.len());
+    for extra in extras {
+        let payload = unescape(extra);
+        let mut br = BitReader::new(&payload);
+        let mby_start = br.read(9)? as usize;
+        let has_header = br.read_bool()?;
+        let bit_offset = if has_header {
+            let header = advanced::parse_advanced_frame_header_at(&payload, 10, sequence, entry)?;
+            if header.picture_type != first.picture_type
+                || header.pq != first.pq
+                || header.ttmbf != first.ttmbf
+                || header.ttfrm != first.ttfrm
+                || header.condover != first.condover
+            {
+                return Err(Error::Unsupported(
+                    "vc1: slice headers that change picture parameters".into(),
+                ));
+            }
+            header.bits
+        } else {
+            10
+        };
+        slices.push(Slice {
+            mby_start,
+            payload,
+            bit_offset,
+        });
+    }
+    Ok(slices)
 }
 
 /// Split an Annex-G elementary stream into `(start code, payload)` pieces.

@@ -717,3 +717,62 @@ pub static vc1_subblkpat: [[(u32, u8); 15]; 3] = [
         (0xf, 4),
     ],
 ];
+
+/// Per-block transform types (SMPTE 421M 7.1.3.11).
+pub const TT_8X8: u8 = 0;
+pub const TT_8X4_BOTTOM: u8 = 1;
+pub const TT_8X4_TOP: u8 = 2;
+pub const TT_8X4: u8 = 3;
+pub const TT_4X8_RIGHT: u8 = 4;
+pub const TT_4X8_LEFT: u8 = 5;
+pub const TT_4X8: u8 = 6;
+pub const TT_4X4: u8 = 7;
+
+/// TTBLK symbol to per-block transform type.
+pub static ttblk_to_tt: [[u8; 8]; 3] = [
+    [
+        TT_8X4,
+        TT_4X8,
+        TT_8X8,
+        TT_4X4,
+        TT_8X4_TOP,
+        TT_8X4_BOTTOM,
+        TT_4X8_RIGHT,
+        TT_4X8_LEFT,
+    ],
+    [
+        TT_8X8,
+        TT_4X8_RIGHT,
+        TT_4X8_LEFT,
+        TT_4X4,
+        TT_8X4,
+        TT_4X8,
+        TT_8X4_BOTTOM,
+        TT_8X4_TOP,
+    ],
+    [
+        TT_8X8,
+        TT_4X8,
+        TT_4X4,
+        TT_8X4_BOTTOM,
+        TT_4X8_RIGHT,
+        TT_4X8_LEFT,
+        TT_8X4,
+        TT_8X4_TOP,
+    ],
+];
+
+/// Progressive 8x4 scan (Table 233).
+pub static zz_8x4: [u8; 32] = [
+    0, 8, 1, 16, 2, 9, 10, 3, 24, 17, 4, 11, 18, 12, 5, 19, 25, 13, 20, 26, 27, 6, 21, 28, 14, 22,
+    29, 7, 30, 15, 23, 31,
+];
+
+/// Progressive 4x8 scan (Table 234).
+pub static zz_4x8: [u8; 32] = [
+    0, 1, 8, 2, 9, 16, 17, 24, 10, 32, 25, 18, 40, 3, 33, 26, 48, 11, 56, 41, 34, 49, 57, 42, 19,
+    50, 27, 58, 35, 43, 51, 59,
+];
+
+/// Progressive 4x4 scan (Table 232).
+pub static zz_4x4: [u8; 16] = [0, 8, 16, 1, 9, 24, 17, 2, 10, 18, 25, 3, 11, 26, 19, 27];

@@ -184,7 +184,7 @@ pub fn inv_trans_8x8_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
 }
 
 /// Inverse 8x4 transform (8 columns by 4 rows) added to the prediction.
-pub fn inv_trans_8x4(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+pub fn inv_trans_8x4(dest: &mut [u8], stride: usize, block: &mut [i16]) {
     for i in 0..4 {
         let src = |k: usize| block[i * 8 + k] as i32;
         let t1 = 12 * (src(0) + src(4)) + 4;
@@ -232,7 +232,7 @@ pub fn inv_trans_8x4(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
 }
 
 /// Inverse 8x4 DC-only transform.
-pub fn inv_trans_8x4_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
+pub fn inv_trans_8x4_dc(dest: &mut [u8], stride: usize, block: &[i16]) {
     let mut dc = block[0] as i32;
     dc = (3 * dc + 1) >> 1;
     dc = (17 * dc + 64) >> 7;
@@ -244,7 +244,7 @@ pub fn inv_trans_8x4_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
 }
 
 /// Inverse 4x8 transform (4 columns by 8 rows) added to the prediction.
-pub fn inv_trans_4x8(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+pub fn inv_trans_4x8(dest: &mut [u8], stride: usize, block: &mut [i16]) {
     for i in 0..8 {
         let src = |k: usize| block[i * 8 + k] as i32;
         let t1 = 17 * (src(0) + src(2)) + 4;
@@ -292,7 +292,7 @@ pub fn inv_trans_4x8(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
 }
 
 /// Inverse 4x8 DC-only transform.
-pub fn inv_trans_4x8_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
+pub fn inv_trans_4x8_dc(dest: &mut [u8], stride: usize, block: &[i16]) {
     let mut dc = block[0] as i32;
     dc = (17 * dc + 4) >> 3;
     dc = (12 * dc + 64) >> 7;
@@ -304,7 +304,7 @@ pub fn inv_trans_4x8_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
 }
 
 /// Inverse 4x4 transform (4x4) added to the prediction.
-pub fn inv_trans_4x4(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+pub fn inv_trans_4x4(dest: &mut [u8], stride: usize, block: &mut [i16]) {
     for i in 0..4 {
         let src = |k: usize| block[i * 8 + k] as i32;
         let t1 = 17 * (src(0) + src(2)) + 4;
@@ -340,7 +340,7 @@ pub fn inv_trans_4x4(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
 }
 
 /// Inverse 4x4 DC-only transform.
-pub fn inv_trans_4x4_dc(dest: &mut [u8], stride: usize, block: &[i16; 64]) {
+pub fn inv_trans_4x4_dc(dest: &mut [u8], stride: usize, block: &[i16]) {
     let mut dc = block[0] as i32;
     dc = (17 * dc + 4) >> 3;
     dc = (17 * dc + 64) >> 7;

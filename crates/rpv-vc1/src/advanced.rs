@@ -112,6 +112,7 @@ pub struct AdvancedFrameHeader {
     pub k_x: u8,
     pub k_y: u8,
     pub ttmbf: bool,
+    /// Frame-level transform type, as the TT_* value (8x8, 8x4, 4x8, 4x4).
     pub ttfrm: u8,
     pub mv_table_index: u8,
     pub cbptab: u8,
@@ -128,6 +129,13 @@ pub struct AdvancedFrameHeader {
     pub skip: Option<Bitplane>,
     pub direct: Option<Bitplane>,
     pub dquantfrm: bool,
+}
+
+impl AdvancedFrameHeader {
+    /// Index into the transform VLC tables (SMPTE 421M 7.1.3.11).
+    pub fn tt_index(&self) -> usize {
+        usize::from(self.pq > 4) + usize::from(self.pq > 12)
+    }
 }
 
 /// Macroblock geometry of a coded frame.
@@ -165,12 +173,22 @@ pub fn parse_advanced_frame_header(
     sequence: &SequenceHeader,
     entry: &EntryPoint,
 ) -> Result<AdvancedFrameHeader> {
+    let unescaped = crate::unescape(payload);
+    parse_advanced_frame_header_at(&unescaped, 0, sequence, entry)
+}
+
+/// Parse an Advanced-profile frame header that does not start on a byte
+/// boundary (a slice header after its 9-bit `mby_start` and flag bit).
+pub fn parse_advanced_frame_header_at(
+    payload: &[u8],
+    bit_offset: usize,
+    sequence: &SequenceHeader,
+    entry: &EntryPoint,
+) -> Result<AdvancedFrameHeader> {
     if sequence.profile != crate::PROFILE_ADVANCED {
         return Err(invalid("advanced frame header on a non-Advanced stream"));
     }
-    let unescaped = crate::unescape(payload);
-    let payload = unescaped.as_slice();
-    let mut br = BitReader::new(payload);
+    let mut br = BitReader::new_at(payload, bit_offset)?;
     let (fcm, field_mode) = if sequence.interlace {
         let fcm = decode012(&mut br)?;
         (fcm, fcm == FCM_FIELD_INTERLACE)
@@ -376,7 +394,8 @@ pub fn parse_advanced_frame_header(
             if entry.vstransform {
                 header.ttmbf = br.read_bool()?;
                 if header.ttmbf {
-                    header.ttfrm = br.read(2)? as u8;
+                    // 8x8, 8x4, 4x8, 4x4 map to the TT_* values.
+                    header.ttfrm = [0u8, 3, 6, 7][br.read(2)? as usize];
                 }
             }
         }
