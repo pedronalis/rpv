@@ -37,8 +37,9 @@ pub(crate) fn predict(
 ) {
     let (start_x, start_y, step_x, step_y);
     if !scaled {
-        start_x = ((x as i32) << 4) + mv.x * 2;
-        start_y = ((y as i32) << 4) + mv.y * 2;
+        let m = if plane == 0 { 2 } else { 1 };
+        start_x = ((x as i32) << 4) + mv.x * m;
+        start_y = ((y as i32) << 4) + mv.y * m;
         step_x = 16;
         step_y = 16;
     } else if plane == 0 {
@@ -115,12 +116,15 @@ pub(crate) fn put(
     if x >= pw || y >= ph {
         return;
     }
+    // `src` is laid out with the *unclipped* block width.
+    let src_w = w;
     let w = w.min(pw - x);
     let h = h.min(ph - y);
     let stride = frame.pstride(plane);
     let dst = frame.plane_mut(plane);
     for r in 0..h {
-        dst[(y + r) * stride + x..(y + r) * stride + x + w].copy_from_slice(&src[r * w..r * w + w]);
+        dst[(y + r) * stride + x..(y + r) * stride + x + w]
+            .copy_from_slice(&src[r * src_w..r * src_w + w]);
     }
 }
 

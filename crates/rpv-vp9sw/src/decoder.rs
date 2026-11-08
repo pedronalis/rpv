@@ -81,13 +81,21 @@ impl Decoder {
         let errorres = h.data.flags.error_resilient_mode() != 0;
         let refreshctx = h.data.flags.refresh_frame_context() != 0;
         let parallel = h.data.flags.frame_parallel_decoding_mode() != 0;
-        let c = h.data.frame_context_idx as usize;
-        if keyframe || errorres || (intra && h.data.reset_frame_context == 3) {
-            self.ctx = std::array::from_fn(|_| Probs::defaults());
-        } else if intra && h.data.reset_frame_context == 2 {
-            self.ctx[c] = Probs::defaults();
+        // Section 7.2: every intra-only (or error-resilient) frame resets the
+        // working probabilities to the defaults and forces context 0.
+        let mut ctx_idx = h.data.frame_context_idx as usize;
+        let mut probs;
+        if intra || errorres {
+            probs = Probs::defaults();
+            if keyframe || errorres || h.data.reset_frame_context == 3 {
+                self.ctx = std::array::from_fn(|_| Probs::defaults());
+            } else if h.data.reset_frame_context == 2 {
+                self.ctx[ctx_idx] = Probs::defaults();
+            }
+            ctx_idx = 0;
+        } else {
+            probs = self.ctx[ctx_idx].clone();
         }
-        let mut probs = self.ctx[c].clone();
 
         let seg = &h.segmentation;
         let f = &h.filter;
@@ -209,37 +217,10 @@ impl Decoder {
         if dec.bit(128) {
             return Err(Error::Invalid("VP9 marker bit".into()));
         }
-        read_compressed_header(&mut dec, &mut cfg, &mut probs, &self.ctx[c])?;
+        read_compressed_header(&mut dec, &mut cfg, &mut probs, &self.ctx[ctx_idx])?;
         if refreshctx && parallel {
-            for tx in 0..4 {
-                for p in 0..2 {
-                    for r in 0..2 {
-                        for b in 0..6 {
-                            for cx in 0..6 {
-                                let i = ((((tx * 2 + p) * 2 + r) * 6 + b) * 6 + cx) * 11;
-                                                self.ctx[c].coef[i..i + 11].copy_from_slice(&probs.coef[i..i + 11]);
-                            }
-                        }
-                    }
-                }
-            }
-            self.ctx[c].y_mode = probs.y_mode;
-            self.ctx[c].uv_mode = probs.uv_mode;
-            self.ctx[c].filter = probs.filter;
-            self.ctx[c].mv_mode = probs.mv_mode;
-            self.ctx[c].intra = probs.intra;
-            self.ctx[c].comp = probs.comp;
-            self.ctx[c].single_ref = probs.single_ref;
-            self.ctx[c].comp_ref = probs.comp_ref;
-            self.ctx[c].tx32p = probs.tx32p;
-            self.ctx[c].tx16p = probs.tx16p;
-            self.ctx[c].tx8p = probs.tx8p;
-            self.ctx[c].skip = probs.skip;
-            self.ctx[c].mv_joint = probs.mv_joint;
-            self.ctx[c].mv_comp = probs.mv_comp;
-            self.ctx[c].partition = probs.partition;
+            self.ctx[ctx_idx] = probs.clone();
         }
-
         let mut frame = Frame::new(width, height);
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
@@ -279,12 +260,35 @@ impl Decoder {
                 tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)?;
             }
         }
-        if std::env::var("RPV_NOFILTER").is_err() {
-            loopfilter::apply(&mut frame, &cfg);
-        }
+
+        loopfilter::apply(&mut frame, &cfg);
 
         if refreshctx && !parallel {
-            adapt_probs(&mut self.ctx[c], &counts, &cfg, &probs, self.last_key);
+            // Adaptation merges this frame's counts onto the *saved* frame
+            // context, not onto the header-updated working copy: the saved
+            // values are the prior for every merge.
+            let pre = self.ctx[ctx_idx].clone();
+            let mut adapted = pre;
+            adapt_probs(&mut adapted, &counts, &cfg, self.last_key);
+            probs.coef = adapted.coef;
+            if !(cfg.keyframe || cfg.intra) {
+                probs.skip = adapted.skip;
+                probs.intra = adapted.intra;
+                probs.comp = adapted.comp;
+                probs.comp_ref = adapted.comp_ref;
+                probs.single_ref = adapted.single_ref;
+                probs.y_mode = adapted.y_mode;
+                probs.uv_mode = adapted.uv_mode;
+                probs.partition = adapted.partition;
+                probs.filter = adapted.filter;
+                probs.tx32p = adapted.tx32p;
+                probs.tx16p = adapted.tx16p;
+                probs.tx8p = adapted.tx8p;
+                probs.mv_mode = adapted.mv_mode;
+                probs.mv_joint = adapted.mv_joint;
+                probs.mv_comp = adapted.mv_comp;
+            }
+            self.ctx[ctx_idx] = probs;
         }
         self.last_key = keyframe;
         let frame = Arc::new(frame);
@@ -575,7 +579,7 @@ fn adapt_prob(p: &mut u8, c0: u32, c1: u32, max_count: u32, update_factor: u32) 
     *p = (p1 + (((p2 - p1) * uf as i32 + 128) >> 8)) as u8;
 }
 
-fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, frame_probs: &Probs, last_key: bool) {
+fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
     let uf = if cfg.keyframe || cfg.intra || !last_key {
         112
     } else {
@@ -613,10 +617,8 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, frame_probs: &Probs,
         }
     }
     if cfg.keyframe || cfg.intra {
-        ctx.skip = frame_probs.skip;
-        ctx.tx32p = frame_probs.tx32p;
-        ctx.tx16p = frame_probs.tx16p;
-        ctx.tx8p = frame_probs.tx8p;
+        // Only the coefficient probabilities adapt on intra frames; the mode
+        // probabilities keep the values signalled (or reset) above.
         return;
     }
     for i in 0..3 {

@@ -600,9 +600,12 @@ impl<'a> Tile<'a> {
             -(128 + (col * 64) as i32),
             -(128 + (row * 64) as i32),
         );
+        // libvpx allows the block to overhang the frame by up to
+        // MV_BORDER (16 pixels); overhanging blocks therefore get a
+        // negative right/bottom margin instead of zero.
         self.max_mv = (
-            128 + (self.frame.mi_cols.saturating_sub(col + w4) * 64) as i32,
-            128 + (self.frame.mi_rows.saturating_sub(row + h4) * 64) as i32,
+            (self.frame.mi_cols as i32 - col as i32 - w4 as i32) * 64 + 128,
+            (self.frame.mi_rows as i32 - row as i32 - h4 as i32) * 64 + 128,
         );
         let mut b = self.decode_mode(dec, bs)?;
         b.bs = bs;
@@ -677,7 +680,7 @@ impl<'a> Tile<'a> {
                     } else {
                         0
                     }];
-                    self.above_ref[col + i] = vref.max(0) as u8;
+                    self.above_ref[col + i] = vref.max(1) as u8 - 1;
                     if self.cfg.filter_mode == 4 {
                         self.above_filter[col + i] = b.filter;
                     }
@@ -698,7 +701,7 @@ impl<'a> Tile<'a> {
                     } else {
                         0
                     }];
-                    self.left_ref[row7 + i] = vref.max(0) as u8;
+                    self.left_ref[row7 + i] = vref.max(1) as u8 - 1;
                     if self.cfg.filter_mode == 4 {
                         self.left_filter[row7 + i] = b.filter;
                     }
@@ -980,9 +983,11 @@ impl<'a> Tile<'a> {
                         b.mode[1] = b.mode[0];
                         continue;
                     }
-                    if i == 2 && bs == 11 {
-                        b.mode[2] = b.mode[0];
-                        b.mode[3] = b.mode[1];
+                    if i >= 2 && bs == 11 {
+                        if i == 2 {
+                            b.mode[2] = b.mode[0];
+                            b.mode[3] = b.mode[1];
+                        }
                         continue;
                     }
                     if i == 3 && bs == 10 {
@@ -1093,7 +1098,7 @@ impl<'a> Tile<'a> {
                 a_buf[base_col + x] = u8::from(eob != 0);
                 l_buf[base_row + y] = u8::from(eob != 0);
                 coefs.extend_from_slice(&block);
-                eobs.push(eob as u8);
+                eobs.push(u8::from(eob != 0));
                 x += step;
             }
             y += step;
@@ -1302,6 +1307,17 @@ impl<'a> Tile<'a> {
 }
 
 impl<'a> Tile<'a> {
+    /// Inter-mode probability context from the available neighbours.
+    fn mode_context(&self, have_a: bool, have_l: bool, above: u8, left: u8) -> usize {
+        const ONE: [u8; 14] = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 2, 2, 1, 3];
+        match (have_a, have_l) {
+            (true, true) => INTER_MODE_CTX[above as usize][left as usize] as usize,
+            (true, false) => ONE[above as usize] as usize,
+            (false, true) => ONE[left as usize] as usize,
+            (false, false) => 2,
+        }
+    }
+
     fn decode_inter(
         &mut self,
         dec: &mut RangeDecoder,
@@ -1318,8 +1334,12 @@ impl<'a> Tile<'a> {
                 b.mode[2] = 12;
                 b.mode[3] = 12;
             } else {
-                let c = INTER_MODE_CTX[self.above_mode[self.col + OFF[bs as usize]] as usize]
-                    [self.left_mode[self.row7 + OFF[bs as usize]] as usize];
+                let c = self.mode_context(
+                    have_a,
+                    have_l,
+                    self.above_mode[self.col + OFF[bs as usize]],
+                    self.left_mode[self.row7 + OFF[bs as usize]],
+                );
                 b.mode[0] = dec.tree(&flatten2(&INTER_MODE_TREE), &self.probs.mv_mode[c as usize]);
                 b.mode[1] = b.mode[0];
                 b.mode[2] = b.mode[0];
@@ -1350,19 +1370,27 @@ impl<'a> Tile<'a> {
             b.filter = self.cfg.filter_mode;
         }
         if bs > BS_8X8 {
-            let c = INTER_MODE_CTX[self.above_mode[self.col] as usize]
-                [self.left_mode[self.row7] as usize];
+            // Sub-8x8 blocks code one mode and one motion vector per 4x4
+            // sub-block, in the same order as the reference decoder.
+            let c = self.mode_context(
+                have_a,
+                have_l,
+                self.above_mode[self.col],
+                self.left_mode[self.row7],
+            );
             for i in 0..4usize {
                 if i == 1 && bs == 10 {
                     b.mode[1] = b.mode[0];
                     b.mv[1] = b.mv[0];
                     continue;
                 }
-                if i == 2 && bs == 11 {
-                    b.mode[2] = b.mode[0];
-                    b.mode[3] = b.mode[1];
-                    b.mv[2] = b.mv[0];
-                    b.mv[3] = b.mv[1];
+                if i >= 2 && bs == 11 {
+                    if i == 2 {
+                        b.mode[2] = b.mode[0];
+                        b.mode[3] = b.mode[1];
+                        b.mv[2] = b.mv[0];
+                        b.mv[3] = b.mv[1];
+                    }
                     continue;
                 }
                 if i == 3 && bs == 10 {
@@ -1449,7 +1477,7 @@ impl<'a> Tile<'a> {
         if b.comp {
             let fix_idx = usize::from(self.cfg.signbias[self.cfg.fixcomp as usize]);
             let var_idx = 1 - fix_idx;
-            b.refs[fix_idx] = self.cfg.fixcomp as i8;
+            b.refs[fix_idx] = self.cfg.fixcomp as i8 + 1;
             let v0 = self.cfg.varcomp[0];
             let v1 = self.cfg.varcomp[1];
             let c = if have_a {
@@ -1521,7 +1549,7 @@ impl<'a> Tile<'a> {
             };
             let bit = dec.bit(self.probs.comp_ref[c]);
             self.counts.comp_ref[c][bit as usize] += 1;
-            b.refs[var_idx] = self.cfg.varcomp[usize::from(bit)] as i8;
+            b.refs[var_idx] = self.cfg.varcomp[usize::from(bit)] as i8 + 1;
         } else {
             let c = if have_a && self.above_intra[self.col] == 0 {
                 if have_l && self.left_intra[self.row7] == 0 {
@@ -1677,7 +1705,10 @@ impl<'a> Tile<'a> {
         let comp = b.comp;
         let bmv = b.mv;
         for j in 0..1 + usize::from(comp) {
-            let mut mv = self.find_ref_mvs(refs[j], j, mode == 11, sb, &bmv);
+            // NEWMV always predicts from the regular spatial candidate list;
+            // NEAREST/NEAR use the sub-8x8 specific list of coded neighbours.
+            let search = if mode == 13 { -1 } else { sb };
+            let mut mv = self.find_ref_mvs(refs[j], j, mode == 11, search, &bmv);
             let hp;
             if (mode == 13 || sb == -1)
                 && !(self.cfg.allow_hp && mv.x.abs() < 64 && mv.y.abs() < 64)

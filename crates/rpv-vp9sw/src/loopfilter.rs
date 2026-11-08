@@ -170,7 +170,7 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             } else {
                                 mi.tx
                             };
-                            let sb_size = if sub == 0 { size } else { size.max(6) };
+                            let sb_size = if sub == 0 { size } else { size.min(6) };
                             let skip = mi.skip != 0;
                             let intra = mi.refs[0] <= 0;
                             let block_edge = if pass == 0 {
@@ -197,7 +197,12 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                             if !apply {
                                 continue;
                             }
-                            let base = tx.min(2);
+                            let is32_edge = edge.is_multiple_of(8);
+                            let base = if tx == 0 && is32_edge {
+                                1
+                            } else {
+                                tx.min(2)
+                            };
                             let mut filter_size = base;
                             if base == 2
                                 && ((pass == 0
@@ -210,7 +215,7 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg) {
                                 filter_size = 1;
                             }
                             let seg = mi.seg as usize;
-                            let ref_idx = if intra { 0 } else { mi.refs[0] as usize + 1 };
+                            let ref_idx = if intra { 0 } else { mi.refs[0] as usize };
                             let mode_type = usize::from(!intra && mi.mode != 12);
                             let lvl = cfg.lflvl[seg][ref_idx.min(3)][mode_type] as i32;
                             if lvl <= 0 {
