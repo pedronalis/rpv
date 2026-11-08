@@ -610,8 +610,15 @@ fn ruby_pairs_follow_unicode_base_ranges_and_expire_after_seek() {
     );
 }
 fn write_cpu_capture(frame: &rpv::rich_subtitle::Frame, path: &std::path::Path) {
+    write_cpu_capture_size(frame, path, [1920, 1080]);
+}
+fn write_cpu_capture_size(
+    frame: &rpv::rich_subtitle::Frame,
+    path: &std::path::Path,
+    viewport: [u32; 2],
+) {
     use std::io::Write;
-    let (w, h) = (1920usize, 1080usize);
+    let (w, h) = (viewport[0] as usize, viewport[1] as usize);
     let mut pixels = vec![24u8; w * h * 3];
     for image in frame.images.iter() {
         let color = image.color.to_be_bytes();
@@ -636,4 +643,129 @@ fn write_cpu_capture(frame: &rpv::rich_subtitle::Frame, path: &std::path::Path) 
     let mut f = std::fs::File::create(path).unwrap();
     write!(f, "P6\n{w} {h}\n255\n").unwrap();
     f.write_all(&pixels).unwrap();
+}
+
+#[test]
+fn webvtt_minmax_font_units_follow_both_viewport_dimensions() {
+    for viewport in [[800, 600], [800, 1200]] {
+        for (unit, pixels) in [
+            ("vmin", viewport[0].min(viewport[1]) as f64 * 0.05),
+            ("vmax", viewport[0].max(viewport[1]) as f64 * 0.05),
+        ] {
+            let frame = vtt_sized_frame(&format!("::cue {{font-size:5{unit}}}"), viewport);
+            let control = vtt_sized_frame(&format!("::cue {{font-size:{pixels}px}}"), viewport);
+            assert_eq!(
+                white_ink_height(&frame),
+                white_ink_height(&control),
+                "{unit} used the wrong viewport dimension: {viewport:?}"
+            );
+            if let Some(directory) = std::env::var_os("RPV_MINMAX_CAPTURE") {
+                let directory = std::path::Path::new(&directory);
+                std::fs::create_dir_all(directory).unwrap();
+                write_cpu_capture_size(
+                    &frame,
+                    &directory.join(format!("{unit}-{}x{}.ppm", viewport[0], viewport[1])),
+                    viewport,
+                );
+                write_cpu_capture_size(
+                    &control,
+                    &directory.join(format!(
+                        "{unit}-{}x{}-control.ppm",
+                        viewport[0], viewport[1]
+                    )),
+                    viewport,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn webvtt_minmax_relative_descendants_keep_the_viewport_basis() {
+    for viewport in [[800, 600], [800, 1200]] {
+        let css =
+            "::cue {font-size:4vmin} ::cue(.half) {font-size:150%} ::cue(.twice) {font-size:2em}";
+        let actual = vtt_sized_text_frame(css, "<c.half><c.twice>MMMM</c></c>", viewport);
+        let pixels = viewport[0].min(viewport[1]) as f64 * 0.12;
+        let control = vtt_sized_frame(&format!("::cue {{font-size:{pixels}px}}"), viewport);
+        assert_eq!(
+            white_ink_height(&actual),
+            white_ink_height(&control),
+            "relative descendant lost its vmin basis: {viewport:?}"
+        );
+    }
+}
+
+#[test]
+fn webvtt_minmax_font_size_recomputes_after_an_aspect_ratio_change() {
+    let mut scene = (*ruby_scene("MMMM", "::cue {font-size:5vmax}")).clone();
+    scene.screen = [800, 600];
+    scene.video = [800, 600];
+    let mut worker = SubtitleWorker::new();
+    let first = ruby_frame(&mut worker, Arc::new(scene.clone()), 1500);
+    let initial_control = vtt_sized_frame("::cue {font-size:40px}", [800, 600]);
+    assert_eq!(white_ink_height(&first), white_ink_height(&initial_control));
+    scene.id += 1;
+    scene.screen = [800, 1200];
+    scene.video = [800, 1200];
+    let expected = white_ink_height(&vtt_sized_frame("::cue {font-size:60px}", [800, 1200]));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let scene = Arc::new(scene);
+    loop {
+        if let Some(frame) = worker.request(scene.clone(), 1500, 6)
+            && frame
+                .images
+                .first()
+                .is_some_and(|image| !Arc::ptr_eq(&image.bytes, &first.images[0].bytes))
+        {
+            assert_eq!(
+                white_ink_height(&frame),
+                expected,
+                "resize kept a vmin/vmax basis chosen before the aspect ratio changed"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resize never rendered the new viewport"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn webvtt_minmax_zero_and_invalid_sizes_keep_visibility_and_cascade() {
+    for zero in ["0vmin", "0VMAX", "0e10vmin"] {
+        let frame = vtt_sized_frame(
+            &format!("::cue {{font-size:28px; font-size:{zero}}}"),
+            [800, 600],
+        );
+        assert_eq!(
+            white_ink_height(&frame),
+            0,
+            "zero viewport size remained visible: {zero}"
+        );
+    }
+    let control = white_ink_height(&vtt_sized_frame("::cue {font-size:28px}", [800, 600]));
+    for invalid in ["-2vmin", "5vminpx", "5.vmax", "5 vmin", "NaNvmax"] {
+        let frame = vtt_sized_frame(
+            &format!("::cue {{font-size:28px; font-size:{invalid}}}"),
+            [800, 600],
+        );
+        assert_eq!(
+            white_ink_height(&frame),
+            control,
+            "invalid size erased an earlier declaration: {invalid}"
+        );
+    }
+    let frame = vtt_sized_text_frame(
+        "::cue {font-size:28px} ::cue(.a:future) {font-size:5vmin!important}",
+        "<c.a>MMMM</c><00:03.000>",
+        [800, 600],
+    );
+    assert_eq!(
+        white_ink_height(&frame),
+        control,
+        "temporal selector changed font size"
+    );
 }
