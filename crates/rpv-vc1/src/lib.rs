@@ -15,6 +15,7 @@ pub mod dsp;
 pub mod inter;
 mod interdata;
 pub mod intra;
+pub mod simple;
 pub mod tables;
 mod vlc;
 

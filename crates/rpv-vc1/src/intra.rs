@@ -125,6 +125,8 @@ pub(crate) struct State<'a> {
     /// The current block row is the first row of a slice, so the row above is
     /// not a valid predictor even though it belongs to the same picture.
     slice_first_line: bool,
+    /// Simple/Main intra frame prediction: DC boundary value, no rescaling.
+    frame_pred: bool,
 }
 
 pub fn ac_codingset(inter: bool, table_index: u8, pqindex: u8) -> usize {
@@ -159,6 +161,7 @@ impl<'a> State<'a> {
             ac_pred_bit: false,
             avail_override: None,
             slice_first_line: false,
+            frame_pred: false,
         }
     }
 
@@ -175,6 +178,33 @@ impl<'a> State<'a> {
             Plane::U => &self.grids.u_dc,
             Plane::V => &self.grids.v_dc,
         };
+        if self.frame_pred {
+            // Simple/Main intra frames use the DC boundary value when the
+            // neighbour is outside the picture (8.1.1.7).
+            let outer = acdata::DCPRED[self.y_dc_scale.clamp(0, 31) as usize];
+            let first_line = by == 0 && (n == 0 || n == 1);
+            let first_col = bx == 0 && (n == 0 || n == 2);
+            let mut a = if by > 0 { dc[index - lw] as i32 } else { outer };
+            let mut b = if by > 0 && bx > 0 {
+                dc[index - lw - 1] as i32
+            } else {
+                outer
+            };
+            let mut c = if bx > 0 { dc[index - 1] as i32 } else { outer };
+            if first_line {
+                a = outer;
+                b = outer;
+            }
+            if first_col {
+                b = outer;
+                c = outer;
+            }
+            return if (a - b).abs() <= (b - c).abs() {
+                (c, true)
+            } else {
+                (a, false)
+            };
+        }
         let (a_avail, c_avail) = self.avail_override.unwrap_or((
             by > 0 && (!self.slice_first_line || n == 2 || n == 3),
             bx > 0,
@@ -235,7 +265,7 @@ impl<'a> State<'a> {
             let q2 = (self.grids.qscale[off] as i32).abs();
             b = rescale(b, q2);
         }
-        if c_avail && (!a_avail || (a - b).abs() <= (b - c).abs()) {
+            if c_avail && (!a_avail || (a - b).abs() <= (b - c).abs()) {
             (c, true)
         } else if a_avail {
             (a, false)
@@ -299,6 +329,7 @@ impl<'a> State<'a> {
                 dir_left = false;
             }
         }
+        let frame_pred = self.frame_pred;
 
         let (bx, by, lw) = match plane {
             Plane::Luma => (mbx * 2 + (n & 1), mby * 2 + (n >> 1), self.grids.mbw * 2),
@@ -414,7 +445,7 @@ impl<'a> State<'a> {
                         0
                     };
                     let base = if dir_left { 0 } else { 8 };
-                    if q2s != 0 && q1s != q2s {
+                    if !frame_pred && q2s != 0 && q1s != q2s {
                         for k in 1..8 {
                             block[k << sh] = block[k << sh].wrapping_add(
                                 (((pred_ac[base + k] as i32)
@@ -609,6 +640,14 @@ impl<'a> State<'a> {
         self.slice_first_line = value;
     }
 
+    pub(crate) fn set_frame_pred(&mut self, value: bool) {
+        self.frame_pred = value;
+    }
+
+    pub(crate) fn set_y_dc_scale(&mut self, quant: i32) {
+        self.y_dc_scale = acdata::DC_SCALE[quant.clamp(0, 31) as usize] as i32;
+    }
+
     pub(crate) fn clear_avail(&mut self) {
         self.avail_override = None;
     }
@@ -686,6 +725,7 @@ pub fn decode_intra_frame_slices_state(
         ac_pred_bit: false,
         avail_override: None,
         slice_first_line: false,
+        frame_pred: false,
     };
 
     let mut parts: Vec<(usize, usize, &[u8], usize)> = Vec::new();
@@ -860,7 +900,7 @@ pub(crate) fn put_block(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usi
     }
 }
 
-fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u8) -> u8 {
+pub(crate) fn coded_block_pred(state: &mut State, mbx: usize, mby: usize, n: usize, diff: u8) -> u8 {
     // Coded-block pattern prediction, §7.1.4.2. The predictor lives on a
     // 2x2-per-macroblock grid just like the DC predictors.
     let lw = state.grids.mbw * 2;

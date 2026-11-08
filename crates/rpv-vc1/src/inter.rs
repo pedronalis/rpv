@@ -21,11 +21,11 @@ use crate::vlc;
 use crate::{EntryPoint, invalid};
 use rpv_core::{Error, Result};
 
-const OFFSET_TABLE: [[i32; 9]; 2] = [
+pub(crate) const OFFSET_TABLE: [[i32; 9]; 2] = [
     [0, 1, 2, 4, 8, 16, 32, 64, 128],
     [0, 1, 3, 7, 15, 31, 63, 127, 255],
 ];
-const SIZE_TABLE: [i32; 6] = [0, 2, 3, 4, 5, 8];
+pub(crate) const SIZE_TABLE: [i32; 6] = [0, 2, 3, 4, 5, 8];
 const PAD: usize = 32;
 
 struct MvGrid {
@@ -175,8 +175,9 @@ pub(crate) fn decode_ac_coeff(
                         *esc3_level_length = br.read(2)? + 8;
                     }
                 } else {
+                    // Table 60: the code counts zero bits up to the stop bit.
                     let mut n = 0;
-                    while n < 6 && br.read_bool()? {
+                    while n < 6 && !br.read_bool()? {
                         n += 1;
                     }
                     *esc3_level_length = n + 2;
@@ -401,7 +402,7 @@ fn decode012(br: &mut BitReader) -> Result<u8> {
 /// motion-compensated destination. Returns the block pattern used by the
 /// overlap and loop filters (one bit per 4x4 quadrant).
 #[allow(clippy::too_many_arguments)]
-fn decode_inter_block(
+pub(crate) fn decode_inter_block(
     br: &mut BitReader,
     header: &AdvancedFrameHeader,
     esc3_level_length: &mut u32,

@@ -153,8 +153,7 @@ fn conformance_framemd5() {
             "ilaced_twomv.vc1",
             "interlaced frame pictures and B pictures",
         ),
-        ("SMM0005.rcv", "Simple/Main profile and WMV3"),
-        ("SMM0015.rcv", "Simple/Main profile and WMV3"),
+        ("SMM0005.rcv", "B pictures in Main profile"),
     ];
 
     let mut files = 0;
@@ -192,5 +191,148 @@ fn conformance_framemd5() {
     assert!(
         frames >= 135,
         "expected at least 135 oracle frames, got {frames}"
+    );
+}
+
+/// Parse the `vc1test` container (SMPTE 421M Annex L) used by the FATE
+/// Simple/Main vectors: a header with the sequence header extradata and the
+/// coded size, then one length-prefixed packet per picture.
+struct Rcv {
+    extradata: Vec<u8>,
+    width: usize,
+    height: usize,
+    packets: Vec<Vec<u8>>,
+}
+
+fn read_rcv(data: &[u8]) -> Result<Rcv, String> {
+    if data.len() < 24 || data[3] != 0xc5 {
+        return Err("not a vc1test stream".into());
+    }
+    let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if size < 4 {
+        return Err("bad vc1test extradata size".into());
+    }
+    let extradata = data[8..12].to_vec();
+    let mut offset = 8 + size;
+    let height = u32::from_le_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ]) as usize;
+    let width = u32::from_le_bytes([
+        data[offset + 4],
+        data[offset + 5],
+        data[offset + 6],
+        data[offset + 7],
+    ]) as usize;
+    offset += 12 + 8 + 4;
+    let mut packets = Vec::new();
+    while offset + 8 <= data.len() {
+        let frame_size =
+            data[offset] as usize | (data[offset + 1] as usize) << 8 | (data[offset + 2] as usize) << 16;
+        offset += 8;
+        if offset + frame_size > data.len() {
+            return Err("truncated vc1test packet".into());
+        }
+        packets.push(data[offset..offset + frame_size].to_vec());
+        offset += frame_size;
+    }
+    Ok(Rcv {
+        extradata,
+        width,
+        height,
+        packets,
+    })
+}
+
+/// Decode a Simple/Main elementary stream in decode order.
+fn decode_simple(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Rcv {
+        extradata,
+        width,
+        height,
+        packets,
+    } = read_rcv(&data)?;
+    let sequence = rpv_vc1::simple::parse_sequence_header(&extradata)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mbw = width.div_ceil(16);
+    let mbh = height.div_ceil(16);
+    let mut frames = Vec::new();
+    let mut previous: Option<rpv_vc1::intra::Planes> = None;
+    let mut rnd = false;
+    for (index, packet) in packets.iter().enumerate() {
+        let mut header = rpv_vc1::simple::parse_frame_header(packet, &sequence, mbw, mbh)
+            .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
+        header.update_rnd(rnd);
+        rnd = header.rnd;
+        let planes = match header.picture_type {
+            rpv_vc1::PictureType::I => {
+                rpv_vc1::simple::decode_i_frame(packet, &sequence, &header, width, height)
+            }
+            rpv_vc1::PictureType::P => {
+                let reference = previous.as_ref().ok_or_else(|| {
+                    format!("{}: frame {index}: P without reference", path.display())
+                })?;
+                rpv_vc1::simple::decode_p_frame(
+                    packet,
+                    &sequence,
+                    &header,
+                    reference,
+                    width,
+                    height,
+                )
+            }
+            other => Err(rpv_core::Error::Unsupported(format!(
+                "Simple/Main {other:?} pictures"
+            ))),
+        }
+        .map_err(|error| format!("{}: frame {index}: {error}", path.display()))?;
+        frames.push([&planes.y[..], &planes.u[..], &planes.v[..]].concat());
+        previous = Some(planes);
+    }
+    Ok(frames)
+}
+
+#[test]
+#[ignore = "external FATE WMV3 corpus against the FFmpeg framemd5 oracle"]
+fn conformance_simple_framemd5() {
+    let root = vectors();
+    // Main-profile I/P pictures are proven; B pictures are not implemented yet.
+    let supported = ["SMM0015.rcv"];
+    let unsupported = [("SMM0005.rcv", "B pictures in Main profile")];
+    let mut files = 0;
+    let mut frames = 0;
+    let mut different = 0;
+    for name in supported {
+        let path = root.join(name);
+        assert!(path.exists(), "missing FATE vector {}", path.display());
+        let ours = decode_simple(&path).unwrap_or_else(|error| panic!("{error}"));
+        let want = oracle_hashes(&path).unwrap_or_else(|error| panic!("{error}"));
+        let hashes: Vec<String> = ours.iter().map(|frame| md5(frame)).collect();
+        let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
+        println!(
+            "{name}: {} decoded, {} oracle, {matching} equal",
+            hashes.len(),
+            want.len()
+        );
+        if hashes.len() != want.len() || matching != want.len() {
+            different += 1;
+        }
+        files += 1;
+        frames += want.len();
+    }
+    for (name, reason) in unsupported {
+        let path = root.join(name);
+        assert!(path.exists(), "missing FATE vector {}", path.display());
+        println!("{name}: not proved ({reason})");
+    }
+    println!("{files} files equal, {different} different, {frames} frames");
+    assert_eq!(different, 0, "{different} divergent Simple/Main vectors");
+    assert!(files >= 1, "expected at least one proved vector");
+    assert!(
+        frames >= 25,
+        "expected at least 25 oracle frames, got {frames}"
     );
 }
