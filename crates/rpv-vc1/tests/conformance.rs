@@ -141,16 +141,13 @@ fn conformance_framemd5() {
     let root = vectors();
     // The vectors this task proves exact. The remaining FATE files are
     // reported below with the feature that is still missing.
-    let supported = ["SA00040.vc1", "SA00050.vc1"];
+    let supported = [
+        "SA00040.vc1",
+        "SA00050.vc1",
+        "SA10091.vc1",
+        "SA20021.vc1",
+    ];
     let unsupported = [
-        (
-            "SA10091.vc1",
-            "P pictures with resync-marker slices (intra pictures are exact)",
-        ),
-        (
-            "SA20021.vc1",
-            "P pictures with resync-marker slices (intra pictures are exact)",
-        ),
         ("SA10143.vc1", "interlaced frame pictures and B pictures"),
         (
             "ilaced_twomv.vc1",
@@ -190,10 +187,10 @@ fn conformance_framemd5() {
         println!("{name}: not proved ({reason})");
     }
     println!("{equal} files equal, {different} different, {frames} frames");
-    assert!(files >= 2, "expected at least two proved FATE vectors");
+    assert!(files >= 4, "expected at least four proved FATE vectors");
     assert_eq!(different, 0, "{different} divergent FATE vectors");
     assert!(
-        frames >= 45,
-        "expected at least 45 oracle frames, got {frames}"
+        frames >= 135,
+        "expected at least 135 oracle frames, got {frames}"
     );
 }

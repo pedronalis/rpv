@@ -605,6 +605,10 @@ impl<'a> State<'a> {
         self.avail_override = Some((above, left));
     }
 
+    pub(crate) fn set_slice_first_line(&mut self, value: bool) {
+        self.slice_first_line = value;
+    }
+
     pub(crate) fn clear_avail(&mut self) {
         self.avail_override = None;
     }

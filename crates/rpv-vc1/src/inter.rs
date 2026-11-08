@@ -64,6 +64,10 @@ struct Padded {
     v: Vec<u8>,
     y_stride: usize,
     uv_stride: usize,
+    width: usize,
+    height: usize,
+    uv_width: usize,
+    uv_height: usize,
 }
 
 fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
@@ -593,8 +597,12 @@ fn mc_luma(
     my: i32,
     rnd: bool,
 ) {
-    let sx = (x as i32 + (mx >> 2) + PAD as i32) as usize;
-    let sy = (y as i32 + (my >> 2) + PAD as i32) as usize;
+    // Clamp the source origin to the reference decoder's window so that the
+    // interpolation taps stay inside the edge-replicated padding.
+    let sx = (x as i32 + (mx >> 2)).clamp(-17, padded.width as i32) + PAD as i32;
+    let sy = (y as i32 + (my >> 2)).clamp(-18, padded.height as i32 + 1) + PAD as i32;
+    let sx = sx as usize;
+    let sy = sy as usize;
     dsp::mspel_mc8(
         &mut dst[y * dst_stride + x..],
         dst_stride,
@@ -619,9 +627,13 @@ fn mc_chroma(
     uvmx: i32,
     uvmy: i32,
     rnd: bool,
+    uv_width: usize,
+    uv_height: usize,
 ) {
-    let sx = (x as i32 + (uvmx >> 2) + PAD as i32) as usize;
-    let sy = (y as i32 + (uvmy >> 2) + PAD as i32) as usize;
+    let sx = (x as i32 + (uvmx >> 2)).clamp(-8, uv_width as i32) + PAD as i32;
+    let sy = (y as i32 + (uvmy >> 2)).clamp(-8, uv_height as i32) + PAD as i32;
+    let sx = sx as usize;
+    let sy = sy as usize;
     let hmode = (uvmx & 3) * 2;
     let vmode = (uvmy & 3) * 2;
     let a = (8 - hmode) * (8 - vmode);
@@ -655,7 +667,9 @@ fn block_avail(mv: &MvGrid, mbx: usize, mby: usize, i: usize) -> (bool, bool) {
         )
     } else {
         (
-            mby > 0 && mv.chroma_intra[(mby - 1) * mv.mbw + mbx] != 0,
+            mby > 0
+                && !mv.slice_first_line
+                && mv.chroma_intra[(mby - 1) * mv.mbw + mbx] != 0,
             mbx > 0 && mv.chroma_intra[mby * mv.mbw + mbx - 1] != 0,
         )
     };
@@ -771,6 +785,10 @@ pub fn decode_p_frame_slices_state(
         v: pad_plane(&reference.v, uv_width, uv_height, uv_width),
         y_stride: width + PAD * 2,
         uv_stride: uv_width + PAD * 2,
+        width,
+        height,
+        uv_width,
+        uv_height,
     };
     let unescaped = crate::unescape(payload);
     let mut output = Planes {
@@ -823,6 +841,7 @@ pub fn decode_p_frame_slices_state(
         intra_state.esc3_level_length = 0;
         for mby in start_row..end_row {
             mv_grid.slice_first_line = mby == start_row;
+            intra_state.set_slice_first_line(mby == start_row);
             for mbx in 0..geom.width {
                 let mb_pos = mby * geom.width + mbx;
                 let mut block_cbp = 0u32;
@@ -906,6 +925,8 @@ pub fn decode_p_frame_slices_state(
                             uvmx,
                             uvmy,
                             rnd,
+                            padded.uv_width,
+                            padded.uv_height,
                         );
                         mc_chroma(
                             &padded.v,
@@ -917,6 +938,8 @@ pub fn decode_p_frame_slices_state(
                             uvmx,
                             uvmy,
                             rnd,
+                            padded.uv_width,
+                            padded.uv_height,
                         );
                     }
                     for n in 0..4 {
@@ -1004,6 +1027,8 @@ pub fn decode_p_frame_slices_state(
                             uvmx,
                             uvmy,
                             rnd,
+                            padded.uv_width,
+                            padded.uv_height,
                         );
                         mc_chroma(
                             &padded.v,
@@ -1015,6 +1040,8 @@ pub fn decode_p_frame_slices_state(
                             uvmx,
                             uvmy,
                             rnd,
+                            padded.uv_width,
+                            padded.uv_height,
                         );
                     }
                     for n in 0..4 {
@@ -1244,6 +1271,8 @@ pub fn decode_p_frame_slices_state(
                     uvmx,
                     uvmy,
                     rnd,
+                    padded.uv_width,
+                    padded.uv_height,
                 );
                 mc_chroma(
                     &padded.v,
@@ -1255,6 +1284,8 @@ pub fn decode_p_frame_slices_state(
                     uvmx,
                     uvmy,
                     rnd,
+                    padded.uv_width,
+                    padded.uv_height,
                 );
                 let mut first_block = true;
                 for i in 0..6usize {
