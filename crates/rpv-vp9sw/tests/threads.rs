@@ -1,0 +1,173 @@
+//! Tile parallelism must not change a single decoded sample.
+use rpv_bridge::BridgeDemuxer;
+use rpv_core::{Demuxer, PixelFormat, StreamKind, VideoDecoder};
+use rpv_vp9sw::Decoder;
+use std::path::Path;
+
+fn decode(path: &Path, threads: usize, limit: usize) -> Vec<Vec<u8>> {
+    let mut demux = BridgeDemuxer::open(path).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut dec = Decoder::new();
+    dec.set_threads(threads);
+    let mut frames = Vec::new();
+    while let Some(pkt) = demux.read_packet().unwrap() {
+        if pkt.stream != info.index {
+            continue;
+        }
+        dec.send(&pkt).unwrap();
+        while let Some(f) = dec.receive().unwrap() {
+            let (sx, sy, bytes) = match f.format {
+                PixelFormat::Yuv420p => (2, 2, 1),
+                PixelFormat::Yuv420p10 | PixelFormat::Yuv420p12 => (2, 2, 2),
+                other => panic!("unexpected format {other:?}"),
+            };
+            let (w, h) = (f.width as usize, f.height as usize);
+            let mut out = Vec::new();
+            for (i, p) in f.planes.iter().enumerate() {
+                let (pw, ph) = if i == 0 {
+                    (w, h)
+                } else {
+                    (w.div_ceil(sx), h.div_ceil(sy))
+                };
+                for row in 0..ph {
+                    let start = row * p.stride;
+                    out.extend_from_slice(&p.data[start..start + pw * bytes]);
+                }
+            }
+            frames.push(out);
+            if frames.len() >= limit {
+                return frames;
+            }
+        }
+    }
+    frames
+}
+
+#[test]
+#[ignore = "external FATE tiled vector; see docs/testing-external-corpora.md"]
+fn tile_workers_match_single_thread() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Frame-parallel decoding off exercises the entropy-count merge; the
+    // sweep also runs every tiled vector with workers through RPV_THREADS.
+    let name = "vp90-2-08-tile_1x4.webm";
+    let path = root.join("test-data/conformance/vp9/libvpx").join(name);
+    let one = decode(&path, 1, 2);
+    let four = decode(&path, 4, 2);
+    assert!(
+        !one.is_empty(),
+        "{name}: the tiled vector decoded no frames"
+    );
+    assert_eq!(one.len(), four.len(), "{name}: frame count differs");
+    for (i, (a, b)) in one.iter().zip(&four).enumerate() {
+        assert_eq!(a, b, "{name}: frame {i} differs between 1 and 4 workers");
+    }
+}
+
+#[test]
+fn generated_tile_workers_match_single_thread() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+    let one = decode(&path, 1, 4);
+    let four = decode(&path, 4, 4);
+    assert_eq!(one.len(), 4);
+    assert_eq!(one, four);
+}
+
+fn packets() -> Vec<rpv_core::Packet> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+    let mut demux = BridgeDemuxer::open(&path).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push(packet);
+    }
+    packets
+}
+
+#[test]
+fn flush_discards_output_and_reference_state_but_keeps_workers() {
+    let packets = packets();
+    let mut decoder = Decoder::new();
+    decoder.set_threads(4);
+    decoder.send(&packets[0]).unwrap();
+    decoder.flush();
+    assert_eq!(decoder.threads(), 4);
+    assert!(decoder.receive().unwrap().is_none());
+    let _ = decoder.send(&packets[1]);
+    assert!(decoder.receive().unwrap().is_none());
+    decoder.send(&packets[0]).unwrap();
+    assert!(decoder.receive().unwrap().is_some());
+}
+
+#[test]
+fn output_queue_is_bounded_and_recovers_after_flush() {
+    let packet = packets().remove(0);
+    let mut decoder = Decoder::new();
+    for _ in 0..16 {
+        decoder.send(&packet).unwrap();
+    }
+    assert!(decoder.send(&packet).is_err());
+    decoder.flush();
+    decoder.send(&packet).unwrap();
+    assert!(decoder.receive().unwrap().is_some());
+}
+
+#[allow(dead_code)]
+mod support;
+#[test]
+fn generated_frames_match_literal_ffmpeg_hashes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+    let frames = decode(&path, 1, 4);
+    let hashes: Vec<_> = frames.iter().map(|frame| support::md5(frame)).collect();
+    assert_eq!(
+        hashes,
+        [
+            "95b3b951acd431c90e13f13dc25e7f0e",
+            "d922d219c48a022269646a1cd7334062",
+            "7ee6e75b4cf38958ac7edfd6c0151aa5",
+            "c586eea51e72019c8126e61437fcc75c"
+        ]
+    );
+}
+
+#[test]
+fn oversized_packet_is_rejected_before_parsing() {
+    let mut packet = packets().remove(0);
+    packet.data.resize(64 * 1024 * 1024 + 1, 0);
+    let mut decoder = Decoder::new();
+    assert!(decoder.send(&packet).is_err());
+    assert!(decoder.receive().unwrap().is_none());
+    decoder.send(&packets()[0]).unwrap();
+    assert!(decoder.receive().unwrap().is_some());
+}
+
+#[test]
+fn overflowing_superframe_keeps_only_the_prior_queue() {
+    let packet = packets().remove(0);
+    let mut decoder = Decoder::new();
+    for _ in 0..15 {
+        decoder.send(&packet).unwrap();
+    }
+    let mut superframe = packet.clone();
+    superframe.data.extend_from_slice(&packet.data);
+    let marker = 0xc0 | (1 << 3) | 1;
+    superframe.data.push(marker);
+    superframe
+        .data
+        .extend_from_slice(&(packet.data.len() as u16).to_le_bytes());
+    superframe
+        .data
+        .extend_from_slice(&(packet.data.len() as u16).to_le_bytes());
+    superframe.data.push(marker);
+    assert!(decoder.send(&superframe).is_err());
+    let mut count = 0;
+    while decoder.receive().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 15);
+    decoder.send(&packet).unwrap();
+    assert!(decoder.receive().unwrap().is_some());
+}

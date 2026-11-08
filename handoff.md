@@ -1,3 +1,9 @@
+## Estado ativo — 08/11, 08h32: importações CPU aprovadas concluindo; áudio nativo a seguir
+
+- Merge5codecs3898f22, VP9fixado82dd6da integrado. Sem ligação no player/push/instalação. Formatos core unidos; main preserva todos reforços locais. VC1entrelaçado/performanceVP9 não entraram. HEVCMain8bits5bc03bc aprovado pelo Claude e estacionado para importação conveniente, sem ligação.
+- VP8+VP9normal15verdes/11opt-in; trace sem dados externos/GPU; Clippyworkspace/all-targets-Dwarnings/fmt verdes. VP9prefixo2em592vetores iguais,zeroerros; regressõesflush/fila/bytes/superframe parcial vermelho→verde, revisão final sem bloqueadores. Lognormal/tmp/quiet-run-hy3snw01.log;oráculo primeira rodada/tmp/quiet-run-2o9vd4jv.log. Última rodada final93,2s verde: /tmp/quiet-run-z63hg6gp.log.
+- Fase2 encerrada; guarda3.8 WAITING/bokurano18/baseline,sem GPU nova/candidato alterado. Priorizar3.8 quando tela ligar. Próximo: integração áudio/contêineres próprios, depois planoimagemfase7, tudo local.
+
 ## Estado ativo — 08/11, 08h25: codecs CPU aprovados em integração
 
 - Merge fixado em `589d474788cdaa9135334bc5b51926dc5f1c4f45`: Theora/VP3, ProRes, DNxHD/DNxHR, MPEG4v e VC-1 progressivo, sem ligação no player. VP8 já integrado; VP9 aprovado até `82dd6da` é o próximo merge. VC-1 entrelaçado e performance VP9 tarefa53 continuam fora. Nenhum push/instalação.

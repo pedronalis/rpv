@@ -1876,6 +1876,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-vp9sw"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-vp9",
+]
+
+[[package]]
 name = "rpv-webvtt"
 version = "0.1.0"
 dependencies = [

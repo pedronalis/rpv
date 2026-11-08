@@ -316,3 +316,22 @@ CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH \
 quiet-run nice -n 19 taskset -c 0-3 cargo test --release -j 4 \
   -p rpv-mpeg4v --test framemd5 -- --ignored --nocapture
 ```
+
+
+## VP9 por software — perfil 0–3 aprovado até 82dd6da
+
+Merge fixado em `82dd6da411998eab3b575a613b264bf25590e9c2`, sem a tarefa53 de desempenho e sem ligação no player. Conflito em PixelFormat resolvido pela união dos formatos YUV12/440 e GBR10/12 já aprovados. VP8 permanece no commit aprovado anterior.
+
+Normal VP8+VP9: 15 testes passaram/11 externos opt-in; apenas a fixture VP9 gerada localmente de512×144/quatro quadros/duas colunas de tiles, hashes literais da FFmpeg e dados pequenos do VP8. README com geração/SHA. O trace `target/phase3-8/vp9-normal-files.log` não lê FATE, test-data/conformance, /media ou dispositivos GPU. O teste normal que dependia de FATE foi separado como opt-in, mantendo a comparação um/quatro workers na fixture pequena.
+
+Correções com vermelho→verde: flush descarta filas/parser/referências/contextos e preserva workers; saída limitada a16quadros/128MiB, com teste independente do teto por bytes. Se o limite falha no meio de um superframe, a saída parcial é descartada e todas as referências são reiniciadas juntas, preservando a fila anterior. Repro de15quadros+superframe2 retornava16após erro, agora15; novo keyframe recupera. O limite de entrada64MiB já pertence ao parser compartilhado, confirmado pelo teste; não duplicado no decoder. Revisão independente final sem bloqueadores.
+
+Gate de integração:592vetores conferidos por SHA-256 contra `scripts/conformance.sha256`, até dois quadros de cada vetor, zero diferentes/fora/erros. É prefixo de integração, não nova prova integral dos~173mil quadros. As provas integrais575/575perfil0 e17/17perfis1–3 são as revisadas pelo Claude no clone. O oráculo C/libavcodec retém a dimensão real por quadro em resize/SVC e fixa a implementação C (uma diferença SIMD/C da própria FFmpeg está documentada no fonte). Filtro vazio, corpus substituído, hashes vazios e erro do oráculo falham.
+
+```sh
+CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 PATH=/usr/bin:$PATH \
+RPV_CONFORMANCE_MAX=2 RPV_THREADS=4 quiet-run nice -n 19 taskset -c 0-3 \
+  cargo test --release -j 4 -p rpv-vp9sw --test conformance -- --ignored --nocapture
+```
+
+Omitir `RPV_CONFORMANCE_MAX` compara cada arquivo integralmente. `RPV_CONFORMANCE_FILTER` restringe nomes explicitamente; a contagem final exige todos os vetores selecionados e nunca aceita seleção vazia. Desempenho4K10bits2,4q/s/8threads é a medição histórica aprovada, insuficiente para tempo real; não habilitar no player por esta importação. Fuzz longo não repetido nesta integração.
