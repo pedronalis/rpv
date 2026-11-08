@@ -1744,6 +1744,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-prores"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+ "rpv-mp4",
+]
+
+[[package]]
 name = "rpv-ps"
 version = "0.1.0"
 dependencies = [
