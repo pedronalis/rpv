@@ -81,17 +81,16 @@ fn decode_progressive(path: &Path) -> Result<Vec<Vec<u8>>, String> {
     .map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
     let mut previous: Option<intra::Planes> = None;
-    for (_, payload) in pieces.iter().filter(|(code, _)| *code == 0x0d) {
+    for (index, (_, payload)) in pieces.iter().filter(|(code, _)| *code == 0x0d).enumerate() {
         let header = advanced::parse_advanced_frame_header(payload, &sequence, &entry)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("frame {index}: {error}"))?;
         let planes = match header.picture_type {
-            PictureType::I | PictureType::Bi => {
-                intra::decode_intra_frame(payload, &entry, &header).map_err(|e| e.to_string())?
-            }
+            PictureType::I | PictureType::Bi => intra::decode_intra_frame(payload, &entry, &header)
+                .map_err(|e| format!("frame {index}: {e}"))?,
             PictureType::SkippedP => intra::decode_skipped_frame(previous.as_ref().unwrap()),
             PictureType::P => {
                 inter::decode_p_frame(payload, &entry, &header, previous.as_ref().unwrap())
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("frame {index}: {e}"))?
             }
             PictureType::B => return Err("B pictures are not implemented".into()),
         };

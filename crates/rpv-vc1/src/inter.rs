@@ -870,17 +870,25 @@ pub fn decode_p_frame(
 
             let (dmv_x, dmv_y, has_coeffs, is_intra_block) = decode_mvdata(&mut br, header)?;
             if is_intra_block {
-                let ac_pred = br.read_bool()?;
-                let cbp = decode_cbp_p(&mut br, header)?;
-                intra_state.set_ac_pred(ac_pred);
-                intra_state.set_qscale(mbx, mby, mquant as i16);
-                let mut flags = [true; 6];
+                // An intra MB in 1MV mode has no motion data at all: the
+                // reference predictor returns before reading the hybrid bit.
                 for n in 0..4 {
                     let index = mv_grid.index(n, mbx, mby);
                     mv_grid.mv[index] = [0, 0];
                     mv_grid.intra[index] = 1;
                 }
                 mv_grid.chroma_intra[mby * geom.width + mbx] = 1;
+                let ac_pred = br.read_bool()?;
+                // An intra MB without the "has coeffs" flag keeps CBP at zero
+                // and reads no CBP VLC at all (7.1.1.6, table 17).
+                let cbp = if has_coeffs {
+                    decode_cbp_p(&mut br, header)?
+                } else {
+                    0
+                };
+                intra_state.set_ac_pred(ac_pred);
+                intra_state.set_qscale(mbx, mby, mquant as i16);
+                let mut flags = [true; 6];
                 for i in 0..6usize {
                     let coded = (cbp >> (5 - i)) & 1 != 0;
                     flags[i] = true;
@@ -898,7 +906,7 @@ pub fn decode_p_frame(
                     intra_state.decode_block(&mut br, plane, mbx, mby, n, coded, mquant, table)?;
                 }
                 intra_records.push((mbx, mby, flags));
-                let _ = (dmv_x, dmv_y, has_coeffs);
+                let _ = (dmv_x, dmv_y);
                 continue;
             }
             pred_mv(
