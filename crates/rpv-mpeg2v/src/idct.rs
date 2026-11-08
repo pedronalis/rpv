@@ -28,6 +28,18 @@ fn clip(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+/// DC-only inverse transform, matching the full integer path exactly. The value is
+/// unclipped so that `add` can combine it with the destination before clipping.
+#[inline]
+fn dc_only(block: &[i16; 64]) -> Option<i32> {
+    if block[1..].iter().any(|&value| value != 0) {
+        return None;
+    }
+    let c0 = i32::from(block[0]).wrapping_shl(DC_SHIFT as u32) as i16 as i32;
+    let a0 = W4.wrapping_mul(c0 + ((1 << (COL_SHIFT - 1)) / W4)) as u32;
+    Some((a0 as i32) >> COL_SHIFT)
+}
+
 fn row(row: &mut [i16; 8]) {
     if row[1] == 0
         && row[2] == 0
@@ -97,6 +109,17 @@ fn row(row: &mut [i16; 8]) {
 fn column(block: &[i16; 64], x: usize) -> [i32; 8] {
     let c0 = i32::from(block[x]);
     let c1 = i32::from(block[8 + x]);
+    if c1 == 0
+        && block[16 + x] == 0
+        && block[24 + x] == 0
+        && block[32 + x] == 0
+        && block[40 + x] == 0
+        && block[48 + x] == 0
+        && block[56 + x] == 0
+    {
+        let a0 = W4.wrapping_mul(c0 + ((1 << (COL_SHIFT - 1)) / W4)) as u32;
+        return [(a0 as i32) >> COL_SHIFT; 8];
+    }
     let c2 = i32::from(block[16 + x]);
     let c3 = i32::from(block[24 + x]);
     let c4 = i32::from(block[32 + x]);
@@ -161,8 +184,9 @@ fn column(block: &[i16; 64], x: usize) -> [i32; 8] {
     ]
 }
 
-/// IDCT into `dest` (rows separated by `stride`), overwriting the destination.
-pub fn put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+#[inline]
+fn transform(block: &[i16; 64]) -> [i32; 64] {
+    let mut tmp = [0i16; 64];
     for i in 0..8 {
         let mut r = [
             block[i * 8],
@@ -175,37 +199,52 @@ pub fn put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
             block[i * 8 + 7],
         ];
         row(&mut r);
-        block[i * 8..i * 8 + 8].copy_from_slice(&r);
+        tmp[i * 8..i * 8 + 8].copy_from_slice(&r);
     }
+    let mut out = [0i32; 64];
     for x in 0..8 {
-        let c = column(block, x);
-        for (y, value) in c.iter().enumerate() {
-            dest[y * stride + x] = clip(*value);
+        let c = column(&tmp, x);
+        for y in 0..8 {
+            out[y * 8 + x] = c[y];
+        }
+    }
+    out
+}
+
+/// IDCT into `dest` (rows separated by `stride`), overwriting the destination.
+pub fn put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    if let Some(value) = dc_only(block) {
+        let value = clip(value);
+        for y in 0..8 {
+            dest[y * stride..y * stride + 8].fill(value);
+        }
+        return;
+    }
+    let out = transform(block);
+    for y in 0..8 {
+        let row = &mut dest[y * stride..y * stride + 8];
+        for x in 0..8 {
+            row[x] = clip(out[y * 8 + x]);
         }
     }
 }
 
 /// IDCT added to the destination.
 pub fn add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
-    for i in 0..8 {
-        let mut r = [
-            block[i * 8],
-            block[i * 8 + 1],
-            block[i * 8 + 2],
-            block[i * 8 + 3],
-            block[i * 8 + 4],
-            block[i * 8 + 5],
-            block[i * 8 + 6],
-            block[i * 8 + 7],
-        ];
-        row(&mut r);
-        block[i * 8..i * 8 + 8].copy_from_slice(&r);
+    if let Some(value) = dc_only(block) {
+        for y in 0..8 {
+            let row = &mut dest[y * stride..y * stride + 8];
+            for pixel in row {
+                *pixel = clip(i32::from(*pixel) + value);
+            }
+        }
+        return;
     }
-    for x in 0..8 {
-        let c = column(block, x);
-        for (y, value) in c.iter().enumerate() {
-            let at = y * stride + x;
-            dest[at] = clip(i32::from(dest[at]) + value);
+    let out = transform(block);
+    for y in 0..8 {
+        let row = &mut dest[y * stride..y * stride + 8];
+        for x in 0..8 {
+            row[x] = clip(i32::from(row[x]) + out[y * 8 + x]);
         }
     }
 }

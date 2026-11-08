@@ -41,6 +41,21 @@ impl<'a> Bits<'a> {
         if n > 32 || self.bits_left() < n {
             return None;
         }
+        if n == 0 {
+            return Some(0);
+        }
+        let offset = self.pos & 7;
+        let byte = self.pos >> 3;
+        if n + offset <= 32 && byte + 4 <= self.data.len() {
+            let word = u32::from_be_bytes([
+                self.data[byte],
+                self.data[byte + 1],
+                self.data[byte + 2],
+                self.data[byte + 3],
+            ]);
+            self.pos += n;
+            return Some((word << offset) >> (32 - n));
+        }
         let mut value = 0u32;
         let mut left = n;
         while left > 0 {
@@ -61,6 +76,21 @@ impl<'a> Bits<'a> {
     }
 
     pub fn peek(&self, n: usize) -> u32 {
+        let n = n.min(32);
+        if n == 0 {
+            return 0;
+        }
+        let offset = self.pos & 7;
+        let byte = self.pos >> 3;
+        if n + offset <= 32 && byte + 4 <= self.data.len() {
+            let word = u32::from_be_bytes([
+                self.data[byte],
+                self.data[byte + 1],
+                self.data[byte + 2],
+                self.data[byte + 3],
+            ]);
+            return (word << offset) >> (32 - n);
+        }
         let mut value = 0u32;
         let mut pos = self.pos;
         let mut left = n.min(32);

@@ -234,6 +234,9 @@ pub struct Decoder {
     last_ref: Option<Arc<Frame>>,
     next_ref: Option<Arc<Frame>>,
     pending_field: Option<Arc<Frame>>,
+    /// Completed frames in decode order, used to reconstruct the frame buffer
+    /// reuse that a damaged field would otherwise leave undefined.
+    completed: VecDeque<Arc<Frame>>,
     output: VecDeque<VideoFrame>,
     eof: bool,
     flushed: bool,
@@ -256,6 +259,7 @@ impl Decoder {
             last_ref: None,
             next_ref: None,
             pending_field: None,
+            completed: VecDeque::new(),
             output: VecDeque::new(),
             eof: false,
             flushed: false,
@@ -352,7 +356,14 @@ impl Decoder {
             second_field,
             ..
         } = decoded;
+        let complete = second_field || (frame.top && frame.bottom);
         let frame = Arc::new(frame);
+        if complete {
+            self.completed.push_back(frame.clone());
+            while self.completed.len() > 4 {
+                self.completed.pop_front();
+            }
+        }
         if second_field {
             self.pending_field = None;
             if !is_b {
@@ -411,11 +422,16 @@ impl Decoder {
         for (plane, pw, ph) in [(0usize, width, height), (1, cw, ch), (2, cw, ch)] {
             let source = frame.plane(plane);
             let stride = frame.stride(plane);
-            let mut data = Vec::with_capacity(pw * ph);
-            for row in 0..ph {
-                let at = row * stride;
-                data.extend_from_slice(&source[at..at + pw]);
-            }
+            let data = if stride == pw && ph * stride == source.len() {
+                source.to_vec()
+            } else {
+                let mut data = Vec::with_capacity(pw * ph);
+                for row in 0..ph {
+                    let at = row * stride;
+                    data.extend_from_slice(&source[at..at + pw]);
+                }
+                data
+            };
             planes.push(Plane { stride: pw, data });
         }
         let pts = frame.pts.unwrap_or_else(|| {
@@ -440,6 +456,16 @@ impl Decoder {
             },
             planes,
         });
+    }
+
+    /// Releases the delayed reference frames before a sequence change, so the last
+    /// frame of the previous sequence is presented instead of being dropped.
+    fn flush_references(&mut self) {
+        self.last_ref = None;
+        self.pending_field = None;
+        if let Some(last) = self.next_ref.take() {
+            self.push_output(last);
+        }
     }
 
     fn parse_sequence(&mut self, at: usize) -> Option<usize> {
@@ -469,13 +495,12 @@ impl Decoder {
         seq.dimensions();
         let align = (bits.bit_pos()).div_ceil(8);
         let next = find_start_code(&self.buf, align)?;
-        if self.seq.width != seq.width
-            || self.seq.height != seq.height
-            || self.seq.chroma_format != seq.chroma_format
-        {
-            self.last_ref = None;
-            self.next_ref = None;
-            self.pending_field = None;
+        // Only the coded size is known before the sequence extension arrives; the
+        // extension refines chroma format and progressive_sequence, so comparing
+        // those here would reset the reference frames on every new sequence header
+        // (and silently drop the last delayed frame of the previous sequence).
+        if self.seq.width != seq.width || self.seq.height != seq.height {
+            self.flush_references();
         }
         self.seq = seq;
         Some(next.0)
@@ -624,6 +649,21 @@ impl Decoder {
         let second_field = self.pending_field.is_some() && pic.structure != 3;
         let mut frame = if second_field {
             self.pending_field.as_ref().unwrap().clone_frame()
+        } else if pic.structure != 3 {
+            let mut fresh = Frame::new(&self.seq).ok_or(Flow::Done)?;
+            // The reference decoder hands out recycled frame buffers, so a field
+            // whose slices are cut short keeps pixels of the buffer used three
+            // frames earlier. Recreate that reuse for byte-identical output.
+            if let Some(stale) = self.completed.len().checked_sub(3)
+                && let Some(source) = self.completed.get(stale)
+                && source.width == fresh.width
+                && source.height == fresh.height
+            {
+                fresh.y.copy_from_slice(&source.y);
+                fresh.u.copy_from_slice(&source.u);
+                fresh.v.copy_from_slice(&source.v);
+            }
+            fresh
         } else {
             Frame::new(&self.seq).ok_or(Flow::Done)?
         };
@@ -639,6 +679,28 @@ impl Decoder {
                 0xb5 => {
                     let mut ext = Bits::at(&self.buf, code_at + 4);
                     let id = ext.read(4).ok_or(Flow::NeedMore)?;
+                    if id == 3 {
+                        // Quantisation matrices can be redefined between the picture
+                        // header and its slices; they apply to this picture.
+                        if ext.read_bit().ok_or(Flow::NeedMore)? != 0 {
+                            load_matrix(&mut ext, &mut self.seq.intra, true)
+                                .ok_or(Flow::NeedMore)?;
+                        }
+                        if ext.read_bit().ok_or(Flow::NeedMore)? != 0 {
+                            load_matrix(&mut ext, &mut self.seq.inter, false)
+                                .ok_or(Flow::NeedMore)?;
+                        }
+                        if ext.read_bit().ok_or(Flow::NeedMore)? != 0 {
+                            let mut matrix = [[0u8; 64]; 2];
+                            load_matrix(&mut ext, &mut matrix, true).ok_or(Flow::NeedMore)?;
+                            self.seq.intra[1] = matrix[0];
+                        }
+                        if ext.read_bit().ok_or(Flow::NeedMore)? != 0 {
+                            let mut matrix = [[0u8; 64]; 2];
+                            load_matrix(&mut ext, &mut matrix, false).ok_or(Flow::NeedMore)?;
+                            self.seq.inter[1] = matrix[0];
+                        }
+                    }
                     if id == 8 {
                         pic.f_code[0][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
                         pic.f_code[0][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
@@ -695,10 +757,46 @@ impl Decoder {
                             current: self.pending_field.as_deref(),
                         }
                     };
-                    let end = decode::decode_slice(
+                    // A damaged slice may have written part of a macroblock before
+                    // the error; at end of stream restore the pixels so only fully
+                    // decoded macroblocks are visible, as in the reference decoder.
+                    let snapshot = self
+                        .eof
+                        .then(|| (frame.y.clone(), frame.u.clone(), frame.v.clone()));
+                    let end = match decode::decode_slice(
                         &self.buf, code_at, code, &mut frame, &pic, &self.seq, &refs, self.eof,
-                    )
-                    .ok_or(Flow::NeedMore)?;
+                    ) {
+                        Some(end) => end,
+                        None => {
+                            if let Some((y, u, v)) = snapshot {
+                                frame.y = y;
+                                frame.u = u;
+                                frame.v = v;
+                            }
+                            // A damaged slice at end of stream does not discard the
+                            // whole picture: keep the slices already decoded and end
+                            // the picture, leaving the rest of the buffer as it was.
+                            if self.eof {
+                                match find_start_code(&self.buf, code_at + 4) {
+                                    Some(next) => {
+                                        cursor = next;
+                                        continue;
+                                    }
+                                    None => {
+                                        return Ok(self.finish_picture(
+                                            frame,
+                                            pic,
+                                            is_b,
+                                            second_field,
+                                            code_at,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                return Err(Flow::NeedMore);
+                            }
+                        }
+                    };
                     match find_start_code(&self.buf, end) {
                         Some(next) => cursor = next,
                         None => {
@@ -715,6 +813,23 @@ impl Decoder {
                         }
                     }
                 }
+                // User data (and other ancillary data) may sit between the picture
+                // header and its slices; it does not end the picture.
+                0xb2 => match find_start_code(&self.buf, code_at + 4) {
+                    Some(next) => cursor = next,
+                    None => {
+                        if self.eof {
+                            return Ok(self.finish_picture(
+                                frame,
+                                pic,
+                                is_b,
+                                second_field,
+                                code_at,
+                            ));
+                        }
+                        return Err(Flow::NeedMore);
+                    }
+                },
                 _ => {
                     return Ok(self.finish_picture(frame, pic, is_b, second_field, code_at));
                 }
@@ -752,10 +867,13 @@ impl Decoder {
         }
         self.eof = true;
         let _ = self.pump();
-        if self.next_ref.is_none()
-            && let Some(pending) = self.pending_field.take()
+        // An incomplete field pair still has to present the previous complete
+        // frame, which the normal field commit only releases when the second
+        // field of the pair finishes.
+        if self.pending_field.is_some()
+            && let Some(last) = self.last_ref.take()
         {
-            self.push_output(pending);
+            self.push_output(last);
         }
         self.pending_field = None;
         if let Some(last) = self.next_ref.take() {

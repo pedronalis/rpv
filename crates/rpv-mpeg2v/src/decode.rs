@@ -410,11 +410,14 @@ impl<'a> Slice<'a> {
                 if self.pic.structure != 3 {
                     self.bits.read_bit()?;
                 }
-                let mx = decode_motion(&mut self.bits, self.pic.f_code[0][0], 0)?;
-                let my = decode_motion(&mut self.bits, self.pic.f_code[0][1], 0)?;
+                // The concealed vector is differentially coded against the current
+                // forward predictor, which is not reset by an intra macroblock.
+                let mx =
+                    decode_motion(&mut self.bits, self.pic.f_code[0][0], self.last_mv[0][0][0])?;
+                let my =
+                    decode_motion(&mut self.bits, self.pic.f_code[0][1], self.last_mv[0][0][1])?;
                 self.state.mv[0] = [mx, my];
                 self.last_mv[0] = [[mx, my]; 2];
-                self.last_mv[1] = [[mx, my]; 2];
                 self.bits.read_bit()?;
             } else {
                 self.last_mv = [[[0; 2]; 2]; 2];
@@ -612,9 +615,7 @@ impl<'a> Slice<'a> {
             if block_count > 6 {
                 cbp = (cbp << (block_count - 6)) | self.bits.read(block_count - 6)?;
             }
-            if cbp == 0 {
-                return None;
-            }
+
             let mut shifted = cbp << (12 - block_count);
             for item in &mut coded[..block_count] {
                 *item = shifted & (1 << 11) != 0;
@@ -681,19 +682,14 @@ impl<'a> Slice<'a> {
                 continue;
             }
             let mut block = [0i16; 64];
-            let last = match decode_inter_block(
+            let last = decode_inter_block(
                 &mut self.bits,
                 &mut block,
                 index,
                 self.qscale,
                 self.pic,
                 self.seq,
-            ) {
-                Some(value) => value,
-                None => {
-                    return None;
-                }
-            };
+            )?;
             if last < 0 {
                 continue;
             }
@@ -717,29 +713,28 @@ impl<'a> Slice<'a> {
 
     fn skipped(&mut self, mb_x: usize, mb_y: usize) -> Option<()> {
         self.last_dc = [128 << self.pic.intra_dc_precision; 3];
+        let select = if self.pic.structure == 3 {
+            0
+        } else {
+            self.pic.structure - 1
+        };
+        self.state.mv_type = if self.pic.structure == 3 {
+            MV_16X16
+        } else {
+            MV_FIELD
+        };
         if self.pic.ptype == 2 {
+            // A skipped P macroblock is forward predicted with a zero vector.
             self.state.dir_forward = true;
             self.state.dir_backward = false;
             self.state.mv[0] = [0, 0];
-            self.state.mv_type = if self.pic.structure == 3 {
-                MV_16X16
-            } else {
-                MV_FIELD
-            };
-            self.state.field_select[0][0] = if self.pic.structure == 3 {
-                0
-            } else {
-                self.pic.structure - 1
-            };
+            self.state.field_select[0][0] = select;
             self.last_mv = [[[0; 2]; 2]; 2];
         } else {
+            // A skipped B macroblock reuses the previous vector predictors and
+            // directions; its field selection is the parity of this field picture.
             self.state.mv[0] = self.last_mv[0][0];
-            self.state.mv[1] = self.last_mv[1][0];
-            let select = if self.pic.structure == 3 {
-                0
-            } else {
-                self.pic.structure - 1
-            };
+            self.state.mv[2] = self.last_mv[1][0];
             self.state.field_select[0][0] = select;
             self.state.field_select[1][0] = select;
         }
@@ -781,16 +776,9 @@ impl<'a> Slice<'a> {
                     for field in 0..2 {
                         let mv = state.mv[dir * 2 + field];
                         let select = state.field_select[dir][field];
-                        self.mc_field(
-                            reference,
-                            x,
-                            (y / 16) * 8 + field * 8,
-                            field as u8,
-                            select,
-                            mv,
-                            8,
-                            avg,
-                        );
+                        // Both fields of a frame picture start at the same frame macroblock
+                        // row; the parity selects every other line from there.
+                        self.mc_field(reference, x, (y / 16) * 8, field as u8, select, mv, 8, avg);
                     }
                 } else {
                     let mv = state.mv[dir * 2];
@@ -799,11 +787,29 @@ impl<'a> Slice<'a> {
                 }
             }
             MV_16X8 => {
+                // In a field picture each half of the macroblock may select a
+                // different reference field, and therefore a different frame: the
+                // first field of the frame may only use the reference frames, while
+                // the second may also use the first field of the same frame.
+                let fallback = if dir == 0 {
+                    self.refs.last
+                } else {
+                    self.refs.next
+                };
                 for half in 0..2 {
                     let mv = state.mv[dir * 2 + half];
                     let select = state.field_select[dir][half];
+                    let half_current = field_pic
+                        && self.pic.ptype != 3
+                        && self.refs.current.is_some()
+                        && self.pic.structure != select + 1;
+                    let half_ref = if half_current {
+                        self.refs.current.unwrap()
+                    } else {
+                        fallback?
+                    };
                     self.mc_field(
-                        reference,
+                        half_ref,
                         x,
                         field_row * 16 + half * 8,
                         parity,
@@ -845,8 +851,16 @@ impl<'a> Slice<'a> {
                 } else {
                     let first_select = if self.pic.structure != 1 { 1 } else { 0 };
                     let second_select = if self.pic.structure != 2 { 1 } else { 0 };
+                    // Dual prime never takes its first prediction from the current
+                    // frame: the first vector addresses the reference frame, the
+                    // second vector the first field of this frame.
+                    let dmv_ref = if dir == 0 {
+                        self.refs.last?
+                    } else {
+                        self.refs.next?
+                    };
                     self.mc_field(
-                        reference,
+                        dmv_ref,
                         x,
                         field_row * 16,
                         parity,
@@ -855,7 +869,7 @@ impl<'a> Slice<'a> {
                         16,
                         false,
                     );
-                    let second_ref = self.refs.current.unwrap_or(reference);
+                    let second_ref = self.refs.current.unwrap_or(dmv_ref);
                     self.mc_field(
                         second_ref,
                         x,
@@ -1103,9 +1117,9 @@ fn block_destination(
                 (field_row * 16 + parity) * stride + x / 2,
                 2 * stride,
             )
-        } else if interlaced {
-            (plane, (y / 2) * stride + x / 2, 2 * stride)
         } else {
+            // Chroma is not split by field parity: the 4:2:0 chroma block always
+            // covers eight consecutive chroma lines, even with interlaced DCT.
             (plane, (y / 2) * stride + x / 2, stride)
         }
     } else {
@@ -1145,20 +1159,117 @@ fn predict_plane(
     h: usize,
     avg: bool,
 ) {
+    if w == 0 || h == 0 {
+        return;
+    }
     let fx = mvx & 1;
     let fy = mvy & 1;
     let sx = src_x + (mvx >> 1);
     let sy = src_y + (mvy >> 1);
+    let in_x = sx >= 0 && sx as usize + w + fx as usize <= src_w;
+    let in_y = sy >= 0 && sy as usize + h + fy as usize <= src_h;
+    let dst_end = dst_off + (h - 1) * dst_step + w;
+    if in_x && in_y && dst_end <= dst.len() {
+        let src_end = src_base
+            + (sy as usize + h - 1 + fy as usize) * src_step
+            + (sx as usize + w - 1 + fx as usize);
+        if src_end >= src.len() {
+            return;
+        }
+        // The common case: the whole block is inside both surfaces, so no edge
+        // clamping is needed and each row is a flat slice.
+        for j in 0..h {
+            let s0 = src_base + (sy as usize + j) * src_step + sx as usize;
+            let s1 = s0 + fy as usize * src_step;
+            let d0 = dst_off + j * dst_step;
+            let d = &mut dst[d0..d0 + w];
+            if !avg {
+                match (fx, fy) {
+                    (0, 0) => d.copy_from_slice(&src[s0..s0 + w]),
+                    (1, 0) => {
+                        for i in 0..w {
+                            d[i] = ((u16::from(src[s0 + i]) + u16::from(src[s0 + i + 1]) + 1) >> 1)
+                                as u8;
+                        }
+                    }
+                    (0, 1) => {
+                        for i in 0..w {
+                            d[i] =
+                                ((u16::from(src[s0 + i]) + u16::from(src[s1 + i]) + 1) >> 1) as u8;
+                        }
+                    }
+                    _ => {
+                        for i in 0..w {
+                            d[i] = ((u16::from(src[s0 + i])
+                                + u16::from(src[s0 + i + 1])
+                                + u16::from(src[s1 + i])
+                                + u16::from(src[s1 + i + 1])
+                                + 2)
+                                >> 2) as u8;
+                        }
+                    }
+                }
+            } else {
+                match (fx, fy) {
+                    (0, 0) => {
+                        for i in 0..w {
+                            d[i] = ((u16::from(d[i]) + u16::from(src[s0 + i]) + 1) >> 1) as u8;
+                        }
+                    }
+                    (1, 0) => {
+                        for i in 0..w {
+                            let v = (u16::from(src[s0 + i]) + u16::from(src[s0 + i + 1]) + 1) >> 1;
+                            d[i] = ((u16::from(d[i]) + v + 1) >> 1) as u8;
+                        }
+                    }
+                    (0, 1) => {
+                        for i in 0..w {
+                            let v = (u16::from(src[s0 + i]) + u16::from(src[s1 + i]) + 1) >> 1;
+                            d[i] = ((u16::from(d[i]) + v + 1) >> 1) as u8;
+                        }
+                    }
+                    _ => {
+                        for i in 0..w {
+                            let v = (u16::from(src[s0 + i])
+                                + u16::from(src[s0 + i + 1])
+                                + u16::from(src[s1 + i])
+                                + u16::from(src[s1 + i + 1])
+                                + 2)
+                                >> 2;
+                            d[i] = ((u16::from(d[i]) + v + 1) >> 1) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let max_x = src_w.saturating_sub(1) as i32;
     let max_y = src_h.saturating_sub(1) as i32;
+    let mut ix0 = [0usize; 16];
+    let mut ix1 = [0usize; 16];
+    let narrow = w <= ix0.len();
+    if narrow {
+        for i in 0..w {
+            ix0[i] = (sx + i as i32).clamp(0, max_x) as usize;
+            ix1[i] = (sx + i as i32 + fx).clamp(0, max_x) as usize;
+        }
+    }
     for j in 0..h {
         let y0 = (sy + j as i32).clamp(0, max_y) as usize;
         let y1 = (sy + j as i32 + fy).clamp(0, max_y) as usize;
         let row0 = src_base + y0 * src_step;
         let row1 = src_base + y1 * src_step;
         for i in 0..w {
-            let x0 = (sx + i as i32).clamp(0, max_x) as usize;
-            let x1 = (sx + i as i32 + fx).clamp(0, max_x) as usize;
+            let (x0, x1) = if narrow {
+                (ix0[i], ix1[i])
+            } else {
+                (
+                    (sx + i as i32).clamp(0, max_x) as usize,
+                    (sx + i as i32 + fx).clamp(0, max_x) as usize,
+                )
+            };
             let value = match (fx, fy) {
                 (0, 0) => src[row0 + x0],
                 (1, 0) => ((u16::from(src[row0 + x0]) + u16::from(src[row0 + x1]) + 1) >> 1) as u8,

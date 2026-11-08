@@ -57,3 +57,28 @@ fn conformance_framemd5() {
         mismatched.len()
     );
 }
+
+#[test]
+#[ignore = "60 s interlaced sample generated in target/ (see fila-dsh/261)"]
+fn generated_interlaced_60s() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/il60.m2v");
+    if !path.exists() {
+        println!("missing {}", path.display());
+        return;
+    }
+    let ours = support::decode(&path);
+    let want = support::oracle_hashes(&path);
+    let hashes: Vec<String> = ours
+        .iter()
+        .map(|f| support::md5(&support::frame_bytes(f)))
+        .collect();
+    let matching = hashes.iter().zip(&want).filter(|(a, b)| a == b).count();
+    println!(
+        "{}: {} frames, {matching} equal, oracle {} frames",
+        path.display(),
+        hashes.len(),
+        want.len()
+    );
+    assert_eq!(hashes.len(), want.len());
+    assert_eq!(hashes, want);
+}
