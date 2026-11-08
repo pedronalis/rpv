@@ -98,15 +98,13 @@ def main():
             assert json.loads((OUT/'candidate/manifest.json').read_text())==manifest, 'candidate changed'
             allowed=False
             try:
-                proof.require_no_probe()
-                proof.phase3_snapshot(manifest)
-                proof.episode.require_gpu_available()
+                proof.require_audio_gpu(manifest)
                 allowed=True
             except proof.episode.GpuUnavailable:
                 pass
             ready=window.update(allowed,time.monotonic())
             state.update(state='WAITING',episode=item['name'],time=datetime.datetime.now().astimezone().isoformat(),
-                         reason=None if allowed else 'phase 3.8 incomplete, screen dark, isolate busy or GPU unavailable',
+                         reason=None if allowed else 'phase 3.8 active, no dark window, isolate busy or GPU unavailable',
                          stable_seconds=0 if window.since is None else time.monotonic()-window.since)
             proof.episode.save(OUT/'wait-state.json',state)
             if not ready: time.sleep(5);continue

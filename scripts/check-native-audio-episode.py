@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reuse the frozen episode measurement with an additional native-audio gate."""
+import datetime
 import importlib.util
 import json
 import hashlib
@@ -24,6 +25,7 @@ def load(name, file):
 
 
 episode = load('native_audio_episode_base', 'check-phase3-episode.py')
+BASE_GPU_REQUIRE = episode.require_gpu_available
 
 
 FAMILIES = dict(aac='Aac', ac3='Ac3', eac3='Eac3', flac='Flac', mp3='Mp3', mp2='Mp2',
@@ -113,6 +115,8 @@ def phase3_finished(state, candidate):
 def validate_audio_log(text, item):
     assert not any(word in text for word in ('VUID-', 'Validation Error', 'Vulkan validation error',
                                             'audio fallback', 'skipping corrupt compressed packet'))
+    demux = re.findall(r'^rpv: demux=(\w+)$', text, re.MULTILINE)
+    assert demux and all(value == 'native' for value in demux), 'container backend missing or bridged'
     assert item['subtitle'] == -1, 'audio proof must hide subtitles'
     uploads = re.findall(r'subtitle uploaded_bytes=(\d+)', text)
     assert uploads and all(int(n) == 0 for n in uploads), 'subtitles active or upload report absent'
@@ -123,6 +127,35 @@ def validate_audio_log(text, item):
 def phase3_snapshot(manifest):
     state_path = ROOT / 'target/phase3-8/wait-state.json'
     try:
+        before = json.loads(state_path.read_text())
+        if before.get('state') == 'WAITING':
+            assert before['candidate'] == manifest['phase3_candidate'] and before.get('child_pid') is None
+            age = (datetime.datetime.now().astimezone() - datetime.datetime.fromisoformat(before['time'])).total_seconds()
+            assert 0 <= age <= 10, 'stale phase 3.8 heartbeat'
+            command = ['systemctl', '--user', 'show', 'rpv-phase3-8-wait.service',
+                       '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'InvocationID']
+            status = bounded_run(*command).stdout
+            fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+            assert fields.get('ActiveState') == 'active' and int(fields['MainPID']) > 0
+            assert fields.get('Result') == 'success' and fields.get('InvocationID')
+            phase2 = ROOT / 'target/phase2-dpms-supervisor'
+            accepted = json.loads((phase2/'run/state.json').read_text())
+            assert accepted.get('state') == 'ACCEPTED' and accepted.get('child_pid') is None
+            observed = episode.availability_state()
+            assert isinstance(observed, dict) and observed.get('state') == 'WAITING' and observed.get('child_pid') is None
+            monitors = observed['monitors']
+            expected = json.loads((phase2/'manifest.json').read_text())['monitors']
+            assert len(expected) == 2 and len(set(expected)) == 2
+            assert all(sum(m.get('name') == name for m in monitors) == 1 for name in expected)
+            assert all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors)
+            assert bounded_run(*command).stdout == status, 'phase 3.8 service restarted'
+            after = json.loads(state_path.read_text())
+            identity = lambda value: {k: v for k, v in value.items() if k not in ('time', 'stable_seconds')}
+            assert identity(after) == identity(before), 'phase 3.8 started during admission'
+            assert json.loads((phase2/'run/state.json').read_text()) == accepted
+            # A screen-on transition ends this window before the 120-second
+            # phase-3 qualification. hi_up's global lock arbitrates startup.
+            return dict(state='WAITING', service=status, phase3=identity(before))
         plan_path = ROOT / 'docs/plans/2026-11-06-fase3-legendas.md'
         plan = plan_path.read_text()
         assert re.search(r'^- \[x\] 3\.8 ', plan, re.MULTILINE), 'phase 3.8 still open'
@@ -137,8 +170,23 @@ def phase3_snapshot(manifest):
         assert json.loads(state_path.read_text()) == before
         assert plan_path.read_text() == plan
         return before
-    except (OSError, ValueError, TypeError, AssertionError, episode.subprocess.SubprocessError) as error:
-        raise episode.GpuUnavailable('phase 3.8 has not finished and stopped successfully') from error
+    except (OSError, ValueError, TypeError, KeyError, AssertionError, episode.subprocess.SubprocessError) as error:
+        raise episode.GpuUnavailable('phase 3.8 owns the GPU or no qualified dark window is available') from error
+
+
+def require_audio_gpu(manifest, *, owns_isolate=False):
+    require_no_probe()
+    before = phase3_snapshot(manifest)
+    if before['state'] == 'WAITING':
+        if ((ROOT/'target/GPU-XID-STOP').exists()
+                or (Path.home()/'.local/share/hypr-isolado/run/XID-ALERT').exists()
+                or (not owns_isolate and episode.isolated_busy())):
+            raise episode.GpuUnavailable('Xid or isolated display occupied')
+    else:
+        BASE_GPU_REQUIRE(owns_isolate=owns_isolate)
+    if phase3_snapshot(manifest) != before:
+        raise episode.GpuUnavailable('phase 3.8 changed during admission')
+    return before
 
 
 def main():
@@ -146,13 +194,9 @@ def main():
     episode.verify_candidate(manifest)
     catalog = validate_catalog(json.loads((OUT / 'media.json').read_text()))
     item = next(m for m in catalog if m['name'] == sys.argv[1])
-    original_require = episode.require_gpu_available
 
     def require(*, owns_isolate=False):
-        require_no_probe()
-        before = phase3_snapshot(manifest)
-        original_require(owns_isolate=owns_isolate)
-        assert phase3_snapshot(manifest) == before, 'phase 3.8 changed during admission'
+        require_audio_gpu(manifest, owns_isolate=owns_isolate)
         stat = Path(item['path']).stat()
         assert [stat.st_size, stat.st_mtime_ns] == item['fingerprint'], 'proof media changed'
 
@@ -175,8 +219,7 @@ def main():
         return check_kernel(result) if args[0] == "journalctl" else result
     episode.run = checked_run
     episode.OUT = OUT
-    # This is an audio integration proof. Subtitle fidelity/resources are gated by
-    # the preceding phase 3.8; all attempts here use full-length video without subs.
+    # Audio proofs hide subtitles; they do not certify subtitle fidelity/resources.
     episode.validate_subtitles = lambda log, baseline, threads: validate_audio_log(log, item)
     signal.signal(signal.SIGINT, episode.stop)
     signal.signal(signal.SIGTERM, episode.stop)

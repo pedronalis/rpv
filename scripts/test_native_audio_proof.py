@@ -20,15 +20,21 @@ class NativeAudioGate(unittest.TestCase):
         state=self.complete();state['passed'][-1]=state['passed'][0]
         self.assertFalse(proof.phase3_finished(state,'abc'))
 
+    def test_audio_proof_rejects_missing_or_bridge_container_backend(self):
+        item=dict(audio=8,codec='Opus',subtitle=-1)
+        audio='rpv: audio stream=8 codec=Opus backend=native\nsubtitle uploaded_bytes=0'
+        for demux in ('', 'rpv: demux=ffmpeg\n', 'rpv: demux=native\nrpv: demux=ffmpeg\n'):
+            with self.assertRaises(AssertionError): proof.validate_audio_log(demux+audio,item)
+
     def test_every_native_audio_proof_checks_the_selected_stream(self):
         item=dict(audio=8,codec='Opus',subtitle=-1)
-        proof.validate_audio_log('rpv: audio stream=1 codec=Aac backend=native\nrpv: audio stream=8 codec=Opus backend=native\nsubtitle uploaded_bytes=0',item)
+        proof.validate_audio_log('rpv: demux=native\nrpv: audio stream=1 codec=Aac backend=native\nrpv: audio stream=8 codec=Opus backend=native\nsubtitle uploaded_bytes=0',item)
         for text in ('', 'rpv: audio stream=7 codec=Opus backend=native',
                      'rpv: audio stream=8 codec=Opus backend=ffmpeg',
                      'rpv: audio stream=8 codec=Aac backend=native',
                      'rpv: audio stream=8 codec=Opus backend=native\nrpv: audio fallback for unsupported native variant Opus',
                      'rpv: audio stream=8 codec=Opus backend=native\nrpv: skipping corrupt compressed packet: invalid'):
-            with self.assertRaises(AssertionError): proof.validate_audio_log(text+"\nsubtitle uploaded_bytes=0",item)
+            with self.assertRaises(AssertionError): proof.validate_audio_log("rpv: demux=native\n"+text+"\nsubtitle uploaded_bytes=0",item)
 
 
 class LongFilmAdmission(unittest.TestCase):
@@ -89,7 +95,7 @@ class SupervisorRegressions(unittest.TestCase):
             with self.assertRaises(AssertionError): proof.validate_catalog(bad)
 
     def test_positive_subtitle_upload_or_visible_track_rejects_audio_proof(self):
-        base='rpv: audio stream=8 codec=Opus backend=native\n'
+        base='rpv: demux=native\nrpv: audio stream=8 codec=Opus backend=native\n'
         for text,item in ((base+'subtitle uploaded_bytes=123',dict(audio=8,codec='Opus',subtitle=-1)),
                           (base+'subtitle uploaded_bytes=0',dict(audio=8,codec='Opus',subtitle=13)),
                           (base,dict(audio=8,codec='Opus',subtitle=-1))):
@@ -162,5 +168,59 @@ class ProofIdentity(unittest.TestCase):
             item=dict(path=str(path),sha256=hashlib.sha256(b'original').hexdigest())
             with self.assertRaises(AssertionError): proof.verify_source(item,result)
             self.assertEqual(module.wait.attempt_verdict(75,json.loads(result.read_text())),'failed')
+
+
+class WaitingPhase3DarkWindow(unittest.TestCase):
+    def test_waiting_dark_window_yields_to_screen_on_and_every_phase3_attempt(self):
+        import tempfile,json,datetime,types,copy
+        from unittest.mock import patch
+        now=datetime.datetime.now().astimezone().isoformat()
+        status='ActiveState=active\nMainPID=42\nResult=success\nInvocationID=night\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            state_path=root/'target/phase3-8/wait-state.json';state_path.parent.mkdir(parents=True)
+            plan=root/'docs/plans/2026-11-06-fase3-legendas.md';plan.parent.mkdir(parents=True);plan.write_text('- [ ] 3.8 Pending\n')
+            state=dict(state='WAITING',candidate='abc',time=now,passed=[],episode='bokurano18',mode='full')
+            phase2=root/'target/phase2-dpms-supervisor';(phase2/'run').mkdir(parents=True)
+            (phase2/'manifest.json').write_text(json.dumps(dict(monitors=['DP-4','HDMI-A-4'])))
+            (phase2/'run/state.json').write_text(json.dumps(dict(state='ACCEPTED',child_pid=None)))
+            monitors=[dict(name='DP-4',disabled=False,dpmsStatus=False),dict(name='HDMI-A-4',disabled=True,dpmsStatus=True)]
+            observation=dict(state='WAITING',child_pid=None,monitors=monitors,time=now)
+            with patch.object(proof,'ROOT',root),patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=status)),patch.object(proof.episode,'availability_state',return_value=observation):
+                state_path.write_text(json.dumps(state))
+                self.assertEqual(proof.phase3_snapshot(dict(phase3_candidate='abc'))['state'],'WAITING')
+                for changed in (dict(state,state='RUNNING'),dict(state,state='ERROR'),dict(state,time='2000-01-01T00:00:00+00:00'),dict(state,candidate='other'),dict(state,child_pid=77)):
+                    state_path.write_text(json.dumps(changed))
+                    with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
+                state_path.write_text(json.dumps(state))
+                for bad in ([],monitors[:1],[dict(monitors[0],dpmsStatus=True),monitors[1]],[dict(monitors[0],dpmsStatus=None),monitors[1]],[monitors[0],monitors[0],monitors[1]]):
+                    observation['monitors']=bad
+                    with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
+                observation['monitors']=monitors
+                for bad_status in (status.replace('active','inactive'),status.replace('42','0'),status.replace('success','exit-code')):
+                    with patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=bad_status)):
+                        with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
+                (phase2/'run/state.json').write_text(json.dumps(dict(state='RUNNING')))
+                with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
+
+class AudioWindowAdmission(unittest.TestCase):
+    def test_dark_start_never_bypasses_exclusion_or_probe_and_rechecks_transition(self):
+        from unittest.mock import patch
+        window=dict(state='WAITING',phase3='same')
+        manifest={}
+        with patch.object(proof,'require_no_probe') as probe, patch.object(proof,'phase3_snapshot',return_value=window), patch.object(proof.episode,'isolated_busy',return_value=False), patch.object(proof,'BASE_GPU_REQUIRE') as base:
+            self.assertEqual(proof.require_audio_gpu(manifest),window)
+            probe.assert_called_once();base.assert_not_called()
+            with patch.object(proof.episode,'isolated_busy',return_value=True):
+                with self.assertRaises(proof.episode.GpuUnavailable): proof.require_audio_gpu(manifest)
+                self.assertEqual(proof.require_audio_gpu(manifest,owns_isolate=True),window)
+            with patch.object(proof,'phase3_snapshot',side_effect=[window,dict(state='RUNNING')]):
+                with self.assertRaises(proof.episode.GpuUnavailable): proof.require_audio_gpu(manifest)
+            with patch.object(proof,'require_no_probe',side_effect=proof.episode.GpuUnavailable('probe')):
+                with self.assertRaises(proof.episode.GpuUnavailable): proof.require_audio_gpu(manifest)
+            with patch.object(proof,'phase3_snapshot',return_value=dict(state='PASSED')):
+                proof.require_audio_gpu(manifest,owns_isolate=True)
+                base.assert_called_once_with(owns_isolate=True)
+
 
 if __name__ == '__main__': unittest.main()
