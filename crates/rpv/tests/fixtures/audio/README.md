@@ -81,3 +81,5 @@ Check committed data without FFmpeg:
 cd crates/rpv/tests/fixtures/audio
 sha256sum --check SHA256SUMS
 ```
+
+`truehd-short-tail.mka` uses the same synthetic TrueHD command with duration0.121 (5808 samples/channel). The shortened final access unit carries EOS; its valid last PCM frame must retain its speaker layout after stream parameters become invalid.

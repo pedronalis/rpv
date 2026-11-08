@@ -342,7 +342,7 @@ Normal CPU regressions use versioned synthetic data, including priming, padding,
 per-frame speaker positions, limits, recovery, MP4 edit end and track/seek controls.
 Fixture provenance and hashes: `crates/rpv/tests/fixtures/audio/README.md`.
 
-Short PCM oracles (16 cases, requires system FFmpeg):
+Short PCM oracles (17 cases, requires system FFmpeg):
 
 ```sh
 PATH=/usr/bin:$PATH CARGO_TARGET_DIR=target/fase3-build quiet-run python3 -c 'import os; os.setpriority(os.PRIO_PROCESS,0,19); os.sched_setaffinity(0,{0,1,2,3}); os.execvp("cargo",["cargo","test","-j","4","-p","rpv","--lib","playback_audio::tests","--","--include-ignored","--nocapture"])'
@@ -366,3 +366,11 @@ whole-file command uses FFmpeg's normal container edits.
 `rpv-pktcmp` accepts **one file per invocation**. Run each TS, PS, AVI, FLV, ASF
 and Ogg input separately; passing six arguments only compares the first file.
 GPU/timing proof remains gated by `docs/plans/2026-11-08-audio-conteineres-player.md`.
+
+Whole-file native-audio results and frozen input identities are recorded in
+`target/native-audio-integration/pcm-final-summary.json`. The 12-track Bokurano18
+matrix was encoded locally; HE-AAC uses the existing full Jin-Roh movie. The
+first TrueHD EOS-mask failure is retained and superseded by its exact rerun.
+These CPU checks do not close timing acceptance. `wait-native-audio-episodes.py`
+waits for all six phase-3.8 checks and its stopped successful service before
+considering display/GPU admission. The phase-3.8 candidate remains intact.

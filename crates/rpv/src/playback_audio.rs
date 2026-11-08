@@ -46,6 +46,12 @@ impl Decoder {
     pub fn from_demux(info: &StreamInfo, demux: &dyn Demuxer, at_start: bool) -> Result<Self> {
         let mut decoder = Self::new(info, demux.audio_trim(info.index), at_start)?;
         decoder.end_pts = demux.audio_presentation_end(info.index);
+        eprintln!(
+            "rpv: audio stream={} codec={:?} backend={}",
+            info.index,
+            info.codec,
+            decoder.backend()
+        );
         Ok(decoder)
     }
     pub fn new(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Self> {
@@ -170,8 +176,10 @@ impl Decoder {
             }
             self.collect()
         });
-        let result = if matches!(result, Err(Error::Unsupported(_))) && self.backend() == "native" {
-            self.fallback(packet, head_skip)
+        let result = if let Err(Error::Unsupported(reason)) = &result
+            && self.backend() == "native"
+        {
+            self.fallback(packet, head_skip, reason)
         } else {
             result
         };
@@ -180,14 +188,14 @@ impl Decoder {
         }
         result
     }
-    fn fallback(&mut self, packet: &Packet, head_skip: u64) -> Result<()> {
+    fn fallback(&mut self, packet: &Packet, head_skip: u64, reason: &str) -> Result<()> {
         let mut bridge = Self::bridge(&self.info)?;
         bridge.send(packet)?;
         self.inner = Inner::Bridge(bridge);
         self.head_skip = head_skip;
         eprintln!(
-            "rpv: audio fallback for unsupported native variant {:?}",
-            self.info.codec
+            "rpv: audio fallback for unsupported native variant {:?}: {reason}",
+            self.info.codec,
         );
         self.collect()
     }
@@ -370,6 +378,24 @@ fn stereo(frame: &mut AudioFrame, layout: u64) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn truehd_short_final_access_unit_keeps_its_speaker_layout() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/truehd-short-tail.mka");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
+        let mut count = 0;
+        while let Some(packet) = demux.read_packet().unwrap() {
+            decoder.send(&packet, None).unwrap();
+            assert_eq!(decoder.backend(), "native");
+            while let Some(frame) = decoder.receive().unwrap() {
+                count += frame.samples.len() / 2;
+            }
+        }
+        assert_eq!(count, 5808);
+    }
 
     #[test]
     fn trim_timestamp_overflow_is_recoverable_without_stale_samples() {
@@ -820,6 +846,7 @@ mod tests {
             "alac-timescale.m4a",
             "dts.mka",
             "truehd.mka",
+            "truehd-short-tail.mka",
             "center51.mka",
             "mono.mka",
         ] {
@@ -955,6 +982,7 @@ mod tests {
             "alac.m4a",
             "dts.mka",
             "truehd.mka",
+            "truehd-short-tail.mka",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")

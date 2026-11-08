@@ -1,3 +1,9 @@
+## Atualização áudio — PCM integral13/13, 08/11
+
+- A.3 PCM:12 codecs no Bokurano18 completo mais HE-AAC no Jin-Roh completo; comprimentos exatos e tolerâncias anteriores verdes. FLAC/PCM/ALAC/TrueHD bit-exatos. Resumo com hashes/receita/logs em `target/native-audio-integration/pcm-final-summary.json`; falha inicial TrueHD preservada, repetição exata após fix EOS/máscara e regressão sintética vermelho→verde.
+- 18 testes wrapper incluindo17 oráculos curtos verdes (`/tmp/quiet-run-q5ln6a0k.log`); normal17/1opt-in (`/tmp/quiet-run-eyylbhj2.log`); MPEG4/TrueHD normais, Clippyworkspace/alltargets-Dwarnings/fmt verdes.30 hashes de fixtures conferidos; pasta inteira814564bytes. CPU NI19 absoluto/afinidade0–3/j4.
+- Timing NÃO executado. Supervisor separado revisado sem bloqueadores; aguardará seis provas3.8 concluídas/serviço parado, tela ligada120s/isolado livre/sem bb-probe/Xid.13 integrais ~6h20 líquidos/$0 local, guarda durante execução/cleanup, sem legenda, CPU/memória/pmon/backend/faixa, gate original. A.3 e3.8 abertas. Guardas:14 regressões novas verdes, cancelamento durante Popen e SHA final prevalecendo sobre interrupção; revisão final sem bloqueadores.
+
 ## Atualização CPU — MPEG-4 tarefa 281, 08/11
 
 - Importada somente a árvore MPEG-4 de `f1688b2`, preservando rollback transacional, limites de fila/bytes e DPB locais. H.263 usa a mesma guarda; 65º quadro retido é recusado com os 64 anteriores preservados. Nenhuma rota nova no player.

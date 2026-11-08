@@ -87,9 +87,6 @@ impl Decoder {
         let audio_decoder = audio_info
             .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
             .transpose()?;
-        if let Some(decoder) = &audio_decoder {
-            eprintln!("rpv: audio={}", decoder.backend());
-        }
         let audio_index = audio_info.map(|s| s.index);
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(

@@ -238,11 +238,9 @@ impl Decoder {
     }
 
     pub fn channel_mask(&self) -> u64 {
-        if self.params_valid {
-            self.substream[self.max_decoded_substream as usize].mask
-        } else {
-            0
-        }
+        // An EOS access unit still returns valid PCM, then invalidates stream
+        // parameters. Preserve its layout for the frame just returned.
+        self.substream[self.max_decoded_substream as usize].mask
     }
 
     pub fn channels(&self) -> usize {
