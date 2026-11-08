@@ -1,11 +1,11 @@
 //! Core extension channels (XCh, XXCH) against FFmpeg's float output.
 //!
 //! The decoder's default mode also reconstructs the core extensions; the
-//! reference here is `ffmpeg -f f32le` with extensions enabled. X96 is decoded
-//! at 96 kHz but only through the fixed-point bank, so its float output is not
-//! bit comparable yet and is tracked in the task report.
+//! reference here is `ffmpeg -f f32le` with extensions enabled. X96 uses the
+//! 64-band float synthesis bank at 96 kHz, so it is compared against the same
+//! float reference within the core's `2e-6` tolerance.
 
-use rpv_core::{Codec, Rational, StreamInfo, StreamKind};
+use rpv_core::{AudioDecoder, Codec, Rational, StreamInfo, StreamKind};
 use rpv_dts::Decoder;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -167,7 +167,7 @@ fn fate_xxch_71() {
 }
 
 #[test]
-#[ignore = "X96 is decoded through the fixed-point bank only; float output differs from ffmpeg"]
+#[ignore = "external DTS-HD corpus; see docs/testing-external-corpora.md"]
 fn fate_x96_51() {
     check(
         "x96_51_24_96_1509",
@@ -176,12 +176,36 @@ fn fate_x96_51() {
 }
 
 #[test]
-#[ignore = "X96 is decoded through the fixed-point bank only; float output differs from ffmpeg"]
+#[ignore = "external DTS-HD corpus; see docs/testing-external-corpora.md"]
 fn fate_x96_xxch_71() {
     check(
         "x96_xxch_71_24_96_3840",
         &workspace().join("target/fate/dts/dcadec-suite/x96_xxch_71_24_96_3840.dtshd"),
     );
+}
+
+#[test]
+#[ignore = "external DTS-HD corpus; see docs/testing-external-corpora.md"]
+fn x96_after_flush_matches_a_fresh_decoder() {
+    let path = workspace().join("target/fate/dts/dcadec-suite/x96_51_24_96_1509.dtshd");
+    let sample = stream_data(&path).expect("external X96 sample");
+    let mut decoder = Decoder::new(&stream()).unwrap();
+    let first = decoder.decode_packet(&sample.data, Some(0)).unwrap();
+    decoder.flush();
+    let replay = decoder.decode_packet(&sample.data, Some(0)).unwrap();
+    assert_eq!(first.len(), replay.len());
+    assert!(!first.is_empty());
+    for (expected, actual) in first.iter().zip(&replay) {
+        assert_eq!(actual.sample_rate, expected.sample_rate);
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.samples.len(), expected.samples.len());
+        for (index, (a, b)) in actual.samples.iter().zip(&expected.samples).enumerate() {
+            assert_eq!(
+                a, b,
+                "pre-seek synthesis history survived flush at sample {index}"
+            );
+        }
+    }
 }
 
 #[test]

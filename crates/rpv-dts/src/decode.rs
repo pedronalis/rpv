@@ -11,7 +11,7 @@ use crate::bits::Bits;
 use crate::exss::Asset;
 use crate::fixed::{FixedQmf, mul17, mul31};
 use crate::huff::Huffman;
-use crate::imdct::Imdct32;
+use crate::imdct::{Imdct32, Imdct64};
 use crate::tables as t;
 use crate::xll::CoreOutput;
 use rpv_core::{Error, Result};
@@ -189,6 +189,7 @@ pub struct CoreDecoder {
     lfe: [i32; LFE_HISTORY + 64],
     qmf: [Qmf; CHANNELS],
     imdct: Imdct32,
+    imdct64: Imdct64,
     quant_vlc: Vec<Huffman>,
     bitalloc_vlc: Vec<Huffman>,
     scale_vlc: Vec<Huffman>,
@@ -219,11 +220,13 @@ pub struct CoreDecoder {
     fixed_qmf: [FixedQmf; CHANNELS],
     filter_mode: Option<(bool, bool)>,
     output_history_lfe_fixed: i32,
+    float_filter_mode: Option<bool>,
+    output_history_lfe_float: f32,
 }
 
 impl CoreDecoder {
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Box<Self> {
+        Box::new(Self {
             header: Header::default(),
             sample_rate: 0,
             bit_rate: 0,
@@ -257,6 +260,7 @@ impl CoreDecoder {
             lfe: [0; LFE_HISTORY + 64],
             qmf: std::array::from_fn(|_| Qmf::new()),
             imdct: Imdct32::new(),
+            imdct64: Imdct64::new(),
             quant_vlc: huff_set(&t::QUANT_INDEX_VLC),
             bitalloc_vlc: huff_set(&t::BIT_ALLOCATION_VLC),
             scale_vlc: huff_set(&t::SCALE_FACTOR_VLC),
@@ -287,7 +291,9 @@ impl CoreDecoder {
             fixed_qmf: std::array::from_fn(|_| FixedQmf::new()),
             filter_mode: None,
             output_history_lfe_fixed: 0,
-        }
+            float_filter_mode: None,
+            output_history_lfe_float: 0.0,
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -315,6 +321,8 @@ impl CoreDecoder {
         }
         self.lfe.fill(0);
         self.downmix = None;
+        self.float_filter_mode = None;
+        self.output_history_lfe_float = 0.0;
     }
 
     /// Parse and decode one complete core frame at the start of `data`.
@@ -1518,10 +1526,20 @@ impl CoreDecoder {
     }
 
     pub(crate) fn filter_frame(&mut self) -> Result<(Vec<f32>, usize, usize)> {
-        let nsamples = self.npcmblocks * PCMBLOCK_SAMPLES;
+        let x96 = self.has_x96();
+        let nsamples = (self.npcmblocks * PCMBLOCK_SAMPLES) << usize::from(x96);
         let mut planes: Vec<Vec<f32>> = vec![vec![0.0; nsamples]; 28];
         let mut present = [false; 28];
-        let window = if self.header.filter_perfect {
+        if self.float_filter_mode != Some(x96) {
+            for qmf in self.qmf.iter_mut() {
+                *qmf = Qmf::new();
+            }
+            self.output_history_lfe_float = 0.0;
+            self.float_filter_mode = Some(x96);
+        }
+        let window = if x96 {
+            &t::fir_64bands[..]
+        } else if self.header.filter_perfect {
             &t::fir_32bands_perfect[..]
         } else {
             &t::fir_32bands_nonperfect[..]
@@ -1537,19 +1555,48 @@ impl CoreDecoder {
             present[plane] = true;
             let samples = &self.subband[ch];
             let qmf = &mut self.qmf[ch];
-            for j in 0..self.npcmblocks {
-                let mut input = [0.0f32; 32];
-                for i in 0..32 {
-                    let v = samples[i][ADPCM_COEFFS + j] as f32;
-                    input[i] = if (i.wrapping_sub(1)) & 2 != 0 { -v } else { v };
+            if x96 {
+                let high = if ch < self.x96_nchannels {
+                    Some(&self.x96_subband[ch])
+                } else {
+                    None
+                };
+                for j in 0..self.npcmblocks {
+                    let mut input = [0.0f32; 64];
+                    for i in 0..64usize {
+                        let sign = i.wrapping_sub(1) & 2 != 0;
+                        let value = if i < 32 {
+                            let lo = samples[i][ADPCM_COEFFS + j] as f32;
+                            let hi = high.map_or(0.0, |h| h[i][ADPCM_COEFFS + j] as f32);
+                            lo + hi
+                        } else {
+                            high.map_or(0.0, |h| h[i][ADPCM_COEFFS + j] as f32)
+                        };
+                        input[i] = if sign { -value } else { value };
+                    }
+                    synth_block64(
+                        &self.imdct64,
+                        qmf,
+                        window,
+                        &input,
+                        &mut planes[plane][j * 64..][..64],
+                    );
                 }
-                synth_block(
-                    &self.imdct,
-                    qmf,
-                    window,
-                    &input,
-                    &mut planes[plane][j * 32..][..32],
-                );
+            } else {
+                for j in 0..self.npcmblocks {
+                    let mut input = [0.0f32; 32];
+                    for i in 0..32 {
+                        let v = samples[i][ADPCM_COEFFS + j] as f32;
+                        input[i] = if (i.wrapping_sub(1)) & 2 != 0 { -v } else { v };
+                    }
+                    synth_block(
+                        &self.imdct,
+                        qmf,
+                        window,
+                        &input,
+                        &mut planes[plane][j * 32..][..32],
+                    );
+                }
             }
         }
 
@@ -1561,13 +1608,28 @@ impl CoreDecoder {
                 &t::lfe_fir_64[..]
             };
             let plane = &mut planes[5];
-            lfe_fir(
-                &mut plane[..nsamples],
-                &self.lfe,
-                coeff,
-                self.npcmblocks,
-                dec_select,
-            );
+            if x96 {
+                let half = nsamples / 2;
+                lfe_fir(
+                    &mut plane[half..],
+                    &self.lfe,
+                    coeff,
+                    self.npcmblocks,
+                    dec_select,
+                );
+                let interpolated = plane[half..].to_vec();
+                let mut hist = self.output_history_lfe_float;
+                lfe_x96(&mut plane[..nsamples], &interpolated, &mut hist);
+                self.output_history_lfe_float = hist;
+            } else {
+                lfe_fir(
+                    &mut plane[..nsamples],
+                    &self.lfe,
+                    coeff,
+                    self.npcmblocks,
+                    dec_select,
+                );
+            }
             let nlfesamples = self.npcmblocks >> (if dec_select { 2 } else { 1 });
             for n in 0..LFE_HISTORY {
                 self.lfe[n] = self.lfe[nlfesamples + n];
@@ -1645,12 +1707,6 @@ impl CoreDecoder {
     }
 }
 
-impl Default for CoreDecoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn dequantize(out: &mut [i32], audio: &[i32], step_size: i32, scale: i32) {
     let mut step_scale = step_size as i64 * scale as i64;
     let mut shift = 0i32;
@@ -1722,6 +1778,59 @@ fn synth_block(imdct: &Imdct32, qmf: &mut Qmf, window: &[f32], input: &[f32; 32]
         qmf.hist2[i + 16] = d;
     }
     qmf.offset = (base + 512 - 32) & 511;
+}
+
+fn synth_block64(
+    imdct: &Imdct64,
+    qmf: &mut Qmf,
+    window: &[f32],
+    input: &[f32; 64],
+    out: &mut [f32],
+) {
+    let base = qmf.offset;
+    let mut time = [0.0f32; 64];
+    imdct.transform(input, &mut time);
+    qmf.hist1[base..base + 64].copy_from_slice(&time);
+
+    let scale = 1.0f32 / (1 << 16) as f32;
+    for i in 0..32 {
+        let mut a = qmf.hist2[i];
+        let mut b = qmf.hist2[i + 32];
+        let mut c = 0.0f32;
+        let mut d = 0.0f32;
+        let mut j = 0usize;
+        while j < 1024 - base {
+            a += window[i + j] * (-qmf.hist1[base + 31 - i + j]);
+            b += window[i + j + 32] * qmf.hist1[base + i + j];
+            c += window[i + j + 64] * qmf.hist1[base + 32 + i + j];
+            d += window[i + j + 96] * qmf.hist1[base + 63 - i + j];
+            j += 128;
+        }
+        while j < 1024 {
+            a += window[i + j] * (-qmf.hist1[base + 31 - i + j - 1024]);
+            b += window[i + j + 32] * qmf.hist1[base + i + j - 1024];
+            c += window[i + j + 64] * qmf.hist1[base + 32 + i + j - 1024];
+            d += window[i + j + 96] * qmf.hist1[base + 63 - i + j - 1024];
+            j += 128;
+        }
+        out[i] = a * scale;
+        out[i + 32] = b * scale;
+        qmf.hist2[i] = c;
+        qmf.hist2[i + 32] = d;
+    }
+    qmf.offset = (base + 1024 - 64) & 1023;
+}
+
+fn lfe_x96(dst: &mut [f32], src: &[f32], hist: &mut f32) {
+    let mut prev = *hist;
+    for (i, &sample) in src.iter().enumerate() {
+        let a = 0.25f32 * sample + 0.75f32 * prev;
+        let b = 0.75f32 * sample + 0.25f32 * prev;
+        prev = sample;
+        dst[2 * i] = a;
+        dst[2 * i + 1] = b;
+    }
+    *hist = prev;
 }
 
 fn lfe_fir(out: &mut [f32], history: &[i32], coeff: &[f32], npcmblocks: usize, dec_select: bool) {

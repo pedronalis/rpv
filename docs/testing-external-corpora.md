@@ -183,27 +183,31 @@ The external fuzz is separate from the normal fixture-only fuzz. FFmpeg float re
 Fixture SHA-256: `01830915398acab7bc86dcefb731dfe79c36137ce2288fc0e9157ddd37a4eaeb`.
 
 
-## DTS-HD MA, XCh e XXCH — tarefa 25
+## DTS-HD MA, XCh e XXCH — tarefas 25 e 251
 
 Integrado do commit aprovado `69fef1d6701e8aa74ca14e203d00e080e53a2490`. O caminho XLL fornece PCM inteiro de 16/24 bits; a API de áudio converte para f32. Isso ainda não conecta o codec ao player, cuja integração fica depois da 3.8.
 
-A suíte normal é autocontida: 18 testes passaram e 20 externos ficaram ignorados explicitamente. Usa somente a fixture DTS gerada já versionada (6.144 bytes); o trace `target/phase3-8/dts25-normal-final-files.log` não consulta FATE nem `/media`. Cobre também construção/decodificação em thread de 2 MiB, descarte da representação PCM não consumida, rollback de pacote com segundo AU inválido e preservação de saídas anteriores pendentes. Os casos de erro foram reproduzidos em vermelho→verde. Arrays grandes são alocados diretamente no heap, sem aumentar a pilha das threads; a aritmética de decodificação aprovada permanece intacta.
+Na integração histórica da tarefa 25, a suíte normal autocontida teve 18 testes aprovados e 20 externos ignorados explicitamente. Usa somente a fixture DTS gerada já versionada (6.144 bytes); o trace `target/phase3-8/dts25-normal-final-files.log` não consulta FATE nem `/media`. Cobre também construção/decodificação em thread de 2 MiB, descarte da representação PCM não consumida, rollback de pacote com segundo AU inválido e preservação de saídas anteriores pendentes. Os casos de erro foram reproduzidos em vermelho→verde. Arrays grandes são alocados diretamente no heap, sem aumentar a pilha das threads; a aritmética de decodificação aprovada permanece intacta.
 
 Os novos oráculos `core_ext` e `xll` são opt-in; falta de arquivo ou FFmpeg é falha. Referências são regeneradas a cada execução com `RPV_FFMPEG`, sem reaproveitar cache por nome. Todas as comparações exigem comprimento exato; o caminho float exige amostras finitas e o XLL exige profundidade constante. O remux Shaun of the Dead usa faixa 3, 5.625 quadros completos (17.280.000 amostras intercaladas, 6 canais, 48 kHz, 60 s), com `-frames:a 5625` no gabarito para evitar o corte por arredondamento de PTS do Matroska.
 
-Prova final de integração: 15 oráculos passaram, incluindo os cinco anteriores do núcleo. Os sete novos XLL (seis vetores e remux) tiveram diferença inteira zero; `master_audio_7.1_24bit` comparou 1.172 quadros/4.800.512 amostras/8 canais/48 kHz. Os três XCh/XXCH tiveram pico máximo 5,96e-7, limite 2e-6. Logs: `/tmp/quiet-run-h5lhijst.log` (oráculos), `/tmp/quiet-run-5aagkj8k.log` (normal). Clippy workspace/all-targets/-D warnings e fmt verdes.
+Prova histórica de integração da tarefa 25: 15 oráculos passaram, incluindo os cinco anteriores do núcleo. Os sete novos XLL (seis vetores e remux) tiveram diferença inteira zero; `master_audio_7.1_24bit` comparou 1.172 quadros/4.800.512 amostras/8 canais/48 kHz. Os três XCh/XXCH tiveram pico máximo 5,96e-7, limite 2e-6. Logs: `/tmp/quiet-run-h5lhijst.log` (oráculos), `/tmp/quiet-run-5aagkj8k.log` (normal). Clippy workspace/all-targets/-D warnings e fmt verdes.
 
-Para repetir somente os oráculos aprovados, com dados FATE em `target/fate/dts` e o remux no caminho definido no teste:
+Para repetir todos os oráculos aprovados (incluindo a tarefa 251), com dados FATE em `target/fate/dts` e o remux no caminho definido no teste:
 
 ```sh
 CARGO_TARGET_DIR=target/fase3-build RUST_TEST_THREADS=4 RPV_FFMPEG=/usr/bin/ffmpeg \
 quiet-run nice -n 19 taskset -c 0-3 \
 python3 -c 'import os,sys; os.setpriority(os.PRIO_PROCESS,0,19); os.execvp(sys.argv[1],sys.argv[1:])' \
 cargo test -j 4 --release -p rpv-dts --test core_ext --test xll --test fate -- \
-  --ignored --nocapture --skip fate_x96_ --skip fate_xll_known_gaps --skip fate_xll_51_16_192
+  --ignored --nocapture
 ```
 
-Quatro lacunas continuam fora dessa prova e pertencem à tarefa 251, ainda não integrada: `core_ext::fate_x96_51` e `fate_x96_xxch_71` (X96 via banco fixo diverge do float da FFmpeg), `xll::fate_xll_known_gaps` (downmix hierárquico com três channel sets) e `fate_xll_51_16_192` (montagem de duas bandas a 192 kHz/16 bits). Elas permanecem ignoradas com motivo, não são contabilizadas como aprovadas. Não equivale a suporte DTS-HD irrestrito nem a uma campanha nova de fuzz XLL de 600 s; o fuzz normal usa a fixture do núcleo.
+**Tarefa 251 integrada (07/11):** importação isolada do commit aprovado `f016b8be69cece6694f98d0fe86ce9df5e1ea226`, por cherry-pick para excluir o ancestral MPEG-2 parcial `bd15386`. As quatro lacunas acima foram reproduzidas no código anterior (`/tmp/quiet-run-xkwphfy0.log`) e agora passam: três channel sets e 192 kHz com diferença inteira zero; X96 5.1/7.1 com pico 4,77e-7/6,26e-7, limite fixo 2e-6. Nova execução final: 20 testes externos passaram (`/tmp/quiet-run-jt2sqd_4.log`), incluindo os nove XLL e o remux de 60 s bit-idênticos.
+
+A revisão independente encontrou histórico LFE preservado no novo caminho X96 após busca. O teste real `x96_after_flush_matches_a_fresh_decoder` falhou antes da correção (primeira amostra LFE -0,08626115 contra zero) e passou após limpar modo/histórico float no flush; compara todo o PCM, com comprimento exato. Os reforços locais de heap, filas e rollback foram preservados.
+
+A suíte normal permanece autocontida: 18 testes passaram e 21 externos opt-in; `target/phase3-8/dts251-normal-files.log` sem leitura de FATE ou `/media`. Os quatro antigos testes de lacuna continuam `#[ignore]` somente por dependerem de corpus externo, com motivo atualizado; não são lacunas de suporte. Clippy workspace/all-targets/-D warnings e fmt verdes; log final normal/lint/formato `/tmp/quiet-run-9tbgtx8v.log`. Fuzz normal de 5 s sobre fixture do núcleo, sem pânico; não é uma campanha nova de fuzz XLL de 600 s. A ligação do áudio no player continua posterior à 3.8.
 
 ## TrueHD/MLP — tarefa 24
 

@@ -226,12 +226,10 @@ fn fate_xll_71_24_48() {
     );
 }
 
-/// Three channel sets with a hierarchical embedded downmix still differ from
-/// the reference decoder; the two-band 16-bit 192 kHz vector is also open.
-/// Both are recorded in the task report rather than silently skipped.
+/// Three channel sets with a hierarchical embedded downmix.
 #[test]
-#[ignore = "known XLL gaps: hierarchical 3-channel-set downmix and 16-bit two-band assembly"]
-fn fate_xll_known_gaps() {
+#[ignore = "external DTS-HD corpus; see docs/testing-external-corpora.md"]
+fn fate_xll_71_24_48_three_chsets() {
     check(
         "xll_71_24_48_768_1",
         &workspace().join("target/fate/dts/dcadec-suite/xll_71_24_48_768_1.dtshd"),
@@ -294,8 +292,9 @@ fn fate_xll_71_24_96() {
     );
 }
 
+/// Two frequency bands, 16-bit samples at 192 kHz.
 #[test]
-#[ignore = "known XLL gap: 16-bit two-band (192 kHz) frequency assembly"]
+#[ignore = "external DTS-HD corpus; see docs/testing-external-corpora.md"]
 fn fate_xll_51_16_192() {
     check(
         "xll_51_16_192_768_0",

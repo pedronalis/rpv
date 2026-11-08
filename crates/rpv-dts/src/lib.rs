@@ -58,7 +58,7 @@ pub struct IntFrame {
 
 /// DTS core and DTS-HD decoder state.
 pub struct Decoder {
-    inner: decode::CoreDecoder,
+    inner: Box<decode::CoreDecoder>,
     xll: xll::XllDecoder,
     queue: VecDeque<AudioFrame>,
     int_queue: VecDeque<IntFrame>,
@@ -318,24 +318,9 @@ impl Decoder {
             self.push_float(pts, float, channels);
             return Ok(nsamples);
         }
-        if self.inner.has_x96() {
-            let core = self.inner.filter_core_fixed(true)?;
-            let nsamples = core.nsamples;
-            let order = core.channel_order();
-            let channels = order.len().max(1);
-            let mut float = Vec::with_capacity(nsamples * channels);
-            for n in 0..nsamples {
-                for &spkr in &order {
-                    if let Some(plane) = &core.samples[spkr] {
-                        float.push(plane[n] as f32 / 2_147_483_648.0);
-                    }
-                }
-            }
-            self.push_float(pts, float, channels);
-            return Ok(nsamples);
-        }
+        let x96 = self.inner.has_x96();
         let (samples, nsamples, channels) = self.inner.filter_frame()?;
-        self.sample_rate = self.inner.sample_rate();
+        self.sample_rate = self.inner.sample_rate() << usize::from(x96);
         self.push_float(pts, samples, channels);
         Ok(nsamples)
     }

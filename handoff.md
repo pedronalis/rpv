@@ -1,3 +1,12 @@
+## Estado ativo — 07/11, 21h28: tarefa 251 integrada isoladamente; prova fase 2 em execução
+
+- Main local: importação por cherry-pick do único commit aprovado `f016b8be69cece6694f98d0fe86ce9df5e1ea226`. O ancestral `bd15386` (MPEG-2 parcial 4/9) ficou fora, assim como HEVC 60/601 e VP9 51; novas entregas exigem aprovação. As filas externas repetem a tarefa até a prova fechar. Nenhuma ligação de áudio/vídeo nova no player, push ou instalação.
+- Quatro falhas de lacuna reproduzidas antes da importação (`/tmp/quiet-run-xkwphfy0.log`): X96 com contagem errada, três channel sets e 192 kHz com diferenças inteiras. Agora os dois XLL dão diferença zero, X96 5.1/7.1 pico 4,77e-7/6,26e-7 dentro de 2e-6. Vinte testes externos finais verdes, incluindo nove XLL e remux de 60 s bit-idênticos (`/tmp/quiet-run-jt2sqd_4.log`).
+- Revisão independente detectou histórico LFE float sobrevivendo ao flush do X96. Teste real de repetição do mesmo trecho falhou (LFE -0,08626115 contra zero); limpar modo/histórico no flush corrigiu. Regressão compara todo PCM e metadados; revisão final sem outro bloqueador. Heap, filas, rollback e reforços locais preservados.
+- Normal: 18 passaram/21 externos opt-in; strace `target/phase3-8/dts251-normal-files.log` sem FATE ou `/media`. Clippy workspace/all-targets/-D warnings e fmt verdes (`/tmp/quiet-run-9tbgtx8v.log`). Fuzz normal 5 s sem pânico, só fixture do núcleo; nenhuma nova campanha XLL de 600 s. Os quatro testes antes marcados como lacunas agora são opt-in apenas pelo corpus externo.
+- Guarda preservada: fase 2 RUNNING/tentativa 4, filho 3709507; waiter 3.8 WAITING, zero aprovações (21h28). Dezesseis pins próprios, nove artefatos fase 2 e binário candidato intactos. Apenas CPU NI19 absoluto, quatro núcleos/j4, quiet-run; nenhum teste GPU/workspace nem alteração de serviço. Cache alheio `scripts/__pycache__/` intacto.
+- **Próximo:** continuar WebVTT em CPU enquanto aguardam as provas protegidas. 3.8 e 2.11 abertas; depois áudio/contêineres nativos e plano fase 7. Não trazer os commits parciais bloqueados acima.
+
 ## Estado ativo — 07/11, 21h10: tarefa 50 integrada; prova fase 2 em execução
 
 - Merge local fixado em `bb1e7add892695a365486020fd7671c58e2107e2`, tarefa 50 aprovada do clone `~/dev/worktrees/rpv-dsh2`, branch `dsh2/video-vp`. Crate `rpv-vp8` novo, sem dependência/rota nova no player; ligação fica para retirar o vídeo por software da ponte. Nenhuma outra entrega dessa branch entrou. Sem push ou instalação.
