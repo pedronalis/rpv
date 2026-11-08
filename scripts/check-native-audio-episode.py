@@ -128,16 +128,23 @@ def phase3_snapshot(manifest):
     state_path = ROOT / 'target/phase3-8/wait-state.json'
     try:
         before = json.loads(state_path.read_text())
-        if before.get('state') == 'WAITING':
+        if before.get('state') in ('WAITING', 'FAILED'):
             assert before['candidate'] == manifest['phase3_candidate'] and before.get('child_pid') is None
-            age = (datetime.datetime.now().astimezone() - datetime.datetime.fromisoformat(before['time'])).total_seconds()
-            assert 0 <= age <= 10, 'stale phase 3.8 heartbeat'
+            waiting = before['state'] == 'WAITING'
+            if waiting:
+                age = (datetime.datetime.now().astimezone() - datetime.datetime.fromisoformat(before['time'])).total_seconds()
+                assert 0 <= age <= 10, 'stale phase 3.8 heartbeat'
             command = ['systemctl', '--user', 'show', 'rpv-phase3-8-wait.service',
                        '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'InvocationID']
             status = bounded_run(*command).stdout
             fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
-            assert fields.get('ActiveState') == 'active' and int(fields['MainPID']) > 0
-            assert fields.get('Result') == 'success' and fields.get('InvocationID')
+            if waiting:
+                assert fields.get('ActiveState') == 'active' and int(fields['MainPID']) > 0
+                assert fields.get('Result') == 'success' and fields.get('InvocationID')
+            else:
+                # A rejected, stopped subtitle run is not a GPU owner or an audio pass.
+                assert fields.get('ActiveState') in ('inactive','failed') and fields.get('MainPID') == '0'
+                assert fields.get('Result') in ('success','exit-code')
             phase2 = ROOT / 'target/phase2-dpms-supervisor'
             accepted = json.loads((phase2/'run/state.json').read_text())
             assert accepted.get('state') == 'ACCEPTED' and accepted.get('child_pid') is None
@@ -147,7 +154,8 @@ def phase3_snapshot(manifest):
             expected = json.loads((phase2/'manifest.json').read_text())['monitors']
             assert len(expected) == 2 and len(set(expected)) == 2
             assert all(sum(m.get('name') == name for m in monitors) == 1 for name in expected)
-            assert all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors)
+            dark = all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors)
+            assert dark or (not waiting and episode.gpu_allowed(observed, datetime.datetime.now().astimezone()))
             assert bounded_run(*command).stdout == status, 'phase 3.8 service restarted'
             after = json.loads(state_path.read_text())
             identity = lambda value: {k: v for k, v in value.items() if k not in ('time', 'stable_seconds')}
@@ -155,7 +163,7 @@ def phase3_snapshot(manifest):
             assert json.loads((phase2/'run/state.json').read_text()) == accepted
             # A screen-on transition ends this window before the 120-second
             # phase-3 qualification. hi_up's global lock arbitrates startup.
-            return dict(state='WAITING', service=status, phase3=identity(before))
+            return dict(state=before['state'], dark_window=dark, service=status, phase3=identity(before))
         plan_path = ROOT / 'docs/plans/2026-11-06-fase3-legendas.md'
         plan = plan_path.read_text()
         assert re.search(r'^- \[x\] 3\.8 ', plan, re.MULTILINE), 'phase 3.8 still open'
@@ -177,7 +185,7 @@ def phase3_snapshot(manifest):
 def require_audio_gpu(manifest, *, owns_isolate=False):
     require_no_probe()
     before = phase3_snapshot(manifest)
-    if before['state'] == 'WAITING':
+    if before.get('dark_window'):
         if ((ROOT/'target/GPU-XID-STOP').exists()
                 or (Path.home()/'.local/share/hypr-isolado/run/XID-ALERT').exists()
                 or (not owns_isolate and episode.isolated_busy())):

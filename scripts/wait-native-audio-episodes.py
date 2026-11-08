@@ -91,6 +91,7 @@ def main():
     state=dict(state='WAITING',candidate=manifest['sha256'],source=manifest['source'],passed=[])
     for item in media:
         window=wait.ReadyWindow()
+        previous_mode=None
         while True:
             for alert in (ROOT/'target/GPU-XID-STOP', Path.home()/'.local/share/hypr-isolado/run/XID-ALERT'):
                 if alert.exists(): raise RuntimeError('Xid alert: stop all GPU work')
@@ -98,8 +99,10 @@ def main():
             assert json.loads((OUT/'candidate/manifest.json').read_text())==manifest, 'candidate changed'
             allowed=False
             try:
-                proof.require_audio_gpu(manifest)
-                allowed=True
+                snapshot=proof.require_audio_gpu(manifest)
+                mode=(snapshot['state'], snapshot.get('dark_window',False))
+                allowed=mode==previous_mode
+                previous_mode=mode
             except proof.episode.GpuUnavailable:
                 pass
             ready=window.update(allowed,time.monotonic())

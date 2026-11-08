@@ -189,6 +189,13 @@ class WaitingPhase3DarkWindow(unittest.TestCase):
             with patch.object(proof,'ROOT',root),patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=status)),patch.object(proof.episode,'availability_state',return_value=observation):
                 state_path.write_text(json.dumps(state))
                 self.assertEqual(proof.phase3_snapshot(dict(phase3_candidate='abc'))['state'],'WAITING')
+                state_path.write_text(json.dumps(dict(state,state='FAILED')))
+                with patch.object(proof,'bounded_run',return_value=types.SimpleNamespace(stdout=status.replace('ActiveState=active','ActiveState=inactive').replace('MainPID=42','MainPID=0'))):
+                    self.assertTrue(proof.phase3_snapshot(dict(phase3_candidate='abc'))['dark_window'])
+                    observation['monitors']=[dict(monitors[0],dpmsStatus=True),monitors[1]]
+                    self.assertFalse(proof.phase3_snapshot(dict(phase3_candidate='abc'))['dark_window'])
+                    observation['monitors']=monitors
+                state_path.write_text(json.dumps(state))
                 for changed in (dict(state,state='RUNNING'),dict(state,state='ERROR'),dict(state,time='2000-01-01T00:00:00+00:00'),dict(state,candidate='other'),dict(state,child_pid=77)):
                     state_path.write_text(json.dumps(changed))
                     with self.assertRaises(proof.episode.GpuUnavailable): proof.phase3_snapshot(dict(phase3_candidate='abc'))
@@ -206,7 +213,7 @@ class WaitingPhase3DarkWindow(unittest.TestCase):
 class AudioWindowAdmission(unittest.TestCase):
     def test_dark_start_never_bypasses_exclusion_or_probe_and_rechecks_transition(self):
         from unittest.mock import patch
-        window=dict(state='WAITING',phase3='same')
+        window=dict(state='WAITING',dark_window=True,phase3='same')
         manifest={}
         with patch.object(proof,'require_no_probe') as probe, patch.object(proof,'phase3_snapshot',return_value=window), patch.object(proof.episode,'isolated_busy',return_value=False), patch.object(proof,'BASE_GPU_REQUIRE') as base:
             self.assertEqual(proof.require_audio_gpu(manifest),window)
