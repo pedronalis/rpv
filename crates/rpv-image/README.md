@@ -50,3 +50,32 @@ their presence alone does not certify that module.
 quiet-run cargo test -j4 -p rpv-image --test color_reference -- --nocapture
 quiet-run cargo clippy -j4 -p rpv-image --all-targets -- -D warnings
 ```
+
+## Filter contract
+
+`filter::weights` uses pixel-center geometry and offsets in source sample units.
+The edge extension is clamp; downscaling widens the entire kernel before
+normalizing. Rows hold unique, sorted source indices. Dimensions are bounded
+at32768, total kernel evaluations at1048576 (before allocation), offset at32768.
+Antiringing is a0–1 interpolation toward the central-pair range, enabled only
+when upscaling with negative-lobe filters; applying it to reduction destroys DC
+antialiasing on odd alternating patterns and is explicitly tested.
+
+`chroma_weights` reconstructs the true subsampling lattice using `ChromaLocation`
+and `Axis`. Odd33→65 uses virtual33→66 then crops the last output, maintaining
+step1/2 rather than33/65. To crop a scaled image, select rows of the complete
+scaled domain; do not change its geometry by substituting the cropped length.
+
+`scripts/phase7-filter-vectors.c` calls the independent libplacebo7.360.1 CPU
+filter evaluator, then records normalized clamp-extended weights. The suite
+requires3632 coefficients from72 filter/size/offset combinations, tolerance
+2e-12 absolute, no differences or extra nonzero coefficients. Separate literal
+ramp/impulse tests check chroma centers; DC, alias, antiring and limits are checked
+outside that oracle. `tests/fixtures/filter-oracle.json` pins the generator,
+header, shared library and CSV. No GPU is initialized to regenerate it:
+
+```sh
+cc scripts/phase7-filter-vectors.c -o target/phase7/filter-oracle -lplacebo -lm -Wall -Wextra -Werror
+target/phase7/filter-oracle > crates/rpv-image/tests/fixtures/filter.csv
+quiet-run cargo test -j4 -p rpv-image --test filter_reference -- --nocapture
+```

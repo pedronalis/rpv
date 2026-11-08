@@ -1,3 +1,8 @@
+## Estado ativo — 08/11 19h34: CPU7.2 concluída
+
+- CPU7.1 commit3d14062; transporte de metadata permanece aberto. CPU7.2 pronta: pesos bilinear/Catmull-Rom/Lanczos3, redução com suporte ampliado, antiring somente upscale, adaptador de retícula de croma ímpar. Oráculo libplaceboCPU3632coeficientes/72configs iguais/0diferentes;5testes filtro+6cor, Clippy/Windows/fmt verdes (/tmp/quiet-run-sx3gs9fl.log). Revisão independente final sem bloqueador; falhas de antiring/croma reproduzidas e corrigidas. Plano/README/fixturemanifest trazem limites e receitas.
+- Próximo: CPU7.3tom/pico e7.4noise, um commit por peça. ÁudioCPU já medido; A.3/A.4 aguardam apresentação. Guardas3.8intactas WAITING/WAITING_SHORT19h33, isolado alheio/telaapagada. NenhumaGPU nova, sempush, preservar scripts/__pycache__ alheio. JEVreview indisponívelHTTP429; evidência são comandos e revisão de código.
+
 ## Estado ativo — 08/11 19h28: CPU7.1 concluída; transporte aberto
 
 - Nova ordem Claude19h15: executar as peçasCPU7.1–7.4 antes atribuídas às filas encerradas, um commit por peça/oráculo independente/zero diferentes. ÁudioA.1/A.2 e13PCM/cinco contêineres já têm provaCPU; A.3/apresentação eA.4 continuam abertos, serviçoáudio parado para prioridade3.8. Não há outra implementaçãoCPU aberta no planoáudio.

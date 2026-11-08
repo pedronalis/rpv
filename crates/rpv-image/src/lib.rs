@@ -1,5 +1,6 @@
 //! Bounded, CPU-only image references and GPU parameter generation.
 pub mod color;
+pub mod filter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

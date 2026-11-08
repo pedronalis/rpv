@@ -1,0 +1,13 @@
+{
+  "version": "7.360.1",
+  "command": "cc scripts/phase7-filter-vectors.c -o target/phase7/filter-oracle -lplacebo -lm -Wall -Wextra -Werror; target/phase7/filter-oracle > crates/rpv-image/tests/fixtures/filter.csv",
+  "minimum_equal": 3632,
+  "different": 0,
+  "absolute_tolerance": 2e-12,
+  "sha256": {
+    "scripts/phase7-filter-vectors.c": "ccc52c6c44c5aeb75f5557b07674b0f0c357d53bcf80f0c246932b2e9e41bfe9",
+    "/usr/include/libplacebo/filters.h": "84b857ee5c61e181cea655c4ba17b4b510ac441422dbf4d6eb25611f4e59c5d2",
+    "/usr/lib64/libplacebo.so.360": "5040e448e811180b1fee280e1dcdf2443cb03dc3ff289fe4b07417d779b5b0b1",
+    "crates/rpv-image/tests/fixtures/filter.csv": "45c8a2ce04f0974ed1975a602ecc8558b1464b9a04dbdd5a117bd0ab4edde67c"
+  }
+}
