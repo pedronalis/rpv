@@ -11,3 +11,6 @@ ash.workspace = true
 
 [dev-dependencies]
 rpv-bridge = { path = "../rpv-bridge" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

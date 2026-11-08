@@ -1,3 +1,15 @@
+## VP9 tarefa53 integrada — 08/11
+
+- Delta aprovado `e7096be` aplicado ao VP9 CPU, mantendo os oráculos reforçados locais e sem rota no player. Normal VP8+VP9:16 testes verdes/11 externos opt-in; Clippyworkspace/alltargets-Dwarnings/fmt verdes (`/tmp/quiet-run-qs8ht6dj.log`). Verificação local final de PREFIXO de dois quadros em cada um dos592vetores com4threads:592iguais/zero diferentes/fora/erros (`/tmp/quiet-run-8f6ip7g2.log`). A integral592/592 foi conferida independentemente pelo Claude; não confundir com nosso prefixo.
+- Falta de threads reproduziu pânico nos caminhos de planos e tiles. Criação falível/propagaçãoIo/rollback corrigidos; seccomp EAGAIN real verifica fila anterior e recuperação serial. Vermelho→verde `/tmp/quiet-run-0b30d9cj.log`; revisão final sem bloqueadores. Fixture sintética pequena versionada.
+- Supervisores de3.8 e áudio continuamWAITING, candidatos intactos. HEVC aprovado `5bc03bc` em importação separada; nenhuma GPU nova.
+
+## Supervisão armada — áudio nativo, 08/11 10h05
+
+- Serviço `rpv-native-audio-wait.service` ativo/WAITING, PID2279950, invocação00bc29ef6bdf464093ad357dffc177cf, NI19. Estado em `target/native-audio-integration/timing/wait-state.json`; nenhuma GPU própria iniciada. Só admitirá após3.8 concluída/parada com sucesso e condições originais livres. Não confundir WAITING com prova feita.
+- Candidato fonte `d663c47`, SHA `c9c7b3d725535b1ee0a2ed48fbf91e3c7c49e1f1864ccb1cfa842704c2dc33e2`;25pins em manifesto próprio, catálogo13faixas/2fontes com SHA/fingerprint/perfil AAC real. Candidato3.8e848 e16pins antigos intactos. Buildrelease fresco e recusa direta75 sem GPU comprovados;69 testesCPU de scripts verdes (`/tmp/quiet-run-6483gjb3.log`), revisão independente final sem bloqueadores.
+- Tempo líquido previsto6h20, sem custo externo; interrupções ambientais requalificam, falha real encerra e preserva evidência. Gate original mantido. A.3/3.8 seguem abertas; fase7 é somente planoCPU pronto para filas. Nenhum push/instalação.
+
 ## Atualização áudio — PCM integral13/13, 08/11
 
 - A.3 PCM:12 codecs no Bokurano18 completo mais HE-AAC no Jin-Roh completo; comprimentos exatos e tolerâncias anteriores verdes. FLAC/PCM/ALAC/TrueHD bit-exatos. Resumo com hashes/receita/logs em `target/native-audio-integration/pcm-final-summary.json`; falha inicial TrueHD preservada, repetição exata após fix EOS/máscara e regressão sintética vermelho→verde.

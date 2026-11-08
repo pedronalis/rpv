@@ -19,6 +19,9 @@ fn main() {
         .unwrap()
         .clone();
     let mut dec = Decoder::new();
+    if let Ok(t) = std::env::var("RPV_THREADS") {
+        dec.set_threads(t.parse().unwrap_or(1));
+    }
     let mut got = Vec::new();
     let mut n = 0;
     while let Some(pkt) = demux.read_packet().unwrap() {

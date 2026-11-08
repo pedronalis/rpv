@@ -12,6 +12,90 @@ fn scale_mv(v: i32, scale: i32) -> i32 {
     ((i64::from(v) * i64::from(scale)) >> 14) as i32
 }
 
+/// Unscaled motion compensation: the fractional phase is the same for every
+/// sample of the block (step is 16), so the 8-tap kernel is hoisted out of the
+/// inner loops and interior pixels skip the per-tap edge clamps.
+#[allow(clippy::too_many_arguments)]
+fn predict_fixed(
+    rf: &Frame,
+    plane: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+    filter: u8,
+    out: &mut [u16],
+    scratch: &mut [i32],
+) {
+    let (sub_x, sub_y) = if plane == 0 {
+        (0u8, 0u8)
+    } else {
+        (rf.ss_x, rf.ss_y)
+    };
+    let mx = 1i32 << (1 - sub_x);
+    let my = 1i32 << (1 - sub_y);
+    let start_x = ((x as i32) << 4) + mv.x * mx;
+    let start_y = ((y as i32) << 4) + mv.y * my;
+    let sub = &SUBPEL[usize::from(filter.min(3))];
+    let rw = rf.pw(plane) as i32;
+    let rh = rf.ph(plane) as i32;
+    let last_x = rw - 1;
+    let last_y = rh - 1;
+    let stride = rf.pstride(plane);
+    let src = rf.plane(plane);
+    let max = rf.max;
+    let base_x = start_x >> 4;
+    let base_y = start_y >> 4;
+    let rows = h + 7;
+    let fx = &sub[(start_x & 15) as usize];
+    let lo = (3 - base_x).max(0).min(w as i32);
+    let hi = (last_x - base_x - 3).min(w as i32).max(lo);
+    for r in 0..rows {
+        let sy = (base_y + r as i32 - 3).clamp(0, last_y) as usize;
+        let row = &src[sy * stride..];
+        let dst = &mut scratch[r * w..r * w + w];
+        for c in 0..lo as usize {
+            let p = base_x + c as i32;
+            let mut sum = 0i32;
+            for (t, &fv) in fx.iter().enumerate() {
+                let sx = (p + t as i32 - 3).clamp(0, last_x) as usize;
+                sum += i32::from(fv) * i32::from(row[sx]);
+            }
+            dst[c] = round2(sum, 7).clamp(0, max);
+        }
+        for c in lo as usize..hi as usize {
+            let sx = (base_x + c as i32 - 3) as usize;
+            let s = &row[sx..sx + 8];
+            let mut sum = 0i32;
+            for (t, &fv) in fx.iter().enumerate() {
+                sum += i32::from(fv) * i32::from(s[t]);
+            }
+            dst[c] = round2(sum, 7).clamp(0, max);
+        }
+        for c in hi as usize..w {
+            let p = base_x + c as i32;
+            let mut sum = 0i32;
+            for (t, &fv) in fx.iter().enumerate() {
+                let sx = (p + t as i32 - 3).clamp(0, last_x) as usize;
+                sum += i32::from(fv) * i32::from(row[sx]);
+            }
+            dst[c] = round2(sum, 7).clamp(0, max);
+        }
+    }
+    let fy = &sub[(start_y & 15) as usize];
+    for r in 0..h {
+        let rows4 = &scratch[r * w..(r + 8) * w];
+        for c in 0..w {
+            let mut sum = 0i32;
+            for (t, &fv) in fy.iter().enumerate() {
+                sum += i32::from(fv) * rows4[t * w + c];
+            }
+            out[r * w + c] = round2(sum, 7).clamp(0, max) as u16;
+        }
+    }
+}
+
 /// Computes one reference prediction into `out` (`w * h` samples).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict(
@@ -35,6 +119,10 @@ pub(crate) fn predict(
     } else {
         (rf.ss_x, rf.ss_y)
     };
+    if !scaled {
+        predict_fixed(rf, plane, x, y, w, h, mv, filter, out, scratch);
+        return;
+    }
     let (start_x, start_y, step_x, step_y);
     if !scaled {
         let mx = 1i32 << (1 - sub_x);

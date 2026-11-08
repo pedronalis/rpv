@@ -1890,6 +1890,7 @@ name = "rpv-vp9sw"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libc",
  "rpv-bridge",
  "rpv-core",
  "rpv-vp9",

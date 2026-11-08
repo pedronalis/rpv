@@ -374,3 +374,18 @@ first TrueHD EOS-mask failure is retained and superseded by its exact rerun.
 These CPU checks do not close timing acceptance. `wait-native-audio-episodes.py`
 waits for all six phase-3.8 checks and its stopped successful service before
 considering display/GPU admission. The phase-3.8 candidate remains intact.
+
+## VP9 desempenho — tarefa53 aprovada até e7096be
+
+Delta importado somente em `rpv-vp9sw`, sem rota no player. Oráculos locais
+anteriores preservados: corpus de592identidades fixas, erros terminais e prefixo
+explicitamente limitado por `RPV_CONFORMANCE_MAX`; nenhuma redução silenciosa.
+A revisão independente do Claude mediu592/592 completos com4threads; os números
+32q/s1080p e9q/s4K10bits/8threads são dessa revisão, não nova medição desta sessão.
+
+A integração achou pânico por falta de threads, inclusive num único tile pelo
+novo filtro paralelo. Ambos os locais usam criação falível e propagam Io até o
+rollback. Teste Linux nega clone/clone3 com EAGAIN só na thread de teste: reproduziu
+pânico antes nos planos e tiles, depois retornou erro, reteve exatamente o quadro
+anterior e voltou a decodificar serial (`/tmp/quiet-run-0b30d9cj.log`). Fixture
+sintética pequena versionada, sem dados externos na suíte normal.

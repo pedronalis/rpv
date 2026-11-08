@@ -171,3 +171,91 @@ fn overflowing_superframe_keeps_only_the_prior_queue() {
     decoder.send(&packet).unwrap();
     assert!(decoder.receive().unwrap().is_some());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_creation_failure_is_recoverable_and_keeps_prior_frames() {
+    let mut single = BridgeDemuxer::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/single-tile.webm"),
+    )
+    .unwrap();
+    let single = single.read_packet().unwrap().unwrap();
+    let header =
+        rpv_vp9::header::parse(&single.data, None, &std::array::from_fn(|_| None)).unwrap();
+    assert_eq!(header.data.tile_cols_log2, 0);
+    assert!(
+        header.filter.loop_filter_level > 0,
+        "single tile must exercise loop filtering"
+    );
+    let multi = packets().remove(0);
+    let mut decoders: Vec<_> = [&single, &multi]
+        .into_iter()
+        .map(|packet| {
+            let mut decoder = Decoder::new();
+            decoder.send(packet).unwrap();
+            decoder.set_threads(4);
+            decoder
+        })
+        .collect();
+    // Restrict only this test thread. Other tests and the harness retain their
+    // normal policy. Both pthread clone variants must fail with EAGAIN.
+    let filter = [
+        libc::sock_filter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: 0x15,
+            jt: 2,
+            jf: 0,
+            k: libc::SYS_clone as u32,
+        },
+        libc::sock_filter {
+            code: 0x15,
+            jt: 1,
+            jf: 0,
+            k: libc::SYS_clone3 as u32,
+        },
+        libc::sock_filter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x7fff0000,
+        },
+        libc::sock_filter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x00050000 | libc::EAGAIN as u32,
+        },
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr() as *mut _,
+    };
+    // SAFETY: the filter is valid classic BPF, and its backing array stays
+    // live until prctl has copied it. No pointer is retained by userspace.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, 2, &program), 0);
+    }
+    for (decoder, packet) in decoders.iter_mut().zip([&single, &multi]) {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.send(packet)));
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "thread creation must return a recoverable error: {result:?}, tiles={}",
+            rpv_vp9::header::parse(&packet.data, None, &std::array::from_fn(|_| None))
+                .unwrap()
+                .data
+                .tile_cols_log2
+        );
+        assert!(decoder.receive().unwrap().is_some());
+        assert!(decoder.receive().unwrap().is_none());
+        decoder.set_threads(1);
+        decoder.send(packet).unwrap();
+        assert!(decoder.receive().unwrap().is_some());
+    }
+}

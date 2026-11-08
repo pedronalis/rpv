@@ -151,7 +151,8 @@ fn dct_core(t: &mut [i32], n: u32) {
 
 fn dct(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
-    let copy: Vec<i32> = t.to_vec();
+    let mut copy = [0i32; 32];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n0 {
         t[i] = copy[brev(n, i as u32)];
     }
@@ -161,7 +162,8 @@ fn dct(t: &mut [i32], n: u32) {
 fn adst_input_permute(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
     let n1 = 1usize << (n - 1);
-    let copy: Vec<i32> = t.to_vec();
+    let mut copy = [0i32; 32];
+    copy[..n0].copy_from_slice(&t[..n0]);
     for i in 0..n1 {
         t[2 * i] = copy[n0 - 1 - 2 * i];
         t[2 * i + 1] = copy[2 * i];
@@ -169,7 +171,9 @@ fn adst_input_permute(t: &mut [i32], n: u32) {
 }
 
 fn adst_output_permute(t: &mut [i32], n: u32) {
-    let copy: Vec<i32> = t.to_vec();
+    let n0 = 1usize << n;
+    let mut copy = [0i32; 32];
+    copy[..n0].copy_from_slice(&t[..n0]);
     if n == 4 {
         for a in 0..2 {
             for b in 0..2 {
@@ -393,10 +397,11 @@ pub(crate) fn inverse(coef: &mut [i32], n: u32, tx_type: u8, lossless: bool) {
 }
 
 /// Adds a transformed block to `dst`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_block(
     dst: &mut [u16],
     stride: usize,
-    coef: &mut [i32],
+    coef: &[i32],
     n: u32,
     tx_type: u8,
     lossless: bool,
@@ -411,18 +416,27 @@ pub(crate) fn add_block(
             tmp[y * n0 + x] = coef[x * n0 + y];
         }
     }
-    coef[..n0 * n0].copy_from_slice(&tmp[..n0 * n0]);
-    inverse(coef, n, tx_type, lossless);
-    for row in 0..n0 {
-        for col in 0..n0 {
-            if col >= stride {
-                continue;
+    inverse(&mut tmp[..n0 * n0], n, tx_type, lossless);
+    // Interior blocks cover `(n0 - 1) * stride + n0` samples; the padded
+    // frame storage guarantees that much. Only the bottom/right frame edge
+    // needs the per-sample clipping path.
+    if dst.len() >= (n0 - 1) * stride + n0 {
+        for row in 0..n0 {
+            let line = &mut dst[row * stride..row * stride + n0];
+            let src = &tmp[row * n0..row * n0 + n0];
+            for (d, &c) in line.iter_mut().zip(src) {
+                *d = (i32::from(*d) + c).clamp(0, max) as u16;
             }
-            let p = row * stride + col;
-            if p >= dst.len() {
-                continue;
+        }
+    } else {
+        for row in 0..n0 {
+            for col in 0..n0 {
+                let p = row * stride + col;
+                if p >= dst.len() {
+                    continue;
+                }
+                dst[p] = (i32::from(dst[p]) + tmp[row * n0 + col]).clamp(0, max) as u16;
             }
-            dst[p] = (i32::from(dst[p]) + coef[row * n0 + col]).clamp(0, max) as u16;
         }
     }
 }

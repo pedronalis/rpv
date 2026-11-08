@@ -286,8 +286,9 @@ impl Decoder {
                     let prev = prev.as_deref();
                     let col_start = tile_offset(tc0, mi_cols, log2);
                     let col_end = tile_offset(tc1, mi_cols, log2);
-                    handles.push(
-                        scope.spawn(move || -> Result<(usize, usize, Frame, Counts)> {
+                    handles.push(std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<(usize, usize, Frame, Counts)> {
                             let mut part = Frame::new(width, height, depth, ss_x, ss_y);
                             let mut part_counts = Counts::default();
                             {
@@ -318,8 +319,8 @@ impl Decoder {
                                 }
                             }
                             Ok((col_start, col_end, part, part_counts))
-                        }),
-                    );
+                        },
+                    )?);
                 }
                 let mut out = Vec::with_capacity(workers);
                 for handle in handles {
@@ -365,7 +366,7 @@ impl Decoder {
                 }
             }
         }
-        loopfilter::apply(&mut frame, &cfg);
+        loopfilter::apply(&mut frame, &cfg, self.threads)?;
 
         if refreshctx && !parallel {
             // Adaptation merges this frame's counts onto the *saved* frame
@@ -1060,7 +1061,7 @@ impl Decoder {
                 // report unsupported profiles so callers can tell them apart.
                 Event::Decode(pic) => {
                     if let Err(e) = self.decode_picture(&pic) {
-                        if matches!(e, Error::Unsupported(_)) {
+                        if matches!(e, Error::Unsupported(_) | Error::Io(_)) {
                             return Err(e);
                         }
                     }

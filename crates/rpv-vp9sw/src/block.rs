@@ -1377,14 +1377,14 @@ impl<'a> Tile<'a> {
                         not_right,
                     );
                     if !b.skip {
-                        let mut block = luma[n * area..(n + 1) * area].to_vec();
+                        let block = &luma[n * area..(n + 1) * area];
                         if luma_eob.get(n).copied().unwrap_or(0) != 0 {
                             let stride = self.frame.stride;
                             let off = (base_y + 4 * y) * stride + base_x + 4 * x;
                             transform::add_block(
                                 &mut self.frame.y[off..],
                                 stride,
-                                &mut block,
+                                block,
                                 b.tx as u32 + 2,
                                 if b.tx == 3 { 0 } else { scan::intra_type(mode) },
                                 self.cfg.lossless,
@@ -1429,7 +1429,7 @@ impl<'a> Tile<'a> {
                             x + step < end_x,
                         );
                         if !b.skip {
-                            let mut block = coefs[n * area..(n + 1) * area].to_vec();
+                            let block = &coefs[n * area..(n + 1) * area];
                             if !block.iter().all(|&c| c == 0) {
                                 let stride = self.frame.pstride(plane);
                                 let off = (((self.row * 8) >> ssy) + 4 * y) * stride
@@ -1438,7 +1438,7 @@ impl<'a> Tile<'a> {
                                 transform::add_block(
                                     &mut self.frame.plane_mut(plane)[off..],
                                     stride,
-                                    &mut block,
+                                    block,
                                     uvtx as u32 + 2,
                                     0,
                                     self.cfg.lossless,
@@ -1463,13 +1463,13 @@ impl<'a> Tile<'a> {
                     let mut x = 0;
                     while x < end_x {
                         if luma_eob.get(n).copied().unwrap_or(0) != 0 {
-                            let mut block = luma[n * area..(n + 1) * area].to_vec();
+                            let block = &luma[n * area..(n + 1) * area];
                             let stride = self.frame.stride;
                             let off = (base_y + 4 * y) * stride + base_x + 4 * x;
                             transform::add_block(
                                 &mut self.frame.y[off..],
                                 stride,
-                                &mut block,
+                                block,
                                 b.tx as u32 + 2,
                                 0,
                                 self.cfg.lossless,
@@ -1498,7 +1498,7 @@ impl<'a> Tile<'a> {
                         let mut x = 0;
                         while x < end_x {
                             if eobs.get(n).copied().unwrap_or(0) != 0 {
-                                let mut block = coefs[n * area..(n + 1) * area].to_vec();
+                                let block = &coefs[n * area..(n + 1) * area];
                                 let stride = self.frame.pstride(plane);
                                 let off = (((self.row * 8) >> ssy) + 4 * y) * stride
                                     + ((self.col * 8) >> ssx)
@@ -1506,7 +1506,7 @@ impl<'a> Tile<'a> {
                                 transform::add_block(
                                     &mut self.frame.plane_mut(plane)[off..],
                                     stride,
-                                    &mut block,
+                                    block,
                                     uvtx as u32 + 2,
                                     0,
                                     self.cfg.lossless,
