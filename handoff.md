@@ -1,3 +1,7 @@
+## Frente ativa — 09/11: H.264 software, prioridade Hi10p
+
+Pedido novo: plano `docs/plans/2026-11-09-fase4-h264-software.md`, começar em 4.H0 e seguir até a reserva de 5%. Inventário inicial: main só tem parser/DPB de hardware; clone GLM limpo em43cae4e contém tentativa High10 não aprovada. Manter essa origem em quarentena até prova aprovada; não promover nem ligar código parcial. Guardas e candidatos congelados anteriores intactos; CPU somente, nice19/-j4. Próximo: fixar baseline/corpus/episódio real, depois corrigir o núcleo e provar igualdade.
+
 ## Estado atual — 09/11 07h05: fase 6 e integração CPU concluídas
 
 - **main**, integração em `f39c3a7`, fechamento da fase 6 em `7627a79`; commits locais, sem push. Etapas 6.1/6.2/4.C1/4.C2 feitas no plano `docs/plans/2026-11-09-fase6-e-video-cpu-player.md`. Fase 4 inteira permanece aberta para os demais codecs e desempenho 1080p/4K.
