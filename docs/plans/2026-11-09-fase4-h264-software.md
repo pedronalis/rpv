@@ -21,7 +21,7 @@ Aceite: quadros bit-idênticos à FFmpeg, episódio Hi10p real integral idêntic
 
 ## Etapas
 
-- [ ] 4.H0 Inventariar parser/código parcial, fixar origem em quarentena e medir baseline sem crédito de aprovação; localizar o episódio Hi10p e classificar o corpus. Prova: hashes/origem, testes CPU atuais, relatório FATE completo de baseline com todos os arquivos e motivos, metadata do episódio. Não mudar parser/decoder antes deste plano.
+- [x] 4.H0 Inventariar parser/código parcial, fixar origem em quarentena e medir baseline sem crédito de aprovação; localizar o episódio Hi10p e classificar o corpus. Prova: hashes/origem, testes CPU atuais, relatório FATE completo de baseline com todos os arquivos e motivos, metadata do episódio. Não mudar parser/decoder antes deste plano.
 - [ ] 4.H1 🔍 Fechar núcleo 4:2:0 8/10 bits: CAVLC/CABAC, intra/inter, referências, transformadas, scaling e deblocking, corrigindo cada divergência com vermelho→verde. Prova: `quiet-run cargo test --release -j4 -p rpv-h264sw`, sweep FATE pinado com diferente=0, mínimo igual positivo por profundidade/entropia/tipo, testes do parser da fase 2 sem regressão, Clippy/fmt e revisão.
 - [ ] 4.H2 🔍 Episódio Hi10p integral e robustez do núcleo. Prova: comparador de hashes em fluxo até EOF (contagem independente, zero diferentes/recusas/fallback), 600 s de fuzz sem pânico, limites/flush/recuperação exercitados, fontes e oráculos congelados. Rodadas parciais permanecem parciais.
 - [ ] 4.H3 🔍 Tempo real 1080p10 com orçamento de threads. Prova: medidas release 1/2/4 quando suportado, FPS ≥ fonte, igualdade mantida no corpus e no episódio; RSS/carga/pressão e tempo total registrados. Paralelismo só após perfil; filas e leases/referências limitados e revisão de concorrência.
@@ -42,3 +42,10 @@ Aceite: quadros bit-idênticos à FFmpeg, episódio Hi10p real integral idêntic
 - Clone GLM está limpo, em `43cae4e`, descendente de `244ffdb`; há uma tentativa High10 adicional à nota anterior. Isso não é aprovação. Baseline e correções ficam isolados da main enquanto a prova é levantada.
 - Norma já disponível em `target/specs/h264.pdf` e `.txt` (fase 2); as cláusulas normativas, não o comportamento de erro de um decoder, decidem a implementação. FFmpeg é oráculo externo de pixels e ferramenta de diagnóstico.
 - Não disparar outra fila de agentes nem reaproveitar a cota esgotada do Ollama; a sessão principal faz o trabalho. Nenhum custo externo adicional de GPU/API.
+
+## Evidência 4.H0 — 09/11
+
+- Quarentena em `/home/pedro/dev/worktrees/rpv-h264-codex`, branch `codex/h264-software`, origem GLM `43cae4e`; não promovida à main. Parser trazido por patch de três vias preservando os campos e testes atuais. A compilação inicial falhou por mudança de API de `VideoFrame`/campo HDR; só a adaptação dessa API antecedeu a medida de pixels.
+- Baseline: 7 testes do parser + 37 do decoder verdes. Sweep dos 195 arquivos pinados: **79 iguais, 93 fora, 23 diferentes**. Lista completa por arquivo e motivo em `target/h264-software-20261109/baseline-compat-sweep-full.log`; origem, hashes dos vetores e norma em `baseline-origin.json`. Isso reprova 4.H1; os testes unitários não concedem aprovação à origem GLM.
+- Inventário de 837 arquivos do SSD encontrou episódio real Hi10p em 1440×1080 (4:3): `[Anitsu] Yamato - The Quest for Iscandar - TV 01 [BD 1080p] [EE86B254].mkv`, 24000/1001 fps, 1506,474 s, 2.076.013.510 bytes. SHA-256 `3f805d7fbeb8421d579818d78b6c1d51699cf3dfa78afdafe159db69cfc7e09c`; metadata em `target/h264-software-20261109/episode.json`. Ainda sem prova integral própria.
+- Próximo: corrigir as 23 divergências dentro do escopo com regressões; manter 4.H1 aberta até o sweep inteiro passar. Cota lida às 11:47 UTC: **85% usado**, reserva começa em 95%.

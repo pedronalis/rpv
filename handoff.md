@@ -1,6 +1,10 @@
+## Atualização H.264 — 09/11, baseline medido
+
+4.H0 concluída; 4.H1 em andamento, sem decoder novo na main. Quarentena `/home/pedro/dev/worktrees/rpv-h264-codex`, branch `codex/h264-software`. Baseline GLM adaptado à API atual: 195 vetores = 79 iguais / 93 fora / 23 diferentes; 44 testes unitários verdes. Episódio Hi10p 1080p Yamato 01 escolhido e hash fixado. Provas em `target/h264-software-20261109/`; plano `docs/plans/2026-11-09-fase4-h264-software.md`. Cota 85%, parar em 95%. Guardas gráficas/candidatos não alterados. Próximo: correções CABAC 8×8 e QP/limiares Hi10p com vermelho→verde.
+
 ## Frente ativa — 09/11: H.264 software, prioridade Hi10p
 
-Pedido novo: plano `docs/plans/2026-11-09-fase4-h264-software.md`, começar em 4.H0 e seguir até a reserva de 5%. Inventário inicial: main só tem parser/DPB de hardware; clone GLM limpo em43cae4e contém tentativa High10 não aprovada. Manter essa origem em quarentena até prova aprovada; não promover nem ligar código parcial. Guardas e candidatos congelados anteriores intactos; CPU somente, nice19/-j4. Próximo: fixar baseline/corpus/episódio real, depois corrigir o núcleo e provar igualdade.
+Pedido novo: plano `docs/plans/2026-11-09-fase4-h264-software.md`, começar em 4.H1 e seguir até a reserva de 5%. Inventário inicial: main só tem parser/DPB de hardware; clone GLM limpo em43cae4e contém tentativa High10 não aprovada. Manter essa origem em quarentena até prova aprovada; não promover nem ligar código parcial. Guardas e candidatos congelados anteriores intactos; CPU somente, nice19/-j4. Próximo: fixar baseline/corpus/episódio real, depois corrigir o núcleo e provar igualdade.
 
 ## Estado atual — 09/11 07h05: fase 6 e integração CPU concluídas
 
