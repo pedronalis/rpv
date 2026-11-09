@@ -226,7 +226,7 @@ pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Res
         row.taps.iter().map(|t| t.index).chain(row.central)
     }
     for start in 0..weights.rows.len() {
-        for end in start..=(start + 7).min(weights.rows.len() - 1) {
+        for end in start..=(start + 15).min(weights.rows.len() - 1) {
             let mut low = u32::MAX;
             let mut high = 0;
             for row in &weights.rows[start..=end] {
@@ -235,7 +235,7 @@ pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Res
                     high = high.max(index);
                 }
             }
-            if high >= weights.source_len || high - low >= 16 {
+            if high >= weights.source_len || high - low >= 32 {
                 return Err(Error::Invalid("production chroma tile bound"));
             }
             for row in &weights.rows[start..=end] {
@@ -317,10 +317,54 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn all_chroma_formats_filters_and_odd_crops_fit_sixteen_row_groups() {
+        for width in [64, 65] {
+            for height in [64, 65] {
+                for sx in 0..=1 {
+                    for sy in 0..=1 {
+                        for filter in [Filter::Bilinear, Filter::CatmullRom, Filter::Lanczos3] {
+                            for location in [
+                                rpv_image::ChromaLocation::Left,
+                                rpv_image::ChromaLocation::Center,
+                                rpv_image::ChromaLocation::TopLeft,
+                                rpv_image::ChromaLocation::Top,
+                                rpv_image::ChromaLocation::BottomLeft,
+                                rpv_image::ChromaLocation::Bottom,
+                            ] {
+                                let mut s = settings([width, height], [width - 3, height - 3]);
+                                s.source.packing = Packing::Planar;
+                                s.source.subsampling = [sx, sy];
+                                s.source.crop = [1, 1];
+                                s.source.visible = [width - 3, height - 3];
+                                s.filter = filter;
+                                s.color.chroma_location = Some(location);
+                                Plan::new(s, 0).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn every_sixteen_row_window_must_fit_the_shared_chroma_tile() {
+        let mut w = rpv_image::filter::weights(Filter::Bilinear, 64, 64, 0.0).unwrap();
+        w.rows.truncate(16);
+        for (i, row) in w.rows.iter_mut().enumerate() {
+            let index = (i * 15 / 7) as u32;
+            row.taps = vec![rpv_image::filter::Tap { index, weight: 1.0 }];
+            row.central = [index, index];
+        }
+        assert!(
+            validate_chroma_tiles(&w).is_err(),
+            "eight rows fit but sixteen overflow shared storage"
+        );
+    }
+    #[test]
     fn chroma_preload_cannot_address_outside_the_workgroup_tile() {
         let mut weights = rpv_image::filter::weights(Filter::Bilinear, 32, 64, 0.0).unwrap();
         validate_chroma_tiles(&weights).unwrap();
-        weights.rows[3].taps[0].index = 24;
+        weights.rows[3].taps[0].index = 32;
         assert!(validate_chroma_tiles(&weights).is_err());
     }
     #[test]

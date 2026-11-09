@@ -930,7 +930,7 @@ impl Pipeline {
                 0,
                 &bytemap(&push),
             );
-            let group_height = if mode == 6 { 16 } else { 8 };
+            let group_height = if matches!(mode, 0 | 6) { 16 } else { 8 };
             d.cmd_dispatch(
                 cb,
                 extent[0].div_ceil(8),
@@ -1304,7 +1304,7 @@ mod tests {
         assert_eq!(host_buffer_types(&memory, 1), Vec::<u32>::new());
     }
     #[test]
-    fn histogram_128_threads_cover_odd_edges_without_changing_chroma_tiles() {
+    fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
         for mode in 0..8 {
@@ -1314,8 +1314,15 @@ mod tests {
         }
         GROUPS.with(|v| {
             for (mode, groups) in v.borrow().iter().enumerate() {
-                assert_eq!(*groups, if mode == 6 { [17, 5, 1] } else { [17, 9, 1] });
-                let height = if mode == 6 { 16 } else { 8 };
+                assert_eq!(
+                    *groups,
+                    if matches!(mode, 0 | 6) {
+                        [17, 5, 1]
+                    } else {
+                        [17, 9, 1]
+                    }
+                );
+                let height = if matches!(mode, 0 | 6) { 16 } else { 8 };
                 let mut hits = vec![0u8; 132 * 67];
                 for y in 0..groups[1] * height {
                     for x in 0..groups[0] * 8 {

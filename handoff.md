@@ -1,3 +1,9 @@
+## Atualização 09/11 03h02 — conversão128 aprovada
+
+- Mainbdee10a + delta pronto para commit: crates/rpv-image-vk/{shader_source.rs,src/graph.rs,src/production.rs}, plano7/handoff. Conversão especializada8x16, tileUV256pares/32linhas, validaçãotodasjanelas16; hist128mantido/demais8x8.40lib+demais/Clippyworkspace/Windows/fmt/46SPVsverdes;revisão finalleitura sem bloqueadores. Full16modos4.643.851/0comFMA e mesmos16/0semextensão. Extrasfixed1.987.440/RGB70.608/transfers1.019.200,0diferenças.
+- Warm4K3,399264/3,419232medms versuscontrole3,598240/3,609600;conversão1,653472/1,660384vs1,854048/1,859968. Episódio1,325920/1,323200ms. Todas2.646.016/0,0VUID/Xid. ProduçãomanifestSHAb9a81a04…,warmc6dc0e2f…,índiceconversion-128-regressions-20261109/proof-index.json SHA468f5863…. Meta2ms aindaaberta.
+- Próximo: commit e promovercaptura v5apenasapóshashes/guardvalidar, preservandov4 e3.8/A.3. NenhumaGPUrodando; telasapagadas. Startupfixd6bf861isolado(nãomergearpins). Sempush. Continuartrabalhosautorizadossempararporcheckpoint.
+
 ## Atualização 09/11: histograma de 128 threads aprovado
 
 - Main9b424cc + hist128 pronto para commit local.38lib+demais image-vk,Clippyworkspace/Windows/fmt/46SPVs verdes;revisão final somente leitura sem bloqueadores. Produção FMA e extensão desabilitada:16modos4.643.851/0 cada. Warm2rodadas2.646.016/0 cada:4K3,598240/3,626784ms versuscontrole3,684608/3,697888;tom0,498720/0,502912versus0,577344/0,580064(~13%). Episódio semganhoconsistente. Índicehistogram-128-regressions-20261109/proof-index.json SHAd7e361c0…. Meta2ms aberta.

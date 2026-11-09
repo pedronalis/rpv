@@ -131,9 +131,17 @@ pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
         .replace("params[130u]", &format!("{transfer}u"));
-    // Histogram uses 128 threads: fewer global atomic reductions. Conversion
-    // keeps its 8x8 chroma tiles; all histogram lanes reach both barriers.
-    if mode == 6 {
+    // Histogram reduces fewer global atomics; conversion shares reconstructed
+    // chroma over sixteen luma rows. Both keep all lanes at both barriers.
+    if mode == 0 {
+        source
+            .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+            .replace("(gid.y/8u)*8u", "(gid.y/16u)*16u")
+            .replace("first+7u", "first+15u")
+            .replace("tile_u:array<vec2<f32>,128>", "tile_u:array<vec2<f32>,256>")
+            .replace("tile_v:array<vec2<f32>,128>", "tile_v:array<vec2<f32>,256>")
+            .replace("i+=64u", "i+=128u")
+    } else if mode == 6 {
         source
             .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
             .replace("bin+=64u", "bin+=128u")
@@ -440,7 +448,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_specialized_histogram_uses_128_threads() {
+    fn conversion_and_histogram_use_128_threads() {
         let source = production(
             include_str!("src/kernels.wgsl"),
             include_str!("src/production.wgsl"),
@@ -448,12 +456,35 @@ mod tests {
         for mode in 0..8 {
             let frozen = specialized(&source, mode, 1).replace("FORMAT", "rgba32float");
             let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            if mode == 0 {
+                for name in ["tile_u", "tile_v"] {
+                    let v = module
+                        .global_variables
+                        .iter()
+                        .find(|(_, v)| v.name.as_deref() == Some(name))
+                        .unwrap()
+                        .1;
+                    match module.types[v.ty].inner {
+                        naga::TypeInner::Array {
+                            size: naga::ArraySize::Constant(n),
+                            ..
+                        } => assert_eq!(n.get(), 256),
+                        _ => panic!("unbounded conversion tile"),
+                    }
+                }
+            }
             assert_eq!(
                 module.entry_points[0].workgroup_size,
-                if mode == 6 { [8, 16, 1] } else { [8, 8, 1] }
+                if matches!(mode, 0 | 6) {
+                    [8, 16, 1]
+                } else {
+                    [8, 8, 1]
+                }
             );
         }
         for bytes in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
         ] {
