@@ -503,3 +503,52 @@ Nenhuma integral 3.8 iniciada. Runner em preparação usa candidato próprio e g
 - [x] 3.8.V1 Reproduzir Dialogue54 (29,84–37,85s, Trebuchet MS/blur1.5/kf) em2560×1440 contra libass. Reprodução no instalado44d119d byte-idêntico emXvfb/lavapipe e também nas máscarasCPU. Os fragmentos claros eram fundo revelado por vazados alargados no contorno interno, não múltiplas fronteiras de cor. Orientação era invertida por contorno; agora fontes usam orientação compartilhada do outline. Desenhos ASS mantêm comportamento anterior; custo linear, sem teste de contenção quadrático. Revisão independente sem bloqueadores nesse recorte.
 - [x] 3.8.V2 Guarda exata da fixture literal53/54 e variantek:253instantes/zero diferenças contraSHA256 dos pixelsRGBA corrigidos (fonte também pinada). Código antigo reproduz falha dehash em21,3s; oráculo independente também o rejeita (8.144/77.649pixels de tinta fora12/255). Novo:167originais+86k, pior acordo na tinta comlibass98,1588%/98,5603% dentro12/255. Comparação na tinta, sem diluir pelo quadro inteiro. O raster não é bit-idêntico aolibass; o gateexato é a regressão doRPV. Conferidas dez comparações ampliadas, incluindo29,9/31,5/32,5/35,5/37,8s eko/k da53. Dados em`target/phase3-8/karaoke-boundary/`; comando em`docs/testing-external-corpora.md`. Suíte comum:80testes verdes, incluindo regressões geométricas; externo253verde. O primeiro teste deoverhang continua controle negativo, não é usado comoRED deste defeito.
 - [ ] 3.8.V3 Promover candidato/helper com`ass_pixel_test_binary` pinado; a entrada funcional executa a guardaCPU antes de adquirir aGPU e recusa sucesso sem253quadros. Confirmar captura no player deprodução e recheckGuin120s original antes de rearmar a partir doGuin; preservar os doisBokurano dobf8 com linhagem honesta. Instalado44d119d permanece intacto até a validação. Sempush.
+
+### Retomada após as duas correções — contrato de recibos
+
+O rearme usa um ledger imutável, declarado no manifesto novo e pinado porSHA,
+para exatamente os doisBokurano bf8 já aceitos (baseline/full). Cada recibo mantém
+oSHA real. Não existe exceção geral para versões antigas: Guin, OnePace, rechecks
+e as seis amostras de recursos semvalidação exigem oSHA novo. Waiter, sequência,
+resumo e admissão do áudio usam a mesma política. Recibo alterado, terceiro
+histórico, modo/pasta/SHA trocados ou checkerFAILED fecham o gate. Os artefatos
+anteriores não são reescritos. Revisão independente aprovou esse desenho.
+
+O fix intencional de contornos muda a referência estática ASS: preservar o delta
+antigo→novo e aprovar/pinar um golden corrigido da mesma fixture antes do rearme.
+PGS segue antigo→novo exato. A guarda253 da abertura é adicional; não substitui
+a referência estática nem os rechecksGuin120s com/semASS. G4/V3 continuam abertas
+até promoção e rearme verificados. Nada é aberto na tela real; comparações só em
+arquivo, por ordem doPedro em09/11.
+
+
+### Guin14 — diagnóstico preservado em 09/11, 17h24
+
+Produção `a90ea9b`/SHA `fa9f2683…`: controle semlegenda164826 passou
+20.363apresentações/zero perdas, cadências e ausentes/3,319ms. ComASS+FLAC165348
+reprovou:20.354/7perdas/1cadência/0ausentes/43,163ms, piorintervalo49,290ms;
+seq16446/PTS99,182s teve62,1ms na apresentação. Esse é o início da primeira
+legenda do arquivo, mas coincidência ainda não prova causa. Não invalidar nem
+relaxar o checker. Oráculos HEVC48+144hashes/PTS iguais, leases preservados,
+zeroVUID/Xid. Evidências em `guin14-investigation-20261109/production-recheck/`.
+
+Diagnóstico instrumentado170657 passou:20.375apresentações/zeros/3,179ms,
+piorintervalo7,656ms. No primeiroASS, piorframe8,758ms; maiorCPU1,963ms.
+Não é aceite do binário deprodução. Mais umASS e controlessemlegenda/semaudio
+estão armados em `current-profile/`; a guarda aguarda telasligadas e isoladolivre.
+215pins intactos, journal desde16h45 semXid. Nada aberto na tela real.
+
+Retomada em `resume-lineage/staging/`, ainda não aplicada:15testesCPU verdes.
+Três consumidores antigos reprovaram o contrato dos doisBok históricos. A revisão
+achou três lacunas adicionais, todas comRED→GREEN: taxa160–170Hz nos doisrechecks,
+atribuiçãoSHA/historical no resumo consumido pelo áudio, e atualização do estado
+curto para a guardaoffscreen. O estado novo será derivado do reciboGuin novo com
+backup exato do antigo; testes cobrem admissão/finalização, idempotência e recusa
+de substituir umshortRUNNING. Promoção/rearme seguem bloqueados pelo recheck de
+produção comASS; os dois passesBok continuam atribuídos ao bf8 original.
+
+A revisão final da preparação fechou também ownership do publisher: JSONSTOPPED
+não basta; unit curta inativa/MainPID0 e InvocationID estável são obrigatórios
+antes de qualquer escrita. DoisREDs (serviço vivo e reinício) agoraGREEN, com
+arquivo e diretório intactos na recusa. Revisão final somenteleitura sembloqueadores.
+Isso ainda não é implantação nem aceite doGuin.
