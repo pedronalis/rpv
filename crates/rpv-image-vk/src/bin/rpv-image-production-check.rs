@@ -891,7 +891,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             if s.source.depth == 8 {
                 bytes.fill(black as u8);
             } else {
-                for word in bytes.chunks_exact_mut(2) {
+                for word in bytes.as_chunks_mut::<2>().0 {
                     word.copy_from_slice(&black.to_le_bytes());
                 }
             }
