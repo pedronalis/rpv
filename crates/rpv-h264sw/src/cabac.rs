@@ -1,0 +1,1052 @@
+//! CABAC arithmetic decoding for H.264 slices: the decoding engine of
+//! clause 9.3.3.2, context initialisation of clause 9.3.4.1 and the
+//! macroblock layer syntax elements of clause 9.3.3.1, for progressive
+//! 8 or 10 bit 4:2:0 streams, including 8x8 transforms.
+//!
+//! The engine follows the clause 9.3.3.2 formulation with a 9 bit
+//! `codIRange`/`codIOffset` pair and bit-at-a-time renormalisation;
+//! context states are stored packed as `pStateIdx << 1 | valMPS`.
+
+use crate::cabac_tables as tables;
+use crate::cavlc::{Levels, Levels64};
+use crate::entropy::{BlockNb, Entropy, IntraModes, ResKind, Step};
+use crate::intra::luma_block_idx;
+use crate::picture::Picture;
+use rpv_core::{Error, Result};
+
+fn invalid(s: &str) -> Error {
+    Error::Invalid(format!("H.264 CABAC: {s}"))
+}
+
+/// The arithmetic decoding engine (clause 9.3.3.2) over one slice RBSP.
+pub struct Engine<'a> {
+    rbsp: &'a [u8],
+    /// Next unread bit, relative to `rbsp`.
+    bit: usize,
+    range: u32,
+    offset: u32,
+    exhausted: bool,
+}
+
+impl<'a> Engine<'a> {
+    /// Initialises the engine at byte `byte` of the RBSP (clause
+    /// 9.3.3.2.1): `codIRange` 510 and a 9 bit `codIOffset`.
+    pub fn new(rbsp: &'a [u8], byte: usize) -> Self {
+        let mut engine = Self {
+            rbsp,
+            bit: byte * 8,
+            range: 510,
+            offset: 0,
+            exhausted: false,
+        };
+        engine.offset = engine.read(9);
+        engine
+    }
+
+    /// Reads `n` bits, zero beyond the end of the RBSP.
+    fn read(&mut self, n: u32) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = match self.rbsp.get(self.bit / 8) {
+                Some(byte) => *byte,
+                None => {
+                    self.exhausted = true;
+                    0
+                }
+            };
+            let bit = 7 - (self.bit % 8);
+            value = value << 1 | u32::from((byte >> bit) & 1);
+            self.bit += 1;
+        }
+        value
+    }
+
+    /// Renormalisation: doubles `codIRange` until it reaches 256,
+    /// shifting one input bit into `codIOffset` each time.
+    fn renormalise(&mut self) {
+        while self.range < 256 {
+            self.range <<= 1;
+            self.offset = (self.offset << 1) | self.read(1);
+        }
+    }
+
+    /// Decodes one regular bin with the context state at `ctx`
+    /// (clause 9.3.3.2.3 DecodeDecision). Returns the bin value.
+    fn decision(&mut self, ctx: &mut u8) -> bool {
+        let state = (*ctx >> 1) as usize;
+        let mps = *ctx & 1 == 1;
+        let r_lps = u32::from(tables::RANGE_LPS[state][(self.range >> 6) as usize & 3]);
+        self.range -= r_lps;
+        let (bin, state) = if self.offset >= self.range {
+            // LPS: the offset moves into the LPS interval, which becomes
+            // the new range. State 0 also flips valMPS (Table 9-45).
+            self.offset -= self.range;
+            self.range = r_lps;
+            let next = tables::TRANS_LPS[state];
+            if state == 0 {
+                *ctx = ((next as usize) << 1 | usize::from(!mps)) as u8;
+                self.renormalise();
+                return !mps;
+            }
+            (!mps, next as usize)
+        } else {
+            // MPS: the state successor is s + 1, with state 62 staying
+            // at 62 and state 63 at 63 (Table 9-46).
+            (mps, if state >= 62 { state } else { state + 1 })
+        };
+        *ctx = ((state << 1) | usize::from(mps)) as u8;
+        self.renormalise();
+        bin
+    }
+
+    /// Decodes one bypass bin (clause 9.3.3.2.3 DecodeBypass).
+    fn bypass(&mut self) -> bool {
+        self.offset = (self.offset << 1) | self.read(1);
+        if self.offset >= self.range {
+            self.offset -= self.range;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Decodes a terminate bin (clause 9.3.3.2.4): `true` is the value 1
+    /// of `end_of_slice_flag` and of the I_PCM `mb_type` bin.
+    fn terminate(&mut self) -> bool {
+        self.range -= 2;
+        if self.offset >= self.range {
+            true
+        } else {
+            self.renormalise();
+            false
+        }
+    }
+
+    /// Reads `out` raw bytes starting at the next byte boundary and
+    /// re-initialises the engine after them (clause 9.3.3.2.1 after an
+    /// I_PCM macroblock); the alignment bits in between are skipped.
+    fn pcm(&mut self, out: &mut [u8]) -> Result<()> {
+        // The engine's consumed bit count rounds up to the next byte
+        // boundary: `div_ceil(8)` of the bit position IS that byte
+        // index (the pcm_alignment_zero_bits of clause 7.3.5.3).
+        let byte = self.bit.div_ceil(8);
+        if byte + out.len() > self.rbsp.len() {
+            return Err(invalid("I_PCM samples past the slice end"));
+        }
+        out.copy_from_slice(&self.rbsp[byte..byte + out.len()]);
+        *self = Engine::new(self.rbsp, byte + out.len());
+        Ok(())
+    }
+}
+
+/// The residual block categories with their context offsets of Tables
+/// 9-30/9-40/9-41: `coded_block_flag` at 85+, `significant_coeff_flag`
+/// at 105+, `last_significant_coeff_flag` at 166+ and
+/// `coeff_abs_level_minus1` at 227+, all plus a per-category stride.
+#[derive(Clone, Copy)]
+pub enum BlockCat {
+    /// Luma DC of Intra_16x16: 16 coefficients.
+    LumaDc,
+    /// Luma AC of Intra_16x16: 15 coefficients.
+    LumaAc,
+    /// Luma of Intra_4x4 and inter macroblocks: 16 coefficients.
+    Luma4x4,
+    /// Chroma DC of 4:2:0: 4 coefficients.
+    ChromaDc,
+    /// Chroma AC: 15 coefficients.
+    ChromaAc,
+    /// Luma 8x8 transform block: 64 coefficients with their own
+    /// significance maps (Tables 9-40/9-41 as the oracle stores them).
+    Luma8x8,
+}
+
+impl BlockCat {
+    const SIG: [usize; 6] = [105, 120, 134, 149, 152, 402];
+    const LAST: [usize; 6] = [166, 181, 195, 210, 213, 417];
+    const ABS: [usize; 6] = [227, 237, 247, 257, 266, 426];
+    const CBF: [usize; 6] = [85, 89, 93, 97, 101, 1012];
+
+    fn index(self) -> usize {
+        match self {
+            Self::LumaDc => 0,
+            Self::LumaAc => 1,
+            Self::Luma4x4 => 2,
+            Self::ChromaDc => 3,
+            Self::ChromaAc => 4,
+            Self::Luma8x8 => 5,
+        }
+    }
+
+    fn max_coeff(self) -> usize {
+        match self {
+            Self::ChromaDc => 4,
+            Self::LumaAc | Self::ChromaAc => 15,
+            Self::Luma8x8 => 64,
+            _ => 16,
+        }
+    }
+}
+
+/// ctxIdxInc of `significant_coeff_flag` per scan position of an 8x8
+/// luma block, progressive (the field variant stays out of scope).
+const SIG8: [usize; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+
+/// ctxIdxInc of `last_significant_coeff_flag` per scan position.
+const LAST8: [usize; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
+
+/// ctxIdxInc of the `coeff_abs_level_minus1` bins per decoding node
+/// (Table 9-43): the first bin of a level of 1 uses `+1..=4`, the bins
+/// of a level above 1 use `+5..=9`.
+const ABS_LEVEL1: [usize; 8] = [1, 2, 3, 4, 0, 0, 0, 0];
+const ABS_LEVELGT1: [usize; 8] = [5, 5, 5, 5, 6, 7, 8, 9];
+/// Node transitions after a level of 1 and of more than 1 (Table 9-43).
+const ABS_NEXT1: [usize; 8] = [1, 2, 3, 3, 4, 5, 6, 7];
+const ABS_NEXTGT1: [usize; 8] = [4, 4, 4, 4, 5, 6, 7, 7];
+
+/// Initialises the 1024 context states of one slice (clause 9.3.4.1):
+/// the (m, n) pairs of Table 9-42 indexed by ctxIdx, with `INIT[0]` for
+/// I slices and `INIT[1 + cabac_init_idc]` for P and B slices.
+fn init_states(kind: u32, init_idc: u8, qp: i32) -> Box<[u8; 1024]> {
+    let qp = qp.clamp(0, 51); // Clause 9.3.4.1 uses clipped SliceQPY.
+    let table = if kind % 5 == 2 {
+        &tables::INIT[0]
+    } else {
+        &tables::INIT[1 + init_idc as usize]
+    };
+    let mut states = Box::new([0u8; 1024]);
+    for (ctx, &[m, n]) in states.iter_mut().zip(table.iter()) {
+        let pre = ((m as i32 * qp) >> 4) + n as i32;
+        let pre = pre.clamp(1, 126);
+        if pre <= 63 {
+            *ctx = ((63 - pre) << 1) as u8; // state = 63 - pre, MPS = 0
+        } else {
+            *ctx = (((pre - 64) << 1) | 1) as u8; // state = pre - 64, MPS = 1
+        }
+    }
+    states
+}
+
+/// The CABAC frontend of one slice: the engine plus the slice's context
+/// states and the state the syntax elements carry across macroblocks
+/// (the last `mb_qp_delta` for its context).
+pub struct Cabac<'a> {
+    engine: Engine<'a>,
+    states: Box<[u8; 1024]>,
+    kind: u32,
+    /// The slice's index in the picture, for the same-slice rule of
+    /// every context derivation: the current macroblock's own state is
+    /// only written after its context bins.
+    slice_idx: u32,
+    last_qp_diff: i32,
+}
+
+impl<'a> Cabac<'a> {
+    /// Builds the frontend for one slice over its RBSP (`header_bits`
+    /// is the bit length of the slice header; the engine starts at the
+    /// next byte boundary).
+    pub fn new(
+        rbsp: &'a [u8],
+        header_bits: usize,
+        kind: u32,
+        init_idc: u8,
+        qp: i32,
+        slice_idx: u32,
+    ) -> Self {
+        Self {
+            engine: Engine::new(rbsp, header_bits.div_ceil(8)),
+            states: init_states(kind, init_idc, qp),
+            kind,
+            slice_idx,
+            last_qp_diff: 0,
+        }
+    }
+
+    /// One regular bin at `ctxIdx`.
+    fn bin(&mut self, ctx: usize) -> bool {
+        self.engine.decision(&mut self.states[ctx])
+    }
+
+    /// The macroblocks to the left and above, available for a context
+    /// derivation when inside the picture and in this slice.
+    fn neighbours(&self, pic: &Picture, mb: usize) -> (Option<usize>, Option<usize>) {
+        let same = |pic: &Picture, n: usize| pic.mb[n].slice == self.slice_idx;
+        let left = (!mb.is_multiple_of(pic.width_mbs) && same(pic, mb - 1)).then(|| mb - 1);
+        let top =
+            (mb >= pic.width_mbs && same(pic, mb - pic.width_mbs)).then(|| mb - pic.width_mbs);
+        (left, top)
+    }
+
+    /// `mb_type` of an intra macroblock of an I, P or B slice
+    /// (Tables 9-34/9-25/9-26): 0 is Intra_4x4 and 25 is I_PCM; the
+    /// context base is 3 for I slices and 17/32 inside P and B slices.
+    fn intra_mb_type(&mut self, base: usize, i_slice: bool, pic: &Picture, mb: usize) -> u32 {
+        let mut base = base;
+        if i_slice {
+            // ctxIdxInc from the left and top macroblocks being
+            // Intra_16x16 (or I_PCM); the remaining bins shift by 2.
+            let (left, top) = self.neighbours(pic, mb);
+            let intra16 =
+                |n: Option<usize>| n.is_some_and(|n| pic.mb[n].intra && !pic.mb[n].intra4x4);
+            let ctx = usize::from(intra16(left)) + usize::from(intra16(top));
+            if !self.engine.decision(&mut self.states[base + ctx]) {
+                return 0; // Intra_4x4
+            }
+            base += 2;
+        } else if !self.engine.decision(&mut self.states[base]) {
+            return 0; // Intra_4x4
+        }
+        // The second bin is a terminate bin: 1 selects I_PCM.
+        if self.engine.terminate() {
+            return 25;
+        }
+        let mut mb_type = 1; // Intra_16x16
+        if self.engine.decision(&mut self.states[base + 1]) {
+            mb_type += 12; // CodedBlockPatternLuma
+        }
+        if self.engine.decision(&mut self.states[base + 2]) {
+            // CodedBlockPatternChroma: 1 (DC) or 2 (DC and AC).
+            mb_type += 4 + 4 * u32::from(
+                self.engine
+                    .decision(&mut self.states[base + 2 + i_slice as usize]),
+            );
+        }
+        mb_type += 2 * u32::from(
+            self.engine
+                .decision(&mut self.states[base + 3 + i_slice as usize]),
+        );
+        mb_type += u32::from(
+            self.engine
+                .decision(&mut self.states[base + 3 + 2 * i_slice as usize]),
+        );
+        mb_type
+    }
+
+    /// The ctxIdxInc of `ref_idx_lX`: whether the 4x4 block at (x, y)
+    /// references a picture other than index zero, direct blocks
+    /// excluded (clause 9.3.3.1.2).
+    fn ref_nb(&self, pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> usize {
+        let width_mbs = pic.width_mbs as i32;
+        let (tx, ty) = (
+            (mb as i32 % width_mbs) + (x >> 4),
+            (mb as i32 / width_mbs) + (y >> 4),
+        );
+        if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+            return 0;
+        }
+        let target = (ty * width_mbs + tx) as usize;
+        if pic.mb[target].slice != self.slice_idx {
+            return 0;
+        }
+        let m = &pic.motion[target * 16 + luma_block_idx((x & 15) as usize, (y & 15) as usize)];
+        usize::from(m.written && m.pred[list] && !m.direct && m.refidx[list] > 0)
+    }
+
+    /// The ctxIdxInc of `mvd_lX` for one component: the summed decoded
+    /// magnitudes of the 4x4 blocks to the left and above (clause
+    /// 9.3.3.1.2), zero for unavailable neighbours.
+    fn mvd_neighbour(
+        &self,
+        pic: &Picture,
+        mb: usize,
+        x: i32,
+        y: i32,
+        list: usize,
+        comp: usize,
+    ) -> usize {
+        let width_mbs = pic.width_mbs as i32;
+        let (tx, ty) = (
+            (mb as i32 % width_mbs) + (x >> 4),
+            (mb as i32 / width_mbs) + (y >> 4),
+        );
+        if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+            return 0;
+        }
+        let target = (ty * width_mbs + tx) as usize;
+        if pic.mb[target].slice != self.slice_idx {
+            return 0;
+        }
+        let block = target * 16 + luma_block_idx((x & 15) as usize, (y & 15) as usize);
+        pic.mvd[block][list][comp] as usize
+    }
+}
+
+impl Entropy for Cabac<'_> {
+    fn next_mb(&mut self, pic: &Picture, mb: usize, bound: usize) -> Result<Step> {
+        if self.engine.exhausted {
+            return Err(invalid("truncated arithmetic payload"));
+        }
+        if mb >= bound {
+            return Err(invalid(
+                "missing end_of_slice_flag before picture/slice edge",
+            ));
+        }
+        if self.kind % 5 == 2 {
+            return Ok(Step::Coded);
+        }
+        // mb_skip_flag: ctxIdx 11..13 for P slices and 24..26 for B
+        // slices, ctxIdxInc the SUM of the left and top macroblocks being
+        // available and not skipped (Table 9-12; both add 1, no 2* weight).
+        let (left, top) = self.neighbours(pic, mb);
+        let not_skip = |n: Option<usize>| n.is_some_and(|n| !pic.mb[n].skip);
+        let mut ctx = usize::from(not_skip(left)) + usize::from(not_skip(top));
+        if self.kind % 5 == 1 {
+            ctx += 13;
+        }
+        if self.bin(11 + ctx) {
+            Ok(Step::Skip)
+        } else {
+            Ok(Step::Coded)
+        }
+    }
+
+    fn end_mb(&mut self) -> Result<bool> {
+        // end_of_slice_flag: a terminate bin, value 1 ends the slice.
+        let ended = self.engine.terminate();
+        if self.engine.exhausted {
+            return Err(invalid("truncated arithmetic payload"));
+        }
+        Ok(!ended)
+    }
+
+    fn pcm(&mut self, out: &mut [u8]) -> Result<()> {
+        self.engine.pcm(out)
+    }
+
+    fn mb_type(&mut self, pic: &Picture, mb: usize) -> Result<u32> {
+        Ok(match self.kind % 5 {
+            2 => self.intra_mb_type(3, true, pic, mb),
+            0 => {
+                // P slices: inter types first (Table 9-25), then the
+                // intra range at the CAVLC offset 5.
+                if !self.bin(14) {
+                    if !self.bin(15) {
+                        3 * u32::from(self.bin(16)) // P_L0_16x16, P_8x8
+                    } else {
+                        2 - u32::from(self.bin(17)) // P_L0_8x16, P_L0_16x8
+                    }
+                } else {
+                    5 + self.intra_mb_type(17, false, pic, mb)
+                }
+            }
+            _ => {
+                // B slices (Table 9-26): ctxIdxInc from the left and
+                // top macroblocks not predicting B_Direct_16x16.
+                let (left, top) = self.neighbours(pic, mb);
+                let not_direct = |n: Option<usize>| n.is_some_and(|n| !pic.mb[n].direct16);
+                let ctx = usize::from(not_direct(left)) + usize::from(not_direct(top));
+                if !self.bin(27 + ctx) {
+                    0 // B_Direct_16x16
+                } else if !self.bin(30) {
+                    1 + u32::from(self.bin(32)) // B_L0/B_L1_16x16
+                } else {
+                    let mut bits = u32::from(self.bin(31)) << 3;
+                    bits |= u32::from(self.bin(32)) << 2;
+                    bits |= u32::from(self.bin(32)) << 1;
+                    bits |= u32::from(self.bin(32));
+                    if bits < 8 {
+                        bits + 3 // B_Bi_16x16 .. B_L1_L0_16x8
+                    } else if bits == 13 {
+                        23 + self.intra_mb_type(32, false, pic, mb)
+                    } else if bits == 14 {
+                        11 // B_L1_L0_8x16
+                    } else if bits == 15 {
+                        22 // B_8x8
+                    } else {
+                        bits = bits * 2 + u32::from(self.bin(32));
+                        bits - 4 // B_Bi_16x8 .. B_Bi_Bi_8x16
+                    }
+                }
+            }
+        })
+    }
+
+    fn sub_mb_type(&mut self) -> Result<u32> {
+        Ok(if self.kind % 5 == 1 {
+            // Table 9-36: the B values 0..=12 of Table 7-17.
+            if !self.bin(36) {
+                0 // B_Direct_8x8
+            } else if !self.bin(37) {
+                1 + u32::from(self.bin(39)) // B_L0_8x8, B_L1_8x8
+            } else {
+                let mut sub = 3;
+                if self.bin(38) {
+                    if self.bin(39) {
+                        return Ok(11 + u32::from(self.bin(39)));
+                    }
+                    sub += 4;
+                }
+                sub + 2 * u32::from(self.bin(39)) + u32::from(self.bin(39))
+            }
+        } else {
+            // Table 9-37: the P values 0..=3 of Table 7-15.
+            if self.bin(21) {
+                0 // 8x8
+            } else if !self.bin(22) {
+                1 // 8x4
+            } else if self.bin(23) {
+                2 // 4x8
+            } else {
+                3 // 4x4
+            }
+        })
+    }
+
+    fn ref_idx(
+        &mut self,
+        pic: &Picture,
+        mb: usize,
+        x: i32,
+        y: i32,
+        list: usize,
+        count: usize,
+    ) -> Result<u8> {
+        if count <= 1 {
+            return Ok(0);
+        }
+        // Unary bins at ctxIdx 54.., ctxIdxInc from the left and top
+        // 4x4 blocks referencing a picture other than index zero;
+        // blocks derived by B_Direct never contribute.
+        let mut ctx =
+            self.ref_nb(pic, mb, x - 4, y, list) + 2 * self.ref_nb(pic, mb, x, y - 4, list);
+        let mut refidx = 0u8;
+        while self.bin(54 + ctx) {
+            refidx += 1;
+            ctx = (ctx >> 2) + 4;
+            if refidx >= 32 {
+                return Err(invalid("ref_idx out of range"));
+            }
+        }
+        Ok(refidx)
+    }
+
+    fn mvd(&mut self, pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> Result<[i32; 2]> {
+        let mut mvd = [0i32; 2];
+        #[allow(clippy::needless_range_loop)]
+        for comp in 0..2 {
+            let amvd = self.mvd_neighbour(pic, mb, x - 4, y, list, comp)
+                + self.mvd_neighbour(pic, mb, x, y - 4, list, comp);
+            // Component x uses ctxIdx 40..46 and y 47..53: the first bin
+            // at +2 - (amvd < 3) - (amvd < 33), the next three at +3..6
+            // and the rest at +6 (clause 9.3.3.1.2).
+            let base = 40 + comp * 7;
+            if !self.bin(base + 2 - usize::from(amvd < 3) - usize::from(amvd < 33)) {
+                continue;
+            }
+            let mut value = 1i32;
+            let mut ctx = base + 3;
+            while value < 9 && self.bin(ctx) {
+                if value < 4 {
+                    ctx += 1;
+                }
+                value += 1;
+            }
+            if value >= 9 {
+                // UEG0 escape: a unary bypass prefix grows the value by
+                // 2^k per bin, then k bypass bits refine it.
+                let mut k = 3;
+                while self.engine.bypass() {
+                    value += 1 << k;
+                    k += 1;
+                    if k > 24 {
+                        return Err(invalid("mvd overflow"));
+                    }
+                }
+                while k > 0 {
+                    k -= 1;
+                    value += i32::from(self.engine.bypass()) << k;
+                }
+            }
+            // The sign bin carries the sign: 1 is negative.
+            mvd[comp] = if self.engine.bypass() { -value } else { value };
+        }
+        Ok(mvd)
+    }
+
+    fn intra4x4_modes(&mut self, modes: &mut dyn IntraModes) -> Result<()> {
+        for blk in 0..16usize {
+            // prev_intra4x4_pred_mode_flag (ctxIdx 68), then the 3 bit
+            // rem_intra4x4_pred_mode at ctxIdx 69; the derived mode is
+            // recorded before the next block's prediction reads it.
+            let predicted = modes.pred(blk);
+            let mode = if self.bin(68) {
+                predicted
+            } else {
+                let mut rem = u8::from(self.bin(69));
+                rem |= u8::from(self.bin(69)) << 1;
+                rem |= u8::from(self.bin(69)) << 2;
+                if rem < predicted { rem } else { rem + 1 }
+            };
+            modes.set(blk, mode);
+        }
+        Ok(())
+    }
+
+    fn chroma_mode(&mut self, pic: &Picture, mb: usize) -> Result<u8> {
+        // intra_chroma_pred_mode: ctxIdxInc is the sum of the left and
+        // top macroblocks having a non-DC chroma mode (Table 9-11), the
+        // remaining bins at 67.
+        let (left, top) = self.neighbours(pic, mb);
+        let chroma = |n: Option<usize>| n.is_some_and(|n| pic.mb[n].chroma_mode != 0);
+        let ctx = usize::from(chroma(left)) + usize::from(chroma(top));
+        if !self.bin(64 + ctx) {
+            return Ok(0);
+        }
+        if !self.bin(67) {
+            return Ok(1);
+        }
+        // The third bin separates mode 2 (bin 0) from mode 3 (bin 1).
+        Ok(2 + u8::from(self.bin(67)))
+    }
+
+    fn coded_block_pattern(&mut self, pic: &Picture, mb: usize, intra: bool) -> Result<(u8, u8)> {
+        let (left, top) = self.neighbours(pic, mb);
+        // Unavailable neighbours carry every luma quadrant coded (no
+        // ctxIdxInc) and no chroma pattern (Table 9-39's inference).
+        let cbp = |n: Option<usize>| n.map_or(0x0f, |n| pic.mb[n].cbp);
+        let (a, b) = (cbp(left), cbp(top));
+        // Luma: the four bins decode the quadrants, each ctxIdxInc from
+        // the not-coded state of the neighbour quadrant and of the
+        // quadrants decoded before (ctxIdx 73..76).
+        let mut cbp_luma = 0u8;
+        let bit = |front: &mut Self, ctx: usize| u8::from(front.bin(73 + ctx));
+        cbp_luma |= bit(
+            self,
+            usize::from(a & 0x02 == 0) + 2 * usize::from(b & 0x04 == 0),
+        );
+        cbp_luma |= bit(
+            self,
+            usize::from(cbp_luma & 0x01 == 0) + 2 * usize::from(b & 0x08 == 0),
+        ) << 1;
+        cbp_luma |= bit(
+            self,
+            usize::from(a & 0x08 == 0) + 2 * usize::from(cbp_luma & 0x01 == 0),
+        ) << 2;
+        cbp_luma |= bit(
+            self,
+            usize::from(cbp_luma & 0x04 == 0) + 2 * usize::from(cbp_luma & 0x02 == 0),
+        ) << 3;
+        // Chroma: ctxIdx 77..80 for the first bin and 81..84 for the
+        // second (the value 2 against 1).
+        let (ca, cb) = ((a >> 4) & 3, (b >> 4) & 3);
+        let ctx = usize::from(ca > 0) + 2 * usize::from(cb > 0);
+        if !self.bin(77 + ctx) {
+            let _ = intra;
+            return Ok((cbp_luma, 0));
+        }
+        let ctx = 4 + usize::from(ca == 2) + 2 * usize::from(cb == 2);
+        Ok((cbp_luma, 1 + u8::from(self.bin(77 + ctx))))
+    }
+
+    fn mb_qp_delta(&mut self) -> Result<i32> {
+        // Unary bins at ctxIdx 60..63; the first bin's ctxIdxInc is the
+        // last macroblock's delta being nonzero.
+        if !self.bin(60 + usize::from(self.last_qp_diff != 0)) {
+            self.last_qp_diff = 0;
+            return Ok(0);
+        }
+        let mut value = 1i32;
+        let mut ctx = 2;
+        while self.bin(60 + ctx) {
+            ctx = 3;
+            value += 1;
+            if value > 102 {
+                return Err(invalid("mb_qp_delta out of range"));
+            }
+        }
+        let delta = if value & 1 == 1 {
+            (value + 1) >> 1
+        } else {
+            -((value + 1) >> 1)
+        };
+        self.last_qp_diff = delta;
+        Ok(delta)
+    }
+
+    fn note_qp_absent(&mut self) {
+        // A macroblock without mb_qp_delta resets the context state the
+        // next macroblock's delta starts from (clause 9.3.3.1.2).
+        self.last_qp_diff = 0;
+    }
+
+    fn transform8_flag(&mut self, nb_8x8: usize) -> Result<bool> {
+        // ctxIdx 399 + the left and top macroblocks' transform sizes
+        // (clause 9.3.3.1.3).
+        Ok(self.bin(399 + nb_8x8))
+    }
+
+    fn intra8x8_modes(&mut self, modes: &mut dyn IntraModes) -> Result<()> {
+        // The same 68/69 contexts as the 4x4 modes, one pair per 8x8
+        // block, predicted like the 4x4 block at its top-left position.
+        for blk in 0..4usize {
+            let predicted = modes.pred(4 * blk);
+            let mode = if self.bin(68) {
+                predicted
+            } else {
+                let mut rem = u8::from(self.bin(69));
+                rem |= u8::from(self.bin(69)) << 1;
+                rem |= u8::from(self.bin(69)) << 2;
+                if rem < predicted { rem } else { rem + 1 }
+            };
+            modes.set(4 * blk, mode);
+        }
+        Ok(())
+    }
+
+    fn residual_8x8(
+        &mut self,
+        _block_nb: BlockNb,
+        _seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
+        _cur_intra: bool,
+    ) -> Result<Levels64> {
+        let index = BlockCat::Luma8x8.index();
+        // Clause 7.3.5.3.3: for 64 coefficients and ChromaArrayType != 3,
+        // coded_block_flag is absent and inferred to be 1. Reading it
+        // would consume the first significance bin and desynchronise CABAC.
+        // Significance map over the 64 scan positions with the 8x8
+        // context increments (clause 9.3.3.3.2, the 8x8 variant).
+        let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
+        let mut positions = [0usize; 64];
+        let mut count = 0usize;
+        let mut completed = true;
+        for pos in 0..63 {
+            if self.bin(sig + SIG8[pos]) {
+                positions[count] = pos;
+                count += 1;
+                if self.bin(last + LAST8[pos]) {
+                    completed = false;
+                    break;
+                }
+            }
+        }
+        if completed {
+            positions[count] = 63;
+            count += 1;
+        }
+        // Levels with the luma 8x8 abs context base 426.
+        let abs = BlockCat::ABS[index];
+        let mut out = Levels64 {
+            coeff: [0; 64],
+            total: 0,
+            seg_totals: [0; 4],
+        };
+        let mut node = 0usize;
+        for &pos in positions[..count].iter().rev() {
+            let level = if !self.bin(abs + ABS_LEVEL1[node]) {
+                node = ABS_NEXT1[node];
+                1i32
+            } else {
+                let ctx = abs + ABS_LEVELGT1[node];
+                node = ABS_NEXTGT1[node];
+                let mut value = 2i32;
+                while value < 15 && self.bin(ctx) {
+                    value += 1;
+                }
+                if value >= 15 {
+                    let mut k = 0i32;
+                    while self.engine.bypass() {
+                        k += 1;
+                        if k > 23 {
+                            return Err(invalid("coeff_abs_level_minus1 overflow"));
+                        }
+                    }
+                    value = 1;
+                    while k > 0 {
+                        k -= 1;
+                        value = value * 2 + i32::from(self.engine.bypass());
+                    }
+                    value += 14;
+                }
+                value
+            };
+            let level = if self.engine.bypass() { -level } else { level };
+            if !(-131072..=131071).contains(&level) {
+                return Err(invalid("coefficient level out of spec range"));
+            }
+            out.coeff[pos] = level;
+        }
+        out.total = count as u8;
+        out.seg_totals = [out.total; 4];
+        Ok(out)
+    }
+
+    fn residual_block(&mut self, kind: ResKind, nb: BlockNb, cur_intra: bool) -> Result<Levels> {
+        let cat = match kind {
+            ResKind::LumaDc => BlockCat::LumaDc,
+            ResKind::LumaAc => BlockCat::LumaAc,
+            ResKind::Luma4x4 => BlockCat::Luma4x4,
+            ResKind::ChromaDc => BlockCat::ChromaDc,
+            ResKind::ChromaAc => BlockCat::ChromaAc,
+        };
+        let index = cat.index();
+        // coded_block_flag: ctxIdxInc from the neighbours' coded blocks;
+        // an unavailable neighbour contributes 1 for an intra macroblock
+        // and 0 for an inter macroblock.
+        let coded = |nb: Option<u8>| nb.map_or(usize::from(cur_intra), |v| usize::from(v > 0));
+        if !self.bin(BlockCat::CBF[index] + coded(nb.left) + 2 * coded(nb.above)) {
+            return Ok(Levels::zero());
+        }
+        // Significance map over the scan positions: the significant and
+        // last-significant bins run to max_coeff - 2; when they run out,
+        // the last position of the block is implicitly significant.
+        let max = cat.max_coeff();
+        let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
+        let mut positions = [0usize; 16];
+        let mut count = 0usize;
+        let mut completed = true;
+        for pos in 0..max - 1 {
+            if self.bin(sig + pos) {
+                positions[count] = pos;
+                count += 1;
+                if self.bin(last + pos) {
+                    completed = false;
+                    break;
+                }
+            }
+        }
+        if completed {
+            positions[count] = max - 1;
+            count += 1;
+        }
+        // Levels from the last significant position down, with the
+        // coeff_abs_level_minus1 context node tracking the levels
+        // decoded so far (Table 9-43).
+        let abs = BlockCat::ABS[index];
+        let mut out = Levels::zero();
+        let mut node = 0usize;
+        for &pos in positions[..count].iter().rev() {
+            let level = if !self.bin(abs + ABS_LEVEL1[node]) {
+                node = ABS_NEXT1[node];
+                1i32
+            } else {
+                let ctx = abs + ABS_LEVELGT1[node];
+                node = ABS_NEXTGT1[node];
+                let mut value = 2i32;
+                while value < 15 && self.bin(ctx) {
+                    value += 1;
+                }
+                if value >= 15 {
+                    // UEG0 escape: a unary bypass prefix, then the
+                    // exponent's bits.
+                    let mut k = 0i32;
+                    while self.engine.bypass() {
+                        k += 1;
+                        if k > 23 {
+                            return Err(invalid("coeff_abs_level_minus1 overflow"));
+                        }
+                    }
+                    value = 1;
+                    while k > 0 {
+                        k -= 1;
+                        value = value * 2 + i32::from(self.engine.bypass());
+                    }
+                    value += 14;
+                }
+                value
+            };
+            // The sign bin: 1 is negative.
+            let level = if self.engine.bypass() { -level } else { level };
+            if !(-131072..=131071).contains(&level) {
+                return Err(invalid("coefficient level out of spec range"));
+            }
+            out.coeff[pos] = level;
+        }
+        out.total = count as u8;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Clause 7.3.5.3.3: maxNumCoeff=64 and ChromaArrayType=1
+    // infer coded_block_flag=1 without consuming a bin. Arrange the
+    // arithmetic state to code one positive unit coefficient at scan 0.
+    #[test]
+    fn luma8x8_infers_coded_block_flag_for_420() {
+        let rbsp = [0; 16];
+        let mut cabac = Cabac::new(&rbsp, 0, 2, 0, 26, 0);
+        cabac.states.fill(126); // Certain MPS=0, including unused CBF.
+        cabac.states[402] = 127; // significant_coeff_flag[0]=1.
+        cabac.states[417] = 127; // last_significant_coeff_flag[0]=1.
+        let before_cbf = cabac.states[1012..1016].to_vec();
+        let result = cabac
+            .residual_8x8(
+                BlockNb {
+                    left: None,
+                    above: None,
+                },
+                &mut |_, _| BlockNb {
+                    left: None,
+                    above: None,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.coeff[0], 1);
+        assert!(result.coeff[1..].iter().all(|v| *v == 0));
+        assert_eq!(&cabac.states[1012..1016], before_cbf);
+    }
+
+    fn small_picture() -> Picture {
+        let nals =
+            rpv_core::bits::nal_units(include_bytes!("../tests/data/synth-high8-cabac.h264"), 0)
+                .unwrap();
+        let nal = nals.iter().find(|n| n[0] & 31 == 7).unwrap();
+        Picture::new(&rpv_h264::syntax::parse_sps(nal).unwrap())
+    }
+
+    #[test]
+    fn truncated_initial_cabac_payload_is_not_synthesized_as_skip() {
+        let pic = small_picture();
+        let mut front = Cabac::new(&[], 0, 0, 0, 26, 0);
+        assert!(matches!(
+            front.next_mb(&pic, 0, pic.mb.len()),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn cabac_picture_edge_requires_end_of_slice_flag() {
+        let pic = small_picture();
+        let data = [0; 16];
+        let mut front = Cabac::new(&data, 0, 0, 0, 26, 0);
+        assert!(matches!(
+            front.next_mb(&pic, pic.mb.len(), pic.mb.len()),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    /// Packs a bit string into bytes, MSB first.
+    fn pack(bits: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u8;
+        let mut n = 0;
+        for b in bits.bytes() {
+            acc = acc << 1 | u8::from(b == b'1');
+            n += 1;
+            if n == 8 {
+                out.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        if n > 0 {
+            out.push(acc << (8 - n));
+        }
+        out
+    }
+
+    /// The engine's exact arithmetic on one decision of each kind: with
+    /// pStateIdx 63 the LPS range is 2, so the initial offset 510 (all
+    /// nine header bits one) decodes the LPS, leaving range 2 which
+    /// renormalises to 256 with seven offset bits.
+    #[test]
+    fn engine_decodes_a_fixed_bin_stream() {
+        let data = pack("11111111 01000000");
+        let mut engine = Engine::new(&data, 0);
+        let mut ctx = (63u8 << 1) | 1; // state 63, MPS 1
+        assert_eq!(engine.range, 510);
+        assert_eq!(engine.offset, 0b111111110);
+        assert!(!engine.decision(&mut ctx));
+        assert_eq!(engine.range, 256);
+        // State 63 transitions to 63 on the LPS path; only state 0
+        // flips valMPS, so it stays 1 here (Table 9-45).
+        assert_eq!(ctx >> 1, 63);
+        assert_eq!(ctx & 1, 1);
+        // Renormalisation consumed seven input bits: 9 + 7 = 16.
+        assert_eq!(engine.bit, 16);
+    }
+
+    /// A bypass bin consumes exactly one input bit.
+    #[test]
+    fn bypass_consumes_one_bit_per_bin() {
+        let data = pack("10000000 00000000");
+        let mut engine = Engine::new(&data, 0);
+        engine.range = 256;
+        engine.offset = 0;
+        assert!(!engine.bypass());
+        assert!(!engine.bypass());
+        assert_eq!(engine.bit, 9 + 2);
+    }
+
+    /// A terminate bin with offset inside the MPS interval decodes 0
+    /// and renormalises; the same engine then decodes 1 when the
+    /// offset sits above the reduced range.
+    #[test]
+    fn terminate_marks_the_slice_end() {
+        let data = pack("00000000 00000000");
+        let mut engine = Engine::new(&data, 0);
+        engine.range = 256;
+        engine.offset = 100;
+        // range 254 renormalises with one shift to 508.
+        assert!(!engine.terminate());
+        assert_eq!(engine.range, 508);
+        // 507 sits above range 508 - 2: the terminate bin is 1.
+        engine.offset = 507;
+        assert!(engine.terminate());
+    }
+
+    /// Context initialisation (clause 9.3.4.1): I-slice ctxIdx 60 has
+    /// (m, n) = (0, 41), constant across QPs; P-slice ctxIdx 0 with
+    /// init_idc 0 has (20, -15), preCtxState 17 at QP 26.
+    #[test]
+    fn context_init_follows_the_spec_formula() {
+        let states = init_states(2, 0, 26);
+        assert_eq!(states[60], (63 - 41) << 1);
+        let pb = init_states(0, 0, 26);
+        assert_eq!(pb[0], (63 - 17) << 1);
+        // mb_skip_flag of P slices: ctxIdx 11 has (m, n) = (23, 33),
+        // (22, 25) and (29, 16) per init_idc, giving preCtxState 70 (the
+        // MPS side of the formula), 60 and 63 at QP 26.
+        assert_eq!(init_states(0, 0, 26)[11], ((70 - 64) << 1) | 1);
+        assert_eq!(init_states(0, 1, 26)[11], (63 - 60) << 1);
+        assert_eq!(init_states(0, 2, 26)[11], (63 - 63) << 1);
+    }
+
+    /// The I_PCM sample bytes start at the byte the decoding engine's
+    /// consumed bit count rounds up to (the pcm_alignment_zero_bits of
+    /// clause 7.3.5.3), and the engine re-initialises at the byte after
+    /// them (clause 9.3.3.2.1). A past version divided the bit count by
+    /// 8 twice and read the samples from byte 0 of the slice data,
+    /// desynchronising every macroblock after the first I_PCM one
+    /// (task 421: CAPCM1_Sand_E, CAPCMNL1_Sand_E, CAPM3_Sony_D).
+    #[test]
+    fn pcm_samples_start_at_the_aligned_byte() {
+        let data = [
+            0b11111111, 0b01000000, // the engine offset that selects the LPS
+            0b11111111, 0b00101111, 0b10101010, 0b11001100, // I_PCM samples
+            0b01010101, 0b00110111, // the re-initialisation offset bits
+        ];
+        // One LPS decision at pStateIdx 63 consumes the 9 initialising
+        // bits plus 7 renormalisation bits: 16 bits, byte aligned at 2.
+        let mut engine = Engine::new(&data, 0);
+        assert_eq!(engine.offset, 0b111111110);
+        let mut ctx = (63u8 << 1) | 1;
+        engine.decision(&mut ctx);
+        assert_eq!(engine.bit, 16);
+        let mut samples = [0u8; 4];
+        engine.pcm(&mut samples).unwrap();
+        assert_eq!(samples, [0b11111111, 0b00101111, 0b10101010, 0b11001100]);
+        // Re-initialised at byte 2 + 4: a fresh range and the 9 bit
+        // offset of byte 6 onward (01010101 0 = 170).
+        assert_eq!(engine.range, 510);
+        assert_eq!(engine.offset, 0b010101010);
+
+        // Without any bin the engine sits at bit 9: the alignment
+        // rounds UP to byte 2, not down to byte 1.
+        let mut engine = Engine::new(&data, 0);
+        let mut samples = [0u8; 4];
+        engine.pcm(&mut samples).unwrap();
+        assert_eq!(samples, [0b11111111, 0b00101111, 0b10101010, 0b11001100]);
+        assert_eq!(engine.offset, 0b010101010);
+    }
+}

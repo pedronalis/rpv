@@ -7,6 +7,18 @@ use rpv_core::{Codec, Error, Packet, Result, StreamInfo};
 use std::{collections::BTreeMap, sync::Arc};
 use syntax::invalid;
 
+const MAX_BATCH_EVENTS: usize = 16_384;
+
+fn batch_budget(out: &[Event]) -> Result<()> {
+    // A single DPB transition can emit at most 17 outputs and 17 frees.
+    if out.len() > MAX_BATCH_EVENTS - 64 {
+        return Err(Error::Unsupported(
+            "H.264 parser batch event budget exceeded".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     slot: u8,
@@ -24,6 +36,7 @@ struct Entry {
 struct Pending {
     hdr: rpv_core::hdr::HdrState,
     slice: Slice,
+    slices: Vec<Slice>,
     all_intra: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     params: Params,
@@ -94,6 +107,18 @@ impl Parser {
         p.initial_hdr = p.hdr;
         Ok(p)
     }
+    /// Completed, not-yet-output DPB pictures in the same order as bump().
+    /// The pending compressed AU is deliberately excluded. No payload is copied.
+    pub fn pending_outputs(&self) -> Vec<(u8, i64)> {
+        let mut entries: Vec<_> = self
+            .dpb
+            .iter()
+            .filter(|e| e.pending && e.fields == [true; 2])
+            .collect();
+        entries.sort_by_key(|e| e.poc[0].min(e.poc[1]));
+        entries.into_iter().map(|e| (e.slot, e.pts)).collect()
+    }
+
     pub fn pending_random_access(&self) -> bool {
         self.recovery.is_some()
             || self
@@ -148,6 +173,7 @@ impl Parser {
     fn push_inner(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
         let mut out = Vec::new();
         for nal in nal_units(&pkt.data, self.length_size)? {
+            batch_budget(&out)?;
             match nal[0] & 31 {
                 7 | 8 => {
                     self.finish_pending(&mut out)?;
@@ -178,12 +204,14 @@ impl Parser {
                         all_intra: true,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
-                        slice,
+                        slices: Vec::new(),
+                        slice: slice.clone(),
                         params: Params { sps, pps },
                         bytes: Vec::new(),
                         offsets: Vec::new(),
                         pts: pkt.pts.unwrap_or(0),
                     });
+                    p.slices.push(slice);
                     p.all_intra &= intra;
                     if p.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024 || p.offsets.len() >= 65536
                     {
@@ -215,8 +243,10 @@ impl Parser {
         Ok(out)
     }
     fn decode(&mut self, pending: Pending, out: &mut Vec<Event>) -> Result<()> {
+        batch_budget(out)?;
         let Pending {
             slice: s,
+            slices,
             params: p,
             bytes: bitstream,
             offsets,
@@ -255,6 +285,7 @@ impl Parser {
             if !s.idr && s.frame_num != prev && (s.frame_num as u32 != (prev as u32 + 1) % max) {
                 let mut frame = (prev as u32 + 1) % max;
                 while frame != s.frame_num as u32 {
+                    batch_budget(out)?;
                     self.sliding(sps.max_refs.max(1), frame as u16, max, out);
                     let slot = self.allocate(out)?;
                     let mut inferred = s.clone();
@@ -284,6 +315,7 @@ impl Parser {
                     out.push(Event::Decode(Picture {
                         hdr,
                         header,
+                        slices: Vec::new(),
                         bitstream: Vec::new(),
                         offsets: Vec::new(),
                         slot,
@@ -317,6 +349,7 @@ impl Parser {
         out.push(Event::Decode(Picture {
             hdr,
             header,
+            slices,
             bitstream,
             offsets,
             slot,
@@ -571,6 +604,19 @@ impl Parser {
         *self = next;
         Ok(events)
     }
+    /// Reset reference state after a decode error. A valid random-access
+    /// AU already buffered after the failed AU can still be reconstructed.
+    /// Parse errors must pass false because their partial AU is untrusted.
+    pub fn recover_after_error(&mut self, retain_pending_random_access: bool) -> bool {
+        let keep = retain_pending_random_access && self.pending_random_access();
+        let pending = if keep { self.pending.take() } else { None };
+        let hdr = self.hdr;
+        self.reset();
+        self.hdr = hdr;
+        self.pending = pending;
+        self.pending.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.hdr = self.initial_hdr;
         self.recovery = None;
@@ -616,7 +662,9 @@ fn dpb_limit(s: &Sps) -> usize {
         .map(|v| v.max_dpb.max(1) as usize)
         .unwrap_or(frames)
 }
-fn picture_header(
+/// Builds the Vulkan Video picture info view of one slice header; exposed
+/// for software decoders that reuse the parser's header representation.
+pub fn picture_header(
     s: &Slice,
     sps_id: u8,
     pps_id: u8,

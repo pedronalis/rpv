@@ -1696,6 +1696,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-h264sw"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-h264",
+]
+
+[[package]]
 name = "rpv-hevc"
 version = "0.1.0"
 dependencies = [

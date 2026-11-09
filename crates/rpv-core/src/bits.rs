@@ -160,6 +160,9 @@ pub fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>> {
                 as usize;
             let nal = crate::container::take(data, &mut at, size)?;
             if !nal.is_empty() {
+                if units.len() >= 65536 {
+                    return Err(Error::Invalid("NAL count exceeds limit".into()));
+                }
                 units.push(nal);
             }
         }
@@ -169,7 +172,11 @@ pub fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>> {
             .enumerate()
             .filter(|(_, w)| *w == [0, 0, 1])
             .map(|(i, _)| i)
+            .take(65537)
             .collect();
+        if starts.len() > 65536 {
+            return Err(Error::Invalid("NAL count exceeds limit".into()));
+        }
         if starts.is_empty() || data[..starts[0]].iter().any(|&b| b != 0) {
             return Err(Error::Invalid("missing Annex B start code".into()));
         }
