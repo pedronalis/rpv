@@ -24,6 +24,8 @@ pub fn production(kernels: &str, template: &str) -> String {
         "wide_log",
         "wide_exp",
         "wide_pq_decode",
+        "wide_pack",
+        "wide_unpack",
         "pq_decode",
         "pq_encode",
         "srgb_decode",
@@ -41,7 +43,19 @@ pub fn production(kernels: &str, template: &str) -> String {
     .join("\n")
     .replace("p[", "params[parameter_base + ");
     let common=common.replace("fn pf(i:u32)->f32 {", "fn pf(i:u32)->f32 {if parameter_base==192u&&params[50u]!=0u {return bitcast<f32>(peak_state[16u+i]);}");
+    let common = common.replace(
+        &function(kernels, "pq_decode"),
+        "fn pq_decode(v:f32)->f32 {return tone_pq_decode(v); }",
+    );
     template.replace("COMMON_MATH", &common)
+}
+/// Freeze immutable pass/transfer selectors before the driver allocates registers.
+pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
+    assert!(mode < 8);
+    assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
+    source
+        .replace("dispatch.mode", &format!("{mode}u"))
+        .replace("params[130u]", &format!("{transfer}u"))
 }
 /// Naga 29 emits ArrayStride on workgroup arrays. Vulkan forbids explicit
 /// layout on these non-Block allocations (StandaloneSpirv-None-10684).
@@ -117,6 +131,34 @@ pub fn workgroup_layout(words: &[u32]) -> Vec<u32> {
 }
 
 #[cfg(test)]
+fn built_shaders() -> Vec<&'static [u8]> {
+    vec![
+        include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv")).as_slice(),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn offsets_are_global(source: &str) -> bool {
@@ -169,6 +211,33 @@ mod tests {
         true
     }
     #[test]
+    fn immutable_pass_and_source_transfer_have_no_dynamic_selector() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        for mode in 0..8 {
+            for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
+                let frozen = specialized(&source, mode, transfer).replace("FORMAT", "rgba32float");
+                assert!(
+                    !frozen.contains("dispatch.mode"),
+                    "pass must be a compile-time constant"
+                );
+                assert!(
+                    !frozen.contains("params[130u]"),
+                    "source transfer must be immutable"
+                );
+                let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .unwrap();
+            }
+        }
+    }
+    #[test]
     fn workgroup_histogram_has_no_explicit_layout_but_storage_does() {
         let source = production(
             include_str!("src/kernels.wgsl"),
@@ -176,6 +245,26 @@ mod tests {
         )
         .replace("FORMAT", "rgba32float");
         let module = naga::front::wgsl::parse_str(&source).unwrap();
+        assert_eq!(
+            module.entry_points[0].workgroup_size,
+            [8, 8, 1],
+            "host dispatch and chroma tiles require8x8 groups"
+        );
+        for name in ["tile_u", "tile_v"] {
+            let variable = module
+                .global_variables
+                .iter()
+                .find(|(_, v)| v.name.as_deref() == Some(name))
+                .unwrap()
+                .1;
+            match module.types[variable.ty].inner {
+                naga::TypeInner::Array {
+                    size: naga::ArraySize::Constant(length),
+                    ..
+                } => assert_eq!(length.get(), 8 * 16, "chroma tile storage bound changed"),
+                _ => panic!("chroma tile is not a bounded array"),
+            }
+        }
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
@@ -207,7 +296,7 @@ mod tests {
         let normalized = workgroup_layout(&raw);
         assert_eq!(
             strides(&raw).len(),
-            3,
+            4,
             "negative control no longer reproduces Naga workgroup decoration"
         );
         assert_eq!(
@@ -220,11 +309,7 @@ mod tests {
             normalized,
             "normalization is not idempotent"
         );
-        for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
-        ] {
+        for bytes in built_shaders().into_iter().skip(1) {
             let built = bytes
                 .as_chunks::<4>()
                 .0
@@ -360,12 +445,7 @@ mod precise_tests {
     #[test]
     fn built_pair_arithmetic_including_negation_keeps_rounding_steps() {
         use std::collections::BTreeSet;
-        for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
-        ] {
+        for bytes in built_shaders() {
             let words: Vec<_> = bytes
                 .as_chunks::<4>()
                 .0

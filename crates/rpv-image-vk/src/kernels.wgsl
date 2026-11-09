@@ -63,6 +63,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) g
    let rows=array<vec2<f32>,8>(a,b,wide(q),product,residual,wide(correction),wide_div(a,b),wide_div(vec2(-0.5,0.0),vec2(1.5,0.0)));
    result=rows[(i%16u)/2u][i%2u];
   }
+  case 16u:{let b=(i/7u)*6u;let rgb=mat3x2(vec2(value(b),value(b+1u)),vec2(value(b+2u),value(b+3u)),vec2(value(b+4u),value(b+5u)));let packed=wide_pack(rgb);let unpacked=wide_unpack(packed);if i%7u==6u {result=packed.a;}else{result=unpacked[(i%7u)/2u][(i%7u)%2u];}}
   default:{return;}
  }
  atomicStore(&output[i],bitcast<u32>(result));
@@ -105,7 +106,7 @@ fn wide_exp(a:vec2<f32>)->vec2<f32>{
  return vec2(ldexp(sum.x,n),ldexp(sum.y,n));
 }
 fn wide_pq_decode(signal:vec2<f32>)->vec2<f32>{
- if signal.x<=0.0{return wide(0.0);}if signal.x>=1.0{return wide(10000.0);}
+ if signal.x<=0.0{return wide(0.0);}if signal.x>1.0||(signal.x==1.0&&signal.y>=0.0){return wide(10000.0);}
  let power=wide_exp(wide_mul(wide_log(signal),vec2(0.012683313339948654,1.7570731154770147e-10)));
  let numerator=wide_add(power,wide(-3424.0/4096.0));if numerator.x<=0.0{return wide(0.0);}
  let denominator=wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power));
@@ -181,6 +182,7 @@ fn hermite(a:f32,b:f32,ma:f32,mb:f32,t:f32)->f32 {
 }
 fn tone_sample(i:u32)->f32 {
  let n=value(i);let black=pf(4u);let white=pf(5u);if n<=0.0{return black;}if n>=pf(3u){return white;}
+ if black==0.0&&white==pf(3u){return n;}
  var result=0.0;
  if p[2u]==0u {
   let x=(pq_encode(n)-pf(15u))/pf(16u);let knee=pf(19u);var y=x;
@@ -225,4 +227,31 @@ fn histogram_add(i:u32) {
 }
 fn overlay_sample(i:u32)->f32 {
  let k=i%3u;let base=(i/3u)*7u;let alpha=value(base+6u);return value(base+k)*(1.0-alpha)+value(base+3u+k)*alpha;
+}
+
+fn wide_pack(rgb:mat3x2<f32>)->vec4<f32> {
+ var bits=0u;
+ for(var c=0u;c<3u;c++) {
+  var q=512u;
+  if abs(rgb[c].x)>=1e-25 {
+   let exponent=i32((bitcast<u32>(rgb[c].x)>>23u)&255u)-150;
+   let ulp=ldexp(1.0,exponent);
+   q=u32(clamp(round(rgb[c].y/ulp*1024.0)+512.0,0.0,1023.0));
+  }
+  bits|=q<<(10u*c);
+ }
+ return vec4(rgb[0u].x,rgb[1u].x,rgb[2u].x,bitcast<f32>(bits+0x00800000u));
+}
+fn wide_unpack(pixel:vec4<f32>)->mat3x2<f32> {
+ let bits=bitcast<u32>(pixel.a)-0x00800000u;
+ var result=mat3x2<f32>();
+ for(var c=0u;c<3u;c++) {
+  var low=0.0;
+  if abs(pixel[c])>=1e-25 {
+   let exponent=i32((bitcast<u32>(pixel[c])>>23u)&255u)-150;
+   low=f32(i32((bits>>(10u*c))&1023u)-512)*ldexp(1.0,exponent-10);
+  }
+  result[c]=vec2(pixel[c],low);
+ }
+ return result;
 }

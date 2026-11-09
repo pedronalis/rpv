@@ -10,6 +10,10 @@
 @group(0) @binding(9) var<storage,read_write> peak_state:array<u32>;
 @group(0) @binding(8) var<storage,read_write> histogram:array<atomic<u32>>;
 var<workgroup> local_histogram:array<atomic<u32>,256>;
+var<workgroup> tile_u:array<vec2<f32>,128>;
+var<workgroup> tile_v:array<vec2<f32>,128>;
+var<workgroup> tile_bounds:vec2<u32>;
+var<private> tile_row_base:u32;
 struct Push {mode:u32,width:u32,height:u32,pad:u32}
 var<immediate> dispatch:Push;
 var<private> parameter_base:u32;
@@ -51,6 +55,153 @@ fn scaled(at:vec2<u32>,vertical:bool)->vec3<f32> {
  let a=textureLoad(rgb_input,vec2<i32>(select(vec2<u32>(ia,at.y),vec2<u32>(at.x,ia),vertical)),0).rgb;
  let b=textureLoad(rgb_input,vec2<i32>(select(vec2<u32>(ib,at.y),vec2<u32>(at.x,ib),vertical)),0).rgb;
  return mix(sum,clamp(sum,min(a,b),max(a,b)),bitcast<f32>(tables[table+6u]));
+}
+// Retain about ten additional mantissa bits per channel in the spare alpha
+// word between conversion/scale passes. The carrier is always finite/normal;
+// tone/overlay restore ordinary alpha one before any public image is consumed.
+fn wide_less(a:vec2<f32>,b:vec2<f32>)->bool {return a.x<b.x||(a.x==b.x&&a.y<b.y);}
+fn wide_min(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{if wide_less(a,b){return a;}return b;}
+fn wide_max(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{if wide_less(a,b){return b;}return a;}
+fn wide_antiring(sum:vec2<f32>,a:vec2<f32>,b:vec2<f32>,strength:f32)->vec2<f32>{
+ let clamped=wide_min(wide_max(sum,wide_min(a,b)),wide_max(a,b));
+ return wide_add(sum,wide_mul(wide(strength),wide_add(clamped,-sum)));
+}
+fn wide_weight(table:u32,at:u32)->vec2<f32>{return vec2(bitcast<f32>(tables[at+1u]),bitcast<f32>(tables[at+1u+tables[table+7u]]));}
+fn wide_uv_horizontal(plane:u32,x:u32,y:u32)->vec2<f32>{
+ let table=params[30u];let row=table+8u+4u*x;let start=table+tables[row];var sum=wide(0.0);
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum=wide_add(sum,wide_mul(wide(sample_code(plane,tables[t],y)),wide_weight(table,t)));}
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ return wide_antiring(sum,wide(sample_code(plane,tables[row+2u],y)),wide(sample_code(plane,tables[row+3u],y)),bitcast<f32>(tables[table+6u]));
+}
+// Every invocation, including the partial edge group, reaches the barrier.
+// Plan construction proves that all vertical taps/antiring centers fit16rows.
+fn wide_preload_uv(gid:vec2<u32>,local:u32) {
+ let table=params[31u];let first=(gid.y/8u)*8u+params[3u];let last=min(first+7u,params[3u]+params[5u]-1u);
+ if local==0u {
+  var low=0xffffffffu;var high=0u;
+  for(var y=first;y<=last;y++) {
+   let row=table+8u+4u*y;let start=table+tables[row];
+   low=min(low,min(tables[row+2u],tables[row+3u]));high=max(high,max(tables[row+2u],tables[row+3u]));
+   for(var k=0u;k<tables[row+1u];k++){let source_y=tables[start+2u*k];low=min(low,source_y);high=max(high,source_y);}
+  }
+  tile_bounds=vec2(low,high);
+ }
+ workgroupBarrier();
+ let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
+ if params[9u]!=3u {
+  for(var i=local;i<8u*(high-low+1u);i+=64u) {
+   let x=min((gid.x/8u)*8u+i%8u+params[2u],params[2u]+params[4u]-1u);let y=low+i/8u;
+   tile_u[i]=wide_uv_horizontal(1u,x,y);tile_v[i]=wide_uv_horizontal(2u,x,y);
+  }
+ }
+ workgroupBarrier();
+}
+fn wide_cached_uv(plane:u32,x:u32,y:u32)->vec2<f32> {
+ let index=(y-tile_row_base)*8u+(x-params[2u])%8u;
+ if plane==1u{return tile_u[index];}return tile_v[index];
+}
+fn wide_uv(plane:u32,x:u32,y:u32)->vec2<f32>{
+ let table=params[31u];let row=table+8u+4u*y;let start=table+tables[row];var sum=wide(0.0);
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum=wide_add(sum,wide_mul(wide_cached_uv(plane,x,tables[t]),wide_weight(table,t)));}
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ return wide_antiring(sum,wide_cached_uv(plane,x,tables[row+2u]),wide_cached_uv(plane,x,tables[row+3u]),bitcast<f32>(tables[table+6u]));
+}
+fn wide_scaled(at:vec2<u32>,vertical:bool)->mat3x2<f32>{
+ let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=mat3x2<f32>();
+ for(var k=0u;k<tables[row+1u];k++) {
+  let t=start+2u*k;let xy=select(vec2(tables[t],at.y),vec2(at.x,tables[t]),vertical);
+  let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));let weight=wide_weight(table,t);
+  for(var c=0u;c<3u;c++){sum[c]=wide_add(sum[c],wide_mul(pixel[c],weight));}
+ }
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ let ia=tables[row+2u];let ib=tables[row+3u];
+ let a=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ia,at.y),vec2(at.x,ia),vertical)),0));
+ let b=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ib,at.y),vec2(at.x,ib),vertical)),0));
+ for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
+ return sum;
+}
+fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
+ let shift=f32(1u<<(params[68u]-8u));let full=params[67u]!=0u;let offset=wide(select(-16.0*shift,0.0,full));
+ let y_factor=vec2(bitcast<f32>(params[73u]),bitcast<f32>(params[74u]));
+ let uv_factor=vec2(bitcast<f32>(params[75u]),bitcast<f32>(params[76u]));
+ var rgb=mat3x2<f32>();
+ if params[66u]==0u {for(var c=0u;c<3u;c++){rgb[c]=wide_mul(wide_add(samples[c],offset),y_factor);}return rgb;}
+ let y=wide_mul(wide_add(samples[0u],offset),y_factor);
+ let cb=wide_mul(wide_add(samples[1u],wide(-128.0*shift)),uv_factor);
+ let cr=wide_mul(wide_add(samples[2u],wide(-128.0*shift)),uv_factor);
+ let red=vec2(bitcast<f32>(params[77u]),bitcast<f32>(params[78u]));let blue=vec2(bitcast<f32>(params[79u]),bitcast<f32>(params[80u]));
+ let green_cb=vec2(bitcast<f32>(params[81u]),bitcast<f32>(params[82u]));let green_cr=vec2(bitcast<f32>(params[83u]),bitcast<f32>(params[84u]));
+ rgb[0u]=wide_add(y,wide_mul(red,cr));rgb[2u]=wide_add(y,wide_mul(blue,cb));
+ rgb[1u]=wide_add(wide_add(y,wide_mul(green_cb,cb)),wide_mul(green_cr,cr));
+ return rgb;
+}
+fn wide_pq_lut(signal:vec2<f32>)->vec2<f32>{
+ if !wide_less(wide(0.0),signal){return wide(0.0);}
+ if signal.x>1.0||(signal.x==1.0&&signal.y>=0.0){return wide(10000.0);}
+ let count=params[59u];let dark=signal.x<0.01;
+ let scaled=wide_mul(signal,wide(f32(count*select(1u,100u,dark))));
+ var index=min(u32(floor(scaled.x)),count-1u);
+ if index>0u&&wide_less(scaled,wide(f32(index))){index--;}
+ let t=wide_add(scaled,wide(-f32(index)));let base=params[58u]+8u*(index+select(0u,count,dark));
+ // Curvature is at most a tiny fraction of the first derivative over1/8192.
+ // Error stays below1e-10*max(1,nits); keep the intercept/slope as pairs.
+ let tail=bitcast<f32>(tables[base+3u])+t.x*(bitcast<f32>(tables[base+4u])+t.x*bitcast<f32>(tables[base+6u]));
+ return wide_add(vec2(bitcast<f32>(tables[base]),bitcast<f32>(tables[base+1u])),wide_mul(t,vec2(bitcast<f32>(tables[base+2u]),tail)));
+}
+// Final tone values have no later signed filtering/gamut cancellation. Their
+// scalar PQ lookup may round once to FP32; source conversion keeps both limbs.
+fn tone_pq_decode(v:f32)->f32 {
+ let signal=clamp(v,0.0,1.0);let dark=signal<0.01;
+ let count=params[59u];let scaled=signal*f32(count*select(1u,100u,dark));
+ let index=min(u32(floor(scaled)),count-1u);let t=scaled-f32(index);let base=params[58u]+8u*(index+select(0u,count,dark));
+ return bitcast<f32>(tables[base])+t*(bitcast<f32>(tables[base+2u])+t*(bitcast<f32>(tables[base+4u])+t*bitcast<f32>(tables[base+6u])));
+}
+fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{if value.x<=0.0{return wide(0.0);}return wide_exp(wide_mul(wide_log(value),power));}
+fn wide_transfer(value:vec2<f32>)->vec2<f32>{
+ let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
+ var result=v;
+ switch code {
+  case 1u,6u,14u,15u:{
+   if wide_less(v,vec2<f32>(0.081242859363555908,-1.0649243986637913e-09)){result=wide_div(v,wide(4.5));}
+   else{result=wide_power(wide_div(wide_add(v,wide_add(vec2<f32>(1.0992968082427979,1.8566644222062223e-08),wide(-1.0))),vec2<f32>(1.0992968082427979,1.8566644222062223e-08)),vec2<f32>(2.2222223281860352,-1.0596381283534129e-07));}
+  }
+  case 4u:{result=wide_power(v,vec2<f32>(2.2000000476837158,-4.7683715642676816e-08));}
+  case 5u:{result=wide_power(v,vec2<f32>(2.7999999523162842,4.7683715642676816e-08));}
+  case 13u:{
+   if params[131u]!=0u {v=value;}
+   var negative=false;if wide_less(v,wide(0.0)){v=-v;negative=true;}
+   if !wide_less(vec2<f32>(0.039293371140956879,-4.6410934123608527e-10),v){result=wide_div(v,vec2<f32>(12.920000076293945,-7.6293945383554274e-08));}
+   else{result=wide_power(wide_div(wide_add(v,wide_add(vec2<f32>(1.0550106763839722,4.2563614410795481e-08),wide(-1.0))),vec2<f32>(1.0550106763839722,4.2563614410795481e-08)),vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
+   if negative{result=-result;}
+  }
+  default:{}
+ }
+ return wide_mul(result,vec2(bitcast<f32>(params[132u]),bitcast<f32>(params[166u])));
+}
+fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
+ var linear=mat3x2<f32>();
+ if params[130u]==16u {
+  for(var c=0u;c<3u;c++){linear[c]=wide_pq_lut(rgb[c]);}
+ }else if params[130u]==18u {
+  for(var c=0u;c<3u;c++){
+   let v=wide_min(wide_max(rgb[c],wide(0.0)),wide(1.0));
+   if !wide_less(wide(0.5),v){linear[c]=wide_div(wide_mul(v,v),wide(3.0));}
+   else{linear[c]=wide_div(wide_add(wide_exp(wide_div(wide_add(v,-vec2<f32>(0.55991071462631226,1.537368776727277e-08)),vec2<f32>(0.1788327693939209,6.0607910357113326e-10))),vec2<f32>(0.28466892242431641,-2.424316414284533e-09)),wide(12.0));}
+  }
+  var y=wide(0.0);
+  for(var c=0u;c<3u;c++){let weight=vec2(bitcast<f32>(params[143u+c]),bitcast<f32>(params[161u+c]));y=wide_add(y,wide_mul(linear[c],weight));}
+  if y.x<=0.0{return mat3x2<f32>();}
+  let gamma=vec2(bitcast<f32>(params[164u]),bitcast<f32>(params[165u]));
+  let factor=wide_mul(vec2(bitcast<f32>(params[133u]),bitcast<f32>(params[167u])),wide_exp(wide_mul(wide_log(y),gamma)));
+  for(var c=0u;c<3u;c++){linear[c]=wide_mul(linear[c],factor);}
+ }else{
+  for(var c=0u;c<3u;c++){linear[c]=wide_transfer(rgb[c]);}
+ }
+ var converted=mat3x2<f32>();
+ for(var row=0u;row<3u;row++){
+  for(var c=0u;c<3u;c++){let at=3u*row+c;let coefficient=vec2(bitcast<f32>(params[134u+at]),bitcast<f32>(params[152u+at]));converted[row]=wide_add(converted[row],wide_mul(linear[c],coefficient));}
+ }
+ return converted;
 }
 fn endpoint(h0:f32,h1:f32,d0:f32,d1:f32)->f32 {return clamp(((2.0*h0+h1)*d0-h0*d1)/(h0+h1),0.0,3.0*d0);}
 fn update_peak() {
@@ -103,6 +254,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   }
   workgroupBarrier();for(var bin=local;bin<256u;bin+=64u){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}return;
  }
+ if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
@@ -110,14 +262,14 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&!vertical)||dispatch.mode==2u||dispatch.mode==3u {destination_at+=origin;}
  switch dispatch.mode {
   case 0u:{
-   let pos=at+vec2<u32>(params[2u],params[3u]);
-   if params[9u]==3u {current=vec3<f32>(sample_code(2u,pos.x,pos.y),sample_code(0u,pos.x,pos.y),sample_code(1u,pos.x,pos.y));}
-   else {current=vec3<f32>(sample_code(0u,pos.x,pos.y),uv(1u,pos.x,pos.y),uv(2u,pos.x,pos.y));}
-   parameter_base=64u;current=vec3<f32>(matrix_sample(0u),matrix_sample(1u),matrix_sample(2u));
-   parameter_base=128u;result=vec3<f32>(color_sample(0u,false),color_sample(1u,false),color_sample(2u,false));
+   let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
+   if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
+   else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
-  case 1u:{result=scaled(at,false);}
-  case 2u:{result=scaled(at,true);}
+  case 1u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;}
+  case 2u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,true)));return;}
   case 3u:{current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
   case 4u:{
    result=deband_rgb(at);

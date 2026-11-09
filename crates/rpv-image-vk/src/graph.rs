@@ -162,6 +162,7 @@ impl Plan {
             rpv_image::filter::Axis::Vertical,
         )
         .map_err(|_| Error::Invalid("production chroma"))?;
+        validate_chroma_tiles(&chroma_y)?;
         let horizontal = s.visible[0] != dst[0];
         let vertical = s.visible[1] != dst[1];
         let mut float_extents = vec![if horizontal && vertical {
@@ -190,8 +191,11 @@ impl Plan {
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
-        let parameter_bytes =
-            832 * 4 + 256 * 4 + 64 * 4 + 4 * 8 * 4 + table_bytes.iter().sum::<usize>();
+        let parameter_bytes = 832 * 4
+            + 256 * 4
+            + 64 * 4
+            + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
+            + crate::transfer_table::BYTES;
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
@@ -212,6 +216,60 @@ impl Plan {
             scale_y,
         })
     }
+}
+pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Result<()> {
+    if weights.rows.is_empty() {
+        return Err(Error::Invalid("empty production chroma tiles"));
+    }
+    fn indices(row: &rpv_image::filter::Row) -> impl Iterator<Item = u32> + '_ {
+        row.taps.iter().map(|t| t.index).chain(row.central)
+    }
+    for start in 0..weights.rows.len() {
+        for end in start..=(start + 7).min(weights.rows.len() - 1) {
+            let mut low = u32::MAX;
+            let mut high = 0;
+            for row in &weights.rows[start..=end] {
+                for index in indices(row) {
+                    low = low.min(index);
+                    high = high.max(index);
+                }
+            }
+            if high >= weights.source_len || high - low >= 16 {
+                return Err(Error::Invalid("production chroma tile bound"));
+            }
+            for row in &weights.rows[start..=end] {
+                if row.taps.len() > 16 || indices(row).any(|i| i < low || i > high) {
+                    return Err(Error::Invalid("production chroma tile coverage"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn filter_table(
+    weights: &rpv_image::filter::Weights,
+    antiring: f32,
+) -> Result<Vec<u32>> {
+    let mut table = crate::Job::filter(
+        weights,
+        &vec![0.0; weights.source_len as usize],
+        weights.source_len,
+        1,
+        rpv_image::filter::Axis::Horizontal,
+        antiring,
+    )?
+    .params;
+    let mut low = vec![0; table.len()];
+    for (i, row) in weights.rows.iter().enumerate() {
+        let start = table[8 + 4 * i] as usize;
+        for (k, tap) in row.taps.iter().enumerate() {
+            let at = start + 2 * k + 1;
+            low[at] = ((tap.weight - f64::from(f32::from_bits(table[at]))) as f32).to_bits();
+        }
+    }
+    table[7] = table.len() as u32;
+    table.extend(low);
+    Ok(table)
 }
 #[cfg(test)]
 pub(crate) mod tests {
@@ -239,6 +297,49 @@ pub(crate) mod tests {
             deband: Default::default(),
             measure_peak: false,
         }
+    }
+    #[test]
+    fn cropped_chroma_locations_cover_interior_rows_of_each_tile() {
+        for location in [
+            rpv_image::ChromaLocation::Left,
+            rpv_image::ChromaLocation::Center,
+            rpv_image::ChromaLocation::TopLeft,
+            rpv_image::ChromaLocation::Top,
+            rpv_image::ChromaLocation::BottomLeft,
+            rpv_image::ChromaLocation::Bottom,
+        ] {
+            let mut s = settings([66, 50], [129, 95]);
+            s.source.crop = [1, 1];
+            s.source.visible = [63, 47];
+            s.color.chroma_location = Some(location);
+            Plan::new(s, 0).unwrap();
+        }
+    }
+    #[test]
+    fn chroma_preload_cannot_address_outside_the_workgroup_tile() {
+        let mut weights = rpv_image::filter::weights(Filter::Bilinear, 32, 64, 0.0).unwrap();
+        validate_chroma_tiles(&weights).unwrap();
+        weights.rows[3].taps[0].index = 24;
+        assert!(validate_chroma_tiles(&weights).is_err());
+    }
+    #[test]
+    fn production_tables_preserve_the_double_reference_weights() {
+        let weights = rpv_image::filter::weights(Filter::Lanczos3, 65, 33, 0.0).unwrap();
+        let table = filter_table(&weights, 1.0).unwrap();
+        let low = table[7] as usize;
+        assert_eq!(table.len(), 2 * low, "weight residual plane is missing");
+        let mut nonzero = 0;
+        for (i, row) in weights.rows.iter().enumerate() {
+            let start = table[8 + 4 * i] as usize;
+            for (k, tap) in row.taps.iter().enumerate() {
+                let at = start + 2 * k + 1;
+                let hi = f64::from(f32::from_bits(table[at]));
+                let residual = f64::from(f32::from_bits(table[low + at]));
+                nonzero += usize::from(residual != 0.0);
+                assert!((hi + residual - tap.weight).abs() < 1e-14);
+            }
+        }
+        assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
     }
     #[test]
     fn four_k_paths_fit_without_half_precision_or_a_third_float_image() {

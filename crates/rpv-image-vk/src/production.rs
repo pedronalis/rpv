@@ -83,7 +83,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 3],
+    pipelines: [vk::Pipeline; 8],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -109,7 +109,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 3],
+            pipelines: [vk::Pipeline::null(); 8],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; 832],
@@ -196,16 +196,11 @@ impl Pipeline {
         .enumerate()
         {
             out.params[30 + index] = tables.len() as u32;
-            let job = crate::Job::filter(
-                w,
-                &vec![0.0; w.source_len as usize],
-                w.source_len,
-                1,
-                rpv_image::filter::Axis::Horizontal,
-                out.plan.settings.antiring,
-            )?;
-            tables.extend(job.params);
+            tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
         }
+        out.params[58] = tables.len() as u32;
+        out.params[59] = crate::transfer_table::INTERVALS as u32;
+        tables.extend(crate::transfer_table::pq_table());
         out.buffer((out.params.len() * 4) as u64)?;
         out.buffer((tables.len() * 4) as u64)?;
         out.buffer(upload_capacity.max(4))?;
@@ -407,24 +402,42 @@ impl Pipeline {
                         .size(16)]),
                 None,
             )?;
+            macro_rules! shader {
+                ($name:literal) => {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
+                };
+            }
+            let conversion = match self.plan.settings.color.transfer {
+                1 => shader!("production-convert-1"),
+                4 => shader!("production-convert-4"),
+                5 => shader!("production-convert-5"),
+                6 => shader!("production-convert-6"),
+                8 => shader!("production-convert-8"),
+                13 => shader!("production-convert-13"),
+                14 => shader!("production-convert-14"),
+                15 => shader!("production-convert-15"),
+                16 => shader!("production-convert-16"),
+                18 => shader!("production-convert-18"),
+                _ => return Err(Error::Invalid("unsupported transfer")),
+            };
+            let encode = if self.plan.settings.target.bit_depth <= 8 {
+                shader!("production-encode-8")
+            } else {
+                shader!("production-encode-16")
+            };
             for (index, bytes) in [
-                include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
+                conversion,
+                shader!("production-pass-1"),
+                shader!("production-pass-2"),
+                shader!("production-pass-3"),
+                encode,
+                shader!("production-pass-5"),
+                shader!("production-pass-6"),
+                shader!("production-pass-7"),
             ]
             .iter()
             .enumerate()
             {
-                if index != 0
-                    && index
-                        != if self.plan.settings.target.bit_depth <= 8 {
-                            1
-                        } else {
-                            2
-                        }
-                {
-                    continue;
-                }
                 let words =
                     ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
                 let shader = d.create_shader_module(
@@ -811,15 +824,7 @@ impl Pipeline {
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipelines[if mode == 4 {
-                    if self.plan.settings.target.bit_depth <= 8 {
-                        1
-                    } else {
-                        2
-                    }
-                } else {
-                    0
-                }],
+                self.pipelines[mode as usize],
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -931,12 +936,13 @@ impl Drop for Pipeline {
 mod tests {
     use super::*;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         ffi::c_void,
         mem::ManuallyDrop,
         sync::atomic::{AtomicBool, Ordering},
     };
     thread_local! { static TRANSITIONS: Cell<usize> = const { Cell::new(0) }; }
+    thread_local! { static BINDS: RefCell<Vec<vk::Pipeline>> = const { RefCell::new(Vec::new()) }; }
     unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
         let info = unsafe { &*info };
         if info.image_memory_barrier_count == 0 {
@@ -965,8 +971,9 @@ mod tests {
     unsafe extern "system" fn bind(
         _: vk::CommandBuffer,
         _: vk::PipelineBindPoint,
-        _: vk::Pipeline,
+        pipeline: vk::Pipeline,
     ) {
+        BINDS.with(|calls| calls.borrow_mut().push(pipeline));
     }
     unsafe extern "system" fn descriptors(
         _: vk::CommandBuffer,
@@ -1054,15 +1061,35 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 3],
+            pipelines: [vk::Pipeline::null(); 8],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 6],
+            sets: vec![vk::DescriptorSet::null(); 8],
             params: vec![],
             source: None,
             allocated: 0,
             upload_capacity: 0,
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn each_pass_binds_its_specialized_pipeline() {
+        use ash::vk::Handle;
+        let (_, mut pipeline) = fixture();
+        for (i, slot) in pipeline.pipelines.iter_mut().enumerate() {
+            *slot = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        BINDS.with(|calls| calls.borrow_mut().clear());
+        for mode in 0..8 {
+            unsafe {
+                pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
+            }
+        }
+        BINDS.with(|calls| {
+            assert_eq!(
+                *calls.borrow(),
+                (1..=8).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+            )
+        });
     }
     #[test]
     fn abandoned_recording_does_not_omit_initial_transitions() {

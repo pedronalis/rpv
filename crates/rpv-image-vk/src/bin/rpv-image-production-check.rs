@@ -54,6 +54,40 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         measure_peak: false,
     }
 }
+fn target_cases() -> Vec<(Settings, bool)> {
+    use rpv_image::OutputTransfer;
+    let mut cases = vec![];
+    for peak in [100.0, 203.0, 600.0, 1000.0] {
+        for black in [0.0, 0.05] {
+            for tone in [ToneMap::Bt2390, ToneMap::Spline] {
+                for transfer in [
+                    OutputTransfer::Bt1886,
+                    OutputTransfer::H273(16),
+                    OutputTransfer::H273(18),
+                ] {
+                    if transfer == OutputTransfer::H273(18) && (peak < 400.0 || black != 0.0) {
+                        continue;
+                    }
+                    let mut s = settings([33, 25], [65, 49], Packing::P010, 10, 2);
+                    s.target = Target {
+                        primaries: if transfer == OutputTransfer::Bt1886 {
+                            1
+                        } else {
+                            9
+                        },
+                        transfer,
+                        black_nits: black,
+                        peak_nits: peak,
+                        bit_depth: 10,
+                    };
+                    s.tone = tone;
+                    cases.push((s, false));
+                }
+            }
+        }
+    }
+    cases
+}
 fn fixture(s: &Settings, flat: bool) -> ([Vec<f64>; 3], Vec<u8>) {
     let src = s.source;
     let [w, h] = src.extent;
@@ -553,6 +587,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 cases.push((s, false));
             }
         }
+        "targets" => cases.extend(target_cases()),
         "4k" => {
             for (src, dst) in [
                 ([3840, 2160], [2560, 1440]),
@@ -775,6 +810,43 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn destination_coverage_includes_black_peak_transfer_and_both_tone_curves() {
+        let cases = target_cases();
+        assert_eq!(cases.len(), 36, "missing production destination oracles");
+        for (settings, flat) in &cases {
+            assert!(!flat);
+            Plan::new(settings.clone(), 0).unwrap();
+        }
+        for peak in [100.0, 203.0, 600.0, 1000.0] {
+            for black in [0.0, 0.05] {
+                for tone in [ToneMap::Bt2390, ToneMap::Spline] {
+                    for transfer in [
+                        rpv_image::OutputTransfer::Bt1886,
+                        rpv_image::OutputTransfer::H273(16),
+                    ] {
+                        assert_eq!(
+                            cases
+                                .iter()
+                                .filter(|(s, _)| s.target.peak_nits == peak
+                                    && s.target.black_nits == black
+                                    && s.tone == tone
+                                    && s.target.transfer == transfer)
+                                .count(),
+                            1
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|(s, _)| s.target.transfer == rpv_image::OutputTransfer::H273(18))
+                .count(),
+            4
+        );
+    }
     #[test]
     fn history_validation_after_recorder_cleanup_is_terminal() {
         let error = std::cell::Cell::new(false);

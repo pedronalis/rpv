@@ -75,7 +75,9 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(modes[-1], '4k')
         self.assertLess(modes.index('native'), modes.index('4k'))
         self.assertLess(modes.index('history'), modes.index('4k'))
-        self.assertEqual(sum(row[1] for row in suite.CASES), 3726571)
+        self.assertIn('targets',modes,'missing destination coverage')
+        self.assertLess(modes.index('targets'), modes.index('4k'))
+        self.assertEqual(sum(row[1] for row in suite.CASES), 4643851)
 
 
 if __name__ == '__main__':

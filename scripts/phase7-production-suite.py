@@ -16,7 +16,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 CASES = [('tiny', 512, 1), *[(f'matrix:{i}', 258464 if i < 4 else 64616, 20 if i < 4 else 5) for i in range(5)],
          ('native', 392160, 4), ('sampling', 888960, 10), ('locations', 588240, 6), ('overlay', 254736, 6), ('letterbox', 101920, 4), ('peak', 8523, 3),
-         ('history', 308856, 12), ('deband', 76440, 3), ('4k', 7752, 3)]
+         ('history', 308856, 12), ('deband', 76440, 3), ('targets', 917280, 36), ('4k', 7752, 3)]
 
 
 def digest(path):

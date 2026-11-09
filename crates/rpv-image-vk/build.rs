@@ -55,6 +55,24 @@ fn main() {
     ] {
         compile(&production.replace("FORMAT", format), name);
     }
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
+        compile(
+            &shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-convert-{transfer}"),
+        );
+    }
+    for mode in [1, 2, 3, 5, 6, 7] {
+        compile(
+            &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
+    for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
+        compile(
+            &shader_source::specialized(&production, 4, 1).replace("FORMAT", format),
+            &format!("production-encode-{depth}"),
+        );
+    }
     let source = std::fs::read_to_string("src/store.wgsl").unwrap();
     for (name, format) in [("store16", "rgba16float"), ("store32", "rgba32float")] {
         compile(&source.replace("FORMAT", format), name);

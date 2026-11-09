@@ -35,6 +35,19 @@ fn floats(values: &[f32]) -> Result<Vec<u32>> {
     Ok(values.iter().map(|v| v.to_bits()).collect())
 }
 impl Job {
+    /// Exercise the same normal-float residual carrier used by production images.
+    pub fn pair_carrier_probe(values: &[[[f32; 2]; 3]]) -> Result<Self> {
+        if values.is_empty() || values.len() > 65536 {
+            return Err(Error::Invalid("carrier probe count"));
+        }
+        let input: Vec<f32> = values.iter().flatten().flatten().copied().collect();
+        Ok(Self {
+            params: vec![16, (values.len() * 7) as u32],
+            input: floats(&input)?,
+            count: values.len() * 7,
+        })
+    }
+
     pub fn wide_trace(values: &[f32]) -> Result<Self> {
         let mut out = Self::wide_probe(values)?;
         out.params[0] = 15;
@@ -197,14 +210,43 @@ impl Job {
         }
         let input: Vec<f32> = codes.iter().flatten().copied().collect();
         let count = input.len();
+        let (kr, kb) = match source.matrix {
+            1 => (0.2126, 0.0722),
+            9 => (0.2627, 0.0593),
+            _ => (0.299, 0.114),
+        };
+        let mut params = vec![
+            2,
+            count as u32,
+            source.matrix as u32,
+            u32::from(source.range == Range::Full),
+            source.bit_depth as u32,
+        ];
+        for value in [kr, kb] {
+            let hi = value as f32;
+            params.extend([hi.to_bits(), ((value - f64::from(hi)) as f32).to_bits()]);
+        }
+        let shift = f64::from(1u32 << (source.bit_depth - 8));
+        let full = source.range == Range::Full;
+        let y_span = if full {
+            f64::from((1u32 << source.bit_depth) - 1)
+        } else {
+            219.0 * shift
+        };
+        let uv_span = if full { y_span } else { 224.0 * shift };
+        for value in [
+            1.0 / y_span,
+            1.0 / uv_span,
+            2.0 * (1.0 - kr),
+            2.0 * (1.0 - kb),
+            -2.0 * kb * (1.0 - kb) / (1.0 - kr - kb),
+            -2.0 * kr * (1.0 - kr) / (1.0 - kr - kb),
+        ] {
+            let hi = value as f32;
+            params.extend([hi.to_bits(), ((value - f64::from(hi)) as f32).to_bits()]);
+        }
         Ok(Self {
-            params: vec![
-                2,
-                count as u32,
-                source.matrix as u32,
-                u32::from(source.range == Range::Full),
-                source.bit_depth as u32,
-            ],
+            params,
             input: floats(&input)?,
             count,
         })
@@ -266,6 +308,18 @@ impl Job {
         });
         p.push((target.black_nits as f32).to_bits());
         p.push((target.peak_nits as f32).to_bits());
+        for v in transform.gamut_matrix().into_iter().flatten().chain(source) {
+            p.push(((v - f64::from(v as f32)) as f32).to_bits());
+        }
+        let gamma = 1.2 + 0.42 * (reference.hlg_peak_nits / 1000.0).log10() - 1.0;
+        p.extend([
+            (gamma as f32).to_bits(),
+            ((gamma - f64::from(gamma as f32)) as f32).to_bits(),
+        ]);
+        p.extend(
+            [reference.sdr_white_nits, reference.hlg_peak_nits]
+                .map(|v| ((v - f64::from(v as f32)) as f32).to_bits()),
+        );
         Ok(Self {
             params: p,
             count: input.len(),

@@ -36,6 +36,17 @@ have a separate 1 LSB bound and mean dither bias must stay within .01 LSB.
 The storage proof writes actual RGBA16F/RGBA32F Vulkan images and transfers them
 to readback buffers. On 615.78.08, 32F preserved 16640 component bits; 16F failed the
 precision gate in 7111 components. 32F is therefore the measured choice. Actual
-production allocations, image sampling, multi-pass reuse and performance remain
-unproved. In particular, the packed-buffer blend helper exceeds its 256 MiB limit
-at 3840x2160 and correctly rejects that job; production must use its GPU textures.
+production recorder now uses at most two RGBA32F images, a UNORM output and bounded
+persistent buffers. Its source/filter arithmetic preserves rounding residuals in
+an internal finite alpha carrier; tone restores ordinary alpha before overlays.
+All 16 production oracles pass 4,643,851 comparisons under the original gates,
+including native multiplanar images, 36 destination configurations and 4K.
+Actual production plus oracle allocations peak at 265,157,056 bytes, below 256 MiB.
+Run `scripts/phase7-production-suite.py <frozen-manifest>` for this separate gate.
+The old packed-buffer blend helper still rejects 4K and is not used by production.
+
+The player integration is opt-in (`--image-quality`). Numerical correctness and
+memory bounds do not prove presentation performance or visual acceptance: the
+measured 4K downscale still takes 5.705 ms, above the initial 2 ms target. Protected
+subtitle/audio timing precedes the queued same-frame mpv captures. See the phase 7
+plan for immutable candidates, negative controls and the remaining gates.

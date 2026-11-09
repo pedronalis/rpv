@@ -6,6 +6,7 @@ mod jobs;
 mod native_proof;
 pub mod production;
 pub mod production_proof;
+mod transfer_table;
 pub use image::Precision;
 mod permit;
 use ash::vk;

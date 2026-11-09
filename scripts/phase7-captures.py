@@ -89,7 +89,7 @@ def prepare(production_manifest):
     manifest=dict(player=production['player'],player_sha256=files[production['player']],
         production_manifest=str(production_path),production_state=str(production_path.parent/'proofs/state.json'),
         audio_manifest=str(audio_manifest),files=files,cases=rows,mpv_preset=preset(),
-        policy='Capture only after 6 subtitle timing +6 resources, 13 native-audio integrals, 15 production oracles; physical screen on120s and free isolated GPU. Legacy PSNR>=45dB. Images always need inspection; no automatic phase acceptance.',
+        policy='Capture only after 6 subtitle timing +6 resources, 13 native-audio integrals, 16 production oracles; physical screen on120s and free isolated GPU. Legacy PSNR>=45dB. Images always need inspection; no automatic phase acceptance.',
         coverage='Full-frame captures, no additional crop. Declared odd crop is covered separately by the native multiplanar production oracle, not these screenshots.',
         differences='RPV uses per-channel BT2390, measured99.8% PQ peak and PCG dither. mpv uses libplacebo perceptual tone mapping, fixed source peak and no dither. Report HDR differences; do not infer numerical equivalence.')
     path=OUT/'manifest.json';path.write_text(json.dumps(manifest,indent=2)+'\n');path.chmod(0o444)
