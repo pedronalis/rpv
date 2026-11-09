@@ -45,6 +45,30 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(guard.admissible(dict(short,child_pid=123),seq,[dict(dpmsStatus=False)],now))
         self.assertFalse(guard.admissible(dict(short,time='bad'),seq,[dict(dpmsStatus=False)],now))
 
+    def test_finished_sequence_requires_a_verified_matching_receipt_and_dark_outputs(self):
+        short=dict(state='STOPPED',candidate='x',exit_code=0,outcome=dict(state='PASSED'))
+        sequence=dict(state='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE',candidate='x')
+        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        receipt=dict(state='SUBTITLE_PROOFS_FINISHED',candidate='x')
+        self.assertTrue(guard.finished_window(short,sequence,monitors,receipt))
+        for altered in [None,dict(receipt,candidate='old'),dict(receipt,state='WAITING')]:
+            self.assertFalse(guard.finished_window(short,sequence,monitors,altered))
+        self.assertFalse(guard.finished_window(short,dict(sequence,state='NORMAL_RESOURCES_RUNNING'),monitors,receipt))
+        self.assertFalse(guard.finished_window(short,sequence,[dict(name='DP-4',dpmsStatus=True),monitors[1]],receipt))
+        self.assertFalse(guard.finished_window(dict(short,child_pid=123),sequence,monitors,receipt))
+
+    def test_audio_waiter_can_yield_only_with_a_fresh_pinned_waiting_state(self):
+        now=datetime.datetime.now().astimezone()
+        stopped=dict(MainPID='0',ActiveState='inactive')
+        active=dict(MainPID='123',ActiveState='active',Result='success')
+        state=dict(state='WAITING',candidate='audio',time=now.isoformat())
+        self.assertTrue(guard.audio_quiescent(stopped,None,None,now))
+        self.assertTrue(guard.audio_quiescent(active,state,'audio',now))
+        for changed in [dict(state,state='RUNNING'),dict(state,candidate='old'),dict(state,child_pid=321),dict(state,time=(now-datetime.timedelta(seconds=11)).isoformat())]:
+            self.assertFalse(guard.audio_quiescent(active,changed,'audio',now))
+        self.assertFalse(guard.audio_quiescent(active,state,None,now))
+        self.assertFalse(guard.audio_quiescent(dict(active,Result='exit-code'),state,'audio',now))
+
     def cpu_child(self,mode):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);helper=root/'helper.py';marker=root/'pid'

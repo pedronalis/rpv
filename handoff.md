@@ -1,3 +1,8 @@
+## Estado ativo — 08/11 23h10: três esperas em cadeia
+
+- Commits55576a8/8e3cd5e: recorderGPU e flag `--image-quality` defaultoff, CPU/Clippy/Windows/fmt/revisão verdes. Candidato oracle71fdd4f1…/player e88534ea… congelado, fontes idênticas antes/depois do build. Suite15casos/min3.726.571/0diferenças aguarda trava externa: `rpv-phase7-production-suite.service`, manifesto `target/phase7/production-candidate-20261108-2310/manifest.json` SHAc7faec21…; estado em proofs/state.json. NenhumaGPU nova nesta continuação.
+- 3.8 curta PASSED, sequência WAITING_FUNCTIONAL(a79f9ab…). A.3 agora armada em `rpv-native-audio-wait.service`, adaptador novo e manifesto `target/native-audio-integration/timing-after-startup/candidate/manifest.json` SHA793fb47f…; espera sequência3.8 terminar com6timings+6recursos/serviçoparado antes das13integrais6h20. Originais/pins antigos preservados. Guardaoffscreen14/suite4/adaptador6/helpersáudio17 testes verdes e revisão favorável. Próximo: capturasmpv/player automáticas após3.8/A.3 e numéricaGPU. Não encerrar nem relaxar gates; só parar cota/Xid, sempush.
+
 ## Estado ativo — 08/11 23h: grafo de texturas e flag preparados
 
 - Implementado recorder persistente RGBA32F com orçamento real256MiB antes de alocar, planos imutáveis, histórico de pico GPU e oráculo com imagens NV12/P010 reais. Player experimental `--image-quality` defaultoff: cache por identidade/metadata/geometria/overlay, leases/sync preservados e ASS/OSD linear. Código passou CPU/Clippy/Windows/fmt e revisão; GPU desta rota ainda não executou. Não marcar7.5/7.6 prontas.

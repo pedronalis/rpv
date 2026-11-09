@@ -7,6 +7,7 @@ proofs are waiting. Lighting a physical display immediately yields to phase3.
 import datetime
 import fcntl
 import importlib.util
+import hashlib
 import json
 import os
 import re
@@ -40,19 +41,68 @@ def admissible(short,sequence,monitors,now,expected=('DP-4','HDMI-A-4')):
     except (KeyError,ValueError,TypeError):return False
 
 
+def dark_outputs(monitors,expected=('DP-4','HDMI-A-4')):
+    return (len(monitors)==len(expected) and {m.get('name') for m in monitors}==set(expected)
+            and all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors))
+
+
+def finished_window(short,sequence,monitors,receipt):
+    return (isinstance(receipt,dict) and receipt.get('state')=='SUBTITLE_PROOFS_FINISHED'
+            and sequence.get('state')=='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE'
+            and short.get('state')=='STOPPED' and short.get('exit_code')==0
+            and (short.get('outcome') or {}).get('state')=='PASSED'
+            and short.get('child_pid') is None and sequence.get('child_pid') is None
+            and bool(receipt.get('candidate'))
+            and receipt['candidate']==sequence.get('candidate')==short.get('candidate')
+            and dark_outputs(monitors))
+
+
+def audio_quiescent(fields,state,candidate,now):
+    if fields.get('MainPID')=='0' and fields.get('ActiveState')=='inactive':return True
+    try:
+        return (fields.get('ActiveState')=='active' and int(fields['MainPID'])>0
+                and fields.get('Result')=='success' and bool(candidate)
+                and state.get('state')=='WAITING' and state.get('child_pid') is None
+                and state.get('candidate')==candidate
+                and 0 <= (now-datetime.datetime.fromisoformat(state['time'])).total_seconds()<10)
+    except (KeyError,TypeError,ValueError,AttributeError):return False
+
+
 def require_available():
     short=json.loads((ROOT/'target/phase3-8/startup-final-tools/wait-state.json').read_text())
     sequence=json.loads((ROOT/'target/phase3-8/startup-sequence/state.json').read_text())
-    if not admissible(short,sequence,phase3.observe_physical_monitors(),datetime.datetime.now().astimezone()):
-        raise phase3.GpuUnavailable('protected proof or physical display changed')
+    monitors=phase3.observe_physical_monitors()
+    if not admissible(short,sequence,monitors,datetime.datetime.now().astimezone()):
+        receipt=None
+        if sequence.get('state')=='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE' and dark_outputs(monitors):
+            spec=importlib.util.spec_from_file_location('audio_sequence_receipt',ROOT/'scripts/native-audio-after-startup.py')
+            adapter=importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
+            candidate_path=ROOT/'target/phase3-8/startup-final-candidate/manifest.json'
+            try:
+                receipt=adapter.phase3_snapshot(dict(phase3_candidate=short['candidate'],
+                    phase3_manifest_sha256=hashlib.sha256(candidate_path.read_bytes()).hexdigest()))
+            except (OSError,ValueError,KeyError,adapter.base.episode.GpuUnavailable) as error:
+                raise phase3.GpuUnavailable('subtitle completion receipt unavailable') from error
+        if not finished_window(short,sequence,monitors,receipt):
+            raise phase3.GpuUnavailable('protected proof or physical display changed')
     accepted=json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
     if accepted.get('state')!='ACCEPTED' or accepted.get('child_pid') is not None:
         raise phase3.GpuUnavailable('phase2 is not quiescent')
     units=['rpv-phase2-dpms-proof.service','rpv-native-audio-wait.service']
     for unit in units:
-        r=subprocess.run(['systemctl','--user','show',unit,'-p','MainPID','-p','ActiveState'],text=True,capture_output=True,check=True,timeout=2)
+        r=subprocess.run(['systemctl','--user','show',unit,'-p','MainPID','-p','ActiveState','-p','Result'],text=True,capture_output=True,check=True,timeout=2)
         fields=dict(line.split('=',1) for line in r.stdout.splitlines() if '=' in line)
-        if fields!={'MainPID':'0','ActiveState':'inactive'}:raise phase3.GpuUnavailable(unit+' active')
+        if unit=='rpv-native-audio-wait.service':
+            state=None;candidate=None
+            if fields.get('MainPID')!='0':
+                folder=ROOT/'target/native-audio-integration/timing-after-startup'
+                try:
+                    state=json.loads((folder/'wait-state.json').read_text())
+                    candidate=json.loads((folder/'candidate/manifest.json').read_text())['sha256']
+                except (OSError,ValueError,KeyError):pass
+            quiet=audio_quiescent(fields,state,candidate,datetime.datetime.now().astimezone())
+        else:quiet=fields.get('MainPID')=='0' and fields.get('ActiveState')=='inactive'
+        if not quiet:raise phase3.GpuUnavailable(unit+' active')
     if phase3.isolated_busy() or (ROOT/'target/GPU-XID-STOP').exists() or (LOCK.parent/'run/XID-ALERT').exists():
         raise phase3.GpuUnavailable('isolate/Xid blocks offscreen')
     ps=subprocess.run(['ps','-u',str(os.getuid()),'-o','comm='],text=True,capture_output=True,check=True,timeout=2)
