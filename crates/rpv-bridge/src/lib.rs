@@ -8,6 +8,8 @@
 #[cfg(not(windows))]
 mod ffmpeg;
 #[cfg(not(windows))]
+mod frame_metadata;
+#[cfg(not(windows))]
 pub use ffmpeg::*;
 
 #[cfg(any(windows, test))]

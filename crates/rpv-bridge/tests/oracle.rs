@@ -111,3 +111,19 @@ fn multichannel_center_reaches_both_stereo_channels() {
     assert!(energy[0] > 1.0 && energy[1] > 1.0, "{energy:?}");
     assert!((energy[0] - energy[1]).abs() < 1e-5);
 }
+
+#[test]
+fn demux_exposes_an_owned_video_metadata_snapshot() {
+    use rpv_core::Demuxer;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+    let demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == rpv_core::StreamKind::Video)
+        .unwrap()
+        .index;
+    let raw = demux.video_metadata(stream).expect("probe metadata");
+    drop(demux);
+    assert_eq!(raw.color.origin, rpv_core::video_metadata::Origin::Decoder);
+}

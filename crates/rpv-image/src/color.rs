@@ -350,6 +350,7 @@ fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
 pub enum Origin {
     Container,
     Bitstream,
+    Decoder,
     Preset,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,20 +361,21 @@ pub struct Tagged<T> {
 /// Integer units from ST 2086: xy / 50000, both luminances / 10000 nit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MasteringDisplay {
-    pub primaries: [[u16; 2]; 3],
-    pub white: [u16; 2],
-    pub max_luminance: u32,
-    pub min_luminance: u32,
+    pub primaries: Option<[[u16; 2]; 3]>,
+    pub white: Option<[u16; 2]>,
+    pub max_luminance: Option<u32>,
+    pub min_luminance: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentLight {
-    pub max_cll: u16,
-    pub max_fall: u16,
+    pub max_cll: Option<u16>,
+    pub max_fall: Option<u16>,
 }
 /// Additive transport contract. No producer is migrated until its transport tests pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameMetadata {
     pub color: Tagged<ColorSpec>,
+    pub presence: crate::metadata::ColorPresence,
     pub mastering: Option<Tagged<MasteringDisplay>>,
     pub light: Option<Tagged<ContentLight>>,
 }

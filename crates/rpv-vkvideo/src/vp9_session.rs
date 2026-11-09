@@ -191,11 +191,13 @@ impl Session {
             transfer,
             full_range: c.flags.color_range() != 0,
         };
-        self.gpu.slots[p.slot as usize] =
-            Some(
-                self.gpu
-                    .frame(image, p.pts, p.header.width, p.header.height, color, [0; 2]),
-            );
+        let mut metadata = rpv_core::VideoMetadata::decoded(color, c.BitDepth);
+        metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+        self.gpu.slots[p.slot as usize] = Some(
+            self.gpu
+                .frame(image, p.pts, p.header.width, p.header.height, color, [0; 2])
+                .with_metadata(metadata),
+        );
         Ok(success)
     }
     pub fn reset(&mut self) {

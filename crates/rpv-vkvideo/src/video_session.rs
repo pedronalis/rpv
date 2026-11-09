@@ -367,6 +367,14 @@ impl VideoSession {
                 _pool: self.pool.clone(),
             },
             crop,
+            metadata: Box::new(rpv_core::VideoMetadata::legacy(
+                color,
+                if self.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                    8
+                } else {
+                    10
+                },
+            )),
         }
     }
     pub fn reset(&mut self) {

@@ -360,14 +360,19 @@ impl Frame {
                 data,
             });
         }
-        VideoFrame {
+        VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: self.width as u32,
             height: self.height as u32,
             format: self.format(),
             color,
             planes,
-        }
+        })
+        .with_metadata({
+            let mut m = rpv_core::VideoMetadata::decoded(color, self.depth);
+            m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+            m
+        })
     }
 
     /// Copies the reconstructed rows and filter bookkeeping of `src` for one

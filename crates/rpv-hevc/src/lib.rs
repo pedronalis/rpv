@@ -15,6 +15,7 @@ pub struct Params {
 }
 #[derive(Clone, Debug)]
 pub struct Picture {
+    pub hdr: rpv_core::hdr::HdrState,
     pub header: ash::vk::native::StdVideoDecodeH265PictureInfo,
     pub bitstream: Vec<u8>,
     pub offsets: Vec<u32>,

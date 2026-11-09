@@ -156,7 +156,7 @@ impl Av1Decoder {
                     self.headers[p.slot as usize] = Some(p.header.clone());
                     self.live[p.slot as usize] = true;
                 }
-                Event::Output { slot, pts } => {
+                Event::Output { slot, pts, hdr } => {
                     let frame = if self.recovery.concealing() {
                         self.previous.clone()
                     } else {
@@ -166,6 +166,12 @@ impl Av1Decoder {
                     };
                     if let Some(mut f) = frame {
                         f.pts = pts;
+                        let mut metadata = f.metadata();
+                        hdr.apply_to(
+                            &mut metadata.decoded,
+                            rpv_core::video_metadata::Origin::Bitstream,
+                        );
+                        f = f.with_metadata(metadata);
                         if !self.recovery.concealing() {
                             let header = self.headers[slot as usize].as_ref().ok_or_else(|| {
                                 Error::Invalid("AV1 output without header".into())

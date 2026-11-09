@@ -1732,7 +1732,7 @@ impl Decoder {
                 planes.push(rpv_core::Plane { stride: w, data });
             }
         }
-        VideoFrame {
+        VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: self.visible_width as u32,
             height: self.visible_height as u32,
@@ -1744,7 +1744,7 @@ impl Decoder {
                 full_range: false,
             },
             planes,
-        }
+        })
     }
 
     pub fn has_frame(&self) -> bool {

@@ -95,3 +95,31 @@ fn external_corpus_rejects_replaced_vectors_even_with_seventeen_files() {
         "seventeen substituted vectors were accepted as FATE"
     );
 }
+
+#[test]
+fn frame_metadata_does_not_confuse_clamping_with_full_range() {
+    let mut decoder = Decoder::new();
+    decoder.send(&packets()[0]).unwrap();
+    let mut frame = VideoDecoder::receive(&mut decoder).unwrap().unwrap();
+    let mut container = rpv_core::video_metadata::FrameMetadata::unspecified(8);
+    container.color.origin = rpv_core::video_metadata::Origin::Container;
+    container.color.value.matrix = 9;
+    container.presence.matrix = true;
+    container.color.value.range = rpv_core::video_metadata::Range::Full;
+    container.presence.range = true;
+    frame.set_container_metadata(Some(container));
+    let raw = frame.metadata();
+    assert_eq!(
+        raw.decoded.color.value.matrix,
+        u16::from(frame.color.matrix)
+    );
+    assert!(raw.decoded.presence.matrix);
+    assert!(!raw.decoded.presence.range);
+    assert!(!raw.decoded.presence.primaries);
+    assert!(!raw.decoded.presence.transfer);
+    assert_eq!(raw.resolve(8).metadata.color.value.matrix, 5);
+    assert_eq!(
+        raw.resolve(8).metadata.color.value.range,
+        rpv_core::video_metadata::Range::Full
+    );
+}

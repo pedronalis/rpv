@@ -5,6 +5,7 @@
 use rpv_core::{container::*, *};
 use std::{collections::VecDeque, path::Path, time::Duration};
 mod codec;
+mod color;
 mod reorder;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ enum Encoding {
     Zlib,
 }
 struct Track {
+    video_metadata: Option<rpv_core::video_metadata::FrameMetadata>,
     codec_id: String,
     audio_coding: AudioCoding,
     number: u64,
@@ -687,6 +689,12 @@ struct Meta {
     duration_ticks: Option<f64>,
 }
 impl Demuxer for MkvDemuxer {
+    fn video_metadata(&self, stream: u32) -> Option<rpv_core::video_metadata::FrameMetadata> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)?
+            .video_metadata
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
@@ -926,6 +934,7 @@ fn parse_additions(children: &[(u64, &[u8])]) -> Vec<BlockAddition> {
     additions
 }
 fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
+    let mut video_metadata = None;
     let mut info = StreamInfo {
         index: 0,
         kind: StreamKind::Video,
@@ -969,6 +978,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                             info.width = u32::try_from(uint(value)?)
                                 .map_err(|_| invalid("width overflow"))?
                         }
+                        0x55b0 => video_metadata = Some(color::parse(value)?),
                         0xba => {
                             info.height = u32::try_from(uint(value)?)
                                 .map_err(|_| invalid("height overflow"))?
@@ -1084,6 +1094,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
         info.extradata = extradata;
     }
     Ok(Some(Track {
+        video_metadata,
         codec_id,
         audio_coding,
         number,

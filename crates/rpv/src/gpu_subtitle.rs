@@ -822,32 +822,34 @@ mod tests {
                     changed.prepare(&previous);
                     gpu.set_subtitles(changed);
                 }
-                let frame = rpv::playback::Frame::Cpu(rpv_core::VideoFrame {
-                    pts: i64::from(self.presented),
-                    width: 16,
-                    height: 16,
-                    format: rpv_core::PixelFormat::Yuv420p,
-                    color: rpv_core::ColorInfo {
-                        matrix: 1,
-                        primaries: 1,
-                        transfer: 1,
-                        full_range: false,
+                let frame = rpv::playback::Frame::Cpu(rpv_core::VideoFrame::new(
+                    rpv_core::VideoFrameParts {
+                        pts: i64::from(self.presented),
+                        width: 16,
+                        height: 16,
+                        format: rpv_core::PixelFormat::Yuv420p,
+                        color: rpv_core::ColorInfo {
+                            matrix: 1,
+                            primaries: 1,
+                            transfer: 1,
+                            full_range: false,
+                        },
+                        planes: vec![
+                            rpv_core::Plane {
+                                stride: 16,
+                                data: vec![16; 256],
+                            },
+                            rpv_core::Plane {
+                                stride: 8,
+                                data: vec![128; 64],
+                            },
+                            rpv_core::Plane {
+                                stride: 8,
+                                data: vec![128; 64],
+                            },
+                        ],
                     },
-                    planes: vec![
-                        rpv_core::Plane {
-                            stride: 16,
-                            data: vec![16; 256],
-                        },
-                        rpv_core::Plane {
-                            stride: 8,
-                            data: vec![128; 64],
-                        },
-                        rpv_core::Plane {
-                            stride: 8,
-                            data: vec![128; 64],
-                        },
-                    ],
-                });
+                ));
                 gpu.draw_video(&frame, None).unwrap();
                 if self.presented == 0 {
                     assert_eq!(gpu.subtitle_degradation(), (0, 0));

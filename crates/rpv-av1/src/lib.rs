@@ -11,6 +11,7 @@ pub use state::Parser;
 pub type Params = std::sync::Arc<sequence::Sequence>;
 #[derive(Clone, Debug)]
 pub struct Picture {
+    pub hdr: rpv_core::hdr::HdrState,
     pub header: std::sync::Arc<header::Header>,
     pub bitstream: Vec<u8>,
     pub offsets: Vec<u32>,
@@ -26,6 +27,12 @@ pub struct Picture {
 pub enum Event {
     Params(Params),
     Decode(Picture),
-    Output { slot: u8, pts: i64 },
-    Free { slot: u8 },
+    Output {
+        slot: u8,
+        pts: i64,
+        hdr: rpv_core::hdr::HdrState,
+    },
+    Free {
+        slot: u8,
+    },
 }

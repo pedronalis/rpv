@@ -28,8 +28,22 @@ pub struct GpuFrame {
     pub ready: (vk::Semaphore, u64),
     pub lease: Lease,
     pub crop: [u32; 2],
+    pub(crate) metadata: Box<rpv_core::VideoMetadata>,
 }
 impl GpuFrame {
+    pub fn metadata(&self) -> rpv_core::VideoMetadata {
+        *self.metadata
+    }
+    pub fn with_metadata(mut self, metadata: rpv_core::VideoMetadata) -> Self {
+        self.metadata = Box::new(metadata);
+        self
+    }
+    pub fn set_container_metadata(
+        &mut self,
+        metadata: Option<rpv_core::video_metadata::FrameMetadata>,
+    ) {
+        self.metadata.container = metadata;
+    }
     /// Test-only readback; a device error fails the comparison rather than substituting pixels.
     pub fn download(&self) -> VideoFrame {
         self.try_download().expect("Vulkan frame download failed")
@@ -159,7 +173,7 @@ impl GpuFrame {
         }
         let packed = staging.read()?;
         let [y, u, v] = unpack(&packed, y_size, uv_offset, uv_size, bytes);
-        Ok(VideoFrame {
+        Ok(VideoFrame::new(rpv_core::VideoFrameParts {
             pts: self.pts,
             width: self.width,
             height: self.height,
@@ -184,6 +198,7 @@ impl GpuFrame {
                 },
             ],
         })
+        .with_metadata(self.metadata()))
     }
 }
 

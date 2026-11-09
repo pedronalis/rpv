@@ -15,6 +15,21 @@ pub enum Frame {
     Gpu(GpuFrame),
 }
 impl Frame {
+    pub fn metadata(&self) -> VideoMetadata {
+        match self {
+            Self::Cpu(f) => f.metadata(),
+            Self::Gpu(f) => f.metadata(),
+        }
+    }
+    pub fn set_container_metadata(
+        &mut self,
+        metadata: Option<rpv_core::video_metadata::FrameMetadata>,
+    ) {
+        match self {
+            Self::Cpu(f) => f.set_container_metadata(metadata),
+            Self::Gpu(f) => f.set_container_metadata(metadata),
+        }
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -348,6 +363,7 @@ impl Decoder {
         })
     }
     fn queue_video(&mut self, mut frame: Frame) {
+        frame.set_container_metadata(self.demux.video_metadata(self.video_index));
         if self.video_time_base != self.time_base {
             let pts = (seconds(frame.pts(), self.video_time_base) * self.time_base.den as f64
                 / self.time_base.num as f64)

@@ -211,6 +211,7 @@ mod tests {
         };
         flags.set_is_intra(1);
         Picture {
+            hdr: Default::default(),
             header: s::StdVideoDecodeH264PictureInfo {
                 flags,
                 seq_parameter_set_id: 0,

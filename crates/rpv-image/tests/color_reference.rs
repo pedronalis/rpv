@@ -140,6 +140,7 @@ fn roundtrip_and_output_black_are_explicit() {
 fn metadata_absence_zero_and_provenance_remain_distinct() {
     use rpv_image::color::{ContentLight, FrameMetadata, Origin, Tagged};
     let a = FrameMetadata {
+        presence: Default::default(),
         color: Tagged {
             value: spec(16),
             origin: Origin::Bitstream,
@@ -150,8 +151,8 @@ fn metadata_absence_zero_and_provenance_remain_distinct() {
     let mut b = a;
     b.light = Some(Tagged {
         value: ContentLight {
-            max_cll: 0,
-            max_fall: 0,
+            max_cll: Some(0),
+            max_fall: Some(0),
         },
         origin: Origin::Container,
     });

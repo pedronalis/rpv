@@ -76,7 +76,7 @@ mod tests {
     use super::*;
     use rpv_core::{ColorInfo, Plane};
     fn frame() -> VideoFrame {
-        VideoFrame {
+        VideoFrame::new(rpv_core::VideoFrameParts {
             pts: 0,
             width: 3,
             height: 3,
@@ -101,7 +101,7 @@ mod tests {
                     data: vec![14, 15, 99, 16, 17],
                 },
             ],
-        }
+        })
     }
     #[test]
     fn odd_chroma_sizes_and_padded_rows_upload_only_native_samples() {

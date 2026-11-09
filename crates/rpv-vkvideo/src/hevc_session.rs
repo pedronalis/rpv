@@ -220,14 +220,43 @@ impl Session {
                 full_range: v.data.flags.video_full_range_flag() != 0,
             },
         );
-        self.gpu.slots[p.slot as usize] = Some(self.gpu.frame(
-            image,
-            p.pts,
-            a.width,
-            a.height,
+        let depth = if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+            8
+        } else {
+            10
+        };
+        let metadata = rpv_core::VideoMetadata::h26x(
             color,
-            [a.crop[0] * 2, a.crop[2] * 2],
-        ));
+            depth,
+            a.vui
+                .as_ref()
+                .is_some_and(|v| v.data.flags.colour_description_present_flag() != 0),
+            a.vui
+                .as_ref()
+                .is_some_and(|v| v.data.flags.video_signal_type_present_flag() != 0),
+            a.vui
+                .as_ref()
+                .filter(|v| v.data.flags.chroma_loc_info_present_flag() != 0)
+                .map(|v| {
+                    [
+                        v.data.chroma_sample_loc_type_top_field,
+                        v.data.chroma_sample_loc_type_bottom_field,
+                    ]
+                }),
+            p.hdr,
+        );
+        self.gpu.slots[p.slot as usize] = Some(
+            self.gpu
+                .frame(
+                    image,
+                    p.pts,
+                    a.width,
+                    a.height,
+                    color,
+                    [a.crop[0] * 2, a.crop[2] * 2],
+                )
+                .with_metadata(metadata),
+        );
         Ok(success)
     }
     pub fn reset(&mut self) {

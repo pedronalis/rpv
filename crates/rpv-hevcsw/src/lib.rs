@@ -37,7 +37,7 @@ pub struct Decoder {
     params: Option<Params>,
     store: BTreeMap<u8, decode::Stored>,
     ready: VecDeque<Arc<rpv_core::VideoFrame>>,
-    colors: BTreeMap<u8, ColorInfo>,
+    colors: BTreeMap<u8, (ColorInfo, rpv_core::VideoMetadata)>,
     threads: usize,
 }
 
@@ -155,6 +155,7 @@ impl Decoder {
                         crop,
                         refs_long,
                         color: color_of(&sps),
+                        metadata: metadata_of(&sps, picture.hdr),
                     });
                     jobs.push(Job {
                         picture,
@@ -190,7 +191,8 @@ impl Decoder {
                     let Some(frame) = completed.get(&id) else {
                         return Err(Error::Invalid("HEVC picture was not decoded".into()));
                     };
-                    self.colors.insert(meta[id].slot, meta[id].color);
+                    self.colors
+                        .insert(meta[id].slot, (meta[id].color, meta[id].metadata));
                     self.store.insert(
                         meta[id].slot,
                         decode::Stored {
@@ -207,7 +209,8 @@ impl Decoder {
                     let mut out = frame_from(&stored.frame, &sps, stored.crop);
                     out.pts = pts;
                     if let Some(color) = self.colors.get(&slot) {
-                        out.color = *color;
+                        out.color = color.0;
+                        out = out.with_metadata(color.1);
                     }
                     self.queue_frame(out)?;
                 }
@@ -242,7 +245,10 @@ impl Decoder {
                             stored.long = info.flags.used_for_long_term_reference() != 0;
                         }
                     }
-                    self.colors.insert(picture.slot, color_of(&sps));
+                    self.colors.insert(
+                        picture.slot,
+                        (color_of(&sps), metadata_of(&sps, picture.hdr)),
+                    );
                     self.store.insert(
                         picture.slot,
                         decode::Stored {
@@ -260,7 +266,8 @@ impl Decoder {
                     let mut out = frame_from(&stored.frame, &sps, stored.crop);
                     out.pts = pts;
                     if let Some(color) = self.colors.get(&slot) {
-                        out.color = *color;
+                        out.color = color.0;
+                        out = out.with_metadata(color.1);
                     }
                     self.queue_frame(out)?;
                 }
@@ -405,6 +412,7 @@ struct Job {
 }
 
 struct JobMeta {
+    metadata: rpv_core::VideoMetadata,
     slot: u8,
     crop: decode::Crop,
     refs_long: Vec<(u8, bool)>,
@@ -566,6 +574,24 @@ fn color_of(sps: &rpv_hevc::syntax::Sps) -> ColorInfo {
     )
 }
 
+fn metadata_of(sps: &Sps, hdr: rpv_core::hdr::HdrState) -> rpv_core::VideoMetadata {
+    let v = sps.vui.as_ref().map(|v| &v.data);
+    rpv_core::VideoMetadata::h26x(
+        color_of(sps),
+        8 + sps.data.bit_depth_luma_minus8,
+        v.is_some_and(|v| v.flags.colour_description_present_flag() != 0),
+        v.is_some_and(|v| v.flags.video_signal_type_present_flag() != 0),
+        v.filter(|v| v.flags.chroma_loc_info_present_flag() != 0)
+            .map(|v| {
+                [
+                    v.chroma_sample_loc_type_top_field,
+                    v.chroma_sample_loc_type_bottom_field,
+                ]
+            }),
+        hdr,
+    )
+}
+
 fn frame_from(decoded: &Frame, sps: &Sps, crop: decode::Crop) -> rpv_core::VideoFrame {
     let cw = crop.width;
     let ch = crop.height;
@@ -612,14 +638,14 @@ fn frame_from(decoded: &Frame, sps: &Sps, crop: decode::Crop) -> rpv_core::Video
         (3, 12) => PixelFormat::Yuv444p12,
         _ => PixelFormat::Yuv420p,
     };
-    rpv_core::VideoFrame {
+    rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
         pts: 0,
         width: cw as u32,
         height: ch as u32,
         format,
         color,
         planes,
-    }
+    })
 }
 
 impl VideoDecoder for Decoder {
@@ -636,20 +662,23 @@ impl VideoDecoder for Decoder {
 
     fn receive(&mut self) -> Result<Option<rpv_core::VideoFrame>> {
         Ok(self.ready.pop_front().map(|frame| {
-            Arc::try_unwrap(frame).unwrap_or_else(|frame| rpv_core::VideoFrame {
-                pts: frame.pts,
-                width: frame.width,
-                height: frame.height,
-                format: frame.format,
-                color: frame.color,
-                planes: frame
-                    .planes
-                    .iter()
-                    .map(|p| rpv_core::Plane {
-                        stride: p.stride,
-                        data: p.data.clone(),
-                    })
-                    .collect(),
+            Arc::try_unwrap(frame).unwrap_or_else(|frame| {
+                rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
+                    pts: frame.pts,
+                    width: frame.width,
+                    height: frame.height,
+                    format: frame.format,
+                    color: frame.color,
+                    planes: frame
+                        .planes
+                        .iter()
+                        .map(|p| rpv_core::Plane {
+                            stride: p.stride,
+                            data: p.data.clone(),
+                        })
+                        .collect(),
+                })
+                .with_metadata(frame.metadata())
             })
         }))
     }
@@ -694,7 +723,7 @@ mod contracts {
         }
     }
     fn frame() -> rpv_core::VideoFrame {
-        rpv_core::VideoFrame {
+        rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
             pts: 0,
             width: 2,
             height: 2,
@@ -719,7 +748,7 @@ mod contracts {
                     data: vec![0],
                 },
             ],
-        }
+        })
     }
     #[test]
     fn flush_discards_queued_output_and_reference_pictures() {
@@ -775,32 +804,49 @@ mod contracts {
     }
     #[test]
     fn delayed_output_keeps_its_original_picture_color() {
-        let mut decoder = Decoder::new(&info()).unwrap();
-        decoder.send(&packet()).unwrap();
-        decoder.ready.clear();
-        let slot = *decoder.store.keys().next().unwrap();
-        let original = decoder
-            .params
-            .as_ref()
-            .unwrap()
-            .sps
-            .vui
-            .as_ref()
-            .unwrap()
-            .data
-            .matrix_coeffs;
-        Arc::make_mut(&mut decoder.params.as_mut().unwrap().sps)
-            .vui
-            .as_mut()
-            .unwrap()
-            .data
-            .matrix_coeffs = 9;
-        decoder
-            .handle(vec![Event::Output { slot, pts: 77 }])
-            .unwrap();
-        let frame = decoder.receive().unwrap().unwrap();
-        assert_eq!(frame.pts, 77);
-        assert_eq!(frame.color.matrix, original);
+        for threads in [1, 2] {
+            let mut decoder = Decoder::with_threads(&info(), threads).unwrap();
+            let mut pkt = packet();
+            pkt.data = [vec![0, 0, 1, 78, 1, 144, 4, 3, 232, 0, 0, 128], pkt.data].concat();
+            decoder.send(&pkt).unwrap();
+            decoder.ready.clear();
+            let slot = *decoder.store.keys().next().unwrap();
+            let original = decoder
+                .params
+                .as_ref()
+                .unwrap()
+                .sps
+                .vui
+                .as_ref()
+                .unwrap()
+                .data
+                .matrix_coeffs;
+            Arc::make_mut(&mut decoder.params.as_mut().unwrap().sps)
+                .vui
+                .as_mut()
+                .unwrap()
+                .data
+                .matrix_coeffs = 9;
+            decoder
+                .handle(vec![Event::Output { slot, pts: 77 }])
+                .unwrap();
+            let frame = decoder.receive().unwrap().unwrap();
+            assert_eq!(frame.pts, 77);
+            assert_eq!(frame.color.matrix, original);
+            assert_eq!(
+                frame.metadata().decoded.color.value.matrix,
+                u16::from(original),
+                "metadata followed a newer SPS"
+            );
+            assert_eq!(
+                frame.metadata().decoded.light.unwrap().value.max_cll,
+                Some(1000)
+            );
+            assert_eq!(
+                frame.metadata().decoded.light.unwrap().value.max_fall,
+                Some(0)
+            );
+        }
     }
 
     #[test]

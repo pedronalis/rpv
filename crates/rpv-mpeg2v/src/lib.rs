@@ -480,23 +480,24 @@ impl Decoder {
             value
         });
         self.output_bytes += bytes;
-        self.output.push_back(VideoFrame {
-            pts,
-            width: width as u32,
-            height: height as u32,
-            format: if chroma_format == 1 {
-                PixelFormat::Yuv420p
-            } else {
-                PixelFormat::Yuv422p
-            },
-            color: ColorInfo {
-                matrix: if height > 576 { 1 } else { 5 },
-                primaries: 5,
-                transfer: 5,
-                full_range: false,
-            },
-            planes,
-        });
+        self.output
+            .push_back(VideoFrame::new(rpv_core::VideoFrameParts {
+                pts,
+                width: width as u32,
+                height: height as u32,
+                format: if chroma_format == 1 {
+                    PixelFormat::Yuv420p
+                } else {
+                    PixelFormat::Yuv422p
+                },
+                color: ColorInfo {
+                    matrix: if height > 576 { 1 } else { 5 },
+                    primaries: 5,
+                    transfer: 5,
+                    full_range: false,
+                },
+                planes,
+            }));
     }
 
     /// Releases the delayed reference frames before a sequence change, so the last

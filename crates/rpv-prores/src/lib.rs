@@ -772,7 +772,7 @@ fn assemble(header: &FrameHeader, fields: &[Field], pts: i64) -> VideoFrame {
     } else {
         PixelFormat::Yuv422p10
     };
-    VideoFrame {
+    VideoFrame::new(rpv_core::VideoFrameParts {
         pts,
         width: header.width as u32,
         height: header.height as u32,
@@ -792,7 +792,13 @@ fn assemble(header: &FrameHeader, fields: &[Field], pts: i64) -> VideoFrame {
                 data: v,
             },
         ],
-    }
+    })
+    .with_metadata({
+        let mut m = rpv_core::VideoMetadata::decoded(header.color, 10);
+        m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+        m.decoded.presence.range = false;
+        m
+    })
 }
 
 fn decode_packet(packet: &Packet) -> Result<VideoFrame> {

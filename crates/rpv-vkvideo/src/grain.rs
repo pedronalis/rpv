@@ -572,6 +572,7 @@ impl Engine {
                 _pool: self.pool.clone(),
             },
             crop: [0; 2],
+            metadata: Box::new(input.metadata()),
         })
     }
 }

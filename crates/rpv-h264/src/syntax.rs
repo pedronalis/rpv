@@ -64,6 +64,7 @@ pub struct Vui {
     pub sar: [u16; 2],
     pub overscan: Option<bool>,
     pub video_format: u8,
+    pub video_signal: bool,
     pub color: ColorInfo,
     pub colour_description: bool,
     pub chroma_loc: Option<[u8; 2]>,
@@ -355,6 +356,7 @@ fn parse_vui(r: &mut BitReader<'_>, max_refs: u8) -> Result<Vui> {
         sar: [0; 2],
         overscan: None,
         video_format: 5,
+        video_signal: false,
         color: ColorInfo {
             matrix: 2,
             primaries: 2,
@@ -382,7 +384,8 @@ fn parse_vui(r: &mut BitReader<'_>, max_refs: u8) -> Result<Vui> {
     if r.flag()? {
         v.overscan = Some(r.flag()?);
     }
-    if r.flag()? {
+    v.video_signal = r.flag()?;
+    if v.video_signal {
         v.video_format = r.u(3)? as u8;
         v.color.full_range = r.flag()?;
         v.colour_description = r.flag()?;

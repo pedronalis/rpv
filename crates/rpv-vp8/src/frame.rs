@@ -118,7 +118,7 @@ impl Frame {
             }
             planes.push(Plane { stride: pw, data });
         }
-        VideoFrame {
+        VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: visible_w,
             height: visible_h,
@@ -130,6 +130,6 @@ impl Frame {
                 full_range: false,
             },
             planes,
-        }
+        })
     }
 }

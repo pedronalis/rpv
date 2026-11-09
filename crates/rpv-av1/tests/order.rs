@@ -26,7 +26,7 @@ fn fixture_outputs_match_software_and_only_read_live_reference_slots() {
                     live[p.slot as usize] = true;
                     decodes += 1;
                 }
-                rpv_av1::Event::Output { slot, pts } => {
+                rpv_av1::Event::Output { slot, pts, .. } => {
                     assert!(live[slot as usize]);
                     got.push(pts);
                 }

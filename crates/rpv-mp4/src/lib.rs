@@ -1,4 +1,5 @@
 //! Bounded ISO BMFF demuxing: sample tables, fragmented runs and basic edit lists.
+mod color;
 use rpv_core::{
     container::{Input, invalid},
     *,
@@ -101,6 +102,7 @@ struct Defaults {
     flags: u32,
 }
 struct Track {
+    video_metadata: Option<rpv_core::video_metadata::FrameMetadata>,
     id: u32,
     info: StreamInfo,
     shift: i64,
@@ -332,6 +334,12 @@ impl Mp4Demuxer {
     }
 }
 impl Demuxer for Mp4Demuxer {
+    fn video_metadata(&self, stream: u32) -> Option<rpv_core::video_metadata::FrameMetadata> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)?
+            .video_metadata
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -529,7 +537,8 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         channels: 0,
     };
     let stbl = child(child(mdia, b"minf")?, b"stbl")?;
-    parse_description(child(stbl, b"stsd")?, &mut info)?;
+    let mut video_metadata = None;
+    parse_description(child(stbl, b"stsd")?, &mut info, &mut video_metadata)?;
     let mut shift = 0;
     let mut trim_start = 0u64;
     let mut edit_end = None;
@@ -585,6 +594,7 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
         }
     }
     let mut track = Track {
+        video_metadata,
         id,
         info,
         shift,
@@ -669,7 +679,11 @@ fn itunsmpb_priming(movie: &[u8]) -> Option<u64> {
     None
 }
 
-fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
+fn parse_description(
+    data: &[u8],
+    info: &mut StreamInfo,
+    metadata: &mut Option<rpv_core::video_metadata::FrameMetadata>,
+) -> Result<()> {
     // With several descriptions the first one decides the codec, as most players do.
     let list = atoms(
         data.get(8..).ok_or_else(|| invalid("sample description"))?,
@@ -752,6 +766,7 @@ fn parse_description(data: &[u8], info: &mut StreamInfo) -> Result<()> {
         .get(start..)
         .ok_or_else(|| invalid("truncated sample entry"))?;
     for c in atoms(children, 0)? {
+        color::update(&c.kind, c.data, metadata);
         match &c.kind {
             b"avcC" | b"hvcC" | b"av1C" => info.extradata = c.data.to_vec(),
             b"alac" => {

@@ -1,3 +1,6 @@
+pub mod hdr;
+pub mod video_metadata;
+pub use video_metadata::VideoMetadata;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -134,6 +137,10 @@ pub trait Demuxer: Send {
     fn packet_stream_info(&self, _selected: u32) -> Option<PacketStreamInfo<'_>> {
         None
     }
+    /// Raw color/HDR declarations of this track, separate from decoded pictures.
+    fn video_metadata(&self, _stream: u32) -> Option<video_metadata::FrameMetadata> {
+        None
+    }
     /// Block alignment and coded bitrate; absent when the codec carries them itself.
     fn audio_coding(&self, _stream: u32) -> AudioCoding {
         AudioCoding::default()
@@ -186,13 +193,46 @@ pub struct Plane {
     pub data: Vec<u8>,
 }
 
-pub struct VideoFrame {
+pub struct VideoFrameParts {
     pub pts: i64,
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
     pub color: ColorInfo,
     pub planes: Vec<Plane>,
+}
+
+pub struct VideoFrame {
+    metadata: Box<VideoMetadata>,
+    pub pts: i64,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub color: ColorInfo,
+    pub planes: Vec<Plane>,
+}
+impl VideoFrame {
+    pub fn new(parts: VideoFrameParts) -> Self {
+        Self {
+            metadata: Box::new(VideoMetadata::legacy(parts.color, parts.format.bit_depth())),
+            pts: parts.pts,
+            width: parts.width,
+            height: parts.height,
+            format: parts.format,
+            color: parts.color,
+            planes: parts.planes,
+        }
+    }
+    pub fn metadata(&self) -> VideoMetadata {
+        *self.metadata
+    }
+    pub fn with_metadata(mut self, metadata: VideoMetadata) -> Self {
+        self.metadata = Box::new(metadata);
+        self
+    }
+    pub fn set_container_metadata(&mut self, container: Option<video_metadata::FrameMetadata>) {
+        self.metadata.container = container;
+    }
 }
 
 pub struct AudioFrame {

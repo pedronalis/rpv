@@ -1619,6 +1619,9 @@ dependencies = [
 [[package]]
 name = "rpv-core"
 version = "0.1.0"
+dependencies = [
+ "rpv-image",
+]
 
 [[package]]
 name = "rpv-dnxhd"

@@ -419,14 +419,14 @@ impl Frame {
             }
             planes.push(Plane { stride, data });
         }
-        Ok(VideoFrame {
+        Ok(VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: header.width as u32,
             height: header.height as u32,
             format,
             color: header.color,
             planes,
-        })
+        }))
     }
 }
 

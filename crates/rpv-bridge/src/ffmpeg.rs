@@ -109,6 +109,7 @@ fn codec_name(codec: &Codec) -> &str {
 pub struct BridgeDemuxer {
     ctx: *mut av::AVFormatContext,
     streams: Vec<StreamInfo>,
+    video_metadata: std::collections::BTreeMap<u32, rpv_core::video_metadata::FrameMetadata>,
     attachments: Vec<Attachment>,
 }
 // The context is uniquely owned and only used through &mut self after construction.
@@ -163,6 +164,7 @@ impl BridgeDemuxer {
         let mut this = Self {
             ctx,
             streams: vec![],
+            video_metadata: Default::default(),
             attachments: vec![],
         };
         unsafe {
@@ -184,6 +186,10 @@ impl BridgeDemuxer {
                     av::AVMediaType::AVMEDIA_TYPE_SUBTITLE => StreamKind::Subtitle,
                     _ => continue,
                 };
+                if kind == StreamKind::Video {
+                    this.video_metadata
+                        .insert(i as u32, crate::frame_metadata::codecpar(p)?);
+                }
                 this.streams.push(StreamInfo {
                     index: i as u32,
                     kind,
@@ -212,6 +218,9 @@ impl BridgeDemuxer {
     }
 }
 impl Demuxer for BridgeDemuxer {
+    fn video_metadata(&self, stream: u32) -> Option<rpv_core::video_metadata::FrameMetadata> {
+        self.video_metadata.get(&stream).copied()
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         if !self
             .streams
@@ -457,23 +466,26 @@ impl VideoDecoder for BridgeVideoDecoder {
                 }
                 planes.push(Plane { stride, data });
             }
-            Ok(Some(VideoFrame {
-                pts: if f.best_effort_timestamp == av::AV_NOPTS_VALUE {
-                    0
-                } else {
-                    f.best_effort_timestamp
-                },
-                width: f.width as u32,
-                height: f.height as u32,
-                format,
-                color: ColorInfo {
-                    matrix: f.colorspace as u8,
-                    primaries: f.color_primaries as u8,
-                    transfer: f.color_trc as u8,
-                    full_range: f.color_range == av::AVColorRange::AVCOL_RANGE_JPEG,
-                },
-                planes,
-            }))
+            Ok(Some(
+                VideoFrame::new(rpv_core::VideoFrameParts {
+                    pts: if f.best_effort_timestamp == av::AV_NOPTS_VALUE {
+                        0
+                    } else {
+                        f.best_effort_timestamp
+                    },
+                    width: f.width as u32,
+                    height: f.height as u32,
+                    format,
+                    color: ColorInfo {
+                        matrix: f.colorspace as u8,
+                        primaries: f.color_primaries as u8,
+                        transfer: f.color_trc as u8,
+                        full_range: f.color_range == av::AVColorRange::AVCOL_RANGE_JPEG,
+                    },
+                    planes,
+                })
+                .with_metadata(crate::frame_metadata::snapshot(f, format.bit_depth())),
+            ))
         }
     }
 }

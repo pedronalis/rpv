@@ -19,6 +19,7 @@ struct Entry {
 }
 #[derive(Clone)]
 struct Pending {
+    hdr: rpv_core::hdr::HdrState,
     slice: Slice,
     params: Params,
     bytes: Vec<u8>,
@@ -44,6 +45,8 @@ impl Pending {
 }
 #[derive(Clone)]
 pub struct Parser {
+    initial_hdr: rpv_core::hdr::HdrState,
+    hdr: rpv_core::hdr::HdrState,
     vps: BTreeMap<u8, Arc<Vps>>,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Vec<u8>>,
@@ -64,6 +67,8 @@ impl Parser {
             return Err(Error::Unsupported("not HEVC".into()));
         }
         let mut out = Self {
+            initial_hdr: Default::default(),
+            hdr: rpv_core::hdr::HdrState::default(),
             vps: BTreeMap::new(),
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
@@ -104,6 +109,7 @@ impl Parser {
                 out.parameter(nal)?;
             }
         }
+        out.initial_hdr = out.hdr;
         Ok(out)
     }
     fn parameter(&mut self, nal: &[u8]) -> Result<()> {
@@ -111,6 +117,9 @@ impl Parser {
             return Ok(());
         }
         match syntax::nal_header(nal)?.0 {
+            39 | 40 => {
+                self.hdr.sei(&nal[2..]);
+            }
             32 => {
                 let v = syntax::vps(nal)?;
                 self.vps
@@ -198,6 +207,7 @@ impl Parser {
                     }
                     if first {
                         self.pending = Some(Pending {
+                            hdr: self.hdr,
                             slice: parsed.clone(),
                             params,
                             bytes: Vec::new(),
@@ -211,6 +221,17 @@ impl Parser {
                         .as_mut()
                         .ok_or_else(|| invalid("HEVC slice has no first segment"))?;
                     pending.append(nal, parsed.address)?;
+                }
+                39 => {
+                    self.finish_picture(&mut out)?;
+                    self.hdr.sei(&nal[2..]);
+                }
+                40 => {
+                    if self.hdr.sei(&nal[2..])
+                        && let Some(p) = &mut self.pending
+                    {
+                        p.hdr = self.hdr;
+                    }
                 }
                 36 | 37 => {
                     self.finish_picture(&mut out)?;
@@ -396,6 +417,7 @@ impl Parser {
             self.active = Some((self.generation, h.pps_id));
         }
         out.push(Event::Decode(Picture {
+            hdr: p.hdr,
             header,
             bitstream: p.bytes,
             offsets: p.offsets,
@@ -481,6 +503,7 @@ impl Parser {
         out
     }
     pub fn reset(&mut self) {
+        self.hdr = self.initial_hdr;
         self.dpb.clear();
         self.pending = None;
         self.prev_poc = 0;
@@ -569,6 +592,7 @@ mod tests {
         s.coded_height = 1080;
         s.profile.general_level_idc = 0;
         let mut p = Pending {
+            hdr: rpv_core::hdr::HdrState::default(),
             slice: header(),
             params,
             bytes: Vec::new(),
@@ -587,6 +611,7 @@ mod tests {
         s.coded_width = 8;
         s.coded_height = 8;
         let mut p = Pending {
+            hdr: rpv_core::hdr::HdrState::default(),
             slice: header(),
             params,
             bytes: Vec::new(),
@@ -636,6 +661,7 @@ mod tests {
                 );
             }
             parser.pending = Some(Pending {
+                hdr: rpv_core::hdr::HdrState::default(),
                 slice: h,
                 params,
                 bytes: vec![0, 0, 1, 2, 1, 0x80],

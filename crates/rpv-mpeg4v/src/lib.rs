@@ -479,7 +479,7 @@ impl Decoder {
             u.extend_from_slice(&frame.u[row * cstride..row * cstride + cwidth]);
             v.extend_from_slice(&frame.v[row * cstride..row * cstride + cwidth]);
         }
-        Some(VideoFrame {
+        Some(VideoFrame::new(rpv_core::VideoFrameParts {
             pts: frame.pts.unwrap_or(frame.time),
             width: width as u32,
             height: height as u32,
@@ -504,7 +504,7 @@ impl Decoder {
                     data: v,
                 },
             ],
-        })
+        }))
     }
 }
 

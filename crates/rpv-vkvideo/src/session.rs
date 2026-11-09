@@ -258,14 +258,31 @@ impl Session {
             },
             |v| v.color,
         );
-        self.gpu.slots[p.slot as usize] = Some(self.gpu.frame(
-            image,
-            p.pts,
-            a.width,
-            a.height,
+        let depth = if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+            8
+        } else {
+            10
+        };
+        let metadata = rpv_core::VideoMetadata::h26x(
             color,
-            [a.crop[0] * 2, a.crop[2] * if a.frame_only { 2 } else { 4 }],
-        ));
+            depth,
+            a.vui.as_ref().is_some_and(|v| v.colour_description),
+            a.vui.as_ref().is_some_and(|v| v.video_signal),
+            a.vui.as_ref().and_then(|v| v.chroma_loc),
+            p.hdr,
+        );
+        self.gpu.slots[p.slot as usize] = Some(
+            self.gpu
+                .frame(
+                    image,
+                    p.pts,
+                    a.width,
+                    a.height,
+                    color,
+                    [a.crop[0] * 2, a.crop[2] * if a.frame_only { 2 } else { 4 }],
+                )
+                .with_metadata(metadata),
+        );
         Ok(successful)
     }
     pub fn reset(&mut self) {

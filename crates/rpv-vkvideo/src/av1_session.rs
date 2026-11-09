@@ -242,14 +242,39 @@ impl Session {
             transfer: c.transfer_characteristics as u8,
             full_range: c.flags.color_range() != 0,
         };
-        self.gpu.slots[p.slot as usize] = Some(self.gpu.frame(
-            image,
-            p.pts,
-            p.header.upscaled,
-            p.header.height,
+        let mut metadata = rpv_core::VideoMetadata::decoded(
             color,
-            [0; 2],
-        ));
+            if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                8
+            } else {
+                10
+            },
+        );
+        metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+        p.hdr.apply_to(
+            &mut metadata.decoded,
+            rpv_core::video_metadata::Origin::Bitstream,
+        );
+        metadata.decoded.color.value.chroma_location = match c.chroma_sample_position {
+            1 => Some(rpv_core::video_metadata::ChromaLocation::Left),
+            2 => Some(rpv_core::video_metadata::ChromaLocation::TopLeft),
+            3 => Some(rpv_core::video_metadata::ChromaLocation::Unknown(3)),
+            _ => None,
+        };
+        metadata.decoded.presence.chroma_location =
+            metadata.decoded.color.value.chroma_location.is_some();
+        self.gpu.slots[p.slot as usize] = Some(
+            self.gpu
+                .frame(
+                    image,
+                    p.pts,
+                    p.header.upscaled,
+                    p.header.height,
+                    color,
+                    [0; 2],
+                )
+                .with_metadata(metadata),
+        );
         Ok(success)
     }
     pub fn reset(&mut self) {

@@ -22,6 +22,7 @@ struct Entry {
 }
 #[derive(Clone)]
 struct Pending {
+    hdr: rpv_core::hdr::HdrState,
     slice: Slice,
     all_intra: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
@@ -32,6 +33,8 @@ struct Pending {
 }
 #[derive(Clone)]
 pub struct Parser {
+    initial_hdr: rpv_core::hdr::HdrState,
+    hdr: rpv_core::hdr::HdrState,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
     length_size: usize,
@@ -49,6 +52,8 @@ impl Parser {
             return Err(Error::Unsupported("not H.264".into()));
         }
         let mut p = Self {
+            initial_hdr: Default::default(),
+            hdr: rpv_core::hdr::HdrState::default(),
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
             length_size: 0,
@@ -86,6 +91,7 @@ impl Parser {
                 p.parameter(nal)?;
             }
         }
+        p.initial_hdr = p.hdr;
         Ok(p)
     }
     pub fn pending_random_access(&self) -> bool {
@@ -102,6 +108,9 @@ impl Parser {
     }
     fn parameter(&mut self, nal: &[u8]) -> Result<()> {
         match nal.first().map(|n| n & 31) {
+            Some(6) => {
+                self.hdr.sei(&nal[1..]);
+            }
             Some(7) => {
                 let s = syntax::parse_sps(nal)?;
                 self.sps.insert(s.id, Arc::new(s));
@@ -167,6 +176,7 @@ impl Parser {
                     let intra = matches!(slice.kind, 2 | 4);
                     let p = self.pending.get_or_insert_with(|| Pending {
                         all_intra: true,
+                        hdr: self.hdr,
                         recovery: self.recovery.take(),
                         slice,
                         params: Params { sps, pps },
@@ -186,6 +196,7 @@ impl Parser {
                 3 | 4 => return Err(Error::Unsupported("H.264 data partitioning".into())),
                 6 => {
                     self.finish_pending(&mut out)?;
+                    self.hdr.sei(&nal[1..]);
                     if let Some(point) = crate::sei::recovery_point(nal)? {
                         self.recovery = Some(point);
                     }
@@ -212,6 +223,7 @@ impl Parser {
             pts,
             all_intra,
             recovery,
+            hdr,
         } = pending;
         let sps = &p.sps;
         let complementary = self
@@ -270,6 +282,7 @@ impl Parser {
                     };
                     let header = picture_header(&inferred, sps.id, p.pps.id, poc);
                     out.push(Event::Decode(Picture {
+                        hdr,
                         header,
                         bitstream: Vec::new(),
                         offsets: Vec::new(),
@@ -302,6 +315,7 @@ impl Parser {
             .flags
             .set_complementary_field_pair(complementary.is_some() as u32);
         out.push(Event::Decode(Picture {
+            hdr,
             header,
             bitstream,
             offsets,
@@ -558,6 +572,7 @@ impl Parser {
         Ok(events)
     }
     pub fn reset(&mut self) {
+        self.hdr = self.initial_hdr;
         self.recovery = None;
         self.pending = None;
         self.dpb.clear();

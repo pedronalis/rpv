@@ -10,6 +10,7 @@ use rpv_core::{Codec, Error, Packet, Result, StreamInfo, bits::BitReader};
 use std::sync::Arc;
 #[derive(Clone)]
 struct Pending {
+    hdr: rpv_core::hdr::HdrState,
     header: Arc<Header>,
     params: Params,
     bytes: Vec<u8>,
@@ -21,13 +22,15 @@ struct Pending {
 }
 #[derive(Clone)]
 pub struct Parser {
+    initial_hdr: rpv_core::hdr::HdrState,
+    hdr: rpv_core::hdr::HdrState,
     seq: Option<Params>,
     seq_bytes: Vec<u8>,
     active: Option<Params>,
     refs: [Option<Reference>; 8],
     live: [bool; 16],
     pending: Option<Pending>,
-    presentation: Option<(u8, u8, i64)>,
+    presentation: Option<(u8, u8, i64, rpv_core::hdr::HdrState)>,
     recovering: bool,
     discarded: bool,
     skipping_frame: bool,
@@ -38,6 +41,8 @@ impl Parser {
             return Err(Error::Unsupported("not AV1".into()));
         }
         let mut p = Self {
+            initial_hdr: Default::default(),
+            hdr: rpv_core::hdr::HdrState::default(),
             seq: None,
             seq_bytes: Vec::new(),
             active: None,
@@ -59,10 +64,14 @@ impl Parser {
             extra
         };
         for o in obu::parse(bytes)? {
+            if o.kind == 5 {
+                p.hdr.av1(o.payload);
+            }
             if o.kind == 1 {
                 p.sequence(o.payload)?;
             }
         }
+        p.initial_hdr = p.hdr;
         Ok(p)
     }
     fn sequence(&mut self, payload: &[u8]) -> Result<()> {
@@ -108,6 +117,12 @@ impl Parser {
             }
             match o.kind {
                 1 => self.sequence(o.payload)?,
+                5 => {
+                    self.hdr.av1(o.payload);
+                    if let Some(p) = &mut self.pending {
+                        p.hdr = self.hdr;
+                    }
+                }
                 2 => {
                     if !o.payload.is_empty() || self.pending.is_some() {
                         return Err(invalid("AV1 invalid temporal delimiter"));
@@ -163,6 +178,7 @@ impl Parser {
                     self.free_unused(&mut out);
                     let bits = h.header_bits;
                     self.pending = Some(Pending {
+                        hdr: self.hdr,
                         header: Arc::new(h),
                         params,
                         bytes: o.bytes.to_vec(),
@@ -348,7 +364,7 @@ impl Parser {
         if h.show
             && self
                 .presentation
-                .is_some_and(|(spatial, _, _)| h.spatial >= spatial)
+                .is_some_and(|(spatial, _, _, _)| h.spatial >= spatial)
         {
             self.presentation = None;
             self.free_unused(out);
@@ -369,6 +385,7 @@ impl Parser {
         }
         self.live[slot as usize] = true;
         out.push(Event::Decode(Picture {
+            hdr: p.hdr,
             header: p.header.clone(),
             bitstream: p.bytes,
             offsets: p.offsets,
@@ -413,13 +430,16 @@ impl Parser {
         Ok(())
     }
     fn present(&mut self, spatial: u8, slot: u8, pts: i64) {
-        if self.presentation.is_none_or(|(old, _, _)| spatial >= old) {
-            self.presentation = Some((spatial, slot, pts));
+        if self
+            .presentation
+            .is_none_or(|(old, _, _, _)| spatial >= old)
+        {
+            self.presentation = Some((spatial, slot, pts, self.hdr));
         }
     }
     fn output_presentation(&mut self, out: &mut Vec<Event>) {
-        if let Some((_, slot, pts)) = self.presentation.take() {
-            out.push(Event::Output { slot, pts });
+        if let Some((_, slot, pts, hdr)) = self.presentation.take() {
+            out.push(Event::Output { slot, pts, hdr });
         }
         self.free_unused(out);
     }
@@ -428,7 +448,7 @@ impl Parser {
             if self.live[slot]
                 && self
                     .presentation
-                    .is_none_or(|(_, pending, _)| pending as usize != slot)
+                    .is_none_or(|(_, pending, _, _)| pending as usize != slot)
                 && !self.refs.iter().flatten().any(|v| v.slot as usize == slot)
             {
                 self.live[slot] = false;
@@ -444,6 +464,7 @@ impl Parser {
         out
     }
     pub fn reset(&mut self) {
+        self.hdr = self.initial_hdr;
         self.recovering = false;
         self.discarded = false;
         self.skipping_frame = false;
@@ -523,7 +544,7 @@ mod slot_tests {
             })
         });
         parser.live[..9].fill(true);
-        parser.presentation = Some((0, 8, 0));
+        parser.presentation = Some((0, 8, 0, Default::default()));
         let mut h = (*first.header).clone();
         h.data.frame_type = 1;
         h.data.refresh_frame_flags = 0;
@@ -531,6 +552,7 @@ mod slot_tests {
         h.show = true;
         h.spatial = 1;
         parser.pending = Some(Pending {
+            hdr: rpv_core::hdr::HdrState::default(),
             header: Arc::new(h),
             params,
             bytes: first.bitstream,
@@ -557,7 +579,7 @@ mod slot_tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e,Event::Output{slot:s,pts:1} if *s==slot))
+                .any(|e| matches!(e,Event::Output{slot:s,pts:1,..} if *s==slot))
         );
     }
 }

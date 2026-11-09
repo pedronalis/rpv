@@ -1096,6 +1096,11 @@ impl Decoder {
             let mut vf = current.to_video(pts, self.visible_w, self.visible_h);
             vf.color.matrix = self.color.0;
             vf.color.full_range = self.color.1;
+            let mut metadata = rpv_core::VideoMetadata::legacy(vf.color, 8);
+            metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+            metadata.decoded.presence.matrix = self.color.0 == 5;
+            // RFC6386 9.2: clamping_type does not signal limited/full range.
+            vf = vf.with_metadata(metadata);
             self.out.push_back(vf);
         }
         Ok(())

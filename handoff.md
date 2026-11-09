@@ -1,3 +1,9 @@
+## Estado ativo — 08/11: transporte de metadados da fase7
+
+- Quadros CPU/GPU carregam snapshots tipados por campo, com presença/origem e HDR parcial; MKV/MP4/ponte/parsers/Vulkan ligados. Busca restaura baseline, HEVC software preserva metadata por slot nas duas rotas, AV1 reapresentado recebe HDR da apresentação sem alterar referência. Não muda pixels nem relógio. Revisão independente favorável; suítes18crates,104 unitários do player, testes RED→GREEN de metadata, Clippyworkspace-Dwarnings, Windowsalltargets e fmt verdes. Evidência detalhada no plano fase7.
+- A curta3.8 congelada passou em08/11 21h44:20.432 apresentações, zero perdas/relatórios ausentes/cadências incorretas, desvio3,171ms, validação. Pasta `target/phase3-8/bokurano18-startup-check-20261108-214422`. Sequence agora WAITING_FUNCTIONAL, aguardando isolado livre; não tocar nos candidatos/helpers congelados. Xid latches ausentes na checagem. ÁudioA.3 depois3.8.
+- Próximo: continuar7.5/7.6 texturas de produção/cache/limite256MiB4K, compartilhando kernels com harness, depois flag `--image-pipeline=quality` desligada por padrão e cadeia automática de capturas após3.8/A.3. Usuário mandou continuar, sem encerrar em checkpoint; parar só cota semanal esgotada ou Xid. GPU apenas com guarda, sem sobrepor sequência/isolado externo. Build/test `/tmp/rpv-cpu`; sem push/instalação. Preservar scripts/__pycache__ alheio.
+
 ## Estado ativo — 08/11: partes offscreen 7.5/7.6 verificadas
 
 - 7.1–7.4 e7.0 marcadas; commits locais450c7e6/90d3675, parteoffscreen7.5 em6879804. Nova7.6: **464.389 iguais/0diferentes**, validação/Xid0, relativo máximo6,6266e-5, quantização≤1LSB. Repetição7.5:22.388/0. Imagens reais65×64: RGBA32F16.640 componentes bit-exatos; RGBA16F7.111 diferenças e descartado. Relatórios finais/manifesto SHA no plano fase7. Nenhum caminho de produção alterado.
