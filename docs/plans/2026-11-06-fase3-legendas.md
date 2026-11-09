@@ -478,3 +478,22 @@ Nenhuma integral 3.8 iniciada. Runner em preparação usa candidato próprio e g
 - Helpers em commit local fe8616a. A promoção preserva os três players bf8…/59d…/2948… e os recibos anteriores. O primeiro adaptador congelado faltava importar importlib: falhou no teste antes de armar qualquer serviço. Corrigido com import local; v14 permanece histórico sem execução, v15 é o manifesto de capturas atual. Teste dos cinco caminhos de retry e dos bytes restantes do checker verde;1.529 pins conferidos na reparação. Revisão independente de concorrência/cancelamento exigida antes do rearme. 3.8.G4 e a fase3.8 continuam abertas até as demais integrais/recursos/fidelidade; este item não aprova o Guin nem afrouxa seu gate.
 
 - Rearme concluído às15h10m31: quatro unidades próprias ativas, verificação admitida dos inputs verde em8,2s, sequência emWAITING_GUIN_RECHECK. Revisão independente sem bloqueadores nos fontes e adaptadores. Comandos atuais em `real-session-activity/armed-commands.json`; estados anterioresFAILED preservados em `states-before-rearm/`. Duas aceitaçõesBok mantidas. Consulta ao journal do kernel desde14h42 sem entradasNVRM:Xid e nenhum latch ativo.
+
+### Guin limpo reprovado — diagnóstico do player, 09/11
+
+- Prioridade do Pedro: parar H.264 e usar a reserva para esta falha real. `guin14-startup-check-20261109-151320` permaneceFAILED:13 atualizações sem quadro,44,432ms intervalo,4 cadências incorretas,41,169ms desvio. Seq536/6729/13450,fonte3,170/40,457/80,956s, jitter16,475/26,191/38,414ms; residual explicado. Sem cliente novo real; não reclassificar como ambiente. A rodada já usava --baseline, sem ASS/uploaddelegendazero.
+- [x] 3.8.G6 Medir por apresentação aquisição, fences, lock/submissão/present/feedback, workerHEVC, FLAC e legendas; cruzar os três instantes e controles do mesmo arquivo sem legenda e sem áudio. Candidato diagnóstico privado, binário instalado e checker intactos.
+- [ ] 3.8.G7 Corrigir apenas a causa medida, teste vermelho→verde, revisão independente, recheck120s com áudio+ASS pelo gate original; então rearmar doGuin. Mudança deSHA precisa explicitar a validade dos recibosBok anteriores, sem atribuir provas a binário não testado.
+
+### 3.8.V — Karaokê da abertura do Bokurano18 (09/11)
+
+- [ ] Reproduzir em CPU/offscreen os diálogos 53/54 em 2560×1440, de 29,9 a 37,8 s, contra o libass com a mesma fonte. Preservar imagens e métricas na união da tinta; conferir também `\ko` e `\k`.
+- [ ] Corrigir a causa da fronteira fragmentada de `\kf`, provar vermelho→verde e incluir o caso na guarda ASS de pixels exatos. O Guin continua prioritário; qualquer trabalho pesado cede à prova de timing. Sem push.
+
+### Diagnóstico G6: alocação concorrente de bitstream (09/11)
+
+- Rodada instrumentada160253 sem áudio/sem legenda:20.407 apresentações,16 perdas,6 cadências incorretas,zero relatórios ausentes,máximo39,029ms. Traces e perf em`target/phase3-8/guin14-startup-profile-20261109-160253/`. O controle151320 já era sem legenda; não atribuir a ASS.
+- No pior quadro1131, alocação55,750ms e apresentação56,229ms coincidiram; frame60,107ms/CPU0,596ms. Nos quadros6605 e4144, alocação42,625/31,850ms coincidiu com gravação41,135/29,261ms. Timeline máxima4,639ms; mutex de apresentação0,070ms. Buffer de vídeo era criado/liberado por quadro; hipótese testável: retirar essa alocação do regime estável.
+- Implementado reuso apenas HEVC após conclusão confirmada, preservando a retenção em erro incerto. RED de capacidade:5alocações quando só2 são necessárias; GREEN35testesCPU,14GPU opt-in,clippy-Dwarnings e fmt. Revisão independente sem bloqueadores. Novo candidato privado baseado44d119d, SHA1a9b6b59…, instrumentação fora da main. G7 permanece aberta até o controle120s com áudio+ASS e o oráculo. Os recibos anteriores do Bokurano continuam pertencendo ao bf8.
+
+- Contraprova instrumentada161600 com ASS+FLAC+validação:20.420 apresentações,zero perdas/cadências/relatórios ausentes,máximo3,105ms,zerojitter>1ms. Alocações de bitstream2969→2; máximo55,750→5,230ms. Gravação máxima41,135→2,076ms. O runner publicou DIAGNOSTIC por `--profile`; a asserção do controlador esperava PASSED/FAILED e terminou ERROR de esquema após checker0. Não promover esse recibo a aceitação. Produção sem instrumentação e oráculo ainda pendentes.

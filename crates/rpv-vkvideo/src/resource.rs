@@ -3,6 +3,48 @@ use ash::{vk, vk::TaggedStructure};
 use rpv_core::{Error, Result};
 use std::sync::Arc;
 
+/// Select an idle allocation before asking the driver for another one.
+pub(crate) fn reuse_sized<T>(
+    idle: &mut Option<T>,
+    required: u64,
+    capacity: impl FnOnce(&T) -> u64,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match idle.take().filter(|buffer| capacity(buffer) >= required) {
+        Some(buffer) => Ok(buffer),
+        None => create(),
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    #[test]
+    fn completed_bitstream_reuses_capacity_and_grows_only_when_needed() {
+        let mut idle = None;
+        let mut allocations = 0;
+        for required in [4096, 1024, 4096, 8192, 2048] {
+            let allocation = reuse_sized(
+                &mut idle,
+                required,
+                |b| *b,
+                || {
+                    allocations += 1;
+                    Ok(required)
+                },
+            )
+            .unwrap();
+            assert!(allocation >= required);
+            idle = Some(allocation);
+        }
+        assert_eq!(
+            allocations, 2,
+            "completed allocations must survive smaller packets"
+        );
+    }
+}
+
 pub(crate) fn memory_type(
     ctx: &DeviceContext,
     bits: u32,
