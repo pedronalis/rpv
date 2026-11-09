@@ -1,3 +1,9 @@
+## Atualização 09/11: histograma de 128 threads aprovado
+
+- Main9b424cc + hist128 pronto para commit local.38lib+demais image-vk,Clippyworkspace/Windows/fmt/46SPVs verdes;revisão final somente leitura sem bloqueadores. Produção FMA e extensão desabilitada:16modos4.643.851/0 cada. Warm2rodadas2.646.016/0 cada:4K3,598240/3,626784ms versuscontrole3,684608/3,697888;tom0,498720/0,502912versus0,577344/0,580064(~13%). Episódio semganhoconsistente. Índicehistogram-128-regressions-20261109/proof-index.json SHAd7e361c0…. Meta2ms aberta.
+- Arquivosdoexperimento:crates/rpv-image-vk/{shader_source.rs,src/production.rs},plano7,handoff. Capturav4 congeladaaguardaCPU-only (decc3d5d…/525pins/player68b19b21…),3.8/A.3 intactas,telaapagada,Xid0. Próximo: commit hist, investigar conversão/croma com uma hipótese por vez; promover próximo candidato somente após oráculo/revisão. Não mexer emsourcehelpers/testspinned nem nofixstartupd6bf861 atécadeiaconcluir. Sempush.
+
+
 ## Estado ativo — 09/11: FMA aprovado nas provas numéricas e revisão final
 
 - Main HEAD318ce3b; implementação FMA ainda não commitada. Mudanças: crates/rpv-image-vk/{build.rs,shader_source.rs,src/{lib.rs,engine.rs,production.rs,bin/rpv-image-production-check.rs},examples/{pair-carrier.rs,pq-stages.rs}}, crates/rpv/src/{gpu.rs,gpu_quality.rs}, plano fase7 e este handoff. Preservar scripts/__pycache__ alheio. Nenhum push.

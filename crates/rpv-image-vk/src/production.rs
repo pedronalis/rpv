@@ -930,7 +930,13 @@ impl Pipeline {
                 0,
                 &bytemap(&push),
             );
-            d.cmd_dispatch(cb, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+            let group_height = if mode == 6 { 16 } else { 8 };
+            d.cmd_dispatch(
+                cb,
+                extent[0].div_ceil(8),
+                extent[1].div_ceil(group_height),
+                1,
+            );
             memory_barrier(d, cb);
         }
     }
@@ -1083,7 +1089,10 @@ mod tests {
         _: *const c_void,
     ) {
     }
-    unsafe extern "system" fn dispatch(_: vk::CommandBuffer, _: u32, _: u32, _: u32) {}
+    thread_local! { static GROUPS: RefCell<Vec<[u32; 3]>> = const { RefCell::new(Vec::new()) }; }
+    unsafe extern "system" fn dispatch(_: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        GROUPS.with(|v| v.borrow_mut().push([x, y, z]));
+    }
     struct Owner {
         device: ash::Device,
         admitted: AtomicBool,
@@ -1293,6 +1302,31 @@ mod tests {
         assert_eq!(host_buffer_types(&memory, u32::MAX), vec![5, 3, 4]);
         assert_eq!(host_buffer_types(&memory, 0b11000), vec![3, 4]);
         assert_eq!(host_buffer_types(&memory, 1), Vec::<u32>::new());
+    }
+    #[test]
+    fn histogram_128_threads_cover_odd_edges_without_changing_chroma_tiles() {
+        let (_, pipeline) = fixture();
+        GROUPS.with(|v| v.borrow_mut().clear());
+        for mode in 0..8 {
+            unsafe {
+                pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
+            }
+        }
+        GROUPS.with(|v| {
+            for (mode, groups) in v.borrow().iter().enumerate() {
+                assert_eq!(*groups, if mode == 6 { [17, 5, 1] } else { [17, 9, 1] });
+                let height = if mode == 6 { 16 } else { 8 };
+                let mut hits = vec![0u8; 132 * 67];
+                for y in 0..groups[1] * height {
+                    for x in 0..groups[0] * 8 {
+                        if x < 132 && y < 67 {
+                            hits[(y * 132 + x) as usize] += 1;
+                        }
+                    }
+                }
+                assert!(hits.iter().all(|n| *n == 1));
+            }
+        });
     }
     #[test]
     fn each_pass_binds_its_specialized_pipeline() {

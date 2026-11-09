@@ -128,9 +128,18 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
     assert!(mode < 8);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
-    source
+    let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
-        .replace("params[130u]", &format!("{transfer}u"))
+        .replace("params[130u]", &format!("{transfer}u"));
+    // Histogram uses 128 threads: fewer global atomic reductions. Conversion
+    // keeps its 8x8 chroma tiles; all histogram lanes reach both barriers.
+    if mode == 6 {
+        source
+            .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+            .replace("bin+=64u", "bin+=128u")
+    } else {
+        source
+    }
 }
 /// Naga 29 emits ArrayStride on workgroup arrays. Vulkan forbids explicit
 /// layout on these non-Block allocations (StandaloneSpirv-None-10684).
@@ -428,6 +437,43 @@ mod tests {
                 .validate(&module)
                 .unwrap();
             }
+        }
+    }
+    #[test]
+    fn only_specialized_histogram_uses_128_threads() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        for mode in 0..8 {
+            let frozen = specialized(&source, mode, 1).replace("FORMAT", "rgba32float");
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            assert_eq!(
+                module.entry_points[0].workgroup_size,
+                if mode == 6 { [8, 16, 1] } else { [8, 8, 1] }
+            );
+        }
+        for bytes in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
+        ] {
+            let words = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect::<Vec<_>>();
+            let mut at = 5;
+            let mut found = false;
+            while at < words.len() {
+                let n = (words[at] >> 16) as usize;
+                if words[at] & 65535 == 16 && n == 6 && words[at + 2] == 17 {
+                    assert_eq!(&words[at + 3..at + 6], &[8, 16, 1]);
+                    found = true;
+                }
+                at += n;
+            }
+            assert!(found, "actual histogram module omitted LocalSize");
         }
     }
     #[test]

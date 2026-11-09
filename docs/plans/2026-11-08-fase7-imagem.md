@@ -241,3 +241,18 @@ Ordem do Claude após6879804/45de027: concluir o que falta de7.5/7.6 offscreen, 
 ## Capturas automáticas: candidato v3 — 09/11
 
 - Manifesto v3 SHA `5e53dc343ceee7927d6009d0e22d3a95fdfb295f267d579a3f063a2a41e74a79`, 468 pins, player `71cbd60126f0800dbe9ae8a96e2085df33ddffe1bb7fa385af72afac71e6d6cb` do candidato native-warm aprovado. V2 foi preservado. O serviço próprio de captura continua CPU-only e espera integralmente 3.8 e A.3 antes de tela ligada estável e isolado livre. Essa versão ainda usa Dekker; um candidato FMA só entra por um novo manifesto, preservando v3 e os candidatos protegidos.
+
+
+## Capturas automáticas: candidato v4 — 09/11
+
+- Após a prova FMA e a revisão independente, criado `captures-20261108/manifest-v4.json`, SHA `decc3d5d939ecd40c4c61fd74d613d8d881921e89259257ef7d63d0e4403a44e`, **525 pins**, player `68b19b212e851ed413477b1f472dab3e662f95eb3934b30b9aee1761c66c04e1`. Inclui os relatórios FMA e o controle sem extensão; v3 e seus arquivos permanecem preservados. A checagem de dependências recusou corretamente execução antes de 3.8/A.3.
+- Serviço próprio `rpv-phase7-capture-wait.service` confirmado active, MainPID 1494262, invocação `cacf4086eca14f9db517afab049d2c94`, estado WAITING/CPU-only com o novo hash. Prioridades, limites e ordem das provas não mudaram. Não foram reiniciados supervisores protegidos nem modificadas telas.
+
+
+## Histograma em grupos de 128 threads — 09/11
+
+- Somente a passada especializada de histograma usa 8×16 threads; conversão/croma e demais passadas conservam 8×8. Inicialização e redução dos 256 bins avançam de 128 em 128, com todas as threads alcançando as duas barreiras, inclusive nas bordas parciais. O host usa ceil(height/16) somente nessa passada. Continua dentro dos mínimos Vulkan, sem recurso opcional nem aumento do orçamento de imagens.
+- Dois testes RED reproduziram o grupo antigo 8×8 e o dispatch 17×9 em vez de 17×5 para 132×67. GREEN verifica cobertura de cada pixel uma vez, separação dos outros passes, módulo Naga e LocalSize dos SPVs reais FMA e Dekker. Logs e snapshots em `histogram-128-regressions-20261109`; índice SHA `d7e361c089b2ee4db01a3ca96896d7b7fc024caeaf250ba74f5a261ce6d61842`.
+- Campanhas `production-hist128-20261109` (manifesto SHA `dbf4dc99bcc0db3c3f57eca9940353054867567e18d5397dc5a7302671796b71`) e `production-hist128-disabled-20261109`: 16 modos e **4.643.851 iguais/0 diferentes cada**, incluindo pico, histograma, busca/histórico e 4K, com flags de dispositivo true/false conferidas. Zero VUID/Xid; mesmas tolerâncias e teto de 256 MiB.
+- Duas comparações aquecidas com os binários congelados: controle 4K **3,684608/3,697888 ms** de mediana, candidato **3,598240/3,626784 ms**. Etapa de tom: controle **0,577344/0,580064 ms**, candidato **0,498720/0,502912 ms**, redução estável de aproximadamente 13% nessa etapa e 2% no total. Cada rodada teve **2.646.016 repetições iguais e zero diferenças**. Episódio sem ganho consistente (controle 1,367776/1,350112; candidato 1,350176/1,366880 ms): não atribuir a diferença ao histograma, que nele está desligado. Relatórios em `warm-real-20261109/{fma-native,hist128-native}`.
+- 38 testes da biblioteca image-vk e demais testes verdes; Clippy workspace/all-targets `-D warnings`, Windows workspace/all-targets, fmt e 46 SPVs verdes. O primeiro Clippy acusou chunks_exact no teste novo, corrigido para as_chunks; verificação completa posterior passou (`/tmp/quiet-run-0_15gq_x.log`). Revisão independente final somente leitura sem bloqueadores para adoção. Meta 2 ms e provas de apresentação continuam abertas.
