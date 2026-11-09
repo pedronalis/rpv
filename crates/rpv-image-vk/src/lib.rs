@@ -1,6 +1,8 @@
 //! Windowless Vulkan image kernels. Standalone execution requires a guarded lease.
 mod engine;
+mod image;
 mod jobs;
+pub use image::Precision;
 mod permit;
 use ash::vk;
 use ash::vk::TaggedStructure;

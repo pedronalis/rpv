@@ -90,6 +90,21 @@ impl Transform {
             },
         })
     }
+    pub fn source_spec(&self) -> ColorSpec {
+        self.source
+    }
+    pub fn target(&self) -> Target {
+        self.target
+    }
+    pub fn reference(&self) -> Reference {
+        self.reference
+    }
+    pub fn gamut_matrix(&self) -> [[f64; 3]; 3] {
+        self.gamut
+    }
+    pub fn luma_coefficients(&self) -> ([f64; 3], [f64; 3]) {
+        (self.source_luma, self.target_luma)
+    }
     /// Decode nonlinear source RGB to absolute linear RGB in target primaries.
     /// Values outside the signal domain are clipped at transfer boundaries only.
     pub fn decode_rgb(&self, rgb: [f64; 3]) -> [f64; 3] {

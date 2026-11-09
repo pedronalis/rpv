@@ -1,3 +1,10 @@
+## Estado ativo — 08/11: partes offscreen 7.5/7.6 verificadas
+
+- 7.1–7.4 e7.0 marcadas; commits locais450c7e6/90d3675, parteoffscreen7.5 em6879804. Nova7.6: **464.389 iguais/0diferentes**, validação/Xid0, relativo máximo6,6266e-5, quantização≤1LSB. Repetição7.5:22.388/0. Imagens reais65×64: RGBA32F16.640 componentes bit-exatos; RGBA16F7.111 diferenças e descartado. Relatórios finais/manifesto SHA no plano fase7. Nenhum caminho de produção alterado.
+- Corrigidos e testados em vermelho→verde: erro de arredondamento da voltaPQ, colapso/underflow de parâmetros FP32 e concessão expirada enquanto esperava fila. Mutações PQ antiga e imagem zerada reprovaram36 e16.622 componentes. Revisão independente aprovou checkpoint parcial após os testes.36 testes Rust/18Python, Clippyworkspace-Dwarnings/Windowsworkspace/fmt verdes; corpus24 intacto.
+- Guardas e candidato preservados:33 pins+7helpersfinal-tools+7helperssequence, candidatoa79f9ab1. Estados21h14 WAITING/WAITING_SHORT. ÁudioA.3continua parado para prioridade3.8. Não editar candidato/helpers congelados nem rodarGPU fora de scripts/phase7-offscreen-guard.py. Sem push/instalação; preservar scripts/__pycache__ alheio.
+- Próximo:3.8 quando a guarda qualificar, depois áudioA.3; fase7.5/7.6 de produção ainda abertas (metadata em todos os produtores, texturas/leases/cache, tom/composição, orçamento4K). Capturas mpv/PSNR/timing aguardam guarda. O blend empacotado do harness excede256MiB em4K e não prova a rota final; não aumentar o teto nem declarar fase7 pronta. Build/test `/tmp/rpv-cpu` (NI19/0–3/j4/quiet-run/target/fase3-build).
+
 ## Estado ativo — 08/11: parte offscreen7.5 aprovada
 
 - Commits anteriores450c7e6/90d3675 registramCPU7.1–7.4 e7.0/formatos reais. Novos kernels/harness:22388 componentes iguais/0diferentes contraCPU em escala/croma2D/planosNV12P010/matrizfaixa; maxabs2,0743e-7, maxrel4,8540e-6. Validation/Xid0. Relatório/hash no plano7.5. REDshadercópia20601diferentes preservado. Revisão independente final sem bloqueador, metatestes de referência finita/cobertura e fenceOOM fechados.

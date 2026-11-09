@@ -54,6 +54,19 @@ impl Curve {
             slopes,
         })
     }
+    pub fn mapping(&self) -> ToneMap {
+        self.map
+    }
+    pub fn source_peak_nits(&self) -> f64 {
+        self.source
+    }
+    pub fn target(&self) -> Target {
+        self.target
+    }
+    /// PCHIP knots, values and derivatives, generated once by the CPU.
+    pub fn spline_nodes(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        (self.knots, self.values, self.slopes)
+    }
     /// An absent peak uses the explicit preset; malformed metadata is an error.
     pub fn from_hint(map: ToneMap, hint: Option<f64>, preset: f64, target: Target) -> Result<Self> {
         Self::new(map, hint.unwrap_or(preset), target)

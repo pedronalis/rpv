@@ -1,3 +1,4 @@
+mod checks;
 use rpv_image::{
     ChromaLocation, ColorSpec, Filter, Range, Target,
     filter::{self, Axis},
@@ -9,6 +10,7 @@ struct Check {
     different: usize,
     max_abs: f64,
     max_relative: f64,
+    max_lsb: f64,
     families: std::collections::BTreeMap<&'static str, usize>,
 }
 impl Check {
@@ -26,7 +28,7 @@ impl Check {
             };
             if !a.is_finite() || !e.is_finite() || error > limit {
                 self.different += 1;
-                if self.different <= 12 {
+                if self.different <= 12 && !name.starts_with("fp16-") {
                     eprintln!("{name}[{idx}] GPU={a} CPU={e} abs={error} limit={limit}");
                 }
             } else {
@@ -34,8 +36,58 @@ impl Check {
             }
         }
     }
+    fn compare_words(&mut self, name: &'static str, actual: &[u32], expected: &[u32]) {
+        assert_eq!(actual.len(), expected.len());
+        *self.families.entry(name).or_default() += actual.len();
+        for (idx, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            if a == e {
+                self.equal += 1;
+            } else {
+                self.different += 1;
+                if self.different <= 12 {
+                    eprintln!("{name}[{idx}] GPU={a} CPU={e}");
+                }
+            }
+        }
+    }
+    fn compare_lsb(&mut self, name: &'static str, actual: &[f32], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        *self.families.entry(name).or_default() += actual.len();
+        for (idx, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            let error = (f64::from(a) - e).abs();
+            self.max_lsb = self.max_lsb.max(error);
+            if a.is_finite() && e.is_finite() && error <= 1.0 && a.fract() == 0.0 {
+                self.equal += 1;
+            } else {
+                self.different += 1;
+                if self.different <= 12 {
+                    eprintln!("{name}[{idx}] GPU={a} CPU={e} LSB={error}");
+                }
+            }
+        }
+    }
 }
-fn coverage_ok(check: &Check) -> bool {
+fn coverage_ok(check: &Check, stage: &str) -> bool {
+    if stage == "tone-noise" {
+        return check.families
+            == std::collections::BTreeMap::from([
+                ("color-decode", 2280),
+                ("color-encode", 2211),
+                ("tone", 5190),
+                ("pq-roundtrip", 3867),
+                ("pcg", 384),
+                ("noise-lsb", 384),
+                ("frame-stability", 8040),
+                ("quantized-statistics", 393216),
+                ("dither-bias", 2),
+                ("quantized", 8040),
+                ("deband", 17196),
+                ("histogram", 6144),
+                ("peak-state", 24),
+                ("linear-overlay", 771),
+                ("rgba32-storage", 16640),
+            ]);
+    }
     check.families
         == std::collections::BTreeMap::from([
             ("scale", 3408),
@@ -214,17 +266,25 @@ fn scale(engine: &mut Engine, check: &mut Check) -> Result<()> {
 }
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 3 || args[0] != "croma-scale" || args[1] != "--output" {
+    if args.len() != 3
+        || !matches!(args[0].as_str(), "croma-scale" | "tone-noise")
+        || args[1] != "--output"
+    {
         return Err(rpv_image_vk::Error::Invalid(
-            "expected croma-scale --output PATH",
+            "expected {croma-scale|tone-noise} --output PATH",
         ));
     }
     let ctx = Context::new(Permit::from_env()?)?;
     let mut engine = Engine::new(ctx.clone())?;
     let mut check = Check::default();
-    scale(&mut engine, &mut check)?;
+    let precision = if args[0] == "croma-scale" {
+        scale(&mut engine, &mut check)?;
+        serde_json::Value::Null
+    } else {
+        checks::tone_noise(&mut engine, &mut check)?
+    };
     ctx.check()?;
-    let report = serde_json::json!({"stage":args[0],"families":check.families,"equal":check.equal,"different":check.different,"max_absolute":check.max_abs,"max_relative_above_0_01":check.max_relative,"absolute_gate_at_or_below_0_01":1e-6,"relative_gate":1e-4,"capabilities":ctx.capabilities()?,"production_integrated":false});
+    let report = serde_json::json!({"stage":args[0],"precision":precision,"max_quantization_lsb":check.max_lsb,"families":check.families,"equal":check.equal,"different":check.different,"max_absolute":check.max_abs,"max_relative_above_0_01":check.max_relative,"absolute_gate_at_or_below_0_01":1e-6,"relative_gate":1e-4,"capabilities":ctx.capabilities()?,"production_integrated":false});
     use std::io::Write;
     let mut file = std::fs::File::options()
         .write(true)
@@ -235,7 +295,10 @@ fn run() -> Result<()> {
         "{}: equal={} different={} max_abs={} max_rel={}",
         args[0], check.equal, check.different, check.max_abs, check.max_relative
     );
-    if !coverage_ok(&check) || check.different != 0 {
+    if !coverage_ok(&check, &args[0])
+        || check.different != 0
+        || (args[0] == "tone-noise" && precision["noise"]["dither_bias_ok"] != true)
+    {
         return Err(rpv_image_vk::Error::Invalid(
             "GPU/CPU numerical gate failed",
         ));
@@ -267,11 +330,11 @@ mod tests {
             ("planar/NV12/P010", 210),
             ("range/matrix", 6030),
         ]);
-        assert!(coverage_ok(&c));
+        assert!(coverage_ok(&c, "croma-scale"));
         c.families.remove("range/matrix");
         c.equal -= 6030;
         assert!(c.equal > 10_000);
-        assert!(!coverage_ok(&c));
+        assert!(!coverage_ok(&c, "croma-scale"));
     }
     #[test]
     fn nonfinite_reference_or_result_cannot_pass() {

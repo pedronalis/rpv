@@ -206,7 +206,7 @@ def main():
         assert run('pkg-config','--modversion','libplacebo')==data['versions']['libplacebo']
         for row in data['cases']:
             assert verify_media(row['spec'],args.directory/row['raw']['path'],args.directory/row['wrapped']['path'])==row['probe']
-        print(f'{len(data["cases"])} lossless CPU inputs and reference settings verified; GPU captures and numeric effect references pending')
+        print(f'{len(data["cases"])} lossless CPU inputs and reference settings verified; GPU processing and captures have separate reports')
 
 
 if __name__=='__main__':main()

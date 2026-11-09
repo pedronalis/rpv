@@ -186,3 +186,275 @@ impl Job {
         })
     }
 }
+
+impl Job {
+    pub fn color(
+        rgb: &[[f32; 3]],
+        transform: &rpv_image::color::Transform,
+        encode: bool,
+    ) -> Result<Self> {
+        if rgb.is_empty() || rgb.len() > 16_777_216 {
+            return Err(Error::Invalid("color dimensions"));
+        }
+        let input: Vec<_> = rgb.iter().flatten().copied().collect();
+        let spec = transform.source_spec();
+        let target = transform.target();
+        let reference = transform.reference();
+        if [target.peak_nits, reference.sdr_white_nits]
+            .iter()
+            .any(|&v| !((v as f32).is_normal()))
+        {
+            return Err(Error::Invalid("luminance outside normal FP32 domain"));
+        }
+        if encode && target.transfer == rpv_image::OutputTransfer::Bt1886 {
+            let low = (target.black_nits as f32).powf(1.0 / 2.4);
+            let high = (target.peak_nits as f32).powf(1.0 / 2.4);
+            if high - low <= 16.0 * f32::EPSILON * high {
+                return Err(Error::Invalid("BT.1886 span collapses in FP32"));
+            }
+        }
+
+        let mut p = vec![
+            if encode { 4 } else { 3 },
+            input.len() as u32,
+            spec.transfer as u32,
+            spec.matrix as u32,
+            (reference.sdr_white_nits as f32).to_bits(),
+            (reference.hlg_peak_nits as f32).to_bits(),
+        ];
+        p.extend(
+            transform
+                .gamut_matrix()
+                .into_iter()
+                .flatten()
+                .map(|v| (v as f32).to_bits()),
+        );
+        let (source, target_luma) = transform.luma_coefficients();
+        p.extend(
+            source
+                .into_iter()
+                .chain(target_luma)
+                .map(|v| (v as f32).to_bits()),
+        );
+        p.push(match target.transfer {
+            rpv_image::OutputTransfer::Bt1886 => 1886,
+            rpv_image::OutputTransfer::H273(v) => v as u32,
+        });
+        p.push((target.black_nits as f32).to_bits());
+        p.push((target.peak_nits as f32).to_bits());
+        Ok(Self {
+            params: p,
+            count: input.len(),
+            input: floats(&input)?,
+        })
+    }
+    pub fn tone(nits: &[f32], curve: &rpv_image::tone::Curve) -> Result<Self> {
+        if nits.is_empty() || nits.len() > 16_777_216 {
+            return Err(Error::Invalid("tone dimensions"));
+        }
+        let source = curve.source_peak_nits();
+        let t = curve.target();
+        let white = source.min(t.peak_nits);
+        let (knots, values, slopes) = curve.spline_nodes();
+        let mut p = vec![
+            5,
+            nits.len() as u32,
+            u32::from(curve.mapping() == rpv_image::ToneMap::Spline),
+            (source as f32).to_bits(),
+            (t.black_nits as f32).to_bits(),
+            (white as f32).to_bits(),
+        ];
+        p.extend(
+            knots
+                .into_iter()
+                .chain(values)
+                .chain(slopes)
+                .map(|v| (v as f32).to_bits()),
+        );
+        let lo = rpv_image::color::pq_encode(0.0);
+        let span = rpv_image::color::pq_encode(source) - lo;
+        let min = (rpv_image::color::pq_encode(t.black_nits) - lo) / span;
+        let max = (rpv_image::color::pq_encode(white) - lo) / span;
+        let power = if min > 0.0 {
+            4.0_f64.min(1.0 / min)
+        } else {
+            4.0
+        };
+        p.extend([lo, span, min, max, 1.5 * max - 0.5, power].map(|v| (v as f32).to_bits()));
+        Ok(Self {
+            params: p,
+            input: floats(nits)?,
+            count: nits.len(),
+        })
+    }
+    pub fn quantize(
+        rgb: &[[f32; 3]],
+        width: u32,
+        height: u32,
+        source_id: u64,
+        depth: u8,
+        dither: bool,
+    ) -> Result<Self> {
+        if rgb.len() != area(width, height)? || !(8..=16).contains(&depth) {
+            return Err(Error::Invalid("quantization parameters"));
+        }
+        let input: Vec<_> = rgb.iter().flatten().copied().collect();
+        Ok(Self {
+            params: vec![
+                6,
+                input.len() as u32,
+                width,
+                height,
+                depth as u32,
+                source_id as u32,
+                (source_id >> 32) as u32,
+                u32::from(dither),
+            ],
+            count: input.len(),
+            input: floats(&input)?,
+        })
+    }
+    pub fn deband(
+        rgb: &[[f32; 3]],
+        width: u32,
+        height: u32,
+        params: rpv_image::noise::Deband,
+    ) -> Result<Self> {
+        if rgb.len() != area(width, height)?
+            || !(1..=16).contains(&params.radius)
+            || !params.threshold.is_finite()
+            || !(0.0..=0.05).contains(&params.threshold)
+            || !(0.0..=1.0).contains(&params.strength)
+            || rgb
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(Error::Invalid("deband parameters"));
+        }
+        let input: Vec<_> = rgb.iter().flatten().copied().collect();
+        Ok(Self {
+            params: vec![
+                7,
+                input.len() as u32,
+                width,
+                height,
+                params.radius as u32,
+                (params.threshold as f32).to_bits(),
+                (params.strength as f32).to_bits(),
+                u32::from(params.enabled),
+            ],
+            count: input.len(),
+            input: floats(&input)?,
+        })
+    }
+    /// Raw PCG words for exact tests, not rounded through f32.
+    pub fn random_hash(points: &[(u32, u32, u64)]) -> Result<Self> {
+        if points.is_empty() || points.len() > 16_777_216 {
+            return Err(Error::Invalid("random count"));
+        }
+        Ok(Self {
+            params: vec![8, points.len() as u32],
+            input: points
+                .iter()
+                .flat_map(|&(x, y, id)| [x, y, id as u32, (id >> 32) as u32])
+                .collect(),
+            count: points.len(),
+        })
+    }
+    /// Rectangular noise in LSB units;23 high random bits have exact FP32 midpoints.
+    pub fn dither_lsb(points: &[(u32, u32, u64)]) -> Result<Self> {
+        let mut job = Self::random_hash(points)?;
+        job.params[0] = 12;
+        Ok(job)
+    }
+    /// PQ-spaced bins feed the approved CPU PeakState; raw u32 counters.
+    pub fn histogram(nits: &[f32], bins: u32) -> Result<Self> {
+        if nits.is_empty()
+            || nits.len() > 16_777_216
+            || !(2..=4096).contains(&bins)
+            || nits
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=10000.0).contains(v))
+        {
+            return Err(Error::Invalid("histogram parameters"));
+        }
+        let mut p = vec![9, nits.len() as u32, bins];
+        // CPU-generated decision edges avoid a transcendental rounding
+        // disagreement moving a GPU luminance into the adjacent PQ bin.
+        for b in 1..bins {
+            let edge = rpv_image::color::pq_decode(f64::from(b) / f64::from(bins));
+            let mut f = edge as f32;
+            if f64::from(f) < edge {
+                f = f.next_up();
+            }
+            p.push(f.to_bits());
+        }
+        Ok(Self {
+            params: p,
+            input: floats(nits)?,
+            count: bins as usize,
+        })
+    }
+    /// Both RGB inputs are already target-linear cd/m²; alpha is straight.
+    pub fn blend(base: &[[f32; 3]], overlay: &[[f32; 4]]) -> Result<Self> {
+        if base.is_empty()
+            || base.len() != overlay.len()
+            || base.len() > 16_777_216
+            || base
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v.abs() > 100000.0)
+            || overlay.iter().any(|p| {
+                p.iter().any(|v| !v.is_finite())
+                    || p[..3].iter().any(|v| !(0.0..=10000.0).contains(v))
+                    || !(0.0..=1.0).contains(&p[3])
+            })
+        {
+            return Err(Error::Invalid("linear overlay parameters"));
+        }
+        let input: Vec<_> = base
+            .iter()
+            .zip(overlay)
+            .flat_map(|(b, o)| b.iter().chain(o).copied())
+            .collect();
+        Ok(Self {
+            params: vec![10, (base.len() * 3) as u32],
+            count: base.len() * 3,
+            input: floats(&input)?,
+        })
+    }
+    pub fn pq_probe(nits: &[f32]) -> Result<Self> {
+        if nits.is_empty()
+            || nits.len() > 16_777_216
+            || nits
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=10000.0).contains(v))
+        {
+            return Err(Error::Invalid("PQ probe samples"));
+        }
+        let input: Vec<f32> = nits
+            .iter()
+            .flat_map(|&v| [v, rpv_image::color::pq_encode(f64::from(v)) as f32])
+            .collect();
+        Ok(Self {
+            params: vec![13, (nits.len() * 3) as u32],
+            count: nits.len() * 3,
+            input: floats(&input)?,
+        })
+    }
+    /// FP16 rounding rejection probe; does not claim an image-format roundtrip.
+    pub fn half_precision(values: &[f32]) -> Result<Self> {
+        if values.is_empty()
+            || values.len() > 16_777_216
+            || values.iter().any(|v| v.abs() > 65504.0)
+        {
+            return Err(Error::Invalid("half precision inputs"));
+        }
+        Ok(Self {
+            params: vec![11, values.len() as u32],
+            count: values.len(),
+            input: floats(values)?,
+        })
+    }
+}

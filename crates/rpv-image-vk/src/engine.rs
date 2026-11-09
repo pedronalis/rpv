@@ -86,8 +86,20 @@ impl Engine {
         Ok(out)
     }
     pub fn run(&mut self, job: &crate::Job) -> Result<Vec<f32>> {
-        self.dispatch(&job.params, &job.input, job.count)
+        self.run_words(job)
             .map(|out| out.into_iter().map(f32::from_bits).collect())
+    }
+    pub fn image_roundtrip(
+        &mut self,
+        precision: crate::Precision,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<f32>> {
+        crate::image::roundtrip(self.ctx.clone(), precision, pixels, width, height)
+    }
+    pub fn run_words(&mut self, job: &crate::Job) -> Result<Vec<u32>> {
+        self.dispatch(&job.params, &job.input, job.count)
     }
     /// Separate buffers and explicit host/compute barriers; parameters are packed
     /// by typed jobs, not accepted from untrusted files or callers.
@@ -98,9 +110,11 @@ impl Engine {
         count: usize,
     ) -> Result<Vec<u32>> {
         let context = self.ctx.clone();
-        let _queue = context.queue_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.ctx.check()?;
-        if params.is_empty() || input.is_empty() || count == 0 || count > 16_777_216 {
+        let _queue = checked_queue(
+            || context.queue_lock.lock().unwrap_or_else(|p| p.into_inner()),
+            || context.check(),
+        )?;
+        if params.is_empty() || input.is_empty() || count == 0 || count > 50_331_648 {
             return Err(Error::Invalid("compute dimensions"));
         }
         let bytes = [params.len(), input.len(), count]
@@ -127,6 +141,7 @@ impl Engine {
         let i = Buffer::new(self.ctx.clone(), input.len())?;
         i.write(input)?;
         let o = Buffer::new(self.ctx.clone(), count)?;
+        o.write(&vec![0; count])?;
         let d = self.ctx.dev();
         unsafe {
             d.reset_command_pool(self.commands, vk::CommandPoolResetFlags::empty())?;
@@ -167,7 +182,7 @@ impl Engine {
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
                 &[],
                 &[],
             );
@@ -180,7 +195,7 @@ impl Engine {
                 &[set],
                 &[],
             );
-            let groups = (count as u32).div_ceil(64);
+            let groups = params[1].div_ceil(64);
             let x = groups.min(65535);
             d.cmd_dispatch(command, x, groups.div_ceil(x), 1);
             d.cmd_pipeline_barrier(
@@ -202,8 +217,9 @@ impl Engine {
                 fence,
             );
             if let Err(e) = submitted {
+                let confirmed = finish_wait(Err(e), || d.device_wait_idle());
                 d.destroy_fence(fence, None);
-                return Err(e.into());
+                confirmed?;
             }
             // The external guardian owns a60s watchdog. Never free in-flight
             // resources on a host timeout; the scope is killed if GPU stalls.
@@ -217,6 +233,14 @@ impl Engine {
         self.ctx.check()?;
         o.read()
     }
+}
+pub(crate) fn checked_queue<T>(
+    acquire: impl FnOnce() -> T,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    let guard = acquire();
+    check()?;
+    Ok(guard)
 }
 pub(crate) fn finish_wait(
     waited: std::result::Result<(), vk::Result>,
@@ -256,14 +280,14 @@ impl Drop for Engine {
         }
     }
 }
-struct Buffer {
+pub(crate) struct Buffer {
     ctx: Arc<Context>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     len: usize,
 }
 impl Buffer {
-    fn new(ctx: Arc<Context>, len: usize) -> Result<Self> {
+    pub(crate) fn new(ctx: Arc<Context>, len: usize) -> Result<Self> {
         let mut out = Self {
             ctx,
             buffer: vk::Buffer::null(),
@@ -275,7 +299,9 @@ impl Buffer {
             out.buffer = d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size((len * 4) as u64)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?;
@@ -303,12 +329,12 @@ impl Buffer {
         }
         Ok(out)
     }
-    fn info(&self) -> vk::DescriptorBufferInfo {
+    pub(crate) fn info(&self) -> vk::DescriptorBufferInfo {
         vk::DescriptorBufferInfo::default()
             .buffer(self.buffer)
             .range((self.len * 4) as u64)
     }
-    fn write(&self, data: &[u32]) -> Result<()> {
+    pub(crate) fn write(&self, data: &[u32]) -> Result<()> {
         unsafe {
             let d = self.ctx.dev();
             let ptr = d.map_memory(
@@ -322,7 +348,7 @@ impl Buffer {
         }
         Ok(())
     }
-    fn read(&self) -> Result<Vec<u32>> {
+    pub(crate) fn read(&self) -> Result<Vec<u32>> {
         let mut data = vec![0; self.len];
         unsafe {
             let d = self.ctx.dev();
@@ -351,6 +377,25 @@ impl Drop for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_invalidated_while_acquiring_queue_cannot_enter_gpu() {
+        let mutex = std::sync::Mutex::new(());
+        let valid = std::cell::Cell::new(true);
+        let result = checked_queue(
+            || {
+                valid.set(false);
+                mutex.lock().unwrap()
+            },
+            || {
+                if valid.get() {
+                    Ok(())
+                } else {
+                    Err(Error::Guard("expired while waiting".into()))
+                }
+            },
+        );
+        assert!(matches!(result, Err(Error::Guard(_))));
+    }
     #[test]
     fn wait_failure_requires_completion_before_cleanup() {
         let called = std::cell::Cell::new(false);
