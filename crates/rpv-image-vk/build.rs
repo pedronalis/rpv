@@ -17,6 +17,7 @@ fn compile(source: &str, name: &str) {
         }),
     )
     .unwrap();
+    let words = shader_source::workgroup_layout(&words);
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv")),

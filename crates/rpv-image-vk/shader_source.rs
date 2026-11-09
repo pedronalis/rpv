@@ -36,6 +36,79 @@ pub fn production(kernels: &str, template: &str) -> String {
     let common=common.replace("fn pf(i:u32)->f32 {", "fn pf(i:u32)->f32 {if parameter_base==192u&&params[50u]!=0u {return bitcast<f32>(peak_state[16u+i]);}");
     template.replace("COMMON_MATH", &common)
 }
+/// Naga 29 emits ArrayStride on workgroup arrays. Vulkan forbids explicit
+/// layout on these non-Block allocations (StandaloneSpirv-None-10684).
+/// Keep all interface layouts intact and refuse shared interface/workgroup types.
+pub fn workgroup_layout(words: &[u32]) -> Vec<u32> {
+    use std::collections::{BTreeMap, BTreeSet};
+    assert!(words.len() >= 5 && words[0] == 0x07230203);
+    let mut instructions = vec![];
+    let mut at = 5;
+    while at < words.len() {
+        let size = (words[at] >> 16) as usize;
+        assert!(
+            size > 0 && at + size <= words.len(),
+            "invalid SPIR-V instruction"
+        );
+        instructions.push(&words[at..at + size]);
+        at += size;
+    }
+    let mut children = BTreeMap::<u32, Vec<u32>>::new();
+    let mut arrays = BTreeSet::new();
+    let mut shared = vec![];
+    let mut external = vec![];
+    for op in &instructions {
+        match op[0] & 0xffff {
+            28 | 29 => {
+                // OpTypeArray / OpTypeRuntimeArray
+                arrays.insert(op[1]);
+                children.insert(op[1], vec![op[2]]);
+            }
+            30 => {
+                children.insert(op[1], op[2..].to_vec());
+            } // OpTypeStruct
+            32 => {
+                // OpTypePointer; Workgroup storage class is 4.
+                if op[2] == 4 {
+                    shared.push(op[3]);
+                } else {
+                    external.push(op[3]);
+                }
+            }
+            _ => (),
+        }
+    }
+    fn reachable(mut roots: Vec<u32>, children: &BTreeMap<u32, Vec<u32>>) -> BTreeSet<u32> {
+        let mut seen = BTreeSet::new();
+        while let Some(id) = roots.pop() {
+            if seen.insert(id) {
+                roots.extend(children.get(&id).into_iter().flatten());
+            }
+        }
+        seen
+    }
+    let shared = reachable(shared, &children);
+    let external = reachable(external, &children);
+    let targets = shared
+        .intersection(&arrays)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    assert!(
+        targets.is_disjoint(&external),
+        "workgroup array aliases an interface type"
+    );
+    let mut result = words[..5].to_vec();
+    for op in instructions {
+        // OpDecorate 71, ArrayStride 6. No IDs, instructions, binding offsets,
+        // memory barriers or mathematical operations are rewritten.
+        if op[0] & 0xffff == 71 && op.len() == 4 && op[2] == 6 && targets.contains(&op[1]) {
+            continue;
+        }
+        result.extend_from_slice(op);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +160,104 @@ mod tests {
             }
         }
         true
+    }
+    #[test]
+    fn workgroup_histogram_has_no_explicit_layout_but_storage_does() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        )
+        .replace("FORMAT", "rgba32float");
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let raw = naga::back::spv::write_vec(
+            &module,
+            &info,
+            &Default::default(),
+            Some(&naga::back::spv::PipelineOptions {
+                shader_stage: naga::ShaderStage::Compute,
+                entry_point: "main".into(),
+            }),
+        )
+        .unwrap();
+        fn strides(words: &[u32]) -> Vec<u32> {
+            let mut ids = vec![];
+            let mut at = 5;
+            while at < words.len() {
+                let n = (words[at] >> 16) as usize;
+                if words[at] & 65535 == 71 && n == 4 && words[at + 2] == 6 {
+                    ids.push(words[at + 1]);
+                }
+                at += n;
+            }
+            ids
+        }
+        let normalized = workgroup_layout(&raw);
+        assert_eq!(
+            strides(&raw).len(),
+            3,
+            "negative control no longer reproduces Naga workgroup decoration"
+        );
+        assert_eq!(
+            strides(&normalized).len(),
+            2,
+            "illegal workgroup stride survived; storage strides must remain"
+        );
+        assert_eq!(
+            workgroup_layout(&normalized),
+            normalized,
+            "normalization is not idempotent"
+        );
+        for bytes in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
+        ] {
+            let built = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                strides(&built).len(),
+                2,
+                "actual build artifact has an illegal workgroup layout"
+            );
+        }
+    }
+    #[test]
+    #[should_panic(expected = "workgroup array aliases an interface type")]
+    fn layout_normalization_refuses_shared_interface_types() {
+        let words = [
+            0x07230203,
+            0x10000,
+            0,
+            100,
+            0,
+            (4 << 16) | 28,
+            10,
+            1,
+            2,
+            (4 << 16) | 32,
+            11,
+            4,
+            10,
+            (4 << 16) | 32,
+            12,
+            12,
+            10,
+            (4 << 16) | 71,
+            10,
+            6,
+            4,
+        ];
+        workgroup_layout(&words);
     }
     #[test]
     fn shared_job_parameters_cannot_be_shadowed_by_pixel_base() {
