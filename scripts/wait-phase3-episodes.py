@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('episode', ROOT / 'scripts/check-phase3-episode.py')
 episode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(episode)
+policy_spec=importlib.util.spec_from_file_location('integral_lineage',ROOT/'scripts/phase3-integral-lineage.py')
+policy=importlib.util.module_from_spec(policy_spec);policy_spec.loader.exec_module(policy)
 activity_spec=importlib.util.spec_from_file_location('wait_real_session_activity',ROOT/'scripts/real-session-activity.py')
 activity=importlib.util.module_from_spec(activity_spec);activity_spec.loader.exec_module(activity)
 
@@ -88,24 +90,31 @@ def run_attempt(command, result_path):
                 signal.signal(sig, handler)
 
 
-def resume_passed(previous, candidate, catalog):
+def resume_passed(previous, candidate, catalog, ledger=None):
     if previous.get('candidate') != candidate:
-        return []
+        if ledger is None:
+            return []
+        assert previous.get('candidate') == policy.ORIGINAL, 'unexpected prior candidate'
+        policy.validate_ledger(ledger, candidate)
+        assert previous.get('passed') == [{k: row[k] for k in ('episode','mode','folder')} for row in ledger['receipts']], 'prior passes differ from preserved ledger'
     passed = previous.get('passed', [])
     for row in passed:
         expected = next((item for item in catalog if item['name'] == row['episode']), None)
         assert expected is not None and row['mode'] in ('baseline', 'full'), 'invalid accepted episode/mode'
         outcome = json.loads((Path(row['folder']) / 'outcome.json').read_text())
         assert (attempt_verdict(0, outcome) == 'passed'
-                and outcome['candidate']['sha256'] == candidate
                 and outcome['episode'] == expected
                 and outcome['baseline'] == (row['mode'] == 'baseline')
                 and outcome['folder'] == row['folder']), 'invalid accepted receipt'
+        if ledger is None:
+            assert outcome['candidate']['sha256'] == candidate, 'candidate changed'
+        else:
+            policy.validate(row, outcome, candidate, ledger)
     assert len({(row['episode'],row['mode']) for row in passed}) == len(passed), 'duplicate accepted receipt'
     return passed
 
 
-def resume_queue(previous, candidate, environment, catalog):
+def resume_queue(previous, candidate, environment, catalog, manifest=None):
     if environment.get('RPV_PHASE3_RESUME') != '1':
         return []
     receipt = json.loads(Path(environment['RPV_PHASE3_RESUME_RECEIPT']).read_text())
@@ -115,7 +124,8 @@ def resume_queue(previous, candidate, environment, catalog):
             and receipt['baseline'] is True
             and 0 <= receipt['first_pts_us'] < 200_000 and receipt['last_pts_us'] >= 119_750_000
             and receipt['elapsed_seconds'] >= 117), 'Guin14 resume barrier did not pass'
-    return resume_passed(previous, candidate, catalog)
+    ledger=policy.load(manifest) if manifest is not None else None
+    return resume_passed(previous, candidate, catalog, ledger)
 
 
 def main():
@@ -127,7 +137,7 @@ def main():
     prior_path = output / 'wait-state.json'
     prior = json.loads(prior_path.read_text()) if prior_path.exists() else {}
     media = json.loads((output / 'media.json').read_text())
-    state = {'state': 'WAITING', 'candidate': manifest['sha256'], 'source': manifest['source'], 'passed': resume_queue(prior, manifest['sha256'], os.environ, media)}
+    state = {'state': 'WAITING', 'candidate': manifest['sha256'], 'source': manifest['source'], 'passed': resume_queue(prior, manifest['sha256'], os.environ, media, manifest)}
     for item in media:
         for mode in ('baseline', 'full'):
             if any(row['episode']==item['name'] and row['mode']==mode for row in state['passed']):

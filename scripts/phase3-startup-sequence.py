@@ -142,13 +142,20 @@ def resource_summary(state):
             results.append((Path(outcome['folder']), outcome, 'disabled'))
     measured = []
     for folder, outcome, validation in results:
-        assert outcome['state'] == 'PASSED' and outcome['candidate']['sha256'] == state['candidate']
+        assert outcome['state'] == 'PASSED'
+        if validation == 'enabled':
+            candidate=json.loads((OUT/'startup-final-candidate/manifest.json').read_text())
+            policy=load('resource_lineage',ROOT/'scripts/phase3-integral-lineage.py')
+            row=next(row for row in state['validated_integrals'] if row['folder']==str(folder))
+            policy.validate(row,outcome,state['candidate'],policy.load(candidate))
+        else:
+            assert outcome['candidate']['sha256'] == state['candidate']
         with (folder / 'resources.jsonl').open() as source:
             rows = [json.loads(line) for line in source]
         if validation == 'disabled':
             assert all(row.get('validation_layer_loaded') is False for row in rows)
         measured.append(dict(episode=outcome['episode']['name'], subtitles=not outcome['baseline'],
-            validation=validation, folder=str(folder), scope='integral' if outcome.get('integral') and not outcome['baseline'] else 'startup sample',
+            validation=validation, folder=str(folder), candidate=outcome['candidate']['sha256'], historical=outcome['candidate']['sha256'] != state['candidate'], scope='integral' if outcome.get('integral') and not outcome['baseline'] else 'startup sample',
             **resource_window(outcome, rows)))
     assert len(measured) == 12
     (SEQUENCE / 'resource-summary.json').write_text(json.dumps({
@@ -229,17 +236,94 @@ def admission(proof, state):
         time.sleep(5)
 
 
-def compare_captures(folder):
+def compare_captures(folder, candidate=None):
     from PIL import Image, ImageChops
     results = {}
     for codec in ('ass', 'pgs'):
-        old = Image.open(folder / 'shots' / (codec + '-old.png')).convert('RGBA')
+        old_path=folder / 'shots' / (codec + '-old.png')
+        if codec == 'ass' and candidate is not None and candidate.get('ass_reference'):
+            old_path=Path(candidate['ass_reference'])
+            assert str(old_path) in candidate['files'], 'ASS golden must be byte-pinned'
+            assert hashlib.sha256(old_path.read_bytes()).hexdigest()==candidate['files'][str(old_path)], 'ASS golden changed'
+        old = Image.open(old_path).convert('RGBA')
         new = Image.open(folder / 'shots' / (codec + '-new.png')).convert('RGBA')
         assert old.size == new.size == (2560, 1440)
         differences = ImageChops.difference(old, new)
         assert all(high == 0 for low, high in differences.getextrema()), codec + ' pixels changed'
         results[codec] = {'size': old.size, 'different_pixels': 0, 'maximum_error': 0}
+        if codec == 'ass' and candidate is not None and candidate.get('ass_reference'):
+            legacy=Image.open(folder/'shots/ass-old.png').convert('RGBA')
+            delta=ImageChops.difference(legacy,new)
+            results[codec].update(reference=str(old_path),reference_sha256=candidate['files'][str(old_path)],intentional_previous_delta_bbox=delta.getbbox(alpha_only=False))
+            delta.save(folder/'ass-intentional-counter-fix-delta.png')
     (folder / 'pixel-comparison.json').write_text(json.dumps(results, indent=2))
+
+
+def post_fix_prelude(candidate, read=lambda path:json.loads(Path(path).read_text())):
+    policy=load('post_fix_lineage',ROOT/'scripts/phase3-integral-lineage.py')
+    assert policy.load(candidate) is not None, 'post-fix continuation needs preserved receipt ledger'
+    assert candidate.get('ass_reference') in candidate['files'], 'corrected ASS golden required'
+    values={}
+    for kind,baseline in (('short',False),('recheck',True)):
+        path=candidate['post_fix_prerequisites'][kind]
+        assert path in candidate['files'], 'post-fix prerequisite must be pinned'
+        assert hashlib.sha256(Path(path).read_bytes()).hexdigest()==candidate['files'][path], 'post-fix receipt changed'
+        outcome=read(path)
+        assert outcome['state']=='PASSED' and outcome['checker_exit']==0 and outcome['candidate']['sha256']==candidate['sha256']
+        assert outcome['episode']==next(item for item in json.loads((OUT/'media.json').read_text()) if item['name']=='guin14')
+        assert outcome['baseline'] is baseline and outcome['integral'] is False
+        assert outcome.get('validation_mode','enabled')=='enabled'
+        assert 160 <= outcome.get('measured_hz',0) <= 170, 'post-fix refresh rate outside validated range'
+        assert 0<=outcome['first_pts_us']<200_000 and outcome['last_pts_us']>=119_750_000 and outcome['elapsed_seconds']>=117
+        values[kind]=path
+    return values
+
+
+def short_waiter_status():
+    return subprocess.run(['systemctl','--user','show','rpv-phase3-8-wait-final-short.service',
+        '-p','ActiveState','-p','MainPID','-p','InvocationID'],text=True,capture_output=True,check=True,timeout=2).stdout
+
+
+def publish_post_fix_short(candidate, receipts):
+    status=short_waiter_status()
+    fields=dict(line.split('=',1) for line in status.splitlines() if '=' in line)
+    assert fields.get('ActiveState')=='inactive' and fields.get('MainPID')=='0', 'short service is not inactive'
+    assert receipts == post_fix_prelude(candidate), 'post-fix prerequisite selection changed'
+    outcome=json.loads(Path(receipts['short']).read_text())
+    current=dict(state='STOPPED',purpose='post-fix original 120s gate from the pinned Guin receipt',
+                 candidate=candidate['sha256'],result=receipts['short'],exit_code=0,
+                 child_pid=None,outcome=outcome,time=datetime.datetime.now().astimezone().isoformat())
+    assert short_verdict(current,candidate['sha256']) == 'passed', 'new short state did not pass'
+    path=TOOLS/'wait-state.json'
+    original=path.read_bytes() if path.exists() else None
+    assert short_waiter_status()==status, 'short service identity changed'
+    if original is not None:
+        previous=json.loads(original)
+        assert previous.get('state') == 'STOPPED' and previous.get('child_pid') is None, 'short waiter is not stopped'
+        if all(previous.get(key)==current[key] for key in ('candidate','result','exit_code','outcome')):
+            return
+        backup=path.with_name('wait-state.before-post-fix-'+uuid.uuid4().hex+'.json')
+        with backup.open('xb') as output:output.write(original)
+        current['previous_state']=str(backup)
+        current['previous_state_sha256']=hashlib.sha256(original).hexdigest()
+    temporary=path.with_name('wait-state.post-fix-tmp-'+uuid.uuid4().hex+'.json')
+    with temporary.open('x') as output:json.dump(current,output,indent=2)
+    temporary.replace(path)
+
+
+def run_functional_proof(proof,state,candidate):
+    visual=OUT/'startup-mask-final-visual'
+    while True:
+        state['state']='WAITING_FUNCTIONAL';admission(proof,state)
+        if visual.exists():visual.rename(visual.with_name(visual.name+'-partial-'+uuid.uuid4().hex[:8]))
+        state['state']='FUNCTIONAL_RUNNING';save(state)
+        code=run_child([sys.executable,str(ROOT/'scripts/phase3-functional-subtitles.py')],'functional')
+        outcome=json.loads((visual/'result.json').read_text()) if (visual/'result.json').exists() else {}
+        verdict=functional_verdict(code,outcome)
+        if verdict=='retry':continue
+        assert verdict=='passed','functional check failed: '+repr(outcome)
+        compare_captures(visual,candidate)
+        return
 
 
 def main():
@@ -251,7 +335,15 @@ def main():
     resume = os.environ.get('RPV_PHASE3_RESUME') == '1'
     previous = json.loads((SEQUENCE / 'state.json').read_text()) if resume else {}
     state = {'state': 'WAITING_SHORT', 'candidate': candidate['sha256'], 'completed': []}
-    if resume:
+    if os.environ.get('RPV_PHASE3_POST_FIX') == '1':
+        receipts=post_fix_prelude(candidate)
+        publish_post_fix_short(candidate,receipts)
+        state.update(completed=['120s validation timing'],short=json.loads(Path(receipts['short']).read_text())['folder'],guin_recheck=receipts['recheck'])
+        os.environ['RPV_PHASE3_RESUME']='1'
+        os.environ['RPV_PHASE3_RESUME_RECEIPT']=receipts['recheck']
+        run_functional_proof(proof,state,candidate)
+        state['completed'].append('functional and exact ASS/PGS pixels')
+    elif resume:
         assert previous['candidate'] == candidate['sha256'], 'resume candidate changed'
         assert previous['completed'][:2] == ['120s validation timing', 'functional and exact ASS/PGS pixels']
         short = json.loads((TOOLS / 'wait-state.json').read_text())
@@ -259,7 +351,7 @@ def main():
         visual = OUT / 'startup-mask-final-visual'
         outcome = json.loads((visual / 'result.json').read_text())
         assert functional_verdict(0, outcome) == 'passed'
-        compare_captures(visual)
+        compare_captures(visual,candidate)
         state.update(completed=previous['completed'][:2], short=previous['short'])
         while True:
             state['state'] = 'WAITING_GUIN_RECHECK'
@@ -304,7 +396,7 @@ def main():
             if verdict == 'retry':
                 continue
             assert verdict == 'passed', 'functional check failed: ' + repr(outcome)
-            compare_captures(visual)
+            compare_captures(visual,candidate)
             break
         state['completed'].append('functional and exact ASS/PGS pixels')
     canonical = OUT / 'candidate/manifest.json'

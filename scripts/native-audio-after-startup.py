@@ -26,13 +26,14 @@ def load(name, file):
 
 
 base = load('native_after_startup_base', 'check-native-audio-episode.py')
+policy = load('integral_lineage', 'phase3-integral-lineage.py')
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def completed_sequence(state, full, resources, candidate, read):
+def completed_sequence(state, full, resources, candidate, read, ledger=None):
     """Validate the recorded experiment, without claiming phase-3 acceptance."""
     assert state['state'] == 'PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE'
     assert state['candidate'] == candidate and state.get('child_pid') is None
@@ -43,6 +44,7 @@ def completed_sequence(state, full, resources, candidate, read):
     assert required <= {row for row in state['completed'] if isinstance(row, str)}
     receipts = {}
     resource_folders = {}
+    resource_candidates = {}
     expected = {(name, mode) for name in ('bokurano18', 'guin14', 'orangetown03') for mode in ('baseline', 'full')}
     for row in full['passed']:
         path = Path(row['folder']) / 'outcome.json'
@@ -51,13 +53,14 @@ def completed_sequence(state, full, resources, candidate, read):
         assert outcome.get('integral') is True
         # Pinned legacy timing runner always enables the layer, without this field.
         assert outcome.get('validation_mode','enabled') == 'enabled'
-        assert outcome['candidate']['sha256'] == candidate
+        policy.validate(row, outcome, candidate, ledger)
         assert outcome['episode']['name'] == row['episode']
         assert outcome['baseline'] is (row['mode'] == 'baseline')
         assert outcome['folder'] == row['folder']
         assert 160 <= outcome['measured_hz'] <= 170
         receipts[str(path)] = outcome
         resource_folders[(row['episode'],not outcome['baseline'],'enabled')] = outcome['folder']
+        resource_candidates[(row['episode'],not outcome['baseline'],'enabled')] = outcome['candidate']['sha256']
     normals = [row['normal_resources'] for row in state['completed'] if isinstance(row, dict) and 'normal_resources' in row]
     assert len(normals) == 6 and len(set(normals)) == 6
     seen = set()
@@ -71,6 +74,7 @@ def completed_sequence(state, full, resources, candidate, read):
         seen.add(pair)
         receipts[str(path)] = outcome
         resource_folders[(outcome['episode']['name'],not outcome['baseline'],'disabled')] = outcome['folder']
+        resource_candidates[(outcome['episode']['name'],not outcome['baseline'],'disabled')] = outcome['candidate']['sha256']
     assert seen == expected
     rows = resources['measurements']
     assert len(rows) == 12
@@ -79,6 +83,11 @@ def completed_sequence(state, full, resources, candidate, read):
         for subtitles in (True, False) for validation in ('enabled', 'disabled')}
     assert all(row['window_wall_seconds'] >= 55 for row in rows)
     assert all(row['folder'] == resource_folders[(row['episode'],row['subtitles'],row['validation'])] for row in rows)
+    if ledger is not None:
+        for row in rows:
+            actual = resource_candidates[(row['episode'],row['subtitles'],row['validation'])]
+            assert row['candidate'] == actual, 'resource report relabels candidate'
+            assert row['historical'] is (actual != candidate), 'resource history label changed'
     return receipts
 
 
@@ -99,7 +108,10 @@ def phase3_snapshot(manifest):
         full = json.loads(full_path.read_text())
         resources = json.loads(resource_path.read_text())
         read = lambda p: json.loads(p.read_text())
-        receipts = completed_sequence(state, full, resources, manifest['phase3_candidate'], read)
+        canonical = ROOT / 'target/phase3-8/candidate/manifest.json'
+        assert digest(canonical) == manifest['phase3_manifest_sha256']
+        ledger=policy.load(json.loads(canonical.read_text()))
+        receipts = completed_sequence(state, full, resources, manifest['phase3_candidate'], read, ledger)
         canonical = ROOT / 'target/phase3-8/candidate/manifest.json'
         assert digest(canonical) == manifest['phase3_manifest_sha256']
         # No heartbeat exemption while waiting: phase 3 must finish and stop first.
