@@ -1,3 +1,14 @@
+## Atualização 09/11 03h11 — resíduos FMA aprovados
+
+- Main4e64423 + uma linha FMA emshader_source.rs pronta para commit;40lib/46SPVs/Clippyworkspace/Windows/fmt verdes;revisão finalread-only favorável. Produçãocongeladaproduction-fma-cross-20261109 SHA72de083b…,16modos4.643.851/0;todosextrasarith/carrier/tom/croma/transfers/RGB/fixed0diferenças.18módulosportáteisbyte-idênticos ao controle aprovado;fallbacksemalteração. Índice fma-cross-extras-20261109/proof-index.json SHA80661778….
+- Warm4K3,330720/3,378816vscontrole3,399264/3,409248ms;episódio1,299360/1,309024vs1,325920/1,332160ms. Meta2ms aberta. NenhumGPUativo,Xid0,telasapagadas,guardas3.8/A.3WAITINGintactas. Captura v5b8b2b32a…/player5235c050… preservadaaguardando;manifest-v6sóapós promoção própria. Startupfixd6bf861isolado.
+- Próximo: commitresíduoFMA; investigar redução das renormalizações nos produtos internos (Dot2) comoexperimento separado. Referênciaprimária Ogita/Rump/Oishi2005 baixada/hash emtarget/phase7/normative/dot-20261109, algoritmo5.3/teoremas lidos. NÃOimplementadoainda. Sóadotar comlimites/novooráculoadversarial+campanhas+ganhoreal;fallbackoriginalparaamplitudesextremas/reduçõeslongas. Sempush;preservar scripts/__pycache__.
+
+## Atualização 09/11 03h05 — candidato de captura v5
+
+- Main4e64423 (conv128 aprovado),histbdee10a,FMA9b424cc. Captura v5SHA b8b2b32afc25eff27e5103cafe014cc877b75266142d782db370b5306d2fee2e/681pins/player5235c050…,serviçoactivePID1545897/invocação82536b4f4bfd4eac86efd237649dbb8b,WAITINGCPU-only.3.8/A.3intactas,telasapagadas,nenhumXid. Fixstartupd6bf861continuaisolado atépinchainconcluir.
+- Novo experimento temporário NÃOcommitado somentecrates/rpv-image-vk/shader_source.rs: nativewide_mul trocaresíduo+doiscrossproducts por3FMAsaninhados(exatosOpFmaKHR/RTE32), economiza2instruções semmudardomínio/fallbackDekker. Build/test+46SPVs andamento /tmp/rpv-cpu sessão47275. AindanãohouveGPUdessaversão. Próximo: concluirCPU,revisãoleitura,congelar/warmcomparativo, manter sócomganhorepetido+fullnumericantescommit;descartar senãocompensar. Meta2ms continuaaberta(último4K3,399/3,419ms). Docs v5/handoffpendentescommitatualização.
+
 ## Atualização 09/11 03h02 — conversão128 aprovada
 
 - Mainbdee10a + delta pronto para commit: crates/rpv-image-vk/{shader_source.rs,src/graph.rs,src/production.rs}, plano7/handoff. Conversão especializada8x16, tileUV256pares/32linhas, validaçãotodasjanelas16; hist128mantido/demais8x8.40lib+demais/Clippyworkspace/Windows/fmt/46SPVsverdes;revisão finalleitura sem bloqueadores. Full16modos4.643.851/0comFMA e mesmos16/0semextensão. Extrasfixed1.987.440/RGB70.608/transfers1.019.200,0diferenças.

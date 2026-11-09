@@ -51,7 +51,7 @@ pub fn production(kernels: &str, template: &str) -> String {
 }
 /// Only loaded on a device with VK_KHR_shader_fma/float32 explicitly enabled.
 pub fn native_source(source: &str) -> String {
-    source.replace(&function(source, "wide_mul"), "fn wide_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{let p=a.x*b.x;let e=fma(a.x,b.x,-p)+a.x*b.y+a.y*b.x;let hi=p+e;return vec2(hi,e-(hi-p));}")
+    source.replace(&function(source, "wide_mul"), "fn wide_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{let p=a.x*b.x;let e=fma(a.y,b.x,fma(a.x,b.y,fma(a.x,b.x,-p)));let hi=p+e;return vec2(hi,e-(hi-p));}")
 }
 pub fn native_fma(words: &[u32]) -> Vec<u32> {
     assert!(words.len() >= 5 && words[0] == 0x07230203);
