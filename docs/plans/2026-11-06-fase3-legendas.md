@@ -575,3 +575,21 @@ Retomada/promotor preparados, semimplantação:21testesCPU frescos verdes
 candidato/artefatosobrigatórios, validaledger/recheck antesdeescrever, verifica
 quiescência/InvocationID também dafilhaáudio e relêtodosospins nofim. REDs reais
 para cachevelho e aprovação deoutracaptura/candidato. V3/G4 continuam abertas.
+
+
+### V3 promovida e rearme pós-correção — 09/11, 19h25
+
+Terceira repetição de produção191542 aprovada: 20.425 apresentações, zero perdas,
+cadências e relatórios ausentes, desvio máximo 3,136 ms, jitter >1 ms zero.
+Total 3/3 com o mesmo FA9 (183029, 185137, 191542). Captura V3: guarda CPU
+253/253 quadros exatos, 8192 máscaras aceitas, validação limpa, zero Xid. PGS
+antigo→novo 0 pixels; ASS antigo→novo também 0, porque o contorno do fixture
+estático é preto sobre preto (a correção fica coberta pela guarda 253). ASS×libass
+inalterado: tinta 110.452 px, 94,0028% dentro de 12/255, MAE 1,7075. Golden ASS
+pinado é a `ass-new.png` da captura; aprovação vinculada em `pixel-approval.json`.
+
+Helpers commitados em `cf64e02`, promotor executado (1.638 pins, captura v16),
+DAG validado e quatro esperas rearmadas com `RPV_PHASE3_POST_FIX=1`. A sequência
+refaz a funcional pelo caminho canônico e segue para as integrais com os dois
+Bokurano bf8 preservados pelo ledger. V3/G4/G7 continuam abertas até essas
+integrais; nada é marcado como fechado.
