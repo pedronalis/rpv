@@ -94,3 +94,26 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 - Fonte da integração: commit local `f39c3a7`. Manifesto de evidência: `75823e11e556ca4907f8ec8fe48d555b0766f7bf700f7224c435d191b3ede092`, **1.474 pins**, incluindo 784 fontes/fixtures e logs completos. Binário compilado/congelado: `4299b06f3300631deb67f64cf433f7b775fd01f4e5a406d3a469349504fcae7b`.
 - Reserva final medida: **84% usado**, evento `2026-11-09T10:04:28.895Z`; parada em 95% continua obrigatória para trabalho futuro. Sem push, sem instalação e sem promover candidatos gráficos.
 - Próximo: acompanhar a sequência já armada 3.8 → A.3 → capturas 7 → timing 7.8 e corrigir somente reprovação real. O restante da fase 4 e as provas de desempenho continuam abertos.
+
+## HEVC software próprio no caminho CPU — 09/11
+
+- Ordem: placa → `rpv-hevcsw` → ponte. `Software::new` cria o decoder HEVC com 4 workers fixos (como VP9, sem depender de `RPV_THREADS`); `finish` chama `drain()`. A queda da placa no meio do fluxo também passa pelo HEVC próprio antes da ponte. Unsupported na abertura, no envio, na saída ou no EOF reaproveita o replay limitado já existente; Invalid mantém o backend próprio e espera a próxima chave.
+- Lacunas que continuam na ponte (Unsupported → replay): profundidade fora de 8/10/12 e luma≠croma (`TSUNEQBD_A`), 4:0:0 e planos de cor separados, NAL multicamada/profile space/SPS 3D, área acima de 16.777.216 amostras de luma (8K) e uma imagem sozinha acima de 64 MiB retidos ou na saída (4:4:4 de 10/12 bits acima de ~11,2 M amostras). As duas últimas eram Invalid no crate, o que deixaria o player sem vídeo esperando chave para sempre; agora são Unsupported, com regressões vermelho→verde no crate e fixtures reais de 2 quadros (`area-8192x2064.hevc`, `rext444-4096x2752.hevc`) que caem na ponte com saída idêntica a ela.
+- Fora do decoder: a ponte e o upload do renderizador só aceitam 8/10 bits, então HEVC de 12 bits continua sem reprodução CPU (antes Unsupported na ponte, agora Unsupported no upload). `EXT_A_ericsson_3` tem extensão de SPS que o parser recusa como Invalid na abertura; a FFmpeg 8.1.3 também não entrega nenhum quadro. Ambos sem oráculo, fora da contagem.
+- Vermelho→verde: com a ligação removida, 5 testes do player falharam por backend `ffmpeg` (seleção, framemd5/flush do player, worker de mídia, queda por capacidade, corrupção HEVC) e 3 do crate por Invalid; com ligação e correção, crate 15+6+1 e player 139 testes verdes (`target/phase4-hevcsw-player-20261109/{red,green}.log`).
+- Fixtures normais pelo facade e pelo worker de mídia, comparadas com o crate serial (1 worker) e repetidas após flush: `tiny.hevc` Annex-B 8 bits com B, `ts-hevc-ac3.ts` 8 bits, `hevc.mkv` 10 bits hvcC. Corrupção HEVC preserva o quadro completo anterior, não cai para a ponte e volta na próxima chave.
+
+| Prova pelo facade CPU (sem placa) vs `/usr/bin/ffmpeg` 8.1.3 framemd5 | Arquivos | Quadros | Diferentes |
+|---|---:|---:|---:|
+| Conformância HEVC 4:2:0 8 bits | 166 | 8.527 | 0 |
+| Conformância 4:2:0 10 bits | 11 | 906 | 0 |
+| Conformância RExt 4:2:2 10 bits | 4 | 45 | 0 |
+| Conformância RExt 4:4:4 8 bits | 1 | 20 | 0 |
+| Conformância RExt 4:4:4 12 bits | 4 | 13 | 0 |
+| Fixtures 8 bits (Annex-B, TS) | 2 | 79 | 0 |
+| Fixtures 10 bits (MKV, MP4, MP4 fragmentado) | 3 | 144 | 0 |
+| **Total** | **191** | **9.734** | **0** |
+
+- 188 identidades SHA fixadas conferidas; 2 fora (acima), nenhum diferente. Backend `native` do início ao EOF em todos os 191. Resultado por quadro em `target/phase4-hevcsw-player-20261109/conformance-results.json` (sha256 `bac9c374…352b39f`), log `conformance.log`, 237,9 s.
+- Desempenho, mesma guarda CPU (4 CPUs, cota 300%, nice 19), release, Guin Saga E14 1080p Main 10, primeiros 120 s (2.875 quadros) pelo facade: **HEVC próprio 13,24 q/s (217,2 s)**, ponte 133,2 q/s (21,6 s). Tempo real exige 23,976 q/s: o próprio fica em **55% do tempo real**, 10× mais lento que a ponte. O player envia uma AU por vez, então o paralelismo por lote de imagens do crate não atua; os workers não aceleram este caminho. Com Vulkan disponível esse episódio continua na placa; a regressão atinge só o caminho CPU (sem Vulkan ou HEVC recusado pela placa). Log `perf.log`.
+- Gate verde pela guarda: **279 testes** de `rpv-hevcsw` e `rpv` (0 falhas), Clippy workspace/all-targets/-D warnings, fmt e check/Clippy -D warnings `x86_64-pc-windows-gnu` (`gate.log`). Nenhuma GPU, janela, instalação ou prova de timing usada; scripts e provas congeladas da fase 3 intactos.
