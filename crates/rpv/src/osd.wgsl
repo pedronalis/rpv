@@ -1,9 +1,13 @@
 const LINEAR:bool=false;
 fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
  if !LINEAR {return rgb;}
- return select(pow((rgb+vec3(0.055))/1.055,vec3(2.4)),rgb/12.92,rgb<=vec3(0.04045))*203.0;
+ let linear=select(pow((rgb+vec3(0.055))/1.055,vec3(2.4)),rgb/12.92,rgb<=vec3(0.04045))*203.0;
+ if screen.primaries==9u {
+  return mat3x3(vec3(0.6274039,0.0690973,0.0163914),vec3(0.3292830,0.9195404,0.0880133),vec3(0.0433131,0.0113623,0.8955953))*linear;
+ }
+ return linear;
 }
-struct Screen { width: f32, height: f32, radius: f32, shadow: f32 }
+struct Screen { width: f32, height: f32, radius: f32, shadow: f32, primaries:u32 }
 var<immediate> screen: Screen;
 @group(0) @binding(0) var<storage, read> words: array<u32>;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) local: vec2<f32>, @location(1) @interpolate(flat) quad: u32 }

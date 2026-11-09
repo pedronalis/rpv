@@ -46,21 +46,22 @@ enum Clock {
     Cpu,
 }
 
-struct Swapchain {
-    format: vk::Format,
-    handle: vk::SwapchainKHR,
-    extent: vk::Extent2D,
-    images: Vec<vk::Image>,
-    views: Vec<vk::ImageView>,
-    /// Indexed by swapchain image, so a semaphore is never reused while its present is pending.
-    render_done: Vec<vk::Semaphore>,
-}
+#[path = "gpu_swapchain.rs"]
+mod swapchain;
+use swapchain::Swapchain;
+#[path = "gpu_hdr.rs"]
+mod hdr;
 
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
+    hdr_state: rpv::hdr_output::HdrOutput,
+    hdr_metadata: Option<ext::hdr_metadata::Device>,
+    surface_state: rpv::hdr_output::SurfaceState,
+    hdr_support: rpv::hdr_output::SurfaceSupport,
+    hdr_support_cache: rpv::hdr_output::SupportCache,
     quality_overlay_epoch: u64,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
@@ -170,6 +171,7 @@ impl Gpu {
                 .collect();
         let has = |name: &CStr| available.iter().any(|a| a.as_bytes() == name.to_bytes());
 
+        let has_hdr_metadata = quality_enabled && has(ext::hdr_metadata::NAME);
         let mut q_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
         let mut q_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
@@ -231,6 +233,9 @@ impl Gpu {
         }
         if let Some(r) = &video_requirements {
             dev_exts.extend(r.extensions.iter().map(|e| e.as_ptr()));
+        }
+        if has_hdr_metadata {
+            dev_exts.push(ext::hdr_metadata::NAME.as_ptr());
         }
         let prio = [1.0];
         let mut qinfo = vec![
@@ -355,6 +360,9 @@ impl Gpu {
         }
         let size = window.inner_size();
         let profile = profile::Profile::new(&instance, &device, pdev, family)?;
+        let sc = Swapchain::empty(&device, &swapchain_fn);
+        let hdr_metadata =
+            has_hdr_metadata.then(|| ext::hdr_metadata::Device::load(&instance, &device));
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
@@ -363,6 +371,14 @@ impl Gpu {
                 ..Default::default()
             },
             quality_fma,
+            hdr_state: Default::default(),
+            hdr_metadata,
+            surface_state: rpv::hdr_output::SurfaceState {
+                generation: 0,
+                config: Default::default(),
+            },
+            hdr_support: Default::default(),
+            hdr_support_cache: Default::default(),
             quality_overlay_epoch: 0,
             profile,
             video: None,
@@ -391,14 +407,7 @@ impl Gpu {
             device,
             queue,
             swapchain_fn,
-            sc: Swapchain {
-                format: vk::Format::UNDEFINED,
-                handle: vk::SwapchainKHR::null(),
-                extent: vk::Extent2D::default(),
-                images: vec![],
-                views: vec![],
-                render_done: vec![],
-            },
+            sc,
             pool,
             cmds,
             acquired,
@@ -430,11 +439,9 @@ impl Gpu {
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
-            if self
-                .subtitles
-                .as_ref()
-                .is_some_and(|s| s.format != self.sc.format)
-            {
+            if self.subtitles.as_ref().is_some_and(|s| {
+                s.format != output::overlay_format(self.quality_enabled, self.sc.format)
+            }) {
                 self.subtitles = None;
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
@@ -505,8 +512,32 @@ impl Gpu {
                 &formats,
             );
         }
-        let format = output::sdr_format(&formats)
-            .ok_or("the surface advertises no SDR color space supported by the active pipeline")?;
+        self.hdr_support_cache.invalidate();
+        self.hdr_support = hdr::support(
+            &self.instance,
+            self.pdev,
+            &formats,
+            self.hdr_metadata.is_some(),
+            self.quality_enabled,
+        );
+        let format = match hdr::selection(
+            self.surface_state.config.encoding,
+            &formats,
+            self.hdr_state.owns_surface(self.surface_state.generation),
+        ) {
+            hdr::Selection::Selected(format) => format,
+            hdr::Selection::RestoreSdr => {
+                self.restore_hdr()?;
+                // The restoring transaction uses the old extent; honor this resize too.
+                if self.sc.extent != extent {
+                    self.recreate(width, height)?;
+                }
+                return Ok(());
+            }
+            hdr::Selection::Unsupported => {
+                return Err("surface does not support the requested output encoding".into());
+            }
+        };
         let mut count = caps.min_image_count.max(3);
         if caps.max_image_count > 0 {
             count = count.min(caps.max_image_count);
@@ -521,7 +552,11 @@ impl Gpu {
         if timing && stage.is_some() {
             flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
         }
-        let old = self.sc.handle;
+        // Retire and destroy only after idle; failed creation can retry with NULL oldSwapchain.
+        // Passing a retired oldSwapchain again is invalid even if creation had failed.
+        let previous_generation = self.surface_state.generation;
+        self.sc.release();
+        self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
         let handle = unsafe {
             self.swapchain_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
@@ -540,43 +575,37 @@ impl Gpu {
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                     .present_mode(vk::PresentModeKHR::FIFO)
                     .clipped(true)
-                    .old_swapchain(old),
+                    .old_swapchain(vk::SwapchainKHR::null()),
                 None,
             )?
         };
-        self.destroy_swapchain_parts();
-        if old != vk::SwapchainKHR::null() {
-            unsafe { self.swapchain_fn.destroy_swapchain(old, None) };
-        }
-        let images = unsafe { self.swapchain_fn.get_swapchain_images(handle)? };
-        let mut views = Vec::new();
-        let mut render_done = Vec::new();
-        for &image in &images {
+        let next = Swapchain::from_handle(
+            &self.device,
+            &self.swapchain_fn,
+            handle,
+            format.format,
+            extent,
+        )?;
+        self.sc = next;
+        if let Some(metadata) = self.surface_state.config.metadata {
+            let fp = self
+                .hdr_metadata
+                .as_ref()
+                .ok_or("HDR metadata extension was not enabled")?;
+            let xy = |p: [f32; 2]| vk::XYColorEXT { x: p[0], y: p[1] };
+            let value = vk::HdrMetadataEXT::default()
+                .display_primary_red(xy(metadata.primaries[0]))
+                .display_primary_green(xy(metadata.primaries[1]))
+                .display_primary_blue(xy(metadata.primaries[2]))
+                .white_point(xy(metadata.white))
+                .min_luminance(metadata.min_nits)
+                .max_luminance(metadata.max_nits)
+                .max_content_light_level(metadata.max_cll)
+                .max_frame_average_light_level(metadata.max_fall);
             unsafe {
-                views.push(
-                    self.device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(format.format)
-                            .subresource_range(COLOR_RANGE),
-                        None,
-                    )?,
-                );
-                render_done.push(
-                    self.device
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
-                );
+                fp.set_hdr_metadata(&[self.sc.handle], &[value]);
             }
         }
-        self.sc = Swapchain {
-            format: format.format,
-            handle,
-            extent,
-            images,
-            views,
-            render_done,
-        };
 
         self.refresh_ns = 0;
         self.clock = match stage {
@@ -604,6 +633,8 @@ impl Gpu {
                 Clock::Cpu
             }
         };
+        self.hdr_state
+            .recreated(previous_generation, self.surface_state);
         Ok(())
     }
 
@@ -968,19 +999,6 @@ impl Gpu {
             }
         }
     }
-
-    fn destroy_swapchain_parts(&mut self) {
-        unsafe {
-            for &v in &self.sc.views {
-                self.device.destroy_image_view(v, None);
-            }
-            for &s in &self.sc.render_done {
-                self.device.destroy_semaphore(s, None);
-            }
-        }
-        self.sc.views.clear();
-        self.sc.render_done.clear();
-    }
 }
 
 impl Drop for Gpu {
@@ -994,6 +1012,8 @@ impl Drop for Gpu {
                 self.device.device_wait_idle()
             };
             if idle.is_err() {
+                self.sc.abandon();
+                std::mem::forget(self.osd.take());
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
@@ -1007,8 +1027,7 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
-            self.destroy_swapchain_parts();
-            self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
+            self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);
                 self.device.destroy_fence(f, None);

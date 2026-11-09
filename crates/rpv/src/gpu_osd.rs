@@ -1,6 +1,7 @@
 use super::video::Buffer;
 use super::*;
 pub(super) struct OsdGpu {
+    device: ash::Device,
     buffer: Buffer,
     set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
@@ -9,50 +10,68 @@ pub(super) struct OsdGpu {
     pipeline: vk::Pipeline,
     count: u32,
 }
-impl Gpu {
-    pub(super) fn create_osd(&self) -> Res<OsdGpu> {
+impl OsdGpu {
+    fn new(
+        device: &ash::Device,
+        buffer: Buffer,
+        format: vk::Format,
+        quality_enabled: bool,
+    ) -> Res<Self> {
+        let mut owned = Self {
+            device: device.clone(),
+            buffer,
+            set: vk::DescriptorSet::null(),
+            pool: vk::DescriptorPool::null(),
+            descriptor_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            count: 0,
+        };
         unsafe {
-            let buffer = self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
-            let descriptor_layout = self.device.create_descriptor_set_layout(
+            let descriptor_layout = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
+            owned.descriptor_layout = descriptor_layout;
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(16)];
-            let layout = self.device.create_pipeline_layout(
+                .size(20)];
+            let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
                     .push_constant_ranges(&ranges),
                 None,
             )?;
+            owned.layout = layout;
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
                 descriptor_count: 1,
             }];
-            let pool = self.device.create_descriptor_pool(
+            let pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            let set = self.device.allocate_descriptor_sets(
+            owned.pool = pool;
+            let set = device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
             )?[0];
+            owned.set = set;
             let info = [vk::DescriptorBufferInfo {
-                buffer: buffer.handle,
+                buffer: owned.buffer.handle,
                 offset: 0,
-                range: buffer.size,
+                range: owned.buffer.size,
             }];
-            self.device.update_descriptor_sets(
+            device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(0)
@@ -60,33 +79,31 @@ impl Gpu {
                     .buffer_info(&info)],
                 &[],
             );
-            let mut shaders = Vec::new();
-            for bytes in [
-                if self.quality_enabled {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv")).as_slice()
-                } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
-                },
-                if self.quality_enabled {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv")).as_slice()
-                } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
-                },
-            ] {
-                let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
-                shaders.push(self.device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?);
-            }
+            let shaders = resources::Shaders::new(
+                device,
+                &[
+                    if quality_enabled {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv"))
+                            .as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
+                    },
+                    if quality_enabled {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv"))
+                            .as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
+                    },
+                ],
+            )?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(shaders[0])
+                    .module(shaders.handles[0])
                     .name(c"vertex"),
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(shaders[1])
+                    .module(shaders.handles[1])
                     .name(c"fragment"),
             ];
             let vertex = vk::PipelineVertexInputStateCreateInfo::default();
@@ -113,44 +130,60 @@ impl Gpu {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let dynamic = vk::PipelineDynamicStateCreateInfo::default()
                 .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [if self.quality_enabled {
-                vk::Format::R32G32B32A32_SFLOAT
-            } else {
-                self.sc.format
-            }];
+            let formats = [output::overlay_format(quality_enabled, format)];
             let mut rendering =
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let pipeline = self
-                .device
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&ms)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic)
-                        .layout(layout)
-                        .push(&mut rendering)],
-                    None,
-                )
-                .map_err(|(_, e)| e);
-            for shader in shaders {
-                self.device.destroy_shader_module(shader, None);
-            }
-            Ok(OsdGpu {
-                buffer,
-                set,
-                pool,
-                descriptor_layout,
-                layout,
-                pipeline: pipeline?[0],
-                count: 0,
-            })
+            let pipeline = device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&ms)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(layout)
+                    .push(&mut rendering)],
+                None,
+            );
+            owned.pipeline = match pipeline {
+                Ok(p) => p[0],
+                Err((partial, error)) => {
+                    for p in partial {
+                        if p != vk::Pipeline::null() {
+                            device.destroy_pipeline(p, None);
+                        }
+                    }
+                    return Err(error.into());
+                }
+            };
+            Ok(owned)
         }
+    }
+}
+impl Drop for OsdGpu {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_pool(self.pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_layout, None);
+            self.device.destroy_buffer(self.buffer.handle, None);
+            self.device.free_memory(self.buffer.memory, None);
+        }
+    }
+}
+impl Gpu {
+    pub(super) fn create_osd(&self) -> Res<OsdGpu> {
+        OsdGpu::new(
+            &self.device,
+            self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            self.sc.format,
+            self.quality_enabled,
+        )
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
         let Some(words) = words else {
@@ -272,13 +305,19 @@ impl Gpu {
                             })
                         };
                     let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
-                    let params = [e.width as f32, e.height as f32, radius, radius + 1.0];
+                    let params = [
+                        e.width as f32,
+                        e.height as f32,
+                        radius,
+                        radius + 1.0,
+                        f32::from_bits(u32::from(self.quality_options.target.primaries)),
+                    ];
                     self.device.cmd_push_constants(
                         cb,
                         osd.layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16),
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 20),
                     );
                     self.device.cmd_draw(cb, 6, osd.count, 0, 0);
                 }
@@ -331,16 +370,201 @@ impl Gpu {
         Ok(())
     }
     pub(super) fn destroy_osd(&mut self) {
-        if let Some(o) = self.osd.take() {
-            unsafe {
-                self.device.destroy_pipeline(o.pipeline, None);
-                self.device.destroy_pipeline_layout(o.layout, None);
-                self.device.destroy_descriptor_pool(o.pool, None);
-                self.device
-                    .destroy_descriptor_set_layout(o.descriptor_layout, None);
-                self.device.destroy_buffer(o.buffer.handle, None);
-                self.device.free_memory(o.buffer.memory, None);
+        self.osd.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        collections::BTreeSet,
+        ffi::{CStr, c_void},
+    };
+    use vk::Handle;
+    #[derive(Default)]
+    struct Live {
+        next: u64,
+        step: u32,
+        fail: u32,
+        handles: BTreeSet<u64>,
+    }
+    thread_local! {static LIVE:RefCell<Live>=RefCell::default();}
+    fn alloc() -> Result<u64, vk::Result> {
+        LIVE.with_borrow_mut(|s| {
+            s.step += 1;
+            if s.step == s.fail {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
             }
+            s.next += 1;
+            s.handles.insert(s.next);
+            Ok(s.next)
+        })
+    }
+    fn free(v: u64) {
+        if v != 0 {
+            LIVE.with_borrow_mut(|s| assert!(s.handles.remove(&v), "foreign/double free: {v}"));
+        }
+    }
+    macro_rules! create {
+        ($name:ident,$info:ty,$handle:ty) => {
+            unsafe extern "system" fn $name(
+                _: vk::Device,
+                _: *const $info,
+                _: *const vk::AllocationCallbacks,
+                out: *mut $handle,
+            ) -> vk::Result {
+                match alloc() {
+                    Ok(id) => {
+                        unsafe {
+                            *out = <$handle>::from_raw(id);
+                        }
+                        vk::Result::SUCCESS
+                    }
+                    Err(e) => e,
+                }
+            }
+        };
+    }
+    macro_rules! destroy {
+        ($name:ident,$handle:ty) => {
+            unsafe extern "system" fn $name(
+                _: vk::Device,
+                id: $handle,
+                _: *const vk::AllocationCallbacks,
+            ) {
+                free(id.as_raw());
+            }
+        };
+    }
+    create!(
+        descriptor,
+        vk::DescriptorSetLayoutCreateInfo<'_>,
+        vk::DescriptorSetLayout
+    );
+    create!(layout, vk::PipelineLayoutCreateInfo<'_>, vk::PipelineLayout);
+    create!(pool, vk::DescriptorPoolCreateInfo<'_>, vk::DescriptorPool);
+    create!(shader, vk::ShaderModuleCreateInfo<'_>, vk::ShaderModule);
+    destroy!(destroy_descriptor, vk::DescriptorSetLayout);
+    destroy!(destroy_layout, vk::PipelineLayout);
+    destroy!(destroy_pool, vk::DescriptorPool);
+    destroy!(destroy_shader, vk::ShaderModule);
+    destroy!(destroy_pipeline, vk::Pipeline);
+    destroy!(destroy_buffer, vk::Buffer);
+    destroy!(destroy_memory, vk::DeviceMemory);
+    unsafe extern "system" fn sets(
+        _: vk::Device,
+        _: *const vk::DescriptorSetAllocateInfo<'_>,
+        out: *mut vk::DescriptorSet,
+    ) -> vk::Result {
+        match alloc() {
+            Ok(v) => {
+                free(v);
+                unsafe {
+                    *out = vk::DescriptorSet::from_raw(500);
+                }
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn update(
+        _: vk::Device,
+        _: u32,
+        _: *const vk::WriteDescriptorSet<'_>,
+        _: u32,
+        _: *const vk::CopyDescriptorSet<'_>,
+    ) {
+    }
+    unsafe extern "system" fn pipelines(
+        _: vk::Device,
+        _: vk::PipelineCache,
+        _: u32,
+        _: *const vk::GraphicsPipelineCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Pipeline,
+    ) -> vk::Result {
+        match alloc() {
+            Ok(v) => {
+                unsafe {
+                    *out = vk::Pipeline::from_raw(v);
+                }
+                vk::Result::SUCCESS
+            }
+            Err(e) => {
+                LIVE.with_borrow_mut(|s| {
+                    s.handles.insert(800);
+                });
+                unsafe {
+                    *out = vk::Pipeline::from_raw(800);
+                }
+                e
+            }
+        }
+    }
+    fn device() -> ash::Device {
+        unsafe {
+            ash::Device::load_with(
+                |name: &CStr| {
+                    match name.to_bytes() {
+                        b"vkCreateDescriptorSetLayout" => descriptor as *const (),
+                        b"vkCreatePipelineLayout" => layout as *const (),
+                        b"vkCreateDescriptorPool" => pool as *const (),
+                        b"vkCreateShaderModule" => shader as *const (),
+                        b"vkAllocateDescriptorSets" => sets as *const (),
+                        b"vkUpdateDescriptorSets" => update as *const (),
+                        b"vkCreateGraphicsPipelines" => pipelines as *const (),
+                        b"vkDestroyDescriptorSetLayout" => destroy_descriptor as *const (),
+                        b"vkDestroyPipelineLayout" => destroy_layout as *const (),
+                        b"vkDestroyDescriptorPool" => destroy_pool as *const (),
+                        b"vkDestroyShaderModule" => destroy_shader as *const (),
+                        b"vkDestroyPipeline" => destroy_pipeline as *const (),
+                        b"vkDestroyBuffer" => destroy_buffer as *const (),
+                        b"vkFreeMemory" => destroy_memory as *const (),
+                        _ => std::ptr::null(),
+                    }
+                    .cast::<c_void>()
+                },
+                vk::Device::null(),
+            )
+        }
+    }
+    #[test]
+    fn recoverable_osd_failure_releases_every_partial_resource_and_preserves_foreign_handles() {
+        let device = device();
+        for fail in 0..=7 {
+            LIVE.with_borrow_mut(|s| {
+                *s = Live {
+                    next: 10,
+                    fail,
+                    handles: BTreeSet::from([1, 2, 900]),
+                    ..Default::default()
+                }
+            });
+            let result = OsdGpu::new(
+                &device,
+                Buffer {
+                    handle: vk::Buffer::from_raw(1),
+                    memory: vk::DeviceMemory::from_raw(2),
+                    size: 4096,
+                },
+                vk::Format::R32G32B32A32_SFLOAT,
+                true,
+            );
+            if fail == 0 {
+                assert!(result.is_ok());
+                drop(result);
+            } else {
+                assert!(result.is_err(), "failure injection {fail} did not fire");
+            }
+            LIVE.with_borrow(|s| {
+                assert_eq!(
+                    s.handles,
+                    BTreeSet::from([900]),
+                    "resource leak at creation {fail}"
+                )
+            });
         }
     }
 }

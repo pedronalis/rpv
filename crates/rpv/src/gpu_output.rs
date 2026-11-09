@@ -29,6 +29,14 @@ pub(super) fn sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::Surface
     })
 }
 
+pub(super) fn overlay_format(quality: bool, swapchain: vk::Format) -> vk::Format {
+    if quality {
+        vk::Format::R32G32B32A32_SFLOAT
+    } else {
+        swapchain
+    }
+}
+
 const INTERMEDIATE_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
     vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw()
         | vk::FormatFeatureFlags::STORAGE_IMAGE.as_raw()
@@ -49,7 +57,7 @@ pub(super) fn report(
     formats: &[vk::SurfaceFormatKHR],
 ) {
     eprintln!(
-        "rpv: image colorspace_extension={} surface_hdr_active=0",
+        "rpv: image colorspace_extension={} capability_query=1",
         u8::from(extended_color_spaces)
     );
     let selected = sdr_format(formats);
@@ -95,6 +103,20 @@ mod tests {
         vk::SurfaceFormatKHR {
             format,
             color_space,
+        }
+    }
+    #[test]
+    fn hdr_swapchain_transitions_preserve_float_overlay_attachments() {
+        for swapchain in [
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            vk::Format::A2R10G10B10_UNORM_PACK32,
+        ] {
+            assert_eq!(
+                overlay_format(true, swapchain),
+                vk::Format::R32G32B32A32_SFLOAT
+            );
+            assert_eq!(overlay_format(false, swapchain), swapchain);
         }
     }
     #[test]

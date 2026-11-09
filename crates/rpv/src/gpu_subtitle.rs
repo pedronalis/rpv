@@ -165,7 +165,7 @@ impl Gpu {
                 descriptor_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
-                format: self.sc.format,
+                format: output::overlay_format(self.quality_enabled, self.sc.format),
                 uploaded_bytes: 0,
                 frame: Frame::default(),
             };
@@ -283,11 +283,7 @@ impl Gpu {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let dynamic = vk::PipelineDynamicStateCreateInfo::default()
                 .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [if self.quality_enabled {
-                vk::Format::R32G32B32A32_SFLOAT
-            } else {
-                self.sc.format
-            }];
+            let formats = [output::overlay_format(self.quality_enabled, self.sc.format)];
             let mut rendering =
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let pipeline = self
@@ -472,7 +468,7 @@ impl Gpu {
                     1.0 - (i.color & 255) as f32 / 255.0,
                     f32::from_bits(u32::from(i.format == Format::Rgba)),
                     f32::from_bits(offset),
-                    0.0,
+                    f32::from_bits(u32::from(self.quality_options.target.primaries)),
                     0.0,
                 ];
                 self.device.cmd_push_constants(

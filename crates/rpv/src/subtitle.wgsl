@@ -1,9 +1,13 @@
 const LINEAR:bool=false;
 fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
  if !LINEAR {return rgb;}
- return select(pow((rgb+vec3(0.055))/1.055,vec3(2.4)),rgb/12.92,rgb<=vec3(0.04045))*203.0;
+ let linear=select(pow((rgb+vec3(0.055))/1.055,vec3(2.4)),rgb/12.92,rgb<=vec3(0.04045))*203.0;
+ if p.primaries==9u {
+  return mat3x3(vec3(0.6274039,0.0690973,0.0163914),vec3(0.3292830,0.9195404,0.0880133),vec3(0.0433131,0.0113623,0.8955953))*linear;
+ }
+ return linear;
 }
-struct Params { screen:vec2<f32>, origin:vec2<f32>, display:vec2<f32>, size:vec2<f32>, color:vec4<f32>, rgba:u32, offset:u32, pad1:u32, pad2:u32 }
+struct Params { screen:vec2<f32>, origin:vec2<f32>, display:vec2<f32>, size:vec2<f32>, color:vec4<f32>, rgba:u32, offset:u32, primaries:u32, pad2:u32 }
 var<immediate> p:Params;
 @group(0) @binding(0) var<storage,read> bitmap:array<u32>;
 struct Vertex { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }

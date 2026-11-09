@@ -15,6 +15,7 @@ struct Opts {
     hwdec: bool,
     image_quality: bool,
     image_deband: bool,
+    hdr: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
@@ -32,6 +33,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         hwdec: true,
         image_quality: false,
         image_deband: false,
+        hdr: false,
         log_timing: None,
         duration: None,
         monitor: None,
@@ -44,6 +46,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
     let mut args = args;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--hdr" => {
+                opts.hdr = true;
+                opts.image_quality = true;
+            }
             "--image-quality" => opts.image_quality = true,
             "--image-deband" => {
                 opts.image_quality = true;
@@ -98,6 +104,8 @@ type SubtitleRevision = ((u64, u64, bool, Option<u32>), [u32; 2], [u32; 2]);
 
 struct App {
     opts: Opts,
+    #[cfg(unix)]
+    hdr_observer: Option<rpv::hdr_wayland::Observer>,
     window: Option<Window>,
     gpu: Option<gpu::Gpu>,
     log: Option<BufWriter<File>>,
@@ -206,6 +214,11 @@ impl App {
                 self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
                 self.overlay_key.clear();
                 if let Err(e) = p.start_buffering() {
+                    return self.fail(el, e);
+                }
+                if let Some(gpu) = &mut self.gpu
+                    && let Err(e) = gpu.update_hdr(false, false, None, Default::default())
+                {
                     return self.fail(el, e);
                 }
                 self.playback = Some(p);
@@ -399,12 +412,63 @@ impl App {
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
-                let result = gpu.draw_video(
-                    frame,
-                    self.overlay
-                        .as_deref()
-                        .or_else(|| self.preroll.then_some(warmup.as_slice())),
-                );
+                let hdr_result = if self.opts.hdr {
+                    let hdr_output = {
+                        #[cfg(unix)]
+                        {
+                            use winit::platform::wayland::MonitorHandleExtWayland;
+                            self.window
+                                .as_ref()
+                                .and_then(|w| w.current_monitor())
+                                .and_then(|m| {
+                                    self.hdr_observer
+                                        .as_ref()
+                                        .and_then(|o| o.output(m.native_id()))
+                                })
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            None
+                        }
+                    };
+                    let metadata =
+                        frame
+                            .metadata()
+                            .resolve(match frame {
+                                rpv::playback::Frame::Cpu(f) => f.format.bit_depth(),
+                                rpv::playback::Frame::Gpu(f) => if f.format
+                                    == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+                                {
+                                    10
+                                } else {
+                                    8
+                                },
+                            })
+                            .metadata;
+                    let source = rpv::hdr_output::Source {
+                        transfer: metadata.color.value.transfer,
+                        max_cll: metadata.light.and_then(|l| l.value.max_cll).map(u32::from),
+                        max_fall: metadata.light.and_then(|l| l.value.max_fall).map(u32::from),
+                    };
+                    gpu.update_hdr(
+                        true,
+                        self.window
+                            .as_ref()
+                            .is_some_and(|w| w.fullscreen().is_some()),
+                        hdr_output,
+                        source,
+                    )
+                } else {
+                    Ok(())
+                };
+                let result = hdr_result.and_then(|()| {
+                    gpu.draw_video(
+                        frame,
+                        self.overlay
+                            .as_deref()
+                            .or_else(|| self.preroll.then_some(warmup.as_slice())),
+                    )
+                });
                 presentation_took = presentation_start.elapsed();
                 result
             } else {
@@ -737,6 +801,8 @@ fn main() -> ExitCode {
         preroll_start_id: 1,
         selection_clock: Default::default(),
         playback,
+        #[cfg(unix)]
+        hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
         opts,
         window: None,
         gpu: None,
@@ -772,6 +838,12 @@ fn main() -> ExitCode {
             gpu.subtitle_uploaded_bytes()
         );
     }
+    if let Some(gpu) = &mut app.gpu
+        && let Err(e) = gpu.update_hdr(false, false, None, Default::default())
+    {
+        app.error
+            .get_or_insert_with(|| format!("HDR restoration failed: {e}"));
+    }
     app.gpu = None; // drain the GPU before the window goes away
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());
     match (result, app.error, flushed) {
@@ -790,6 +862,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
+        let opts =
+            parse_args_from(["--hdr".to_owned(), "movie.mkv".to_owned()].into_iter()).unwrap();
+        assert!(opts.hdr && opts.image_quality && !opts.image_deband);
+        assert!(
+            !parse_args_from(["movie.mkv".to_owned()].into_iter())
+                .unwrap()
+                .hdr
+        );
+    }
     #[test]
     fn image_options_default_to_compatibility_and_deband_is_explicit() {
         let opts = parse_args_from(["--test-pattern"].into_iter().map(str::to_owned)).unwrap();

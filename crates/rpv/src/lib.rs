@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod controls;
+pub mod hdr_output;
 pub mod image_quality;
 pub mod osd;
 pub mod overlay;
@@ -14,3 +15,6 @@ pub mod subtitle_decode;
 pub mod subtitle_vtt;
 pub mod timing;
 pub mod tracks;
+
+#[cfg(unix)]
+pub mod hdr_wayland;

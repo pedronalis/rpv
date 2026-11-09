@@ -79,6 +79,7 @@ impl Gpu {
         ) {
             return Err(Box::new(error));
         }
+        self.restore_hdr()?;
         eprintln!("rpv: image-quality unsupported: {error}; using compatibility renderer");
         self.quality.take();
         self.quality_enabled = false;

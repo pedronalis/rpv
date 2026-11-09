@@ -13,6 +13,17 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(ctx: Arc<Context>) -> Result<Self> {
+        let bytes = if ctx.fma32_enabled {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice()
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice()
+        };
+        Self::with_shader_for_proof(ctx, bytes)
+    }
+    /// Numerical harness only: the module must use the three-buffer typed-job ABI.
+    /// Context still requires a live guarded lease and Vulkan validation.
+    #[doc(hidden)]
+    pub fn with_shader_for_proof(ctx: Arc<Context>, bytes: &[u8]) -> Result<Self> {
         ctx.check()?;
         let mut out = Self {
             ctx,
@@ -41,11 +52,6 @@ impl Engine {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&[out.layout]),
                 None,
             )?;
-            let bytes = if out.ctx.fma32_enabled {
-                include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice()
-            } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice()
-            };
             let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
             let shader =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
