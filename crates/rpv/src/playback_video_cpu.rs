@@ -27,6 +27,14 @@ impl Native for rpv_mpeg4v::Decoder {
         self.drain()
     }
 }
+impl Native for rpv_hevcsw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+}
+
+/// Fixed like VP9: the player must not depend on `RPV_THREADS`.
+const HEVC_THREADS: usize = 4;
 
 enum Inner {
     Native(Box<dyn Native>),
@@ -64,6 +72,13 @@ impl Software {
                 decoder.set_threads(4);
                 Box::new(decoder)
             }
+            // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
+            // surface as Unsupported while decoding and replay into the bridge.
+            Codec::Hevc => match rpv_hevcsw::Decoder::with_threads(info, HEVC_THREADS) {
+                Ok(d) => Box::new(d),
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
