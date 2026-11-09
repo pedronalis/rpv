@@ -19,7 +19,7 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 - [x] 6.1 Auditar integração existente e corpus/evidências; fixar inventário por contêiner e plano de prova. Prova: inventário/hash em target/phase6-20261109, testes playback_source e oráculos atuais dos seis crates.
 - [x] 6.2 🔍 Fechar pktcmp de AVI, TS/M2TS, PS/VOB, Ogg, ASF/WMV e FLV e fuzz; corrigir diferenças com vermelho→verde. Prova: relatórios por arquivo, zero diferenças no escopo, campanhas determinísticas com mutações positivas/zero pânico, fallback explícito para variantes sem suporte; testes/clippy/fmt e revisão independente. Marcar fase 6 só após conferir cada família.
 - [x] 4.C1 🔍 Adaptar os oito codecs CPU aprovados ao caminho do player e a seleção placa→CPU→ponte. Prova: regressões da seleção, Unsupported, corrupção, replay, busca/flush/drain, limites e metadados; framemd5 do player igual ao crate por codec, incluindo quadros B e profundidades aprovadas.
-- [ ] 4.C2 🔍 Provas externas dos caminhos completos e fechamento da integração. Prova: vetores aprovados/arquivos reais por família, saída não vazia e EOF/PTS iguais; testes CPU pertinentes, Clippy workspace/all-targets/-D warnings, fmt e Windows check se interfaces comuns mudarem; candidatos congelados intactos e revisão independente. Não marcar toda fase 4: outros codecs e desempenho continuam pendentes.
+- [x] 4.C2 🔍 Provas externas dos caminhos completos e fechamento da integração. Prova: vetores aprovados/arquivos reais por família, saída não vazia e EOF/PTS iguais; testes CPU pertinentes, Clippy workspace/all-targets/-D warnings, fmt e Windows check se interfaces comuns mudarem; candidatos congelados intactos e revisão independente. Não marcar toda fase 4: outros codecs e desempenho continuam pendentes.
 
 ## Riscos
 
@@ -87,3 +87,10 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 - Fuzz final de 600 s: AVI **8.091.524**, ASF **1.684.060**, adaptador VC-1 **26.719** mutações, zero pânicos. `fuzz-accepted.json` identifica a campanha por crate e confere fontes de produção/campanha; tentativas AVI cuja fonte mudou ficam preservadas e descartadas. VC-1 do lote misto é aceito separadamente porque suas fontes permaneceram idênticas. No ASF, só o arquivo de testes unitários não compilado pela campanha recebeu formatação depois.
 - A revisão do facade também exigiu preservar saída já pendente durante uma queda subsequente. A matriz Invalid→reset, com/sem fallback, falha no código anterior; fallback agora mantém a fila anterior e aplica cutoff e limites conjuntos ao replay novo. Revisão final somente leitura sem bloqueadores.
 - Reserva: leitura 09:54 UTC ainda **84% usado**, limite de parada 95%. Guardas 3.8/A.3/capturas/7.8 ativas, quatro manifestos/1.954 pins intactos; nenhum Xid no journal desde o início desta frente CPU.
+
+### Fechamento 4.C2
+
+- Última repetição após a última correção do facade: `external-final-facade.log`, exit 0, **635 arquivos completos/9.644 quadros iguais/0 diferentes** e **43 quadros iguais na queda VC-1 entrelaçada**. `audit.json` confere fontes, binários, entradas, contagens e recursos protegidos.
+- Fonte da integração: commit local `f39c3a7`. Manifesto de evidência: `75823e11e556ca4907f8ec8fe48d555b0766f7bf700f7224c435d191b3ede092`, **1.474 pins**, incluindo 784 fontes/fixtures e logs completos. Binário compilado/congelado: `4299b06f3300631deb67f64cf433f7b775fd01f4e5a406d3a469349504fcae7b`.
+- Reserva final medida: **84% usado**, evento `2026-11-09T10:04:28.895Z`; parada em 95% continua obrigatória para trabalho futuro. Sem push, sem instalação e sem promover candidatos gráficos.
+- Próximo: acompanhar a sequência já armada 3.8 → A.3 → capturas 7 → timing 7.8 e corrigir somente reprovação real. O restante da fase 4 e as provas de desempenho continuam abertos.
