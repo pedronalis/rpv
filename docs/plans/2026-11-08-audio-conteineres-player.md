@@ -114,3 +114,28 @@ Rechecagem08/11 às19h15: A.1/A.2 e a parte PCM de A.3 já têm provas CPU compl
 - Adaptador novo `scripts/native-audio-after-startup.py` e manifesto suplementar `target/native-audio-integration/timing-after-startup/candidate/manifest.json` (SHA793fb47fb02304bd83c1f4c4460efc316d19f969b8ea5752edfc809ccf075182). Binário de áudio5d48c82/SHA4f33e098… e checker anteriores preservados. Todos os arquivos originais congelados permanecem intactos; somente a dependência da sequência de legendas passa de e848c327… para a79f9ab… no manifesto novo.
 - Agora A.3 espera a sequência3.8 terminar e seu serviço parar com sucesso:6 recibos de timing com validação/integral (três full e três controles),6 amostras normais sem validação, resumo12 vinculado às pastas/candidato corretos e manifesto canônico promovido pela própria sequência. Exige snapshot estável antes/depois; depois conserva tela ligada120s, isolado livre, ausência de probe/Xid, backend e gate original. Isso libera a **medição de áudio**, sem marcar automaticamente3.8 como aceita nem substituir inspeção da tinta.
 - Serviço `rpv-native-audio-wait.service` armado no adaptador novo, atualmente WAITING;13 integrais em série,6h20 líquidas/US$0 além da espera. Estado novo separado em `timing-after-startup/wait-state.json`. Cancelamento/isolado/cgroup continuam os helpers originais, com reentrada obrigatória no adaptador.6 testes novos e17 dos helpers anteriores verdes; revisão independente favorável após fechar dois falsos aceites com vermelho→verde: sample normal fingindo integral e resumo apontando run antigo. A.3/A.4 continuam abertas.
+
+## Candidata corrigida para A.3 — 09/11
+
+- A base congelada `5d48c82` também tinha o limite incondicional de um segundo
+  de áudio que pode impedir a liberação de vídeo reordenado após laces. A
+  candidata privada `84a41ac` aplica somente o patch já provado na 3.8 e suas
+  quatro regressões. RED fresco na base; build limpo em target exclusivo:
+  100 testes de biblioteca e reprodução real Guin/FLAC, Clippy, fmt e release
+  verdes (`/tmp/quiet-run-9kwhax13.log`). Isso não atribui ao catálogo A.3 uma
+  falha de timing que ele ainda não mediu.
+- Novo player SHA-256
+  `59d1188b300f3dae8d98e186204c7c709e26c8093537428b3e243f8ab0303b6f`,
+  em `target/phase3-8/guin14-investigation-20261109/downstream-read-ahead/isolated-build-v2/audio-candidate/`.
+  O manifesto canônico e a dependência da 3.8 foram atualizados com backups;
+  a espera `rpv-native-audio-after-subtitles.service` está armada. Os 13 recibos
+  de timing precisam pertencer a este novo SHA; A.3 permanece aberta.
+- A primeira compilação que compartilhou target com a candidata de imagem foi
+  rejeitada na conferência de shaders, sem execução GPU ou promoção. O guard
+  agora separa o destino padrão por checkout real; produtor e coletor desta
+  candidata usam o mesmo target exclusivo. Regressões e guardas: 120 testes
+  Python verdes, revisão independente sem bloqueadores. Evidência e comandos
+  atuais em `isolated-build-v2/promotion.json` e `armed-commands.json`.
+- A instalação do Pedro continua no release `dfbeceb7`: três binários conferidos
+  contra o build-info e desktop validado. A prova física 1.12 permanece aberta;
+  nenhum binário instalado foi substituído nesta correção. Sem push.

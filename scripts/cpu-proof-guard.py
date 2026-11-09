@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -241,6 +242,17 @@ def heavy_child(command, root=None):
             signal.signal(sig, handler)
 
 
+def default_cargo_target(cwd=None):
+    """Do not reuse generated build-script outputs across different checkouts."""
+    checkout = Path(cwd or os.getcwd()).resolve()
+    for parent in (checkout, *checkout.parents):
+        if (parent / '.git').exists():
+            checkout = parent
+            break
+    key = hashlib.sha256(os.fsencode(checkout)).hexdigest()[:16]
+    return ROOT / 'target/cpu-proof-builds' / key
+
+
 def heavy_command(command, root=None):
     unit = 'rpv-cpu-heavy-' + str(os.getpid()) + '-' + uuid.uuid4().hex[:12]
     launch = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit=' + unit,
@@ -249,7 +261,7 @@ def heavy_command(command, root=None):
               '-p', 'KillMode=control-group', '--setenv=PYTHONDONTWRITEBYTECODE=1']
     environment = dict(os.environ)
     environment['PATH'] = '/usr/bin:' + environment.get('PATH', '')
-    environment.setdefault('CARGO_TARGET_DIR', str(ROOT / 'target/fase3-build'))
+    environment.setdefault('CARGO_TARGET_DIR', str(default_cargo_target()))
     environment.setdefault('RUST_TEST_THREADS', '4')
     for key in ('PATH', 'CARGO_TARGET_DIR', 'RUST_TEST_THREADS'):
         launch.append('--setenv=' + key + '=' + environment[key])

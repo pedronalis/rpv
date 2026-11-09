@@ -172,3 +172,29 @@ class PersistentReceiptTests(unittest.TestCase):
             with patch.object(guard,'active_members',return_value=[]),patch.object(guard,'group_busy',return_value=True):
                 with guard.register_job(root,group):pass
             self.assertEqual(len(list((root/'jobs').glob('*.json'))),1)
+
+
+class CargoTargetScopeTests(unittest.TestCase):
+    def target(self,cwd,extra=None):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ,extra or {},clear=True),patch.object(guard.os,'getcwd',return_value=str(cwd)):
+            command=guard.heavy_command(['cargo','build'])
+        values=[word.split('=',2)[2] for word in command if word.startswith('--setenv=CARGO_TARGET_DIR=')]
+        self.assertEqual(len(values),1)
+        return values[0]
+    def test_distinct_checkouts_never_share_default_generated_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a=Path(tmp)/'a';b=Path(tmp)/'b';a.mkdir();b.mkdir();(a/'.git').touch();(b/'.git').touch()
+            self.assertNotEqual(self.target(a),self.target(b))
+    def test_nested_command_keeps_the_same_checkout_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'.git').touch();nested=root/'crates/player';nested.mkdir(parents=True)
+            self.assertEqual(self.target(root),self.target(nested))
+    def test_explicit_owned_target_is_preserved(self):
+        self.assertEqual(self.target(Path('/tmp'),{'CARGO_TARGET_DIR':'/private/unique-target'}),'/private/unique-target')
+    def test_symlink_alias_uses_the_real_checkout_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'checkout';root.mkdir();(root/'.git').touch()
+            alias=Path(tmp)/'alias';alias.symlink_to(root,target_is_directory=True)
+            self.assertEqual(self.target(root),self.target(alias))
