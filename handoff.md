@@ -1,3 +1,10 @@
+## Estado ativo — 08/11 23h44: prioridade corrigida, matrizGPU reprovada
+
+-3.8: curta20.432 apresentações/zeros/3,171ms aprovada; sequênciaWAITING_FUNCTIONAL, tela apagada. Às21h47/22h04 a espera foi porNX2navi de outra sessão, ainda presente22h12; offscreen só iniciou23h02. Não tocar na sessão externa. Regra: tela ligada→3.8→A.3; offscreen só nas esperas escuras.
+-Áudio: espera antiga23h09–16 bloqueava o guard por nome de unidade. Agora `rpv-native-audio-after-subtitles.service` ativo/Type=simple/CPU-only, protegido `rpv-native-audio-wait.service` inactive/MainPID0 até sequência3.8 terminar. Launcher+regressões20testesCPU verdes; negativo nome antigo falha; guard congelado real exercitado semGPU reproduziu bloqueio antigo/admissão nova. Manifestos/candidatos protegidos intactos.
+-Fase7: primeira tentativa23h19 falhouSPIR-V ArrayStrideWorkgroup; corrigido581c8b6, seisSPVs aceitos spirv-val. Novo candidato `target/phase7/production-candidate-20261108-2330`, manifestoSHA61fcace2…: tiny512iguais/0diferentes; matriz23h30 reprovou567componentes (566PQ/1HLG), pico2LSB/0,147629nit/relativo0,102742. Causa numérica ainda aberta, gate intacto, serviçooffscreen parado. ZeroXid. Não chamar7.5/7.6 prontas, nem armar capturas com candidato reprovado.
+-Próximo: localizar primeira divergênciaPQ no grafo de produção, corrigir com controle negativo e repetir suíte sob guarda. CapturaRPV/mpv preparadaCPU em scripts/phase7-captures.py, ainda não armada e manifesto histórico aponta candidato velho: criar nova versão após provas. Sem push/instalação. Builds/testesCPU por/tmp/rpv-cpu; preservar evidências e __pycache__ alheio.
+
 ## Estado ativo — 08/11 23h10: três esperas em cadeia
 
 - Commits55576a8/8e3cd5e: recorderGPU e flag `--image-quality` defaultoff, CPU/Clippy/Windows/fmt/revisão verdes. Candidato oracle71fdd4f1…/player e88534ea… congelado, fontes idênticas antes/depois do build. Suite15casos/min3.726.571/0diferenças aguarda trava externa: `rpv-phase7-production-suite.service`, manifesto `target/phase7/production-candidate-20261108-2310/manifest.json` SHAc7faec21…; estado em proofs/state.json. NenhumaGPU nova nesta continuação.
