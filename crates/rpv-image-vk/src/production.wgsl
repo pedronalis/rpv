@@ -156,7 +156,20 @@ fn tone_pq_decode(v:f32)->f32 {
  let index=min(u32(floor(scaled)),count-1u);let t=scaled-f32(index);let base=params[58u]+8u*(index+select(0u,count,dark));
  return bitcast<f32>(tables[base])+t*(bitcast<f32>(tables[base+2u])+t*(bitcast<f32>(tables[base+4u])+t*bitcast<f32>(tables[base+6u])));
 }
-fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{if value.x<=0.0{return wide(0.0);}return wide_exp(wide_mul(wide_log(value),power));}
+fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{
+ if value.x<=0.0{return wide(0.0);}
+ // Source gamma is immutable per pipeline. Signed sYCC/superwhite outside
+ // the table domain keeps the analytic path and its existing behavior.
+ if params[61u]!=0u&&!wide_less(wide(1.0),value){
+  let count=params[61u];let scaled=wide_mul(value,wide(f32(count)));
+  var index=min(u32(floor(scaled.x)),count-1u);
+  if index>0u&&wide_less(scaled,wide(f32(index))){index--;}
+  let t=wide_add(scaled,wide(-f32(index)));let base=params[60u]+8u*index;
+  let tail=bitcast<f32>(tables[base+3u])+t.x*(bitcast<f32>(tables[base+4u])+t.x*bitcast<f32>(tables[base+6u]));
+  return wide_add(vec2(bitcast<f32>(tables[base]),bitcast<f32>(tables[base+1u])),wide_mul(t,vec2(bitcast<f32>(tables[base+2u]),tail)));
+ }
+ return wide_exp(wide_mul(wide_log(value),power));
+}
 fn wide_transfer(value:vec2<f32>)->vec2<f32>{
  let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
  var result=v;

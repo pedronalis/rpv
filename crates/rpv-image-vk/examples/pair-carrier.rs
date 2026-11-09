@@ -4,7 +4,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = Context::new(Permit::from_env()?)?;
     let mut engine = Engine::new(ctx.clone())?;
     let mut inputs = vec![];
-    for exponent in [-60i32, -30, -10, 0, 10, 30, 60] {
+    for exponent in [-83i32, -60, -30, -10, 0, 10, 30, 60, 100] {
         for sign in [0u32, 1] {
             for index in 0u32..=1024 {
                 inputs.push(std::array::from_fn::<_, 3, _>(|c| {

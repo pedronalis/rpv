@@ -261,6 +261,11 @@ impl Pipeline {
         out.params[58] = tables.len() as u32;
         out.params[59] = crate::transfer_table::INTERVALS as u32;
         tables.extend(crate::transfer_table::pq_table());
+        if let Some(power) = crate::transfer_table::power_table(out.plan.settings.color.transfer) {
+            out.params[60] = tables.len() as u32;
+            out.params[61] = crate::transfer_table::INTERVALS as u32;
+            tables.extend(power);
+        }
         out.buffer((out.params.len() * 4) as u64)?;
         out.buffer((tables.len() * 4) as u64)?;
         out.buffer(upload_capacity.max(4))?;

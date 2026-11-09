@@ -234,9 +234,10 @@ fn wide_pack(rgb:mat3x2<f32>)->vec4<f32> {
  for(var c=0u;c<3u;c++) {
   var q=512u;
   if abs(rgb[c].x)>=1e-25 {
-   let exponent=i32((bitcast<u32>(rgb[c].x)>>23u)&255u)-150;
-   let ulp=ldexp(1.0,exponent);
-   q=u32(clamp(round(rgb[c].y/ulp*1024.0)+512.0,0.0,1023.0));
+   let exponent=(bitcast<u32>(rgb[c].x)>>23u)&255u;
+   // abs(high)>=1e-25 makes both power-of-two factors finite normal FP32.
+   let reciprocal=bitcast<f32>((287u-exponent)<<23u);
+   q=u32(clamp(round(rgb[c].y*reciprocal)+512.0,0.0,1023.0));
   }
   bits|=q<<(10u*c);
  }
@@ -248,8 +249,8 @@ fn wide_unpack(pixel:vec4<f32>)->mat3x2<f32> {
  for(var c=0u;c<3u;c++) {
   var low=0.0;
   if abs(pixel[c])>=1e-25 {
-   let exponent=i32((bitcast<u32>(pixel[c])>>23u)&255u)-150;
-   low=f32(i32((bits>>(10u*c))&1023u)-512)*ldexp(1.0,exponent-10);
+   let exponent=(bitcast<u32>(pixel[c])>>23u)&255u;
+   low=f32(i32((bits>>(10u*c))&1023u)-512)*bitcast<f32>((exponent-33u)<<23u);
   }
   result[c]=vec2(pixel[c],low);
  }

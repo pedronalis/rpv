@@ -54,6 +54,51 @@ fn build_table() -> Vec<u32> {
     }
     words
 }
+fn power_index(code: u16) -> Option<usize> {
+    match code {
+        1 | 6 | 14 | 15 => Some(0),
+        4 => Some(1),
+        5 => Some(2),
+        13 => Some(3),
+        _ => None,
+    }
+}
+pub(crate) fn power_table(code: u16) -> Option<&'static [u32]> {
+    static TABLES: [std::sync::OnceLock<Vec<u32>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    let index = power_index(code)?;
+    Some(TABLES[index].get_or_init(|| {
+        let power = [1.0 / 0.45, 2.2, 2.8, 2.4][index];
+        let step = 1.0 / INTERVALS as f64;
+        let mut words = Vec::with_capacity(INTERVALS * 8);
+        for i in 0..INTERVALS {
+            let x = i as f64 * step;
+            let a = x.powf(power);
+            let b = (x + step).powf(power);
+            let da = power * x.powf(power - 1.0) * step;
+            let db = power * (x + step).powf(power - 1.0) * step;
+            for coefficient in [
+                a,
+                da,
+                3.0 * (b - a) - 2.0 * da - db,
+                2.0 * (a - b) + da + db,
+            ] {
+                let hi = coefficient as f32;
+                words.extend([
+                    hi.to_bits(),
+                    ((coefficient - f64::from(hi)) as f32).to_bits(),
+                ]);
+            }
+        }
+        words
+    }))
+}
+pub(crate) fn power_bytes(code: u16) -> usize {
+    if power_index(code).is_some() {
+        INTERVALS * 8 * 4
+    } else {
+        0
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +116,38 @@ mod tests {
             }
         }
         values
+    }
+    #[test]
+    fn source_power_tables_retain_compensated_interpolation_precision() {
+        for (code, power) in [(1, 1.0 / 0.45), (4, 2.2), (5, 2.8), (13, 2.4)] {
+            let words = power_table(code).unwrap();
+            assert_eq!(words.len() * 4, power_bytes(code));
+            for i in 0..INTERVALS {
+                for t in [0.0, 0.125, 0.375, 0.625, 0.875, 1.0] {
+                    let hi: [f32; 4] =
+                        std::array::from_fn(|k| f32::from_bits(words[8 * i + 2 * k]));
+                    let lo: [f32; 4] =
+                        std::array::from_fn(|k| f32::from_bits(words[8 * i + 2 * k + 1]));
+                    let tail = lo[1] + t as f32 * (hi[2] + t as f32 * hi[3]);
+                    let actual = f64::from(hi[0])
+                        + f64::from(lo[0])
+                        + t * (f64::from(hi[1]) + f64::from(tail));
+                    let x = (i as f64 + t) / INTERVALS as f64;
+                    let expected = x.powf(power);
+                    assert!(
+                        (actual - expected).abs() <= 1e-10,
+                        "code{code} x{x}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        for code in [6, 14, 15] {
+            assert_eq!(power_table(code), power_table(1));
+        }
+        for code in [0, 2, 8, 16, 18, u16::MAX] {
+            assert_eq!(power_table(code), None);
+            assert_eq!(power_bytes(code), 0);
+        }
     }
     #[test]
     fn curvature_tail_needs_only_one_float_while_the_slope_keeps_two() {

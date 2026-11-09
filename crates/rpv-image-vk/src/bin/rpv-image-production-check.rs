@@ -709,6 +709,28 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "transfers" => {
+            for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
+                for (packing, depth, full) in [
+                    (Packing::Nv12, 8, false),
+                    (Packing::Planar, 12, true),
+                    (Packing::P010, 10, false),
+                    (Packing::Gbr, 12, true),
+                ] {
+                    let mut s = settings([33, 25], [65, 49], packing, depth, 0);
+                    s.color.transfer = transfer;
+                    if full {
+                        s.color.range = Range::Full;
+                    }
+                    if matches!(transfer, 16 | 18) {
+                        s.source_peak_nits = 1000.0;
+                    }
+                    // YCbCr13 includes negative/extended RGB after its matrix;
+                    // the signed out-of-domain branch must remain analytic.
+                    cases.push((s, false));
+                }
+            }
+        }
         "native" => {
             for (packing, depth) in [(Packing::Nv12, 8), (Packing::P010, 10)] {
                 for kind in [0, 2] {

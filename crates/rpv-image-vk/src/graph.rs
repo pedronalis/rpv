@@ -195,7 +195,8 @@ impl Plan {
             + 256 * 4
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
-            + crate::transfer_table::BYTES;
+            + crate::transfer_table::BYTES
+            + crate::transfer_table::power_bytes(settings.color.transfer);
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))

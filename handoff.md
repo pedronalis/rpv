@@ -1,4 +1,9 @@
-## Estado ativo — 09/11 02h15: VRAM verificada; inteiro descartado
+## Estado ativo — 09/11 02h05: SDR abaixo2ms, HDR aberto
+
+- LUTgammaSDR8192 + carrierbitcast preservaram32lib/Clippy/Windows/fmt/24SPVs e conformidade:16modos4.643.851/0;40casos10transferências1.019.200/0; carrier129150/0. Fonte eartefatos em production-power-20261109-0230 e warm-real-20261109/power-table; índiceprovas SHAe958c5d59b7bf318ae8934cc1b16dbe09e14d5fe14d53a8b4890190b9ab585b2. Revisão sem bloqueador, controle negativo CPUintercept falha. Perfilreal episódio1,463/p951,733ms (antes2,315/2,806);4K4,508/5,110ms semganho relevanteHDR. Meta2msHDR aberta; cache/capturas/timing ainda não aceitos.
+- Próximo: custo da conversãoHDR, preservando precisão/256MiB, GPU somenteguard/telasapagadas e prioridade3.8/A.3. Waiters protegidos congelados intactos; captura-v2 ainda0110. /tmp/rpv-cpu CPU, sempush. Preservar evidências/__pycache__ alheio; nãoencerrar por espera, sócota real/Xid.
+
+## Estado ativo — 09/11: VRAM verificada; inteiro descartado
 
 - Fonte final sem croma inteiro; VRAM preferida com fallback/testes cleanup. `production-vram-20261109-0210` SHA b47acedfc496d1b6a9ccc74e46f967599a2eb2c9d0535271eb929cf8a58ddf28 passou16modos4.643.851/0, stress78casos1.987.440/0, zeroVUID/Xid,24SPVs válidos, CPU/Clippy/Windows/fmt/revisão verdes. Perfil real compensadoVRAM: episódio mediana2,315/p952,806ms; HEVC4K4,519/5,090ms versusRAM6,208/6,902ms. Inteiro+VRAM só0,6%melhor4K e foi descartado; congelados preservados. Meta2ms continuaaberta; nenhuma alegação deWSI/timing/texturanativa combenchCPU-packed.
 - Próximo: reduzir custoGPU preservando cálculo e orçamento, medir novamente;3.8→A.3→capturas continuam armadas/CPU-only esperando tela. Capturasmanifest-v2 ainda0110, não promover semnova versão/pins. Nunca mexer congelados/sessões alheias; GPU somenteguard quecede tela ligada, /tmp/rpv-cpu paraCPU, sempush. Preservar __pycache__ alheio/evidências. Continuar atécota real/Xid, não parar emcheckpoint.
