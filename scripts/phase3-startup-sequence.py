@@ -46,6 +46,24 @@ def verify_input_bytes(manifest):
         assert digest.hexdigest() == frozen['sha256'], 'proof input bytes changed: ' + name
 
 
+def verify_inputs_entrypoint():
+    cpu = load('sequence_cpu_verify', ROOT/'scripts/cpu-proof-guard.py')
+    cpu.current_group()
+    verify_input_bytes(verify())
+    proof = load('input_frozen_proof', TOOLS/'check-startup.py')
+    proof.verify_candidate(json.loads((OUT/'startup-final-candidate/manifest.json').read_text()))
+
+
+def admitted_input_verification():
+    cpu = load('sequence_cpu_admission', ROOT/'scripts/cpu-proof-guard.py')
+    while True:
+        code = cpu.run_unit(cpu.heavy_command([sys.executable, str(Path(__file__).resolve()), '--verify-inputs']))
+        if code != 75:
+            assert code == 0, 'admitted input verification failed'
+            return
+        time.sleep(5)
+
+
 def short_verdict(state, candidate):
     if state.get('state') in ('WAITING', 'RUNNING'):
         return 'pending'
@@ -140,14 +158,18 @@ def save(state):
 def run_child(command, label):
     # Prefix and BindsTo also cover grandchildren launched by the full waiter.
     unit = 'rpv-phase3-8-wait-sequence-' + label + '-' + uuid.uuid4().hex[:8]
-    parent = next(line.rsplit('/', 1)[-1] for line in Path('/proc/self/cgroup').read_text().splitlines()
-                  if line.rsplit('/', 1)[-1].endswith('.service'))
+    parent = next((line.rsplit('/', 1)[-1] for line in Path('/proc/self/cgroup').read_text().splitlines()
+                   if line.rsplit('/', 1)[-1].endswith('.service')), None)
+    if parent is None:
+        raise RuntimeError('startup sequence must run in a private systemd .service, not a shell scope')
     launch = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--unit=' + unit,
               '--working-directory=' + str(ROOT), '-p', 'BindsTo=' + parent, '-p', 'After=' + parent,
               '-p', 'KillMode=control-group', '-p', 'Nice=19', '-p', 'MemoryMax=8G',
               '-p', 'MemorySwapMax=0', '-p', 'LimitMEMLOCK=4G', '-p', 'LimitRTPRIO=70', '-p', 'LimitNICE=39']
     for key in ('PATH', 'RPV_STARTUP_MANIFEST_SHA', 'RPV_PHASE3_SEQUENCE_SHA'):
         launch += ['--setenv=' + key + '=' + os.environ[key]]
+    for key in ('RPV_PHASE3_RESUME', 'RPV_PHASE3_RESUME_RECEIPT'):
+        if key in os.environ:launch += ['--setenv=' + key + '=' + os.environ[key]]
     launch += ['--setenv=PYTHONDONTWRITEBYTECODE=1']
     child = None
     cancelled = False
@@ -215,42 +237,69 @@ def compare_captures(folder):
 
 def main():
     manifest = verify()
-    verify_input_bytes(manifest)
+    admitted_input_verification()
     proof = load('frozen_proof', TOOLS / 'check-startup.py')
     candidate_path = OUT / 'startup-final-candidate/manifest.json'
     candidate = json.loads(candidate_path.read_text())
-    proof.verify_candidate(candidate)
+    resume = os.environ.get('RPV_PHASE3_RESUME') == '1'
+    previous = json.loads((SEQUENCE / 'state.json').read_text()) if resume else {}
     state = {'state': 'WAITING_SHORT', 'candidate': candidate['sha256'], 'completed': []}
-    while True:
-        verify()
+    if resume:
+        assert previous['candidate'] == candidate['sha256'], 'resume candidate changed'
+        assert previous['completed'][:2] == ['120s validation timing', 'functional and exact ASS/PGS pixels']
         short = json.loads((TOOLS / 'wait-state.json').read_text())
-        verdict = short_verdict(short, candidate['sha256'])
-        assert verdict != 'failed', '120s proof did not pass: ' + repr(short)
-        if verdict == 'passed':
-            state['short'] = short['outcome']['folder']
-            break
-        status = subprocess.run(['systemctl', '--user', 'is-active', 'rpv-phase3-8-wait-final-short.service'], capture_output=True, timeout=2)
-        assert status.returncode == 0, 'short waiter stopped without acceptance'
-        save(state)
-        time.sleep(5)
-    state['completed'].append('120s validation timing')
-    visual = OUT / 'startup-mask-final-visual'
-    while True:
-        state['state'] = 'WAITING_FUNCTIONAL'
-        admission(proof, state)
-        if visual.exists():
-            visual.rename(visual.with_name(visual.name + '-partial-' + uuid.uuid4().hex[:8]))
-        state['state'] = 'FUNCTIONAL_RUNNING'
-        save(state)
-        code = run_child([sys.executable, str(ROOT / 'scripts/phase3-functional-subtitles.py')], 'functional')
-        outcome = json.loads((visual / 'result.json').read_text()) if (visual / 'result.json').exists() else {}
-        verdict = functional_verdict(code, outcome)
-        if verdict == 'retry':
-            continue
-        assert verdict == 'passed', 'functional check failed: ' + repr(outcome)
+        assert short_verdict(short, candidate['sha256']) == 'passed'
+        visual = OUT / 'startup-mask-final-visual'
+        outcome = json.loads((visual / 'result.json').read_text())
+        assert functional_verdict(0, outcome) == 'passed'
         compare_captures(visual)
-        break
-    state['completed'].append('functional and exact ASS/PGS pixels')
+        state.update(completed=previous['completed'][:2], short=previous['short'])
+        while True:
+            state['state'] = 'WAITING_GUIN_RECHECK'
+            admission(proof, state)
+            result = SEQUENCE / ('guin14-recheck-' + uuid.uuid4().hex[:8] + '.json')
+            state['state'] = 'GUIN_RECHECK_RUNNING'
+            save(state)
+            code = run_child([sys.executable, str(ROOT/'scripts/recheck-phase3-guin14.py'), '--result', str(result)], 'guin-recheck')
+            outcome = json.loads(result.read_text()) if result.exists() else {}
+            if proof.retry_interruption(code, outcome):
+                continue
+            assert code == 0 and outcome.get('state') == 'PASSED' and outcome['checker_exit'] == 0, 'Guin14 clean recheck failed: ' + str(result)
+            assert outcome['last_pts_us'] >= 119_750_000 and outcome['elapsed_seconds'] >= 117
+            state['guin_recheck'] = str(result)
+            os.environ['RPV_PHASE3_RESUME_RECEIPT'] = str(result)
+            break
+    else:
+        while True:
+            verify()
+            short = json.loads((TOOLS / 'wait-state.json').read_text())
+            verdict = short_verdict(short, candidate['sha256'])
+            assert verdict != 'failed', '120s proof did not pass: ' + repr(short)
+            if verdict == 'passed':
+                state['short'] = short['outcome']['folder']
+                break
+            status = subprocess.run(['systemctl', '--user', 'is-active', 'rpv-phase3-8-wait-final-short.service'], capture_output=True, timeout=2)
+            assert status.returncode == 0, 'short waiter stopped without acceptance'
+            save(state)
+            time.sleep(5)
+        state['completed'].append('120s validation timing')
+        visual = OUT / 'startup-mask-final-visual'
+        while True:
+            state['state'] = 'WAITING_FUNCTIONAL'
+            admission(proof, state)
+            if visual.exists():
+                visual.rename(visual.with_name(visual.name + '-partial-' + uuid.uuid4().hex[:8]))
+            state['state'] = 'FUNCTIONAL_RUNNING'
+            save(state)
+            code = run_child([sys.executable, str(ROOT / 'scripts/phase3-functional-subtitles.py')], 'functional')
+            outcome = json.loads((visual / 'result.json').read_text()) if (visual / 'result.json').exists() else {}
+            verdict = functional_verdict(code, outcome)
+            if verdict == 'retry':
+                continue
+            assert verdict == 'passed', 'functional check failed: ' + repr(outcome)
+            compare_captures(visual)
+            break
+        state['completed'].append('functional and exact ASS/PGS pixels')
     canonical = OUT / 'candidate/manifest.json'
     if canonical.read_bytes() != candidate_path.read_bytes():
         assert hashlib.sha256(canonical.read_bytes()).hexdigest() == manifest['previous_candidate_manifest_sha256']
@@ -258,7 +307,6 @@ def main():
         temporary = canonical.with_suffix('.sequence-tmp')
         temporary.write_bytes(candidate_path.read_bytes())
         temporary.replace(canonical)
-    proof.verify_candidate(candidate)
     state['state'] = 'VALIDATED_INTEGRALS'
     save(state)
     assert run_child([sys.executable, str(TOOLS / 'wait-full.py')], 'integrals') == 0, 'integral waiter failed'
@@ -289,7 +337,7 @@ def main():
                 state['completed'].append({'normal_resources': str(result)})
                 break
     resource_summary(state)
-    verify_input_bytes(manifest)
+    admitted_input_verification()
     state['state'] = 'PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE'
     save(state)
 
@@ -300,7 +348,10 @@ if __name__ == '__main__':
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     try:
-        main()
+        if sys.argv[1:] == ['--verify-inputs']:
+            verify_inputs_entrypoint()
+        else:
+            main()
     except BaseException as error:
         current = json.loads((SEQUENCE / 'state.json').read_text()) if (SEQUENCE / 'state.json').exists() else {}
         save(dict(current, state='INTERRUPTED' if isinstance(error, KeyboardInterrupt) else 'FAILED', error=repr(error)))

@@ -268,12 +268,14 @@ def run_capture(manifest,folder):
 
 
 def wait_main(manifest_path):
-    manifest=json.loads(manifest_path.read_text());verify(manifest)
+    manifest=json.loads(manifest_path.read_text())
+    cpu=load('image_capture_cpu_watch','cpu-proof-guard.py')
+    watch=cpu.FileWatch(manifest,manifest_path)
     window=load('image_capture_wait','wait-phase3-episodes.py').ReadyWindow()
     while True:
         for path in (ROOT/'target/GPU-XID-STOP',Path.home()/'.local/share/hypr-isolado/run/XID-ALERT'):
             assert not path.exists(),'Xid stop latch'
-        verify(manifest)
+        watch.check()
         reason=None
         try:require_capture(manifest)
         except proof.GpuUnavailable as error:reason=str(error)
@@ -312,13 +314,14 @@ def main():
     if args.wait:return wait_main(args.wait.resolve())
     assert args.run
     manifest_path,folder=args.run
-    manifest=json.loads(manifest_path.read_text());verify(manifest)
+    manifest=json.loads(manifest_path.read_text())
     require=lambda **kwargs:require_capture(manifest,**kwargs)
     if os.environ.get('RPV_PHASE7_CAPTURE_GUARDED')!='1':
         guard=load('image_capture_guard','phase3-screen-guard.py')
         guard.proof=types.SimpleNamespace(require_gpu_available=require,GpuUnavailable=proof.GpuUnavailable)
         os.environ['RPV_PHASE7_CAPTURE_GUARDED']='1'
         return guard.run_guard([sys.executable,str(Path(__file__).resolve()),*sys.argv[1:]])
+    verify(manifest)
     try:run_capture(manifest,folder)
     except proof.GpuUnavailable:return 75
     return 0

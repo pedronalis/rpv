@@ -23,6 +23,13 @@ class AcceptanceTests(unittest.TestCase):
             candidate=dict(sha256='expected'), first_pts_us=0, last_pts_us=120_100_000,
             elapsed_seconds=123, measured_hz=166.1))
 
+    def test_direct_input_hash_entrypoint_refuses_a_shell_before_reading_media(self):
+        cpu=sequence.load('cpu_test',PATH.with_name('cpu-proof-guard.py'))
+        with patch.object(cpu,'current_group',side_effect=RuntimeError('private service required')),patch.object(sequence,'load',return_value=cpu),patch.object(sequence,'verify_input_bytes') as read:
+            with self.assertRaisesRegex(RuntimeError,'private service'):
+                sequence.verify_inputs_entrypoint()
+        read.assert_not_called()
+
     def test_only_a_complete_original_gate_for_the_expected_candidate_continues(self):
         self.assertEqual(sequence.short_verdict(self.state(), 'expected'), 'passed')
         for key, value in [('state', 'ERROR'), ('checker_exit', 1), ('last_pts_us', 119_716_000),
@@ -81,6 +88,8 @@ class AcceptanceTests(unittest.TestCase):
         self.assertIn(b'validation environment remains enabled', result.stderr)
 
     def test_cancellation_during_real_unit_registration_stops_the_owned_child(self):
+        if not any(row.rsplit('/',1)[-1].endswith('.service') for row in Path('/proc/self/cgroup').read_text().splitlines()):
+            self.skipTest('real cancellation test requires a private systemd .service; use cpu-proof-guard.py --heavy')
         suffix = uuid.uuid4().hex
         unit = 'rpv-phase3-8-wait-sequence-cancel-' + suffix[:8] + '.service'
         original_popen = subprocess.Popen

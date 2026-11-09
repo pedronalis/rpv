@@ -12,6 +12,11 @@ spec=importlib.util.spec_from_file_location('episode',Path(__file__).with_name('
 proof=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proof)
 
+cpu_spec=importlib.util.spec_from_file_location('presentation_cpu_guard',proof.ROOT/'scripts/cpu-proof-guard.py')
+cpu=importlib.util.module_from_spec(cpu_spec)
+cpu_spec.loader.exec_module(cpu)
+CPU_LOCK_ROOT=cpu.LOCK_ROOT
+
 
 def stop_child(child):
     if child.poll() is None:
@@ -27,6 +32,17 @@ def stop_child(child):
 
 
 def run_guard(command):
+    try:
+        proof.require_gpu_available()
+    except proof.GpuUnavailable:
+        return 75
+    if cpu.desktop_player_active():
+        return 75
+    with cpu.timing_lease(CPU_LOCK_ROOT):
+        return _run_guard(command)
+
+
+def _run_guard(command):
     cancelled = None
     def cancel(signum, _frame):
         nonlocal cancelled
@@ -37,6 +53,8 @@ def run_guard(command):
     try:
         try:
             proof.require_gpu_available()
+            if cpu.desktop_player_active():
+                return 75
         except proof.GpuUnavailable:
             return 75
         if cancelled is not None:
@@ -45,6 +63,8 @@ def run_guard(command):
         while child.poll() is None:
             if cancelled is not None:
                 return 128 + cancelled
+            if cpu.desktop_player_active():
+                return 75
             try:
                 proof.require_gpu_available(owns_isolate=True)
             except proof.GpuUnavailable:

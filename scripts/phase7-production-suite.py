@@ -105,7 +105,6 @@ def run(manifest_path):
                         state.update(state='XID_STOP', error=alert.read_text())
                         save(state_path, state)
                         return 1
-                verify(manifest)
                 if cancelled:
                     state.update(state='INTERRUPTED')
                     save(state_path, state)
@@ -114,6 +113,7 @@ def run(manifest_path):
                 if reason is not None:
                     state.update(state='WAITING',mode=mode,reason=reason)
                     save(state_path,state);pause(lambda:cancelled);continue
+                verify(manifest)
                 attempt = folder / (mode.replace(':', '-') + '-' + uuid.uuid4().hex[:12])
                 attempt.mkdir()
                 result = attempt / 'result.json'

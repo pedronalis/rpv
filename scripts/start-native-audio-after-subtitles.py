@@ -44,7 +44,8 @@ def command():
 def main():
     verify_launcher()
     manifest=json.loads((audio.OUT/'candidate/manifest.json').read_text())
-    audio.base.episode.verify_candidate(manifest)
+    cpu=audio.load('audio_dependency_cpu_watch','cpu-proof-guard.py')
+    watch=cpu.FileWatch(manifest,audio.OUT/'candidate/manifest.json')
     state_path=audio.OUT/'dependency-state.json'
     while True:
         verify_launcher()
@@ -55,7 +56,7 @@ def main():
             audio.base.episode.save(state_path,dict(state='WAITING_SUBTITLES',reason=str(error),
                 time=datetime.datetime.now().astimezone().isoformat()))
             time.sleep(5);continue
-        audio.base.episode.verify_candidate(manifest)
+        watch.check()
         ready(manifest)
         audio.base.episode.save(state_path,dict(state='STARTING_AUDIO',subtitle_receipt=receipt))
         # exec has no Popen registration window. The created service is bound to
