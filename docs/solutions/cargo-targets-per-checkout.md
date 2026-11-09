@@ -13,7 +13,9 @@ permaneceram iguais. Os artefatos rejeitados e os novos ficaram separados em
 O guard define agora seu destino padrão a partir do caminho real do checkout,
 reconhecendo o arquivo `.git` de worktrees. Subdiretórios e aliases por symlink
 usam o mesmo destino; checkouts distintos recebem destinos diferentes.
-Overrides explícitos continuam permitidos e precisam ser exclusivos.
+Overrides explícitos continuam permitidos e precisam ser exclusivos. Invoque o
+guard no checkout da compilação; se o script faz `cd` para outro checkout, ele
+precisa declarar o destino exclusivo, pois o guard não infere esse `cd` interno.
 
 O produtor e o coletor precisam usar o mesmo destino efetivo. O coletor destas
 candidatas recusa o antigo target compartilhado, verifica a origem do arquivo
