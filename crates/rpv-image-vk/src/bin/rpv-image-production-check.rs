@@ -487,7 +487,7 @@ fn timing_stats(samples: &[[f64; 7]]) -> serde_json::Value {
     serde_json::json!({"total_ns":summary(samples.iter().map(|r|r[..6].iter().sum()).collect()),"stages_ns":(0..7).map(|c|summary(samples.iter().map(|r|r[c]).collect())).collect::<Vec<_>>()})
 }
 /// Windowless, real-pixel source-frame timings; this does not measure WSI/audio.
-fn warm_check(path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+fn warm_check(path: &str, native: bool) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let cases = config["cases"].as_array().ok_or("missing warm cases")?;
     if cases.len() != 2 {
@@ -568,12 +568,12 @@ fn warm_check(path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error
             let begin = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
-            let actual = production_proof::run_history(
-                ctx.clone(),
-                Plan::new(s.clone(), expected)?,
-                &frames,
-                &positions,
-            )?;
+            let graph = Plan::new(s.clone(), if native { 4 } else { expected })?;
+            let actual = if native {
+                production_proof::run_native_history(ctx.clone(), graph, &frames, &positions)?
+            } else {
+                production_proof::run_history(ctx.clone(), graph, &frames, &positions)?
+            };
             let end = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
@@ -624,7 +624,7 @@ fn warm_check(path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error
                 samples.push(a.stage_ns);
             }
         }
-        reports.push(serde_json::json!({"name":row["name"],"source":row["source"],"raw_sha256":raw_sha256,"input_path":"CPU packed NV12/P010 storage buffer","source_extent":extent,"output":output,"canvas":s.canvas,"dither":s.dither,"measure_peak":s.measure_peak,"production_bytes":production_bytes,"oracle_bytes":oracle_bytes,"frames":samples.len(),"discarded_warmup_frames":256,"steady":timing_stats(&samples[256..]),"all_stage_ns":samples,"batches":batches}));
+        reports.push(serde_json::json!({"name":row["name"],"source":row["source"],"raw_sha256":raw_sha256,"input_path":if native {"Real NV12/P010 sampled image uploaded once before graph timing; not a decoder"} else {"CPU packed NV12/P010 storage buffer"},"source_extent":extent,"output":output,"canvas":s.canvas,"dither":s.dither,"measure_peak":s.measure_peak,"production_bytes":production_bytes,"oracle_bytes":oracle_bytes,"frames":samples.len(),"discarded_warmup_frames":256,"steady":timing_stats(&samples[256..]),"all_stage_ns":samples,"batches":batches}));
     }
     ctx.check()?;
     Ok(
@@ -656,7 +656,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "tiny".into());
 
     if let Some(path) = mode.strip_prefix("warm:") {
-        return publish(&warm_check(path)?);
+        return publish(&warm_check(path, false)?);
+    }
+    if let Some(path) = mode.strip_prefix("warm-native:") {
+        return publish(&warm_check(path, true)?);
     }
     if mode == "history" {
         let ctx = Context::new(Permit::from_env()?)?;

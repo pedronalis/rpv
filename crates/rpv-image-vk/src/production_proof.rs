@@ -119,6 +119,31 @@ pub fn run_history(
 ) -> Result<Vec<Readback>> {
     run_impl(ctx, plan, frames, positions, false)
 }
+/// Repeat the same real multi-planar texture with distinct source identities.
+/// All byte payloads must match; this measures a warm graph, not video decoding.
+pub fn run_native_history(
+    ctx: Arc<Context>,
+    plan: Plan,
+    frames: &[HistoryFrame<'_>],
+    positions: &[[u32; 2]],
+) -> Result<Vec<Readback>> {
+    run_impl(ctx, plan, frames, positions, true)
+}
+fn native_history_bytes<'a>(frames: &[HistoryFrame<'a>]) -> Result<&'a [u8]> {
+    if frames.is_empty() || frames.len() > 64 {
+        return Err(Error::Invalid("native history payload"));
+    }
+    let bytes = frames[0].bytes;
+    if frames
+        .iter()
+        .any(|f| !std::ptr::eq(f.bytes, bytes) && f.bytes != bytes)
+    {
+        return Err(Error::Invalid(
+            "native history changes its uploaded picture",
+        ));
+    }
+    Ok(bytes)
+}
 fn run_impl(
     ctx: Arc<Context>,
     plan: Plan,
@@ -126,10 +151,14 @@ fn run_impl(
     positions: &[[u32; 2]],
     native: bool,
 ) -> Result<Vec<Readback>> {
-    if frames.is_empty() || frames.len() > 64 || native && frames.len() != 1 {
+    if frames.is_empty() || frames.len() > 64 {
         return Err(Error::Invalid("production oracle history"));
     }
-    let bytes = frames[0].bytes;
+    let bytes = if native {
+        native_history_bytes(frames)?
+    } else {
+        frames[0].bytes
+    };
     if native {
         crate::native_proof::validate_payload(plan.settings().source, bytes.len())?;
     }
@@ -158,29 +187,77 @@ fn run_impl(
         .limits
         .timestamp_period;
     let source = plan.settings().source;
-    let mut pipeline = Pipeline::new(
-        ctx.clone(),
-        plan,
-        if native { 4 } else { bytes.len().max(4) as u64 },
-    )?;
     let mut commands = Commands {
         ctx: ctx.clone(),
         pool: vk::CommandPool::null(),
         fence: vk::Fence::null(),
         queries: vk::QueryPool::null(),
     };
-    let mut remaining = BUDGET - pipeline.allocated_bytes();
+    let d = ctx.dev();
+    unsafe {
+        commands.pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family),
+            None,
+        )?;
+        commands.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        commands.queries = d.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(8),
+            None,
+        )?;
+    }
+    // Upload and retire staging before allocating the large float intermediates.
+    // Every point in this sequence stays within the same256MiB envelope.
+    let mut remaining = BUDGET;
     let native = if native {
-        Some(crate::native_proof::Native::new(
-            ctx.clone(),
-            source,
-            bytes,
-            &mut remaining,
-        )?)
+        let mut n = crate::native_proof::Native::new(ctx.clone(), source, bytes, &mut remaining)?;
+        unsafe {
+            let cb = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(commands.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            n.record(cb);
+            d.end_command_buffer(cb)?;
+            ctx.check()?;
+            let submitted = d.queue_submit(
+                d.get_device_queue(ctx.family, 0),
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                commands.fence,
+            );
+            if let Err(error) = submitted {
+                finish_wait(Err(error), || d.device_wait_idle())?;
+            }
+            finish_wait(d.wait_for_fences(&[commands.fence], true, u64::MAX), || {
+                d.device_wait_idle()
+            })?;
+            ctx.check()?;
+            remaining += n.release_staging();
+        }
+        Some(n)
     } else {
         None
     };
-    let source_bytes = BUDGET - pipeline.allocated_bytes() - remaining;
+    let source_bytes = BUDGET - remaining;
+    let upload = if native.is_some() {
+        4
+    } else {
+        bytes.len().max(4) as u64
+    };
+    let plan = if native.is_some() {
+        Plan::new(plan.settings().clone(), upload)?
+    } else {
+        plan
+    };
+    let mut pipeline = Pipeline::new_bounded(ctx.clone(), plan, upload, remaining)?;
+    remaining -= pipeline.allocated_bytes();
     let linear = Buffer::new_bounded(ctx.clone(), positions.len() * 4, remaining)?;
     let linear_bytes = unsafe {
         ctx.dev()
@@ -203,19 +280,6 @@ fn run_impl(
         ));
     }
     let mut results = vec![];
-    unsafe {
-        commands.pool = d.create_command_pool(
-            &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family),
-            None,
-        )?;
-        commands.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-        commands.queries = d.create_query_pool(
-            &vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(8),
-            None,
-        )?;
-    }
     for frame in frames {
         unsafe {
             pipeline.prepare(
@@ -243,9 +307,6 @@ fn run_impl(
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
             d.cmd_reset_query_pool(cb, commands.queries, 0, 8);
-            if let Some(n) = &native {
-                n.record(cb);
-            }
             pipeline.record_video_timed(cb, Some(commands.queries))?;
             if frame.overlay.is_some() {
                 pipeline.record_overlay(cb)?;
@@ -389,4 +450,31 @@ fn run_impl(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod native_history_tests {
+    use super::*;
+    #[test]
+    fn native_history_validates_every_payload_before_using_one_texture() {
+        let raw = vec![128; 24];
+        let same = raw.clone();
+        let wrong = vec![127; 24];
+        let frame = |bytes| HistoryFrame {
+            bytes,
+            source_id: 1,
+            delta_seconds: 0.04,
+            reset: false,
+            overlay: None,
+        };
+        assert!(native_history_bytes(&[]).is_err());
+        let frames = (0..64).map(|_| frame(raw.as_slice())).collect::<Vec<_>>();
+        assert_eq!(native_history_bytes(&frames).unwrap(), raw);
+        assert!(
+            native_history_bytes(&(0..65).map(|_| frame(raw.as_slice())).collect::<Vec<_>>())
+                .is_err()
+        );
+        assert!(native_history_bytes(&[frame(&raw), frame(&same)]).is_ok());
+        assert!(native_history_bytes(&[frame(&raw), frame(&wrong)]).is_err());
+    }
 }

@@ -138,6 +138,21 @@ impl Native {
         out.staging = Some(staging);
         Ok(out)
     }
+    /// # Safety
+    /// The upload submission and all commands reading staging have completed.
+    pub(crate) unsafe fn release_staging(&mut self) -> u64 {
+        let Some(staging) = self.staging.take() else {
+            return 0;
+        };
+        let bytes = unsafe {
+            self.ctx
+                .dev()
+                .get_buffer_memory_requirements(staging.info().buffer)
+                .size
+        };
+        drop(staging);
+        bytes
+    }
     pub(crate) fn views(&self) -> SourceViews {
         SourceViews {
             views: [self.views[0], self.views[1], self.views[1]],

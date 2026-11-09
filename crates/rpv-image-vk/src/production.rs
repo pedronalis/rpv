@@ -149,17 +149,29 @@ pub struct Pipeline {
     params: Vec<u32>,
     source: Option<SourceViews>,
     allocated: u64,
+    budget: u64,
     upload_capacity: u64,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
+        Self::new_bounded(owner, plan, upload_capacity, BUDGET)
+    }
+    pub(crate) fn new_bounded(
+        owner: Arc<dyn DeviceOwner>,
+        plan: Plan,
+        upload_capacity: u64,
+        budget: u64,
+    ) -> Result<Self> {
+        if budget == 0 || budget > BUDGET {
+            return Err(Error::Invalid("production external allocation budget"));
+        }
         owner.check()?;
         if plan.settings.target.bit_depth > 8 && !owner.storage16_enabled() {
             return Err(Error::Invalid(
                 "16-bit storage image feature was not enabled",
             ));
         }
-        if upload_capacity > BUDGET || plan.nominal_bytes > BUDGET {
+        if upload_capacity > budget || plan.nominal_bytes > budget {
             return Err(Error::Invalid("production allocation budget"));
         }
         let mut out = Self {
@@ -175,6 +187,7 @@ impl Pipeline {
             params: vec![0; 832],
             source: None,
             allocated: 0,
+            budget,
             upload_capacity,
         };
         for extent in out.plan.float_extents.clone() {
@@ -282,7 +295,7 @@ impl Pipeline {
             .allocated
             .checked_add(bytes)
             .ok_or(Error::Invalid("actual allocation overflow"))?;
-        if total > BUDGET {
+        if total > self.budget {
             return Err(Error::Invalid("actual production allocation budget"));
         }
         self.allocated = total;
@@ -1132,9 +1145,20 @@ mod tests {
             params: vec![],
             source: None,
             allocated: 0,
+            budget: BUDGET,
             upload_capacity: 0,
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn external_source_allocation_reduces_every_production_reservation() {
+        let (_owner, mut p) = fixture();
+        p.budget = 64;
+        assert!(p.reserve(65).is_err());
+        assert_eq!(p.allocated, 0);
+        p.reserve(64).unwrap();
+        assert!(p.reserve(1).is_err());
+        assert_eq!(p.allocated, 64);
     }
     #[test]
     fn failed_map_is_freed_before_publishing_the_fallback_allocation() {

@@ -1,3 +1,14 @@
+## Estado ativo — 09/11: perfil de textura nativa verificado
+
+- Main e86c91c; ainda não commitado: production.rs(new_bounded saldo externo), native_proof.rs(release_stagingapós fence), production_proof.rs(históriconativo1–64mesmopayload), bin/rpv-image-production-check.rs(warm-native). Playernew mantém256MiB; harness retira memóriarealda fonte antescadaalloc.34lib+demais/Clippy/Windows/fmt verdes, revisão favorável;16modos4.643.851/0 eprimeiroNative392160/0. Fontefinalcongelada em production-native-warm-20261109 SHA3f75f27ef7cc0a385c9dd71b02eeb6cfadee8bc26742b051aac4910dd484b0e8.
+- Warmtexturasreais: native-texture SHAa6bee2c0527ff70a17c89edc108c88864a9aee0d9fef8741c34c98e3a6d85248,2.646.016/0. Episódio1,440/p951,647ms,4K3,934/p954,485ms, produção+oráculo265832912<256MiB,zeroVUID/Xid. Meta2msHDR aberta; nãoédecode/WSI. Próximo: fechar commit/checkpoint deste harness, promover captura-v3 com candidato numéricofinal semalterarv2, continuar partes prováveis sem janela. Cota real ainda nãoesgotada, sempush.
+- Correção run_child prontaem branchfix/startup-service-context/commitd6bf861 (worktreepróprio),12testes.service/12.scope1skip/revisãosembloqueador. Sómesclar apósprovaspinadas; roothelper/testão pinadospeloswaiters3.8/A.3/capturas. Nãointerromperjanela nemmudarrootpinned. __pycache__ alheio preservado.
+
+## Correção CPU da sequência preparada em branch separada — 09/11
+
+- PedidoClaude: run_child fora.service não pode lançarStopIteration. Corrigido em `fix/startup-service-context`, worktree `/home/pedro/dev/worktrees/rpv-startup-context`: RuntimeError claro antesPopen, teste real skipfora.service com motivo/comando e regressão mockscope queexigenenhumfilho. REDStopIteration reproduzido; GREEN12em.service via/tmp/rpv-cpu e12em.scope real/1skip. Revisão independente sembloqueador; commitlocal nessa branch, sempush.
+- Ainda NÃO mesclar na main: AMBOS arquivos estão pinados pelo supervisor3.8 ativo (sequence/manifestSHA dd528ae0…). Alteraragorareprovaria a verificação da sequência e seus dependentesA.3/capturas. Main/frozen permanecem intactos. Mesclar após encerrar a cadeia de provas pinadas, ou após uma promoção explícita completa de todos os manifestos dependentes. Nenhuma pergunta/ação doPedro necessária.
+
 ## Estado ativo — 09/11 02h05: SDR abaixo2ms, HDR aberto
 
 - LUTgammaSDR8192 + carrierbitcast preservaram32lib/Clippy/Windows/fmt/24SPVs e conformidade:16modos4.643.851/0;40casos10transferências1.019.200/0; carrier129150/0. Fonte eartefatos em production-power-20261109-0230 e warm-real-20261109/power-table; índiceprovas SHAe958c5d59b7bf318ae8934cc1b16dbe09e14d5fe14d53a8b4890190b9ab585b2. Revisão sem bloqueador, controle negativo CPUintercept falha. Perfilreal episódio1,463/p951,733ms (antes2,315/2,806);4K4,508/5,110ms semganho relevanteHDR. Meta2msHDR aberta; cache/capturas/timing ainda não aceitos.
