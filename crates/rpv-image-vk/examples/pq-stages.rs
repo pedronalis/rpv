@@ -90,7 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let trace = engine.run(&Job::wide_trace(&[0.5, 0.312_632_56])?)?;
-    let report = serde_json::json!({"diagnostic_only":true,"arithmetic_different":arithmetic_different,"arithmetic_max_relative":arithmetic_max_relative,"division_trace":trace,"arithmetic":probe,"pixels":codes.len(),
+    let report = serde_json::json!({"diagnostic_only":true,"shader_fma":{"enabled":ctx.shader_fma_enabled()},"arithmetic_different":arithmetic_different,"arithmetic_max_relative":arithmetic_max_relative,"division_trace":trace,"arithmetic":probe,"pixels":codes.len(),
         "pq_only_same_inputs":errors(&pq,&pq_same,&rgb3),
         "gamut_rounded_pq":errors(&linear,&gamut_same,&rgb3),
         "matrix":errors(&rgb,&ideal_rgb.into_iter().flatten().collect::<Vec<_>>(),&codes),

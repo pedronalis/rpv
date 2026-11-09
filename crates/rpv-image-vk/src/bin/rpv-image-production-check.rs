@@ -9,6 +9,25 @@ use rpv_image_vk::{
     graph::{Packing, Plan, Settings, Source},
     production_proof,
 };
+fn context() -> rpv_image_vk::Result<std::sync::Arc<Context>> {
+    let no = std::env::args().any(|a| a == "--no-fma");
+    let require = std::env::args().any(|a| a == "--require-fma");
+    if no && require {
+        return Err(rpv_image_vk::Error::Invalid("conflicting FMA controls"));
+    }
+    let permit = Permit::from_env()?;
+    let ctx = if no {
+        Context::new_without_fma(permit)?
+    } else {
+        Context::new(permit)?
+    };
+    if require && !ctx.shader_fma_enabled() {
+        return Err(rpv_image_vk::Error::Invalid(
+            "required FMA float32/RTE32 was not enabled",
+        ));
+    }
+    Ok(ctx)
+}
 const ID: u64 = 0x12345678abcdef01;
 fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: u8) -> Settings {
     let mut color = rpv_image::metadata::sdr_preset(depth);
@@ -309,6 +328,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
 fn history_check(
     ctx: std::sync::Arc<Context>,
 ) -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let fma_enabled = ctx.shader_fma_enabled();
     let mut s = settings([66, 50], [65, 49], Packing::Planar, 10, 2);
     s.measure_peak = true;
     let sequence = [
@@ -443,7 +463,9 @@ fn history_check(
         }
         reports.push(serde_json::json!({"frame":index,"source_id":sequence[index].1,"pts_ns":pts,"reset":reset,"expected_peak":peak.nits,"actual_peak":a.peak,"stage_ns":a.stage_ns,"production_bytes":a.production_bytes,"oracle_bytes":a.oracle_bytes}));
     }
-    Ok(serde_json::json!({"mode":"history","equal":equal,"different":different,"frames":reports}))
+    Ok(
+        serde_json::json!({"mode":"history","shader_fma":{"enabled":fma_enabled},"equal":equal,"different":different,"frames":reports}),
+    )
 }
 fn checked_warm_bytes(
     bytes: &[u8],
@@ -540,7 +562,7 @@ fn warm_check(path: &str, native: bool) -> Result<serde_json::Value, Box<dyn std
         )?;
         prepared.push((row, s, expected, bytes, raw_sha256));
     }
-    let ctx = Context::new(Permit::from_env()?)?;
+    let ctx = context()?;
     let mut reports = vec![];
     let mut equal = 0u64;
     let mut different = 0u64;
@@ -628,7 +650,7 @@ fn warm_check(path: &str, native: bool) -> Result<serde_json::Value, Box<dyn std
     }
     ctx.check()?;
     Ok(
-        serde_json::json!({"mode":"warm","equal":equal,"different":different,"cases":reports,"validation":true,"gate":"Repeat stability only; absolute CPU/GPU precision is the separate16-mode suite. GPU graph excludes input staging, QA readback and WSI; no presentation/timing acceptance."}),
+        serde_json::json!({"mode":"warm","shader_fma":{"enabled":ctx.shader_fma_enabled()},"equal":equal,"different":different,"cases":reports,"validation":true,"gate":"Repeat stability only; absolute CPU/GPU precision is the separate16-mode suite. GPU graph excludes input staging, QA readback and WSI; no presentation/timing acceptance."}),
     )
 }
 fn publish(report: &serde_json::Value) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -662,7 +684,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return publish(&warm_check(path, true)?);
     }
     if mode == "history" {
-        let ctx = Context::new(Permit::from_env()?)?;
+        let ctx = context()?;
         return publish(&checked_history(
             || history_check(ctx.clone()),
             || Ok(ctx.check()?),
@@ -873,7 +895,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if cases.is_empty() {
         return Err("empty production oracle coverage".into());
     }
-    let ctx = Context::new(Permit::from_env()?)?;
+    let ctx = context()?;
     let mut equal = 0;
     let mut different = 0;
     let mut max_abs = 0f64;
@@ -1054,7 +1076,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         reports.push(serde_json::json!({"case":index,"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"buffer_memory_types":actual.buffer_memory_types,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
     }
     let report = serde_json::to_string_pretty(
-        &serde_json::json!({"mode":mode,"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
+        &serde_json::json!({"mode":mode,"shader_fma":{"enabled":ctx.shader_fma_enabled()},"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
     )?;
     if let Some(path) = std::env::args().nth(2) {
         write_report(path, &report)?;

@@ -52,7 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(engine);
     ctx.check()?;
-    let report = serde_json::json!({"pixels":inputs.len(),"equal":equal,"different":different,"max_error_ulp":maximum_ulp});
+    let report = serde_json::json!({"shader_fma":{"enabled":ctx.shader_fma_enabled()},"pixels":inputs.len(),"equal":equal,"different":different,"max_error_ulp":maximum_ulp});
     use std::io::Write;
     std::fs::OpenOptions::new()
         .write(true)

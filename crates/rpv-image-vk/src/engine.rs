@@ -41,11 +41,12 @@ impl Engine {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&[out.layout]),
                 None,
             )?;
-            let words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/kernels.spv"
-            ))))
-            .map_err(Error::Io)?;
+            let bytes = if out.ctx.fma32_enabled {
+                include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice()
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice()
+            };
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
             let shader =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let pipeline = d.create_compute_pipelines(

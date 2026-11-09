@@ -59,6 +59,7 @@ pub struct Context {
     pub(crate) physical: vk::PhysicalDevice,
     pub(crate) device: Option<ash::Device>,
     pub(crate) family: u32,
+    pub(crate) fma32_enabled: bool,
     debug: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
@@ -67,6 +68,13 @@ pub struct Context {
 }
 impl Context {
     pub fn new(permit: Permit) -> Result<Arc<Self>> {
+        Self::new_options(permit, true)
+    }
+    /// Force the portable shader path for guarded negative-control proofs.
+    pub fn new_without_fma(permit: Permit) -> Result<Arc<Self>> {
+        Self::new_options(permit, false)
+    }
+    fn new_options(permit: Permit, allow_fma: bool) -> Result<Arc<Self>> {
         permit.check()?;
         let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Guard(e.to_string()))?;
         let layers = unsafe { entry.enumerate_instance_layer_properties() }?;
@@ -95,6 +103,7 @@ impl Context {
             physical: vk::PhysicalDevice::null(),
             device: None,
             family: 0,
+            fma32_enabled: false,
             debug,
             messenger: vk::DebugUtilsMessengerEXT::null(),
             errors: Arc::new(AtomicUsize::new(0)),
@@ -152,19 +161,54 @@ impl Context {
         if supported13.synchronization2 == 0 {
             return Err(Error::Invalid("synchronization2 required"));
         }
+        let advertised = allow_fma
+            && unsafe {
+                ctx.instance
+                    .enumerate_device_extension_properties(ctx.physical)?
+            }
+            .iter()
+            .any(|p| p.extension_name_as_c_str().ok() == Some(ash::khr::shader_fma::NAME));
+        let mut fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default();
+        if advertised {
+            let mut query = vk::PhysicalDeviceFeatures2::default().push(&mut fma);
+            unsafe {
+                ctx.instance
+                    .get_physical_device_features2(ctx.physical, &mut query);
+            }
+        }
+        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
+        unsafe {
+            ctx.instance
+                .get_physical_device_properties2(ctx.physical, &mut properties);
+        }
+        ctx.fma32_enabled = advertised
+            && fma.shader_fma_float32 != 0
+            && controls.shader_rounding_mode_rte_float32 != 0;
+        let extensions = if ctx.fma32_enabled {
+            vec![ash::khr::shader_fma::NAME.as_ptr()]
+        } else {
+            vec![]
+        };
         let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-        ctx.device = Some(unsafe {
-            ctx.instance.create_device(
-                ctx.physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&[queue])
-                    .enabled_features(&features)
-                    .push(&mut enabled13),
-                None,
-            )
-        }?);
+        let mut enabled_fma =
+            vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
+        let queues = [queue];
+        let mut device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&features)
+            .enabled_extension_names(&extensions)
+            .push(&mut enabled13);
+        if ctx.fma32_enabled {
+            device_info = device_info.push(&mut enabled_fma);
+        }
+        ctx.device = Some(unsafe { ctx.instance.create_device(ctx.physical, &device_info, None) }?);
         ctx.check()?;
         Ok(Arc::new(ctx))
+    }
+    /// The optional extension/float32 feature was enabled on this exact device.
+    pub fn shader_fma_enabled(&self) -> bool {
+        self.fma32_enabled
     }
     pub(crate) fn dev(&self) -> &ash::Device {
         self.device.as_ref().expect("initialized device")
@@ -186,6 +230,26 @@ impl Context {
             self.instance
                 .get_physical_device_properties2(self.physical, &mut properties)
         };
+        let advertised = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(self.physical)?
+        }
+        .iter()
+        .any(|p| p.extension_name_as_c_str().ok() == Some(ash::khr::shader_fma::NAME));
+        let mut fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default();
+        if advertised {
+            let mut query = vk::PhysicalDeviceFeatures2::default().push(&mut fma);
+            unsafe {
+                self.instance
+                    .get_physical_device_features2(self.physical, &mut query);
+            }
+        }
+        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut properties);
+        }
         let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
             | vk::FormatFeatureFlags::STORAGE_IMAGE
             | vk::FormatFeatureFlags::COLOR_ATTACHMENT
@@ -199,7 +263,7 @@ impl Context {
             serde_json::json!({"format":format!("{f:?}"),"code":f.as_raw(),"optimal_features":props.optimal_tiling_features.as_raw(),"required_features":required.as_raw(),"features_usable":props.optimal_tiling_features.contains(required),"image_usable":image.is_ok(),"max_extent":image.ok().map(|i|[i.max_extent.width,i.max_extent.height]),"linear_filter":props.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)})
         }).collect();
         Ok(
-            serde_json::json!({"device":unsafe{CStr::from_ptr(p.device_name.as_ptr())}.to_string_lossy(),"vendor_id":p.vendor_id,"device_id":p.device_id,"driver_version_raw":p.driver_version,"driver_info":driver.driver_info_as_c_str().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),"api_version":p.api_version,"compute_family":self.family,"timestamp_period_ns":p.limits.timestamp_period,"storage_image_extended_formats":features.shader_storage_image_extended_formats!=0,"max_storage_buffer_range":p.limits.max_storage_buffer_range,"max_image_dimension_2d":p.limits.max_image_dimension2_d,"formats":formats,"validation_errors":self.errors.load(Ordering::SeqCst),"window_created":false,"surface_created":false,"presentation_proven":false}),
+            serde_json::json!({"device":unsafe{CStr::from_ptr(p.device_name.as_ptr())}.to_string_lossy(),"vendor_id":p.vendor_id,"device_id":p.device_id,"driver_version_raw":p.driver_version,"driver_info":driver.driver_info_as_c_str().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default(),"api_version":p.api_version,"compute_family":self.family,"timestamp_period_ns":p.limits.timestamp_period,"storage_image_extended_formats":features.shader_storage_image_extended_formats!=0,"max_storage_buffer_range":p.limits.max_storage_buffer_range,"max_image_dimension_2d":p.limits.max_image_dimension2_d,"formats":formats,"validation_errors":self.errors.load(Ordering::SeqCst),"shader_fma":{"extension":advertised,"float32":fma.shader_fma_float32!=0,"enabled":self.fma32_enabled,"rte32":controls.shader_rounding_mode_rte_float32!=0},"window_created":false,"surface_created":false,"presentation_proven":false}),
         )
     }
 }

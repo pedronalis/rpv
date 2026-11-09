@@ -1,5 +1,15 @@
 mod shader_source;
 fn compile(source: &str, name: &str) {
+    compile_one(source, name, false);
+    if name.starts_with("production") || name == "kernels" {
+        compile_one(
+            &shader_source::native_source(source),
+            &format!("{name}-fma"),
+            true,
+        );
+    }
+}
+fn compile_one(source: &str, name: &str, fused: bool) {
     let module = naga::front::wgsl::parse_str(source).unwrap();
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -21,8 +31,13 @@ fn compile(source: &str, name: &str) {
     )
     .unwrap();
     let words = shader_source::workgroup_layout(&words);
-    let words = if name.starts_with("production") || name == "kernels" {
+    let words = if name.starts_with("production") || name.starts_with("kernels") {
         shader_source::precise_pairs(&words)
+    } else {
+        words
+    };
+    let words = if fused {
+        shader_source::native_fma(&words)
     } else {
         words
     };

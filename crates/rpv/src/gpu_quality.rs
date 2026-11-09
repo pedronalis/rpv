@@ -10,7 +10,7 @@ use rpv_image_vk::{
     production::{DeviceOwner, Input, Pipeline, SourceViews},
 };
 use std::sync::Arc;
-struct Owner(Arc<rpv_vkvideo::DeviceContext>);
+struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool);
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
 unsafe impl DeviceOwner for Owner {
@@ -34,6 +34,9 @@ unsafe impl DeviceOwner for Owner {
     fn limits(&self) -> vk::PhysicalDeviceLimits {
         unsafe { self.0.instance.get_physical_device_properties(self.0.pdev) }.limits
     }
+    fn fma32_enabled(&self) -> bool {
+        self.1
+    }
     fn check(&self) -> ImageResult<()> {
         Ok(())
     }
@@ -45,10 +48,15 @@ pub(super) struct Quality {
     last_source_ns: Option<i64>,
 }
 impl Quality {
-    fn new(ctx: Arc<rpv_vkvideo::DeviceContext>, key: &Key, upload: u64) -> ImageResult<Self> {
+    fn new(
+        ctx: Arc<rpv_vkvideo::DeviceContext>,
+        key: &Key,
+        upload: u64,
+        fma_enabled: bool,
+    ) -> ImageResult<Self> {
         Ok(Self {
             pipeline: Pipeline::new(
-                Arc::new(Owner(ctx)),
+                Arc::new(Owner(ctx, fma_enabled)),
                 Plan::new(key.settings.clone(), upload)?,
                 upload,
             )?,
@@ -138,11 +146,13 @@ impl Gpu {
                         overlay,
                     );
                 };
+                let fma_enabled = self.quality_fma;
                 if let Err(e) = replace_completed(&mut self.quality, || {
                     Quality::new(
                         ctx,
                         &key,
                         bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64,
+                        fma_enabled,
                     )
                 }) {
                     return self.quality_fallback(e, frame, overlay);

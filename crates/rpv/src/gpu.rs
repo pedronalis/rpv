@@ -59,6 +59,7 @@ struct Swapchain {
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    quality_fma: bool,
     quality_overlay_epoch: u64,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
@@ -168,9 +169,13 @@ impl Gpu {
         let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
         let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut q_fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default();
         let mut feats = vk::PhysicalDeviceFeatures2::default()
             .push(&mut q13)
             .push(&mut q12);
+        if quality_enabled && has(khr::shader_fma::NAME) {
+            feats = feats.push(&mut q_fma);
+        }
         if has(khr::present_id2::NAME) {
             feats = feats.push(&mut q_id2);
         }
@@ -193,7 +198,19 @@ impl Gpu {
         let has_timing =
             has_id2 && q_timing.present_timing != 0 && has(khr::calibrated_timestamps::NAME);
 
+        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
+        unsafe {
+            instance.get_physical_device_properties2(pdev, &mut properties);
+        }
+        let quality_fma = quality_enabled
+            && has(khr::shader_fma::NAME)
+            && q_fma.shader_fma_float32 != 0
+            && controls.shader_rounding_mode_rte_float32 != 0;
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
+        if quality_fma {
+            dev_exts.push(khr::shader_fma::NAME.as_ptr());
+        }
         if has_id2 {
             dev_exts.push(khr::present_id2::NAME.as_ptr());
         }
@@ -237,11 +254,15 @@ impl Gpu {
         let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
         let mut f_timing =
             vk::PhysicalDevicePresentTimingFeaturesEXT::default().present_timing(true);
+        let mut f_fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
         let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dev_exts)
             .push(&mut f13)
             .push(&mut f12);
+        if quality_fma {
+            dinfo = dinfo.push(&mut f_fma);
+        }
         if has_id2 {
             dinfo = dinfo.push(&mut f_id2);
         }
@@ -331,6 +352,7 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_fma,
             quality_overlay_epoch: 0,
             profile,
             video: None,

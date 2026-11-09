@@ -72,6 +72,9 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn memory(&self) -> vk::PhysicalDeviceMemoryProperties;
     fn format(&self, format: vk::Format) -> vk::FormatProperties;
     fn limits(&self) -> vk::PhysicalDeviceLimits;
+    fn fma32_enabled(&self) -> bool {
+        false
+    }
     fn storage16_enabled(&self) -> bool {
         false
     }
@@ -95,6 +98,9 @@ unsafe impl DeviceOwner for crate::Context {
     }
     fn limits(&self) -> vk::PhysicalDeviceLimits {
         unsafe { self.instance.get_physical_device_properties(self.physical) }.limits
+    }
+    fn fma32_enabled(&self) -> bool {
+        self.fma32_enabled
     }
     fn storage16_enabled(&self) -> bool {
         unsafe { self.instance.get_physical_device_features(self.physical) }
@@ -482,7 +488,11 @@ impl Pipeline {
             )?;
             macro_rules! shader {
                 ($name:literal) => {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
+                    if self.owner.fma32_enabled() {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv")).as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
+                    }
                 };
             }
             let conversion = match self.plan.settings.color.transfer {

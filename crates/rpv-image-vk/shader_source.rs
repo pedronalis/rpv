@@ -49,6 +49,81 @@ pub fn production(kernels: &str, template: &str) -> String {
     );
     template.replace("COMMON_MATH", &common)
 }
+/// Only loaded on a device with VK_KHR_shader_fma/float32 explicitly enabled.
+pub fn native_source(source: &str) -> String {
+    source.replace(&function(source, "wide_mul"), "fn wide_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{let p=a.x*b.x;let e=fma(a.x,b.x,-p)+a.x*b.y+a.y*b.x;let hi=p+e;return vec2(hi,e-(hi-p));}")
+}
+pub fn native_fma(words: &[u32]) -> Vec<u32> {
+    assert!(words.len() >= 5 && words[0] == 0x07230203);
+    let mut operations = vec![];
+    let mut at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        assert!(n > 0 && at + n <= words.len(), "invalid SPIR-V instruction");
+        operations.push(words[at..at + n].to_vec());
+        at += n;
+    }
+    let sets = operations
+        .iter()
+        .filter(|op| op[0] & 65535 == 11 && op.len() >= 3)
+        .filter(|op| {
+            op[2..]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take_while(|b| *b != 0)
+                .collect::<Vec<_>>()
+                == b"GLSL.std.450"
+        })
+        .map(|op| op[1])
+        .collect::<Vec<_>>();
+    let mut changed = false;
+    for op in &mut operations {
+        if op[0] & 65535 == 12 && op.len() == 8 && sets.contains(&op[3]) && op[4] == 50 {
+            *op = vec![(6 << 16) | 4427, op[1], op[2], op[5], op[6], op[7]];
+            changed = true;
+        }
+    }
+    if !changed {
+        return words.to_vec();
+    }
+    let at = operations
+        .iter()
+        .position(|op| op[0] & 65535 != 17)
+        .unwrap_or(operations.len());
+    operations.insert(at, vec![(2 << 16) | 17, 6030]);
+    operations.insert(at + 1, vec![(2 << 16) | 17, 4467]); // RoundingModeRTE
+    let extension = |name: &[u8]| {
+        let mut name = name.to_vec();
+        name.resize(name.len().next_multiple_of(4), 0);
+        let mut op = vec![(((1 + name.len() / 4) as u32) << 16) | 10];
+        op.extend(
+            name.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w)),
+        );
+        op
+    };
+    operations.insert(at + 2, extension(b"SPV_KHR_fma\0"));
+    operations.insert(at + 3, extension(b"SPV_KHR_float_controls\0"));
+    let entries = operations
+        .iter()
+        .filter(|op| op[0] & 65535 == 15)
+        .map(|op| op[2])
+        .collect::<Vec<_>>();
+    assert!(!entries.is_empty(), "fused module has no entry point");
+    let after = operations
+        .iter()
+        .rposition(|op| matches!(op[0] & 65535, 15 | 16 | 331))
+        .unwrap()
+        + 1;
+    for entry in entries {
+        operations.insert(after, vec![(4 << 16) | 16, entry, 4462, 32]);
+    }
+    let mut output = words[..5].to_vec();
+    output.extend(operations.into_iter().flatten());
+    output
+}
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
     assert!(mode < 8);
@@ -157,6 +232,33 @@ fn built_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv")).as_slice(),
     ]
 }
+#[cfg(test)]
+fn built_fused_shaders() -> Vec<&'static [u8]> {
+    vec![
+        include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production32-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production8-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production16-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv")).as_slice(),
+    ]
+}
 
 #[cfg(test)]
 mod tests {
@@ -209,6 +311,97 @@ mod tests {
             }
         }
         true
+    }
+    #[test]
+    fn fused_source_and_actual_modules_use_only_the_guaranteed_fma() {
+        let source = native_source(include_str!("src/kernels.wgsl"));
+        naga::front::wgsl::parse_str(&source).unwrap();
+        for (fused, shaders) in [(false, built_shaders()), (true, built_fused_shaders())] {
+            for bytes in shaders {
+                let words = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| u32::from_le_bytes(*w))
+                    .collect::<Vec<_>>();
+                let mut at = 5;
+                let mut native = false;
+                let mut capability = false;
+                let mut rte = false;
+                while at < words.len() {
+                    let n = (words[at] >> 16) as usize;
+                    let op = words[at] & 65535;
+                    if op == 4427 {
+                        native = true;
+                    }
+                    if op == 17 && words[at + 1] == 6030 {
+                        capability = true;
+                    }
+                    if op == 16 && n == 4 && words[at + 2] == 4462 && words[at + 3] == 32 {
+                        rte = true;
+                    }
+                    if fused {
+                        assert!(
+                            !(op == 12 && n == 8 && words[at + 4] == 50),
+                            "unfused GLSL Fma leaked into guaranteed shader"
+                        );
+                    }
+                    at += n;
+                }
+                assert_eq!(native, fused);
+                assert_eq!(capability, fused);
+                assert_eq!(rte, fused);
+            }
+        }
+    }
+    #[test]
+    fn native_fma_requires_its_capability_and_preserves_ids_and_precision() {
+        let mut words = vec![0x07230203, 0x10000, 0, 8, 0, (2 << 16) | 17, 1];
+        let mut name = b"GLSL.std.450\0".to_vec();
+        name.resize(name.len().next_multiple_of(4), 0);
+        words.extend([((2 + name.len() as u32 / 4) << 16) | 11, 1]);
+        words.extend(
+            name.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w)),
+        );
+        words.extend([
+            (3 << 16) | 14,
+            0,
+            1,
+            (3 << 16) | 71,
+            3,
+            42,
+            (8 << 16) | 12,
+            2,
+            3,
+            1,
+            50,
+            4,
+            5,
+            6,
+        ]);
+        words.extend([(5 << 16) | 15, 5, 7, 0x6e69616d, 0]);
+        let actual = native_fma(&words);
+        let mut operations = vec![];
+        let mut at = 5;
+        while at < actual.len() {
+            let n = (actual[at] >> 16) as usize;
+            operations.push(actual[at..at + n].to_vec());
+            at += n;
+        }
+        assert!(
+            operations.contains(&vec![(6 << 16) | 4427, 2, 3, 4, 5, 6]),
+            "Fma must be the guaranteed fused core instruction"
+        );
+        assert!(operations.contains(&vec![(2 << 16) | 17, 6030]));
+        assert!(operations.contains(&vec![(2 << 16) | 17, 4467]));
+        assert!(operations.contains(&vec![(4 << 16) | 16, 7, 4462, 32]));
+        assert!(operations.contains(&vec![(3 << 16) | 71, 3, 42]));
+        assert!(operations.iter().any(|op| op[0] & 65535 == 10));
+        assert_eq!(actual[3], words[3]);
+        assert_eq!(native_fma(&actual), actual);
     }
     #[test]
     fn immutable_pass_and_source_transfer_have_no_dynamic_selector() {
@@ -309,7 +502,11 @@ mod tests {
             normalized,
             "normalization is not idempotent"
         );
-        for bytes in built_shaders().into_iter().skip(1) {
+        for bytes in built_shaders()
+            .into_iter()
+            .skip(1)
+            .chain(built_fused_shaders().into_iter().skip(1))
+        {
             let built = bytes
                 .as_chunks::<4>()
                 .0
@@ -409,7 +606,7 @@ pub fn precise_pairs(words: &[u32]) -> Vec<u32> {
         match op[0] & 0xffff {
             54 => precise = functions.contains(&op[2]),
             56 => precise = false,
-            127 | 129 | 131 | 133 | 136 if precise => {
+            127 | 129 | 131 | 133 | 136 | 4427 if precise => {
                 targets.insert(op[2]);
             }
             12 if precise && op.len() >= 5 && op[4] == 50 => {
@@ -445,7 +642,7 @@ mod precise_tests {
     #[test]
     fn built_pair_arithmetic_including_negation_keeps_rounding_steps() {
         use std::collections::BTreeSet;
-        for bytes in built_shaders() {
+        for bytes in built_shaders().into_iter().chain(built_fused_shaders()) {
             let words: Vec<_> = bytes
                 .as_chunks::<4>()
                 .0
@@ -487,7 +684,7 @@ mod precise_tests {
                 match op[0] & 65535 {
                     54 => inside = functions.contains(&op[2]),
                     56 => inside = false,
-                    127 | 129 | 131 | 133 | 136 if inside => {
+                    127 | 129 | 131 | 133 | 136 | 4427 if inside => {
                         assert!(
                             marked.contains(&op[2]),
                             "residual arithmetic can be reassociated: opcode{} id{}",
