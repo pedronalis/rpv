@@ -709,6 +709,21 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "rgb-planar" => {
+            for depth in [8, 10, 12] {
+                for range in [Range::Full, Range::Limited] {
+                    for flat in [true, true, false] {
+                        let extent = if flat { [1, 1] } else { [33, 25] };
+                        let mut s = settings(extent, extent, Packing::Planar, depth, 0);
+                        s.source.subsampling = [0, 0];
+                        s.color.matrix = 0;
+                        s.color.transfer = 8;
+                        s.color.range = range;
+                        cases.push((s, flat));
+                    }
+                }
+            }
+        }
         "transfers" => {
             for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
                 for (packing, depth, full) in [
@@ -863,7 +878,24 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut max_lsb = 0f64;
     let mut reports = vec![];
     for (index, (s, flat)) in cases.into_iter().enumerate() {
-        let (codes, bytes) = fixture_pattern(&s, flat, mode == "fixed");
+        let (mut codes, mut bytes) = fixture_pattern(&s, flat, mode == "fixed");
+        if mode == "rgb-planar" && index % 3 == 1 {
+            let black = if s.color.range == Range::Full {
+                0
+            } else {
+                16u16 << (s.source.depth - 8)
+            };
+            for plane in &mut codes {
+                plane.fill(f64::from(black));
+            }
+            if s.source.depth == 8 {
+                bytes.fill(black as u8);
+            } else {
+                for word in bytes.chunks_exact_mut(2) {
+                    word.copy_from_slice(&black.to_le_bytes());
+                }
+            }
+        }
         let expected = reference(&s, &codes, flat);
         let [w, h] = s.canvas;
         let positions = if flat {
