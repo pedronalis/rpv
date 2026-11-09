@@ -2,6 +2,11 @@
 
 O Claude instalou em `~/.local` o release compilado em clone limpo no commit `dfbeceb7`: `bin/rpv`, `rpv-timing-check`, `rpv-pktcmp` e a entrada “Abrir com”. Origem registrada em `~/.local/share/rpv/build-info.txt`. A 1.12 continua aberta. Não substituir por base anterior. Provas pesadas próprias devem ceder também ao player aberto pelo Pedro; nunca encerrar o player dele.
 
+## Prova CPU em voo — 09/11 14h08
+
+- Nova tentativaH.264: `target/h264-software-20261109/chroma422-proof-attempt2/`, exec**81324**, guardnovo nice19/LimitNICE1/CPUs0–3/quota300%/4GiB/sem swap. Mesmo manifesto congelado9c7249…, fontes/executáveis idênticos porhardlinks somente leitura; tentativa anterior intacta. RunnerSHA `c0a05e56bd288766ab54d6fef59d7bf9c75095701f825e109bf43d239eb77667`. Remove limites de quadros/filtro herdados e fixa/usr/bin/ffmpeg; auditoria exigeFATE195/109/86/0,fuzz≥600s/41sementes,EOF/oracletrue/CSVcontínuo/hashes/dimensões e rehashfinal. Controle negativo semauditoria falhou6/7;7/7verdes comela (`audit-tests-*.log`). Revisão independente sembloqueadores; retorno0 externo continua obrigatório.
+- FATE em andamento neste checkpoint; fuzz/integral ainda não aceitos. `proof-state.json`, `launch.json`, logs/CSV/GNUtime/carga por minuto acompanham a execução. `observe-runtime.py` registra executáveis reais/filhos de todos os threads, SHAs, RLIMIT_NICE/recursos/ambiente selecionado, separando wrappers. Não editar a fonte `/home/pedro/dev/worktrees/rpv-h264-chroma` enquanto rodar. Se75, preservar parcial e não fecharH2/H3/H4. Guarda3.8 e playerdoPedro têm prioridade. Estimativa25–40min, US$0 externo; sempush.
+
 ## Estado atual — 09/11 14h01: teto de CPU fechado, cadeia rearmada
 
 - Main `a74aca4`: `LimitNICE=1` mantém nice19 também quando um descendente tenta elevá-lo. RED real19→9 com limite39; verde recusa em processo/thread/neto com limite1. Novo guard externo:18 testes próprios,57 fase3 e69 fase7 verdes; na main18 próprios+26 áudio verdes. Fontes iguais por cherry-pick `734d147`; revisão independente do código. A tentativa extra de bloquear RT foi descartada após três testes reais RR1 falharem comEPERM; políticaRT herdada preservada. Não introduzir skip ou mudar a prova para ocultar isso.
