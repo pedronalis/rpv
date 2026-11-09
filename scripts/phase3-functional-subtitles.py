@@ -42,7 +42,8 @@ def run_functional(e,folder):
         runtime=Path((folder/'runtime.txt').read_text());sid=(runtime/'host.pid').read_text().strip()
         e.configure_compositors(sid,folder);e.highrate_mode(folder);e.require_gpu_available(owns_isolate=True)
         candidate=json.loads((R/'target/phase3-8/startup-final-candidate/manifest.json').read_text());e.verify_candidate(candidate)
-        test=R/'target/phase3-8/startup-final-candidate/rpv-tests'
+        test=Path(candidate.get('test_binary', R/'target/phase3-8/startup-final-candidate/rpv-tests'))
+        assert str(test) in candidate['files'], 'functional test binary must be byte-pinned'
         marker=folder/'test-exit.txt'
         wrapper='import pathlib,subprocess,sys; r=subprocess.run(sys.argv[2:]); pathlib.Path(sys.argv[1]).write_text(str(r.returncode)); sys.exit(r.returncode)'
         e.run('hypr-isolado','run','mask-memory','--','sh','-c','renice -n 0 -p $$ >/dev/null || exit; exec "$@"','proof',

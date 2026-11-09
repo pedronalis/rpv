@@ -146,7 +146,7 @@ class FunctionalTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[1][1], '/frozen/screen-guard.py')
         self.assertEqual(launch.call_args.args[2]['RPV_PHASE3_EPISODE_GUARDED'], '1')
 
-    def exercise(self, start_code=None, interrupt_cleanup=False):
+    def exercise(self, start_code=None, interrupt_cleanup=False, test_binary=None, pin_test=True):
         helper = sequence.load('functional', PATH.with_name('phase3-functional-subtitles.py'))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -154,7 +154,9 @@ class FunctionalTests(unittest.TestCase):
             runtime = root / 'owned-runtime'
             manifest = root / 'target/phase3-8/startup-final-candidate/manifest.json'
             manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({'binary': '/unused'}))
+            candidate=dict(binary='/unused', files={str(Path(test_binary) if test_binary else root/'target/phase3-8/startup-final-candidate/rpv-tests'): 'sha'} if pin_test else {})
+            if test_binary: candidate['test_binary']=test_binary
+            manifest.write_text(json.dumps(candidate))
             cleanup = []
             class Unavailable(RuntimeError):
                 pass
@@ -166,6 +168,7 @@ class FunctionalTests(unittest.TestCase):
                     (runtime / 'host.pid').write_text('123')
                     (folder / 'runtime.txt').write_text(str(runtime))
                 if args[:3] == ('hypr-isolado', 'run', 'mask-memory'):
+                    self.assertIn(Path(test_binary) if test_binary else root/'target/phase3-8/startup-final-candidate/rpv-tests', args)
                     (folder / 'test-exit.txt').write_text('0')
                 return SimpleNamespace(stdout='accepted=0 dropped=1' if args[:2] == ('hypr-isolado', 'logs') else '')
             def clean(owned, path, output):
@@ -182,6 +185,16 @@ class FunctionalTests(unittest.TestCase):
                 helper.run_functional(proof, folder)
             result = json.loads((folder / 'result.json').read_text())
             return result, cleanup
+
+    def test_functional_proof_rejects_an_unpinned_test_binary(self):
+        result, cleanup = self.exercise(test_binary='/new-candidate-tests', pin_test=False)
+        self.assertEqual(result['state'], 'FAILED')
+        self.assertIn('test binary must be byte-pinned', result['error'])
+
+    def test_functional_proof_uses_the_pinned_candidate_test_binary(self):
+        result, cleanup = self.exercise(test_binary='/new-candidate-tests')
+        self.assertEqual(result['state'], 'FAILED')
+        self.assertIn('accepted=0 dropped=1', result['error'])
 
     def test_a_recorded_functional_failure_wins_over_a_cleanup_interruption(self):
         result, cleanup = self.exercise(interrupt_cleanup=True)
