@@ -55,16 +55,65 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) g
   case 11u:{result=quantizeToF16(value(i));}
   case 12u:{let b=i*4u;result=noise_lsb(noise_hash(source[b],source[b+1u],source[b+2u],source[b+3u]));}
   case 13u:{let b=(i/3u)*2u;switch i%3u {case 0u:{result=pq_encode(value(b));}case 1u:{result=pq_decode(pq_encode(value(b)));}default:{result=pq_decode(value(b+1u));}}}
+  case 14u:{let x=wide(value(i/10u));var pair=wide(0.0);switch (i%10u)/2u {case 0u:{pair=wide_log(x);}case 1u:{pair=wide_exp(x);}case 2u:{pair=wide_pq_decode(x);}case 3u:{pair=wide_div(x,wide(3.0));}default:{pair=wide_div(wide_add(x,wide(-1.0)),wide_add(x,wide(1.0)));}}result=pair[i%2u];}
+  case 15u:{
+   let x=wide(value(i/16u));let a=wide_add(x,wide(-1.0));let b=wide_add(x,wide(1.0));
+   let q=a.x/b.x;let product=wide_mul(b,wide(q));let residual=wide_add(a,-product);
+   let correction=(residual.x+residual.y)/b.x;
+   let rows=array<vec2<f32>,8>(a,b,wide(q),product,residual,wide(correction),wide_div(a,b),wide_div(vec2(-0.5,0.0),vec2(1.5,0.0)));
+   result=rows[(i%16u)/2u][i%2u];
+  }
   default:{return;}
  }
  atomicStore(&output[i],bitcast<u32>(result));
 }
 
 fn pf(i:u32)->f32 {return bitcast<f32>(p[i]);}
-fn pq_decode(v:f32)->f32 {
- let power=pow(clamp(v,0.0,1.0),32.0/2523.0);
- return 10000.0*pow(max(power-3424.0/4096.0,0.0)/fma(-2392.0/128.0,power,2413.0/128.0),16384.0/2610.0);
+// Two-component arithmetic retains rounding residuals using core FP32 operations.
+fn wide(v:f32)->vec2<f32>{return vec2(v,0.0);}
+fn wide_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
+ let s=a.x+b.x;let v=s-a.x;let e=((a.x-(s-v))+(b.x-v))+a.y+b.y;
+ let hi=s+e;return vec2(hi,e-(hi-s));
 }
+fn wide_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
+ let p=a.x*b.x;
+ let ac=4097.0*a.x;let ah=ac-(ac-a.x);let al=a.x-ah;
+ let bc=4097.0*b.x;let bh=bc-(bc-b.x);let bl=b.x-bh;
+ let e=(((ah*bh-p)+ah*bl)+al*bh)+al*bl+a.x*b.y+a.y*b.x;
+ let hi=p+e;return vec2(hi,e-(hi-p));
+}
+fn wide_div(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
+ let q=a.x/b.x;let r=wide_add(a,-wide_mul(b,wide(q)));
+ return wide_add(wide(q),wide((r.x+r.y)/b.x));
+}
+
+fn wide_log(a:vec2<f32>)->vec2<f32>{
+ let n=i32((bitcast<u32>(a.x)>>23u)&255u)-127;
+ let m=vec2(ldexp(a.x,-n),ldexp(a.y,-n));
+ let z=wide_div(wide_add(m,wide(-1.0)),wide_add(m,wide(1.0)));
+ let square=wide_mul(z,z);var term=z;var sum=z;
+ // m in[1,2): |z|<=1/3. The omitted tail is below1e-14.
+ for(var k=3u;k<=27u;k+=2u){term=wide_mul(term,square);sum=wide_add(sum,wide_div(term,wide(f32(k))));}
+ return wide_add(wide_mul(sum,wide(2.0)),wide_mul(wide(f32(n)),vec2(0.6931471824645996,-1.904654323148236e-9)));
+}
+fn wide_exp(a:vec2<f32>)->vec2<f32>{
+ if a.x< -80.0{return wide(0.0);}
+ let n=i32(round(a.x/0.6931471805599453));
+ let r=wide_add(a,-wide_mul(wide(f32(n)),vec2(0.6931471824645996,-1.904654323148236e-9)));
+ var sum=wide(1.0);var term=sum;
+ for(var k=1u;k<=13u;k++){term=wide_div(wide_mul(term,r),wide(f32(k)));sum=wide_add(sum,term);}
+ return vec2(ldexp(sum.x,n),ldexp(sum.y,n));
+}
+fn wide_pq_decode(signal:vec2<f32>)->vec2<f32>{
+ if signal.x<=0.0{return wide(0.0);}if signal.x>=1.0{return wide(10000.0);}
+ let power=wide_exp(wide_mul(wide_log(signal),vec2(0.012683313339948654,1.7570731154770147e-10)));
+ let numerator=wide_add(power,wide(-3424.0/4096.0));if numerator.x<=0.0{return wide(0.0);}
+ let denominator=wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power));
+ let ratio=wide_div(numerator,denominator);
+ return wide_mul(wide(10000.0),wide_exp(wide_mul(wide_log(ratio),vec2(6.277394771575928,-1.355606018549338e-7))));
+}
+fn pq_decode(v:f32)->f32 {return wide_pq_decode(wide(clamp(v,0.0,1.0))).x;}
+
 fn pq_encode(v:f32)->f32 {
  let power=pow(clamp(v,0.0,10000.0)/10000.0,2610.0/16384.0);
  // c2-c3 ==1-c1. Evaluate the small deficit with one rounded

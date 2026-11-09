@@ -35,6 +35,30 @@ fn floats(values: &[f32]) -> Result<Vec<u32>> {
     Ok(values.iter().map(|v| v.to_bits()).collect())
 }
 impl Job {
+    pub fn wide_trace(values: &[f32]) -> Result<Self> {
+        let mut out = Self::wide_probe(values)?;
+        out.params[0] = 15;
+        out.params[1] = (values.len() * 16) as u32;
+        out.count = values.len() * 16;
+        Ok(out)
+    }
+    /// Diagnostic decomposition; both limbs are returned without rounding their sum.
+    pub fn wide_probe(values: &[f32]) -> Result<Self> {
+        if values.is_empty()
+            || values.len() > 65536
+            || values
+                .iter()
+                .any(|v| !v.is_finite() || *v <= 0.0 || *v > 1.0)
+        {
+            return Err(Error::Invalid("wide probe inputs"));
+        }
+        Ok(Self {
+            params: vec![14, (values.len() * 10) as u32],
+            input: floats(values)?,
+            count: values.len() * 10,
+        })
+    }
+
     pub fn filter(
         weights: &Weights,
         input: &[f32],

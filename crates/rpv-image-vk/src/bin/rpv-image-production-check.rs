@@ -700,7 +700,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     equal += 1;
                 } else {
                     different += 1;
-                    if different < 12 {
+                    if different - before < 12 {
                         eprintln!(
                             "case{index} linear {x},{y}/{c}: GPU {a} CPU {} error{error} limit{limit}",
                             e[c]
@@ -722,7 +722,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     equal += 1;
                 } else {
                     different += 1;
-                    if different < 12 {
+                    if different - before < 12 {
                         eprintln!("case{index} quant {x},{y}/{c}: GPU {a} CPU {q}");
                     }
                 }

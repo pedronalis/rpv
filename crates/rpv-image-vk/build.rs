@@ -10,7 +10,10 @@ fn compile(source: &str, name: &str) {
     let words = naga::back::spv::write_vec(
         &module,
         &info,
-        &Default::default(),
+        &naga::back::spv::Options {
+            flags: naga::back::spv::Options::default().flags | naga::back::spv::WriterFlags::DEBUG,
+            ..Default::default()
+        },
         Some(&naga::back::spv::PipelineOptions {
             shader_stage: naga::ShaderStage::Compute,
             entry_point: "main".into(),
@@ -18,6 +21,11 @@ fn compile(source: &str, name: &str) {
     )
     .unwrap();
     let words = shader_source::workgroup_layout(&words);
+    let words = if name.starts_with("production") || name == "kernels" {
+        shader_source::precise_pairs(&words)
+    } else {
+        words
+    };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv")),

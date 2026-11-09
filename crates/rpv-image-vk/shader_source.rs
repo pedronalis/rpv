@@ -17,6 +17,13 @@ pub fn production(kernels: &str, template: &str) -> String {
     let common = [
         "matrix_sample",
         "pf",
+        "wide",
+        "wide_add",
+        "wide_mul",
+        "wide_div",
+        "wide_log",
+        "wide_exp",
+        "wide_pq_decode",
         "pq_decode",
         "pq_encode",
         "srgb_decode",
@@ -275,5 +282,149 @@ mod tests {
             !offsets_are_global(&buggy),
             "negative control must detect local shadowing"
         );
+    }
+}
+
+/// Preserve the rounding steps used to carry the FP32 residuals. Naga has no
+/// WGSL `precise` qualifier; SPIR-V NoContraction provides that arithmetic ABI.
+pub fn precise_pairs(words: &[u32]) -> Vec<u32> {
+    use std::collections::BTreeSet;
+    let mut instructions = vec![];
+    let mut at = 5;
+    while at < words.len() {
+        let size = (words[at] >> 16) as usize;
+        assert!(size > 0 && at + size <= words.len());
+        instructions.push(&words[at..at + size]);
+        at += size;
+    }
+    let functions = instructions
+        .iter()
+        .filter_map(|op| {
+            if op[0] & 0xffff != 5 {
+                return None;
+            }
+            let bytes: Vec<_> = op[2..]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take_while(|&b| b != 0)
+                .collect();
+            String::from_utf8(bytes)
+                .ok()
+                .filter(|name| name.starts_with("wide_"))
+                .map(|_| op[1])
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !functions.is_empty(),
+        "precise function debug names are required"
+    );
+    let mut targets = BTreeSet::new();
+    let mut precise = false;
+    for op in &instructions {
+        match op[0] & 0xffff {
+            54 => precise = functions.contains(&op[2]),
+            56 => precise = false,
+            127 | 129 | 131 | 133 | 136 if precise => {
+                targets.insert(op[2]);
+            }
+            12 if precise && op.len() >= 5 && op[4] == 50 => {
+                targets.insert(op[2]);
+            }
+            _ => (),
+        }
+    }
+    assert!(!targets.is_empty());
+    for op in &instructions {
+        if op[0] & 0xffff == 71 && op.len() == 3 && op[2] == 42 {
+            targets.remove(&op[1]);
+        }
+    }
+    let mut out = words[..5].to_vec();
+    let mut inserted = false;
+    for op in instructions {
+        if !inserted && op[0] & 0xffff == 19 {
+            for id in &targets {
+                out.extend_from_slice(&[(3 << 16) | 71, *id, 42]);
+            }
+            inserted = true;
+        }
+        out.extend_from_slice(op);
+    }
+    assert!(inserted);
+    out
+}
+
+#[cfg(test)]
+mod precise_tests {
+    use super::*;
+    #[test]
+    fn built_pair_arithmetic_including_negation_keeps_rounding_steps() {
+        use std::collections::BTreeSet;
+        for bytes in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
+        ] {
+            let words: Vec<_> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            let mut operations = vec![];
+            let mut at = 5;
+            while at < words.len() {
+                let n = (words[at] >> 16) as usize;
+                operations.push(&words[at..at + n]);
+                at += n;
+            }
+            let functions = operations
+                .iter()
+                .filter_map(|op| {
+                    if op[0] & 65535 != 5 {
+                        return None;
+                    }
+                    let name = op[2..]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect::<Vec<_>>();
+                    String::from_utf8(name)
+                        .ok()
+                        .filter(|n| n.starts_with("wide_"))
+                        .map(|_| op[1])
+                })
+                .collect::<BTreeSet<_>>();
+            let marked = operations
+                .iter()
+                .filter(|op| op[0] & 65535 == 71 && op.len() == 3 && op[2] == 42)
+                .map(|op| op[1])
+                .collect::<BTreeSet<_>>();
+            let mut inside = false;
+            let mut negations = 0;
+            for op in &operations {
+                match op[0] & 65535 {
+                    54 => inside = functions.contains(&op[2]),
+                    56 => inside = false,
+                    127 | 129 | 131 | 133 | 136 if inside => {
+                        assert!(
+                            marked.contains(&op[2]),
+                            "residual arithmetic can be reassociated: opcode{} id{}",
+                            op[0] & 65535,
+                            op[2]
+                        );
+                        negations += usize::from(op[0] & 65535 == 127);
+                    }
+                    _ => (),
+                }
+            }
+            assert!(negations > 0, "negative residual control is absent");
+            assert_eq!(
+                precise_pairs(&words),
+                words,
+                "precision normalization must be idempotent"
+            );
+        }
     }
 }
