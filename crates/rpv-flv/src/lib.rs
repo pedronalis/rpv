@@ -549,7 +549,19 @@ impl FlvDemuxer {
                 }
                 continue;
             }
-            let keyframe = kind != StreamKind::Video || state.flags & 0x70 == FRAME_KEY;
+            if matches!(codec, Codec::Mp2 | Codec::Mp3 | Codec::Ac3 | Codec::Eac3) {
+                let found = rpv_probe::probe(&codec, data).info;
+                if found.sample_rate != 0 {
+                    self.streams[stream].sample_rate = found.sample_rate;
+                }
+                if found.channels != 0 {
+                    self.streams[stream].channels = found.channels;
+                }
+            }
+            let mut keyframe = kind != StreamKind::Video || state.flags & 0x70 == FRAME_KEY;
+            if codec == Codec::H264 && !complete_avc_nals(data, &self.streams[stream].extradata) {
+                keyframe = false;
+            }
             if !self.push(Packet {
                 stream: stream as u32,
                 pts: (pts != i64::MIN).then_some(pts),
@@ -806,8 +818,28 @@ fn video_codec(state: &TagState, reader: &mut Body<'_>) -> Option<Codec> {
     })
 }
 
-/// Layout recovered from the codec configuration record. A zero field means "not declared
-/// there", which is what the caller keeps as unknown.
+// An incomplete length-prefixed AVC payload cannot initialize the reference pictures.
+fn complete_avc_nals(mut data: &[u8], extra: &[u8]) -> bool {
+    let Some(&length_field) = extra.get(4).filter(|_| extra.first() == Some(&1)) else {
+        return true;
+    };
+    let width = usize::from(length_field & 3) + 1;
+    while !data.is_empty() {
+        let Some(prefix) = data.get(..width) else {
+            return false;
+        };
+        let length = prefix
+            .iter()
+            .fold(0usize, |n, byte| (n << 8) | usize::from(*byte));
+        let Some(rest) = data.get(width..).and_then(|tail| tail.get(length..)) else {
+            return false;
+        };
+        data = rest;
+    }
+    true
+}
+
+/// Layout recovered from the codec configuration record; zero fields remain unknown.
 fn audio_layout(codec: &Codec, data: &[u8]) -> Option<(u32, u16)> {
     match codec {
         Codec::Aac => {

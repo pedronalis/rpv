@@ -673,3 +673,25 @@ Workspace Clippy/all-targets/-Dwarnings, Windows check/all-targets and fmt
 are required before committing. Protected timing candidates remain frozen:
 none of these CPU results is attributed to their old binaries. No GPU, window,
 physical-audio proof, speed claim, installation or push is part of this import.
+
+
+## Phase 6 container closure (2026-11-09)
+
+The player selects AVI/TS/PS/Ogg/ASF/FLV by signature in `playback_source`, delegates Unsupported/unknown formats to the bridge, and preserves Invalid/Io errors. AVI playback uses the unpacked mode; the demuxer's original packets are compared separately, and `packed_divx_frames_split_like_the_ffmpeg_filter` checks the unpacking contract.
+
+Final evidence: `target/phase6-20261109/audit.json`, `packets-final-v2/results.json`, `fuzz-accepted.json`. The inventory pins every input SHA-256, source and checker are frozen under `frozen/`. **103 nonempty files / 294059 identical packets / zero differences**, plus one explicit no-A/V negative (`id3.ts`). Includes 12 Ogg chains compared link by link and five full-episode container copies. The checker validates codec private data, geometry, sample rate/channels, kind/codec/language/timebase, indices, PTS/DTS/key flags, payloads and EOF. Empty metadata, extra CLI inputs and empty media fail.
+
+TS/PS video initialization remains in the compared Annex-B packets; FFmpeg additionally extracts private headers. This exception is limited to empty native private data, identical H264/HEVC/MPEG1/2 codecs and Annex-B reference headers, in TS/PS extensions. TS AAC LATM similarly carries StreamMuxConfig in-band while the bridge exposes `aac_latm` plus ASC. Both have negative regression tests; nonempty private-data mismatches remain errors. These cases are printed in each file's log. Packet durations derived by codec parsers are not container declarations and are not compared; chained Ogg duration retains its per-link check.
+
+All commands used `/tmp/rpv-cpu`, a user systemd service invoking `quiet-run`, Nice19, CPUAffinity0-3, CPUQuota300%, MemoryMax4G, MemorySwapMax0, RUST_TEST_THREADS4, `/usr/bin` first, `CARGO_TARGET_DIR=target/fase3-build`, and `-j4`. No window/GPU/audio device is opened:
+
+```sh
+/tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv -p rpv-ogg
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --bin rpv-pktcmp
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
+/tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv --test oracle -- --ignored --nocapture
+RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-flv --test mutation mutation_campaign -- --ignored --exact --nocapture --test-threads=1
+RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ogg --lib tests::mutation_campaign -- --ignored --exact --nocapture --test-threads=1
+```
+
+For each other container mutation campaign substitute the crate in the FLV command. Corpus discovery/counts are pinned by the evidence scripts; a missing/zero-case corpus does not satisfy the proof. Normal fixtures stay below 1 MiB per crate, with provenance under each `tests/data/README.md`. Six final 600s campaigns had zero panics: AVI8536683, TS977034, PS924865, Ogg1083978, ASF1128327, FLV3686163 mutations. Earlier runs with subsequent source edits are preserved as superseded, not counted as final.

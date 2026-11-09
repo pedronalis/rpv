@@ -1,3 +1,15 @@
+## Estado atual — 09/11 05h53: fase 6 fechada, vídeo CPU a seguir
+
+- main, commits locais, sem push. Fase 6: 103 arquivos, 294.059 pacotes iguais, zero diferentes; seis campanhas finais de 600 s/zero pânicos. Plano `docs/plans/2026-11-09-fase6-e-video-cpu-player.md`, etapas 6.1/6.2 feitas. Evidência `target/phase6-20261109/audit.json`, `fuzz-accepted.json`, fontes/checker congelados em `frozen/`.
+- Corrigidos ASF truncado (cauda de 1.218 bytes), keyframes Ogg/Theora/VP8 e AVC FLV truncado, taxa/canais MP3/AC-3 FLV; AAC raw protegido contra falso ADTS. pktcmp confere metadata/CodecPrivate/flags e recusa vazios/índices ausentes/argumentos extras. Exceções explícitas/testadas de inicialização em banda TS/PS/LATM, com pacotes byte-idênticos. AVI desempacotado tem prova separada.
+- 81 testes de contêineres, 8 do checker, 54 playback e oráculos externos verdes; Clippy -D warnings, fmt e Windows check verdes. Revisão independente sem bloqueadores. Nenhuma GPU/janela usada. Preservar scripts/__pycache__/ alheio.
+- Guardas 3.8 → A.3 → capturas7 → timing7 continuam ativas, ainda sem tela; os quatro manifestos e seus 1.954 pins conferidos, hashes intactos. Candidatos congelados não alterados, zero latch Xid.
+- Cota semanal: 84% usado na leitura de 08:45 UTC; parar em 95%, reservando 5% para 3.8/A.3/7.8.
+
+## Próximo
+
+Executar 4.C1/4.C2 do plano de 09/11: placa → CPU própria aprovada → ponte (VP8, MPEG-1/2/4, Theora, ProRes, DNxHD, VC-1 progressivo, VP9), com framemd5 do caminho do player igual ao crate, replay/drain/seek/recuperação limitados. Sem H264/HEVC/AV1 CPU não aprovados para ligação. Reabrir a fila gráfica se a guarda liberar; não tocar em timing.rs/helpers pinados.
+
 ## Estado atual — 09/11 05h08: imagem integrada, provas em fila
 
 - Branch **main**, código da curta WSI em e77d3e1 e supervisor de timing7.8 em **4f2e5b0**, ambos commitados localmente. Sem push. `scripts/__pycache__/` é alheio e fica intocado.

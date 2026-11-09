@@ -1,4 +1,4 @@
-use rpv_core::{Codec, Demuxer, Rational, StreamInfo, StreamKind};
+use rpv_core::{Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -107,34 +107,47 @@ fn ffprobe_streams(path: &Path) -> Result<HashMap<u32, FfStream>, Box<dyn std::e
     Ok(streams)
 }
 
-fn is_probed_container(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("ts" | "m2ts" | "mts" | "ps" | "vob" | "mpg" | "mpeg" | "evo" | "m2p" | "sub")
-    )
-}
-
-/// Compares the picture size and audio parameters of every TS/PS stream with `/usr/bin/ffprobe`.
+/// Compares the picture size and audio parameters of every A/V stream with `/usr/bin/ffprobe`.
 ///
 /// Streams are paired by position with the bridge, whose `index` is the raw FFmpeg stream index.
 /// Data/subtitle streams carry no size, so only video and audio rows are checked.
 fn compare_probe_metadata(
     path: &Path,
-    own: &dyn Demuxer,
-    bridge: &rpv_bridge::BridgeDemuxer,
+    own: &[StreamInfo],
+    bridge: &[StreamInfo],
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    if !is_probed_container(path) {
-        return Ok(0);
-    }
     let expected = ffprobe_streams(path)?;
+    compare_probe_rows(path, own, bridge, &expected)
+}
+
+fn compare_probe_rows(
+    path: &Path,
+    own: &[StreamInfo],
+    bridge: &[StreamInfo],
+    expected: &HashMap<u32, FfStream>,
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut checked = 0usize;
-    for (own_stream, bridge_stream) in own.streams().iter().zip(bridge.streams()) {
-        let Some(reference) = expected.get(&bridge_stream.index) else {
-            continue;
+    for (own_stream, bridge_stream) in own.iter().zip(bridge) {
+        let reference = expected.get(&bridge_stream.index).ok_or_else(|| {
+            format!(
+                "{}: ffprobe omitted stream {}",
+                path.display(),
+                bridge_stream.index
+            )
+        })?;
+        let expected_kind = match own_stream.kind {
+            StreamKind::Video => "video",
+            StreamKind::Audio => "audio",
+            StreamKind::Subtitle => "subtitle",
         };
+        if reference.kind != expected_kind {
+            return Err(format!(
+                "{}: stream {} kind differs from ffprobe",
+                path.display(),
+                own_stream.index
+            )
+            .into());
+        }
         let label = format!(
             "{}: stream {} ({:?})",
             path.display(),
@@ -169,6 +182,9 @@ fn compare_probe_metadata(
             }
             _ => {}
         }
+    }
+    if checked == 0 {
+        return Err("no comparable A/V metadata; empty input is not conformance".into());
     }
     Ok(checked)
 }
@@ -368,29 +384,19 @@ fn compare_ogg_chain(
         match (own.read_packet()?, expected.get(count).cloned()) {
             (None, None) => break,
             (Some(a), Some(b)) => {
-                if (
-                    a.stream,
-                    a.pts,
-                    a.dts,
-                    a.data.len(),
-                    rpv_bridge::md5(&a.data),
-                ) != (
-                    b.stream,
-                    b.pts,
-                    b.dts,
-                    b.data.len(),
-                    rpv_bridge::md5(&b.data),
-                ) {
+                if !same_packet(&a, &b) {
                     return Err(format!(
-                        "{path:?}: link packet {count}: native=({},{:?},{:?},{},{}) chain oracle=({},{:?},{:?},{},{})",
+                        "{path:?}: link packet {count}: native=({},{:?},{:?},key={},{},{}) chain oracle=({},{:?},{:?},key={},{},{})",
                         a.stream,
                         a.pts,
                         a.dts,
+                        a.keyframe,
                         a.data.len(),
                         rpv_bridge::md5(&a.data),
                         b.stream,
                         b.pts,
                         b.dts,
+                        b.keyframe,
                         b.data.len(),
                         rpv_bridge::md5(&b.data)
                     )
@@ -422,6 +428,64 @@ fn compare_ogg_chain(
     Ok((count, public.len(), ranges.len(), total))
 }
 
+fn same_extradata(path: &Path, a: &StreamInfo, b: &StreamInfo) -> bool {
+    if a.extradata == b.extradata {
+        return true;
+    }
+    // TS/PS carry codec initialization in the compared packets; FFmpeg also copies it out.
+    let transport = matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("ts" | "m2ts" | "mts")
+    );
+    let program = matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("ps" | "vob" | "mpg" | "mpeg" | "evo" | "m2p" | "sub")
+    );
+    let annex_b = a.codec == b.codec
+        && matches!(
+            a.codec,
+            Codec::H264 | Codec::Hevc | Codec::Mpeg1 | Codec::Mpeg2
+        )
+        && (b.extradata.starts_with(&[0, 0, 1]) || b.extradata.starts_with(&[0, 0, 0, 1]));
+    let latm = transport
+        && a.codec == Codec::Aac
+        && matches!(&b.codec, Codec::Other(name) if name == "aac_latm")
+        && !b.extradata.is_empty();
+    let inline = (transport || program) && a.extradata.is_empty() && (annex_b || latm);
+    if inline {
+        eprintln!(
+            "rpv-pktcmp: stream {} initialization is in-band ({:?})",
+            a.index, a.codec
+        );
+    }
+    inline
+}
+
+fn verified_result(
+    count: usize,
+    streams: usize,
+    metadata: usize,
+    links: usize,
+    seconds: f64,
+) -> Result<(usize, usize, usize, f64), Box<dyn std::error::Error>> {
+    if count == 0 || streams == 0 {
+        return Err(
+            "no comparable media packets or streams; empty input is not conformance".into(),
+        );
+    }
+    Ok((count, metadata, links, seconds))
+}
+
+fn same_packet(a: &Packet, b: &Packet) -> bool {
+    (a.stream, a.pts, a.dts, a.keyframe, &a.data) == (b.stream, b.pts, b.dts, b.keyframe, &b.data)
+}
+
 fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error::Error>> {
     // Open the native Ogg demuxer once: for a chain it is used directly, for a plain file it
     // becomes the `own` side of the packet loop below.
@@ -434,7 +498,7 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
         && ogg.link_count() > 1
     {
         let (packets, streams, links, seconds) = compare_ogg_chain(path, ogg)?;
-        return Ok((packets, streams, links, seconds));
+        return verified_result(packets, streams, streams, links, seconds);
     }
     let mut bridge = rpv_bridge::BridgeDemuxer::open(path)?;
     let mut own: Box<dyn Demuxer> = if let Some(ogg) = native_ogg {
@@ -477,10 +541,13 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
             || !same_codec(&own_stream.codec, &bridge_stream.codec)
             || own_stream.language != bridge_stream.language
             || own_stream.time_base != bridge_stream.time_base
+            || !same_extradata(path, own_stream, bridge_stream)
         {
             return Err(format!(
-                "stream {}: native=({:?},{:?},{:?},{:?}) bridge[index {}]=({:?},{:?},{:?},{:?})",
+                "stream {} (extradata native={} bridge={}): native=({:?},{:?},{:?},{:?}) bridge[index {}]=({:?},{:?},{:?},{:?})",
                 own_stream.index,
+                rpv_bridge::md5(&own_stream.extradata),
+                rpv_bridge::md5(&bridge_stream.extradata),
                 own_stream.kind,
                 own_stream.codec,
                 own_stream.language,
@@ -495,7 +562,7 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
         }
         bridge_to_own.insert(bridge_stream.index, own_stream.index);
     }
-    let metadata = compare_probe_metadata(path, own.as_ref(), &bridge)?;
+    let metadata = compare_probe_metadata(path, own.streams(), bridge.streams())?;
     let mut count = 0;
     loop {
         let bridge_packet = loop {
@@ -511,31 +578,21 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
             }
         };
         match (own.read_packet()?, bridge_packet) {
-            (None, None) => return Ok((count, metadata, 0, 0.0)),
+            (None, None) => return verified_result(count, own.streams().len(), metadata, 0, 0.0),
             (Some(a), Some(b)) => {
-                if (
-                    a.stream,
-                    a.pts,
-                    a.dts,
-                    a.data.len(),
-                    rpv_bridge::md5(&a.data),
-                ) != (
-                    b.stream,
-                    b.pts,
-                    b.dts,
-                    b.data.len(),
-                    rpv_bridge::md5(&b.data),
-                ) {
+                if !same_packet(&a, &b) {
                     return Err(format!(
-                        "packet {count}: native=({},{:?},{:?},{},{}) bridge=({},{:?},{:?},{},{})",
+                        "packet {count}: native=({},{:?},{:?},key={},{},{}) bridge=({},{:?},{:?},key={},{},{})",
                         a.stream,
                         a.pts,
                         a.dts,
+                        a.keyframe,
                         a.data.len(),
                         rpv_bridge::md5(&a.data),
                         b.stream,
                         b.pts,
                         b.dts,
+                        b.keyframe,
                         b.data.len(),
                         rpv_bridge::md5(&b.data)
                     )
@@ -548,12 +605,17 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
     }
 }
 
+fn input_path(mut args: impl Iterator<Item = OsString>) -> Option<std::path::PathBuf> {
+    let path = args.next()?;
+    args.next().is_none().then(|| path.into())
+}
+
 fn main() -> ExitCode {
-    let Some(path) = std::env::args().nth(1) else {
+    let Some(path) = input_path(std::env::args_os().skip(1)) else {
         eprintln!("uso: rpv-pktcmp <arquivo>");
         return ExitCode::from(2);
     };
-    match compare(Path::new(&path)) {
+    match compare(&path) {
         Ok((count, metadata, links, seconds)) => {
             if links > 0 {
                 println!(
@@ -572,5 +634,152 @@ fn main() -> ExitCode {
             eprintln!("rpv-pktcmp: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn video_info() -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Codec::H264,
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: vec![],
+            width: 320,
+            height: 240,
+            sample_rate: 0,
+            channels: 0,
+        }
+    }
+    #[test]
+    fn every_container_checks_dimensions_and_audio_layout() {
+        let video = video_info();
+        let mut audio = video.clone();
+        audio.index = 1;
+        audio.kind = StreamKind::Audio;
+        audio.codec = Codec::Mp3;
+        audio.width = 0;
+        audio.height = 0;
+        audio.sample_rate = 48000;
+        audio.channels = 2;
+        let infos = [video, audio];
+        let expected = HashMap::from([
+            (
+                0,
+                FfStream {
+                    kind: "video".into(),
+                    width: 320,
+                    height: 240,
+                    sample_rate: 0,
+                    channels: 0,
+                },
+            ),
+            (
+                1,
+                FfStream {
+                    kind: "audio".into(),
+                    width: 0,
+                    height: 0,
+                    sample_rate: 48000,
+                    channels: 2,
+                },
+            ),
+        ]);
+        for extension in ["avi", "ts", "vob", "asf", "flv", "ogg"] {
+            let path = std::path::PathBuf::from(format!("fixture.{extension}"));
+            assert_eq!(
+                compare_probe_rows(&path, &infos, &infos, &expected).unwrap(),
+                2
+            );
+            for field in 0..4 {
+                let mut wrong = infos.clone();
+                match field {
+                    0 => wrong[0].width += 1,
+                    1 => wrong[0].height += 1,
+                    2 => wrong[1].sample_rate += 1,
+                    _ => wrong[1].channels += 1,
+                }
+                assert!(compare_probe_rows(&path, &wrong, &infos, &expected).is_err());
+            }
+        }
+    }
+    #[test]
+    fn only_annex_b_video_in_transport_or_program_streams_may_initialize_in_band() {
+        let mut own = video_info();
+        let mut bridge = own.clone();
+        bridge.extradata = vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
+        assert!(same_extradata(Path::new("input.ts"), &own, &bridge));
+        assert!(!same_extradata(Path::new("input.mp4"), &own, &bridge));
+        own.extradata = vec![1];
+        assert!(!same_extradata(Path::new("input.ts"), &own, &bridge));
+        own.extradata.clear();
+        own.codec = Codec::Aac;
+        bridge.codec = Codec::Aac;
+        assert!(!same_extradata(Path::new("input.ts"), &own, &bridge));
+    }
+    #[test]
+    fn latm_configuration_is_carried_in_transport_packets() {
+        let mut own = video_info();
+        own.codec = Codec::Aac;
+        let mut bridge = own.clone();
+        bridge.codec = Codec::Other("aac_latm".into());
+        bridge.extradata = vec![0x11, 0x90];
+        assert!(same_extradata(Path::new("input.ts"), &own, &bridge));
+        assert!(!same_extradata(Path::new("input.mkv"), &own, &bridge));
+        own.extradata = vec![0x12, 0x10];
+        assert!(!same_extradata(Path::new("input.ts"), &own, &bridge));
+    }
+    #[test]
+    fn codec_private_changes_cannot_pass_conformance() {
+        let mut own = video_info();
+        own.codec = Codec::Aac;
+        own.extradata = vec![0x11, 0x90];
+        let mut bridge = own.clone();
+        assert!(same_extradata(Path::new("input.flv"), &own, &bridge));
+        bridge.extradata = vec![0x12, 0x10];
+        assert!(!same_extradata(Path::new("input.flv"), &own, &bridge));
+    }
+    #[test]
+    fn missing_probe_rows_cannot_pass_conformance() {
+        let infos = [video_info()];
+        assert!(
+            compare_probe_rows(Path::new("input.ts"), &infos, &infos, &HashMap::new()).is_err()
+        );
+    }
+    #[test]
+    fn extra_cli_inputs_are_rejected_instead_of_silently_skipped() {
+        assert!(input_path(["good.flv", "missing.asf"].into_iter().map(OsString::from)).is_none());
+        assert_eq!(
+            input_path(["good.flv"].into_iter().map(OsString::from)),
+            Some("good.flv".into())
+        );
+    }
+    #[test]
+    fn no_packets_or_no_media_streams_cannot_pass_conformance() {
+        for (packets, streams) in [(0, 0), (0, 1), (1, 0)] {
+            assert!(verified_result(packets, streams, 0, 0, 0.0).is_err());
+        }
+        assert_eq!(verified_result(1, 1, 0, 0, 0.0).unwrap(), (1, 0, 0, 0.0));
+    }
+    #[test]
+    fn identical_payload_with_different_keyframe_flag_is_different() {
+        let a = Packet {
+            stream: 0,
+            pts: Some(1),
+            dts: Some(0),
+            duration: None,
+            keyframe: true,
+            data: vec![1, 2, 3],
+        };
+        let mut b = a.clone();
+        assert!(same_packet(&a, &b));
+        b.keyframe = false;
+        assert!(!same_packet(&a, &b));
     }
 }

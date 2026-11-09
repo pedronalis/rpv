@@ -249,3 +249,61 @@ fn truncated_tag_delivers_present_bytes_then_ends() {
     assert_eq!(partial.data, vec![11, 12, 13, 14]);
     assert!(demux.read_packet().unwrap().is_none());
 }
+
+#[test]
+fn incomplete_avc_nal_cannot_be_a_random_access_point() {
+    let mut demux = open(include_bytes!("../tests/data/truncated.flv").to_vec());
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push(packet);
+    }
+    let last = packets.last().unwrap();
+    assert_eq!(packets.len(), 135);
+    assert_eq!(
+        (last.pts, last.dts, last.data.len()),
+        (Some(2080), Some(2000), 2614)
+    );
+    assert!(!last.keyframe);
+}
+
+#[test]
+fn elementary_audio_headers_override_the_flv_rate_hint() {
+    let demux = open(include_bytes!("../tests/data/audio48000.flv").to_vec());
+    let info = &demux.streams()[0];
+    assert_eq!((info.sample_rate, info.channels), (48000, 1));
+}
+
+#[test]
+fn enhanced_ac3_recovers_its_missing_sample_rate() {
+    let mut body = b"\x91ac-3".to_vec();
+    body.extend_from_slice(&[
+        0x0b, 0x77, 0xfe, 0x95, 0x14, 0x40, 0x43, 0xe1, 0x06, 0xf4, 0x63, 0x70, 0xc0, 0xc0, 0xc2,
+        0x18,
+    ]);
+    let demux = open(file(0x04, &[tag(TAG_AUDIO, 0, &body)]));
+    assert_eq!(
+        (demux.streams()[0].sample_rate, demux.streams()[0].channels),
+        (48000, 2)
+    );
+}
+
+#[test]
+fn raw_aac_cannot_override_asc_with_a_fake_adts_header() {
+    let data = file(
+        0x04,
+        &[
+            tag(TAG_AUDIO, 0, &[0xaf, 0, 0x11, 0x90]),
+            tag(
+                TAG_AUDIO,
+                20,
+                &[0xaf, 1, 0xff, 0xf1, 0x50, 0x40, 0x01, 0x1f, 0xfc],
+            ),
+        ],
+    );
+    let mut demux = open(data);
+    while demux.read_packet().unwrap().is_some() {}
+    assert_eq!(
+        (demux.streams()[0].sample_rate, demux.streams()[0].channels),
+        (48000, 2)
+    );
+}

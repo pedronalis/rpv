@@ -705,7 +705,12 @@ impl OggDemuxer {
                 if let Some(value) = dts.as_mut() {
                     *value = value.saturating_add(st.link_start);
                 }
-                let keyframe = st.keyframe || !matches!(st.kind, Kind::Theora | Kind::Vp8);
+                // Granule conversion may mark a different packet; the frame header is authoritative.
+                let keyframe = match st.kind {
+                    Kind::Theora => data.first().is_some_and(|b| b & 0x40 == 0),
+                    Kind::Vp8 => data.first().is_some_and(|b| b & 1 == 0),
+                    _ => true,
+                };
                 (
                     false,
                     duration,
@@ -1915,7 +1920,7 @@ fn vp8_packet(st: &mut Stream, data: &[u8], ctx: &Ctx<'_>) -> (bool, i64) {
     }
     let current = duration(data);
     if let Some(&first) = data.first() {
-        st.keyframe = first & 1 != 0;
+        st.keyframe = first & 1 == 0;
     }
     (false, current)
 }

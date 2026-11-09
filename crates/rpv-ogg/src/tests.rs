@@ -595,3 +595,33 @@ fn chained_cover_art_keeps_public_track_indices_unique() {
     }
     assert_eq!(demux.streams().len(), 3);
 }
+
+#[test]
+fn video_keyframes_follow_payload_even_when_granules_disagree() {
+    for (bytes, expected) in [
+        (
+            include_bytes!("../tests/data/bear.ogv").as_slice(),
+            vec![true, false, false],
+        ),
+        (
+            include_bytes!("../tests/data/videotest.ogv").as_slice(),
+            vec![true, false, false],
+        ),
+    ] {
+        let mut demux = OggDemuxer::from_bytes(bytes.to_vec()).unwrap();
+        let video = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .index;
+        let mut keys = Vec::new();
+        while keys.len() < 3 {
+            let packet = demux.read_packet().unwrap().expect("three video packets");
+            if packet.stream == video {
+                keys.push(packet.keyframe);
+            }
+        }
+        assert_eq!(keys, expected);
+    }
+}

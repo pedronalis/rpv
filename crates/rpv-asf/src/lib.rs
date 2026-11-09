@@ -1101,7 +1101,14 @@ impl AsfDemuxer {
             }
             let read = match self.reader.take(frag_size) {
                 Ok(bytes) => bytes.to_vec(),
-                Err(Error::Eof) => Vec::new(),
+                Err(Error::Eof) => {
+                    let available = self
+                        .reader
+                        .length()
+                        .saturating_sub(self.reader.position())
+                        .min(frag_size as u64) as usize;
+                    self.reader.take(available)?.to_vec()
+                }
                 Err(e) => return Err(e),
             };
             let offset = self.packet_frag_offset as usize;

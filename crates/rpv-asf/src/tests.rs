@@ -156,3 +156,24 @@ fn malformed_headers_are_errors_not_panics() {
     header.extend_from_slice(&[0; 8]);
     assert!(AsfDemuxer::from_bytes(header).is_err());
 }
+
+#[test]
+fn truncated_fragment_keeps_every_available_byte_like_the_bridge() {
+    let mut demux =
+        AsfDemuxer::from_bytes(include_bytes!("../tests/data/truncated.asf").to_vec()).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push(packet);
+    }
+    let last = packets.last().unwrap();
+    assert_eq!(packets.len(), 53);
+    assert_eq!(
+        (last.stream, last.pts, last.dts),
+        (0, Some(1126), Some(1126))
+    );
+    assert_eq!(last.data.len(), 1497);
+    assert_eq!(
+        rpv_bridge::md5(&last.data),
+        "dab5797dbd5102c228aa901eda82123b"
+    );
+}
