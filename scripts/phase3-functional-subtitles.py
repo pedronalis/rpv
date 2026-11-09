@@ -3,6 +3,8 @@
 import datetime,importlib.util,json,os,signal,subprocess,sys,time
 from pathlib import Path
 
+GPU_TEST = 'gpu::subtitle::tests::gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video'
+
 
 def run_functional(e,folder):
     R=e.ROOT;folder.mkdir(exist_ok=True)
@@ -32,6 +34,11 @@ def run_functional(e,folder):
     
     try:
         e.require_gpu_available();kernel()
+        candidate=json.loads((R/'target/phase3-8/startup-final-candidate/manifest.json').read_text());e.verify_candidate(candidate)
+        test=Path(candidate.get('test_binary', R/'target/phase3-8/startup-final-candidate/rpv-tests'))
+        assert str(test) in candidate['files'], 'functional test binary must be byte-pinned'
+        listing=e.run(test,'--list','--ignored').stdout
+        assert GPU_TEST+': test' in listing.splitlines(), 'required GPU test missing from binary target'
         try:
             e.run(*e.isolate_command(folder))
         except subprocess.CalledProcessError as error:
@@ -41,14 +48,11 @@ def run_functional(e,folder):
         owned=True
         runtime=Path((folder/'runtime.txt').read_text());sid=(runtime/'host.pid').read_text().strip()
         e.configure_compositors(sid,folder);e.highrate_mode(folder);e.require_gpu_available(owns_isolate=True)
-        candidate=json.loads((R/'target/phase3-8/startup-final-candidate/manifest.json').read_text());e.verify_candidate(candidate)
-        test=Path(candidate.get('test_binary', R/'target/phase3-8/startup-final-candidate/rpv-tests'))
-        assert str(test) in candidate['files'], 'functional test binary must be byte-pinned'
         marker=folder/'test-exit.txt'
         wrapper='import pathlib,subprocess,sys; r=subprocess.run(sys.argv[2:]); pathlib.Path(sys.argv[1]).write_text(str(r.returncode)); sys.exit(r.returncode)'
         e.run('hypr-isolado','run','mask-memory','--','sh','-c','renice -n 0 -p $$ >/dev/null || exit; exec "$@"','proof',
             *env(folder/'unit-state'),'python3','-c',wrapper,marker,'/home/pedro/.local/bin/quiet-run','--full',test,
-            '--ignored','--exact','gpu::subtitle::tests::gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video','--nocapture','--test-threads=1')
+            '--ignored','--exact',GPU_TEST,'--nocapture','--test-threads=1')
         deadline=time.monotonic()+60
         while not marker.exists():
             e.require_gpu_available(owns_isolate=True)

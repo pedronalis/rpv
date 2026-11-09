@@ -146,7 +146,7 @@ class FunctionalTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[1][1], '/frozen/screen-guard.py')
         self.assertEqual(launch.call_args.args[2]['RPV_PHASE3_EPISODE_GUARDED'], '1')
 
-    def exercise(self, start_code=None, interrupt_cleanup=False, test_binary=None, pin_test=True):
+    def exercise(self, start_code=None, interrupt_cleanup=False, test_binary=None, pin_test=True, listed=True):
         helper = sequence.load('functional', PATH.with_name('phase3-functional-subtitles.py'))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -161,6 +161,8 @@ class FunctionalTests(unittest.TestCase):
             class Unavailable(RuntimeError):
                 pass
             def run(*args):
+                if args[1:] == ('--list', '--ignored'):
+                    return SimpleNamespace(stdout='gpu::subtitle::tests::gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video: test\n' if listed else '')
                 if args[0] == 'make-isolate':
                     if start_code is not None:
                         raise subprocess.CalledProcessError(start_code, args)
@@ -185,6 +187,12 @@ class FunctionalTests(unittest.TestCase):
                 helper.run_functional(proof, folder)
             result = json.loads((folder / 'result.json').read_text())
             return result, cleanup
+
+    def test_empty_gpu_test_target_is_rejected_before_starting_an_isolate(self):
+        result, cleanup = self.exercise(test_binary='/wrong-library-target', listed=False)
+        self.assertEqual(result['state'], 'FAILED')
+        self.assertIn('required GPU test missing from binary target', result['error'])
+        self.assertFalse(cleanup[0][0], 'an invalid test artifact must not start an isolate')
 
     def test_functional_proof_rejects_an_unpinned_test_binary(self):
         result, cleanup = self.exercise(test_binary='/new-candidate-tests', pin_test=False)
