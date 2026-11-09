@@ -25,6 +25,9 @@ def load(name, path):
     return module
 
 
+activity = load('sequence_real_session_activity', ROOT/'scripts/real-session-activity.py')
+
+
 def verify():
     path = SEQUENCE / 'manifest.json'
     assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['RPV_PHASE3_SEQUENCE_SHA']
@@ -68,6 +71,8 @@ def short_verdict(state, candidate):
     if state.get('state') in ('WAITING', 'RUNNING'):
         return 'pending'
     result = state.get('outcome') or {}
+    if state.get('state') == 'STOPPED' and activity.interrupted(result):
+        return 'pending'
     # The short waiter publishes STOPPED before requalifying a guard retry.
     # Preserve measured failures even if the guard subsequently returns 75.
     if (state.get('state') == 'STOPPED' and result.get('state') not in ('FAILED', 'ERROR')
@@ -100,6 +105,8 @@ def without_validation(command):
 
 
 def functional_verdict(code, outcome):
+    if activity.interrupted(outcome):
+        return 'retry'
     if outcome.get('state') in ('FAILED', 'ERROR'):
         return 'failed'
     if code == 75 or outcome.get('state') == 'INTERRUPTED':

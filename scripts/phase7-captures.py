@@ -79,7 +79,7 @@ def prepare(production_manifest):
         rows.append(dict(id=spec['id'],path=str(path),spec=spec,capture_crop=[0,0,spec['width'],spec['height']],command=command,probe=probe,frame_sha256=sha(raw)))
     for rel in ['scripts/phase7-captures.py','scripts/test_phase7_captures.py','scripts/phase7-reference.py',
                 'scripts/native-audio-after-startup.py','scripts/check-native-audio-episode.py',
-                'scripts/check-phase3-episode.py','scripts/phase3-screen-guard.py',
+                'scripts/check-phase3-episode.py','scripts/phase3-screen-guard.py','scripts/real-session-activity.py',
                 'scripts/phase7-offscreen-guard.py','scripts/phase7-production-suite.py']:
         files[str(ROOT/rel)]=sha(ROOT/rel)
     for codec in ('h264','hevc','av1'):

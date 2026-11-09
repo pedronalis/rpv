@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('episode', ROOT / 'scripts/check-phase3-episode.py')
 episode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(episode)
+activity_spec=importlib.util.spec_from_file_location('wait_real_session_activity',ROOT/'scripts/real-session-activity.py')
+activity=importlib.util.module_from_spec(activity_spec);activity_spec.loader.exec_module(activity)
 
 class ReadyWindow:
     def __init__(self):
@@ -33,6 +35,8 @@ class ReadyWindow:
 
 
 def attempt_verdict(code, outcome):
+    if activity.interrupted(outcome):
+        return 'retry'
     # A guard interruption during cleanup cannot erase a recorded timing failure.
     if outcome.get('state') in ('FAILED', 'ERROR') or outcome.get('checker_exit', 0) != 0:
         return 'failed'

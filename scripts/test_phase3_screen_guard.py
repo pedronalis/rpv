@@ -18,9 +18,11 @@ class ProcessGuardTests(unittest.TestCase):
         self.locks=tempfile.TemporaryDirectory()
         self.lock_patch=patch.object(guard,'CPU_LOCK_ROOT',Path(self.locks.name))
         self.lock_patch.start()
+        self.watch_patch=patch.object(guard,'new_activity_watch')
+        self.watch_patch.start().return_value.finish.return_value=False
 
     def tearDown(self):
-        self.lock_patch.stop();self.locks.cleanup()
+        self.watch_patch.stop();self.lock_patch.stop();self.locks.cleanup()
 
     def check_signal_cancellation(self, during_spawn):
         with tempfile.TemporaryDirectory() as folder:
@@ -29,6 +31,9 @@ class ProcessGuardTests(unittest.TestCase):
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('guard',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 m.proof.require_gpu_available=lambda **kw:None
+from unittest.mock import Mock
+m.new_activity_watch=Mock()
+m.new_activity_watch.return_value.finish.return_value=False
 marker=Path(sys.argv[2])
 m.CPU_LOCK_ROOT=marker.parent/'cpu-locks'
 real=m.subprocess.Popen
@@ -75,6 +80,31 @@ sys.exit(m.run_guard(command))
         with patch.object(guard.proof,'require_gpu_available'):
             self.assertEqual(guard.run_guard([sys.executable,'-c','raise SystemExit(7)']),7)
 
+    def test_new_real_client_is_checked_even_when_child_already_exited(self):
+        from unittest.mock import Mock
+        watcher=Mock()
+        watcher.check.side_effect=RuntimeError('new graphical client')
+        child=Mock();child.poll.return_value=7;child.returncode=7
+        with patch.object(guard.proof,'require_gpu_available'), \
+             patch.object(guard,'new_activity_watch',return_value=watcher,create=True), \
+             patch.object(guard.subprocess,'Popen',return_value=child):
+            # The old guard ignored the factory and returned 7.
+            with self.assertRaisesRegex(RuntimeError,'new graphical client'):
+                guard.run_guard(['unused-proof'])
+
+    def test_cancellation_during_observer_startup_does_not_spawn(self):
+        import signal
+        from unittest.mock import Mock
+        watcher=Mock();watcher.finish.return_value=False
+        def create():
+            os.kill(os.getpid(),signal.SIGTERM)
+            return watcher
+        with patch.object(guard.proof,'require_gpu_available'), \
+             patch.object(guard,'new_activity_watch',side_effect=create), \
+             patch.object(guard.subprocess,'Popen') as spawn:
+            self.assertEqual(guard.run_guard(['unused-proof']),143)
+            spawn.assert_not_called()
+
     def stopped_child(self, failure):
         with tempfile.TemporaryDirectory() as folder:
             marker=Path(folder)/'pid'
@@ -120,7 +150,8 @@ class TimingCpuAdmissionTests(unittest.TestCase):
                     child=Mock();child.poll.return_value=0;child.returncode=0
                     return child
                 with patch.object(guard,'CPU_LOCK_ROOT',root,create=True), \
-                     patch.object(guard.proof,'require_gpu_available'),patch.object(guard.subprocess,'Popen',side_effect=spawn):
+                     patch.object(guard.proof,'require_gpu_available'),patch.object(guard,'new_activity_watch') as activity_watch,patch.object(guard.subprocess,'Popen',side_effect=spawn):
+                    activity_watch.return_value.finish.return_value=False
                     self.assertEqual(guard.run_guard(['unused-proof']),0)
                 output,_=heavy.communicate(timeout=10)
                 self.assertEqual(heavy.returncode,75,output)
