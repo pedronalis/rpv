@@ -552,3 +552,26 @@ não basta; unit curta inativa/MainPID0 e InvocationID estável são obrigatóri
 antes de qualquer escrita. DoisREDs (serviço vivo e reinício) agoraGREEN, com
 arquivo e diretório intactos na recusa. Revisão final somenteleitura sembloqueadores.
 Isso ainda não é implantação nem aceite doGuin.
+
+
+### Repetições de produção — checkpoint09/11,19h04
+
+Ordem nova: atétrêsGuin120s ASS+FLAC deprodução, parando naprimeira falha. Duas
+completas aprovadas atéagora, mesmoFA9 seminstrumentação/validaçãoligada/checker
+original:183029 com20.430apresentações e3,229ms;185137 com20.434 e3,166ms.
+Ambas zero perdas/cadências/ausentes. Quatroparciais foram interrompidas pela
+regra geral de cliente gráfico novo (Ghostty/Pagile/herdr-app); nenhumchecker
+concluído nessas parciais. A terceira seguearmada aguardandoisoladolivre.
+
+Depois dos3passes, `rpv-phase3-8-wait-v3-functional.service` fazguardaCPU253 e
+capturas estáticas em `resume-lineage/functional-bootstrap/`, sobaguarda original.
+SomenteCAPTURED_NOT_APPROVED; revisão dos pixels e promoção continuam manuais
+pelo agente, sóemarquivos. Helperprivado transmite hashes ao filho, confere
+trêsrecibos/pastasdistintos,rodadas1–3,candidatopinado e catálogoGuincompleto.
+Quatrotestes e mutaçõesRED confirmados; revisor somenteleitura sem bloqueadores.
+
+Retomada/promotor preparados, semimplantação:21testesCPU frescos verdes
+(15linhagem,4bootstrap,2promoção). Promotor exigeaprovação vinculada àcaptura/
+candidato/artefatosobrigatórios, validaledger/recheck antesdeescrever, verifica
+quiescência/InvocationID também dafilhaáudio e relêtodosospins nofim. REDs reais
+para cachevelho e aprovação deoutracaptura/candidato. V3/G4 continuam abertas.
