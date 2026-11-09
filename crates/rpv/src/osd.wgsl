@@ -1,3 +1,8 @@
+const LINEAR:bool=false;
+fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
+ if !LINEAR {return rgb;}
+ return select(pow((rgb+vec3(0.055))/1.055,vec3(2.4)),rgb/12.92,rgb<=vec3(0.04045))*203.0;
+}
 struct Screen { width: f32, height: f32, radius: f32, shadow: f32 }
 var<immediate> screen: Screen;
 @group(0) @binding(0) var<storage, read> words: array<u32>;
@@ -25,7 +30,7 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let q = input.quad; let color = words[q+6u];
     let ink = vec3(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u))/255.0;
     let opacity = f32(color >> 24u)/255.0;
-    if words[q+7u] != 0u { return vec4(ink*opacity,opacity); }
+    if words[q+7u] != 0u { return vec4(overlay_rgb(ink)*opacity,opacity); }
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
     var outline = 0.0;
@@ -35,5 +40,5 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     } }
     let shadow = coverage(q,at-vec2(i32(round(screen.shadow))))*0.75;
     let total = max(alpha,max(outline*0.9,shadow));
-    return vec4(ink*alpha,total);
+    return vec4(overlay_rgb(ink)*alpha,total);
 }

@@ -557,6 +557,7 @@ impl Engine {
         }
         image.initialized.store(true, Ordering::Release);
         Ok(GpuFrame {
+            identity: input.identity(),
             pts: input.pts,
             width: input.width,
             height: input.height,

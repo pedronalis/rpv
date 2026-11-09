@@ -62,8 +62,16 @@ impl Gpu {
             );
             let mut shaders = Vec::new();
             for bytes in [
-                include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice(),
+                if self.quality_enabled {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv")).as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
+                },
+                if self.quality_enabled {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv")).as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
+                },
             ] {
                 let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
                 shaders.push(self.device.create_shader_module(
@@ -105,7 +113,11 @@ impl Gpu {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let dynamic = vk::PipelineDynamicStateCreateInfo::default()
                 .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [self.sc.format];
+            let formats = [if self.quality_enabled {
+                vk::Format::R32G32B32A32_SFLOAT
+            } else {
+                self.sc.format
+            }];
             let mut rendering =
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let pipeline = self
@@ -184,9 +196,13 @@ impl Gpu {
                     cb,
                     image,
                     (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
+                        if self.quality_enabled {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                        },
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_WRITE,
                     ),
                     (
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -245,11 +261,16 @@ impl Gpu {
                         &[osd.set],
                         &[],
                     );
-                    let video_height = self.video.as_ref().map_or(e.height as f32, |v| {
-                        v.height as f32
-                            * (e.width as f32 / v.width as f32)
-                                .min(e.height as f32 / v.height as f32)
-                    });
+                    let video_height =
+                        if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
+                            q.pipeline.settings().output[1] as f32
+                        } else {
+                            self.video.as_ref().map_or(e.height as f32, |v| {
+                                v.height as f32
+                                    * (e.width as f32 / v.width as f32)
+                                        .min(e.height as f32 / v.height as f32)
+                            })
+                        };
                     let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
                     let params = [e.width as f32, e.height as f32, radius, radius + 1.0];
                     self.device.cmd_push_constants(
@@ -272,9 +293,13 @@ impl Gpu {
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
                     (
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
+                        if self.quality_enabled {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                        },
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_READ,
                     ),
                 );
             } else {
@@ -283,14 +308,22 @@ impl Gpu {
                     cb,
                     image,
                     (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
+                        if self.quality_enabled {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                        },
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_WRITE,
                     ),
                     (
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
+                        if self.quality_enabled {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                        },
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_READ,
                     ),
                 );
             }

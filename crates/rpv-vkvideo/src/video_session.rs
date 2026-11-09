@@ -352,6 +352,7 @@ impl VideoSession {
         crop: [u32; 2],
     ) -> GpuFrame {
         GpuFrame {
+            identity: rpv_core::next_picture_id(),
             pts,
             width,
             height,

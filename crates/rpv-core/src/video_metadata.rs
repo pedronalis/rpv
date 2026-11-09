@@ -132,3 +132,30 @@ mod tests {
         assert_eq!(f.color.transfer, 1);
     }
 }
+
+#[cfg(test)]
+mod identity_tests {
+    use crate::*;
+    fn frame() -> VideoFrame {
+        VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Yuv420p,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![],
+        })
+    }
+    #[test]
+    fn equal_timestamps_from_different_decode_outputs_are_not_one_cached_picture() {
+        let a = frame();
+        let b = frame();
+        assert_ne!(a.identity(), b.identity());
+        assert_eq!(a.identity(), a.identity());
+    }
+}

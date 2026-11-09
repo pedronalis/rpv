@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod controls;
+pub mod image_quality;
 pub mod osd;
 pub mod overlay;
 pub mod planar;

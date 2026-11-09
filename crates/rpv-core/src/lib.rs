@@ -202,7 +202,16 @@ pub struct VideoFrameParts {
     pub planes: Vec<Plane>,
 }
 
+/// Process-unique decoded-picture token. Repeated presentation must keep the
+/// token; PTS, pool image handles and file-local indices are insufficient keys.
+pub fn next_picture_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("picture identity exhausted")
+}
 pub struct VideoFrame {
+    identity: u64,
     metadata: Box<VideoMetadata>,
     pub pts: i64,
     pub width: u32,
@@ -212,8 +221,12 @@ pub struct VideoFrame {
     pub planes: Vec<Plane>,
 }
 impl VideoFrame {
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
     pub fn new(parts: VideoFrameParts) -> Self {
         Self {
+            identity: next_picture_id(),
             metadata: Box::new(VideoMetadata::legacy(parts.color, parts.format.bit_depth())),
             pts: parts.pts,
             width: parts.width,

@@ -234,8 +234,19 @@ impl Gpu {
             let shaders = super::resources::Shaders::new(
                 &self.device,
                 &[
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice(),
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice(),
+                    if self.quality_enabled {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv"))
+                            .as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice()
+                    },
+                    if self.quality_enabled {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv"))
+                            .as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv"))
+                            .as_slice()
+                    },
                 ],
             )?;
             let stages = [
@@ -272,7 +283,11 @@ impl Gpu {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let dynamic = vk::PipelineDynamicStateCreateInfo::default()
                 .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [self.sc.format];
+            let formats = [if self.quality_enabled {
+                vk::Format::R32G32B32A32_SFLOAT
+            } else {
+                self.sc.format
+            }];
             let mut rendering =
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let pipeline = self
@@ -736,7 +751,7 @@ mod tests {
                     return;
                 }
                 if self.gpu.is_none() {
-                    let mut gpu = Gpu::new(self.window.as_ref().unwrap(), false).unwrap();
+                    let mut gpu = Gpu::new(self.window.as_ref().unwrap(), false, false).unwrap();
                     let original = gpu.device.clone();
                     gpu.device = unsafe {
                         ash::Device::load_with(

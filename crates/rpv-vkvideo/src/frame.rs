@@ -17,6 +17,7 @@ pub struct Lease {
 }
 #[derive(Clone)]
 pub struct GpuFrame {
+    pub(crate) identity: u64,
     pub pts: i64,
     pub width: u32,
     pub height: u32,
@@ -31,6 +32,13 @@ pub struct GpuFrame {
     pub(crate) metadata: Box<rpv_core::VideoMetadata>,
 }
 impl GpuFrame {
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
+    pub fn extent(&self) -> [u32; 2] {
+        let e = self.lease.image.extent;
+        [e.width, e.height]
+    }
     pub fn metadata(&self) -> rpv_core::VideoMetadata {
         *self.metadata
     }

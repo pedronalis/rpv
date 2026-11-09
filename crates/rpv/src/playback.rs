@@ -15,6 +15,12 @@ pub enum Frame {
     Gpu(GpuFrame),
 }
 impl Frame {
+    pub fn identity(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.identity(),
+            Self::Gpu(f) => f.identity(),
+        }
+    }
     pub fn metadata(&self) -> VideoMetadata {
         match self {
             Self::Cpu(f) => f.metadata(),

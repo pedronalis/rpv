@@ -1,0 +1,245 @@
+//! Opt-in image graph parameters and source upload validation, independent of WSI.
+use crate::playback::Frame;
+use rpv_core::{PixelFormat, VideoFrame, VideoMetadata};
+use rpv_image::{Filter, Target, ToneMap};
+use rpv_image_vk::{
+    Error, Result,
+    graph::{Packing, Settings, Source},
+};
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    pub picture: u64,
+    pub metadata: VideoMetadata,
+    pub settings: Settings,
+    pub overlay: u64,
+}
+#[derive(Default)]
+pub struct Cache {
+    accepted: Option<Key>,
+}
+impl Cache {
+    pub fn picture(&self) -> Option<u64> {
+        self.accepted.as_ref().map(|k| k.picture)
+    }
+    pub fn needs_redraw(&self, key: &Key) -> bool {
+        self.accepted.as_ref() != Some(key)
+    }
+    /// Commit only after successful queue submission; an abandoned recording may retry.
+    pub fn submitted(&mut self, key: Key) {
+        self.accepted = Some(key);
+    }
+    pub fn invalidate(&mut self) {
+        self.accepted = None;
+    }
+}
+pub fn layout(format: PixelFormat) -> (Packing, [u8; 2], u8) {
+    use PixelFormat::*;
+    let packing = match format {
+        Nv12 => Packing::Nv12,
+        P010 => Packing::P010,
+        Gbrp10 | Gbrp12 => Packing::Gbr,
+        _ => Packing::Planar,
+    };
+    let sub = match format {
+        Yuv420p | Yuv420p10 | Yuv420p12 | Nv12 | P010 => [1, 1],
+        Yuv422p | Yuv422p10 | Yuv422p12 => [1, 0],
+        Yuv440p | Yuv440p10 | Yuv440p12 => [0, 1],
+        _ => [0, 0],
+    };
+    (packing, sub, format.bit_depth())
+}
+pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
+    let (packing, sub, depth) = layout(frame.format);
+    let [w, h] = [frame.width, frame.height];
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(Error::Invalid("quality upload extent"));
+    }
+    let cw = w.div_ceil(1 << sub[0]);
+    let ch = h.div_ceil(1 << sub[1]);
+    let component = if depth > 8 { 2 } else { 1 };
+    let packed = matches!(packing, Packing::Nv12 | Packing::P010);
+    if frame.planes.len() != if packed { 2 } else { 3 } {
+        return Err(Error::Invalid("quality upload plane count"));
+    }
+    let mut out = vec![];
+    for (i, p) in frame.planes.iter().enumerate() {
+        let row = if i == 0 {
+            w
+        } else {
+            cw * if packed { 2 } else { 1 }
+        } as usize
+            * component;
+        let rows = if i == 0 { h } else { ch } as usize;
+        let end = p
+            .stride
+            .checked_mul(rows - 1)
+            .and_then(|n| n.checked_add(row));
+        if p.stride < row || end.is_none_or(|n| n > p.data.len()) {
+            return Err(Error::Invalid("quality upload truncated plane"));
+        }
+        let bytes = row
+            .checked_mul(rows)
+            .ok_or(Error::Invalid("quality upload overflow"))?;
+        if out.len() + bytes > 128 * 1024 * 1024 {
+            return Err(Error::Invalid("quality upload budget"));
+        }
+        for y in 0..rows {
+            out.extend_from_slice(&p.data[y * p.stride..y * p.stride + row]);
+        }
+    }
+    Ok(out)
+}
+pub fn request(frame: &Frame, canvas: [u32; 2], overlay: u64) -> Result<Key> {
+    if canvas.contains(&0) || canvas.iter().any(|&n| n > 8192) {
+        return Err(Error::Invalid("quality canvas"));
+    }
+    let visible = [frame.width(), frame.height()];
+    if visible.contains(&0) {
+        return Err(Error::Invalid("quality visible extent"));
+    }
+    let source = match frame {
+        Frame::Cpu(f) => {
+            let (packing, subsampling, depth) = layout(f.format);
+            Source {
+                extent: visible,
+                crop: [0, 0],
+                visible,
+                subsampling,
+                packing,
+                depth,
+            }
+        }
+        Frame::Gpu(f) => {
+            let (packing, depth) = match f.format {
+                ash::vk::Format::G8_B8R8_2PLANE_420_UNORM => (Packing::Nv12, 8),
+                ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => (Packing::P010, 10),
+                _ => return Err(Error::Invalid("quality native format")),
+            };
+            Source {
+                extent: f.extent(),
+                crop: f.crop,
+                visible,
+                subsampling: [1, 1],
+                packing,
+                depth,
+            }
+        }
+    };
+    let metadata = frame.metadata();
+    let resolved = metadata.resolve(source.depth).metadata;
+    let color = resolved.color.value;
+    let source_peak_nits = if matches!(color.transfer, 16 | 18) {
+        resolved
+            .light
+            .and_then(|v| v.value.max_cll)
+            .filter(|&v| v > 0)
+            .map(f64::from)
+            .or_else(|| {
+                resolved
+                    .mastering
+                    .and_then(|v| v.value.max_luminance)
+                    .filter(|&v| v > 0)
+                    .map(|v| f64::from(v) / 10000.0)
+            })
+            .unwrap_or(1000.0)
+    } else {
+        203.0
+    };
+    let scale = (f64::from(canvas[0]) / f64::from(visible[0]))
+        .min(f64::from(canvas[1]) / f64::from(visible[1]));
+    let output = visible.map(|n| (f64::from(n) * scale).round() as u32);
+    let origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
+    Ok(Key {
+        picture: frame.identity(),
+        metadata,
+        overlay,
+        settings: Settings {
+            source,
+            output,
+            canvas,
+            origin,
+            color,
+            target: Target::sdr(203.0),
+            source_peak_nits,
+            filter: Filter::CatmullRom,
+            tone: ToneMap::Bt2390,
+            antiring: 1.0,
+            dither: true,
+            deband: Default::default(),
+            measure_peak: matches!(color.transfer, 16 | 18),
+        },
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpv_core::{ColorInfo, Plane, VideoFrameParts};
+    fn frame(format: PixelFormat) -> VideoFrame {
+        VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: 3,
+            height: 3,
+            format,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![],
+        })
+    }
+    #[test]
+    fn twelve_bit_odd_upload_keeps_sample_bits_and_excludes_padding() {
+        let mut f = frame(PixelFormat::Yuv420p12);
+        f.planes = vec![
+            Plane {
+                stride: 8,
+                data: vec![
+                    0x34, 0x02, 0xab, 0x01, 0xff, 0x0f, 0xee, 0xee, 1, 0, 2, 0, 3, 0, 0xee, 0xee,
+                    4, 0, 5, 0, 6, 0,
+                ],
+            },
+            Plane {
+                stride: 6,
+                data: vec![7, 0, 8, 0, 0xee, 0xee, 9, 0, 10, 0],
+            },
+            Plane {
+                stride: 4,
+                data: vec![11, 0, 12, 0, 13, 0, 14, 0],
+            },
+        ];
+        let bytes = canonical(&f).unwrap();
+        assert_eq!(bytes.len(), 34);
+        assert_eq!(&bytes[..6], &[0x34, 0x02, 0xab, 0x01, 0xff, 0x0f]);
+        assert_eq!(
+            &bytes[18..],
+            &[7, 0, 8, 0, 9, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0]
+        );
+        f.planes[1].data.pop();
+        assert!(canonical(&f).is_err());
+    }
+    #[test]
+    fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let key = request(&f, [2560, 1440], 1).unwrap();
+        let mut cache = Cache::default();
+        assert!(cache.needs_redraw(&key));
+        assert!(cache.needs_redraw(&key));
+        cache.submitted(key.clone());
+        assert!(!cache.needs_redraw(&key));
+        let another = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        assert!(cache.needs_redraw(&request(&another, [2560, 1440], 1).unwrap()));
+        for changed in [
+            request(&f, [1920, 1080], 1).unwrap(),
+            request(&f, [2560, 1440], 2).unwrap(),
+        ] {
+            assert!(cache.needs_redraw(&changed));
+        }
+        let mut changed = key.clone();
+        changed.metadata.decoded.color.value.transfer = 16;
+        assert!(cache.needs_redraw(&changed));
+        cache.invalidate();
+        assert!(cache.needs_redraw(&key));
+    }
+}

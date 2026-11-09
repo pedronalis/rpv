@@ -371,6 +371,9 @@ impl Gpu {
         }
     }
     pub fn draw_video(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+        if self.quality_enabled {
+            return self.draw_quality(frame, overlay);
+        }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
@@ -874,11 +877,25 @@ impl Gpu {
         self.present(index)
     }
     pub fn dump_video(&self, path: &std::path::Path) -> Res<()> {
-        let v = self.video.as_ref().ok_or("no video frame")?;
+        let (size, source_buffer, source_image) =
+            if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
+                let (image, format, extent) = q.pipeline.encoded();
+                if format != vk::Format::R8G8B8A8_UNORM {
+                    return Err("quality dump requires RGBA8 output".into());
+                }
+                (
+                    u64::from(extent[0]) * u64::from(extent[1]) * 4,
+                    None,
+                    Some((image, extent)),
+                )
+            } else {
+                let v = self.video.as_ref().ok_or("no video frame")?;
+                (v.output.size, Some(v.output.handle), None)
+            };
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
             // Readback exists only for --dump-frame; normal rendering never crosses host RGB memory.
-            let readback = self.buffer(v.output.size, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let readback = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
             let cb = self.cmds[0];
             let mut submitted = false;
             let result = (|| -> Res<()> {
@@ -889,12 +906,32 @@ impl Gpu {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
-                self.device.cmd_copy_buffer(
-                    cb,
-                    v.output.handle,
-                    readback.handle,
-                    &[vk::BufferCopy::default().size(v.output.size)],
-                );
+                if let Some((image, extent)) = source_image {
+                    self.device.cmd_copy_image_to_buffer(
+                        cb,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        readback.handle,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D {
+                                width: extent[0],
+                                height: extent[1],
+                                depth: 1,
+                            })],
+                    );
+                } else {
+                    self.device.cmd_copy_buffer(
+                        cb,
+                        source_buffer.unwrap(),
+                        readback.handle,
+                        &[vk::BufferCopy::default().size(size)],
+                    );
+                }
                 self.device.cmd_pipeline_barrier2(
                     cb,
                     &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(

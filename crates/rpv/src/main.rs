@@ -13,6 +13,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 struct Opts {
     hwdec: bool,
+    image_quality: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
@@ -25,6 +26,7 @@ struct Opts {
 fn parse_args() -> Result<Opts, String> {
     let mut opts = Opts {
         hwdec: true,
+        image_quality: false,
         log_timing: None,
         duration: None,
         monitor: None,
@@ -37,6 +39,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--image-quality" => opts.image_quality = true,
             "--hwdec=auto" => opts.hwdec = true,
             "--hwdec=no" => opts.hwdec = false,
             "--hwdec" => {
@@ -522,7 +525,11 @@ impl ApplicationHandler for App {
             Err(e) => return self.fail(el, e),
         };
         window.set_cursor_visible(false);
-        match gpu::Gpu::new(&window, self.opts.log_timing.is_some()) {
+        match gpu::Gpu::new(
+            &window,
+            self.opts.log_timing.is_some(),
+            self.opts.image_quality,
+        ) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);

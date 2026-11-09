@@ -4,6 +4,8 @@ mod osd;
 mod output;
 #[path = "gpu_profile.rs"]
 mod profile;
+#[path = "gpu_quality.rs"]
+mod quality;
 #[path = "gpu_resources.rs"]
 mod resources;
 #[path = "gpu_subtitle.rs"]
@@ -55,6 +57,9 @@ struct Swapchain {
 }
 
 pub struct Gpu {
+    quality: Option<quality::Quality>,
+    quality_enabled: bool,
+    quality_overlay_epoch: u64,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -98,7 +103,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(window: &Window, log_image_caps: bool) -> Res<Gpu> {
+    pub fn new(window: &Window, log_image_caps: bool, quality_enabled: bool) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
         let extended_color_spaces = unsafe { entry.enumerate_instance_extension_properties(None)? }
@@ -298,9 +303,35 @@ impl Gpu {
             }
         }
 
+        let quality_requested = quality_enabled;
+        let quality_enabled = quality_enabled
+            && decode_context.is_some()
+            && unsafe {
+                instance
+                    .get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
+            }
+            .optimal_tiling_features
+            .contains(
+                vk::FormatFeatureFlags::STORAGE_IMAGE
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+            );
+        if quality_requested {
+            eprintln!(
+                "rpv: image-quality={}",
+                if quality_enabled {
+                    "linear-float"
+                } else {
+                    "compatibility (capabilities unavailable)"
+                }
+            );
+        }
         let size = window.inner_size();
         let profile = profile::Profile::new(&instance, &device, pdev, family)?;
         let mut gpu = Gpu {
+            quality: None,
+            quality_enabled,
+            quality_overlay_epoch: 0,
             profile,
             video: None,
             decode_context,
@@ -933,6 +964,7 @@ impl Drop for Gpu {
             if idle.is_err() {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
+                std::mem::forget(self.quality.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -942,6 +974,7 @@ impl Drop for Gpu {
                 profile.destroy(&self.device);
             }
             self.destroy_video();
+            self.quality.take();
             self.destroy_swapchain_parts();
             self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
