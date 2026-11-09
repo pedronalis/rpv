@@ -126,9 +126,20 @@ fn decode(info: &rpv_core::StreamInfo, packets: &[rpv_core::Packet], mutation: &
     }
     let _ = dec.send(mutation);
     while dec.receive().unwrap_or(None).is_some() {}
+    // Exercise resynchronization after a corrupt packet, then seek/flush.
+    for packet in packets.iter().take(3) {
+        let _ = dec.send(packet);
+        while dec.receive().unwrap_or(None).is_some() {}
+    }
     let _ = dec.finish();
     while dec.receive().unwrap_or(None).is_some() {}
     dec.flush();
+    for packet in packets.iter().take(3) {
+        let _ = dec.send(packet);
+        while dec.receive().unwrap_or(None).is_some() {}
+    }
+    let _ = dec.finish();
+    while dec.receive().unwrap_or(None).is_some() {}
 }
 
 fn mutation_fuzz(seconds: u64, external: bool) {

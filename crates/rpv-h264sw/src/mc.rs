@@ -143,16 +143,143 @@ fn pred_luma(pic: &RefPic, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
 /// samples (clause 8.4.2.2, equations 8-223 to 8-226). `out` is row major
 /// with `w` samples per row.
 pub fn luma_block(pic: &RefPic, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [u16]) {
-    for dy in 0..h as i32 {
-        for dx in 0..w as i32 {
-            let px = pred_luma(
-                pic,
-                x + (mv[0] >> 2) + dx,
-                y + (mv[1] >> 2) + dy,
-                mv[0] & 3,
-                mv[1] & 3,
-            );
-            out[dy as usize * w + dx as usize] = px as u16;
+    let (x0, y0) = (x + (mv[0] >> 2), y + (mv[1] >> 2));
+    let (fx, fy) = (mv[0] & 3, mv[1] & 3);
+    if w > 16 || h > 16 {
+        for dy in 0..h {
+            for dx in 0..w {
+                out[dy * w + dx] = pred_luma(pic, x0 + dx as i32, y0 + dy as i32, fx, fy) as u16;
+            }
+        }
+        return;
+    }
+    if fx == 0 && fy == 0 {
+        copy_integer(pic, x0, y0, w, h, out);
+        return;
+    }
+    // Prepare replicated edge samples once per partition, not per filter tap.
+    // At most 16x16 output samples plus the -2..+3 six-tap halo.
+    const STRIDE: usize = 21;
+    let mut tile = [0i32; STRIDE * STRIDE];
+    let (left, top) = (if fx == 0 { 0 } else { 2 }, if fy == 0 { 0 } else { 2 });
+    let (tw, th) = (
+        w + if fx == 0 { 0 } else { 5 },
+        h + if fy == 0 { 0 } else { 5 },
+    );
+    for ty in 0..th {
+        let sy = (y0 + ty as i32 - top).clamp(0, pic.height as i32 - 1) as usize;
+        for tx in 0..tw {
+            let sx = (x0 + tx as i32 - left).clamp(0, pic.width as i32 - 1) as usize;
+            tile[ty * STRIDE + tx] = i32::from(pic.luma[sy * pic.stride + sx]);
+        }
+    }
+    let max = pic.sample_max();
+    let horizontal = |tx: usize, ty: usize| {
+        let at = ty * STRIDE + tx;
+        tap6(
+            tile[at],
+            tile[at + 1],
+            tile[at + 2],
+            tile[at + 3],
+            tile[at + 4],
+            tile[at + 5],
+        )
+    };
+    let vertical = |tx: usize, ty: usize| {
+        let at = ty * STRIDE + tx;
+        tap6(
+            tile[at],
+            tile[at + STRIDE],
+            tile[at + 2 * STRIDE],
+            tile[at + 3 * STRIDE],
+            tile[at + 4 * STRIDE],
+            tile[at + 5 * STRIDE],
+        )
+    };
+    if fy == 0 {
+        for dy in 0..h {
+            for dx in 0..w {
+                let half = clip1(max, (horizontal(dx, dy) + 16) >> 5);
+                out[dy * w + dx] = if fx == 2 {
+                    half
+                } else {
+                    (half + tile[dy * STRIDE + dx + 2 + usize::from(fx == 3)] + 1) >> 1
+                } as u16;
+            }
+        }
+    } else if fx == 0 {
+        for dy in 0..h {
+            for dx in 0..w {
+                let half = clip1(max, (vertical(dx, dy) + 16) >> 5);
+                out[dy * w + dx] = if fy == 2 {
+                    half
+                } else {
+                    (half + tile[(dy + 2 + usize::from(fy == 3)) * STRIDE + dx] + 1) >> 1
+                } as u16;
+            }
+        }
+    } else if fx & 1 != 0 && fy & 1 != 0 {
+        // Odd/odd quarter positions average two half samples, never j.
+        for dy in 0..h {
+            for dx in 0..w {
+                let b = clip1(
+                    max,
+                    (horizontal(dx, dy + 2 + usize::from(fy == 3)) + 16) >> 5,
+                );
+                let h = clip1(max, (vertical(dx + 2 + usize::from(fx == 3), dy) + 16) >> 5);
+                out[dy * w + dx] = ((b + h + 1) >> 1) as u16;
+            }
+        }
+    } else {
+        // j uses unrounded horizontal intermediates followed by a vertical
+        // filter. Reuse them across six overlapping output rows.
+        let mut half_rows = [0i32; STRIDE * 16];
+        for ty in 0..h + 5 {
+            for dx in 0..w {
+                half_rows[ty * 16 + dx] = horizontal(dx, ty);
+            }
+        }
+        for dy in 0..h {
+            for dx in 0..w {
+                let at = dy * 16 + dx;
+                let raw = tap6(
+                    half_rows[at],
+                    half_rows[at + 16],
+                    half_rows[at + 32],
+                    half_rows[at + 48],
+                    half_rows[at + 64],
+                    half_rows[at + 80],
+                );
+                let j = clip1(max, (raw + 512) >> 10);
+                let value = if fx == 2 && fy == 2 {
+                    j
+                } else if fx == 2 {
+                    let b = clip1(
+                        max,
+                        (half_rows[(dy + 2 + usize::from(fy == 3)) * 16 + dx] + 16) >> 5,
+                    );
+                    (b + j + 1) >> 1
+                } else {
+                    let h = clip1(max, (vertical(dx + 2 + usize::from(fx == 3), dy) + 16) >> 5);
+                    (h + j + 1) >> 1
+                };
+                out[dy * w + dx] = value as u16;
+            }
+        }
+    }
+}
+
+fn copy_integer(pic: &RefPic, x: i32, y: i32, w: usize, h: usize, out: &mut [u16]) {
+    for dy in 0..h {
+        let sy = (y + dy as i32).clamp(0, pic.height as i32 - 1) as usize;
+        if x >= 0 && x as usize + w <= pic.width {
+            let at = sy * pic.stride + x as usize;
+            out[dy * w..(dy + 1) * w].copy_from_slice(&pic.luma[at..at + w]);
+        } else {
+            for dx in 0..w {
+                let sx = (x + dx as i32).clamp(0, pic.width as i32 - 1) as usize;
+                out[dy * w + dx] = pic.luma[sy * pic.stride + sx];
+            }
         }
     }
 }
@@ -206,6 +333,110 @@ mod tests {
     use super::*;
 
     /// A 12x4 ramp luma plane with stride 16.
+    #[test]
+    fn cached_filter_matches_scalar_for_all_phases_depths_and_edges() {
+        let (w, h) = (29usize, 27usize);
+        for depth in [8, 10] {
+            let max = (1u32 << depth) - 1;
+            let data: Vec<_> = (0..w * h)
+                .map(|i| {
+                    (((i as u32).wrapping_mul(747796405u32)).wrapping_add(2891336453) & max) as u16
+                })
+                .collect();
+            let pic = RefPic {
+                luma: &data,
+                cb: &data,
+                cr: &data,
+                stride: w,
+                width: w,
+                height: h,
+                depth,
+            };
+            for (bw, bh) in [(4, 4), (8, 4), (4, 8), (8, 8), (16, 8), (8, 16), (16, 16)] {
+                for (x, y) in [
+                    (-8, -9),
+                    (-1, 5),
+                    (5, -1),
+                    (0, 0),
+                    (7, 8),
+                    (25, 25),
+                    (35, 35),
+                ] {
+                    for fx in 0..4 {
+                        for fy in 0..4 {
+                            let mut got = [0u16; 256];
+                            luma_block(&pic, x, y, [fx - 8, fy + 4], bw, bh, &mut got);
+                            for dy in 0..bh {
+                                for dx in 0..bw {
+                                    assert_eq!(
+                                        got[dy * bw + dx],
+                                        pred_luma(
+                                            &pic,
+                                            x - 2 + dx as i32,
+                                            y + 1 + dy as i32,
+                                            fx,
+                                            fy
+                                        ) as u16,
+                                        "depth={depth} phase={fx}/{fy} origin={x}/{y} block={bw}/{bh} pixel={dx}/{dy}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU-only scalar versus cached motion-filter benchmark"]
+    fn benchmark_cached_luma_filter() {
+        use std::{hint::black_box, time::Instant};
+        let w = 1920;
+        let h = 1080;
+        let data: Vec<_> = (0..w * h)
+            .map(|i| ((i as u32).wrapping_mul(747796405).wrapping_add(2891336453) & 1023) as u16)
+            .collect();
+        let pic = RefPic {
+            luma: &data,
+            cb: &data,
+            cr: &data,
+            stride: w,
+            width: w,
+            height: h,
+            depth: 10,
+        };
+        let mut totals = [0u64; 2];
+        for fast in [false, true] {
+            let start = Instant::now();
+            let mut output = [0u16; 256];
+            for i in 0..40_000 {
+                let x = (i * 37 % (w + 16)) as i32 - 8;
+                let y = (i * 53 % (h + 16)) as i32 - 8;
+                let fx = (i % 4) as i32;
+                let fy = ((i / 4) % 4) as i32;
+                if fast {
+                    luma_block(black_box(&pic), x, y, [fx, fy], 16, 16, &mut output)
+                } else {
+                    for dy in 0..16 {
+                        for dx in 0..16 {
+                            output[dy * 16 + dx] =
+                                pred_luma(black_box(&pic), x + dx as i32, y + dy as i32, fx, fy)
+                                    as u16;
+                        }
+                    }
+                }
+                totals[usize::from(fast)] +=
+                    black_box(output.iter().map(|v| u64::from(*v)).sum::<u64>());
+            }
+            println!(
+                "MC benchmark cached={fast} blocks=40000 elapsed_s={:.6}",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        assert_eq!(totals[0], totals[1]);
+    }
+
     fn ramp_buf() -> Vec<u16> {
         let (w, h, stride) = (12usize, 4usize, 16usize);
         let mut buf = vec![0u16; stride * h];

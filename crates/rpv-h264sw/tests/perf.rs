@@ -4,7 +4,7 @@
 use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Demuxer, StreamKind, VideoDecoder, VideoFrame};
 use rpv_h264sw::Decoder;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use std::time::Instant;
 struct Oracle {
     child: Child,
     output: BufReader<ChildStdout>,
+    hashes: Option<BufWriter<std::fs::File>>,
 }
 impl Oracle {
     fn new(path: &Path) -> Self {
@@ -28,7 +29,20 @@ impl Oracle {
                 .spawn()
                 .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Self { child, output }
+        let hashes = std::env::var_os("RPV_PERF_HASHES").map(|path| {
+            let mut writer = BufWriter::new(std::fs::File::create(path).unwrap());
+            writeln!(
+                writer,
+                "frame,pts,width,height,pixel_format,bytes,native_md5,ffmpeg_md5"
+            )
+            .unwrap();
+            writer
+        });
+        Self {
+            child,
+            output,
+            hashes,
+        }
     }
     fn next(&mut self) -> Option<(usize, String)> {
         let mut line = String::new();
@@ -53,12 +67,20 @@ impl Oracle {
             .collect();
         let (size, hash) = self.next().expect("native decoder produced an extra frame");
         assert_eq!(bytes.len(), size, "native pixel format/size, frame {count}");
-        assert_eq!(
-            rpv_bridge::md5(&bytes),
-            hash,
-            "frame {count}, PTS {}",
-            frame.pts
-        );
+        let actual = rpv_bridge::md5(&bytes);
+        if let Some(writer) = &mut self.hashes {
+            writeln!(
+                writer,
+                "{count},{},{},{},{:?},{},{actual},{hash}",
+                frame.pts,
+                frame.width,
+                frame.height,
+                frame.format,
+                bytes.len()
+            )
+            .unwrap();
+        }
+        assert_eq!(actual, hash, "frame {count}, PTS {}", frame.pts);
     }
 }
 impl Drop for Oracle {
