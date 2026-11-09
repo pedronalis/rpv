@@ -13,6 +13,7 @@ pub struct Readback {
     pub encoded: Vec<[u16; 4]>,
     pub stage_ns: [f64; 7],
     pub production_bytes: u64,
+    pub buffer_memory_types: Vec<u32>,
     pub oracle_bytes: u64,
     pub histogram: Option<Vec<u32>>,
     pub peak: Option<[f32; 2]>,
@@ -372,6 +373,7 @@ fn run_impl(
                 encoded,
                 stage_ns,
                 production_bytes: pipeline.allocated_bytes(),
+                buffer_memory_types: pipeline.buffer_memory_types(),
                 oracle_bytes,
                 histogram: if pipeline.settings().measure_peak {
                     Some(pipeline.histogram()?.to_vec())

@@ -89,6 +89,9 @@ fn target_cases() -> Vec<(Settings, bool)> {
     cases
 }
 fn fixture(s: &Settings, flat: bool) -> ([Vec<f64>; 3], Vec<u8>) {
+    fixture_pattern(s, flat, false)
+}
+fn fixture_pattern(s: &Settings, flat: bool, stress: bool) -> ([Vec<f64>; 3], Vec<u8>) {
     let src = s.source;
     let [w, h] = src.extent;
     let cw = w.div_ceil(1 << src.subsampling[0]);
@@ -97,6 +100,14 @@ fn fixture(s: &Settings, flat: bool) -> ([Vec<f64>; 3], Vec<u8>) {
     let codes = std::array::from_fn(|c| {
         (0..dims[c][0] * dims[c][1])
             .map(|i| {
+                if stress {
+                    let maximum = if src.depth == 8 { 255 } else { 65535 };
+                    return f64::from(match (i + c as u32 * 3) % 5 {
+                        0 => 0,
+                        1 => maximum,
+                        _ => (i * 131 + c as u32 * 3331) % maximum,
+                    });
+                }
                 let code = if flat {
                     128
                 } else if s.deband.enabled {
@@ -190,6 +201,7 @@ fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
 }
 fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
     let t = Transform::new(s.color, s.target).unwrap();
+    let antiring = f64::from(s.antiring);
     if flat {
         return finish_reference(
             s,
@@ -225,7 +237,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
             let mut horizontal = vec![];
             for row in codes[c + 1].chunks(cw as usize) {
                 for x in 0..w {
-                    horizontal.push(wx.sample(x as usize, row, 1.0).unwrap());
+                    horizontal.push(wx.sample(x as usize, row, antiring).unwrap());
                 }
             }
             for y in 0..h {
@@ -233,7 +245,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                     let column = (0..ch)
                         .map(|r| horizontal[(r * w + x) as usize])
                         .collect::<Vec<_>>();
-                    chroma[c].push(wy.sample(y as usize, &column, 1.0).unwrap());
+                    chroma[c].push(wy.sample(y as usize, &column, antiring).unwrap());
                 }
             }
         }
@@ -271,7 +283,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                 wx.sample(
                     x as usize,
                     &row.iter().map(|v| v[c]).collect::<Vec<_>>(),
-                    1.0,
+                    antiring,
                 )
                 .unwrap()
             }));
@@ -286,7 +298,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                     &(0..vh)
                         .map(|r| horizontal[(r * dw + x) as usize][c])
                         .collect::<Vec<_>>(),
-                    1.0,
+                    antiring,
                 )
                 .unwrap()
             }));
@@ -433,6 +445,192 @@ fn history_check(
     }
     Ok(serde_json::json!({"mode":"history","equal":equal,"different":different,"frames":reports}))
 }
+fn checked_warm_bytes(
+    bytes: &[u8],
+    expected: &str,
+    size: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if bytes.len() != size || expected.len() != 64 {
+        return Err("warm raw payload size/hash".into());
+    }
+    let mut child = Command::new("/usr/bin/sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped SHA input");
+    let written = input.write_all(bytes);
+    drop(input);
+    let output = child.wait_with_output()?;
+    written?;
+    if !output.status.success() {
+        return Err("warm SHA tool failed".into());
+    }
+    let digest = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .next()
+        .ok_or("missing warm hash")?;
+    if digest != expected {
+        return Err("warm raw bytes changed".into());
+    }
+    Ok(digest.to_owned())
+}
+fn timing_stats(samples: &[[f64; 7]]) -> serde_json::Value {
+    assert!(!samples.is_empty());
+    fn summary(mut values: Vec<f64>) -> serde_json::Value {
+        assert!(values.iter().all(|x| x.is_finite() && *x >= 0.0));
+        values.sort_by(f64::total_cmp);
+        let at = |p: f64| values[((values.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+        serde_json::json!({"minimum":values[0],"median":at(0.5),"p95":at(0.95),"maximum":at(1.0),"mean":values.iter().sum::<f64>()/values.len() as f64})
+    }
+    serde_json::json!({"total_ns":summary(samples.iter().map(|r|r[..6].iter().sum()).collect()),"stages_ns":(0..7).map(|c|summary(samples.iter().map(|r|r[c]).collect())).collect::<Vec<_>>()})
+}
+/// Windowless, real-pixel source-frame timings; this does not measure WSI/audio.
+fn warm_check(path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let cases = config["cases"].as_array().ok_or("missing warm cases")?;
+    if cases.len() != 2 {
+        return Err("expected both real source frames".into());
+    }
+    let mut prepared = vec![];
+    // Bind all input bytes before creating a Vulkan instance/device.
+    for row in cases {
+        let dims = row["source_extent"]
+            .as_array()
+            .ok_or("missing source extent")?;
+        if dims.len() != 2 {
+            return Err("source extent length".into());
+        }
+        let extent = [
+            u32::try_from(dims[0].as_u64().ok_or("width")?)?,
+            u32::try_from(dims[1].as_u64().ok_or("height")?)?,
+        ];
+        if extent.iter().any(|n| *n == 0 || *n > 8192 || n % 2 != 0) {
+            return Err("warm coded extent".into());
+        }
+        let (packing, depth, kind) = match row["packing"].as_str() {
+            Some("nv12") => (Packing::Nv12, 8, 0),
+            Some("p010le") => (Packing::P010, 10, 2),
+            _ => return Err("unsupported warm packing".into()),
+        };
+        let scale = (2560.0 / f64::from(extent[0])).min(1440.0 / f64::from(extent[1]));
+        let output = extent.map(|n| (f64::from(n) * scale).round() as u32);
+        let mut s = settings(extent, output, packing, depth, kind);
+        s.canvas = [2560, 1440];
+        s.origin = [(2560 - output[0]) / 2, (1440 - output[1]) / 2];
+        s.dither = true;
+        s.measure_peak = kind >= 2;
+        let expected =
+            u64::from(extent[0]) * u64::from(extent[1]) * 3 / 2 * if depth > 8 { 2 } else { 1 };
+        Plan::new(s.clone(), expected)?; // Reject huge geometry before reading any payload.
+        let raw = row["path"].as_str().ok_or("missing warm raw path")?;
+        if std::fs::metadata(raw)?.len() != expected {
+            return Err("warm raw payload size".into());
+        }
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(usize::try_from(expected)?);
+        std::fs::File::open(raw)?
+            .take(expected + 1)
+            .read_to_end(&mut bytes)?;
+        let raw_sha256 = checked_warm_bytes(
+            &bytes,
+            row["raw_sha256"].as_str().ok_or("missing raw hash")?,
+            usize::try_from(expected)?,
+        )?;
+        prepared.push((row, s, expected, bytes, raw_sha256));
+    }
+    let ctx = Context::new(Permit::from_env()?)?;
+    let mut reports = vec![];
+    let mut equal = 0u64;
+    let mut different = 0u64;
+    for (case, (row, s, expected, bytes, raw_sha256)) in prepared.into_iter().enumerate() {
+        let extent = s.source.extent;
+        let output = s.output;
+        let positions = (0..17)
+            .flat_map(|y| (0..19).map(move |x| [x * 2559 / 18, y * 1439 / 16]))
+            .collect::<Vec<_>>();
+        let mut samples = vec![];
+        let mut batches = vec![];
+        let mut baseline = None;
+        let mut production_bytes = 0;
+        let mut oracle_bytes = 0;
+        for round in 0..8 {
+            let frames = (0..64)
+                .map(|i| production_proof::HistoryFrame {
+                    bytes: &bytes,
+                    source_id: ID + ((case * 8 + round) * 64 + i) as u64,
+                    delta_seconds: 1.0 / 24.0,
+                    reset: i == 0,
+                    overlay: None,
+                })
+                .collect::<Vec<_>>();
+            let begin = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let actual = production_proof::run_history(
+                ctx.clone(),
+                Plan::new(s.clone(), expected)?,
+                &frames,
+                &positions,
+            )?;
+            let end = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let mut memory_types = actual
+                .iter()
+                .map(|a| a.buffer_memory_types.clone())
+                .collect::<Vec<_>>();
+            memory_types.sort();
+            memory_types.dedup();
+            batches.push(serde_json::json!({"round":round,"start_unix_ns":begin,"end_unix_ns":end,"buffer_memory_types":memory_types}));
+            for a in actual {
+                if a.stage_ns.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                    return Err("invalid warm GPU timestamp".into());
+                }
+                let (linear, encoded) =
+                    baseline.get_or_insert_with(|| (a.linear.clone(), a.encoded.clone()));
+                for ((got, reference), (codes, original)) in a
+                    .linear
+                    .iter()
+                    .zip(linear.iter())
+                    .zip(a.encoded.iter().zip(encoded.iter()))
+                {
+                    for c in 0..4 {
+                        let valid = if c == 3 {
+                            got[c] == 1.0
+                        } else {
+                            got[c].is_finite() && got[c].to_bits() == reference[c].to_bits()
+                        };
+                        if valid {
+                            equal += 1;
+                        } else {
+                            different += 1;
+                        }
+                        let valid = if c == 3 {
+                            codes[c] == 255
+                        } else {
+                            codes[c].abs_diff(original[c]) <= 1
+                        };
+                        if valid {
+                            equal += 1;
+                        } else {
+                            different += 1;
+                        }
+                    }
+                }
+                production_bytes = production_bytes.max(a.production_bytes);
+                oracle_bytes = oracle_bytes.max(a.oracle_bytes);
+                samples.push(a.stage_ns);
+            }
+        }
+        reports.push(serde_json::json!({"name":row["name"],"source":row["source"],"raw_sha256":raw_sha256,"input_path":"CPU packed NV12/P010 storage buffer","source_extent":extent,"output":output,"canvas":s.canvas,"dither":s.dither,"measure_peak":s.measure_peak,"production_bytes":production_bytes,"oracle_bytes":oracle_bytes,"frames":samples.len(),"discarded_warmup_frames":256,"steady":timing_stats(&samples[256..]),"all_stage_ns":samples,"batches":batches}));
+    }
+    ctx.check()?;
+    Ok(
+        serde_json::json!({"mode":"warm","equal":equal,"different":different,"cases":reports,"validation":true,"gate":"Repeat stability only; absolute CPU/GPU precision is the separate16-mode suite. GPU graph excludes input staging, QA readback and WSI; no presentation/timing acceptance."}),
+    )
+}
 fn publish(report: &serde_json::Value) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let text = serde_json::to_string_pretty(report)?;
     if let Some(path) = std::env::args().nth(2) {
@@ -457,6 +655,9 @@ fn checked_history(
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "tiny".into());
 
+    if let Some(path) = mode.strip_prefix("warm:") {
+        return publish(&warm_check(path)?);
+    }
     if mode == "history" {
         let ctx = Context::new(Permit::from_env()?)?;
         return publish(&checked_history(
@@ -587,6 +788,36 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 cases.push((s, false));
             }
         }
+        "fixed" => {
+            for depth in [8, 10, 12] {
+                for location in [
+                    ChromaLocation::Left,
+                    ChromaLocation::Center,
+                    ChromaLocation::TopLeft,
+                    ChromaLocation::Top,
+                    ChromaLocation::BottomLeft,
+                    ChromaLocation::Bottom,
+                ] {
+                    for filter in [Filter::Bilinear, Filter::CatmullRom] {
+                        for antiring in [0.0, 1.0] {
+                            let mut s = settings([66, 50], [65, 49], Packing::Planar, depth, 2);
+                            s.source.crop = [1, 1];
+                            s.source.visible = [63, 47];
+                            s.filter = filter;
+                            s.antiring = antiring;
+                            s.color.chroma_location = Some(location);
+                            cases.push((s, false));
+                        }
+                    }
+                }
+                for (filter, antiring) in [(Filter::Lanczos3, 1.0), (Filter::CatmullRom, 0.5)] {
+                    let mut s = settings([66, 50], [65, 49], Packing::Planar, depth, 2);
+                    s.filter = filter;
+                    s.antiring = antiring;
+                    cases.push((s, false));
+                }
+            }
+        }
         "targets" => cases.extend(target_cases()),
         "4k" => {
             for (src, dst) in [
@@ -610,7 +841,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut max_lsb = 0f64;
     let mut reports = vec![];
     for (index, (s, flat)) in cases.into_iter().enumerate() {
-        let (codes, bytes) = fixture(&s, flat);
+        let (codes, bytes) = fixture_pattern(&s, flat, mode == "fixed");
         let expected = reference(&s, &codes, flat);
         let [w, h] = s.canvas;
         let positions = if flat {
@@ -763,7 +994,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        reports.push(serde_json::json!({"case":index,"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
+        reports.push(serde_json::json!({"case":index,"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"buffer_memory_types":actual.buffer_memory_types,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
     }
     let report = serde_json::to_string_pretty(
         &serde_json::json!({"mode":mode,"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
@@ -810,6 +1041,52 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn warm_raw_hash_rejects_a_same_size_byte_mutation_before_vulkan() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(checked_warm_bytes(b"abc", hash, 3).unwrap(), hash);
+        assert!(
+            checked_warm_bytes(b"abd", hash, 3).is_err(),
+            "raw hash was only copied from configuration"
+        );
+        assert!(checked_warm_bytes(b"abc", hash, 2).is_err());
+    }
+    #[test]
+    fn gpu_timing_summary_excludes_qa_readback_and_uses_nearest_rank() {
+        let mut values = vec![[1e6; 7], [2e6; 7], [3e6; 7]];
+        for row in &mut values {
+            row[6] = 1e9;
+        }
+        let summary = timing_stats(&values);
+        assert_eq!(summary["total_ns"]["median"], 12e6);
+        assert_eq!(summary["total_ns"]["p95"], 18e6);
+        assert_eq!(summary["total_ns"]["maximum"], 18e6);
+    }
+    #[test]
+    fn reference_uses_the_requested_antiring_in_chroma_and_rgb_scaling() {
+        let mut chroma = settings([66, 50], [63, 47], Packing::Planar, 8, 2);
+        chroma.source.crop = [1, 1];
+        chroma.source.visible = [63, 47];
+        let rgb = settings([33, 25], [65, 49], Packing::Gbr, 8, 0);
+        for mut s in [chroma, rgb] {
+            let (codes, _) = fixture_pattern(&s, false, true);
+            s.antiring = 0.0;
+            let unclamped = reference(&s, &codes, false).linear;
+            s.antiring = 1.0;
+            let clamped = reference(&s, &codes, false).linear;
+            assert!(
+                unclamped
+                    .iter()
+                    .flatten()
+                    .zip(clamped.iter().flatten())
+                    .filter(|(a, b)| (**a - **b).abs() > 1e-6)
+                    .count()
+                    > 100,
+                "CPU oracle ignored the requested antiring"
+            );
+        }
+    }
     #[test]
     fn destination_coverage_includes_black_peak_transfer_and_both_tone_curves() {
         let cases = target_cases();

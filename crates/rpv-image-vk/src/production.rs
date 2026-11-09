@@ -5,6 +5,65 @@ use crate::{
 };
 use ash::vk;
 use std::sync::Arc;
+fn host_buffer_types(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Vec<u32> {
+    let mut types = (0..memory.memory_type_count)
+        .filter(|&i| {
+            bits & (1 << i) != 0
+                && memory.memory_types[i as usize].property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        })
+        .collect::<Vec<_>>();
+    types.sort_by_key(|&i| {
+        !memory.memory_types[i as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    });
+    types
+}
+fn allocate_host_buffer<T>(
+    types: &[u32],
+    mut allocate: impl FnMut(u32) -> Result<T>,
+) -> Result<(T, u32)> {
+    let mut last = None;
+    for &ty in types {
+        match allocate(ty) {
+            Ok(memory) => return Ok((memory, ty)),
+            Err(Error::Vulkan(error))
+                if matches!(
+                    error,
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                        | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                        | vk::Result::ERROR_MEMORY_MAP_FAILED
+                ) =>
+            {
+                last = Some(Error::Vulkan(error))
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or(Error::Invalid("production host memory")))
+}
+unsafe fn allocate_mappable(device: &ash::Device, size: u64, ty: u32) -> Result<vk::DeviceMemory> {
+    unsafe {
+        let memory = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(size)
+                .memory_type_index(ty),
+            None,
+        )?;
+        match device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+            Ok(_) => {
+                device.unmap_memory(memory);
+                Ok(memory)
+            }
+            Err(error) => {
+                device.free_memory(memory, None);
+                Err(error.into())
+            }
+        }
+    }
+}
 /// Owns the device for at least as long as every resource returned by this module.
 /// # Safety
 /// Implementations must retain the instance/device and return their actual properties.
@@ -57,6 +116,7 @@ struct Buffer {
     handle: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
+    memory_type: u32,
 }
 /// Views are borrowed; the caller retains their decode/upload leases through completion.
 #[derive(Clone, Copy)]
@@ -237,6 +297,10 @@ impl Pipeline {
         let i = self.images.last().unwrap();
         (i.handle, i.format, i.extent)
     }
+    /// Actual selected memory types for guarded allocation/performance evidence.
+    pub fn buffer_memory_types(&self) -> Vec<u32> {
+        self.buffers.iter().map(|b| b.memory_type).collect()
+    }
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         let m = self.owner.memory();
         (0..m.memory_type_count)
@@ -340,22 +404,18 @@ impl Pipeline {
             handle,
             memory: vk::DeviceMemory::null(),
             size,
+            memory_type: u32::MAX,
         });
         let req = unsafe { self.owner.device().get_buffer_memory_requirements(handle) };
         self.reserve(req.size)?;
-        let ty = self.memory_type(
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        let types = host_buffer_types(&self.owner.memory(), req.memory_type_bits);
         let b = self.buffers.last_mut().unwrap();
         let d = self.owner.device();
         unsafe {
-            b.memory = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )?;
+            let (memory, ty) =
+                allocate_host_buffer(&types, |ty| allocate_mappable(d, req.size, ty))?;
+            b.memory = memory;
+            b.memory_type = ty;
             d.bind_buffer_memory(handle, b.memory, 0)?;
         }
         Ok(())
@@ -1070,6 +1130,130 @@ mod tests {
             upload_capacity: 0,
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn failed_map_is_freed_before_publishing_the_fallback_allocation() {
+        use ash::vk::Handle;
+        thread_local! {static EVENTS:RefCell<Vec<(&'static str,u64)>>=const {RefCell::new(Vec::new())};}
+        unsafe extern "system" fn allocation(
+            _: vk::Device,
+            info: *const vk::MemoryAllocateInfo<'_>,
+            _: *const vk::AllocationCallbacks,
+            out: *mut vk::DeviceMemory,
+        ) -> vk::Result {
+            let id = u64::from(unsafe { (*info).memory_type_index }) + 1;
+            EVENTS.with(|calls| calls.borrow_mut().push(("allocate", id)));
+            unsafe {
+                *out = vk::DeviceMemory::from_raw(id);
+            }
+            vk::Result::SUCCESS
+        }
+        unsafe extern "system" fn map(
+            _: vk::Device,
+            memory: vk::DeviceMemory,
+            _: u64,
+            _: u64,
+            _: vk::MemoryMapFlags,
+            out: *mut *mut c_void,
+        ) -> vk::Result {
+            EVENTS.with(|calls| calls.borrow_mut().push(("map", memory.as_raw())));
+            if memory.as_raw() == 6 {
+                return vk::Result::ERROR_MEMORY_MAP_FAILED;
+            }
+            unsafe {
+                *out = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+            }
+            vk::Result::SUCCESS
+        }
+        unsafe extern "system" fn free(
+            _: vk::Device,
+            memory: vk::DeviceMemory,
+            _: *const vk::AllocationCallbacks,
+        ) {
+            EVENTS.with(|calls| calls.borrow_mut().push(("free", memory.as_raw())));
+        }
+        unsafe extern "system" fn unmap(_: vk::Device, memory: vk::DeviceMemory) {
+            EVENTS.with(|calls| calls.borrow_mut().push(("unmap", memory.as_raw())));
+        }
+        let device = unsafe {
+            ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkAllocateMemory" => allocation as *const () as _,
+                    b"vkMapMemory" => map as *const () as _,
+                    b"vkUnmapMemory" => unmap as *const () as _,
+                    b"vkFreeMemory" => free as *const () as _,
+                    _ => std::ptr::null(),
+                },
+                vk::Device::null(),
+            )
+        };
+        EVENTS.with(|calls| calls.borrow_mut().clear());
+        let (memory, ty) =
+            allocate_host_buffer(&[5, 3], |ty| unsafe { allocate_mappable(&device, 256, ty) })
+                .unwrap();
+        assert_eq!((memory.as_raw(), ty), (4, 3));
+        EVENTS.with(|calls| {
+            assert_eq!(
+                *calls.borrow(),
+                vec![
+                    ("allocate", 6),
+                    ("map", 6),
+                    ("free", 6),
+                    ("allocate", 4),
+                    ("map", 4),
+                    ("unmap", 4)
+                ]
+            )
+        });
+    }
+    #[test]
+    fn recoverable_local_allocation_or_map_failure_retries_host_memory_but_device_loss_is_terminal()
+    {
+        for failure in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_MEMORY_MAP_FAILED,
+        ] {
+            let mut calls = vec![];
+            let result = allocate_host_buffer(&[5, 3, 4], |ty| {
+                calls.push(ty);
+                if ty == 5 {
+                    Err(Error::Vulkan(failure))
+                } else {
+                    Ok(73u32)
+                }
+            });
+            assert_eq!(result.unwrap(), (73, 3));
+            assert_eq!(calls, vec![5, 3]);
+        }
+        let mut calls = vec![];
+        assert!(matches!(
+            allocate_host_buffer::<u32>(&[5, 3], |ty| {
+                calls.push(ty);
+                Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            }),
+            Err(Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert_eq!(calls, vec![5]);
+        assert!(
+            allocate_host_buffer::<u32>(&[], |_| panic!("unsupported heap allocated")).is_err()
+        );
+    }
+    #[test]
+    fn shader_buffers_prefer_local_coherent_memory_and_keep_legacy_fallbacks() {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 6,
+            ..Default::default()
+        };
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        memory.memory_types[0].property_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        memory.memory_types[3].property_flags = host;
+        memory.memory_types[4].property_flags = host | vk::MemoryPropertyFlags::HOST_CACHED;
+        memory.memory_types[5].property_flags = host | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        assert_eq!(host_buffer_types(&memory, u32::MAX), vec![5, 3, 4]);
+        assert_eq!(host_buffer_types(&memory, 0b11000), vec![3, 4]);
+        assert_eq!(host_buffer_types(&memory, 1), Vec::<u32>::new());
     }
     #[test]
     fn each_pass_binds_its_specialized_pipeline() {
