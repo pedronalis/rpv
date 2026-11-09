@@ -152,6 +152,8 @@ class ModeTests(unittest.TestCase):
     def test_frozen_mode_helper_receives_dependencies_and_writes_own_report(self):
         with tempfile.TemporaryDirectory() as path:
             root = pathlib.Path(path)
+            (root/'scripts').mkdir()
+            (root/'scripts/phase3-output-mode.py').write_bytes(pathlib.Path(__file__).with_name('phase3-output-mode.py').read_bytes())
             frozen = root / 'target/phase2-dpms-supervisor/frozen'
             frozen.mkdir(parents=True)
             (frozen / 'highrate-mode.py').write_text("def set_highrate_mode(rate):\n data=json.loads(run('probe').stdout)\n (TARGET/(PREFIX+'-modes.jsonl')).write_text(json.dumps({'rate':rate, 'probe':data}))\n")
