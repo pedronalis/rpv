@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Functional subtitle proof; persist failures before guarded cleanup can interrupt."""
-import datetime,importlib.util,json,os,signal,subprocess,sys,time
+import datetime,hashlib,importlib.util,json,os,signal,subprocess,sys,time
 from pathlib import Path
 
 GPU_TEST = 'gpu::subtitle::tests::gpu_texture_pressure_degrades_subtitles_and_keeps_presenting_video'
@@ -95,6 +95,41 @@ def run_functional(e,folder):
                 raise
 
 
+def exact_ass_pixels(sequence, candidate, folder):
+    """Run the font-pinned CPU pixel guard before acquiring the display lease."""
+    binary = Path(candidate['ass_pixel_test_binary'])
+    assert str(binary) in candidate['files'], 'ASS pixel test must be byte-pinned'
+    folder.mkdir(parents=True, exist_ok=False)
+    command = [sys.executable, str(sequence.ROOT/'scripts/cpu-proof-guard.py'), '--heavy',
+               sys.executable, str(Path(__file__).resolve()), '--ass-pixels-child',
+               str(binary), candidate['files'][str(binary)], str(folder)]
+    result = subprocess.run(command, text=True, capture_output=True)
+    (folder/'guard.log').write_text(result.stdout + result.stderr)
+    if result.returncode == 0:
+        pixels = folder/'exact-pixels.json'
+        assert pixels.exists(), 'ASS exact guard did not execute its frames'
+        assert json.loads(pixels.read_text()) == {'frames':253,'different':0,'width':2560,'height':1440}, 'incomplete ASS exact pixels'
+    receipt = {'state': 'PASSED' if result.returncode == 0 else ('INTERRUPTED' if result.returncode == 75 else 'FAILED'),
+               'exit_code': result.returncode, 'candidate': candidate['sha256'],
+               'test_binary': str(binary), 'test_sha256': candidate['files'][str(binary)],
+               'kind': '253 exact RGBA opening frames plus libass ink comparison'}
+    (folder/'result.json').write_text(json.dumps(receipt, indent=2))
+    return result.returncode
+
+
+def exact_ass_child(binary, expected, folder):
+    spec=importlib.util.spec_from_file_location('ass_pixel_cpu_guard',Path(__file__).with_name('cpu-proof-guard.py'))
+    cpu=importlib.util.module_from_spec(spec);spec.loader.exec_module(cpu)
+    cpu.current_group()
+    # Hash inside the admitted CPU job. Execute that same open ELF, so replacing
+    # its pathname between verification and exec cannot substitute another file.
+    with open(binary, 'rb') as file:
+        assert hashlib.file_digest(file, 'sha256').hexdigest() == expected, 'ASS pixel binary changed'
+        environment=dict(os.environ, RPV_KARAOKE_OUTPUT=folder)
+        os.execve(file.fileno(), [binary, '--ignored', '--exact',
+            'bokurano_opening_libass_and_exact_pixels', '--nocapture', '--test-threads=1'], environment)
+
+
 def main(sequence=None):
     root=Path('/home/pedro/dev/active/rpv')
     if sequence is None:
@@ -102,6 +137,11 @@ def main(sequence=None):
         sequence=importlib.util.module_from_spec(spec);spec.loader.exec_module(sequence)
     sequence.verify()
     if os.environ.get('RPV_PHASE3_EPISODE_GUARDED') != '1':
+        candidate=json.loads((root/'target/phase3-8/startup-final-candidate/manifest.json').read_text())
+        pixel_folder=root/'target/phase3-8'/('opening-exact-'+str(time.time_ns()))
+        code=exact_ass_pixels(sequence,candidate,pixel_folder)
+        if code != 0:
+            return code
         environment=dict(os.environ,RPV_PHASE3_EPISODE_GUARDED='1')
         os.execve(sys.executable,[sys.executable,str(sequence.TOOLS/'screen-guard.py'),
                                  sys.executable,str(Path(__file__).resolve())],environment)
@@ -111,4 +151,7 @@ def main(sequence=None):
 
 
 if __name__=='__main__':
-    main()
+    if sys.argv[1:2] == ['--ass-pixels-child']:
+        exact_ass_child(*sys.argv[2:])
+    else:
+        raise SystemExit(main())

@@ -1,3 +1,10 @@
+## Prioridade ativa — Guin14 e abertura ASS (09/11, 16h43)
+
+- Main4926616 já contém o reaproveitamento seguro de bitstreamHEVC. Diagnóstico antigo:2.969alocações por120s; depois:2, ASS+FLAC/validação sem perdas/cadências/ausentes e3,105ms. Isso ainda é DIAGNOSTIC instrumentado; próxima ação é binário deprodução/controle120s semlegenda e comASS, mais oráculosGPU. Quatro esperas canônicas continuam paradas até esse gate.
+- Defeito visual deBokurano reproduzido no instalado44d119d eCPU: os pedaços claros eram vazados internos aumentados pelo stroker, revelando o fundo. Fontes agora compartilham orientação dooutline; desenhos preservados, custo linear. Revisor independente aprovou esse recorte. CapturasCPU em`target/phase3-8/karaoke-boundary/exact-final`, dez comparações inspecionadas.
+- Fixture53/54 literal + variantek:253quadros comSHA256 deRGBA exato/fonte pinada; códigoantigo reprovouhash21,3s. Libass separado:≥98,1588% dospixels DE TINTA dentro12/255 emtodososoriginais,≥98,5603% noinstantk. Isso não é igualdadebitexata comlibass.80testes comuns doassrender, externo253,clippy-Dwarnings/fmt verdes. Guarda funcional nova executaCPUguardantesdaGPU,hash dentro dojob,execdoELF porFD,recibo253obrigatório e recusaentrada direta fora deunidadeCPU;20testesPython verdes. Smoke real dojob/FDexec passou253. Manifestos/helpercandidatos ainda precisam ser promovidos para incluirass_pixel_test_binary; não rearmar comreferências antigas.
+- Próximo: commitvisual/local,buildprodução recente,oráculoHEVC+recheckGuin120s original guardado e capturaXvfb/lavapipe do novo binário. Depois promoção/rearme a partir doGuin, preservando os doisBokuranobf8 comlinhagem honesta. H264 salvo/pausado,1.12aberta,instalado44d119d intacto,semmudanças na sessão real,sempush. Preservarscripts/__pycache__/alheio. Reserva semanal continua paraeste defeito.
+
 ## Prioridade ativa — Guin14 e karaokê (09/11, 16h15)
 
 - H.264 permanece salvo e pausado. Instalado confirmado: `44d119d`, SHA `89a49bec…`; não foi substituído. A 1.12 continua aberta. Sem push.

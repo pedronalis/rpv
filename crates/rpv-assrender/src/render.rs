@@ -9,7 +9,7 @@
 
 use crate::FontSelector;
 use crate::drawing::parse_drawing;
-use crate::geometry::{Transform, stroke_signed};
+use crate::geometry::{Transform, stroke_font_outline, stroke_signed};
 use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, LayoutFrame, Rect, Scales};
 use crate::raster::{Mask, be_blur, blur_sigma, gaussian_blur, rasterize, shift_quantized};
 use rpv_ass::{Color, Script};
@@ -1043,7 +1043,12 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
         // inward contour has the same winding and lies inside the outward one, so the result is
         // the solid dilated glyph; `ass_fix_outline` later removes the half of the border that
         // overlaps the fill when the fill is not already part of the border.
-        rasterize(&stroke_signed(&polylines, border_x, border_y, 1.0), 0)
+        let stroke = if glyph.drawing.is_none() {
+            stroke_font_outline
+        } else {
+            stroke_signed
+        };
+        rasterize(&stroke(&polylines, border_x, border_y, 1.0), 0)
     } else {
         fill.clone()
     };

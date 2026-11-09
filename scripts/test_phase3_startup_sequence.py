@@ -140,11 +140,64 @@ class FunctionalTests(unittest.TestCase):
         class ReplacedProcess(Exception):
             pass
         with patch.dict(os.environ, {'RPV_PHASE3_EPISODE_GUARDED': ''}), \
+                patch.object(helper.json, 'loads', return_value={}), \
+                patch.object(helper.Path, 'read_text', return_value='{}'), \
+                patch.object(helper, 'exact_ass_pixels', return_value=0), \
                 patch.object(helper.os, 'execve', side_effect=ReplacedProcess) as launch:
             with self.assertRaises(ReplacedProcess):
                 helper.main(seq)
         self.assertEqual(launch.call_args.args[1][1], '/frozen/screen-guard.py')
         self.assertEqual(launch.call_args.args[2]['RPV_PHASE3_EPISODE_GUARDED'], '1')
+
+    def test_exact_opening_guard_yields_to_timing_and_records_real_exit(self):
+        helper = sequence.load('functional_exact', PATH.with_name('phase3-functional-subtitles.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            folder=Path(directory)/'pixels'
+            candidate={'ass_pixel_test_binary':'/frozen/ass-pixels','files':{'/frozen/ass-pixels':'digest'},'sha256':'player'}
+            seq=SimpleNamespace(ROOT=Path('/repo'))
+            with patch.object(helper.subprocess,'run',return_value=SimpleNamespace(returncode=75,stdout='yield',stderr='')) as run:
+                self.assertEqual(helper.exact_ass_pixels(seq,candidate,folder),75)
+            command=run.call_args.args[0]
+            self.assertEqual(command[1:3],['/repo/scripts/cpu-proof-guard.py','--heavy'])
+            self.assertIn('--ass-pixels-child',command)
+            self.assertEqual(json.loads((folder/'result.json').read_text())['state'],'INTERRUPTED')
+            candidate['files']={}
+            with self.assertRaisesRegex(AssertionError,'byte-pinned'):
+                helper.exact_ass_pixels(seq,candidate,Path(directory)/'unpinned')
+
+    def test_exact_opening_guard_rejects_a_zero_test_success(self):
+        helper = sequence.load('functional_no_frames', PATH.with_name('phase3-functional-subtitles.py'))
+        candidate={'ass_pixel_test_binary':'/frozen/ass-pixels','files':{'/frozen/ass-pixels':'digest'},'sha256':'player'}
+        with tempfile.TemporaryDirectory() as directory, patch.object(helper.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout='0 passed',stderr='')):
+            with self.assertRaisesRegex(AssertionError,'did not execute'):
+                helper.exact_ass_pixels(SimpleNamespace(ROOT=Path('/repo')),candidate,Path(directory)/'pixels')
+
+    def test_failed_pixel_guard_never_starts_the_display_guard(self):
+        helper = sequence.load('functional_failed_pixels', PATH.with_name('phase3-functional-subtitles.py'))
+        seq=SimpleNamespace(verify=lambda:None)
+        with patch.dict(os.environ,{'RPV_PHASE3_EPISODE_GUARDED':''}), patch.object(helper.json,'loads',return_value={}), patch.object(helper.Path,'read_text',return_value='{}'), patch.object(helper,'exact_ass_pixels',return_value=75), patch.object(helper.os,'execve') as launch:
+            self.assertEqual(helper.main(seq),75)
+            launch.assert_not_called()
+
+    def test_changed_exact_test_is_rejected_before_exec_inside_cpu_child(self):
+        helper = sequence.load('functional_changed_pixels', PATH.with_name('phase3-functional-subtitles.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            binary=Path(directory)/'test';binary.write_bytes(b'changed')
+            with patch.object(helper.os,'execve') as execute:
+                with self.assertRaisesRegex(AssertionError,'binary changed'):
+                    helper.exact_ass_child(str(binary),'0'*64,directory)
+                execute.assert_not_called()
+            with patch.object(helper.os,'execve') as execute:
+                helper.exact_ass_child(str(binary),helper.hashlib.sha256(b'changed').hexdigest(),directory)
+                self.assertIsInstance(execute.call_args.args[0],int)
+                self.assertIn('bokurano_opening_libass_and_exact_pixels',execute.call_args.args[1])
+
+    def test_direct_pixel_child_rejects_calls_outside_cpu_guard(self):
+        helper = sequence.load('functional_unguarded_pixels', PATH.with_name('phase3-functional-subtitles.py'))
+        with patch.object(helper.Path,'read_text',return_value='0::/user.slice/unrelated.scope'), patch.object(helper.os,'execve') as execute:
+            with self.assertRaises(RuntimeError):
+                helper.exact_ass_child('/never-read','0'*64,'/unused')
+            execute.assert_not_called()
 
     def exercise(self, start_code=None, interrupt_cleanup=False, test_binary=None, pin_test=True, listed=True):
         helper = sequence.load('functional', PATH.with_name('phase3-functional-subtitles.py'))
