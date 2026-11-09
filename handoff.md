@@ -1,3 +1,9 @@
+## Atualização 09/11 — prioridade fechar7.6/7.7, sem novas otimizações
+
+- OrdemClaude:2msadiadoprafase9;otimizarsósetimingreprovar. Dot3arquivadoemtarget/phase7/dot3-regressions-20261109/parked,nenhumaGPU,revertidosapenasmeus4arquivos eexampleexperimental. Mainbasec487513;pendentecommit7.6:crates/rpv/src/{image_quality.rs,main.rs,gpu.rs,gpu_quality.rs,gpu_subtitle.rs},plano7/handoff. Options{target,deband},--image-debandexplicito(defaultoff),cacheincluialvo/deband.107lib+19bin/5gráficosignore,Clippyworkspace/Windows/fmtverdes,revisãoindependentefavorável. Commitpróximo.
+- Próximo: buildreleaseapósrestaurarDot3/congelarplayer7.6+checker;16oráculos para vínculo do novo candidato, preparar captura v6guardada(c487mathintacta, semwarmnovo). Depois7.7HDR: saída/superfícienegociadas,read-onlyWaylandoutputobserver,metadataVKporSC,leasegeracional+restauração própria,protocolo simulado;nenhumaglobalmonitormutation,sem2CMsurfaceobjectsconcorrentesaoWSI. AindaHDRnãoimplementado. Documentosfontes: XMLcolor-management-v1installed/cache0.32.13, VulkanKHRcolorspace/EXTmetadata oficiaisconsultados, winit0.30.13native_idéregistryoutputglobalID.
+- Candidatosguardados3.8/A.3intactos,telaapagada,Xid0. Capturav5SHA b8b2b32a…/681pins/player5235c050… WAITINGCPU-only. Startupfixd6bf861isoladoatépinchainconcluir.NenhumGPUemvoo.Sempush.
+
 ## Atualização 09/11 03h11 — resíduos FMA aprovados
 
 - Main4e64423 + uma linha FMA emshader_source.rs pronta para commit;40lib/46SPVs/Clippyworkspace/Windows/fmt verdes;revisão finalread-only favorável. Produçãocongeladaproduction-fma-cross-20261109 SHA72de083b…,16modos4.643.851/0;todosextrasarith/carrier/tom/croma/transfers/RGB/fixed0diferenças.18módulosportáteisbyte-idênticos ao controle aprovado;fallbacksemalteração. Índice fma-cross-extras-20261109/proof-index.json SHA80661778….

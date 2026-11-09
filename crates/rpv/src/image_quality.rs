@@ -6,6 +6,19 @@ use rpv_image_vk::{
     Error, Result,
     graph::{Packing, Settings, Source},
 };
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    pub target: Target,
+    pub deband: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            target: Target::sdr(203.0),
+            deband: false,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
     pub picture: u64,
@@ -90,6 +103,18 @@ pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
     Ok(out)
 }
 pub fn request(frame: &Frame, canvas: [u32; 2], overlay: u64) -> Result<Key> {
+    request_with(frame, canvas, overlay, Options::default())
+}
+pub fn request_with(
+    frame: &Frame,
+    canvas: [u32; 2],
+    overlay: u64,
+    options: Options,
+) -> Result<Key> {
+    options
+        .target
+        .validate()
+        .map_err(|_| Error::Invalid("quality output target"))?;
     if canvas.contains(&0) || canvas.iter().any(|&n| n > 8192) {
         return Err(Error::Invalid("quality canvas"));
     }
@@ -159,13 +184,16 @@ pub fn request(frame: &Frame, canvas: [u32; 2], overlay: u64) -> Result<Key> {
             canvas,
             origin,
             color,
-            target: Target::sdr(203.0),
+            target: options.target,
             source_peak_nits,
             filter: Filter::CatmullRom,
             tone: ToneMap::Bt2390,
             antiring: 1.0,
             dither: true,
-            deband: Default::default(),
+            deband: rpv_image::noise::Deband {
+                enabled: options.deband,
+                ..Default::default()
+            },
             measure_peak: matches!(color.transfer, 16 | 18),
         },
     })
@@ -188,6 +216,52 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn image_options_reach_the_graph_and_invalidate_cached_pixels() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let a = request(&f, [2560, 1440], 1).unwrap();
+        assert!(!a.settings.deband.enabled);
+        let options = Options {
+            deband: true,
+            ..Default::default()
+        };
+        let b = request_with(&f, [2560, 1440], 1, options).unwrap();
+        assert!(b.settings.deband.enabled);
+        let mut cache = Cache::default();
+        cache.submitted(a.clone());
+        assert!(cache.needs_redraw(&b));
+        let hdr = Target {
+            primaries: 9,
+            transfer: rpv_image::OutputTransfer::H273(16),
+            black_nits: 0.0,
+            peak_nits: 1000.0,
+            bit_depth: 10,
+        };
+        let c = request_with(
+            &f,
+            [2560, 1440],
+            1,
+            Options {
+                target: hdr,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(c.settings.target, hdr);
+        assert!(cache.needs_redraw(&c));
+        assert!(
+            request_with(
+                &f,
+                [2560, 1440],
+                1,
+                Options {
+                    target: Target::sdr(f64::NAN),
+                    ..options
+                }
+            )
+            .is_err()
+        );
     }
     #[test]
     fn twelve_bit_odd_upload_keeps_sample_bits_and_excludes_padding() {

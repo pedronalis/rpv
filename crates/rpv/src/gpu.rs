@@ -59,6 +59,7 @@ struct Swapchain {
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    quality_options: rpv::image_quality::Options,
     quality_fma: bool,
     quality_overlay_epoch: u64,
     profile: Option<profile::Profile>,
@@ -104,7 +105,12 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(window: &Window, log_image_caps: bool, quality_enabled: bool) -> Res<Gpu> {
+    pub fn new(
+        window: &Window,
+        log_image_caps: bool,
+        quality_enabled: bool,
+        deband: bool,
+    ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
         let extended_color_spaces = unsafe { entry.enumerate_instance_extension_properties(None)? }
@@ -352,6 +358,10 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_options: rpv::image_quality::Options {
+                deband,
+                ..Default::default()
+            },
             quality_fma,
             quality_overlay_epoch: 0,
             profile,

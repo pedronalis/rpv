@@ -14,6 +14,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 struct Opts {
     hwdec: bool,
     image_quality: bool,
+    image_deband: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
@@ -24,9 +25,13 @@ struct Opts {
 }
 
 fn parse_args() -> Result<Opts, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
     let mut opts = Opts {
         hwdec: true,
         image_quality: false,
+        image_deband: false,
         log_timing: None,
         duration: None,
         monitor: None,
@@ -36,10 +41,14 @@ fn parse_args() -> Result<Opts, String> {
         text_font: None,
     };
     let mut test_pattern = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = args;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--image-quality" => opts.image_quality = true,
+            "--image-deband" => {
+                opts.image_quality = true;
+                opts.image_deband = true;
+            }
             "--hwdec=auto" => opts.hwdec = true,
             "--hwdec=no" => opts.hwdec = false,
             "--hwdec" => {
@@ -529,6 +538,7 @@ impl ApplicationHandler for App {
             &window,
             self.opts.log_timing.is_some(),
             self.opts.image_quality,
+            self.opts.image_deband,
         ) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -780,6 +790,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn image_options_default_to_compatibility_and_deband_is_explicit() {
+        let opts = parse_args_from(["--test-pattern"].into_iter().map(str::to_owned)).unwrap();
+        assert!(!opts.image_quality && !opts.image_deband);
+        let opts = parse_args_from(
+            ["--test-pattern", "--image-deband"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(opts.image_quality && opts.image_deband);
+        let opts = parse_args_from(
+            ["--test-pattern", "--image-quality"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(opts.image_quality && !opts.image_deband);
+    }
     #[test]
     fn subtitles_follow_the_selected_frame_across_the_half_refresh_cutoff() {
         let time_base = rpv_core::Rational {

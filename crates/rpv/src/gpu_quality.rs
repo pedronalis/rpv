@@ -98,10 +98,11 @@ impl Gpu {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
         }
         self.prepare_subtitles();
-        let key = match image_quality::request(
+        let key = match image_quality::request_with(
             frame,
             [self.sc.extent.width, self.sc.extent.height],
             self.quality_overlay_epoch.wrapping_mul(2) | u64::from(overlay.is_some()),
+            self.quality_options,
         ) {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
