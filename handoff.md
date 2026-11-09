@@ -1,4 +1,15 @@
-## Estado ativo — 09/11: 7.6 integrada; HDR em simulação, superfície pendente
+## Estado atual — 09/11 05h: 7.6 integrada e curta WSI concluída
+
+- Branch main, base5e9d31d. Prontos para commit local: `scripts/phase7-hdr-isolated.py`, `scripts/test_phase7_hdr_isolated.py`, plano fase7, plano mestre e este handoff. Sem push. Preservar `scripts/__pycache__/` alheio.
+- 7.6 integrada atrás de flag. HDR por superfície commitado5e9d31d; candidato8b5150f9… congelado em `target/phase7/production-hdr-20261109`,112pins/c8b87704…;16modos4.643.851/0, zeroVUID/Xid. Meta2ms aberta para fase9; não retomar otimização salvo timing reprovado.
+- **7.7 isolada: tentativa3 passou**,28,234s/24,233sCPU/415,4MiB.574 apresentações normais+142forçadas, saídas0/137, uma última linhaCSV descartada somente apósSIGKILL. Fullscreen2→0→2 e2560×1440→2518×1398→2560×1440 confirmados com actual_ns posterior à observação. Quatro PNGs inspecionados, sem quadro vazio/corrompido;zeroVUID/Xid;runtime removido. **WSI_SDR_FALLBACK_ONLY**, semHDRativo/físico: WSI anuncia10bits/PQ, descriçãoWayland pronta declara80nits semHDR confirmado. Não alteroupreset/saída real.
+- `target/phase7/hdr-isolated-20261109/manifest-v4.json` SHA5edb722abf4e734621301944c412b0981d80cab493acdc64d418a72567dbf969/816pins; `proof-index.json` SHA47bd84d6661b0f5741badba23d61b9bc9c6b9987fd06b2dd1eae86d1fe08ca2f/847pins. Fonte-v4 preservada. Tentativa1falhou no errexit/zeroXid antes de subir; tentativa2gerouartefatos, mas checkerfalhou na caudaCSV e não confirmou retornofullscreen. FAILEDs e recheck preservados; usar tentativa3como evidência final.
+-12testes do runner/30Python afetados verdes, Bashsyntaxválida, revisãoindependente favorável após corrigir três falsosaceites: cleanupalheio, recibo semidentidade/cleanupfinal econfigure/CSVbufferizado. RodarCPU via `/tmp/rpv-cpu`; novasprovasGPU sópelaguarda. NenhumjobGPU permanece ativo.
+- Capturasv7continuam armadas:87a8f91f805fc9135627a9d9e9cdac97823640cb3e001cc59173792b6d0a8e00/800pins; waiterPID1719062/invocationd35f37578cf846f8bda7227a367efc96,CPU-only. Ordem3.8→A.3→capturas.3.8WAITING_FUNCTIONAL, áudioWAITING_SUBTITLES, telasapagadas. Não editarroothelpers/testspinados nemfrozen. Startupfixd6bf861segueisolado.
+- Próximo: conferir captures/compatibilidade e preparar a prova7.8 do mesmo candidato sem ultrapassar a cadeia protegida; HDRativo/físico só comcapacidade confirmada ePedro nas telas reais. Continuarautonomamente, semcheckpointfinal, salvoXid/limite real. Histórico abaixo registra estados anteriores e não substitui este bloco.
+
+## Histórico — HDR antes do congelamento5e9d31d
+
 
 - Main ainda a944e75, mudanças HDR próprias prontas para commit: novos hdr_output/hdr_wayland/gpu_hdr/gpu_swapchain, CLI/main/gpu/overlays, OSD RAII, harness overlay, checker HDR e testes. Sem push. Meta2ms adiada para fase9; não otimizar salvo timing reprovado.
 - `--hdr` opt-in exige saída e par WSI confirmados; observador Wayland só lê, fora da apresentação. Concessão restaura SDR sem sobrescrever mudanças externas. Suporte muda por saída/revisão; resize que perde HDR restaura SDR. Overlays float continuam residentes. OSD/swapchain têm limpeza parcial e abandono quando idle falha.
