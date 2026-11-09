@@ -62,6 +62,66 @@ class CpuProofGuardTests(unittest.TestCase):
         self.assertIn('--heavy-child',command)
         self.assertEqual(command[-3:],['cargo','test','-j4'])
 
+    def test_generated_unit_prevents_descendant_priority_boosts(self):
+        command = guard.heavy_command([sys.executable, '-c', 'pass'])
+        self.assertIn('LimitNICE=1', command)
+
+    def test_descendants_cannot_raise_nice(self):
+        import json
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = root / 'priority.py'
+            output = root / 'priority.json'
+            helper.write_text('''import json,os,resource,subprocess,sys,threading
+from pathlib import Path
+
+def probe(name):
+    before = os.getpriority(os.PRIO_PROCESS,0)
+    blocked = False
+    try:
+        os.setpriority(os.PRIO_PROCESS,0,9)
+    except PermissionError:
+        blocked = True
+    return {'name':name,'before':before,'after':os.getpriority(os.PRIO_PROCESS,0),
+            'boost_blocked':blocked,'nice_limit':resource.getrlimit(resource.RLIMIT_NICE),
+            'rtprio_limit':resource.getrlimit(resource.RLIMIT_RTPRIO)}
+
+if len(sys.argv) == 2:
+    print(json.dumps(probe('grandchild')))
+else:
+    records = [probe('main')]
+    worker = threading.Thread(target=lambda:records.append(probe('thread')))
+    worker.start();worker.join()
+    records.append(json.loads(subprocess.check_output([sys.executable,__file__,'child'],text=True)))
+    Path(sys.argv[2]).write_text(json.dumps(records))
+''')
+            command = guard.heavy_command([sys.executable, str(helper), 'output', str(output)], root)
+            unit = next(word.split('=', 1)[1] for word in command if word.startswith('--unit='))
+            self.assertRegex(unit + ".service", guard.PRIVATE_UNIT)
+            # Bound the transient unit even if the outer test process is killed.
+            command[1:1] = ['-p', 'RuntimeMaxSec=10s']
+            try:
+                child = subprocess.run(command, capture_output=True, text=True, timeout=20)
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                records = json.loads(output.read_text())
+            finally:
+                subprocess.run(['systemctl', '--user', 'stop', unit],
+                               capture_output=True, text=True, timeout=20)
+                state = subprocess.run(['systemctl', '--user', 'show', unit,
+                                        '-p', 'LoadState', '-p', 'ActiveState', '-p', 'MainPID'],
+                                       capture_output=True, text=True, timeout=10)
+                self.assertEqual(state.returncode, 0, state.stdout + state.stderr)
+                properties = dict(line.split('=', 1) for line in state.stdout.splitlines())
+                self.assertIn(properties.get('LoadState'), ('loaded', 'not-found'), properties)
+                self.assertIn(properties.get('ActiveState'), ('inactive', 'failed'), properties)
+                self.assertEqual(properties.get('MainPID'), '0', properties)
+            self.assertEqual({row['name'] for row in records}, {'main', 'thread', 'grandchild'})
+            for row in records:
+                self.assertEqual(row['before'], 19, row)
+                self.assertTrue(row['boost_blocked'], row)
+                self.assertEqual(row['after'], 19, row)
+                self.assertEqual(row['nice_limit'], [1, 1], row)
+
     def check_cancelled_registration(self,during_spawn):
         import json,os,signal
         with tempfile.TemporaryDirectory() as temporary:

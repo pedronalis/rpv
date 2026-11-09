@@ -256,7 +256,8 @@ def default_cargo_target(cwd=None):
 def heavy_command(command, root=None):
     unit = 'rpv-cpu-heavy-' + str(os.getpid()) + '-' + uuid.uuid4().hex[:12]
     launch = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit=' + unit,
-              '--working-directory=' + os.getcwd(), '-p', 'Nice=19', '-p', 'CPUAffinity=0-3',
+              '--working-directory=' + os.getcwd(), '-p', 'Nice=19',
+              '-p', 'LimitNICE=1', '-p', 'CPUAffinity=0-3',
               '-p', 'CPUQuota=300%', '-p', 'MemoryMax=4G', '-p', 'MemorySwapMax=0',
               '-p', 'KillMode=control-group', '--setenv=PYTHONDONTWRITEBYTECODE=1']
     environment = dict(os.environ)
