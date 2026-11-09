@@ -28,7 +28,7 @@ Exec="$executable" %f
 Icon=video-x-generic
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=video/x-matroska;video/webm;video/mp4;video/quicktime;audio/mp4;audio/x-matroska;
+MimeType=video/x-matroska;video/webm;video/mp4;video/quicktime;audio/mp4;audio/x-matroska;video/x-msvideo;video/vnd.avi;video/avi;video/msvideo;video/mp2t;video/mpeg;video/x-mpeg;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/ogg;
 StartupNotify=false
 DESKTOP
 {
