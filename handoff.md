@@ -1,3 +1,7 @@
+## Instalado — 09/11 19h30
+
+- `~/.local` agora é a560701 (fontes do player iguais ao candidato a90ea9b provado 3/3 no Guin), compilado no clone limpo `~/dev/worktrees/rpv-review` pelo CPU guard; SHA rpv `2e55cfa3…`. Inclui reuso de bitstream HEVC, correção dos vazados do karaokê e MimeType dos formatos da fase 6. Anterior: 44d119d (`89a49bec…`). Origem em `~/.local/share/rpv/build-info.txt`.
+
 ## V3 promovida e quatro esperas rearmadas — 09/11 19h25 (Claude, continuando o plano do Codex)
 
 - **Produção ASS+FLAC: 3/3 passes** do mesmo candidato `a90ea9b`/FA9, validação ligada, checker original. Terceira `guin14-startup-check-20261109-191542`: 20.425 apresentações, zero perdas/cadências/sem relatório, desvio máximo 3,136 ms, pior intervalo 6,434 ms, jitter >1 ms zero, 166,118 Hz. Uma parcial anterior (19h13m21) ficou INTERRUPTED pela regra de cliente novo e não conta. Zero Xid no journal desde 18h28.
