@@ -23,6 +23,20 @@ class AdmissionTests(unittest.TestCase):
         for changed in [dict(seq,state='FUNCTIONAL_RUNNING'),dict(seq,candidate='y'),dict(seq,time=(now-datetime.timedelta(seconds=11)).isoformat())]:
             self.assertFalse(guard.admissible(short,changed,monitors,now))
 
+    def test_completed_short_can_yield_only_in_fresh_quiescent_sequence_states(self):
+        now=datetime.datetime.now().astimezone()
+        short=dict(state='STOPPED',time=(now-datetime.timedelta(hours=2)).isoformat(),candidate='x',exit_code=0,outcome=dict(state='PASSED'))
+        sequence=dict(state='WAITING_FUNCTIONAL',time=now.isoformat(),candidate='x')
+        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        for state in ['WAITING_FUNCTIONAL','WAITING_NORMAL_RESOURCES']:
+            self.assertTrue(guard.admissible(short,dict(sequence,state=state),monitors,now))
+        for state in ['FUNCTIONAL_RUNNING','VALIDATED_INTEGRALS','NORMAL_RESOURCES_RUNNING','PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE']:
+            self.assertFalse(guard.admissible(short,dict(sequence,state=state),monitors,now))
+        for changed in [dict(short,exit_code=1),dict(short,outcome=dict(state='FAILED')),dict(short,child_pid=42),dict(short,candidate='y')]:
+            self.assertFalse(guard.admissible(changed,sequence,monitors,now))
+        self.assertFalse(guard.admissible(short,dict(sequence,child_pid=42),monitors,now))
+        self.assertFalse(guard.admissible(short,dict(sequence,time=short['time']),monitors,now))
+
     def test_unknown_or_lit_monitor_stale_state_and_child_close_gate(self):
         now=datetime.datetime.now().astimezone();short=dict(state='WAITING',time=now.isoformat(),candidate='x');seq=dict(state='WAITING_SHORT',time=now.isoformat(),candidate='x')
         for monitors in [[],[{}],[dict(dpmsStatus=True)],[dict(dpmsStatus=False),{}]]:

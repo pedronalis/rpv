@@ -1,0 +1,1100 @@
+//! Persistent textures recorded into the caller's command buffer. No submit/wait/readback.
+use crate::{
+    Error, Result,
+    graph::{BUDGET, Packing, Plan},
+};
+use ash::vk;
+use std::sync::Arc;
+/// Owns the device for at least as long as every resource returned by this module.
+/// # Safety
+/// Implementations must retain the instance/device and return their actual properties.
+pub unsafe trait DeviceOwner: Send + Sync {
+    fn device(&self) -> &ash::Device;
+    fn memory(&self) -> vk::PhysicalDeviceMemoryProperties;
+    fn format(&self, format: vk::Format) -> vk::FormatProperties;
+    fn limits(&self) -> vk::PhysicalDeviceLimits;
+    fn storage16_enabled(&self) -> bool {
+        false
+    }
+    fn check(&self) -> Result<()>;
+}
+unsafe impl DeviceOwner for crate::Context {
+    fn device(&self) -> &ash::Device {
+        self.dev()
+    }
+    fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        }
+    }
+    fn format(&self, f: vk::Format) -> vk::FormatProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, f)
+        }
+    }
+    fn limits(&self) -> vk::PhysicalDeviceLimits {
+        unsafe { self.instance.get_physical_device_properties(self.physical) }.limits
+    }
+    fn storage16_enabled(&self) -> bool {
+        unsafe { self.instance.get_physical_device_features(self.physical) }
+            .shader_storage_image_extended_formats
+            != 0
+    }
+    fn check(&self) -> Result<()> {
+        self.check()
+    }
+}
+struct Image {
+    handle: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    extent: [u32; 2],
+    format: vk::Format,
+}
+struct Buffer {
+    handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+}
+/// Views are borrowed; the caller retains their decode/upload leases through completion.
+#[derive(Clone, Copy)]
+pub struct SourceViews {
+    pub views: [vk::ImageView; 3],
+    pub layout: vk::ImageLayout,
+}
+pub enum Input<'a> {
+    /// Reuse the prior upload/views after their previous users completed.
+    Retained,
+    Cpu(&'a [u8]),
+    Gpu(SourceViews),
+}
+/// Geometry is immutable after validation.
+/// ```compile_fail
+/// fn mutate(p: &mut rpv_image_vk::production::Pipeline) {
+///     p.plan.settings.output = [8192, 8192];
+/// }
+/// ```
+pub struct Pipeline {
+    owner: Arc<dyn DeviceOwner>,
+    plan: Plan,
+    images: Vec<Image>,
+    buffers: Vec<Buffer>,
+    descriptor_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 3],
+    pool: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+    params: Vec<u32>,
+    source: Option<SourceViews>,
+    allocated: u64,
+    upload_capacity: u64,
+}
+impl Pipeline {
+    pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
+        owner.check()?;
+        if plan.settings.target.bit_depth > 8 && !owner.storage16_enabled() {
+            return Err(Error::Invalid(
+                "16-bit storage image feature was not enabled",
+            ));
+        }
+        if upload_capacity > BUDGET || plan.nominal_bytes > BUDGET {
+            return Err(Error::Invalid("production allocation budget"));
+        }
+        let mut out = Self {
+            owner,
+            plan,
+            images: vec![],
+            buffers: vec![],
+            descriptor_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 3],
+            pool: vk::DescriptorPool::null(),
+            sets: vec![],
+            params: vec![0; 832],
+            source: None,
+            allocated: 0,
+            upload_capacity,
+        };
+        for extent in out.plan.float_extents.clone() {
+            out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
+        }
+        out.image(
+            out.plan.settings.canvas,
+            if out.plan.settings.target.bit_depth <= 8 {
+                vk::Format::R8G8B8A8_UNORM
+            } else {
+                vk::Format::R16G16B16A16_UNORM
+            },
+        )?;
+        let s = out.plan.settings.source;
+        let dst = out.plan.settings.output;
+        out.params[..16].copy_from_slice(&[
+            s.extent[0],
+            s.extent[1],
+            s.crop[0],
+            s.crop[1],
+            s.visible[0],
+            s.visible[1],
+            dst[0],
+            dst[1],
+            u32::from(s.depth),
+            match s.packing {
+                Packing::Planar => 0,
+                Packing::Nv12 => 1,
+                Packing::P010 => 2,
+                Packing::Gbr => 3,
+            },
+            0,
+            0,
+            0,
+            out.plan.settings.antiring.to_bits(),
+            u32::from(out.plan.settings.dither),
+            u32::from(out.plan.settings.target.bit_depth),
+        ]);
+        out.params[43..47].copy_from_slice(&[
+            out.plan.settings.canvas[0],
+            out.plan.settings.canvas[1],
+            out.plan.settings.origin[0],
+            out.plan.settings.origin[1],
+        ]);
+        let db = out.plan.settings.deband;
+        out.params[39..43].copy_from_slice(&[
+            u32::from(db.enabled),
+            u32::from(db.radius),
+            (db.threshold as f32).to_bits(),
+            (db.strength as f32).to_bits(),
+        ]);
+        out.params[47..50].copy_from_slice(&out.plan.parameter_words[1][18..21]);
+        out.params[320..575].copy_from_slice(&crate::Job::histogram(&[0.0], 256)?.params[3..]);
+        out.params[50] = u32::from(out.plan.settings.measure_peak);
+        out.params[52..57].copy_from_slice(&[
+            0.0f32.to_bits(),
+            0.2f32.to_bits(),
+            1.0f32.to_bits(),
+            4.0f32.to_bits(),
+            0.998f32.to_bits(),
+        ]);
+        for (i, p) in out.params[576..832].iter_mut().enumerate() {
+            *p = (rpv_image::color::pq_decode((i + 1) as f64 / 256.0) as f32).to_bits();
+        }
+        for (words, base) in out.plan.parameter_words.iter().zip([64, 128, 192, 256]) {
+            if words.len() > 64 {
+                return Err(Error::Invalid("production parameter ABI"));
+            }
+            out.params[base..base + words.len()].copy_from_slice(words);
+        }
+        let mut tables = vec![];
+        for (index, w) in [
+            &out.plan.chroma_x,
+            &out.plan.chroma_y,
+            &out.plan.scale_x,
+            &out.plan.scale_y,
+        ]
+        .iter()
+        .enumerate()
+        {
+            out.params[30 + index] = tables.len() as u32;
+            let job = crate::Job::filter(
+                w,
+                &vec![0.0; w.source_len as usize],
+                w.source_len,
+                1,
+                rpv_image::filter::Axis::Horizontal,
+                out.plan.settings.antiring,
+            )?;
+            tables.extend(job.params);
+        }
+        out.buffer((out.params.len() * 4) as u64)?;
+        out.buffer((tables.len() * 4) as u64)?;
+        out.buffer(upload_capacity.max(4))?;
+        out.buffer(256 * 4)?;
+        out.buffer(64 * 4)?;
+        out.write(4, &[0; 256])?;
+        out.write(0, bytemap(&out.params).as_slice())?;
+        out.write(1, bytemap(&tables).as_slice())?;
+        out.create_pipelines()?;
+        Ok(out)
+    }
+    fn reserve(&mut self, bytes: u64) -> Result<()> {
+        let total = self
+            .allocated
+            .checked_add(bytes)
+            .ok_or(Error::Invalid("actual allocation overflow"))?;
+        if total > BUDGET {
+            return Err(Error::Invalid("actual production allocation budget"));
+        }
+        self.allocated = total;
+        Ok(())
+    }
+    pub fn settings(&self) -> &crate::graph::Settings {
+        self.plan.settings()
+    }
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated
+    }
+    pub fn linear(&self) -> (vk::Image, vk::ImageView, [u32; 2]) {
+        let i = &self.images[self.plan.linear_index];
+        (i.handle, i.view, self.plan.settings.canvas)
+    }
+    pub fn encoded(&self) -> (vk::Image, vk::Format, [u32; 2]) {
+        let i = self.images.last().unwrap();
+        (i.handle, i.format, i.extent)
+    }
+    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+        let m = self.owner.memory();
+        (0..m.memory_type_count)
+            .find(|&i| {
+                bits & (1 << i) != 0 && m.memory_types[i as usize].property_flags.contains(flags)
+            })
+            .ok_or(Error::Invalid("production memory type"))
+    }
+    fn image(&mut self, extent: [u32; 2], format: vk::Format) -> Result<()> {
+        let features = self.owner.format(format).optimal_tiling_features;
+        let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::STORAGE_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST
+            | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+        if !features.contains(required)
+            || extent
+                .iter()
+                .any(|&n| n > self.owner.limits().max_image_dimension2_d)
+        {
+            return Err(Error::Invalid("production image format/extent"));
+        }
+        let d = self.owner.device();
+        let handle = unsafe {
+            d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: extent[0],
+                        height: extent[1],
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        self.images.push(Image {
+            handle,
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            extent,
+            format,
+        });
+        let req = unsafe { self.owner.device().get_image_memory_requirements(handle) };
+        self.reserve(req.size)?;
+        let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let image = self.images.last_mut().unwrap();
+        let d = self.owner.device();
+        unsafe {
+            image.memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )?;
+            d.bind_image_memory(handle, image.memory, 0)?;
+            image.view = d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(handle)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(range()),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+    fn buffer(&mut self, size: u64) -> Result<()> {
+        let size = size.max(4).next_multiple_of(4);
+        if size > u64::from(self.owner.limits().max_storage_buffer_range) {
+            return Err(Error::Invalid("production storage buffer limit"));
+        }
+        let d = self.owner.device();
+        let handle = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        self.buffers.push(Buffer {
+            handle,
+            memory: vk::DeviceMemory::null(),
+            size,
+        });
+        let req = unsafe { self.owner.device().get_buffer_memory_requirements(handle) };
+        self.reserve(req.size)?;
+        let ty = self.memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let b = self.buffers.last_mut().unwrap();
+        let d = self.owner.device();
+        unsafe {
+            b.memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )?;
+            d.bind_buffer_memory(handle, b.memory, 0)?;
+        }
+        Ok(())
+    }
+    fn write(&self, index: usize, bytes: &[u8]) -> Result<()> {
+        let b = &self.buffers[index];
+        if bytes.len() as u64 > b.size {
+            return Err(Error::Invalid("production upload bound"));
+        }
+        let d = self.owner.device();
+        unsafe {
+            let p = d.map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())?;
+            std::ptr::write_bytes(p, 0, b.size as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            d.unmap_memory(b.memory);
+        }
+        Ok(())
+    }
+    fn create_pipelines(&mut self) -> Result<()> {
+        let d = self.owner.device();
+        let bindings: Vec<_> = (0..10)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_count(1)
+                    .descriptor_type(match i {
+                        0 | 6 | 7 | 8 | 9 => vk::DescriptorType::STORAGE_BUFFER,
+                        5 => vk::DescriptorType::STORAGE_IMAGE,
+                        _ => vk::DescriptorType::SAMPLED_IMAGE,
+                    })
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        unsafe {
+            self.descriptor_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            self.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[self.descriptor_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(16)]),
+                None,
+            )?;
+            for (index, bytes) in [
+                include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if index != 0
+                    && index
+                        != if self.plan.settings.target.bit_depth <= 8 {
+                            1
+                        } else {
+                            2
+                        }
+                {
+                    continue;
+                }
+                let words =
+                    ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
+                let shader = d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words),
+                    None,
+                )?;
+                let result = d.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .layout(self.layout)
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(shader)
+                                .name(c"main"),
+                        )],
+                    None,
+                );
+                d.destroy_shader_module(shader, None);
+                match result {
+                    Ok(p) => self.pipelines[index] = p[0],
+                    Err((partial, e)) => {
+                        for p in partial {
+                            d.destroy_pipeline(p, None);
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(40),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(40),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(8),
+            ];
+            self.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(8)
+                    .pool_sizes(&sizes),
+                None,
+            )?;
+            self.sets = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.pool)
+                    .set_layouts(&[self.descriptor_layout; 8]),
+            )?;
+        }
+        Ok(())
+    }
+    /// The caller must complete all prior readers before updating staging/descriptors.
+    /// # Safety
+    /// GPU views must match the validated source format/extent and remain live until
+    /// commands recorded with this pipeline have completed. CPU planes are tightly
+    /// concatenated without row/plane padding; u16 samples are little endian
+    /// (P010 uses the high ten bits). CPU bytes are copied here.
+    pub unsafe fn prepare(&mut self, input: Input<'_>, source_id: u64) -> Result<()> {
+        self.owner.check()?;
+        self.params[11] = source_id as u32;
+        self.params[12] = (source_id >> 32) as u32;
+        match input {
+            Input::Retained => {
+                if self.source.is_none() && self.params[10] == 0 {
+                    return Err(Error::Invalid("no retained production input"));
+                }
+            }
+            Input::Gpu(views) => {
+                if views.views.iter().any(|v| *v == vk::ImageView::null())
+                    || !matches!(
+                        views.layout,
+                        vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    )
+                {
+                    return Err(Error::Invalid("production source views/layout"));
+                }
+                self.params[10] = 0;
+                self.source = Some(views);
+            }
+            Input::Cpu(bytes) => {
+                let s = self.plan.settings.source;
+                let component = if s.depth == 8 { 1u32 } else { 2 };
+                let [w, h] = s.extent;
+                let cw = w.div_ceil(1 << s.subsampling[0]);
+                let ch = h.div_ceil(1 << s.subsampling[1]);
+                let ybytes = u64::from(w) * u64::from(h) * u64::from(component);
+                let uvbytes = u64::from(cw) * u64::from(ch) * u64::from(component);
+                let packed = matches!(s.packing, Packing::Nv12 | Packing::P010);
+                let yend = ybytes;
+                let uend = yend + uvbytes;
+                let required = if packed {
+                    yend + 2 * uvbytes
+                } else {
+                    uend + uvbytes
+                };
+                if bytes.len() as u64 != required || required > self.upload_capacity {
+                    return Err(Error::Invalid("production CPU upload geometry/budget"));
+                }
+                self.params[20..23].copy_from_slice(&[
+                    0,
+                    yend as u32,
+                    if packed {
+                        yend as u32 + component
+                    } else {
+                        uend as u32
+                    },
+                ]);
+                self.params[23..26].copy_from_slice(&[
+                    w * component,
+                    cw * component * if packed { 2 } else { 1 },
+                    cw * component * if packed { 2 } else { 1 },
+                ]);
+                self.params[26..29].copy_from_slice(&[
+                    component,
+                    component * if packed { 2 } else { 1 },
+                    component * if packed { 2 } else { 1 },
+                ]);
+                self.params[29] = if s.packing == Packing::P010 { 6 } else { 0 };
+                self.write(2, bytes)?;
+                self.params[10] = 1;
+                self.source = None;
+            }
+        }
+        self.write(0, &bytemap(&self.params))?;
+        self.descriptors();
+        Ok(())
+    }
+    fn descriptors(&self) {
+        unsafe {
+            let d = self.owner.device();
+            let dummy = self.images[0].view;
+            let source = self.source.unwrap_or(SourceViews {
+                views: [dummy; 3],
+                layout: vk::ImageLayout::GENERAL,
+            });
+            for mode in 0..8 {
+                let (input, output) = self.plan.bindings(mode);
+                let image_infos = [
+                    vk::DescriptorImageInfo::default()
+                        .image_view(source.views[0])
+                        .image_layout(source.layout),
+                    vk::DescriptorImageInfo::default()
+                        .image_view(source.views[1])
+                        .image_layout(source.layout),
+                    vk::DescriptorImageInfo::default()
+                        .image_view(source.views[2])
+                        .image_layout(source.layout),
+                    vk::DescriptorImageInfo::default()
+                        .image_view(self.images[input].view)
+                        .image_layout(vk::ImageLayout::GENERAL),
+                    vk::DescriptorImageInfo::default()
+                        .image_view(self.images[output].view)
+                        .image_layout(vk::ImageLayout::GENERAL),
+                ];
+                let buffer_infos = [0, 1, 2, 3, 4].map(|i| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(self.buffers[i].handle)
+                        .range(self.buffers[i].size)
+                });
+                let mut writes = vec![];
+                for (i, info) in image_infos.iter().enumerate() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.sets[mode])
+                            .dst_binding((i + 1) as u32)
+                            .descriptor_type(if i == 4 {
+                                vk::DescriptorType::STORAGE_IMAGE
+                            } else {
+                                vk::DescriptorType::SAMPLED_IMAGE
+                            })
+                            .image_info(std::slice::from_ref(info)),
+                    );
+                }
+                for (i, binding) in [0, 6, 7, 8, 9].iter().enumerate() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.sets[mode])
+                            .dst_binding(*binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(std::slice::from_ref(&buffer_infos[i])),
+                    );
+                }
+                d.update_descriptor_sets(&writes, &[]);
+            }
+        }
+    }
+    /// Record conversion, linear scale and tone into a retained float image.
+    /// # Safety
+    /// `prepare` succeeded after prior GPU users completed. The command buffer is
+    /// recording on a compute-capable queue; retain pipeline/input leases until its
+    /// submission completes. Synchronization2 must be enabled. Every full redraw
+    /// discards all image contents; an unsubmitted/reset command buffer needs no rollback.
+    /// This method never submits, waits, or reads pixels.
+    pub unsafe fn record_video(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        unsafe { self.record_video_timed(cb, None) }
+    }
+    /// Same requirements as `record_video`; the optional pool must have seven
+    /// timestamp slots reset by the caller and supported by this queue family.
+    /// Slots 0..=4 bracket conversion, horizontal scale, vertical scale and tone.
+    /// # Safety
+    /// The query pool and all input/pipeline resources outlive GPU completion.
+    pub unsafe fn record_video_timed(
+        &mut self,
+        cb: vk::CommandBuffer,
+        queries: Option<vk::QueryPool>,
+    ) -> Result<()> {
+        self.owner.check()?;
+        unsafe {
+            let d = self.owner.device();
+            // Every full redraw discards all retained contents. UNDEFINED is legal
+            // even after prior use; no speculative layout state survives an abandoned CB.
+            {
+                for i in &self.images {
+                    image_barrier(
+                        d,
+                        cb,
+                        i.handle,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    );
+                }
+            }
+            memory_barrier(d, cb);
+            let s = self.plan.settings.source;
+            let dst = self.plan.settings.output;
+            self.stamp(cb, queries, 0);
+            if s.visible == dst {
+                self.clear_canvas(cb);
+            }
+            self.stage(cb, 0, s.visible);
+            self.stamp(cb, queries, 1);
+            if s.visible[0] != dst[0] {
+                if s.visible[1] == dst[1] {
+                    self.clear_canvas(cb);
+                }
+                self.stage(cb, 1, [dst[0], s.visible[1]]);
+            }
+            self.stamp(cb, queries, 2);
+            if s.visible[1] != dst[1] {
+                self.clear_canvas(cb);
+                self.stage(cb, 2, dst);
+            }
+            self.stamp(cb, queries, 3);
+            if self.plan.settings.measure_peak {
+                memory_barrier(d, cb);
+                d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
+                self.stage(cb, 6, dst);
+                self.stage(cb, 7, [1, 1]);
+            }
+            self.stage(cb, 3, dst);
+            self.stamp(cb, queries, 4);
+        }
+        Ok(())
+    }
+    /// Set a straight-alpha, target-linear constant overlay for the oracle.
+    /// # Safety
+    /// All prior uniform readers have completed, as for `prepare`.
+    pub unsafe fn set_overlay(&mut self, rgba: [f32; 4]) -> Result<()> {
+        self.owner.check()?;
+        if rgba[..3]
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=10000.0).contains(v))
+            || !rgba[3].is_finite()
+            || !(0.0..=1.0).contains(&rgba[3])
+        {
+            return Err(Error::Invalid("production linear overlay"));
+        }
+        self.params[35..39].copy_from_slice(&rgba.map(f32::to_bits));
+        self.write(0, &bytemap(&self.params))
+    }
+    /// # Safety
+    /// Same recording/lifetime contract as `record_video`; overlay was validated
+    /// by `set_overlay` and the retained target-linear image is in GENERAL.
+    pub unsafe fn record_overlay(&self, cb: vk::CommandBuffer) -> Result<()> {
+        self.owner.check()?;
+        unsafe {
+            self.stage(cb, 5, self.plan.settings.canvas);
+        }
+        Ok(())
+    }
+    /// Record the final transfer/quantization after target-linear overlays.
+    /// # Safety
+    /// Same lifetime/command-buffer requirements as `record_video`. The float image
+    /// must be in GENERAL; preceding overlay writes are ordered by the barrier.
+    pub unsafe fn record_encode(&self, cb: vk::CommandBuffer) -> Result<()> {
+        self.owner.check()?;
+        unsafe {
+            self.stage(cb, 4, self.plan.settings.canvas);
+        }
+        Ok(())
+    }
+    /// Supply source-time delta, not display-refresh time. Reset on seek/new file.
+    /// # Safety
+    /// All prior readers of the uniform buffer have completed.
+    pub unsafe fn set_timing(&mut self, delta_seconds: f64, reset: bool) -> Result<()> {
+        self.owner.check()?;
+        if !delta_seconds.is_finite() || !(0.0..=86400.0).contains(&delta_seconds) {
+            return Err(Error::Invalid("production peak time"));
+        }
+        self.params[51] = u32::from(reset);
+        self.params[52] = (delta_seconds as f32).to_bits();
+        self.write(0, &bytemap(&self.params))
+    }
+    /// Read only after completion of all commands that could write the histogram.
+    /// This copies 1KiB of counters, never image pixels, and performs no GPU wait.
+    /// # Safety
+    /// Caller owns the queue admission and has completed the histogram's fence.
+    pub unsafe fn histogram(&self) -> Result<[u32; 256]> {
+        self.owner.check()?;
+        if !self.plan.settings.measure_peak {
+            return Err(Error::Invalid("peak measurement disabled"));
+        }
+        let d = self.owner.device();
+        let b = &self.buffers[3];
+        let mut bins = [0u32; 256];
+        unsafe {
+            let p = d.map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(p.cast(), bins.as_mut_ptr(), 256);
+            d.unmap_memory(b.memory);
+        }
+        Ok(bins)
+    }
+    /// Read the completed source peak for oracle/telemetry only; no wait is inserted.
+    /// # Safety
+    /// Same completion requirements as `histogram`.
+    pub unsafe fn peak(&self) -> Result<[f32; 2]> {
+        self.owner.check()?;
+        if !self.plan.settings.measure_peak {
+            return Err(Error::Invalid("peak measurement disabled"));
+        }
+        let d = self.owner.device();
+        let b = &self.buffers[4];
+        let mut values = [0u32; 2];
+        unsafe {
+            let p = d.map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(p.cast::<u32>().add(3), values.as_mut_ptr(), 2);
+            d.unmap_memory(b.memory);
+        }
+        Ok(values.map(f32::from_bits))
+    }
+    unsafe fn clear_canvas(&self, cb: vk::CommandBuffer) {
+        unsafe {
+            memory_barrier(self.owner.device(), cb);
+            self.owner.device().cmd_clear_color_image(
+                cb,
+                self.linear().0,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue {
+                    float32: [
+                        self.plan.settings.target.black_nits as f32,
+                        self.plan.settings.target.black_nits as f32,
+                        self.plan.settings.target.black_nits as f32,
+                        1.0,
+                    ],
+                },
+                &[range()],
+            );
+            memory_barrier(self.owner.device(), cb);
+        }
+    }
+    unsafe fn stamp(&self, cb: vk::CommandBuffer, queries: Option<vk::QueryPool>, index: u32) {
+        if let Some(pool) = queries {
+            unsafe {
+                self.owner.device().cmd_write_timestamp2(
+                    cb,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    pool,
+                    index,
+                );
+            }
+        }
+    }
+    unsafe fn stage(&self, cb: vk::CommandBuffer, mode: u32, extent: [u32; 2]) {
+        unsafe {
+            let d = self.owner.device();
+            memory_barrier(d, cb);
+            d.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines[if mode == 4 {
+                    if self.plan.settings.target.bit_depth <= 8 {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                }],
+            );
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.sets[mode as usize]],
+                &[],
+            );
+            let push = [mode, extent[0], extent[1], 0];
+            d.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytemap(&push),
+            );
+            d.cmd_dispatch(cb, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+            memory_barrier(d, cb);
+        }
+    }
+}
+fn bytemap(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+fn range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+unsafe fn memory_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::MEMORY_READ
+                        | vk::AccessFlags2::MEMORY_WRITE
+                        | vk::AccessFlags2::HOST_READ,
+                )]),
+        );
+    }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn image_barrier(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    src: vk::PipelineStageFlags2,
+    read: vk::AccessFlags2,
+    dst: vk::PipelineStageFlags2,
+    write: vk::AccessFlags2,
+) {
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().image_memory_barriers(&[
+                vk::ImageMemoryBarrier2::default()
+                    .image(image)
+                    .subresource_range(range())
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_stage_mask(src)
+                    .src_access_mask(read)
+                    .dst_stage_mask(dst)
+                    .dst_access_mask(write)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+            ]),
+        );
+    }
+}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe {
+            // Completion belongs to the caller of the unsafe recording API. The Arc keeps
+            // the device alive; destruction does not insert a wait into presentation.
+            let d = self.owner.device();
+            d.destroy_descriptor_pool(self.pool, None);
+            for p in self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+            for i in self.images.drain(..) {
+                d.destroy_image_view(i.view, None);
+                d.destroy_image(i.handle, None);
+                d.free_memory(i.memory, None);
+            }
+            for b in self.buffers.drain(..) {
+                d.destroy_buffer(b.handle, None);
+                d.free_memory(b.memory, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        ffi::c_void,
+        mem::ManuallyDrop,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    thread_local! { static TRANSITIONS: Cell<usize> = const { Cell::new(0) }; }
+    unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
+        let info = unsafe { &*info };
+        if info.image_memory_barrier_count == 0 {
+            return;
+        }
+        for b in unsafe {
+            std::slice::from_raw_parts(
+                info.p_image_memory_barriers,
+                info.image_memory_barrier_count as usize,
+            )
+        } {
+            if b.old_layout == vk::ImageLayout::UNDEFINED {
+                TRANSITIONS.with(|n| n.set(n.get() + 1));
+            }
+        }
+    }
+    unsafe extern "system" fn clear(
+        _: vk::CommandBuffer,
+        _: vk::Image,
+        _: vk::ImageLayout,
+        _: *const vk::ClearColorValue,
+        _: u32,
+        _: *const vk::ImageSubresourceRange,
+    ) {
+    }
+    unsafe extern "system" fn bind(
+        _: vk::CommandBuffer,
+        _: vk::PipelineBindPoint,
+        _: vk::Pipeline,
+    ) {
+    }
+    unsafe extern "system" fn descriptors(
+        _: vk::CommandBuffer,
+        _: vk::PipelineBindPoint,
+        _: vk::PipelineLayout,
+        _: u32,
+        _: u32,
+        _: *const vk::DescriptorSet,
+        _: u32,
+        _: *const u32,
+    ) {
+    }
+    unsafe extern "system" fn push(
+        _: vk::CommandBuffer,
+        _: vk::PipelineLayout,
+        _: vk::ShaderStageFlags,
+        _: u32,
+        _: u32,
+        _: *const c_void,
+    ) {
+    }
+    unsafe extern "system" fn dispatch(_: vk::CommandBuffer, _: u32, _: u32, _: u32) {}
+    struct Owner {
+        device: ash::Device,
+        admitted: AtomicBool,
+    }
+    unsafe impl DeviceOwner for Owner {
+        fn device(&self) -> &ash::Device {
+            assert!(
+                self.admitted.load(Ordering::Relaxed),
+                "Vulkan accessed after admission expired"
+            );
+            &self.device
+        }
+        fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
+            unreachable!()
+        }
+        fn format(&self, _: vk::Format) -> vk::FormatProperties {
+            unreachable!()
+        }
+        fn limits(&self) -> vk::PhysicalDeviceLimits {
+            unreachable!()
+        }
+        fn check(&self) -> Result<()> {
+            if self.admitted.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(Error::Guard("expired".into()))
+            }
+        }
+    }
+    fn fixture() -> (Arc<Owner>, ManuallyDrop<Pipeline>) {
+        let owner = Arc::new(Owner {
+            admitted: AtomicBool::new(true),
+            device: unsafe {
+                ash::Device::load_with(
+                    |name| match name.to_bytes() {
+                        b"vkCmdClearColorImage" => clear as *const () as _,
+                        b"vkCmdPipelineBarrier2" => barrier as *const () as _,
+                        b"vkCmdBindPipeline" => bind as *const () as _,
+                        b"vkCmdBindDescriptorSets" => descriptors as *const () as _,
+                        b"vkCmdPushConstants" => push as *const () as _,
+                        b"vkCmdDispatch" => dispatch as *const () as _,
+                        _ => std::ptr::null(),
+                    },
+                    vk::Device::null(),
+                )
+            },
+        });
+        let plan = Plan::new(crate::graph::tests::settings([8, 8], [8, 8]), 0).unwrap();
+        // Fake dispatch table only: no Vulkan loader, device or allocation exists.
+        let images = (0..2)
+            .map(|_| Image {
+                handle: vk::Image::null(),
+                memory: vk::DeviceMemory::null(),
+                view: vk::ImageView::null(),
+                extent: [8, 8],
+                format: vk::Format::R32G32B32A32_SFLOAT,
+            })
+            .collect();
+        let pipeline = ManuallyDrop::new(Pipeline {
+            owner: owner.clone(),
+            plan,
+            images,
+            buffers: vec![],
+            descriptor_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 3],
+            pool: vk::DescriptorPool::null(),
+            sets: vec![vk::DescriptorSet::null(); 6],
+            params: vec![],
+            source: None,
+            allocated: 0,
+            upload_capacity: 0,
+        });
+        (owner, pipeline)
+    }
+    #[test]
+    fn abandoned_recording_does_not_omit_initial_transitions() {
+        TRANSITIONS.with(|n| n.set(0));
+        let (_, mut pipeline) = fixture();
+        unsafe {
+            pipeline.record_video(vk::CommandBuffer::null()).unwrap();
+            // CB-A was reset without submission: no layout transition actually ran.
+            pipeline.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        TRANSITIONS.with(|n| {
+            assert_eq!(
+                n.get(),
+                4,
+                "every full redraw must safely discard prior image contents"
+            )
+        });
+    }
+    #[test]
+    fn expired_admission_is_rechecked_before_each_recording() {
+        let (owner, mut pipeline) = fixture();
+        owner.check().unwrap(); // Admission when the caller prepared the frame.
+        owner.admitted.store(false, Ordering::Relaxed);
+        unsafe {
+            assert!(matches!(
+                pipeline.record_video(vk::CommandBuffer::null()),
+                Err(Error::Guard(_))
+            ));
+            assert!(matches!(
+                pipeline.record_encode(vk::CommandBuffer::null()),
+                Err(Error::Guard(_))
+            ));
+        }
+    }
+}

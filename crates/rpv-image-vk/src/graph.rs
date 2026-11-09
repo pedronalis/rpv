@@ -1,0 +1,312 @@
+//! Validated production geometry and bounded texture allocation plan (no Vulkan calls).
+use crate::{Error, Result};
+use rpv_image::{ColorSpec, Filter, Target, ToneMap};
+pub const BUDGET: u64 = 256 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Packing {
+    Planar,
+    Nv12,
+    P010,
+    Gbr,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub extent: [u32; 2],
+    pub crop: [u32; 2],
+    pub visible: [u32; 2],
+    pub subsampling: [u8; 2],
+    pub packing: Packing,
+    pub depth: u8,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub source: Source,
+    pub output: [u32; 2],
+    pub canvas: [u32; 2],
+    pub origin: [u32; 2],
+    pub color: ColorSpec,
+    pub target: Target,
+    pub source_peak_nits: f64,
+    pub filter: Filter,
+    pub tone: ToneMap,
+    pub antiring: f32,
+    pub dither: bool,
+    pub deband: rpv_image::noise::Deband,
+    pub measure_peak: bool,
+}
+#[derive(Debug)]
+pub struct Plan {
+    pub(crate) settings: Settings,
+    pub(crate) float_extents: Vec<[u32; 2]>,
+    pub(crate) linear_index: usize,
+    pub(crate) nominal_bytes: u64,
+    pub(crate) parameter_words: Vec<Vec<u32>>,
+    pub(crate) chroma_x: rpv_image::filter::Weights,
+    pub(crate) chroma_y: rpv_image::filter::Weights,
+    pub(crate) scale_x: rpv_image::filter::Weights,
+    pub(crate) scale_y: rpv_image::filter::Weights,
+}
+impl Plan {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    pub fn float_extents(&self) -> &[[u32; 2]] {
+        &self.float_extents
+    }
+    pub fn nominal_bytes(&self) -> u64 {
+        self.nominal_bytes
+    }
+
+    pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
+        let horizontal = self.settings.source.visible[0] != self.settings.output[0];
+        match mode {
+            0 => (0, 0),
+            1 => (0, usize::from(self.float_extents.len() > 1)),
+            2 => {
+                if horizontal {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                }
+            }
+            3 | 5 | 6 | 7 => (self.linear_index, self.linear_index),
+            _ => (self.linear_index, self.float_extents.len()),
+        }
+    }
+    pub fn new(settings: Settings, upload_bytes: u64) -> Result<Self> {
+        let s = settings.source;
+        let dst = settings.output;
+        for [w, h] in [s.extent, s.visible, dst, settings.canvas] {
+            if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                return Err(Error::Invalid("production extent"));
+            }
+        }
+        if settings
+            .origin
+            .iter()
+            .zip(dst)
+            .zip(settings.canvas)
+            .any(|((&offset, len), bound)| offset.checked_add(len).is_none_or(|end| end > bound))
+        {
+            return Err(Error::Invalid("production viewport"));
+        }
+        if s.crop
+            .iter()
+            .zip(s.visible)
+            .zip(s.extent)
+            .any(|((&crop, len), bound)| crop.checked_add(len).is_none_or(|n| n > bound))
+            || s.subsampling.iter().any(|v| *v > 1)
+            || ![8, 10, 12].contains(&s.depth)
+            || settings.color.bit_depth != s.depth
+            || !settings.antiring.is_finite()
+            || !(0.0..=1.0).contains(&settings.antiring)
+        {
+            return Err(Error::Invalid("production source geometry/depth"));
+        }
+        if matches!(s.packing, Packing::Nv12) && s.depth != 8
+            || matches!(s.packing, Packing::P010) && s.depth != 10
+            || matches!(s.packing, Packing::Nv12 | Packing::P010) && s.subsampling != [1, 1]
+            || matches!(s.packing, Packing::Gbr)
+                && (s.subsampling != [0, 0] || settings.color.matrix != 0)
+        {
+            return Err(Error::Invalid("production packing"));
+        }
+        rpv_image::noise::deband(&[[0.0; 3]], 1, 1, settings.deband)
+            .map_err(|_| Error::Invalid("production deband"))?;
+        if settings.measure_peak && settings.target.black_nits >= 1.0 {
+            return Err(Error::Invalid(
+                "dynamic peak requires target black below the 1nit measurement floor",
+            ));
+        }
+        let transform = rpv_image::color::Transform::new(settings.color, settings.target)
+            .map_err(|_| Error::Invalid("production color"))?;
+        let curve =
+            rpv_image::tone::Curve::new(settings.tone, settings.source_peak_nits, settings.target)
+                .map_err(|_| Error::Invalid("production tone"))?;
+        let parameter_words = vec![
+            crate::Job::ycbcr(&[[0.0; 3]], settings.color)?.params,
+            crate::Job::color(&[[0.0; 3]], &transform, false)?.params,
+            crate::Job::tone(&[0.0], &curve)?.params,
+            crate::Job::color(&[[0.0; 3]], &transform, true)?.params,
+        ];
+        let weights = |filter, n, target, offset| {
+            rpv_image::filter::weights(filter, n, target, offset)
+                .map_err(|_| Error::Invalid("production filter"))
+        };
+        let filter = |src, dst| {
+            if dst < src {
+                Filter::Lanczos3
+            } else {
+                settings.filter
+            }
+        };
+        let scale_x = weights(filter(s.visible[0], dst[0]), s.visible[0], dst[0], 0.0)?;
+        let scale_y = weights(filter(s.visible[1], dst[1]), s.visible[1], dst[1], 0.0)?;
+        let location = settings
+            .color
+            .chroma_location
+            .ok_or(Error::Invalid("explicit chroma location required"))?;
+        let chroma_x = rpv_image::filter::chroma_weights(
+            settings.filter,
+            s.extent[0],
+            s.subsampling[0],
+            location,
+            rpv_image::filter::Axis::Horizontal,
+        )
+        .map_err(|_| Error::Invalid("production chroma"))?;
+        let chroma_y = rpv_image::filter::chroma_weights(
+            settings.filter,
+            s.extent[1],
+            s.subsampling[1],
+            location,
+            rpv_image::filter::Axis::Vertical,
+        )
+        .map_err(|_| Error::Invalid("production chroma"))?;
+        let horizontal = s.visible[0] != dst[0];
+        let vertical = s.visible[1] != dst[1];
+        let mut float_extents = vec![if horizontal && vertical {
+            [s.visible[0].max(dst[0]), s.visible[1].max(dst[1])]
+        } else {
+            s.visible
+        }];
+        let linear_index = if horizontal {
+            float_extents.push([dst[0], s.visible[1]]);
+            if vertical { 0 } else { 1 }
+        } else if vertical {
+            float_extents.push(dst);
+            1
+        } else {
+            0
+        };
+        for (axis, bound) in float_extents[linear_index].iter_mut().zip(settings.canvas) {
+            *axis = (*axis).max(bound);
+        }
+        let float_bytes: u64 = float_extents
+            .iter()
+            .map(|e| u64::from(e[0]) * u64::from(e[1]) * 16)
+            .sum();
+        let output_bytes = u64::from(settings.canvas[0])
+            * u64::from(settings.canvas[1])
+            * if settings.target.bit_depth <= 8 { 4 } else { 8 };
+        let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
+            .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
+        let parameter_bytes =
+            832 * 4 + 256 * 4 + 64 * 4 + 4 * 8 * 4 + table_bytes.iter().sum::<usize>();
+        let nominal_bytes = float_bytes
+            .checked_add(output_bytes)
+            .and_then(|v| v.checked_add(upload_bytes))
+            .and_then(|v| v.checked_add(parameter_bytes as u64))
+            .ok_or(Error::Invalid("production byte overflow"))?;
+        if nominal_bytes > BUDGET {
+            return Err(Error::Invalid("production image budget"));
+        }
+        Ok(Self {
+            settings,
+            float_extents,
+            linear_index,
+            nominal_bytes,
+            parameter_words,
+            chroma_x,
+            chroma_y,
+            scale_x,
+            scale_y,
+        })
+    }
+}
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub(crate) fn settings(src: [u32; 2], out: [u32; 2]) -> Settings {
+        Settings {
+            source: Source {
+                extent: src,
+                crop: [0, 0],
+                visible: src,
+                subsampling: [1, 1],
+                packing: Packing::P010,
+                depth: 10,
+            },
+            output: out,
+            canvas: out,
+            origin: [0, 0],
+            color: rpv_image::metadata::sdr_preset(10),
+            target: Target::sdr(203.0),
+            source_peak_nits: 203.0,
+            filter: Filter::CatmullRom,
+            tone: ToneMap::Bt2390,
+            antiring: 1.0,
+            dither: false,
+            deband: Default::default(),
+            measure_peak: false,
+        }
+    }
+    #[test]
+    fn four_k_paths_fit_without_half_precision_or_a_third_float_image() {
+        for (src, dst, uploads) in [
+            ([3840, 2160], [2560, 1440], 24_883_200),
+            ([1920, 1080], [3840, 2160], 6_220_800),
+            ([3840, 2160], [3840, 2160], 24_883_200),
+        ] {
+            let p = Plan::new(settings(src, dst), uploads).unwrap();
+            assert!(p.nominal_bytes <= BUDGET);
+            assert!(p.float_extents.len() <= 2);
+            assert!(p.float_extents[p.linear_index][0] >= dst[0]);
+            assert!(p.float_extents[p.linear_index][1] >= dst[1]);
+        }
+    }
+    #[test]
+    fn separable_passes_never_overwrite_their_scale_input() {
+        for (src, dst, passes) in [
+            ([8, 8], [8, 16], vec![(2, (0, 1))]),
+            ([8, 8], [16, 8], vec![(1, (0, 1))]),
+            ([8, 8], [16, 16], vec![(1, (0, 1)), (2, (1, 0))]),
+        ] {
+            let p = Plan::new(settings(src, dst), 0).unwrap();
+            for (mode, expected) in passes {
+                assert_eq!(p.bindings(mode), expected);
+            }
+            assert_eq!(p.bindings(4), (p.linear_index, p.float_extents.len()));
+        }
+    }
+    #[test]
+    fn full_resolution_overlay_canvas_and_letterbox_are_budgeted() {
+        let mut s = settings([3840, 1608], [2560, 1072]);
+        s.canvas = [2560, 1440];
+        s.origin = [0, 184];
+        let p = Plan::new(s.clone(), 18_524_160).unwrap();
+        assert!(p.float_extents[p.linear_index][1] >= 1440);
+        s.origin[1] = 400;
+        assert!(Plan::new(s, 0).is_err());
+    }
+    #[test]
+    fn native_crop_keeps_the_full_chroma_lattice() {
+        let mut s = settings([66, 50], [129, 95]);
+        s.source.visible = [63, 47];
+        s.source.crop = [1, 1];
+        let p = Plan::new(s, 0).unwrap();
+        assert_eq!(p.chroma_x.source_len, 33);
+        assert_eq!(p.chroma_x.rows.len(), 66);
+        assert_eq!(p.chroma_y.rows.len(), 50);
+    }
+    #[test]
+    fn dynamic_peak_cannot_measure_a_white_below_target_black() {
+        let mut s = settings([8, 8], [8, 8]);
+        s.measure_peak = true;
+        s.tone = ToneMap::Spline;
+        s.target.black_nits = 2.0;
+        assert!(Plan::new(s.clone(), 0).is_err());
+        s.target.black_nits = 0.0;
+        Plan::new(s, 0).unwrap();
+    }
+    #[test]
+    fn invalid_or_unbudgeted_inputs_fail_before_gpu() {
+        let mut s = settings([65, 49], [129, 95]);
+        s.source.crop = [1, 0];
+        assert!(Plan::new(s, 0).is_err());
+        let mut s = settings([65, 49], [129, 95]);
+        s.color.transfer = 255;
+        assert!(Plan::new(s, 0).is_err());
+        let s = settings([3840, 2160], [7680, 4320]);
+        assert!(Plan::new(s, 0).is_err());
+    }
+}

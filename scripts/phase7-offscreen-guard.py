@@ -28,9 +28,15 @@ def admissible(short,sequence,monitors,now,expected=('DP-4','HDMI-A-4')):
         fresh=lambda a:abs((now-datetime.datetime.fromisoformat(a['time'])).total_seconds())<10
         dark=(set(m.get('name') for m in monitors)==set(expected) and len(monitors)==len(expected)
               and all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors))
-        return (fresh(short) and fresh(sequence) and short['state']=='WAITING'
-                and sequence['state']=='WAITING_SHORT' and short.get('child_pid') is None
-                and short['candidate']==sequence['candidate'] and dark)
+        short_waiting=(fresh(short) and short.get('state')=='WAITING'
+                       and sequence.get('state')=='WAITING_SHORT')
+        short_passed=(short.get('state')=='STOPPED' and short.get('exit_code')==0
+                      and isinstance(short.get('outcome'),dict)
+                      and short['outcome'].get('state')=='PASSED'
+                      and sequence.get('state') in ('WAITING_FUNCTIONAL','WAITING_NORMAL_RESOURCES'))
+        return (fresh(sequence) and (short_waiting or short_passed)
+                and short.get('child_pid') is None and sequence.get('child_pid') is None
+                and bool(short.get('candidate')) and short['candidate']==sequence['candidate'] and dark)
     except (KeyError,ValueError,TypeError):return False
 
 
@@ -151,7 +157,7 @@ def run(command):
         if cancelled:return 128+cancelled
         # --scope preserves the descriptor and execs the binary in the same
         # child PID. Proved with a CPU descriptor/inode/PPID/cgroup experiment.
-        wrapped=['systemd-run','--user','--scope','--quiet','--collect','--unit='+unit,*command]
+        wrapped=['systemd-run','--user','--scope','--quiet','--collect','--unit='+unit,'--property=CPUQuota=300%','--property=MemoryMax=2G','--property=MemorySwapMax=0','--property=RuntimeMaxSec=65','nice','-n','19','taskset','-c','0-3',*command]
         child=subprocess.Popen(wrapped,env=environment,start_new_session=True,pass_fds=(lock.fileno(),))
         started=time.monotonic()
         while child.poll() is None:

@@ -1,7 +1,11 @@
 //! Windowless Vulkan image kernels. Standalone execution requires a guarded lease.
 mod engine;
+pub mod graph;
 mod image;
 mod jobs;
+mod native_proof;
+pub mod production;
+pub mod production_proof;
 pub use image::Precision;
 mod permit;
 use ash::vk;
@@ -138,12 +142,23 @@ impl Context {
         let queue = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(ctx.family)
             .queue_priorities(&priority);
+        let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut feature_query = vk::PhysicalDeviceFeatures2::default().push(&mut supported13);
+        unsafe {
+            ctx.instance
+                .get_physical_device_features2(ctx.physical, &mut feature_query);
+        }
+        if supported13.synchronization2 == 0 {
+            return Err(Error::Invalid("synchronization2 required"));
+        }
+        let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         ctx.device = Some(unsafe {
             ctx.instance.create_device(
                 ctx.physical,
                 &vk::DeviceCreateInfo::default()
                     .queue_create_infos(&[queue])
-                    .enabled_features(&features),
+                    .enabled_features(&features)
+                    .push(&mut enabled13),
                 None,
             )
         }?);
@@ -217,3 +232,7 @@ unsafe extern "system" fn validation(
     }
     vk::FALSE
 }
+
+#[cfg(test)]
+#[path = "../shader_source.rs"]
+mod shader_source;

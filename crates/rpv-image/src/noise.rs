@@ -28,7 +28,7 @@ pub fn quantize(value: f64, x: u32, y: u32, source_id: u64, depth: u8) -> Result
             .clamp(0.0, levels) as u16,
     )
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Deband {
     pub enabled: bool,
     pub radius: u8,

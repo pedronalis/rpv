@@ -1,3 +1,4 @@
+mod shader_source;
 fn compile(source: &str, name: &str) {
     let module = naga::front::wgsl::parse_str(source).unwrap();
     let info = naga::valid::Validator::new(
@@ -31,6 +32,20 @@ fn main() {
         &std::fs::read_to_string("src/kernels.wgsl").unwrap(),
         "kernels",
     );
+    println!("cargo:rerun-if-changed=src/production.wgsl");
+    println!("cargo:rerun-if-changed=shader_source.rs");
+    let kernels = std::fs::read_to_string("src/kernels.wgsl").unwrap();
+    let production = shader_source::production(
+        &kernels,
+        &std::fs::read_to_string("src/production.wgsl").unwrap(),
+    );
+    for (name, format) in [
+        ("production32", "rgba32float"),
+        ("production8", "rgba8unorm"),
+        ("production16", "rgba16unorm"),
+    ] {
+        compile(&production.replace("FORMAT", format), name);
+    }
     let source = std::fs::read_to_string("src/store.wgsl").unwrap();
     for (name, format) in [("store16", "rgba16float"), ("store32", "rgba32float")] {
         compile(&source.replace("FORMAT", format), name);

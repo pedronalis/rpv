@@ -1,3 +1,9 @@
+## Estado ativo — 08/11 23h: grafo de texturas e flag preparados
+
+- Implementado recorder persistente RGBA32F com orçamento real256MiB antes de alocar, planos imutáveis, histórico de pico GPU e oráculo com imagens NV12/P010 reais. Player experimental `--image-quality` defaultoff: cache por identidade/metadata/geometria/overlay, leases/sync preservados e ASS/OSD linear. Código passou CPU/Clippy/Windows/fmt e revisão; GPU desta rota ainda não executou. Não marcar7.5/7.6 prontas.
+- Próximo imediato: congelar binário/fontes e armar15 provas offscreen seriais, mínimo3.726.571/0diferenças, tiny primeiro/4K último, cada uma≤60s. Outra sessão NX2navi ocupa o isolado/globalGPU; não tocar nela. Guardas3.8 WAITING_FUNCTIONAL e curta PASSED(a79f9ab...). ÁudioA.3 precisa manifesto suplementar apontando candidato novo e recibos da sequência, preservando pins antigos. Depois capturasmpv/player automáticas após3.8/A.3. Seguir sem parar; só cota semanal ouXid; sempush/instalação.
+- Verificação: core12/image-vklib17/oráculo3/doctest1/harness8, player106+bin18 verdes;5 ignorados gráficos; guarda12/supervisor4 verdes. Todos /tmp/rpv-cpu (quiet-run/NI19/0–3/j4). ZeroXid nojournal. Preservar scripts/__pycache__ alheio e todos os congelados target/release/phase2/phase3/áudio.
+
 ## Estado ativo — 08/11: transporte de metadados da fase7
 
 - Quadros CPU/GPU carregam snapshots tipados por campo, com presença/origem e HDR parcial; MKV/MP4/ponte/parsers/Vulkan ligados. Busca restaura baseline, HEVC software preserva metadata por slot nas duas rotas, AV1 reapresentado recebe HDR da apresentação sem alterar referência. Não muda pixels nem relógio. Revisão independente favorável; suítes18crates,104 unitários do player, testes RED→GREEN de metadata, Clippyworkspace-Dwarnings, Windowsalltargets e fmt verdes. Evidência detalhada no plano fase7.

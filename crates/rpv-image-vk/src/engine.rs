@@ -280,6 +280,18 @@ impl Drop for Engine {
         }
     }
 }
+fn bounded_allocation<T>(
+    bytes: u64,
+    budget: u64,
+    allocate: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if bytes > budget {
+        return Err(Error::Invalid(
+            "readback allocation exceeds remaining budget",
+        ));
+    }
+    allocate()
+}
 pub(crate) struct Buffer {
     ctx: Arc<Context>,
     buffer: vk::Buffer,
@@ -288,6 +300,9 @@ pub(crate) struct Buffer {
 }
 impl Buffer {
     pub(crate) fn new(ctx: Arc<Context>, len: usize) -> Result<Self> {
+        Self::new_bounded(ctx, len, u64::MAX)
+    }
+    pub(crate) fn new_bounded(ctx: Arc<Context>, len: usize, budget: u64) -> Result<Self> {
         let mut out = Self {
             ctx,
             buffer: vk::Buffer::null(),
@@ -300,7 +315,9 @@ impl Buffer {
                 &vk::BufferCreateInfo::default()
                     .size((len * 4) as u64)
                     .usage(
-                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
                     )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
@@ -319,12 +336,14 @@ impl Buffer {
                         )
                 })
                 .ok_or(Error::Invalid("host coherent memory unavailable"))?;
-            out.memory = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )?;
+            out.memory = bounded_allocation(req.size, budget, || {
+                Ok(d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )?)
+            })?;
             d.bind_buffer_memory(out.buffer, out.memory, 0)?;
         }
         Ok(out)
@@ -377,6 +396,22 @@ impl Drop for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oracle_refuses_real_requirements_before_any_over_budget_allocation() {
+        let allocations = std::cell::Cell::new(0);
+        let result = bounded_allocation(65536, 4096, || {
+            allocations.set(allocations.get() + 1);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(allocations.get(), 0);
+        bounded_allocation(4096, 4096, || {
+            allocations.set(allocations.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(allocations.get(), 1);
+    }
     #[test]
     fn lease_invalidated_while_acquiring_queue_cannot_enter_gpu() {
         let mutex = std::sync::Mutex::new(());

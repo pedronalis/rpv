@@ -1,0 +1,850 @@
+use rpv_image::{
+    ChromaLocation, Filter, Range, Target, ToneMap,
+    color::Transform,
+    filter::{self, Axis},
+    tone::Curve,
+};
+use rpv_image_vk::{
+    Context, Permit,
+    graph::{Packing, Plan, Settings, Source},
+    production_proof,
+};
+const ID: u64 = 0x12345678abcdef01;
+fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: u8) -> Settings {
+    let mut color = rpv_image::metadata::sdr_preset(depth);
+    color.chroma_location = Some(ChromaLocation::Left);
+    if kind == 1 {
+        color.matrix = 6;
+        color.primaries = 6;
+        color.range = Range::Full;
+    }
+    if kind >= 2 {
+        color.matrix = 9;
+        color.primaries = 9;
+        color.transfer = if kind == 2 { 16 } else { 18 };
+    }
+    if packing == Packing::Gbr {
+        color.matrix = 0;
+        color.range = Range::Full;
+    }
+    Settings {
+        source: Source {
+            extent: src,
+            crop: [0, 0],
+            visible: src,
+            subsampling: if packing == Packing::Gbr {
+                [0, 0]
+            } else {
+                [1, 1]
+            },
+            packing,
+            depth,
+        },
+        output,
+        canvas: output,
+        origin: [0, 0],
+        color,
+        target: Target::sdr(203.0),
+        source_peak_nits: if kind >= 2 { 1000.0 } else { 203.0 },
+        filter: Filter::CatmullRom,
+        tone: ToneMap::Bt2390,
+        antiring: 1.0,
+        dither: false,
+        deband: Default::default(),
+        measure_peak: false,
+    }
+}
+fn fixture(s: &Settings, flat: bool) -> ([Vec<f64>; 3], Vec<u8>) {
+    let src = s.source;
+    let [w, h] = src.extent;
+    let cw = w.div_ceil(1 << src.subsampling[0]);
+    let ch = h.div_ceil(1 << src.subsampling[1]);
+    let dims = [[w, h], [cw, ch], [cw, ch]];
+    let codes = std::array::from_fn(|c| {
+        (0..dims[c][0] * dims[c][1])
+            .map(|i| {
+                let code = if flat {
+                    128
+                } else if s.deband.enabled {
+                    if c == 0 {
+                        96 + (((i % w) / 4 + (i / w) / 4) % 16) * 8
+                    } else {
+                        128
+                    }
+                } else if src.packing == Packing::Gbr {
+                    32 + (i * 13 + c as u32 * 37) % 192
+                } else if c == 0 {
+                    32 + (i * 13) % 192
+                } else {
+                    112 + (i * 7 + c as u32 * 11) % 32
+                };
+                f64::from(code << u32::from(src.depth - 8))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut bytes = vec![];
+    let mut write = |value: f64| {
+        let v = (value as u16) << if src.packing == Packing::P010 { 6 } else { 0 };
+        if src.depth > 8 {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        } else {
+            bytes.push(v as u8);
+        }
+    };
+    for &v in &codes[0] {
+        write(v);
+    }
+    if matches!(src.packing, Packing::Nv12 | Packing::P010) {
+        for (&u, &v) in codes[1].iter().zip(&codes[2]) {
+            write(u);
+            write(v);
+        }
+    } else {
+        for plane in &codes[1..] {
+            for &v in plane {
+                write(v);
+            }
+        }
+    }
+    (codes, bytes)
+}
+struct Oracle {
+    linear: Vec<[f64; 3]>,
+    histogram: Option<[u32; 256]>,
+    peak: Option<f64>,
+}
+fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
+    let mut histogram = None;
+    let mut peak = None;
+    let source = if s.measure_peak {
+        let (_, luma) = Transform::new(s.color, s.target)
+            .unwrap()
+            .luma_coefficients();
+        let mut bins = [0u32; 256];
+        for rgb in &linear {
+            let n = rgb
+                .iter()
+                .zip(luma)
+                .map(|(v, w)| v * w)
+                .sum::<f64>()
+                .clamp(0.0, 10000.0);
+            let bin = (0..255)
+                .find(|&b| n < rpv_image::color::pq_decode((b + 1) as f64 / 256.0))
+                .unwrap_or(255);
+            bins[bin] += if flat { s.output[0] * s.output[1] } else { 1 };
+        }
+        let value = rpv_image::tone::PeakState::new(Default::default())
+            .unwrap()
+            .update(&bins, 0, true)
+            .unwrap()
+            .nits;
+        histogram = Some(bins);
+        peak = Some(value);
+        value
+    } else {
+        s.source_peak_nits
+    };
+    let curve = Curve::new(s.tone, source, s.target).unwrap();
+    Oracle {
+        linear: linear
+            .into_iter()
+            .map(|rgb| rgb.map(|v| curve.map_nits(v)))
+            .collect(),
+        histogram,
+        peak,
+    }
+}
+fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
+    let t = Transform::new(s.color, s.target).unwrap();
+    if flat {
+        return finish_reference(
+            s,
+            vec![t.decode_rgb(t.ycbcr_to_rgb([codes[0][0], codes[1][0], codes[2][0]]))],
+            true,
+        );
+    }
+    let src = s.source;
+    let [w, h] = src.extent;
+    let [vw, vh] = src.visible;
+    let [dw, dh] = s.output;
+    let mut chroma = [Vec::new(), Vec::new()];
+    if src.packing != Packing::Gbr {
+        let cw = w.div_ceil(1 << src.subsampling[0]);
+        let ch = h.div_ceil(1 << src.subsampling[1]);
+        let wx = filter::chroma_weights(
+            s.filter,
+            w,
+            src.subsampling[0],
+            s.color.chroma_location.unwrap(),
+            Axis::Horizontal,
+        )
+        .unwrap();
+        let wy = filter::chroma_weights(
+            s.filter,
+            h,
+            src.subsampling[1],
+            s.color.chroma_location.unwrap(),
+            Axis::Vertical,
+        )
+        .unwrap();
+        for c in 0..2 {
+            let mut horizontal = vec![];
+            for row in codes[c + 1].chunks(cw as usize) {
+                for x in 0..w {
+                    horizontal.push(wx.sample(x as usize, row, 1.0).unwrap());
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let column = (0..ch)
+                        .map(|r| horizontal[(r * w + x) as usize])
+                        .collect::<Vec<_>>();
+                    chroma[c].push(wy.sample(y as usize, &column, 1.0).unwrap());
+                }
+            }
+        }
+    }
+    let mut linear = vec![];
+    for y in 0..vh {
+        for x in 0..vw {
+            let i = ((y + src.crop[1]) * w + x + src.crop[0]) as usize;
+            let code = if src.packing == Packing::Gbr {
+                [codes[2][i], codes[0][i], codes[1][i]]
+            } else {
+                [codes[0][i], chroma[0][i], chroma[1][i]]
+            };
+            linear.push(t.decode_rgb(t.ycbcr_to_rgb(code)));
+        }
+    }
+    let wx = filter::weights(
+        if dw < vw { Filter::Lanczos3 } else { s.filter },
+        vw,
+        dw,
+        0.0,
+    )
+    .unwrap();
+    let wy = filter::weights(
+        if dh < vh { Filter::Lanczos3 } else { s.filter },
+        vh,
+        dh,
+        0.0,
+    )
+    .unwrap();
+    let mut horizontal = vec![];
+    for row in linear.chunks(vw as usize) {
+        for x in 0..dw {
+            horizontal.push(std::array::from_fn::<_, 3, _>(|c| {
+                wx.sample(
+                    x as usize,
+                    &row.iter().map(|v| v[c]).collect::<Vec<_>>(),
+                    1.0,
+                )
+                .unwrap()
+            }));
+        }
+    }
+    let mut out = vec![];
+    for y in 0..dh {
+        for x in 0..dw {
+            out.push(std::array::from_fn(|c| {
+                wy.sample(
+                    y as usize,
+                    &(0..vh)
+                        .map(|r| horizontal[(r * dw + x) as usize][c])
+                        .collect::<Vec<_>>(),
+                    1.0,
+                )
+                .unwrap()
+            }));
+        }
+    }
+    finish_reference(s, out, false)
+}
+fn history_check(
+    ctx: std::sync::Arc<Context>,
+) -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut s = settings([66, 50], [65, 49], Packing::Planar, 10, 2);
+    s.measure_peak = true;
+    let sequence = [
+        (64u16, 1u64, 0.0, true),
+        (66, 2, 0.04, false),
+        (70, 3, 0.04, false),
+        (70, 3, 0.0, false),
+        (220, 4, 0.04, false),
+        (218, 5, 0.04, false),
+        (120, 6, 0.0, true),
+        (122, 7, 0.04, false),
+        (124, 8, 2.0, false),
+        (125, 9, 0.0, false),
+        (0, 10, 0.04, false),
+        (250, 11, 0.0, true),
+    ];
+    let data = sequence
+        .iter()
+        .map(|&(gray, _, _, _)| {
+            let (mut codes, mut bytes) = fixture(&s, true);
+            codes[0].fill(f64::from(gray << 2));
+            for p in bytes[..66 * 50 * 2].as_chunks_mut::<2>().0 {
+                *p = (gray << 2).to_le_bytes();
+            }
+            (codes, bytes)
+        })
+        .collect::<Vec<_>>();
+    let frames = sequence
+        .iter()
+        .zip(&data)
+        .map(
+            |(&(_, source_id, delta_seconds, reset), (_, bytes))| production_proof::HistoryFrame {
+                bytes,
+                source_id,
+                delta_seconds,
+                reset,
+                overlay: None,
+            },
+        )
+        .collect::<Vec<_>>();
+    let positions = (0..49)
+        .flat_map(|y| (0..65).map(move |x| [x, y]))
+        .collect::<Vec<_>>();
+    let actual = production_proof::run_history(
+        ctx,
+        Plan::new(s.clone(), data[0].1.len() as u64)?,
+        &frames,
+        &positions,
+    )?;
+    let mut state = rpv_image::tone::PeakState::new(Default::default())?;
+    let mut pts = 0i64;
+    let mut equal = 0;
+    let mut different = 0;
+    let mut reports = vec![];
+    let transform = Transform::new(s.color, s.target)?;
+    for (index, ((a, (codes, _)), &(_, _, dt, reset))) in
+        actual.iter().zip(&data).zip(&sequence).enumerate()
+    {
+        pts = pts.saturating_add((dt * 1e9f64).round() as i64);
+        let first = finish_reference(
+            &s,
+            vec![transform.decode_rgb(transform.ycbcr_to_rgb([
+                codes[0][0],
+                codes[1][0],
+                codes[2][0],
+            ]))],
+            true,
+        );
+        let bins = first.histogram.unwrap();
+        let peak = state.update(&bins, pts, reset)?;
+        for (&got, expected) in a
+            .histogram
+            .as_ref()
+            .ok_or("history histogram missing")?
+            .iter()
+            .zip(bins)
+        {
+            if got == expected {
+                equal += 1;
+            } else {
+                different += 1;
+            }
+        }
+        for (got, expected) in a
+            .peak
+            .ok_or("history peak missing")?
+            .into_iter()
+            .zip([peak.nits, peak.measured_nits])
+        {
+            if got.is_finite() && (f64::from(got) - expected).abs() <= 1e-4 * expected {
+                equal += 1;
+            } else {
+                different += 1;
+                eprintln!("history{index} peak GPU{got} CPU{expected}");
+            }
+        }
+        let expected = transform
+            .decode_rgb(transform.ycbcr_to_rgb([codes[0][0], codes[1][0], codes[2][0]]))
+            .map(|v| Curve::new(s.tone, peak.nits, s.target).unwrap().map_nits(v));
+        let quantized = transform
+            .encode_rgb(expected)
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor());
+        for (rgb, q) in a.linear.iter().zip(&a.encoded) {
+            for valid in [rgb[3] == 1.0, q[3] == 255] {
+                if valid {
+                    equal += 1;
+                } else {
+                    different += 1;
+                }
+            }
+            for c in 0..3 {
+                let error = (f64::from(rgb[c]) - expected[c]).abs();
+                let limit = if expected[c].abs() <= 0.01 {
+                    1e-6
+                } else {
+                    1e-4 * expected[c].abs()
+                };
+                if rgb[c].is_finite() && error <= limit {
+                    equal += 1;
+                } else {
+                    different += 1;
+                    if different < 12 {
+                        eprintln!("history{index} linear GPU{} CPU{}", rgb[c], expected[c]);
+                    }
+                }
+                if (f64::from(q[c]) - quantized[c]).abs() <= 1.0 {
+                    equal += 1;
+                } else {
+                    different += 1;
+                }
+            }
+        }
+        reports.push(serde_json::json!({"frame":index,"source_id":sequence[index].1,"pts_ns":pts,"reset":reset,"expected_peak":peak.nits,"actual_peak":a.peak,"stage_ns":a.stage_ns,"production_bytes":a.production_bytes,"oracle_bytes":a.oracle_bytes}));
+    }
+    Ok(serde_json::json!({"mode":"history","equal":equal,"different":different,"frames":reports}))
+}
+fn publish(report: &serde_json::Value) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let text = serde_json::to_string_pretty(report)?;
+    if let Some(path) = std::env::args().nth(2) {
+        write_report(path, &text)?;
+    } else {
+        println!("{text}");
+    }
+    if report["different"].as_u64() != Some(0) {
+        return Err("production oracle found differences".into());
+    }
+    Ok(())
+}
+// The recorder's resources must be destroyed before the final validation gate.
+fn checked_history(
+    work: impl FnOnce() -> Result<serde_json::Value, Box<dyn std::error::Error>>,
+    final_check: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let report = work()?;
+    final_check()?;
+    Ok(report)
+}
+fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "tiny".into());
+
+    if mode == "history" {
+        let ctx = Context::new(Permit::from_env()?)?;
+        return publish(&checked_history(
+            || history_check(ctx.clone()),
+            || Ok(ctx.check()?),
+        )?);
+    }
+    let mut cases = vec![];
+    let family = mode.split(':').nth(1).and_then(|v| v.parse::<usize>().ok());
+    let native = mode == "native";
+    match mode.split(':').next().unwrap() {
+        "tiny" => cases.push((settings([8, 8], [8, 8], Packing::Planar, 8, 0), false)),
+        "matrix" => {
+            for (family_index, (packing, depth)) in [
+                (Packing::Planar, 8),
+                (Packing::Nv12, 8),
+                (Packing::P010, 10),
+                (Packing::Planar, 12),
+                (Packing::Gbr, 12),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if family.is_some_and(|f| f != family_index) {
+                    continue;
+                }
+                for (src, dst) in [
+                    ([33, 25], [65, 49]),
+                    ([65, 49], [33, 25]),
+                    ([33, 25], [33, 49]),
+                    ([33, 25], [65, 25]),
+                    ([33, 25], [33, 25]),
+                ] {
+                    for kind in 0..4 {
+                        if packing == Packing::Gbr && kind != 0 {
+                            continue;
+                        }
+                        let mut s = settings(src, dst, packing, depth, kind);
+                        s.dither = kind == 3;
+                        if kind == 2 {
+                            s.target.bit_depth = 10;
+                        }
+                        if kind == 1 {
+                            s.source.crop = [1, 1];
+                            s.source.visible = [src[0] - 2, src[1] - 2];
+                        }
+                        cases.push((s, false));
+                    }
+                }
+            }
+        }
+        "native" => {
+            for (packing, depth) in [(Packing::Nv12, 8), (Packing::P010, 10)] {
+                for kind in [0, 2] {
+                    let mut s = settings([66, 50], [129, 95], packing, depth, kind);
+                    s.source.crop = [1, 1];
+                    s.source.visible = [63, 47];
+                    cases.push((s, false));
+                }
+            }
+        }
+        "letterbox" => {
+            for (src, dst) in [
+                ([33, 25], [33, 25]),
+                ([33, 25], [53, 25]),
+                ([33, 25], [33, 37]),
+                ([65, 49], [53, 37]),
+            ] {
+                let mut s = settings(src, dst, Packing::Planar, 8, 0);
+                s.canvas = [65, 49];
+                s.origin = [(65 - dst[0]) / 2, (49 - dst[1]) / 2];
+                cases.push((s, false));
+            }
+        }
+        "overlay" => {
+            for kind in [0, 2] {
+                for _ in 0..3 {
+                    let mut s = settings([65, 49], [65, 49], Packing::Planar, 10, kind);
+                    s.canvas = [87, 61];
+                    s.origin = [11, 6];
+                    cases.push((s, false));
+                }
+            }
+        }
+        "sampling" => {
+            for depth in [8, 10, 12] {
+                for subsampling in [[1, 0], [0, 1], [0, 0]] {
+                    let mut s = settings([65, 49], [129, 95], Packing::Planar, depth, 0);
+                    s.source.subsampling = subsampling;
+                    cases.push((s, false));
+                }
+            }
+            cases.push((settings([65, 49], [33, 25], Packing::Gbr, 10, 0), false));
+        }
+        "locations" => {
+            for location in [
+                ChromaLocation::Left,
+                ChromaLocation::Center,
+                ChromaLocation::TopLeft,
+                ChromaLocation::Top,
+                ChromaLocation::BottomLeft,
+                ChromaLocation::Bottom,
+            ] {
+                let mut s = settings([66, 50], [129, 95], Packing::Planar, 10, 0);
+                s.source.crop = [1, 1];
+                s.source.visible = [63, 47];
+                s.color.chroma_location = Some(location);
+                cases.push((s, false));
+            }
+        }
+        "peak" => {
+            for kind in [0, 2, 3] {
+                let mut s = settings([66, 50], [65, 49], Packing::Planar, 10, kind);
+                s.measure_peak = true;
+                cases.push((s, true));
+            }
+        }
+        "deband" => {
+            for strength in [0.0, 0.5, 1.0] {
+                let mut s = settings([65, 49], [65, 49], Packing::Planar, 10, 0);
+                s.target.bit_depth = 10;
+                s.deband = rpv_image::noise::Deband {
+                    enabled: true,
+                    radius: 1,
+                    threshold: 0.05,
+                    strength,
+                };
+                cases.push((s, false));
+            }
+        }
+        "4k" => {
+            for (src, dst) in [
+                ([3840, 2160], [2560, 1440]),
+                ([1920, 1080], [3840, 2160]),
+                ([3840, 2160], [3840, 2160]),
+            ] {
+                cases.push((settings(src, dst, Packing::P010, 10, 2), true));
+            }
+        }
+        _ => return Err("expected tiny, matrix or 4k".into()),
+    }
+    if cases.is_empty() {
+        return Err("empty production oracle coverage".into());
+    }
+    let ctx = Context::new(Permit::from_env()?)?;
+    let mut equal = 0;
+    let mut different = 0;
+    let mut max_abs = 0f64;
+    let mut max_relative = 0f64;
+    let mut max_lsb = 0f64;
+    let mut reports = vec![];
+    for (index, (s, flat)) in cases.into_iter().enumerate() {
+        let (codes, bytes) = fixture(&s, flat);
+        let expected = reference(&s, &codes, flat);
+        let [w, h] = s.canvas;
+        let positions = if flat {
+            (0..17)
+                .flat_map(|y| (0..19).map(move |x| [x * (w - 1) / 18, y * (h - 1) / 16]))
+                .collect::<Vec<_>>()
+        } else {
+            (0..h).flat_map(|y| (0..w).map(move |x| [x, y])).collect()
+        };
+        let runner = if native {
+            production_proof::run_native
+        } else {
+            production_proof::run
+        };
+        let overlay = if mode == "overlay" {
+            Some([203.0f32, 100.0, 50.0, [0.0, 0.5, 1.0][index % 3]])
+        } else {
+            None
+        };
+        let plan = Plan::new(s.clone(), if native { 0 } else { bytes.len() as u64 })?;
+        let actual = if let Some(rgba) = overlay {
+            production_proof::run_overlay(ctx.clone(), plan, &bytes, ID, &positions, rgba)?
+        } else {
+            runner(ctx.clone(), plan, &bytes, ID, &positions)?
+        };
+        let t = Transform::new(s.color, s.target)?;
+        let levels = f64::from((1u32 << s.target.bit_depth) - 1);
+        let storage = if s.target.bit_depth > 8 {
+            65535.0
+        } else {
+            255.0
+        };
+        let before = different;
+        if let Some(expected_bins) = expected.histogram {
+            let bins = actual
+                .histogram
+                .as_ref()
+                .ok_or("missing production histogram")?;
+            for (&a, e) in bins.iter().zip(expected_bins) {
+                if a == e {
+                    equal += 1;
+                } else {
+                    different += 1;
+                }
+            }
+            let a = f64::from(actual.peak.ok_or("missing production peak")?[0]);
+            let e = expected.peak.unwrap();
+            let error = (a - e).abs();
+            if a.is_finite() && error <= 1e-4 * e {
+                equal += 1;
+            } else {
+                different += 1;
+                eprintln!("peak GPU{a} CPU{e}");
+            }
+        }
+        let blend = |rgb: [f64; 3]| {
+            if let Some(o) = overlay {
+                std::array::from_fn(|c| {
+                    rgb[c] * (1.0 - f64::from(o[3])) + f64::from(o[c]) * f64::from(o[3])
+                })
+            } else {
+                rgb
+            }
+        };
+        let encoded_reference = if !flat {
+            let mut canvas = vec![[s.target.black_nits; 3]; (w * h) as usize];
+            for y in 0..s.output[1] {
+                for x in 0..s.output[0] {
+                    canvas[((y + s.origin[1]) * w + x + s.origin[0]) as usize] =
+                        expected.linear[(y * s.output[0] + x) as usize];
+                }
+            }
+            let canvas = canvas
+                .into_iter()
+                .map(|rgb| t.encode_rgb(blend(rgb)))
+                .collect::<Vec<_>>();
+            Some(rpv_image::noise::deband(&canvas, w, h, s.deband)?)
+        } else {
+            None
+        };
+        for (i, &[x, y]) in positions.iter().enumerate() {
+            let inside = x >= s.origin[0]
+                && y >= s.origin[1]
+                && x < s.origin[0] + s.output[0]
+                && y < s.origin[1] + s.output[1];
+            let e = if !inside {
+                [s.target.black_nits; 3]
+            } else {
+                expected.linear[if flat {
+                    0
+                } else {
+                    ((y - s.origin[1]) * s.output[0] + x - s.origin[0]) as usize
+                }]
+            };
+            let e = blend(e);
+            let encoded = encoded_reference
+                .as_ref()
+                .map_or_else(|| t.encode_rgb(e), |all| all[(y * w + x) as usize]);
+            for valid in [
+                actual.linear[i][3] == 1.0,
+                actual.encoded[i][3] == if s.target.bit_depth > 8 { 65535 } else { 255 },
+            ] {
+                if valid {
+                    equal += 1;
+                } else {
+                    different += 1;
+                }
+            }
+            for c in 0..3 {
+                let a = f64::from(actual.linear[i][c]);
+                let error = (a - e[c]).abs();
+                max_abs = max_abs.max(error);
+                if e[c].abs() > 0.01 {
+                    max_relative = max_relative.max(error / e[c].abs());
+                }
+                let limit = if e[c].abs() <= 0.01 {
+                    1e-6
+                } else {
+                    1e-4 * e[c].abs()
+                };
+                if a.is_finite() && error <= limit {
+                    equal += 1;
+                } else {
+                    different += 1;
+                    if different < 12 {
+                        eprintln!(
+                            "case{index} linear {x},{y}/{c}: GPU {a} CPU {} error{error} limit{limit}",
+                            e[c]
+                        );
+                    }
+                }
+                let noise = if s.dither {
+                    rpv_image::noise::dither(x, y, ID, s.target.bit_depth) * levels
+                } else {
+                    0.0
+                };
+                let q = (encoded[c].clamp(0.0, 1.0) * levels + noise + 0.5)
+                    .floor()
+                    .clamp(0.0, levels);
+                let a = (f64::from(actual.encoded[i][c]) / storage * levels).round();
+                let error = (a - q).abs();
+                max_lsb = max_lsb.max(error);
+                if error <= 1.0 {
+                    equal += 1;
+                } else {
+                    different += 1;
+                    if different < 12 {
+                        eprintln!("case{index} quant {x},{y}/{c}: GPU {a} CPU {q}");
+                    }
+                }
+            }
+        }
+        reports.push(serde_json::json!({"case":index,"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
+    }
+    let report = serde_json::to_string_pretty(
+        &serde_json::json!({"mode":mode,"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
+    )?;
+    if let Some(path) = std::env::args().nth(2) {
+        write_report(path, &report)?;
+    } else {
+        println!("{report}");
+    }
+    if different > 0 {
+        return Err(format!("{different} components differ").into());
+    }
+    ctx.check()?;
+    Ok(())
+}
+
+fn write_report(path: String, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::from(
+                if matches!(
+                    error.downcast_ref::<rpv_image_vk::Error>(),
+                    Some(rpv_image_vk::Error::Guard(_))
+                ) {
+                    75
+                } else {
+                    1
+                },
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_validation_after_recorder_cleanup_is_terminal() {
+        let error = std::cell::Cell::new(false);
+        let result = checked_history(
+            || {
+                error.set(true);
+                Ok(serde_json::json!({"different":0}))
+            },
+            || {
+                if error.get() {
+                    Err("validation during resource cleanup".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err(), "teardown validation was silently accepted");
+    }
+    #[test]
+    fn optional_deband_fixture_detects_skipping_the_filter_beyond_one_lsb() {
+        let mut s = settings([65, 49], [65, 49], Packing::Planar, 10, 0);
+        s.target.bit_depth = 10;
+        s.deband = rpv_image::noise::Deband {
+            enabled: true,
+            radius: 1,
+            threshold: 0.05,
+            strength: 1.0,
+        };
+        let (codes, _) = fixture(&s, false);
+        let oracle = reference(&s, &codes, false);
+        let transform = Transform::new(s.color, s.target).unwrap();
+        let encoded = oracle
+            .linear
+            .into_iter()
+            .map(|v| transform.encode_rgb(v))
+            .collect::<Vec<_>>();
+        let filtered = rpv_image::noise::deband(&encoded, 65, 49, s.deband).unwrap();
+        let differences = encoded
+            .iter()
+            .flatten()
+            .zip(filtered.iter().flatten())
+            .filter(|(a, b)| {
+                ((*a * 1023.0 + 0.5).floor() - (*b * 1023.0 + 0.5).floor()).abs() > 1.0
+            })
+            .count();
+        assert!(
+            differences > 50,
+            "fixture only exercises bypass/unchanged pixels: {differences}"
+        );
+    }
+    #[test]
+    fn all_upload_layouts_include_the_final_unaligned_byte() {
+        for (packing, depth) in [
+            (Packing::Planar, 8),
+            (Packing::Nv12, 8),
+            (Packing::P010, 10),
+            (Packing::Planar, 12),
+            (Packing::Gbr, 12),
+        ] {
+            let s = settings([33, 25], [33, 25], packing, depth, 0);
+            let (codes, bytes) = fixture(&s, false);
+            let components = codes.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(bytes.len(), components * if depth > 8 { 2 } else { 1 });
+            let last = codes[2].last().unwrap();
+            let expected = (*last as u16) << if packing == Packing::P010 { 6 } else { 0 };
+            if depth > 8 {
+                assert_eq!(&bytes[bytes.len() - 2..], &expected.to_le_bytes());
+            } else {
+                assert_eq!(*bytes.last().unwrap(), expected as u8);
+            }
+        }
+    }
+}
