@@ -1,3 +1,20 @@
+## Estado atual — 09/11 07h01: integração CPU pronta, última repetição externa em curso
+
+- Branch main; sem push. Fase 6 fechada no commit7627a79, ampliada agora para104 arquivos/294.087 pacotes iguais/0diferentes. FourCC RIFF conhecido ignora caixa; MPEG-4 AVI segue o VOP nas flags e na busca interleaved/NI, com4.096 probes/256KiB por operação e commit atômico da busca. Fuzz final AVI8.091.524/ASF1.684.060 mutações em600s, zero pânico.
+- Etapa4.C1 feita: placa→CPU própria→ponte paraVP8,MPEG-1/2/4,Theora,ProRes,DNxHD/HR,VC-1 progressivo suportado eVP9. Nenhuma ligação H264/HEVC/AV1 CPU. Novo adaptadorVC1 com drain e transação porAU; Unsupported cai para ponte, Invalid entrega saída completa pendente e espera chave sem queda permanente. Replay64MiB/16.384 pacotes; saída64quadros/128MiB; filas anteriores preservadas também em fallback subsequente. Revisão independente sem bloqueadores, regressões vermelho→verde.
+- 215 testes normais CPU, Clippy workspace/all-targets/-Dwarnings, fmt, Windows check e build do player verdes. 12fixtures/80quadros iguais, repetição apósflush e worker atéEOF. Corpus635arquivos/9.644quadros iguais/0diferentes; 43quadros VC1 entrelaçado iguais na queda real. Última repetição após o último ajuste do facade ainda em `target/phase4-player-20261109/external-final-facade.log`; não marcar4.C2 até seu exit0.
+- Fuzz VC1 final26.719/600s, zero pânico e fonte exata; tentativas AVI cuja fonte mudou foram descartadas. Provas/fontes/binários e logs completos em `target/phase4-player-20261109/frozen/`; aceitação porcrate em `fuzz-accepted.json`.
+- Guardas3.8→A.3→capturas7→timing7 continuam ativas, esperando tela; quatro manifestos/1.954pins intactos. Nenhuma GPU/janela/áudio físico nesta frente; zero Xid no journal desde05h16. Preservar `scripts/__pycache__/` alheio.
+- Cota semanal84% usada na leitura09:54UTC; parar em95%, reserva5% intocada. Novo binário compilado sem instalar/promover os candidatos gráficos congelados.
+
+## Próximo
+
+Conferir a última repetição externa4.C2, congelar índice de evidência e marcar o plano `docs/plans/2026-11-09-fase6-e-video-cpu-player.md`; commit local de fechamento. Depois acompanhar3.8→A.3→7.8 já armadas e corrigir reprovação real quando a guarda liberar. Fase4 inteira permanece aberta para outros codecs e desempenho1080p/4K.
+
+## Estacionamento desta integração
+
+- RCV de testeSMM0005 entrega24pacotes e retornaInvalid noEOF da ponte; reproduzido naAPI e naCLIFFmpeg. Sem tolerância silenciosa: original permanece falha. RemuxMKV tem os mesmos24payloads verificados byte a byte e24quadros iguais ao crate, contado no gate externo. Corrigir o demux genéricoRCV não integra o escopo dos seis contêineres nem o gate desta ligaçãoCPU.
+
 ## Estado atual — 09/11 05h53: fase 6 fechada, vídeo CPU a seguir
 
 - main, commits locais, sem push. Fase 6: 103 arquivos, 294.059 pacotes iguais, zero diferentes; seis campanhas finais de 600 s/zero pânicos. Plano `docs/plans/2026-11-09-fase6-e-video-cpu-player.md`, etapas 6.1/6.2 feitas. Evidência `target/phase6-20261109/audit.json`, `fuzz-accepted.json`, fontes/checker congelados em `frozen/`.

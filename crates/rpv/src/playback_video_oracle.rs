@@ -1,0 +1,558 @@
+//! CPU-only proofs through the exact video facade used by the media worker.
+use super::*;
+
+pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(relative);
+    inputs_path(&path)
+}
+fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
+    let mut source = crate::playback_source::open(path).unwrap();
+    let info = source
+        .demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut packets = Vec::new();
+    while let Some(packet) = source.demux.read_packet().unwrap_or_else(|e| {
+        panic!(
+            "{} after {} selected packets: {e}",
+            path.display(),
+            packets.len()
+        )
+    }) {
+        if packet.stream == info.index {
+            packets.push(packet);
+        }
+    }
+    assert!(!packets.is_empty(), "{}", path.display());
+    (info, packets)
+}
+pub(super) fn fixtures() -> [&'static str; 12] {
+    [
+        "rpv-vp8/tests/data/tiny.ivf",
+        "rpv-mpeg2v/tests/data/syn.m2v",
+        "rpv-mpeg2v/tests/data/tiny.m1v",
+        "rpv-mpeg4v/tests/data/tiny.avi",
+        "rpv-theora/tests/data/tiny.ogv",
+        "rpv-prores/tests/data/prores-422.mov",
+        "rpv-prores/tests/data/prores-4444.mov",
+        "rpv-dnxhd/tests/data/dnxhr-hqx.mov",
+        "rpv-vp9sw/tests/data/tiny.webm",
+        "rpv-vc1/tests/data/main-b.rcv",
+        "rpv-vc1/tests/data/SA00040.vc1",
+        "rpv-vc1/tests/data/SA00050.vc1",
+    ]
+}
+#[test]
+fn approved_cpu_formats_do_not_enter_the_bridge() {
+    for path in fixtures() {
+        let (info, _) = inputs(path);
+        let video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{path}: {:?}", info.codec);
+    }
+}
+
+type Record = (i64, u32, u32, String, (u8, u8, u8, bool), String);
+pub(super) fn record(frame: VideoFrame) -> Record {
+    let bytes: Vec<u8> = frame
+        .planes
+        .iter()
+        .flat_map(|p| p.data.iter().copied())
+        .collect();
+    (
+        frame.pts,
+        frame.width,
+        frame.height,
+        format!("{:?}", frame.format),
+        (
+            frame.color.matrix,
+            frame.color.primaries,
+            frame.color.transfer,
+            frame.color.full_range,
+        ),
+        rpv_bridge::md5(&bytes),
+    )
+}
+fn reference<D: VideoDecoder>(
+    mut decoder: D,
+    info: &StreamInfo,
+    packets: &[Packet],
+    bootstrap: bool,
+    finish: impl FnOnce(&mut D) -> Result<()>,
+) -> Vec<Record> {
+    let mut frames = Vec::new();
+    if bootstrap && !info.extradata.is_empty() {
+        decoder
+            .send(&Packet {
+                stream: info.index,
+                pts: None,
+                dts: None,
+                duration: None,
+                keyframe: false,
+                data: info.extradata.clone(),
+            })
+            .unwrap();
+    }
+    for packet in packets {
+        decoder.send(packet).unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            frames.push(record(frame));
+        }
+    }
+    finish(&mut decoder).unwrap();
+    while let Some(frame) = decoder.receive().unwrap() {
+        frames.push(record(frame));
+    }
+    assert!(!frames.is_empty());
+    frames
+}
+pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
+    match &info.codec {
+        Codec::Vp8 => reference(rpv_vp8::Decoder::new(), info, packets, false, |_| Ok(())),
+        Codec::Mpeg1 | Codec::Mpeg2 => {
+            reference(rpv_mpeg2v::Decoder::new(), info, packets, true, |d| {
+                d.drain()
+            })
+        }
+        Codec::Mpeg4Asp => reference(rpv_mpeg4v::Decoder::new(), info, packets, true, |d| {
+            d.drain()
+        }),
+        Codec::Theora => reference(
+            rpv_theora::Decoder::new(&info.extradata).unwrap(),
+            info,
+            packets,
+            false,
+            |_| Ok(()),
+        ),
+        Codec::ProRes => reference(rpv_prores::Decoder::new(), info, packets, false, |_| Ok(())),
+        Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
+            reference(rpv_mpeg4v::Decoder::new(), info, packets, false, |d| {
+                d.drain()
+            })
+        }
+        Codec::Other(name) if name == "dnxhd" => {
+            reference(rpv_dnxhd::Decoder::new(), info, packets, false, |_| Ok(()))
+        }
+        Codec::Vc1 => reference(
+            rpv_vc1::Decoder::new(info).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
+        Codec::Other(name) if name == "wmv3" => reference(
+            rpv_vc1::Decoder::new(info).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
+        Codec::Vp9 => reference(rpv_vp9sw::Decoder::new(), info, packets, false, |_| Ok(())),
+        other => panic!("missing direct crate oracle {other:?}"),
+    }
+}
+fn actual(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
+    let mut frames = Vec::new();
+    for packet in packets {
+        video.send(packet).unwrap();
+        while let Some(frame) = video.receive().unwrap() {
+            let Frame::Cpu(frame) = frame else {
+                panic!("CPU-only proof")
+            };
+            frames.push(record(frame));
+        }
+        assert_eq!(video.backend(), "native");
+    }
+    video.finish().unwrap();
+    while let Some(frame) = video.receive().unwrap() {
+        let Frame::Cpu(frame) = frame else {
+            panic!("CPU-only proof")
+        };
+        frames.push(record(frame));
+    }
+    frames
+}
+#[test]
+fn player_framemd5_pts_formats_and_flush_equal_the_direct_crates() {
+    for path in fixtures() {
+        let (info, packets) = inputs(path);
+        let want = expected(&info, &packets);
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(actual(&mut video, &packets), want, "{path}");
+        video.flush();
+        assert!(video.receive().unwrap().is_none());
+        assert_eq!(
+            actual(&mut video, &packets),
+            want,
+            "{path} after seek/flush"
+        );
+        println!(
+            "{path}: {} identical frames, PTS/format/color/drain/flush equal",
+            want.len()
+        );
+    }
+}
+#[test]
+fn corrupt_native_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs(fixtures()[0]);
+    let mut video = Video::new(&info, None).unwrap();
+    video.send(&packets[0]).unwrap();
+    let Frame::Cpu(first) = video.receive().unwrap().unwrap() else {
+        panic!()
+    };
+    let want = record(first).5;
+    let mut bad = packets[1].clone();
+    bad.data = vec![0];
+    assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+    assert_eq!(video.backend(), "native");
+    for packet in &packets[1..] {
+        assert!(!packet.keyframe);
+        video.send(packet).unwrap();
+        assert!(video.receive().unwrap().is_none());
+    }
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    let Frame::Cpu(frame) = video.receive().unwrap().unwrap() else {
+        panic!()
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, want);
+}
+
+#[test]
+fn empty_packets_cannot_grow_the_replay_without_bound() {
+    let (info, packets) = inputs(fixtures()[0]);
+    let mut video = Video::new(&info, None).unwrap();
+    video.remember(&packets[0]);
+    let mut empty = packets[1].clone();
+    empty.data.clear();
+    for _ in 0..16385 {
+        video.remember(&empty);
+    }
+    assert!(video.replay.is_empty());
+    video.fallback().unwrap();
+    video.send(&packets[1]).unwrap();
+    assert!(video.receive().unwrap().is_none());
+    video.send(&packets[0]).unwrap();
+    assert!(!video.waiting_keyframe);
+    video.finish().unwrap();
+    assert!(video.receive().unwrap().is_some());
+}
+
+#[path = "../../../tests/support/video_oracle.rs"]
+mod corpus;
+#[test]
+#[ignore = "external: approved pinned video corpora through the CPU player facade"]
+fn approved_external_vectors_equal_direct_crates() {
+    use std::{fs, io::Read};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut cases = Vec::new();
+    let mut excluded = Vec::new();
+    let mpeg2: String = include_str!("../../rpv-mpeg2v/tests/data/fate-manifest.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|line| {
+            let p: Vec<_> = line.split_whitespace().collect();
+            format!("{}  {}\n", p[1], p[0])
+        })
+        .collect();
+    cases.extend(corpus::verify_corpus(&root.join("target/fate/mpeg2"), &mpeg2).unwrap());
+    for (directory, manifest) in [
+        (
+            "target/fate/mpeg4",
+            include_str!("../../rpv-mpeg4v/tests/data/fate-manifest.sha256"),
+        ),
+        (
+            "target/281",
+            include_str!("../../rpv-mpeg4v/tests/data/feature-manifest.sha256"),
+        ),
+        (
+            "target/fate/vp3",
+            include_str!("../../rpv-theora/tests/data/fate-manifest.sha256"),
+        ),
+        (
+            "target/fate/prores",
+            include_str!("../../rpv-prores/tests/data/fate-manifest.sha256"),
+        ),
+        (
+            "target/fate/dnxhd",
+            include_str!("../../rpv-dnxhd/tests/data/fate-manifest.sha256"),
+        ),
+        (
+            "target/fate/vc1",
+            include_str!("../../rpv-vc1/tests/data/fate-manifest.sha256"),
+        ),
+    ] {
+        for path in corpus::verify_corpus(&root.join(directory), manifest).unwrap() {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let reason = if directory == "target/fate/mpeg4"
+                && (name.ends_with(".mp4")
+                    || name.contains("sstp")
+                    || name.contains("reserved-color-tags")
+                    || name == "xvid_vlc_trac7411.h263")
+            {
+                Some("outside the approved MPEG4 subset")
+            } else if name == "SMM0005.rcv" {
+                Some(
+                    "bridge vc1test demux returns Invalid after all 24 packets at clean EOF; the same 24 packet payloads are tested in the pinned MKV remux",
+                )
+            } else if name == "vp31.avi" {
+                Some("VP3 is not in the authorized player codec list")
+            } else if name == "SA10143.vc1" || name == "ilaced_twomv.vc1" {
+                Some("interlaced VC1 is tested separately through bridge fallback")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                excluded.push((path, reason));
+            } else {
+                cases.push(path);
+            }
+        }
+    }
+    let remux = root.join("target/phase4-player-20261109/remux/SMM0005.mkv");
+    let (_, remux_packets) = inputs_path(&remux);
+    let original = fs::read(root.join("target/fate/vc1/SMM0005.rcv")).unwrap();
+    let mut offset = 8 + u32::from_le_bytes(original[4..8].try_into().unwrap()) as usize + 24;
+    for packet in &remux_packets {
+        let length = u32::from_le_bytes([
+            original[offset],
+            original[offset + 1],
+            original[offset + 2],
+            0,
+        ]) as usize;
+        assert_eq!(packet.data, original[offset + 8..offset + 8 + length]);
+        offset += 8 + length;
+    }
+    assert_eq!(remux_packets.len(), 24);
+    assert_eq!(offset, original.len());
+    cases.push(remux);
+    let vp8 = root.join("target/vp8fate");
+    for row in include_str!("../../rpv-vp8/tests/data/fate-manifest.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let fields: Vec<_> = row.split_whitespace().collect();
+        let path = vp8.join(fields[0]);
+        assert_eq!(
+            rpv_bridge::md5(&fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))),
+            fields[1]
+        );
+        cases.push(path);
+    }
+    let mut vp9_members = 0;
+    for directory in ["fate", "libvpx"] {
+        let prefix = format!("test-data/conformance/vp9/{directory}/");
+        let manifest: String = include_str!("../../../scripts/conformance.sha256")
+            .lines()
+            .filter_map(|line| {
+                let (hash, path) = line.split_once("  ")?;
+                let name = path.strip_prefix(&prefix)?;
+                (!name.ends_with("md5sum")).then(|| format!("{hash}  {name}\n"))
+            })
+            .collect();
+        for path in corpus::verify_corpus(&root.join(&prefix), &manifest).unwrap() {
+            vp9_members += 1;
+            let mut header = [0; 32];
+            fs::File::open(&path)
+                .unwrap()
+                .read_exact(&mut header)
+                .unwrap();
+            let count = if &header[..4] == b"DKIF" {
+                u32::from_le_bytes(header[24..28].try_into().unwrap())
+            } else if header[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+                inputs_path(&path).1.len() as u32
+            } else {
+                panic!("unexpected pinned VP9 container: {}", path.display())
+            };
+            if count > 0 && count <= 200 {
+                cases.push(path);
+            } else {
+                excluded.push((path,"VP9 long/unspecified-count vector: existing crate proof retained; player gate uses complete <=200-frame IVF / <=200-packet WebM vectors"));
+            }
+        }
+    }
+    assert_eq!(vp9_members, 592);
+    let mut results = Vec::new();
+    let mut total = 0;
+    let out = root.join("target/phase4-player-20261109");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("external-exclusions.json"),
+        serde_json::to_string_pretty(&excluded).unwrap(),
+    )
+    .unwrap();
+    for path in cases {
+        let (info, packets) = inputs_path(&path);
+        let want = expected(&info, &packets);
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{}", path.display());
+        let got = actual(&mut video, &packets);
+        assert_eq!(got, want, "{}", path.display());
+        total += want.len();
+        println!(
+            "{}: {} identical complete frames",
+            path.display(),
+            want.len()
+        );
+        results.push(serde_json::json!({"path":path,"codec":format!("{:?}",info.codec),"packets":packets.len(),"frames":want.len(),"different":0,"hashes":got}));
+        fs::write(
+            out.join("external-results.json"),
+            serde_json::to_string(&results).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(
+        results.len() >= 100 && total >= 2000,
+        "incomplete player corpus"
+    );
+    println!(
+        "{} complete files, {total} identical frames, 0 different",
+        results.len()
+    );
+}
+
+#[test]
+fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
+    for relative in fixtures() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(relative);
+        let (info, packets) = inputs_path(&path);
+        let want = expected(&info, &packets);
+        let mut media = crate::playback::Decoder::open(&path).unwrap();
+        assert_eq!(media.video.backend(), "native");
+        let mut got = Vec::new();
+        let mut pumps = 0;
+        loop {
+            while let Some(frame) = media.pending.pop_front() {
+                let Frame::Cpu(frame) = frame else {
+                    panic!("CPU-only media proof")
+                };
+                got.push(record(frame));
+            }
+            if media.eof {
+                break;
+            }
+            media.pump(1_000_000.0, false, 1).unwrap();
+            pumps += 1;
+            assert!(pumps < 10000, "media worker failed to reach EOF");
+        }
+        assert_eq!(got, want, "{relative}: full media worker");
+    }
+}
+
+#[test]
+fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
+    let (info, packets) = inputs(fixtures()[0]);
+    let mut video = Video::new(&info, None).unwrap();
+    for i in 0..96 {
+        let mut key = packets[0].clone();
+        key.pts = Some(i);
+        key.keyframe = i == 0;
+        video.remember(&key);
+    }
+    video.fallback().unwrap();
+    assert!(video.buffered.is_empty());
+    assert!(video.waiting_keyframe);
+    let mut key = packets[0].clone();
+    key.pts = Some(1000);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    assert_eq!(video.receive().unwrap().unwrap().pts(), 1000);
+}
+
+#[test]
+#[ignore = "external: pinned interlaced VC-1 must fall back to the bridge without picture loss"]
+fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fate/vc1");
+    corpus::verify_corpus(
+        &root,
+        include_str!("../../rpv-vc1/tests/data/fate-manifest.sha256"),
+    )
+    .unwrap();
+    for name in ["SA10143.vc1", "ilaced_twomv.vc1"] {
+        let (info, packets) = inputs_path(&root.join(name));
+        let want = reference(
+            BridgeVideoDecoder::new(&info).unwrap(),
+            &info,
+            &packets,
+            false,
+            |d| d.finish(),
+        );
+        let mut video = Video::new(&info, None).unwrap();
+        let mut got = Vec::new();
+        for packet in &packets {
+            video.send(packet).unwrap();
+            while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+                got.push(record(frame));
+            }
+        }
+        video.finish().unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+        assert_eq!(video.backend(), "ffmpeg");
+        assert_eq!(got, want, "{name}");
+        println!("{name}: {} bridge-identical fallback frames", got.len());
+    }
+}
+
+#[test]
+fn corrupt_vc1_packet_preserves_complete_output_before_reference_reset() {
+    let (info, packets) = inputs("rpv-vc1/tests/data/SA00040.vc1");
+    let want = expected(&info, &packets[..2]);
+    assert_eq!(want.len(), 2);
+    for fallback in [false, true] {
+        let mut video = Video::new(&info, None).unwrap();
+        video.send(&packets[0]).unwrap();
+        video.send(&packets[1]).unwrap();
+        let Some(Frame::Cpu(first)) = video.receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(record(first), want[0]);
+        let mut bad = packets[2].clone();
+        bad.data.extend_from_slice(&[0, 0, 1, 0x0e]);
+        assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+        if fallback {
+            video.fallback().unwrap();
+        }
+        video.finish().unwrap();
+        let Some(Frame::Cpu(held)) = video.receive().unwrap() else {
+            panic!("previous complete picture lost")
+        };
+        assert_eq!(record(held), want[1]);
+        assert!(video.receive().unwrap().is_none());
+        assert_eq!(video.backend(), if fallback { "ffmpeg" } else { "native" });
+    }
+}
+
+#[test]
+fn corrupt_native_recovery_keeps_bounded_output_and_accepts_a_new_key() {
+    let (info, packets) = inputs(fixtures()[0]);
+    let mut video = Video::new(&info, None).unwrap();
+    for i in 0..96 {
+        let mut key = packets[0].clone();
+        key.pts = Some(i);
+        video.send(&key).unwrap();
+    }
+    let mut bad = packets[1].clone();
+    bad.data = vec![0];
+    assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+    let mut pts = Vec::new();
+    while let Some(frame) = video.receive().unwrap() {
+        pts.push(frame.pts());
+    }
+    assert_eq!(pts, (0..64).collect::<Vec<_>>());
+    let mut key = packets[0].clone();
+    key.pts = Some(1000);
+    video.send(&key).unwrap();
+    assert_eq!(video.receive().unwrap().unwrap().pts(), 1000);
+    assert_eq!(video.backend(), "native");
+}

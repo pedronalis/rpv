@@ -1,9 +1,12 @@
 //! Progressive VC-1 / WMV3 decoding and header parsing.
 //!
-//! Simple/Main and progressive Advanced pictures are exposed through the
-//! low-level modules. Interlaced picture decoding and a player VideoDecoder
-//! adapter are outside the approved scope.
+//! Simple/Main and progressive Advanced pictures expose a bounded streaming
+//! VideoDecoder over the proved low-level routines. Interlaced pictures remain
+//! Unsupported in this adapter, with the player delegating them to the bridge.
 #![forbid(unsafe_code)]
+
+mod decoder;
+pub use decoder::Decoder;
 
 mod acdata;
 pub mod advanced;

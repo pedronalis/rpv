@@ -343,7 +343,10 @@ fn pcm_name(bits: u16) -> &'static str {
 }
 
 pub fn video(bytes: [u8; 4]) -> Codec {
-    if let Some((_, name)) = VIDEO.iter().find(|(tag, _)| *tag == bytes) {
+    if let Some((_, name)) = VIDEO
+        .iter()
+        .find(|(tag, _)| tag.eq_ignore_ascii_case(&bytes))
+    {
         return by_name(name);
     }
     // FFmpeg's table is ASCII; a printable unknown tag keeps its spelling so failures are
@@ -432,5 +435,24 @@ mod tests {
         assert_eq!(audio(0x0001, 8), Codec::Other("pcm_u8".into()));
         assert_eq!(audio(0x0001, 16), Codec::Pcm);
         assert_eq!(audio(0x0001, 24), Codec::Other("pcm_s24le".into()));
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+    #[test]
+    fn known_video_fourccs_are_case_insensitive_like_the_bridge() {
+        for &(tag, name) in VIDEO {
+            if tag.iter().all(u8::is_ascii_alphanumeric) {
+                assert_eq!(
+                    video(tag.map(|b| b.to_ascii_lowercase())),
+                    by_name(name),
+                    "{tag:?}"
+                );
+            }
+        }
+        assert_eq!(video(*b"xvid"), Codec::Mpeg4Asp);
+        assert_eq!(video(*b"zZzZ"), Codec::Other("zZzZ".into()));
     }
 }

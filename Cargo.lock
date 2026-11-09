@@ -1515,6 +1515,7 @@ dependencies = [
  "rpv-avi",
  "rpv-bridge",
  "rpv-core",
+ "rpv-dnxhd",
  "rpv-dts",
  "rpv-dvbsub",
  "rpv-flac",
@@ -1524,17 +1525,24 @@ dependencies = [
  "rpv-mkv",
  "rpv-mp3",
  "rpv-mp4",
+ "rpv-mpeg2v",
+ "rpv-mpeg4v",
  "rpv-ogg",
  "rpv-opus",
  "rpv-pcm",
  "rpv-pgs",
+ "rpv-prores",
  "rpv-ps",
  "rpv-text",
+ "rpv-theora",
  "rpv-truehd",
  "rpv-ts",
+ "rpv-vc1",
  "rpv-vkvideo",
  "rpv-vobsub",
  "rpv-vorbis",
+ "rpv-vp8",
+ "rpv-vp9sw",
  "rpv-webvtt",
  "serde_json",
  "wayland-client",
@@ -1873,6 +1881,7 @@ dependencies = [
 name = "rpv-vc1"
 version = "0.1.0"
 dependencies = [
+ "rpv-bridge",
  "rpv-core",
 ]
 

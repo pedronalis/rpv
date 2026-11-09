@@ -177,3 +177,19 @@ fn truncated_fragment_keeps_every_available_byte_like_the_bridge() {
         "dab5797dbd5102c228aa901eda82123b"
     );
 }
+
+#[test]
+fn riff_codec_tags_keep_their_meaning_in_lowercase() {
+    for (tag, expected) in [
+        (*b"xvid", Codec::Mpeg4Asp),
+        (*b"davc", Codec::H264),
+        (*b"wvc1", Codec::Vc1),
+        (*b"dvr ", Codec::Mpeg2),
+    ] {
+        assert_eq!(bmp_codec(u32::from_le_bytes(tag)), expected);
+    }
+    assert_eq!(
+        bmp_codec(u32::from_le_bytes(*b"zZzZ")),
+        Codec::Other("zZzZ".into())
+    );
+}

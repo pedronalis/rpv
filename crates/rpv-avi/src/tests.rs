@@ -311,3 +311,90 @@ fn seek_lands_on_the_previous_keyframe() {
     let packet = demux.read_packet().unwrap().unwrap();
     assert!(packet.dts.unwrap() <= 1);
 }
+
+#[test]
+fn mpeg4_picture_header_classifies_keys_even_when_an_index_disagrees() {
+    let mut data = build(&Spec {
+        audio: false,
+        video_frames: 3,
+        ..Spec::default()
+    });
+    let at = data.windows(4).position(|w| w == b"strf").unwrap();
+    data[at + 8 + 16..at + 8 + 20].copy_from_slice(b"xvid");
+    let mut demux = AviDemuxer::from_bytes(data).unwrap();
+    let payloads = [
+        vec![0, 0, 1, 0xb6, 0x16, 0x4f],
+        vec![0, 0, 1, 0xb6, 0x80],
+        vec![0, 0, 1, 0xb6, 0x40],
+    ];
+    for (i, data) in payloads.into_iter().enumerate() {
+        demux.emit(0, data, i as i64, 1, i != 0, false).unwrap();
+    }
+    let flags: Vec<_> = demux.queue.iter().map(|p| p.keyframe).collect();
+    assert_eq!(flags, vec![true, false, false]);
+}
+
+fn mpeg4_wrong_index_fixture() -> Vec<u8> {
+    let mut hdrl = chunk(b"avih", &avih(1, 3, true));
+    let mut stream = chunk(b"strh", &strh(b"vids", b"xvid", 1, 10, 3, 0));
+    let mut format = bitmap(2, 2);
+    format[16..20].copy_from_slice(b"xvid");
+    stream.extend(chunk(b"strf", &format));
+    hdrl.extend(list(b"strl", &stream));
+    let hdrl = list(b"hdrl", &hdrl);
+    let movi_at = 12 + hdrl.len() + 8;
+    let mut movi = b"movi".to_vec();
+    let mut idx = Vec::new();
+    for (i, kind) in [0, 0x40, 0].into_iter().enumerate() {
+        let offset = movi.len();
+        let payload = [0, 0, 1, 0xb6, kind];
+        movi.extend(chunk(b"00dc", &payload));
+        idx.extend_from_slice(b"00dc");
+        idx.extend_from_slice(&u32le(if i == 1 { 0x10 } else { 0 }));
+        idx.extend_from_slice(&u32le(offset as u32));
+        idx.extend_from_slice(&u32le(payload.len() as u32));
+    }
+    let mut body = b"AVI ".to_vec();
+    body.extend(hdrl);
+    body.extend(chunk(b"LIST", &movi));
+    body.extend(chunk(b"idx1", &idx));
+    let data = chunk(b"RIFF", &body);
+    assert_eq!(&data[movi_at..movi_at + 4], b"movi");
+    data
+}
+
+#[test]
+fn mpeg4_seek_uses_picture_keys_in_both_indexed_modes() {
+    let data = mpeg4_wrong_index_fixture();
+    for ni in [false, true] {
+        let mut demux = AviDemuxer::from_bytes(data.clone()).unwrap();
+        demux.non_interleaved = ni;
+        for (ms, want) in [(120, 0), (0, 0), (220, 2)] {
+            demux
+                .seek(Duration::from_millis(ms), SeekMode::Keyframe)
+                .unwrap();
+            let packet = demux.read_packet().unwrap().unwrap();
+            assert_eq!(packet.dts, Some(want), "NI={ni} seek={ms}");
+            assert!(packet.keyframe);
+        }
+    }
+}
+
+#[test]
+fn an_adversarial_mpeg4_index_has_a_bounded_seek_cost() {
+    for ni in [false, true] {
+        let mut demux = AviDemuxer::from_bytes(mpeg4_wrong_index_fixture()).unwrap();
+        demux.non_interleaved = ni;
+        let p = demux.tracks[0].index[1];
+        demux.tracks[0].index = (0..4097)
+            .map(|i| IndexEntry { timestamp: i, ..p })
+            .collect();
+        assert!(
+            matches!(
+                demux.seek(Duration::from_secs(1000), SeekMode::Keyframe),
+                Err(Error::Invalid(_))
+            ),
+            "NI={ni} unbounded key scan accepted"
+        );
+    }
+}

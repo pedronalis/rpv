@@ -695,3 +695,32 @@ RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ogg --lib tests::
 ```
 
 For each other container mutation campaign substitute the crate in the FLV command. Corpus discovery/counts are pinned by the evidence scripts; a missing/zero-case corpus does not satisfy the proof. Normal fixtures stay below 1 MiB per crate, with provenance under each `tests/data/README.md`. Six final 600s campaigns had zero panics: AVI8536683, TS977034, PS924865, Ogg1083978, ASF1128327, FLV3686163 mutations. Earlier runs with subsequent source edits are preserved as superseded, not counted as final.
+
+## Approved CPU video in the player (2026-11-09)
+
+`Video` uses Vulkan first, then the approved native software factory, then the bridge. The new factory covers VP8, MPEG-1/2, MPEG-4 ASP/H.263, Theora, ProRes, DNxHD/HR, progressive VC-1/WMV3 and VP9. H264/HEVC/AV1 software crates are not connected. Unsupported at send/receive/drain replays a bounded GOP into the next backend. Invalid preserves complete pending pictures, resets references and waits for a new key without permanently selecting the bridge. Input replay is bounded by 16384 packets/64 MiB including packet overhead; recovery output is bounded by 64 pictures/128 MiB.
+
+Normal tests use twelve small versioned inputs (80 pictures), repeat the exact pictures/PTS/format/color after flush, and also exercise the actual demux/media worker to EOF. The VC-1 adapter adds literal FFmpeg hashes, AU transaction/header ordering, retryable drain and held-output regressions. Corrupt/Unsupported/budget tests exercise the player facade, including all three Unsupported stages with a real VP8 decoder. No GPU or audio device is initialized.
+
+```sh
+/tmp/rpv-cpu cargo test --release -j4 -p rpv-vp8 -p rpv-mpeg2v -p rpv-mpeg4v -p rpv-theora -p rpv-prores -p rpv-dnxhd -p rpv-vc1 -p rpv-vp9sw -p rpv-avi -p rpv-asf
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::approved_external_vectors_equal_direct_crates -- --ignored --exact --nocapture
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::interlaced_vc1_falls_back_with_the_complete_bridge_output -- --ignored --exact --nocapture
+RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-vc1 --test player streaming_mutation_campaign -- --ignored --exact --nocapture
+```
+
+The external player test verifies the existing pinned corpora before decoding. The measured gate is **635 complete files/9644 pictures/zero differences** against independent direct crate constructors, with PTS, pixel format and color included. VP8 is 17/844, MPEG-2 is 9/444, MPEG-4/H263 is 13/865, Theora is 2/18, ProRes is 8/15, DNxHD/HR is 9/32, progressive VC-1 is 6/184 and VP9 is 571/7242. VP9 validates all 592 identities but excludes 21 long/unspecified-count inputs from this player gate; they retain their separate full crate proof. VP3, four MPEG-4 variants outside the approved subset and the two interlaced VC-1 files are explicitly listed in `external-exclusions.json`. Interlaced VC-1 is separately verified through actual bridge fallback (43 pictures), not credited as native progressive output. This is an integration proof, not a new real-time performance claim.
+
+One original test container, `SMM0005.rcv`, yields all 24 payloads then Invalid at EOF in both the bridge and the FFmpeg CLI. The original failed run is retained. Recreate the tested alternative container with:
+
+```sh
+mkdir -p target/phase4-player-20261109/remux
+/tmp/rpv-cpu /usr/bin/ffmpeg -nostdin -hide_banner -v warning -fflags +genpts -r 25 -i target/fate/vc1/SMM0005.rcv -map 0:v:0 -c:v copy -y target/phase4-player-20261109/remux/SMM0005.mkv
+```
+
+The player test independently compares every remux payload to the pinned original RCV packet bytes and requires all 24 packets and exact consumption of the original. It never treats the original EOF error as successful demux. All decoded pictures then match the direct crate. The FFmpeg command may report its known input EOF error even with exit zero; the byte/count assertions are mandatory.
+
+RIFF follow-up: known video tags are ASCII case-insensitive, unknown spellings are preserved, and DVR maps to MPEG2. AVI derives MPEG-4 key flags from VOP headers even when idx1 disagrees, following the [FFmpeg parser output policy](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0/libavformat/demux.c). Both AVI seek modes share anchor selection with at most 4096 candidate probes/256 KiB across the entire operation; exceeding the bound fails explicitly before committing any seek state. The post-review pktcmp repetition is 104 positive files/294087 identical packets/zero differences, plus the same explicit no-A/V negative.
+
+Evidence is under `target/phase4-player-20261109`: `external-results.json`, per-frame hashes, `external-exclusions.json`, `packets-postreview/results.json`, normal/check logs, red/green regressions, per-crate fuzz source snapshots, and `frozen/` with source, normal fixtures, binaries and complete quiet-run logs. Protected graphical candidates and their 1954 pins stay unchanged. Phase 4 as a whole remains open for the other codecs and 1080p/4K real-time measurements.

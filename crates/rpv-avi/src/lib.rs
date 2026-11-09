@@ -1100,12 +1100,12 @@ impl AviDemuxer {
         match self.tracks[track_index].kind {
             StreamKind::Video => {
                 let info = mpeg4::inspect(&self.tracks[track_index].codec, &data);
-                // Without an index FFmpeg's AVI demuxer still classifies an MPEG-4 frame
-                // by its VOP header, so B frames are not keyframes.
-                let keyframe = if self.tracks[track_index].index.is_empty()
-                    && self.tracks[track_index].codec == Codec::Mpeg4Asp
-                {
-                    info.pict_type.is_none_or(|pict| pict == 1)
+                // FFmpeg's parser classifies MPEG-4 access units even when idx1 disagrees.
+                let keyframe = if self.tracks[track_index].codec == Codec::Mpeg4Asp {
+                    info.pict_type.map_or(
+                        keyframe || self.tracks[track_index].index.is_empty(),
+                        |pict| pict == 1,
+                    )
                 } else {
                     keyframe
                 };
@@ -1485,12 +1485,34 @@ impl AviDemuxer {
         }
     }
 
-    fn seek_entry(&self, track_index: usize, target: i64, keyframes: bool) -> Option<usize> {
-        let entries = &self.tracks[track_index].index;
+    fn seek_entry(
+        input: &mut Input,
+        track: &Track,
+        target: i64,
+        keyframes: bool,
+        budget: &mut usize,
+    ) -> Result<Option<usize>> {
+        let entries = &track.index;
+        // A seek shares 4096 probes across all tracks: at most 256 KiB of key headers.
+        let mut is_key = |entry: &IndexEntry| -> Result<bool> {
+            *budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| invalid("AVI seek key probe budget"))?;
+            if track.codec == Codec::Mpeg4Asp
+                && let Ok(data) = input.read(
+                    entry.pos.saturating_add(CHUNK_HEADER),
+                    u64::from(entry.size).min(64),
+                )
+                && let Some(pict) = mpeg4::inspect(&track.codec, &data).pict_type
+            {
+                return Ok(pict == 1);
+            }
+            Ok(entry.keyframe)
+        };
         if entries.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut lo = 0usize;
+        let mut lo = 0;
         let mut hi = entries.len();
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -1501,17 +1523,22 @@ impl AviDemuxer {
             }
         }
         if !keyframes {
-            return Some(lo.saturating_sub(1));
+            return Ok(Some(lo.saturating_sub(1)));
         }
         let mut i = lo;
         while i > 0 {
             i -= 1;
-            if entries[i].keyframe {
-                return Some(i);
+            if is_key(&entries[i])? {
+                return Ok(Some(i));
             }
         }
         // Before the first keyframe there is nothing decodable; start at the first one.
-        entries.iter().position(|entry| entry.keyframe)
+        for (i, entry) in entries.iter().enumerate() {
+            if is_key(entry)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1584,11 +1611,9 @@ impl Demuxer for AviDemuxer {
 
     fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
         self.build_scan_index();
-        if self.non_interleaved {
-            return self.seek_non_interleaved(to, mode);
-        }
         let micros = to.as_micros().min(i64::MAX as u128) as i64;
-        let mut positions: Vec<(usize, u64)> = Vec::new();
+        let mut budget = 4096;
+        let mut positions = Vec::new();
         for (i, track) in self.tracks.iter().enumerate() {
             if track.index.is_empty() {
                 continue;
@@ -1601,92 +1626,19 @@ impl Demuxer for AviDemuxer {
                 track.time_base.den,
             ) * i64::from(track.sample_size.max(1));
             let keyframes = track.kind == StreamKind::Video || matches!(mode, SeekMode::Keyframe);
-            if let Some(entry) = self.seek_entry(i, target, keyframes) {
-                let pos = track.index[entry].pos;
-                positions.push((i, pos));
+            if let Some(entry) =
+                Self::seek_entry(&mut self.input, track, target, keyframes, &mut budget)?
+            {
+                positions.push((i, track.index[entry].pos, track.index[entry].timestamp));
             }
         }
-        if positions.is_empty() {
+        let Some(pos_min) = positions.iter().map(|&(_, pos, _)| pos).min() else {
             return Ok(());
-        }
-        let pos_min = positions.iter().map(|&(_, pos)| pos).min().unwrap_or(0);
-        for (i, _) in positions {
-            let (target, unit, offset) = {
-                let track = &self.tracks[i];
-                (
-                    rescale(
-                        micros,
-                        1,
-                        1_000_000,
-                        track.time_base.num,
-                        track.time_base.den,
-                    ) * i64::from(track.sample_size.max(1)),
-                    i64::from(track.sample_size.max(1)),
-                    self.seek_entry(
-                        i,
-                        rescale(
-                            micros,
-                            1,
-                            1_000_000,
-                            track.time_base.num,
-                            track.time_base.den,
-                        ) * i64::from(track.sample_size.max(1)),
-                        track.kind == StreamKind::Video || matches!(mode, SeekMode::Keyframe),
-                    )
-                    .map(|entry| track.index[entry].timestamp),
-                )
-            };
-            let track = &mut self.tracks[i];
-            if let Some(timestamp) = offset {
-                track.frame_offset = timestamp;
-            }
-            let _ = (target, unit);
-            track.splitter = audio::Splitter::default();
-            track.packed = None;
-        }
-        self.queue.clear();
-        self.pcm = None;
-        self.cursor = Cursor {
-            segment: 0,
-            at: 0,
-            stack: Vec::new(),
         };
-        self.cursor.reset(&self.segments, pos_min);
-        Ok(())
-    }
-}
-
-impl AviDemuxer {
-    fn seek_non_interleaved(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
-        let micros = to.as_micros().min(i64::MAX as u128) as i64;
-        for track in &mut self.tracks {
-            if track.index.is_empty() {
-                continue;
-            }
-            let target = rescale(
-                micros,
-                1,
-                1_000_000,
-                track.time_base.num,
-                track.time_base.den,
-            ) * i64::from(track.sample_size.max(1));
-            let mut lo = 0usize;
-            let mut hi = track.index.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if track.index[mid].timestamp <= target {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let mut entry = lo.saturating_sub(1);
-            if track.kind == StreamKind::Video || matches!(mode, SeekMode::Keyframe) {
-                while entry > 0 && !track.index[entry].keyframe {
-                    entry -= 1;
-                }
-            }
-            track.frame_offset = track.index[entry].timestamp;
+        // Commit only after every track's anchor has been selected successfully.
+        for (i, _, timestamp) in positions {
+            let track = &mut self.tracks[i];
+            track.frame_offset = timestamp;
             track.remaining = 0;
             track.packet_size = 0;
             track.splitter = audio::Splitter::default();
@@ -1694,6 +1646,14 @@ impl AviDemuxer {
         }
         self.queue.clear();
         self.pcm = None;
+        if !self.non_interleaved {
+            self.cursor = Cursor {
+                segment: 0,
+                at: 0,
+                stack: Vec::new(),
+            };
+            self.cursor.reset(&self.segments, pos_min);
+        }
         Ok(())
     }
 }

@@ -1266,7 +1266,8 @@ impl AsfDemuxer {
 }
 
 fn bmp_codec(tag: u32) -> Codec {
-    match &tag.to_le_bytes() {
+    let raw = tag.to_le_bytes();
+    match &raw.map(|byte| byte.to_ascii_uppercase()) {
         b"WMV1" => Codec::Other("wmv1".into()),
         b"WMV2" => Codec::Other("wmv2".into()),
         b"WMV3" => Codec::Other("wmv3".into()),
@@ -1276,14 +1277,14 @@ fn bmp_codec(tag: u32) -> Codec {
         b"MP42" => Codec::Other("msmpeg4v2".into()),
         b"MPG4" | b"MP41" => Codec::Other("msmpeg4v1".into()),
         b"MP4S" | b"XVID" | b"DIVX" | b"DX50" | b"FMP4" => Codec::Mpeg4Asp,
-        b"H264" | b"h264" | b"X264" | b"x264" | b"avc1" | b"DAVC" | b"VSSH" => Codec::H264,
+        b"H264" | b"X264" | b"AVC1" | b"DAVC" | b"VSSH" => Codec::H264,
         b"HEVC" | b"H265" => Codec::Hevc,
         b"MJPG" => Codec::Other("mjpeg".into()),
         b"MSS1" => Codec::Other("mss1".into()),
         b"MSS2" => Codec::Other("mss2".into()),
         b"CVID" => Codec::Other("cinepak".into()),
-        b"DVR " => Codec::Other("mpeg2video".into()),
-        bytes => Codec::Other(String::from_utf8_lossy(bytes).into_owned()),
+        b"DVR " => Codec::Mpeg2,
+        _ => Codec::Other(String::from_utf8_lossy(&raw).into_owned()),
     }
 }
 
