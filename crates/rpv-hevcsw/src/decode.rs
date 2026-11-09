@@ -576,9 +576,14 @@ impl<'a> PictureDecoder<'a> {
                 "HEVC separate colour planes or unknown chroma format".into(),
             ));
         }
-        if pic_w == 0 || pic_h == 0 || pic_w.checked_mul(pic_h).is_none_or(|v| v > 16_777_216) {
-            return Err(Error::Invalid(
-                "HEVC picture dimensions exceed limit".into(),
+        if pic_w == 0 || pic_h == 0 {
+            return Err(Error::Invalid("HEVC picture has no samples".into()));
+        }
+        // A valid stream above this area (8K needs level 6.x) is a capacity
+        // limit, not corruption: callers may hand it to another decoder.
+        if pic_w.checked_mul(pic_h).is_none_or(|v| v > 16_777_216) {
+            return Err(Error::Unsupported(
+                "HEVC picture area exceeds software decoder capacity".into(),
             ));
         }
         let ctu = 1usize

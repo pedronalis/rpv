@@ -88,6 +88,12 @@ impl Decoder {
             .flat_map(|f| &f.planes)
             .map(|p| p.data.len())
             .sum();
+        if bytes > 64 * 1024 * 1024 {
+            // One picture alone can never fit: a capacity limit, not corruption.
+            return Err(Error::Unsupported(
+                "HEVC picture exceeds software output capacity".into(),
+            ));
+        }
         if self.ready.len() >= 64 || queued.saturating_add(bytes) > 64 * 1024 * 1024 {
             return Err(Error::Invalid("HEVC software output queue limit".into()));
         }
@@ -301,6 +307,12 @@ impl Decoder {
                     .checked_mul(h.div_ceil(sy))
                     .and_then(|c| c.checked_mul(2)?.checked_add(y)?.checked_mul(2))
             });
+            if bytes.is_none_or(|v| v > byte_limit as u64) {
+                // One picture alone can never fit: a capacity limit, not corruption.
+                return Err(Error::Unsupported(
+                    "HEVC picture exceeds software reconstruction capacity".into(),
+                ));
+            }
             retained = bytes
                 .and_then(|v| retained.checked_add(v))
                 .ok_or_else(|| Error::Invalid("HEVC batch dimensions overflow".into()))?;
@@ -987,6 +999,67 @@ mod contracts {
                 .run_jobs(vec![make_job(), make_job()], 12288)
                 .is_err()
         );
+    }
+    fn tiny_params() -> (Params, Picture) {
+        let mut parser = Parser::new(&info()).unwrap();
+        let mut params = None;
+        let mut picture = None;
+        for event in parser.push(&packet()).unwrap() {
+            match event {
+                Event::Params(p) => params = Some(p),
+                Event::Decode(p) if picture.is_none() => picture = Some(p),
+                _ => {}
+            }
+        }
+        (prepare_params(params.unwrap()), picture.unwrap())
+    }
+    /// Valid HEVC above the software capacity (8K needs level 6.x) is not a
+    /// corrupt stream: the player must hand it to another decoder instead of
+    /// waiting forever for a keyframe this decoder will never accept.
+    #[test]
+    fn picture_area_above_capacity_is_unsupported_not_invalid() {
+        let (params, _) = tiny_params();
+        let mut sps = params.sps.as_ref().clone();
+        sps.data.pic_width_in_luma_samples = 8192;
+        sps.data.pic_height_in_luma_samples = 2064;
+        assert!(matches!(
+            decode::PictureDecoder::new(&sps, &params.pps),
+            Err(Error::Unsupported(_))
+        ));
+        sps.data.pic_width_in_luma_samples = 0;
+        assert!(matches!(
+            decode::PictureDecoder::new(&sps, &params.pps),
+            Err(Error::Invalid(_))
+        ));
+    }
+    #[test]
+    fn one_picture_above_the_batch_budget_is_unsupported() {
+        let (p, picture) = tiny_params();
+        let job = Job {
+            picture,
+            sps: p.sps.clone(),
+            pps: p.pps.clone(),
+            deps: vec![],
+            ref_jobs: vec![],
+            crop: crop_of(&p.sps),
+        };
+        let decoder = Decoder::with_threads(&info(), 2).unwrap();
+        // One 64x64 4:2:0 reconstruction retains 12288 bytes of u16 planes.
+        assert!(matches!(
+            decoder.run_jobs(vec![job], 12287),
+            Err(Error::Unsupported(_))
+        ));
+    }
+    #[test]
+    fn one_output_frame_above_the_queue_budget_is_unsupported() {
+        let mut decoder = Decoder::new(&info()).unwrap();
+        let mut huge = frame();
+        huge.planes[0].data.resize(64 * 1024 * 1024 + 1, 0);
+        assert!(matches!(
+            decoder.queue_frame(huge),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(decoder.ready.is_empty());
     }
     #[test]
     fn mismatched_luma_chroma_depths_are_rejected_before_reconstruction() {
