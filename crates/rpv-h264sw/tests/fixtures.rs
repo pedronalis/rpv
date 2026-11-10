@@ -241,3 +241,88 @@ fn default_scaling_fallback_matches_pinned_oracle() {
         }
     }
 }
+
+/// Reads the oracle of `name` next to it and verifies the stream.
+fn verify_named(name: &str) {
+    let hashes = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.md5")),
+    )
+    .unwrap();
+    verify(&format!("{name}.h264"), &hashes);
+}
+
+#[test]
+fn lossless_matches_pinned_oracle() {
+    // qpprime_y_zero_transform_bypass_flag with QP 0: every macroblock
+    // bypasses scaling and transform, intra vertical/horizontal blocks
+    // decode the residual DPCM (clause 8.5.15); all three samplings, 8 and
+    // 10 bit, odd crops, I/P/B with 8x8 transforms.
+    for pix in [
+        "yuv420p",
+        "yuv420p10le",
+        "yuv422p",
+        "yuv422p10le",
+        "yuv444p",
+        "yuv444p10le",
+    ] {
+        for entropy in ["cavlc", "cabac"] {
+            verify_named(&format!("{pix}-{entropy}-lossless"));
+        }
+    }
+}
+
+#[test]
+fn x264_before_151_lossless_matches_pinned_oracle() {
+    // The SEI names x264 build 150: FFmpeg predicts lossless Intra_8x8
+    // vertical/horizontal blocks from unfiltered references, as those
+    // encoders did; these oracles differ from the normative decode.
+    verify_named("yuv420p10le-cabac-lossless-x264old");
+    verify_named("yuv444p-cavlc-lossless-x264old");
+}
+
+#[test]
+fn x264_build_applies_from_the_picture_that_follows_its_sei() {
+    // The build-150 lossless IDR (the first access unit of the 4:4:4
+    // x264old fixture, whose pixels depend on the pre-151 deviations)
+    // followed by a stream whose SEI names build 165. The IDR is emitted
+    // when the next stream arrives; it must still decode with build 150,
+    // as FFmpeg does, not with the build of the stream after it.
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let read = |name: &str| std::fs::read(data.join(name)).unwrap();
+    let old = read("yuv444p-cavlc-lossless-x264old.h264");
+    let idr = &old[..8418];
+    assert_eq!(&old[8418..8422], [0, 0, 0, 1], "first access unit boundary");
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("x264-build-switch.h264");
+    std::fs::write(&path, [idr, &read("yuv444p-cavlc-lossless.h264")].concat()).unwrap();
+    let md5 = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
+    let old = md5("yuv444p-cavlc-lossless-x264old.md5");
+    let frame0 = old.lines().find(|l| !l.starts_with('#')).unwrap();
+    let hashes = format!("{frame0}\n{}", md5("yuv444p-cavlc-lossless.md5"));
+    verify(path.to_str().unwrap(), &hashes);
+}
+
+#[test]
+fn chroma422_tools_matches_pinned_oracle() {
+    // The 4:4:4 tools settings on 4:2:2 with an odd height crop.
+    for name in [
+        "yuv422p-cavlc-tools",
+        "yuv422p-cabac-tools",
+        "yuv422p10le-cavlc-tools",
+        "yuv422p10le-cabac-tools",
+    ] {
+        verify_named(name);
+    }
+}
+
+#[test]
+fn chroma444_odd_crop_matches_pinned_oracle() {
+    // 49x37: odd crop on both axes, B frames, every partition.
+    for name in [
+        "yuv444p-cavlc-odd",
+        "yuv444p-cabac-odd",
+        "yuv444p10le-cavlc-odd",
+        "yuv444p10le-cabac-odd",
+    ] {
+        verify_named(name);
+    }
+}

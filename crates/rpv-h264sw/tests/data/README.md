@@ -43,6 +43,18 @@ Oracle files were generated with native pixel format, no conversion:
 /usr/bin/ffmpeg -v error -threads 2 -i INPUT -map 0:v:0 -f framemd5 OUTPUT.md5
 ```
 
+## 4:2:2, 4:4:4 and lossless fixtures
+
+The `yuv422p*`, `yuv444p*` and `yuv420p*-cqm` streams carry their exact
+generation command, SHA-256, size and frame count in `chroma-generation.json`
+and `chroma444-generation.json`. The lossless (`*-lossless*`), 4:2:2 `*-tools`
+and 4:4:4 `*-odd` streams added in 4.H4 are recorded the same way in
+`lossless-generation.json`, written by `scripts/gen-h264-lossless-fixtures.py`
+(byte-reproducible with /usr/bin/ffmpeg 9.0.2, x264 core 165). The two
+`*-x264old` streams rename the SEI encoder version to core 150 so the
+pre-151 x264 decoding deviations are exercised; their oracle is FFmpeg's
+decode of the renamed stream.
+
 ## Table provenance
 
 Entropy tables and generation scripts originate from quarantined GLM commit

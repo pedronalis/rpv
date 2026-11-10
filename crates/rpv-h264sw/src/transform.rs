@@ -183,6 +183,87 @@ pub fn reconstruct_4x4(
     Ok(idct_4x4(&d))
 }
 
+/// Rejects a transform-bypass level outside the coefficient range of
+/// clause 7.4.5.3 for the bit depth, as the scaling paths do.
+fn check_levels(c: &[i32], depth: u32) -> Result<()> {
+    let limit = coefficient_limit(depth)?;
+    if c.iter()
+        .any(|v| i64::from(*v) < -limit || i64::from(*v) >= limit)
+    {
+        return Err(invalid("bypass level out of bit-depth range"));
+    }
+    Ok(())
+}
+
+/// The residual of a 4x4 block when TransformBypassModeFlag is 1
+/// (clause 8.5.12): `rij = cij`, the inverse zig-zag scan of the levels
+/// without scaling or transform.
+pub fn bypass_4x4(c: &[i32; 16], depth: u32) -> Result<[[i32; 4]; 4]> {
+    check_levels(c, depth)?;
+    let mut r = [[0i32; 4]; 4];
+    for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
+        r[i][j] = c[idx];
+    }
+    Ok(r)
+}
+
+/// The residual of an 8x8 block when TransformBypassModeFlag is 1
+/// (clause 8.5.13): the inverse 8x8 zig-zag scan of the levels.
+pub fn bypass_8x8(c: &[i32; 64], depth: u32) -> Result<[[i32; 8]; 8]> {
+    check_levels(c, depth)?;
+    let mut r = [[0i32; 8]; 8];
+    for (idx, &(i, j)) in ZIGZAG8_TO_POSITION.iter().enumerate() {
+        r[i][j] = c[idx];
+    }
+    Ok(r)
+}
+
+/// The Intra_16x16 DC values when TransformBypassModeFlag is 1 (clause
+/// 8.5.10): `dcY = c`, in the raster order `luma_dc_16x16` returns.
+pub fn bypass_luma_dc(c: &[i32; 16], depth: u32) -> Result<[i32; 16]> {
+    let r = bypass_4x4(c, depth)?;
+    Ok(std::array::from_fn(|k| r[k / 4][k % 4]))
+}
+
+/// The chroma DC values when TransformBypassModeFlag is 1 (clause
+/// 8.5.11): `dcC = c`, the raster 2x2 (equation 8-304) or the 2x4 of
+/// equation 8-305, in the block order `chroma_dc_2x2`/`chroma_dc_2x4`
+/// return.
+pub fn bypass_chroma_dc(c: &[i32; 16], chroma422: bool, depth: u32) -> Result<[i32; 8]> {
+    check_levels(c, depth)?;
+    let mut out = [0; 8];
+    if chroma422 {
+        // Row k of the 4x2 array holds c[scan[2k]] and c[scan[2k + 1]].
+        let scan = [0, 2, 1, 5, 3, 6, 4, 7];
+        for (blk, slot) in out.iter_mut().enumerate() {
+            *slot = c[scan[blk]];
+        }
+    } else {
+        out[..4].copy_from_slice(&c[..4]);
+    }
+    Ok(out)
+}
+
+/// The intra residual transform-bypass decoding of clause 8.5.15: with
+/// `horizontal` each row accumulates left to right (equation 8-413),
+/// otherwise each column top to bottom (equation 8-412).
+pub fn bypass_dpcm<const W: usize>(r: &mut [[i32; W]], horizontal: bool) {
+    if horizontal {
+        for row in r.iter_mut() {
+            for j in 1..W {
+                row[j] += row[j - 1];
+            }
+        }
+    } else {
+        for i in 1..r.len() {
+            let (done, rest) = r.split_at_mut(i);
+            for (value, above) in rest[0].iter_mut().zip(&done[i - 1]) {
+                *value += above;
+            }
+        }
+    }
+}
+
 /// Sign factor of the 4x4 Hadamard matrix of equation 8-320,
 /// `[[1,1,1,1],[1,1,-1,-1],[1,-1,-1,1],[1,-1,1,-1]]`. With the row/column
 /// bits `i = 2*i1 + i0` and `k = 2*k1 + k0`, the sign is negative iff
@@ -529,6 +610,46 @@ mod tests {
     use super::*;
 
     const FLAT16: [u8; 16] = [16; 16];
+
+    #[test]
+    fn bypass_places_levels_by_the_zigzag_without_scaling() {
+        let c: [i32; 16] = std::array::from_fn(|k| k as i32 - 8);
+        let r = bypass_4x4(&c, 8).unwrap();
+        for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
+            assert_eq!(r[i][j], c[idx]);
+        }
+        let dc = bypass_luma_dc(&c, 8).unwrap();
+        assert_eq!(dc[1], c[1], "raster (0, 1) is scan position 1");
+        assert_eq!(dc[4], c[2], "raster (1, 0) is scan position 2");
+        let mut c8 = [0i32; 64];
+        c8[3] = 7;
+        assert_eq!(bypass_8x8(&c8, 10).unwrap()[2][0], 7);
+        assert!(bypass_4x4(&[1 << 15; 16], 8).is_err());
+    }
+
+    #[test]
+    fn bypass_chroma_dc_keeps_the_dc_block_assignment() {
+        let c: [i32; 16] = std::array::from_fn(|k| 10 + k as i32);
+        assert_eq!(
+            bypass_chroma_dc(&c, false, 8).unwrap()[..4],
+            [10, 11, 12, 13]
+        );
+        // Equation 8-305 with Figure 8-7(b): c1 is block 2, c2 block 1.
+        assert_eq!(
+            bypass_chroma_dc(&c, true, 8).unwrap(),
+            [10, 12, 11, 15, 13, 16, 14, 17]
+        );
+    }
+
+    #[test]
+    fn bypass_dpcm_accumulates_along_the_prediction_direction() {
+        let mut r = [[1, 2, 3], [4, 5, 6]];
+        bypass_dpcm(&mut r, false);
+        assert_eq!(r, [[1, 2, 3], [5, 7, 9]]);
+        let mut r = [[1, 2, 3], [4, 5, 6]];
+        bypass_dpcm(&mut r, true);
+        assert_eq!(r, [[1, 3, 6], [4, 9, 15]]);
+    }
 
     #[test]
     fn chroma422_dc_scan_and_scaling_cross_the_qpdc36_boundary() {

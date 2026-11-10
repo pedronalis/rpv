@@ -31,7 +31,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 21] {
+pub(super) fn fixtures() -> [&'static str; 22] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -51,11 +51,13 @@ pub(super) fn fixtures() -> [&'static str; 21] {
         "../test-data/hevc.mkv",
         "rpv-av1sw/tests/data/tiny.ivf",
         // H.264: Hi10p 4:2:0 with weighted prediction, 8 bit with B
-        // reordering, 4:2:2 and 4:4:4 10 bit (Annex B), MKV avcC 8 bit.
+        // reordering, 4:2:2 and 4:4:4 10 bit (Annex B), 4:4:4 lossless
+        // (transform bypass), MKV avcC 8 bit.
         "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
         "rpv-h264sw/tests/data/synth-high8-cabac.h264",
         "rpv-h264sw/tests/data/yuv422p10le-cabac.h264",
         "rpv-h264sw/tests/data/yuv444p10le-cavlc-tools.h264",
+        "rpv-h264sw/tests/data/yuv444p-cabac-lossless.h264",
         "../test-data/h264.mkv",
     ]
 }

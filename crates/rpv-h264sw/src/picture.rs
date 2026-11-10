@@ -131,6 +131,16 @@ pub struct Picture {
     pub mvd: Vec<[[u8; 2]; 2]>,
     /// constrained_intra_pred_flag of the active PPS.
     pub constrained: bool,
+    /// qpprime_y_zero_transform_bypass_flag: macroblocks with QP'Y equal
+    /// to 0 bypass scaling and transform (clause 8.5.12,
+    /// TransformBypassModeFlag).
+    pub bypass: bool,
+    /// The stream names an x264 build older than 151 in its SEI: the
+    /// encoder predicted lossless Intra_8x8 vertical/horizontal blocks
+    /// from unfiltered references and derived the 4:4:4 CABAC 8x8
+    /// coded_block_flag context from non-8x8 neighbours as unavailable.
+    /// FFmpeg decodes such streams as the encoder wrote them.
+    pub x264_old: bool,
 }
 
 impl Picture {
@@ -215,7 +225,14 @@ impl Picture {
             motion: vec![Motion::default(); width_mbs * height_mbs * 16],
             mvd: vec![[[0; 2]; 2]; width_mbs * height_mbs * 16],
             constrained: false,
+            bypass: sps.qp_bypass,
+            x264_old: false,
         }
+    }
+
+    /// TransformBypassModeFlag of a macroblock with QP'Y `qp`.
+    pub fn transform_bypass(&self, qp: u8) -> bool {
+        self.bypass && qp == 0
     }
 
     pub fn availability(&self, mb_x: usize, mb_y: usize) -> MbAvailability {
@@ -304,9 +321,14 @@ impl Picture {
         plane: usize,
     ) -> (Option<u8>, Option<u8>) {
         let base = 16 * plane;
+        let cur_intra = self.mb[mb].intra;
         let across = |n: usize, blk: usize| -> u8 {
             let state = &self.mb[n];
-            if state.pcm {
+            if self.x264_old && !state.transform8 {
+                // Old x264 wrote these flags as if the neighbour were
+                // unavailable: coded for an intra macroblock, I_PCM or not.
+                u8::from(cur_intra)
+            } else if state.pcm {
                 1
             } else if state.transform8 {
                 state.nnz[base + blk]
@@ -621,6 +643,7 @@ pub fn decode_picture(
     offsets: &[u32],
     inter: &[Option<&crate::inter::InterCtx<'_>>],
     progress: &mut RowProgress,
+    x264_build: Option<u32>,
 ) -> Result<Picture> {
     let bounds = slice_bounds(
         slices,
@@ -628,6 +651,7 @@ pub fn decode_picture(
     )?;
     let mut pic = Picture::new(sps);
     pic.constrained = pps.constrained_intra;
+    pic.x264_old = x264_build.is_some_and(|build| build < 151);
     for (index, slice) in slices.iter().enumerate() {
         let start = *offsets
             .get(index)
@@ -944,6 +968,7 @@ fn write_inter(
     if residual.is_none() {
         state.nnz = [0; 48];
     }
+    let bypass = pic.transform_bypass(qp);
     for plane in 0..luma_planes(pic) {
         let pred = if plane == 0 {
             &mb.pred_luma
@@ -953,7 +978,7 @@ fn write_inter(
         let levels = residual.map(|r| r.plane(plane)).transpose()?;
         let qp_p = plane_qp(pic, pps, qp, plane);
         write_inter_plane(
-            pic, plane, mb_addr, pred, cbp_luma, levels, qp_p, scaling, transform8,
+            pic, plane, mb_addr, pred, cbp_luma, levels, qp_p, scaling, transform8, bypass,
         )?;
     }
     if pic.chroma444 {
@@ -976,6 +1001,7 @@ fn write_inter_plane(
     qp: u32,
     scaling: &Scaling,
     transform8: bool,
+    bypass: bool,
 ) -> Result<()> {
     let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
     let max = pic.sample_max();
@@ -997,11 +1023,12 @@ fn write_inter_plane(
                 let Some(residual) = residual else {
                     return Err(invalid("coded pattern without residual"));
                 };
-                let r = transform::reconstruct_8x8(
+                let r = residual8(
                     &residual.luma8[blk].coeff,
                     qp,
                     scaling.list8(plane, true)?,
                     depth,
+                    bypass,
                 )?;
                 for y in 0..8 {
                     for x in 0..8 {
@@ -1026,12 +1053,13 @@ fn write_inter_plane(
             let Some(residual) = residual else {
                 return Err(invalid("coded pattern without residual"));
             };
-            let r = transform::reconstruct_4x4(
+            let r = residual4(
                 &residual.luma[blk].coeff,
                 qp,
                 scaling.list4(plane, true),
                 false,
                 depth,
+                bypass,
             )?;
             for i in 0..4 {
                 for j in 0..4 {
@@ -1059,6 +1087,7 @@ fn write_inter_chroma(
 ) -> Result<()> {
     let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
     let max = pic.sample_max();
+    let bypass = pic.transform_bypass(qp);
     // Chroma: prediction plus DC and AC residuals.
     let stride = pic.chroma_stride;
     let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
@@ -1087,23 +1116,10 @@ fn write_inter_chroma(
             let Some(residual) = residual else {
                 return Err(invalid("coded pattern without residual"));
             };
-            let dc = chroma_dc(pic, &residual.chroma_dc[comp].coeff, qp_c, scale)?;
-            for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
-                let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
-                let mut coeff = [0i32; 16];
-                coeff[0] = dc_blk;
-                if cbp_chroma == 2 {
-                    coeff[1..].copy_from_slice(&residual.chroma[comp][blk].coeff[..15]);
-                }
-                {
-                    let r =
-                        transform::reconstruct_4x4(&coeff, qp_c, scale, true, pic.depth_chroma)?;
-                    for y in 0..4 {
-                        for x in 0..4 {
-                            block[by + y][bx + x] =
-                                clip_sample(max, block[by + y][bx + x], r[y][x]);
-                        }
-                    }
+            let r = chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass)?;
+            for (row, r_row) in block.iter_mut().zip(&r).take(pic.chroma_mb_height) {
+                for (v, &r) in row.iter_mut().zip(r_row) {
+                    *v = clip_sample(max, *v, r);
                 }
             }
         }
@@ -1114,6 +1130,76 @@ fn write_inter_chroma(
         }
     }
     Ok(())
+}
+
+/// The residual of one 4x4 block (clause 8.5.12): scaled and inverse
+/// transformed, or with TransformBypassModeFlag the levels themselves.
+fn residual4(
+    coeff: &[i32; 16],
+    qp: u32,
+    scale: &LevelScale,
+    dc_pre_dequant: bool,
+    depth: u32,
+    bypass: bool,
+) -> Result<[[i32; 4]; 4]> {
+    if bypass {
+        transform::bypass_4x4(coeff, depth)
+    } else {
+        transform::reconstruct_4x4(coeff, qp, scale, dc_pre_dequant, depth)
+    }
+}
+
+/// The residual of one 8x8 block (clause 8.5.13), bypass included.
+fn residual8(
+    coeff: &[i32; 64],
+    qp: u32,
+    scale: &LevelScale8,
+    depth: u32,
+    bypass: bool,
+) -> Result<[[i32; 8]; 8]> {
+    if bypass {
+        transform::bypass_8x8(coeff, depth)
+    } else {
+        transform::reconstruct_8x8(coeff, qp, scale, depth)
+    }
+}
+
+/// The (MbWidthC)x(MbHeightC) residual `rMb` of one chroma component of
+/// 4:2:0/4:2:2 (clause 8.5.4 steps 1 and 2): the DC values, then each 4x4
+/// block with its AC levels, without scaling or transform under
+/// TransformBypassModeFlag.
+fn chroma_residual(
+    pic: &Picture,
+    residual: &Residual,
+    comp: usize,
+    cbp_chroma: u8,
+    qp_c: u32,
+    scale: &LevelScale,
+    bypass: bool,
+) -> Result<[[i32; 8]; 16]> {
+    let dc = if bypass {
+        transform::bypass_chroma_dc(
+            &residual.chroma_dc[comp].coeff,
+            pic.chroma_mb_height == 16,
+            pic.depth_chroma,
+        )?
+    } else {
+        chroma_dc(pic, &residual.chroma_dc[comp].coeff, qp_c, scale)?
+    };
+    let mut out = [[0i32; 8]; 16];
+    for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
+        let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
+        let mut coeff = [0i32; 16];
+        coeff[0] = dc_blk;
+        if cbp_chroma == 2 {
+            coeff[1..].copy_from_slice(&residual.chroma[comp][blk].coeff[..15]);
+        }
+        let r = residual4(&coeff, qp_c, scale, true, pic.depth_chroma, bypass)?;
+        for (y, row) in r.iter().enumerate() {
+            out[by + y][bx..bx + 4].copy_from_slice(row);
+        }
+    }
+    Ok(out)
 }
 
 fn next_qp(qp: u8, front: &mut Front, bd: i32) -> Result<u8> {
@@ -1572,6 +1658,7 @@ fn decode_intra4x4(
     pic.mb[mb_addr].nnz = nnz;
     // Luma reconstruction (clause 8.3.1): predict each block, add residual.
     // 4:4:4 predicts Cb and Cr with the same modes (clause 8.3.4.5).
+    let bypass = pic.transform_bypass(*qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane)?;
         let qp_p = plane_qp(pic, pps, *qp, plane);
@@ -1580,13 +1667,18 @@ fn decode_intra4x4(
             let pred = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
             let mut out = pred;
             if cbp_luma & (1 << (blk / 4)) != 0 {
-                let r = transform::reconstruct_4x4(
+                let mut r = residual4(
                     &levels.luma[blk].coeff,
                     qp_p,
                     scaling.list4(plane, false),
                     false,
                     pic.depth,
+                    bypass,
                 )?;
+                if bypass && modes[blk] <= 1 {
+                    // Clause 8.5.1 step 3: vertical/horizontal residual DPCM.
+                    transform::bypass_dpcm(&mut r, modes[blk] == 1);
+                }
                 for i in 0..4 {
                     for j in 0..4 {
                         out[i][j] = clip_sample(max, pred[i][j], r[i][j]);
@@ -1687,19 +1779,30 @@ fn decode_intra8x8(
     // Luma reconstruction: predict each 8x8 block, add the residual;
     // 4:4:4 repeats it for Cb and Cr with the same modes.
     let max = pic.sample_max();
+    let bypass = pic.transform_bypass(*qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane)?;
         let qp_p = plane_qp(pic, pps, *qp, plane);
         for blk in 0..4usize {
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-            let mut out = intra::predict_8x8(pic, plane, mb_x, mb_y, blk, modes[4 * blk]);
+            let mode = modes[4 * blk];
+            let mut out = if bypass && mode <= 1 && pic.x264_old {
+                unfiltered_8x8(pic, plane, mb_x, mb_y, blk, mode)
+            } else {
+                intra::predict_8x8(pic, plane, mb_x, mb_y, blk, mode)
+            };
             if cbp_luma & (1 << blk) != 0 {
-                let r = transform::reconstruct_8x8(
+                let mut r = residual8(
                     &levels.luma8[blk].coeff,
                     qp_p,
                     scaling.list8(plane, false)?,
                     pic.depth,
+                    bypass,
                 )?;
+                if bypass && mode <= 1 {
+                    // Clause 8.5.3 step 3.
+                    transform::bypass_dpcm(&mut r, mode == 1);
+                }
                 for y in 0..8 {
                     for x in 0..8 {
                         out[y][x] = clip_sample(max, out[y][x], r[y][x]);
@@ -1785,17 +1888,22 @@ fn decode_intra16x16(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
+    let bypass = pic.transform_bypass(*qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane)?;
         let qp_p = plane_qp(pic, pps, *qp, plane);
         let scale = scaling.list4(plane, false);
         let pred = intra::predict_16x16(pic, plane, mb_x, mb_y, mode);
-        let dc = transform::luma_dc_16x16(&levels.luma_dc.coeff, qp_p, scale, pic.depth)?;
-        let mut out = pred;
+        let dc = if bypass {
+            transform::bypass_luma_dc(&levels.luma_dc.coeff, pic.depth)?
+        } else {
+            transform::luma_dc_16x16(&levels.luma_dc.coeff, qp_p, scale, pic.depth)?
+        };
         // The Intra_16x16 DC block is always coded (clause 7.3.5.3.1) and
         // its dequantised value is always lumaList[0] of every 4x4 block
         // (clause 8.5.2 step 2); CodedBlockPatternLuma only gates the AC
         // levels. 4:4:4 Cb/Cr follow the same process (clause 8.5.12).
+        let mut r_mb = [[0i32; 16]; 16];
         for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
             let (i, j) = (by / 4, bx / 4);
             let mut coeff = [0i32; 16];
@@ -1803,11 +1911,19 @@ fn decode_intra16x16(
             if cbp_luma {
                 coeff[1..].copy_from_slice(&levels.luma[blk].coeff[..15]);
             }
-            let r = transform::reconstruct_4x4(&coeff, qp_p, scale, true, pic.depth)?;
-            for y in 0..4 {
-                for x in 0..4 {
-                    out[by + y][bx + x] = clip_sample(max, pred[by + y][bx + x], r[y][x]);
-                }
+            let r = residual4(&coeff, qp_p, scale, true, pic.depth, bypass)?;
+            for (y, row) in r.iter().enumerate() {
+                r_mb[by + y][bx..bx + 4].copy_from_slice(row);
+            }
+        }
+        if bypass && mode <= 1 {
+            // Clause 8.5.2 step 3: the DPCM runs over the whole macroblock.
+            transform::bypass_dpcm(&mut r_mb, mode == 1);
+        }
+        let mut out = pred;
+        for (row, (p_row, r_row)) in out.iter_mut().zip(pred.iter().zip(&r_mb)) {
+            for (v, (&p, &r)) in row.iter_mut().zip(p_row.iter().zip(r_row)) {
+                *v = clip_sample(max, p, r);
             }
         }
         pic.write_16x16(plane, mb_x * 16, mb_y * 16, &out);
@@ -1844,6 +1960,8 @@ fn reconstruct_chroma(
     let max = pic.sample_max();
     let stride = pic.chroma_stride;
     let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
+    let bypass = pic.transform_bypass(qp);
+    let height = pic.chroma_mb_height;
     for comp in 0..2usize {
         let scale = if comp == 0 {
             &scaling.cb[0]
@@ -1862,32 +1980,57 @@ fn reconstruct_chroma(
         let pred = intra::predict_chroma(pic, mb_x, mb_y, comp, chroma_mode);
         let mut block = pred;
         if cbp_chroma > 0 {
-            let dc = chroma_dc(pic, &residual.chroma_dc[comp].coeff, qp_c, scale)?;
-            for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
-                let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
-                let mut coeff = [0i32; 16];
-                coeff[0] = dc_blk;
-                if cbp_chroma == 2 {
-                    coeff[1..].copy_from_slice(&residual.chroma[comp][blk].coeff[..15]);
-                }
-                {
-                    let r =
-                        transform::reconstruct_4x4(&coeff, qp_c, scale, true, pic.depth_chroma)?;
-                    for y in 0..4 {
-                        for x in 0..4 {
-                            block[by + y][bx + x] = clip_sample(max, pred[by + y][bx + x], r[y][x]);
-                        }
-                    }
+            let mut r = chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass)?;
+            if bypass && matches!(chroma_mode, 1 | 2) {
+                // Clause 8.5.4 step 3: horPredFlag is 2 - intra_chroma_pred_mode.
+                transform::bypass_dpcm(&mut r[..height], chroma_mode == 1);
+            }
+            for (row, (p_row, r_row)) in block.iter_mut().zip(pred.iter().zip(&r)).take(height) {
+                for (v, (&p, &r)) in row.iter_mut().zip(p_row.iter().zip(r_row)) {
+                    *v = clip_sample(max, p, r);
                 }
             }
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        for (y, row) in block.iter().take(pic.chroma_mb_height).enumerate() {
+        for (y, row) in block.iter().take(height).enumerate() {
             let at = (y0 + y) * stride + x0;
             plane[at..at + 8].copy_from_slice(&row[..]);
         }
     }
     Ok(())
+}
+
+/// The Intra_8x8 vertical/horizontal prediction of a lossless block as
+/// x264 builds before 151 encoded it: the unfiltered neighbouring row or
+/// column, where clause 8.3.2.2 filters them. Blocks whose references
+/// are unavailable keep the normative prediction.
+fn unfiltered_8x8(
+    pic: &Picture,
+    plane: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+) -> [[u16; 8]; 8] {
+    let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
+    let avail = pic.availability(mb_x, mb_y);
+    let (x0, y0) = (mb_x * 16 + bx, mb_y * 16 + by);
+    let samples = pic.plane(plane);
+    let mut out = [[0u16; 8]; 8];
+    if mode == 0 && (by > 0 || avail.top) {
+        let at = (y0 - 1) * pic.stride + x0;
+        for row in out.iter_mut() {
+            row.copy_from_slice(&samples[at..at + 8]);
+        }
+        return out;
+    }
+    if mode == 1 && (bx > 0 || avail.left) {
+        for (y, row) in out.iter_mut().enumerate() {
+            row.fill(samples[(y0 + y) * pic.stride + x0 - 1]);
+        }
+        return out;
+    }
+    intra::predict_8x8(pic, plane, mb_x, mb_y, blk, mode)
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ struct Pending {
     /// as a keyframe.
     keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
+    x264_build: Option<u32>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -79,6 +80,8 @@ pub struct Parser {
     /// Most pictures seen waiting to be output ahead of a later-decoded one:
     /// the reorder FFmpeg's has_b_frames grows to without a VUI hint.
     seen_reorder: usize,
+    /// The x264 build the latest user-data SEI named, kept across resets.
+    x264_build: Option<u32>,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -102,6 +105,7 @@ impl Parser {
             recovery: None,
             best_effort: Default::default(),
             seen_reorder: 0,
+            x264_build: None,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -291,6 +295,7 @@ impl Parser {
                         keyframe: pkt.keyframe,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
+                        x264_build: self.x264_build,
                         slices: Vec::new(),
                         slice: slice.clone(),
                         params: Params { sps, pps },
@@ -318,6 +323,9 @@ impl Parser {
                     self.hdr.sei(&nal[1..]);
                     if let Some(point) = crate::sei::recovery_point(nal)? {
                         self.recovery = Some(point);
+                    }
+                    if let Some(build) = crate::sei::x264_build(nal) {
+                        self.x264_build = Some(build);
                     }
                 }
                 9..=11 => {
@@ -347,6 +355,7 @@ impl Parser {
             all_intra,
             keyframe,
             recovery,
+            x264_build,
             hdr,
         } = pending;
         let sps = &p.sps;
@@ -423,6 +432,7 @@ impl Parser {
                         missing: true,
                         keyframe: false,
                         recovery: None,
+                        x264_build,
                     }));
                     self.dpb.push(e);
                     frame = (frame + 1) % max;
@@ -458,6 +468,7 @@ impl Parser {
             missing: false,
             keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
+            x264_build,
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
             self.output_all(out);
