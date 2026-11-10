@@ -3,6 +3,8 @@
 
     nice -n 19 taskset -c 0-3 python3 generate.py OUTPUT_DIR
 
+Needs `/usr/bin/ffmpeg` and `/usr/bin/mkvmerge` (MKVToolNix).
+
 Synthetic video and audio; the PGS track is copied from the player's own `../subtitles.mkv`
 and the ASS events are written here, so nothing comes from a media corpus.
 """
@@ -37,6 +39,12 @@ def run(*args):
     subprocess.run([*FFMPEG, *args], check=True)
 
 
+def mkvmerge(*args):
+    # mkvmerge exits 1 on warnings; only 2 is an error.
+    if subprocess.run(["/usr/bin/mkvmerge", "--quiet", *args]).returncode > 1:
+        raise RuntimeError("mkvmerge failed")
+
+
 def main(out):
     out = Path(out)
     # Blu-ray layout: 192-byte M2TS packets, every stream starting at 600 s, AC-3 and PGS.
@@ -52,6 +60,19 @@ def main(out):
         "-c:a", "aac", "-b:a", "32k", "-c:s", "copy", "-t", SECONDS, "-output_ts_offset", "10",
         str(out / "start-10.mkv"))
     events.unlink()
+    # MP4 whose edit list opens with a 10 s empty edit.
+    short = ["-t", "4", "-output_ts_offset", "10"]
+    run(*VIDEO, *SINE, "-map", "0:v", "-map", "1:a", *H264, "-c:a", "aac", "-b:a", "32k",
+        *short, str(out / "start-10.mp4"))
+    # mkvmerge writes Duration as a length, not an end time: a linked split part keeps the
+    # clock of the whole (4-8 s of a 10 s file), and `--sync` delays the 10 s file by 10 s.
+    source = out / "source.mkv"
+    run(*VIDEO, *SINE, "-map", "0:v", "-map", "1:a", *H264, "-c:a", "aac", "-b:a", "32k",
+        "-t", SECONDS, str(source))
+    mkvmerge("-o", str(out / "part.mkv"), "--split", "parts:00:00:04-00:00:08", "--link",
+             str(source))
+    mkvmerge("-o", str(out / "sync-10.mkv"), "--sync", "-1:10000", str(source))
+    source.unlink()
 
 
 if __name__ == "__main__":

@@ -219,6 +219,9 @@ fn start_times_match_ffmpeg() {
         (root.join("audio/container.vob"), Some(0.531_644)),
         (fixture("start-600.m2ts"), Some(601.394_667)),
         (fixture("start-10.mkv"), Some(10.0)),
+        (fixture("part.mkv"), Some(4.0)),
+        (fixture("sync-10.mkv"), Some(10.0)),
+        (fixture("start-10.mp4"), Some(9.978)),
     ] {
         let source = crate::playback_source::open(&path).unwrap();
         let found = source.demux.start_time().map(|s| s.as_secs_f64());
@@ -228,5 +231,67 @@ fn start_times_match_ffmpeg() {
             "{}",
             path.display()
         );
+    }
+}
+
+/// FFmpeg writes Matroska `Duration` as the end time, mkvmerge as the length; either way the
+/// player gets the length, so seeking reaches the end of the file.
+#[test]
+fn matroska_duration_is_the_length_whoever_wrote_it() {
+    // (file, length as ffprobe or mkvinfo states it)
+    for (name, length) in [
+        ("start-10.mkv", 10.021),
+        ("part.mkv", 4.042),
+        ("sync-10.mkv", 10.026),
+    ] {
+        let mut media = open(name);
+        let duration = media.duration().unwrap().as_secs_f64();
+        assert!((duration - length).abs() < 0.001, "{name}: {duration}");
+        media.seek(length - 1.0).unwrap();
+        let shown = play(&mut media, length - 1.0, length - 0.9).pictures[0];
+        assert!(
+            (length - 2.0..=length - 1.0).contains(&shown),
+            "{name}: seek showed {shown}"
+        );
+    }
+}
+
+/// An MP4 whose edit list opens with a 10 s empty edit plays its first picture at once.
+#[test]
+fn an_mp4_delayed_by_its_edit_list_plays_from_zero() {
+    let mut media = open("start-10.mp4");
+    let duration = media.duration().unwrap().as_secs_f64();
+    assert!((duration - 4.022).abs() < 0.001, "{duration}");
+    let played = play(&mut media, 0.0, 1.0);
+    // Audio priming starts 22 ms before the picture, as in FFmpeg's start time.
+    assert!(near(played.pictures[0], 0.022), "{:?}", played.pictures);
+    assert!(*played.pictures.last().unwrap() >= 0.9);
+    media.seek(2.5).unwrap();
+    let shown = play(&mut media, 2.5, 2.6).pictures[0];
+    assert!((1.5..=2.5).contains(&shown), "seek showed {shown}");
+}
+
+/// The native readers and FFmpeg's agree on where each file starts.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn native_and_ffmpeg_readers_agree_on_the_start() {
+    for name in [
+        "start-600.m2ts",
+        "start-10.mkv",
+        "part.mkv",
+        "sync-10.mkv",
+        "start-10.mp4",
+    ] {
+        let path = fixture(name);
+        let native = crate::playback_source::open(&path)
+            .unwrap()
+            .demux
+            .start_time();
+        let bridge = crate::ffmpeg::BridgeDemuxer::open(&path)
+            .unwrap()
+            .start_time();
+        // To the microsecond FFmpeg keeps, rounded.
+        let micros = |s: Option<Duration>| s.map(|s| (s.as_nanos() + 500) / 1000);
+        assert_eq!(micros(native), micros(bridge), "{name}");
     }
 }

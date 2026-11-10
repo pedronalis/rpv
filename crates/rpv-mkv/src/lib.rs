@@ -368,11 +368,21 @@ impl MkvDemuxer {
         this.cues.sort_unstable_by_key(|c| c.0);
         this.top = this.first_cluster;
         this.start = this.first_ticks().filter(|&ticks| ticks > 0);
-        if let Some(start) = this.start_time() {
-            // Segment ticks count from zero; the presentation begins at the first block.
-            this.duration = this.duration.map(|d| d.saturating_sub(start));
+        if let (Some(start), Some(duration)) = (this.start_time(), this.duration)
+            && this.duration_is_end_time(duration)
+        {
+            this.duration = Some(duration.saturating_sub(start));
         }
         Ok(this)
+    }
+    /// Muxers disagree on `Duration` when the clock does not start at zero: FFmpeg writes
+    /// the end time, mkvmerge (`--split ... --link`, `--sync`) the length. Cue times are on
+    /// the absolute clock, so a Duration that reaches the last cue is an end time; one that
+    /// falls short of it, or a file without Cues, is a length, as FFmpeg reads it.
+    fn duration_is_end_time(&self, duration: Duration) -> bool {
+        self.cues.last().is_some_and(|&(time, _, _)| {
+            duration.as_nanos() >= time.max(0) as u128 * self.scale as u128
+        })
     }
     /// FFmpeg's `start_time`: the earliest audio or video block of the first cluster. A
     /// `CodecDelay` moves the packet earlier but its priming is never heard, so, as in FFmpeg,

@@ -144,6 +144,8 @@ pub struct Mp4Demuxer {
     skip_video_before: usize,
     /// The iTunes `covr` picture, which the player shows for an audio-only file.
     attachments: Vec<Attachment>,
+    /// FFmpeg's `start_time` when above zero, e.g. after an initial empty edit.
+    start: Option<Duration>,
 }
 fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
     let bytes = input.read(at, (input.len - at).min(16))?;
@@ -278,12 +280,18 @@ impl Mp4Demuxer {
             samples.append(&mut t.samples);
         }
         let samples = interleave(samples, &streams);
-        let duration = (ticks > 0 && ticks != u64::MAX && ticks != u32::MAX as u64).then(|| {
-            Duration::new(
-                ticks / scale as u64,
-                ((ticks % scale as u64) * 1_000_000_000 / scale as u64) as u32,
-            )
-        });
+        let mut duration =
+            (ticks > 0 && ticks != u64::MAX && ticks != u32::MAX as u64).then(|| {
+                Duration::new(
+                    ticks / scale as u64,
+                    ((ticks % scale as u64) * 1_000_000_000 / scale as u64) as u32,
+                )
+            });
+        let start = start_time(&samples, &streams);
+        if let (Some(start), Some(end)) = (start, duration) {
+            // The movie timeline starts at zero, so its duration is where the file ends.
+            duration = Some(end.saturating_sub(start));
+        }
         Ok(Self {
             input,
             streams,
@@ -298,6 +306,7 @@ impl Mp4Demuxer {
             trex,
             skip_video_before: 0,
             attachments: covr_picture(&movie).into_iter().collect(),
+            start,
         })
     }
     /// Read one top-level header, never the media payload. Fragment indexes are built on demand.
@@ -351,6 +360,9 @@ impl Demuxer for Mp4Demuxer {
     }
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    fn start_time(&self) -> Option<Duration> {
+        self.start
     }
     fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
         Mp4Demuxer::audio_trim(self, stream)
@@ -1288,6 +1300,28 @@ fn parse_fragment(
 
 // Prefer nearby file positions, switching to DTS when streams diverge by over a second.
 // This bounds decoder lead while retaining the packet order of the comparison oracle.
+/// FFmpeg's `start_time`: the earliest presentation time among the first samples of each
+/// audio and video track, edit-list delays included. Only a positive value is a start.
+fn start_time(samples: &[Sample], streams: &[StreamInfo]) -> Option<Duration> {
+    streams
+        .iter()
+        .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+        .filter_map(|stream| {
+            let pts = samples
+                .iter()
+                .filter(|s| s.stream == stream.index)
+                .take(16)
+                .map(|s| s.pts)
+                .min()?;
+            let tb = stream.time_base;
+            (tb.den > 0 && tb.num > 0)
+                .then(|| pts as i128 * tb.num as i128 * 1_000_000_000 / tb.den as i128)
+        })
+        .min()
+        .filter(|&ns| ns > 0)
+        .map(|ns| Duration::from_nanos(ns.min(u64::MAX as i128) as u64))
+}
+
 fn interleave(samples: Vec<Sample>, streams: &[StreamInfo]) -> Vec<Sample> {
     let n = samples.len();
     let mut tracks: Vec<Vec<Sample>> = (0..streams.len()).map(|_| Vec::new()).collect();
