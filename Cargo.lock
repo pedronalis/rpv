@@ -1636,6 +1636,8 @@ dependencies = [
 name = "rpv-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rpv-bridge",
  "rpv-image",
 ]
 

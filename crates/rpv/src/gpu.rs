@@ -800,7 +800,7 @@ impl Gpu {
     }
 
     pub fn presentation_target_ns(&self) -> u64 {
-        let now = rpv_bridge::monotonic_ns();
+        let now = rpv_core::clock::monotonic_ns();
         let refresh = self.refresh_period_ns();
         if self.last_actual_ns == 0 {
             now + refresh * 2
@@ -902,7 +902,7 @@ impl Gpu {
     }
 
     fn cpu_ns(&self) -> u64 {
-        rpv_bridge::monotonic_ns()
+        rpv_core::clock::monotonic_ns()
     }
 
     fn collect(&mut self) -> Res<Vec<Row>> {

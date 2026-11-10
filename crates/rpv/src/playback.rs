@@ -752,7 +752,7 @@ mod ogg_chain_tests {
         (
             seconds(frame.pts(), tb),
             frame.width(),
-            rpv_bridge::md5(&pixels),
+            rpv_core::md5::md5_hex(&pixels),
         )
     }
     #[test]
