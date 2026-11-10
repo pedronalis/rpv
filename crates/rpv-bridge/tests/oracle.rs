@@ -57,6 +57,71 @@ fn every_decoded_frame_matches_ffmpeg() {
     }
 }
 
+// The phase 7 corpus plays 12-bit FFV1 through the bridge; an unmapped format
+// left the player without a single frame.
+#[test]
+fn twelve_bit_planar_frames_match_ffmpeg() {
+    for (pixel, expected_format) in [
+        ("yuv420p12le", rpv_core::PixelFormat::Yuv420p12),
+        ("yuv422p12le", rpv_core::PixelFormat::Yuv422p12),
+        ("yuv444p12le", rpv_core::PixelFormat::Yuv444p12),
+    ] {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ffv1-{pixel}.mkv"));
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=65x49:rate=24:duration=0.125")
+            .args([
+                "-pix_fmt", pixel, "-c:v", "ffv1", "-level", "3", "-threads", "1",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let oracle = Command::new("ffmpeg")
+            .args(["-v", "error", "-threads", "1", "-i"])
+            .arg(&path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success());
+        let expected: Vec<String> = String::from_utf8(oracle.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .map(|line| line.rsplit(',').next().unwrap().trim().to_owned())
+            .collect();
+        let mut demux = BridgeDemuxer::open(&path).unwrap();
+        let stream = demux.streams()[0].clone();
+        let mut decoder = BridgeVideoDecoder::new(&stream).unwrap();
+        let mut actual = Vec::new();
+        let mut push = |frame: rpv_core::VideoFrame| {
+            assert_eq!(
+                format!("{:?}", frame.format),
+                format!("{expected_format:?}"),
+                "{pixel}"
+            );
+            assert_eq!(frame.format.bit_depth(), 12);
+            actual.push(md5(&frame
+                .planes
+                .iter()
+                .flat_map(|p| p.data.clone())
+                .collect::<Vec<_>>()));
+        };
+        while let Some(packet) = demux.read_packet().unwrap() {
+            decoder.send(&packet).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                push(frame);
+            }
+        }
+        decoder.finish().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            push(frame);
+        }
+        assert_eq!(actual, expected, "{pixel}");
+        assert_eq!(actual.len(), 3, "{pixel}");
+    }
+}
+
 #[test]
 fn audio_codecs_produce_finite_interleaved_samples() {
     use rpv_bridge::BridgeAudioDecoder;

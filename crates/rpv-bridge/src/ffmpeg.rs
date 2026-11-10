@@ -442,6 +442,15 @@ impl VideoDecoder for BridgeVideoDecoder {
                 x if x == av::AVPixelFormat::AV_PIX_FMT_YUV444P10LE as i32 => {
                     (PixelFormat::Yuv444p10, 1, 1, 2)
                 }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV420P12LE as i32 => {
+                    (PixelFormat::Yuv420p12, 2, 2, 2)
+                }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV422P12LE as i32 => {
+                    (PixelFormat::Yuv422p12, 2, 1, 2)
+                }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV444P12LE as i32 => {
+                    (PixelFormat::Yuv444p12, 1, 1, 2)
+                }
                 _ => return Err(Error::Unsupported(format!("pixel format {}", f.format))),
             };
             let mut planes = Vec::new();
