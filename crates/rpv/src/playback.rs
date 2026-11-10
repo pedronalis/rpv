@@ -623,6 +623,167 @@ fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
 #[cfg(test)]
 mod native_audio_tests {
     use super::*;
+
+    /// A video file's streams plus a DSD file's audio as stream 100, interleaved by time.
+    /// The player needs a video stream, and no video container can carry DSD.
+    pub(crate) struct WithDsd {
+        video: Box<dyn Demuxer>,
+        dsd: Box<dyn Demuxer>,
+        streams: Vec<StreamInfo>,
+        next: [Option<Packet>; 2],
+    }
+    impl WithDsd {
+        pub(crate) fn open(video: &Path, dsd: &Path) -> Self {
+            let video = crate::playback_source::open(video).unwrap().demux;
+            let dsd = crate::playback_source::open(dsd).unwrap().demux;
+            let mut streams = video.streams().to_vec();
+            let mut audio = dsd.streams()[0].clone();
+            audio.index = 100;
+            streams.retain(|s| s.kind == StreamKind::Video);
+            streams.push(audio);
+            Self {
+                video,
+                dsd,
+                streams,
+                next: [None, None],
+            }
+        }
+        fn time(&self, which: usize) -> Option<f64> {
+            let packet = self.next[which].as_ref()?;
+            let stream = self.streams.iter().find(|s| s.index == packet.stream)?;
+            Some(seconds(
+                packet.pts.or(packet.dts).unwrap_or(0),
+                stream.time_base,
+            ))
+        }
+    }
+    impl Demuxer for WithDsd {
+        fn streams(&self) -> &[StreamInfo] {
+            &self.streams
+        }
+        fn attachments(&self) -> &[Attachment] {
+            &[]
+        }
+        fn duration(&self) -> Option<Duration> {
+            self.dsd.duration()
+        }
+        fn audio_coding(&self, _stream: u32) -> AudioCoding {
+            self.dsd.audio_coding(0)
+        }
+        fn read_packet(&mut self) -> Result<Option<Packet>> {
+            while self.next[0].is_none() {
+                match self.video.read_packet()? {
+                    Some(p) if self.streams.iter().any(|s| s.index == p.stream) => {
+                        self.next[0] = Some(p)
+                    }
+                    Some(_) => (),
+                    None => break,
+                }
+            }
+            if self.next[1].is_none() {
+                self.next[1] = self.dsd.read_packet()?.map(|mut p| {
+                    p.stream = 100;
+                    p
+                });
+            }
+            let which = match (self.time(0), self.time(1)) {
+                (Some(v), Some(a)) => usize::from(a < v),
+                (Some(_), None) => 0,
+                _ => 1,
+            };
+            Ok(self.next[which].take())
+        }
+        fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
+            self.next = [None, None];
+            self.video.seek(to, mode)?;
+            self.dsd.seek(to, mode)
+        }
+    }
+
+    /// The player decoder of `video` with `dsd`'s audio selected, converting to a 48 kHz
+    /// stereo device without opening one.
+    pub(crate) fn with_dsd(video: &Path, dsd: &Path) -> Decoder {
+        let mut media = Decoder::open(video).unwrap();
+        media.demux = Box::new(WithDsd::open(video, dsd));
+        let info = media.demux.streams().last().unwrap().clone();
+        media.audio_decoder =
+            Some(AudioDecoder::from_demux(&info, media.demux.as_ref(), true).unwrap());
+        media.audio_index = Some(info.index);
+        media.audio_time_base = info.time_base;
+        media.audio.simulated = false;
+        media.audio.rate = 48_000;
+        media.audio.channels = 2;
+        media
+    }
+
+    pub(crate) fn fixture(path: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+    }
+
+    #[test]
+    fn dsd64_decodes_natively_through_the_player_pump_to_its_end() {
+        let dsd = fixture("../rpv-dsd/tests/data/stereo-lsbf.dsf");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &dsd);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // 21168 samples at 352.8 kHz: every packet was decoded.
+        assert!(
+            (media.decoded_audio_end - 0.06).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
+    /// CPU seconds this thread has used, from `/proc/thread-self/stat`.
+    fn thread_cpu() -> f64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+        ticks as f64 / 100.0
+    }
+
+    /// The player's cost for DSD64: demux, DSD conversion and the 352.8 to 48 kHz converter.
+    /// Make the file with `crates/rpv-dsd/tests/data/generate.py --long 60 <file>`.
+    #[test]
+    #[ignore = "set RPV_DSD_LONG to a long DSD64 DSF"]
+    fn long_dsd64_cpu_cost() {
+        let path = std::path::PathBuf::from(std::env::var_os("RPV_DSD_LONG").unwrap());
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &path);
+        let (cpu, wall) = (thread_cpu(), std::time::Instant::now());
+        let mut time = 0.0;
+        while !media.eof {
+            time += 1.0;
+            media.advance(time).unwrap();
+        }
+        let (cpu, wall) = (thread_cpu() - cpu, wall.elapsed().as_secs_f64());
+        let seconds = media.decoded_audio_end;
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // Decoding alone, without the device-rate converter.
+        let mut demux = crate::playback_source::open(&path).unwrap().demux;
+        let info = demux.streams()[0].clone();
+        let mut decoder = AudioDecoder::from_demux(&info, demux.as_ref(), true).unwrap();
+        let decode_cpu = thread_cpu();
+        let mut samples = 0usize;
+        while let Some(packet) = demux.read_packet().unwrap() {
+            decoder.send(&packet, None).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                samples += frame.samples.len();
+            }
+        }
+        let decode_cpu = thread_cpu() - decode_cpu;
+        eprintln!(
+            "DSD64: {seconds:.2} s of audio; player path {cpu:.2} s CPU ({:.2}% of one core in \
+             real time, wall {wall:.2} s); DSD conversion alone {decode_cpu:.2} s CPU ({:.2}%), \
+             {samples} samples",
+            100.0 * cpu / seconds,
+            100.0 * decode_cpu / seconds,
+        );
+        assert!(seconds > 59.0);
+        assert_eq!(samples, (seconds * 352_800.0).round() as usize * 2);
+    }
+
     #[test]
     fn native_container_audio_survives_seek_restore_and_eof() {
         let root =

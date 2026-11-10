@@ -1519,6 +1519,7 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-dnxhd",
+ "rpv-dsd",
  "rpv-dts",
  "rpv-dvbsub",
  "rpv-flac",

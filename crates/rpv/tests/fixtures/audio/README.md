@@ -116,7 +116,8 @@ cp ../../../../rpv-mp3/tests/data/layer12/synth.mp1 mp1.mp1
 
 `wavpack-*` come from the WavPack 5.9.0 CLI (`--threads=1`, absolute niceness 19) and are
 remuxed to Matroska (`A_WAVPACK4`) with `-c:a copy`. Surround (5.1) stays on the bridge;
-`wavpack-dsd.wv` is DSD64 made from a synthetic DSF, so its packets fall back to the bridge.
+`wavpack-dsd.wv` is DSD64 made from a synthetic DSF and decodes natively with `rpv-dsd`'s filter.
+The DSF and DSDIFF player tests read `crates/rpv-dsd/tests/data` directly.
 
 ```sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

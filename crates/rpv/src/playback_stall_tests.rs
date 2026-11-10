@@ -483,3 +483,18 @@ fn buffered_chained_track_metadata_follows_the_worker_without_a_command() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn dsd64_plays_to_the_end_through_the_media_worker() {
+    use crate::playback::native_audio_tests::{fixture, with_dsd};
+    let dsd = fixture("../rpv-dsd/tests/data/stereo-lsbf.dsf");
+    let media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &dsd);
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    assert!(media.current.is_some());
+}
