@@ -18,6 +18,7 @@
 mod bits;
 mod decode;
 mod idct;
+pub mod msmpeg4;
 mod tables;
 mod vlc;
 

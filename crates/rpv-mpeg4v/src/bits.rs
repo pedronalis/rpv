@@ -14,6 +14,11 @@ impl<'a> Bits<'a> {
         self.pos
     }
 
+    /// Input size in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
     pub fn set_position(&mut self, pos: usize) {
         self.pos = pos.min(self.data.len().saturating_mul(8));
     }
