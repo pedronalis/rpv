@@ -1404,6 +1404,8 @@ fn pictures_without_pts_take_the_bridges_timestamps() {
         ("gen-h264-mp3vbr.avi", "H.264"),
         ("h5-review/h264-bframes.avi", "H.264 B-frames"),
         ("h5-review/hevc-g20.avi", "HEVC B-frames"),
+        // No VUI reorder hint: the delay is the reorder seen, not the DPB size.
+        ("h5-review/ba-novui.avi", "H.264 without VUI"),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-data")

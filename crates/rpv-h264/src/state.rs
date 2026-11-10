@@ -73,6 +73,9 @@ pub struct Parser {
     recovery: Option<crate::sei::RecoveryPoint>,
     /// Output timestamps of pictures without pts.
     best_effort: rpv_core::best_effort::BestEffort,
+    /// Most pictures seen waiting to be output ahead of a later-decoded one:
+    /// the reorder FFmpeg's has_b_frames grows to without a VUI hint.
+    seen_reorder: usize,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -95,6 +98,7 @@ impl Parser {
             pending: None,
             recovery: None,
             best_effort: Default::default(),
+            seen_reorder: 0,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -478,19 +482,26 @@ impl Parser {
                 s.frame_num
             });
         }
-        let reorder: usize = if let Some(v) = &sps.vui {
-            if v.restriction {
-                v.reorder as usize
-            } else {
-                dpb_limit(sps)
-            }
+        let order = |e: &Entry| e.poc[0].min(e.poc[1]);
+        if let Some(current) = self.dpb.iter().find(|e| e.slot == slot).map(order) {
+            let ahead = self
+                .dpb
+                .iter()
+                .filter(|e| e.slot != slot && e.pending && order(e) > current)
+                .count();
+            self.seen_reorder = self.seen_reorder.max(ahead);
+        }
+        let hint = if let Some(v) = &sps.vui {
+            v.restriction.then_some(v.reorder as usize)
         } else if sps.constraints & 0x10 != 0 && [44, 86, 100, 110, 122, 244].contains(&sps.profile)
         {
-            0
+            Some(0)
         } else {
-            dpb_limit(sps)
+            None
         };
-        self.best_effort.depth = reorder;
+        let reorder = hint.unwrap_or_else(|| dpb_limit(sps));
+        // Timestamps follow the reorder actually needed, not the DPB size.
+        self.best_effort.depth = hint.unwrap_or(0).max(self.seen_reorder);
         while self
             .dpb
             .iter()
