@@ -617,7 +617,11 @@ fn corrupt_hevc_packet_waits_for_a_keyframe_without_permanent_fallback() {
     video.send(&packets[0]).unwrap();
     let mut bad = packets[1].clone();
     bad.data = vec![0];
-    assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+    // Batched access units surface the damage when the batch is decoded:
+    // at the latest when the stream is finished.
+    let failed = matches!(video.send(&bad), Err(Error::Invalid(_)))
+        || matches!(video.finish(), Err(Error::Invalid(_)));
+    assert!(failed, "damaged access unit was accepted");
     assert_eq!(video.backend(), "native");
     for packet in packets[1..].iter().filter(|p| !p.keyframe) {
         video.send(packet).unwrap();
