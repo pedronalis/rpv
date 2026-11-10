@@ -32,12 +32,14 @@ rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }
 rpv-aac = { path = "../rpv-aac" }
 rpv-ac3 = { path = "../rpv-ac3" }
+rpv-adpcm = { path = "../rpv-adpcm" }
 rpv-flac = { path = "../rpv-flac" }
 rpv-mp3 = { path = "../rpv-mp3" }
 rpv-vorbis = { path = "../rpv-vorbis" }
 rpv-opus = { path = "../rpv-opus" }
 rpv-pcm = { path = "../rpv-pcm" }
 rpv-resample = { path = "../rpv-resample" }
+rpv-tta = { path = "../rpv-tta" }
 rpv-alac = { path = "../rpv-alac" }
 rpv-dts = { path = "../rpv-dts" }
 rpv-truehd = { path = "../rpv-truehd" }
