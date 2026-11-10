@@ -122,11 +122,18 @@ pub struct Fd {
     pub b: Block,
     pub iv: crate::inter::InterState,
     pub quant: Vec<i32>,
+    /// Dequantised coefficients (stride 64), kept all zero between blocks.
+    pub dequant: Vec<i32>,
+    pub residual_buf: Vec<i32>,
     pub plane_tx_type: u8,
     pub max_luma_w: usize,
     pub max_luma_h: usize,
     pub color_map_y: Vec<u8>,
     pub color_map_uv: Vec<u8>,
+    /// Recorded reconstruction work per superblock row, and the row the
+    /// current block belongs to.
+    pub ops: Vec<crate::recon::RowOps>,
+    pub op_row: usize,
 }
 
 /// Per-block syntax values.
@@ -280,11 +287,17 @@ impl Fd {
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             quant: vec![0; 1024],
+            dequant: vec![0; 64 * 64],
+            residual_buf: vec![0; 64 * 64],
             plane_tx_type: 0,
             max_luma_w: 0,
             max_luma_h: 0,
             color_map_y: vec![0; 64 * 64],
             color_map_uv: vec![0; 64 * 64],
+            ops: (0..mi_rows.div_ceil(if sb128 { 32 } else { 16 }))
+                .map(|_| Default::default())
+                .collect(),
+            op_row: 0,
             iv: crate::inter::InterState::new(&h, &s, mi_rows, mi_cols),
             h,
         };
@@ -422,6 +435,7 @@ impl Fd {
                 self.left_dc[p].fill(0);
             }
             self.left_seg_pred.fill(0);
+            self.op_row = r / sb4;
             let mut c = self.mi_col_start;
             while c < self.mi_col_end {
                 self.read_deltas = self.delta_q_present;
@@ -808,7 +822,11 @@ impl Fd {
                 m.interintra = b.interintra;
             }
         }
-        self.compute_prediction(refs)?;
+        self.record_block();
+        if self.b.is_inter {
+            let avail = self.interintra_avail();
+            self.push_op(crate::recon::Op::Inter(avail));
+        }
         self.residual(sd)?;
         for y in 0..rows {
             for x in 0..cols {

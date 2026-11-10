@@ -3,7 +3,8 @@ use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Demuxer, StreamKind, VideoDecoder};
 use std::time::Instant;
 
-/// Decode throughput of `RPV_PERF_FILE` (required), single thread.
+/// Decode throughput of `RPV_PERF_FILE` (required) with
+/// `RPV_AV1SW_THREADS` workers (default 1, 0 for the available parallelism).
 #[test]
 #[ignore = "throughput of a local file, run in release"]
 fn throughput() {
@@ -23,6 +24,7 @@ fn throughput() {
     }
     let start = Instant::now();
     let mut dec = Decoder::new(&info).unwrap();
+    dec.set_threads(std::env::var("RPV_AV1SW_THREADS").map_or(1, |v| v.parse().unwrap()));
     let mut frames = 0usize;
     for p in &packets {
         dec.send(p).unwrap();

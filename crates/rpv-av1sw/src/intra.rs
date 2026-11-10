@@ -538,13 +538,40 @@ impl Fd {
         }
     }
 
-    pub(crate) fn compute_prediction(&mut self, refs: &crate::inter::Refs) -> Result<()> {
-        if !self.b.is_inter {
-            return Ok(());
+    /// Above-right and below-left availability per plane for the
+    /// inter-intra prediction of the current block (tile pass state).
+    pub(crate) fn interintra_avail(&self) -> [(bool, bool); 3] {
+        let mut out = [(false, false); 3];
+        if !self.b.interintra {
+            return out;
         }
         let mask = if self.sb128 { 31 } else { 15 };
         let sbr = self.b.mi_row & mask;
         let sbc = self.b.mi_col & mask;
+        for plane in 0..1 + 2 * self.b.has_chroma as usize {
+            let psz = self.plane_residual_size(self.b.mi_size, plane);
+            let (sx, sy) = if plane > 0 {
+                (self.sub_x, self.sub_y)
+            } else {
+                (0, 0)
+            };
+            let bd = &self.block_decoded[plane];
+            out[plane] = (
+                bd[(sbr >> sy) + 1 - 1][(sbc >> sx) + bw4(psz) + 1],
+                bd[(sbr >> sy) + bh4(psz) + 1][(sbc >> sx) + 1 - 1],
+            );
+        }
+        out
+    }
+
+    pub(crate) fn compute_prediction(
+        &mut self,
+        refs: &crate::inter::Refs,
+        avail: &[(bool, bool); 3],
+    ) -> Result<()> {
+        if !self.b.is_inter {
+            return Ok(());
+        }
         for plane in 0..1 + 2 * self.b.has_chroma as usize {
             let psz = self.plane_residual_size(self.b.mi_size, plane);
             let n4w = bw4(psz);
@@ -567,9 +594,7 @@ impl Fd {
                     II_H_PRED => H_PRED,
                     _ => SMOOTH_PRED,
                 } as u8;
-                let bd = &self.block_decoded[plane];
-                let ar = bd[(sbr >> sy) + 1 - 1][(sbc >> sx) + n4w + 1];
-                let bl = bd[(sbr >> sy) + n4h + 1][(sbc >> sx) + 1 - 1];
+                let (ar, bl) = avail[plane];
                 let hl = if plane == 0 {
                     self.b.avail_l
                 } else {

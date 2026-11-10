@@ -1,7 +1,7 @@
 //! Inter mode info syntax (5.11.18-5.11.33), motion vector prediction
 //! (7.10), motion field estimation (7.9) and inter prediction (7.11.3).
 use crate::decode::{Fd, bh4, block_height, block_width, bw4, clip3, round2, round2signed};
-use crate::frame::{NONE, Plane, RefFrame};
+use crate::frame::{NONE, Plane, RefFrame, Rows};
 use crate::symbol::SymbolDecoder;
 use crate::tables::*;
 use rpv_av1::header::Header;
@@ -78,6 +78,10 @@ pub struct InterState {
     mask_type: bool,
     wedge_interintra: bool,
     mask: Vec<i32>,
+    /// Inter prediction scratch: the intermediate array and the two
+    /// prediction buffers, kept across blocks to avoid allocation.
+    mc_tmp: Vec<i32>,
+    mc_pred: [Vec<i32>; 2],
     // Neighbour summary for the current block.
     left_ref: [i8; 2],
     above_ref: [i8; 2],
@@ -87,7 +91,41 @@ pub struct InterState {
     above_single: bool,
 }
 
+/// The per-block inter state the reconstruction pass reads.
+#[derive(Clone, Copy)]
+pub(crate) struct InterSnap {
+    compound_type: u8,
+    wedge_index: usize,
+    wedge_sign: usize,
+    mask_type: bool,
+    wedge_interintra: bool,
+    num_samples: usize,
+    cand_list: [[i32; 4]; 8],
+}
+
 impl InterState {
+    pub(crate) fn snap(&self) -> InterSnap {
+        InterSnap {
+            compound_type: self.compound_type,
+            wedge_index: self.wedge_index,
+            wedge_sign: self.wedge_sign,
+            mask_type: self.mask_type,
+            wedge_interintra: self.wedge_interintra,
+            num_samples: self.num_samples,
+            cand_list: self.cand_list,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, s: &InterSnap) {
+        self.compound_type = s.compound_type;
+        self.wedge_index = s.wedge_index;
+        self.wedge_sign = s.wedge_sign;
+        self.mask_type = s.mask_type;
+        self.wedge_interintra = s.wedge_interintra;
+        self.num_samples = s.num_samples;
+        self.cand_list = s.cand_list;
+    }
+
     pub fn new(h: &Header, s: &Sequence, mi_rows: usize, mi_cols: usize) -> Self {
         let d = &h.data;
         let fl = &d.flags;
@@ -154,6 +192,8 @@ impl InterState {
             mask_type: false,
             wedge_interintra: false,
             mask: vec![0; 128 * 128],
+            mc_tmp: vec![0; 135 * 128],
+            mc_pred: [vec![0; 128 * 128], vec![0; 128 * 128]],
             left_ref: [0; 2],
             above_ref: [0; 2],
             left_intra: false,
@@ -346,8 +386,16 @@ fn obmc_mask(len: usize) -> &'static [u8] {
 
 /// A reference picture for prediction: a plane plus the dimensions used for
 /// scaling (RefUpscaledWidth, RefFrameHeight) and clamping (lastX, lastY).
+/// A prediction source: the frame being decoded (intra block copy) or a
+/// reference whose rows are published progressively.
+#[derive(Clone, Copy)]
+enum Planes<'a> {
+    Cur(&'a [Plane; 3]),
+    Ref(&'a RefFrame),
+}
+
 struct Src<'a> {
-    planes: &'a [Plane; 3],
+    planes: Planes<'a>,
     up_w: usize,
     h: usize,
     clamp_w: usize,
@@ -2024,6 +2072,8 @@ impl Fd {
         )
     }
 
+    /// Block inter prediction process (7.11.3.4) into `pred` (`w * h`,
+    /// row stride `w`), with `tmp` as the intermediate buffer.
     #[allow(clippy::too_many_arguments)]
     fn block_inter(
         &self,
@@ -2038,7 +2088,9 @@ impl Fd {
         filters: [u8; 2],
         r0: u32,
         r1: u32,
-    ) -> Vec<i32> {
+        tmp: &mut Vec<i32>,
+        pred: &mut [i32],
+    ) -> Result<()> {
         let (sx, sy) = if plane == 0 {
             (0, 0)
         } else {
@@ -2046,51 +2098,48 @@ impl Fd {
         };
         let last_x = ((src.clamp_w + sx) >> sx) as i64 - 1;
         let last_y = ((src.clamp_h + sy) >> sy) as i64 - 1;
-        let p = &src.planes[plane];
-        let ih = ((((h as i64 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS)
-            + 8) as usize;
-        let small = |f: u8, n: usize| -> usize {
-            let f = f as i32;
-            if n <= 4 {
-                if f == EIGHTTAP || f == EIGHTTAP_SHARP {
-                    return 4;
-                } else if f == EIGHTTAP_SMOOTH {
-                    return 5;
-                }
-            }
-            f as usize
-        };
-        let fh = small(filters[1], w);
-        let mut inter = vec![0i32; ih * w];
-        for r in 0..ih {
-            let yy = clip3(0, last_y, (y >> 10) + r as i64 - 3) as usize;
-            let row = &p.data[yy * p.stride..];
-            for c in 0..w {
-                let pos = x + step_x * c as i64;
-                let f = &SUBPEL_FILTERS[fh][((pos >> 6) & SUBPEL_MASK as i64) as usize];
-                let mut s = 0i32;
-                for t in 0..8 {
-                    let xx = clip3(0, last_x, (pos >> 10) + t as i64 - 3) as usize;
-                    s += f[t] as i32 * row[xx] as i32;
-                }
-                inter[r * w + c] = round2(s, r0);
-            }
-        }
-        let fv = small(filters[0], h);
-        let mut pred = vec![0i32; w * h];
-        for r in 0..h {
-            let pos = (y & 1023) + step_y * r as i64;
-            let f = &SUBPEL_FILTERS[fv][((pos >> 6) & SUBPEL_MASK as i64) as usize];
-            let base = (pos >> 10) as usize;
-            for c in 0..w {
-                let mut s = 0i32;
-                for t in 0..8 {
-                    s += f[t] as i32 * inter[(base + t) * w + c];
-                }
-                pred[r * w + c] = round2(s, r1);
+        match src.planes {
+            Planes::Cur(planes) => mc_block(
+                &planes[plane],
+                last_x,
+                last_y,
+                x,
+                y,
+                step_x,
+                step_y,
+                w,
+                h,
+                filters,
+                r0,
+                r1,
+                tmp,
+                pred,
+            ),
+            Planes::Ref(f) => {
+                let ih = (((h as i64 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1)
+                    >> SCALE_SUBPEL_BITS)
+                    + 8;
+                let max_row = clip3(0, last_y, (y >> SCALE_SUBPEL_BITS) - 3 + ih - 1);
+                wait_rows(f, plane, max_row as usize)?;
+                mc_block(
+                    &f.planes[plane],
+                    last_x,
+                    last_y,
+                    x,
+                    y,
+                    step_x,
+                    step_y,
+                    w,
+                    h,
+                    filters,
+                    r0,
+                    r1,
+                    tmp,
+                    pred,
+                )
             }
         }
-        pred
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2108,7 +2157,7 @@ impl Fd {
         r0: u32,
         r1: u32,
         pred: &mut [i32],
-    ) {
+    ) -> Result<()> {
         let (sx, sy) = if plane == 0 {
             (0, 0)
         } else {
@@ -2116,7 +2165,6 @@ impl Fd {
         };
         let last_x = ((src.clamp_w + sx) >> sx) as i64 - 1;
         let last_y = ((src.clamp_h + sy) >> sy) as i64 - 1;
-        let p = &src.planes[plane];
         let src_x = ((x + j8 * 8 + 4) << sx) as i64;
         let src_y = ((y + i8 * 8 + 4) << sy) as i64;
         let dst_x = params[2] as i64 * src_x + params[3] as i64 * src_y + params[0] as i64;
@@ -2128,21 +2176,32 @@ impl Fd {
         let sx4 = (x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
         let iy4 = y4 >> WARPEDMODEL_PREC_BITS;
         let sy4 = (y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
-        let mut inter = [[0i32; 8]; 15];
-        for i1 in -7i32..8 {
-            let yy = clip3(0, last_y, iy4 + i1 as i64) as usize;
-            for i2 in -4i32..4 {
-                let sxv = sx4 + alpha * i2 + beta * i1;
-                let offs =
-                    (round2(sxv, WARPEDDIFF_PREC_BITS as u32) + WARPEDPIXEL_PREC_SHIFTS) as usize;
-                let mut s = 0i32;
-                for i3 in 0..8 {
-                    let xx = clip3(0, last_x, ix4 + i2 as i64 - 3 + i3 as i64) as usize;
-                    s += WARPED_FILTERS[offs][i3] as i32 * p.data[yy * p.stride + xx] as i32;
+        let h_pass = |p: &dyn Rows| {
+            let mut inter = [[0i32; 8]; 15];
+            for i1 in -7i32..8 {
+                let yy = clip3(0, last_y, iy4 + i1 as i64) as usize;
+                let row = p.row(yy);
+                for i2 in -4i32..4 {
+                    let sxv = sx4 + alpha * i2 + beta * i1;
+                    let offs = (round2(sxv, WARPEDDIFF_PREC_BITS as u32) + WARPEDPIXEL_PREC_SHIFTS)
+                        as usize;
+                    let mut s = 0i32;
+                    for i3 in 0..8 {
+                        let xx = clip3(0, last_x, ix4 + i2 as i64 - 3 + i3 as i64) as usize;
+                        s += WARPED_FILTERS[offs][i3] as i32 * row[xx] as i32;
+                    }
+                    inter[(i1 + 7) as usize][(i2 + 4) as usize] = round2(s, r0);
                 }
-                inter[(i1 + 7) as usize][(i2 + 4) as usize] = round2(s, r0);
             }
-        }
+            inter
+        };
+        let inter = match src.planes {
+            Planes::Cur(planes) => h_pass(&planes[plane]),
+            Planes::Ref(f) => {
+                wait_rows(f, plane, clip3(0, last_y, iy4 + 7) as usize)?;
+                h_pass(&f.planes[plane])
+            }
+        };
         let lim_i = 4.min(h as i32 - i8 as i32 * 8 - 4);
         let lim_j = 4.min(w as i32 - j8 as i32 * 8 - 4);
         for i1 in -4..lim_i {
@@ -2160,6 +2219,7 @@ impl Fd {
                 pred[py * w + px] = round2(s, r1);
             }
         }
+        Ok(())
     }
 
     fn warp_estimation(&mut self) {
@@ -2236,7 +2296,7 @@ impl Fd {
     fn ref_src<'a>(&'a self, refs: &'a Refs, rf: i8, intrabc: bool) -> Option<Src<'a>> {
         if intrabc {
             return Some(Src {
-                planes: &self.cur,
+                planes: Planes::Cur(&self.cur),
                 up_w: self.upscaled_width,
                 h: self.frame_height,
                 clamp_w: self.mi_cols * 4,
@@ -2245,7 +2305,7 @@ impl Fd {
         }
         let f = refs.frames[rf as usize].as_ref()?;
         Some(Src {
-            planes: &f.planes,
+            planes: Planes::Ref(f),
             up_w: f.upscaled_width,
             h: f.frame_height,
             clamp_w: f.upscaled_width,
@@ -2277,7 +2337,8 @@ impl Fd {
         }
         let y_mode = self.b.y_mode as i32;
         let intrabc = self.b.use_intrabc;
-        let mut preds: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        let mut preds = std::mem::take(&mut self.iv.mc_pred);
+        let mut tmp = std::mem::take(&mut self.iv.mc_tmp);
         for list in 0..1 + is_compound as usize {
             let rf = cand.ref_frame[list];
             let global_valid = if (y_mode == GLOBALMV || y_mode == GLOBAL_GLOBALMV)
@@ -2314,18 +2375,15 @@ impl Fd {
                 } else {
                     self.iv.gm_params[rf as usize]
                 };
-                let mut pred = vec![0i32; w * h];
+                let pred = &mut preds[list][..w * h];
                 for i8 in 0..=((h - 1) >> 3) {
                     for j8 in 0..=((w - 1) >> 3) {
-                        self.block_warp(
-                            &src, &params, plane, x, y, i8, j8, w, h, r0, r1, &mut pred,
-                        );
+                        self.block_warp(&src, &params, plane, x, y, i8, j8, w, h, r0, r1, pred)?;
                     }
                 }
-                preds[list] = pred;
             } else {
                 let (sx0, sy0, stx, sty) = self.scale_mv(plane, ref_w, ref_h, x, y, cand.mv[list]);
-                preds[list] = self.block_inter(
+                self.block_inter(
                     &src,
                     plane,
                     sx0,
@@ -2337,7 +2395,9 @@ impl Fd {
                     cand.interp_filter,
                     r0,
                     r1,
-                );
+                    &mut tmp,
+                    &mut preds[list],
+                )?;
             }
         }
         let ct = self.iv.compound_type as i32;
@@ -2420,27 +2480,40 @@ impl Fd {
         let wedge_ii = self.iv.wedge_interintra;
         let mask = &self.iv.mask;
         let p = &mut self.cur[plane];
-        for i in 0..h {
-            for j in 0..w {
-                let idx = (y + i) * p.stride + x + j;
-                let v = if !is_compound && !interintra {
-                    clip3(0, maxv, preds[0][i * w + j])
-                } else if ct == COMPOUND_AVERAGE {
-                    clip3(
-                        0,
-                        maxv,
-                        round2(preds[0][i * w + j] + preds[1][i * w + j], 1 + post),
-                    )
-                } else if ct == COMPOUND_DISTANCE {
-                    clip3(
-                        0,
-                        maxv,
-                        round2(
-                            fwd * preds[0][i * w + j] + bck * preds[1][i * w + j],
-                            4 + post,
-                        ),
-                    )
-                } else {
+        let (p0, p1) = (&preds[0], &preds[1]);
+        if !is_compound && !interintra {
+            for i in 0..h {
+                let out = &mut p.data[(y + i) * p.stride + x..][..w];
+                for (o, &v) in out.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
+                    *o = v.clamp(0, maxv) as u16;
+                }
+            }
+        } else if ct == COMPOUND_AVERAGE {
+            let sh = 1 + post;
+            let rnd = 1 << (sh - 1);
+            for i in 0..h {
+                let out = &mut p.data[(y + i) * p.stride + x..][..w];
+                let a = &p0[i * w..(i + 1) * w];
+                let b = &p1[i * w..(i + 1) * w];
+                for ((o, &u), &v) in out.iter_mut().zip(a).zip(b) {
+                    *o = ((u + v + rnd) >> sh).clamp(0, maxv) as u16;
+                }
+            }
+        } else if ct == COMPOUND_DISTANCE {
+            let sh = 4 + post;
+            let rnd = 1 << (sh - 1);
+            for i in 0..h {
+                let out = &mut p.data[(y + i) * p.stride + x..][..w];
+                let a = &p0[i * w..(i + 1) * w];
+                let b = &p1[i * w..(i + 1) * w];
+                for ((o, &u), &v) in out.iter_mut().zip(a).zip(b) {
+                    *o = ((fwd * u + bck * v + rnd) >> sh).clamp(0, maxv) as u16;
+                }
+            }
+        } else {
+            for i in 0..h {
+                for j in 0..w {
+                    let idx = (y + i) * p.stride + x + j;
                     let m = if (sx == 0 && sy == 0) || (interintra && !wedge_ii) {
                         mask[i * 128 + j]
                     } else if sx != 0 && sy == 0 {
@@ -2454,24 +2527,23 @@ impl Fd {
                             2,
                         )
                     };
-                    if interintra {
-                        let p0 = clip3(0, maxv, round2(preds[0][i * w + j], post));
-                        let p1 = p.data[idx] as i32;
-                        round2(m * p1 + (64 - m) * p0, 6)
+                    let v = if interintra {
+                        let q0 = clip3(0, maxv, round2(p0[i * w + j], post));
+                        let q1 = p.data[idx] as i32;
+                        round2(m * q1 + (64 - m) * q0, 6)
                     } else {
                         clip3(
                             0,
                             maxv,
-                            round2(
-                                m * preds[0][i * w + j] + (64 - m) * preds[1][i * w + j],
-                                6 + post,
-                            ),
+                            round2(m * p0[i * w + j] + (64 - m) * p1[i * w + j], 6 + post),
                         )
-                    }
-                };
-                p.data[idx] = v as u16;
+                    };
+                    p.data[idx] = v as u16;
+                }
             }
         }
+        self.iv.mc_pred = preds;
+        self.iv.mc_tmp = tmp;
         if motion_mode == OBMC {
             self.overlapped(refs, plane, w, h)?;
         }
@@ -2528,6 +2600,8 @@ impl Fd {
             }
         }
         for (pass, cand_row, cand_col, x4, y4, pw, ph) in jobs {
+            let mut obmc = std::mem::take(&mut self.iv.mc_pred[0]);
+            let mut tmp = std::mem::take(&mut self.iv.mc_tmp);
             let cand = *self.mi_at(cand_row, cand_col);
             let pred_x = (x4 * 4) >> sx;
             let pred_y = (y4 * 4) >> sy;
@@ -2535,8 +2609,22 @@ impl Fd {
                 .ref_src(refs, cand.ref_frame[0], false)
                 .ok_or_else(|| rpv_core::Error::Invalid("AV1 OBMC reference absent".into()))?;
             let (a, b, c, d) = self.scale_mv(plane, src.up_w, src.h, pred_x, pred_y, cand.mv[0]);
-            let obmc =
-                self.block_inter(&src, plane, a, b, c, d, pw, ph, cand.interp_filter, r0, r1);
+            self.block_inter(
+                &src,
+                plane,
+                a,
+                b,
+                c,
+                d,
+                pw,
+                ph,
+                cand.interp_filter,
+                r0,
+                r1,
+                &mut tmp,
+                &mut obmc,
+            )?;
+            self.iv.mc_tmp = tmp;
             let mask = obmc_mask(if pass == 0 { ph } else { pw });
             let p = &mut self.cur[plane];
             for i in 0..ph {
@@ -2547,8 +2635,187 @@ impl Fd {
                     p.data[idx] = round2(m * p.data[idx] as i32 + (64 - m) * o, 6) as u16;
                 }
             }
+            self.iv.mc_pred[0] = obmc;
         }
         Ok(())
+    }
+}
+
+/// Waits until plane row `y` of reference `f` is published.
+#[inline]
+fn wait_rows(f: &RefFrame, plane: usize, y: usize) -> Result<()> {
+    let sy = if plane == 0 { 0 } else { f.sub_y as usize };
+    f.progress.wait((((y + (8 >> sy)) / (64 >> sy)) + 1) as u32)
+}
+
+/// Filter index for a block dimension (4-tap variants for 4-wide blocks).
+#[inline(always)]
+fn small_filter(f: u8, n: usize) -> usize {
+    let f = f as i32;
+    if n <= 4 {
+        if f == EIGHTTAP || f == EIGHTTAP_SHARP {
+            return 4;
+        } else if f == EIGHTTAP_SMOOTH {
+            return 5;
+        }
+    }
+    f as usize
+}
+
+/// The window `x0..x0 + n` of one reference row with the column clamp of
+/// 7.11.3.4 applied; borrows the row directly when no clamp is needed.
+#[inline(always)]
+fn clamped_row<'a>(
+    row: &'a [u16],
+    x0: i64,
+    n: usize,
+    last_x: i64,
+    buf: &'a mut [u16],
+) -> &'a [u16] {
+    if x0 >= 0 && x0 + n as i64 - 1 <= last_x {
+        &row[x0 as usize..x0 as usize + n]
+    } else {
+        for (i, v) in buf[..n].iter_mut().enumerate() {
+            *v = row[clip3(0, last_x, x0 + i as i64) as usize];
+        }
+        &buf[..n]
+    }
+}
+
+/// Horizontal 8-tap pass over one row window of `w + 7` samples.
+#[inline(always)]
+fn filter_row(win: &[u16], f: &[i16; 8], r0: u32, out: &mut [i32]) {
+    let w = out.len();
+    let mut acc = [0i32; 128];
+    let acc = &mut acc[..w];
+    for t in 0..8 {
+        let ft = f[t] as i32;
+        if ft == 0 {
+            continue;
+        }
+        for (a, &s) in acc.iter_mut().zip(&win[t..t + w]) {
+            *a += ft * s as i32;
+        }
+    }
+    let rnd = 1 << (r0 - 1);
+    for (o, &a) in out.iter_mut().zip(acc.iter()) {
+        *o = (a + rnd) >> r0;
+    }
+}
+
+/// Block inter prediction process (7.11.3.4) for one plane of a reference.
+/// The unscaled case (steps of exactly one sample) keeps the filter phase
+/// constant across the block, so it runs as separable row passes; scaled
+/// references take the general per-sample path. Both compute exactly the
+/// specification's sums and roundings.
+#[allow(clippy::too_many_arguments)]
+fn mc_block<R: Rows>(
+    p: &R,
+    last_x: i64,
+    last_y: i64,
+    x: i64,
+    y: i64,
+    step_x: i64,
+    step_y: i64,
+    w: usize,
+    h: usize,
+    filters: [u8; 2],
+    r0: u32,
+    r1: u32,
+    tmp: &mut Vec<i32>,
+    pred: &mut [i32],
+) {
+    let fh = small_filter(filters[1], w);
+    let fv = small_filter(filters[0], h);
+    let pred = &mut pred[..w * h];
+    let unit = 1i64 << SCALE_SUBPEL_BITS;
+    if step_x == unit && step_y == unit {
+        let fx = ((x >> 6) & SUBPEL_MASK as i64) as usize;
+        let fy = ((y >> 6) & SUBPEL_MASK as i64) as usize;
+        let x0 = (x >> SCALE_SUBPEL_BITS) - 3;
+        let y0 = (y >> SCALE_SUBPEL_BITS) - 3;
+        // With a zero vertical phase only the centre tap is non-zero, so
+        // only intermediate rows 3..3 + h contribute.
+        let (row_start, rows) = if fy == 0 { (3, h) } else { (0, h + 7) };
+        if tmp.len() < rows * w {
+            tmp.resize(rows * w, 0);
+        }
+        let mut ebuf = [0u16; 136];
+        let hf = &SUBPEL_FILTERS[fh][fx];
+        for r in 0..rows {
+            let yy = clip3(0, last_y, y0 + (row_start + r) as i64) as usize;
+            let row = p.row(yy);
+            let out = &mut tmp[r * w..(r + 1) * w];
+            if fx == 0 {
+                // Identity phase: 128 * s rounded by r0 is exact.
+                let win = clamped_row(row, x0 + 3, w, last_x, &mut ebuf);
+                let sh = 7 - r0;
+                for (o, &s) in out.iter_mut().zip(win) {
+                    *o = (s as i32) << sh;
+                }
+            } else {
+                let win = clamped_row(row, x0, w + 7, last_x, &mut ebuf);
+                filter_row(win, hf, r0, out);
+            }
+        }
+        let rnd = 1 << (r1 - 1);
+        if fy == 0 {
+            for (o, &v) in pred.iter_mut().zip(&tmp[..w * h]) {
+                *o = (128 * v + rnd) >> r1;
+            }
+        } else {
+            let vf = &SUBPEL_FILTERS[fv][fy];
+            let mut acc = [0i32; 128];
+            for r in 0..h {
+                let acc = &mut acc[..w];
+                acc.fill(0);
+                for t in 0..8 {
+                    let ft = vf[t] as i32;
+                    if ft == 0 {
+                        continue;
+                    }
+                    let src = &tmp[(r + t) * w..(r + t + 1) * w];
+                    for (a, &s) in acc.iter_mut().zip(src) {
+                        *a += ft * s;
+                    }
+                }
+                for (o, &a) in pred[r * w..(r + 1) * w].iter_mut().zip(acc.iter()) {
+                    *o = (a + rnd) >> r1;
+                }
+            }
+        }
+        return;
+    }
+    let ih = ((((h as i64 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8)
+        as usize;
+    if tmp.len() < ih * w {
+        tmp.resize(ih * w, 0);
+    }
+    for r in 0..ih {
+        let yy = clip3(0, last_y, (y >> 10) + r as i64 - 3) as usize;
+        let row = p.row(yy);
+        for c in 0..w {
+            let pos = x + step_x * c as i64;
+            let f = &SUBPEL_FILTERS[fh][((pos >> 6) & SUBPEL_MASK as i64) as usize];
+            let mut s = 0i32;
+            for t in 0..8 {
+                let xx = clip3(0, last_x, (pos >> 10) + t as i64 - 3) as usize;
+                s += f[t] as i32 * row[xx] as i32;
+            }
+            tmp[r * w + c] = round2(s, r0);
+        }
+    }
+    for r in 0..h {
+        let pos = (y & 1023) + step_y * r as i64;
+        let f = &SUBPEL_FILTERS[fv][((pos >> 6) & SUBPEL_MASK as i64) as usize];
+        let base = (pos >> 10) as usize;
+        for c in 0..w {
+            let mut s = 0i32;
+            for t in 0..8 {
+                s += f[t] as i32 * tmp[(base + t) * w + c];
+            }
+            pred[r * w + c] = round2(s, r1);
+        }
     }
 }
 
@@ -2608,6 +2875,13 @@ mod tests {
             1 << WARPEDMODEL_PREC_BITS,
         ];
         assert_eq!(setup_shear(&p), (true, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn subpel_phase_zero_is_identity() {
+        for f in &SUBPEL_FILTERS {
+            assert_eq!(f[0], [0, 0, 0, 128, 0, 0, 0, 0]);
+        }
     }
 
     #[test]

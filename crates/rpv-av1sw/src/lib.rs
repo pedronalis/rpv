@@ -25,6 +25,7 @@ mod inter;
 mod intra;
 mod lf;
 mod post;
+mod recon;
 mod residual;
 mod symbol;
 #[allow(dead_code, clippy::all)]

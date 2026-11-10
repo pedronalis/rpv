@@ -3,11 +3,21 @@ use crate::decode::{Fd, block_height, block_width, clip3, round2};
 use crate::tables::*;
 
 impl Fd {
-    pub(crate) fn loop_filter(&mut self) {
+    /// The deblocking filter of one 64-row unit (mode info rows
+    /// `16 * u .. 16 * u + 16`), both passes on every plane.
+    ///
+    /// The specification filters all vertical edges of a plane and then all
+    /// horizontal edges in raster order. Transform blocks never cross a
+    /// 64-row boundary, so a horizontal edge of unit `u` only reaches rows of
+    /// units `u - 1` and `u`, and a vertical edge only its own rows; running
+    /// the units in order is therefore the same computation.
+    pub(crate) fn loop_filter_unit(&mut self, u: usize) {
         let lvl = self.h.filter.loop_filter_level;
         if lvl[0] == 0 && lvl[1] == 0 {
             return;
         }
+        let r0 = 16 * u;
+        let r1 = (r0 + 16).min(self.mi_rows);
         for plane in 0..self.num_planes {
             if plane != 0 && lvl[1 + plane] == 0 {
                 continue;
@@ -15,7 +25,7 @@ impl Fd {
             for pass in 0..2 {
                 let row_step = if plane == 0 { 1 } else { 1 << self.sub_y };
                 let col_step = if plane == 0 { 1 } else { 1 << self.sub_x };
-                for row in (0..self.mi_rows).step_by(row_step) {
+                for row in (r0..r1).step_by(row_step) {
                     for col in (0..self.mi_cols).step_by(col_step) {
                         self.edge(plane, pass, row, col);
                     }

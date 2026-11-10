@@ -22,7 +22,13 @@ fn coeff(v: i8) -> i32 {
 /// Returns the output planes with film grain noise added.
 pub fn apply(f: &RefFrame, mc_identity: bool) -> [Plane; 3] {
     let g = &f.header.grain;
-    let mut out = f.planes.clone();
+    let mut out: [Plane; 3] = std::array::from_fn(|p| {
+        if p < f.num_planes {
+            f.planes[p].to_plane()
+        } else {
+            Plane::default()
+        }
+    });
     let bd = f.bit_depth as u32;
     let (sx, sy) = (f.sub_x as usize, f.sub_y as usize);
     let (w, h) = (f.upscaled_width, f.frame_height);

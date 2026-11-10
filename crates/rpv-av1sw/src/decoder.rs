@@ -2,8 +2,9 @@
 //! and output (sections 7.4, 7.18, 7.20 and 7.21).
 use crate::cdf::Cdfs;
 use crate::decode::Fd;
-use crate::frame::{Plane, RefFrame};
+use crate::frame::{ChunkedPlane, RefFrame, Rows};
 use crate::inter::Refs;
+use crate::recon::RowOps;
 use rpv_av1::{Event, Parser, Picture};
 use rpv_core::{
     ColorInfo, Error, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
@@ -17,11 +18,45 @@ const MAX_DIM: u32 = 16384;
 /// Largest picture area accepted before any allocation (8K plus margin).
 const MAX_AREA: u64 = 8192 * 4352;
 
+/// A shown frame waiting for its reconstruction to finish.
+struct Pending {
+    frame: Arc<RefFrame>,
+    pts: i64,
+    seq: rpv_av1::Params,
+}
+
+/// A frame reconstructed on its own thread.
+struct Job {
+    handle: std::thread::JoinHandle<Result<()>>,
+}
+
+/// Marks the frame failed unless reconstruction completes, so that frames
+/// waiting on its rows never block (errors and panics alike).
+struct FailGuard<'a>(&'a RefFrame, bool);
+
+impl Drop for FailGuard<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.progress.fail();
+        }
+    }
+}
+
+fn reconstruct(mut fd: Fd, ops: Vec<RowOps>, refs: Refs, frame: &RefFrame) -> Result<()> {
+    let mut guard = FailGuard(frame, false);
+    fd.reconstruct_frame(&ops, &refs, frame)?;
+    guard.1 = true;
+    Ok(())
+}
+
 pub struct Decoder {
     parser: Parser,
     seq: Option<rpv_av1::Params>,
     frames: [Option<Arc<RefFrame>>; 16],
     out: VecDeque<VideoFrame>,
+    pending: VecDeque<Pending>,
+    jobs: VecDeque<Job>,
+    threads: usize,
 }
 
 impl Decoder {
@@ -31,7 +66,84 @@ impl Decoder {
             seq: None,
             frames: std::array::from_fn(|_| None),
             out: VecDeque::new(),
+            pending: VecDeque::new(),
+            jobs: VecDeque::new(),
+            threads: 1,
         })
+    }
+
+    /// Worker threads: 1 decodes each frame completely inside `send`; with
+    /// more, the tile pass stays on the caller's thread and up to `threads`
+    /// frames are reconstructed concurrently, each waiting on the published
+    /// rows of its references. 0 selects the available parallelism. The
+    /// output is identical for every count.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = if threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            threads
+        };
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Joins the oldest reconstruction job, surfacing its error or panic.
+    fn join_oldest(&mut self) -> Result<()> {
+        let Some(job) = self.jobs.pop_front() else {
+            return Ok(());
+        };
+        match job.handle.join() {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Joins every finished job (or all of them with `all`).
+    fn join_jobs(&mut self, all: bool) -> Result<()> {
+        while let Some(job) = self.jobs.front() {
+            if !all && !job.handle.is_finished() {
+                break;
+            }
+            self.join_oldest()?;
+        }
+        Ok(())
+    }
+
+    /// Moves shown frames whose reconstruction finished to the output
+    /// queue, in order; with `wait`, waits for all of them.
+    fn collect(&mut self, wait: bool) -> Result<()> {
+        if wait {
+            self.join_jobs(true)?;
+        }
+        while let Some(p) = self.pending.front() {
+            let n = p.frame.planes[0].chunk_count() as u32;
+            match p.frame.progress.get() {
+                None => {
+                    self.join_jobs(true)?;
+                    return Err(Error::Invalid("AV1 frame failed to decode".into()));
+                }
+                Some(d) if d < n => {
+                    if !wait {
+                        break;
+                    }
+                    p.frame.progress.wait(n)?;
+                }
+                Some(_) => {}
+            }
+            let p = self.pending.pop_front().expect("pending frame");
+            // MC_IDENTITY is matrix_coefficients 0.
+            let grained = (p.frame.header.data.flags.apply_grain() != 0).then(|| {
+                crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0)
+            });
+            let video = match &grained {
+                Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq),
+                None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq),
+            };
+            self.out.push_back(video);
+        }
+        Ok(())
     }
 
     fn decode_picture(&mut self, pic: &Picture) -> Result<()> {
@@ -116,13 +228,6 @@ impl Decoder {
             }
         }
         let (mf_ref_frames, mf_mvs) = fd.motion_field_storage();
-        fd.loop_filter();
-        let cdef = fd.cdef();
-        let up_cdef = fd.upscale(cdef);
-        let cur = std::mem::take(&mut fd.cur);
-        let up_cur = fd.upscale(cur);
-        let lr = fd.loop_restoration(&up_cur, &up_cdef);
-        drop((up_cur, up_cdef));
         let n = fd.mi_rows * fd.mi_cols;
         let mut segment_ids = vec![0u8; n];
         let keep_prev = fd.seg_enabled && !fd.seg_update_map;
@@ -136,8 +241,20 @@ impl Decoder {
                 };
             }
         }
-        self.frames[pic.slot as usize] = Some(Arc::new(RefFrame {
-            planes: lr,
+        let planes = std::array::from_fn(|p| {
+            if p >= fd.num_planes {
+                return ChunkedPlane::new(0, 0, 0);
+            }
+            let (sx, sy) = if p == 0 { (0, 0) } else { (fd.sub_x, fd.sub_y) };
+            ChunkedPlane::new(
+                (fd.upscaled_width + sx) >> sx,
+                (fd.frame_height + sy) >> sy,
+                sy,
+            )
+        });
+        let frame = Arc::new(RefFrame {
+            planes,
+            progress: Default::default(),
             bit_depth: fd.bit_depth as u8,
             sub_x: fd.sub_x as u8,
             sub_y: fd.sub_y as u8,
@@ -153,27 +270,32 @@ impl Decoder {
             mf_mvs,
             segment_ids,
             header: h,
-        }));
+        });
+        self.frames[pic.slot as usize] = Some(frame.clone());
+        let ops = std::mem::take(&mut fd.ops);
+        if self.threads <= 1 {
+            return reconstruct(fd, ops, refs, &frame);
+        }
+        while self.jobs.len() >= self.threads {
+            self.join_oldest()?;
+        }
+        let handle = std::thread::Builder::new()
+            .name("rpv-av1sw".into())
+            .spawn(move || reconstruct(fd, ops, refs, &frame))
+            .map_err(|e| Error::Invalid(format!("AV1 worker thread: {e}")))?;
+        self.jobs.push_back(Job { handle });
         Ok(())
     }
 
     fn output(&mut self, slot: u8, pts: i64) -> Result<()> {
-        let f = self.frames[slot as usize]
+        let frame = self.frames[slot as usize]
             .clone()
             .ok_or_else(|| Error::Invalid("AV1 output of an empty slot".into()))?;
         let seq = self
             .seq
-            .as_ref()
+            .clone()
             .ok_or_else(|| Error::Invalid("AV1 output before sequence header".into()))?;
-        // MC_IDENTITY is matrix_coefficients 0.
-        let grained = (f.header.data.flags.apply_grain() != 0)
-            .then(|| crate::grain::apply(&f, seq.color.matrix_coefficients as u32 == 0));
-        self.out.push_back(to_video(
-            &f,
-            grained.as_ref().unwrap_or(&f.planes),
-            pts,
-            seq,
-        ));
+        self.pending.push_back(Pending { frame, pts, seq });
         Ok(())
     }
 
@@ -185,10 +307,16 @@ impl Decoder {
                 self.output(slot, pts)?;
             }
         }
-        Ok(())
+        self.collect(true)
     }
 
     fn send_packet(&mut self, pkt: &Packet) -> Result<()> {
+        self.join_jobs(false)?;
+        self.collect(false)?;
+        if self.out.len() + self.pending.len() >= 16 {
+            // Frames still being reconstructed are not the caller's backlog.
+            self.collect(true)?;
+        }
         if self.out.len() >= 16 {
             return Err(Error::Invalid("AV1 output queue limit".into()));
         }
@@ -200,7 +328,17 @@ impl Decoder {
                 Event::Free { slot } => self.frames[slot as usize] = None,
             }
         }
-        Ok(())
+        self.collect(self.threads <= 1)
+    }
+
+    /// Waits for every job and forgets all decoding state.
+    fn reset(&mut self) {
+        while !self.jobs.is_empty() {
+            let _ = self.join_oldest();
+        }
+        self.pending.clear();
+        self.parser.reset();
+        self.frames = std::array::from_fn(|_| None);
     }
 }
 
@@ -219,9 +357,9 @@ fn format(f: &RefFrame) -> PixelFormat {
     }
 }
 
-fn to_video(
+fn to_video<R: Rows>(
     f: &RefFrame,
-    src_planes: &[Plane; 3],
+    src_planes: &[R; 3],
     pts: i64,
     seq: &rpv_av1::sequence::Sequence,
 ) -> VideoFrame {
@@ -259,10 +397,10 @@ fn to_video(
     })
 }
 
-fn pack(src: &Plane, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {
+fn pack<R: Rows>(src: &R, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {
     let mut data = vec![0u8; w * h * bytes];
     for row in 0..h {
-        let line = &src.data[row * src.stride..row * src.stride + w];
+        let line = &src.row(row)[..w];
         let out = &mut data[row * w * bytes..(row + 1) * w * bytes];
         if bytes == 1 {
             for (d, &s) in out.iter_mut().zip(line) {
@@ -280,6 +418,16 @@ fn pack(src: &Plane, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {
     }
 }
 
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // Workers only wait on older frames, which finish or fail, so
+        // joining never blocks forever.
+        while let Some(job) = self.jobs.pop_front() {
+            let _ = job.handle.join();
+        }
+    }
+}
+
 impl VideoDecoder for Decoder {
     fn send(&mut self, pkt: &Packet) -> Result<()> {
         let queued = self.out.len();
@@ -287,20 +435,24 @@ impl VideoDecoder for Decoder {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.out.truncate(queued);
-                self.parser.reset();
-                self.frames = std::array::from_fn(|_| None);
+                self.reset();
                 Err(e)
             }
         }
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        if self.out.is_empty() {
+            if let Err(e) = self.join_jobs(false).and_then(|()| self.collect(false)) {
+                self.reset();
+                return Err(e);
+            }
+        }
         Ok(self.out.pop_front())
     }
 
     fn flush(&mut self) {
         self.out.clear();
-        self.parser.reset();
-        self.frames = std::array::from_fn(|_| None);
+        self.reset();
     }
 }

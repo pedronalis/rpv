@@ -72,6 +72,13 @@ fn oracle(path: &Path) -> Result<Vec<String>, String> {
     corpus::parse_framemd5(out)
 }
 
+/// `RPV_AV1SW_THREADS` (default 1; 0 is the available parallelism).
+fn threads() -> usize {
+    std::env::var("RPV_AV1SW_THREADS").map_or(1, |v| {
+        v.parse().expect("RPV_AV1SW_THREADS must be an integer")
+    })
+}
+
 fn decode(path: &Path) -> Result<Vec<String>, String> {
     let mut demux = BridgeDemuxer::open(path).map_err(|e| e.to_string())?;
     let info = demux
@@ -81,6 +88,7 @@ fn decode(path: &Path) -> Result<Vec<String>, String> {
         .ok_or_else(|| "no video stream".to_string())?
         .clone();
     let mut dec = Decoder::new(&info).map_err(|e| format!("{e:?}"))?;
+    dec.set_threads(threads());
     let mut got = Vec::new();
     while let Some(pkt) = demux.read_packet().map_err(|e| e.to_string())? {
         if pkt.stream != info.index {

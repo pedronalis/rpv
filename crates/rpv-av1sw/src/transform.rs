@@ -28,7 +28,7 @@ fn brev(bits: u32, x: usize) -> usize {
 }
 
 struct T<'a> {
-    t: &'a mut [i32],
+    t: &'a mut [i32; 64],
     r: u32,
 }
 
@@ -55,8 +55,22 @@ impl T<'_> {
     }
 
     fn dct(&mut self, n: u32) {
+        match n {
+            2 => self.dct_n::<2>(),
+            3 => self.dct_n::<3>(),
+            4 => self.dct_n::<4>(),
+            5 => self.dct_n::<5>(),
+            _ => self.dct_n::<6>(),
+        }
+    }
+
+    /// The inverse DCT butterfly network of 7.13.2.3 for 2^N points; the
+    /// constant size lets the bit reversals and cosines fold away.
+    #[inline(always)]
+    fn dct_n<const N: u32>(&mut self) {
+        let n = N;
         let n0 = 1usize << n;
-        let copy: Vec<i32> = self.t[..n0].to_vec();
+        let copy = *self.t;
         for i in 0..n0 {
             self.t[i] = copy[brev(n, i)];
         }
@@ -242,7 +256,7 @@ impl T<'_> {
 
     fn adst_in_perm(&mut self, n: u32) {
         let n0 = 1usize << n;
-        let copy: Vec<i32> = self.t[..n0].to_vec();
+        let copy = *self.t;
         for i in 0..n0 {
             let idx = if i & 1 != 0 { i - 1 } else { n0 - i - 1 };
             self.t[i] = copy[idx];
@@ -251,7 +265,7 @@ impl T<'_> {
 
     fn adst_out_perm(&mut self, n: u32) {
         let n0 = 1usize << n;
-        let copy: Vec<i32> = self.t[..n0].to_vec();
+        let copy = *self.t;
         for i in 0..n0 {
             let a = (i >> 3) & 1;
             let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
@@ -432,9 +446,21 @@ fn col_kind(t: i32) -> u8 {
     }
 }
 
-/// 2D inverse transform of `dequant` (row stride 64). Returns the residual
-/// in row-major order with stride equal to the transform width.
-pub fn inverse_2d(dequant: &[i32], tx: usize, tx_type: u8, lossless: bool, bd: u32) -> Vec<i32> {
+/// 2D inverse transform of `dequant` (row stride 64) into `res`, row-major
+/// with stride equal to the transform width. Only the first `rows` rows of
+/// `dequant` may be non-zero: a zero row transforms to zero under every
+/// kernel, so those rows are skipped, and a column equal to the previous one
+/// reuses its result. Both shortcuts give exactly the specification's
+/// output.
+pub fn inverse_2d(
+    dequant: &[i32],
+    rows: usize,
+    tx: usize,
+    tx_type: u8,
+    lossless: bool,
+    bd: u32,
+    res: &mut [i32],
+) {
     let log2w = TX_WIDTH_LOG2[tx] as u32;
     let log2h = TX_HEIGHT_LOG2[tx] as u32;
     let w = 1usize << log2w;
@@ -448,19 +474,23 @@ pub fn inverse_2d(dequant: &[i32], tx: usize, tx_type: u8, lossless: bool, bd: u
     let row_clamp = bd + 8;
     let col_clamp = (bd + 6).max(16);
     let t32 = tx_type as i32;
-    let mut res = vec![0i32; w * h];
+    let res = &mut res[..w * h];
     let mut buf = [0i32; 64];
     let rk = row_kind(t32);
     let ck = col_kind(t32);
+    let lo = -(1i32 << (col_clamp - 1));
+    let hi = (1i32 << (col_clamp - 1)) - 1;
+    let in_w = w.min(32);
+    let rect = (log2w as i32 - log2h as i32).abs() == 1;
     for i in 0..h {
-        for j in 0..w {
-            buf[j] = if i < 32 && j < 32 {
-                dequant[i * 64 + j]
-            } else {
-                0
-            };
+        let out = &mut res[i * w..(i + 1) * w];
+        if i >= rows.min(32) || dequant[i * 64..i * 64 + in_w].iter().all(|&v| v == 0) {
+            out.fill(0);
+            continue;
         }
-        if (log2w as i32 - log2h as i32).abs() == 1 {
+        buf[..in_w].copy_from_slice(&dequant[i * 64..i * 64 + in_w]);
+        buf[in_w..w].fill(0);
+        if rect {
             for v in buf.iter_mut().take(w) {
                 *v = round2_64(*v as i64 * 2896, 12) as i32;
             }
@@ -478,19 +508,23 @@ pub fn inverse_2d(dequant: &[i32], tx: usize, tx_type: u8, lossless: bool, bd: u
         } else {
             t.identity(log2w);
         }
-        for j in 0..w {
-            res[i * w + j] = round2_64(buf[j] as i64, row_shift) as i32;
+        for (o, &v) in out.iter_mut().zip(buf.iter()) {
+            *o = clip3(lo, hi, round2_64(v as i64, row_shift) as i32);
         }
     }
-    let lo = -(1i32 << (col_clamp - 1));
-    let hi = (1i32 << (col_clamp - 1)) - 1;
-    for v in res.iter_mut() {
-        *v = clip3(lo, hi, *v);
-    }
+    let mut prev = [0i32; 64];
+    let mut prev_out = [0i32; 64];
     for j in 0..w {
         for i in 0..h {
             buf[i] = res[i * w + j];
         }
+        if j > 0 && buf[..h] == prev[..h] {
+            for i in 0..h {
+                res[i * w + j] = prev_out[i];
+            }
+            continue;
+        }
+        prev[..h].copy_from_slice(&buf[..h]);
         let mut t = T {
             t: &mut buf,
             r: col_clamp,
@@ -505,10 +539,11 @@ pub fn inverse_2d(dequant: &[i32], tx: usize, tx_type: u8, lossless: bool, bd: u
             t.identity(log2h);
         }
         for i in 0..h {
-            res[i * w + j] = round2_64(buf[i] as i64, col_shift) as i32;
+            let v = round2_64(buf[i] as i64, col_shift) as i32;
+            prev_out[i] = v;
+            res[i * w + j] = v;
         }
     }
-    res
 }
 
 #[cfg(test)]
@@ -518,7 +553,8 @@ mod tests {
     fn dc_only_dct4_spreads_evenly() {
         let mut d = vec![0i32; 64 * 64];
         d[0] = 64;
-        let r = inverse_2d(&d, TX_4X4 as usize, DCT_DCT as u8, false, 8);
+        let mut r = vec![0i32; 16];
+        inverse_2d(&d, 1, TX_4X4 as usize, DCT_DCT as u8, false, 8, &mut r);
         assert!(r.iter().all(|&v| v == r[0]), "{r:?}");
     }
 }

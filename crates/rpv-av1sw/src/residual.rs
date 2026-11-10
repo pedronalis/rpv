@@ -246,62 +246,48 @@ impl Fd {
             return Ok(());
         }
         if !self.b.is_inter {
-            let pal = if plane == 0 {
-                self.b.palette_size_y
+            let bd = &self.block_decoded[plane];
+            let above_right = bd[(sbr >> sy) + 1 - 1][(sbc >> sx) + step_x + 1];
+            let below_left = bd[(sbr >> sy) + step_y + 1][(sbc >> sx) + 1 - 1];
+            let have_left = (if plane == 0 {
+                self.b.avail_l
             } else {
-                self.b.palette_size_uv
-            };
-            if pal > 0 {
-                self.predict_palette(plane, start_x, start_y, x, y, tx);
+                self.b.avail_l_chroma
+            }) || x > 0;
+            let have_above = (if plane == 0 {
+                self.b.avail_u
             } else {
-                let is_cfl = plane > 0 && self.b.uv_mode == UV_CFL_PRED as u8;
-                let mode = if plane == 0 {
-                    self.b.y_mode
-                } else if is_cfl {
-                    DC_PRED as u8
-                } else {
-                    self.b.uv_mode
-                };
-                let log2w = TX_WIDTH_LOG2[tx as usize] as u32;
-                let log2h = TX_HEIGHT_LOG2[tx as usize] as u32;
-                let bd = &self.block_decoded[plane];
-                let above_right = bd[(sbr >> sy) + 1 - 1][(sbc >> sx) + step_x + 1];
-                let below_left = bd[(sbr >> sy) + step_y + 1][(sbc >> sx) + 1 - 1];
-                let have_left = (if plane == 0 {
-                    self.b.avail_l
-                } else {
-                    self.b.avail_l_chroma
-                }) || x > 0;
-                let have_above = (if plane == 0 {
-                    self.b.avail_u
-                } else {
-                    self.b.avail_u_chroma
-                }) || y > 0;
-                self.predict_intra(
-                    plane,
-                    start_x,
-                    start_y,
-                    have_left,
-                    have_above,
-                    above_right,
-                    below_left,
-                    mode,
-                    log2w,
-                    log2h,
-                );
-                if is_cfl {
-                    self.predict_cfl(plane, start_x, start_y, tx);
-                }
-            }
-            if plane == 0 {
-                self.max_luma_w = start_x + step_x * 4;
-                self.max_luma_h = start_y + step_y * 4;
-            }
+                self.b.avail_u_chroma
+            }) || y > 0;
+            self.push_op(crate::recon::Op::Intra {
+                plane: plane as u8,
+                tx,
+                x: x as u16,
+                y: y as u16,
+                start_x: start_x as u32,
+                start_y: start_y as u32,
+                have_left,
+                have_above,
+                above_right,
+                below_left,
+            });
         }
         if !self.b.skip {
+            let start = self.ops[self.op_row].coefs.len();
             let eob = self.coeffs(sd, plane, start_x, start_y, tx);
             if eob > 0 {
-                self.reconstruct(plane, start_x, start_y, tx);
+                let end = self.ops[self.op_row].coefs.len();
+                let qindex = self.get_qindex(false, self.b.segment_id) as i16;
+                self.push_op(crate::recon::Op::Recon {
+                    plane: plane as u8,
+                    tx,
+                    tx_type: self.plane_tx_type,
+                    x: start_x as u32,
+                    y: start_y as u32,
+                    qindex,
+                    start: start as u32,
+                    end: end as u32,
+                });
             }
         }
         for i in 0..step_y {
@@ -564,6 +550,13 @@ impl Fd {
                 }
             }
             cul_level = cul_level.min(63);
+            let coefs = &mut self.ops[self.op_row].coefs;
+            for &pos in &scan[..eob] {
+                let v = self.quant[pos as usize];
+                if v != 0 {
+                    coefs.push((pos, v));
+                }
+            }
         }
         for i in 0..w4 {
             self.above_level[plane][x4 + i] = cul_level as u8;
@@ -743,7 +736,15 @@ impl Fd {
         AC_QLOOKUP[((self.bit_depth - 8) >> 1) as usize][clip3(0, 255, b) as usize] as i32
     }
 
-    fn reconstruct(&mut self, plane: usize, x: usize, y: usize, tx: u8) {
+    pub(crate) fn reconstruct(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        tx: u8,
+        qindex: i32,
+        coefs: &[(u16, i32)],
+    ) {
         let txu = tx as usize;
         let tx_i = tx as i32;
         let dq_denom = if tx_i == TX_32X32
@@ -763,13 +764,11 @@ impl Fd {
         let w = 1 << log2w;
         let h = 1 << log2h;
         let tw = w.min(32);
-        let th = h.min(32);
         let t = self.plane_tx_type as i32;
         let flip_ud =
             t == FLIPADST_DCT || t == FLIPADST_ADST || t == V_FLIPADST || t == FLIPADST_FLIPADST;
         let flip_lr =
             t == DCT_FLIPADST || t == ADST_FLIPADST || t == H_FLIPADST || t == FLIPADST_FLIPADST;
-        let qindex = self.get_qindex(false, self.b.segment_id);
         let qd = &self.h.quant;
         let (dc_delta, ac_delta) = match plane {
             0 => (qd.DeltaQYDc as i32, 0),
@@ -782,13 +781,12 @@ impl Fd {
         let use_qm = qd.flags.using_qmatrix() != 0 && t < IDTX && qm_level < 15;
         let bd = self.bit_depth;
         let lim = 1i64 << (7 + bd);
-        let mut dequant = [0i32; 64 * 64];
-        for i in 0..th {
-            for j in 0..tw {
-                let qv = self.quant[i * tw + j];
-                if qv == 0 {
-                    continue;
-                }
+        let mut dequant = std::mem::take(&mut self.dequant);
+        let mut residual = std::mem::take(&mut self.residual_buf);
+        let mut rows = 0;
+        for &(pos, qv) in coefs {
+            let (i, j) = (pos as usize / tw, pos as usize % tw);
+            {
                 let mut q = if i == 0 && j == 0 { dcq } else { acq };
                 if use_qm {
                     let m = QUANTIZER_MATRIX[qm_level][(plane > 0) as usize]
@@ -799,20 +797,39 @@ impl Fd {
                 let mag = (dq.abs() & 0xFFFFFF) / dq_denom;
                 let dq2 = if dq < 0 { -mag } else { mag };
                 dequant[i * 64 + j] = clip3(-lim, lim - 1, dq2) as i32;
+                rows = rows.max(i + 1);
             }
         }
-        let residual =
-            crate::transform::inverse_2d(&dequant, txu, self.plane_tx_type, self.b.lossless, bd);
+        crate::transform::inverse_2d(
+            &dequant,
+            rows,
+            txu,
+            self.plane_tx_type,
+            self.b.lossless,
+            bd,
+            &mut residual,
+        );
+        // Leave the dequantised buffer all zero for the next block.
+        for i in 0..rows {
+            dequant[i * 64..i * 64 + tw].fill(0);
+        }
         let max = (1i32 << bd) - 1;
         let p = &mut self.cur[plane];
         for i in 0..h {
-            for j in 0..w {
-                let xx = if flip_lr { w - j - 1 } else { j };
-                let yy = if flip_ud { h - i - 1 } else { i };
-                let idx = (y + yy) * p.stride + x + xx;
-                let v = p.data[idx] as i32 + residual[i * w + j];
-                p.data[idx] = clip3(0, max, v) as u16;
+            let yy = if flip_ud { h - i - 1 } else { i };
+            let row = &mut p.data[(y + yy) * p.stride + x..][..w];
+            let res = &residual[i * w..(i + 1) * w];
+            if flip_lr {
+                for (o, &r) in row.iter_mut().rev().zip(res) {
+                    *o = (*o as i32 + r).clamp(0, max) as u16;
+                }
+            } else {
+                for (o, &r) in row.iter_mut().zip(res) {
+                    *o = (*o as i32 + r).clamp(0, max) as u16;
+                }
             }
         }
+        self.dequant = dequant;
+        self.residual_buf = residual;
     }
 }
