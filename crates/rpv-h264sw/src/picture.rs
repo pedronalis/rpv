@@ -1743,12 +1743,15 @@ fn decode_intra16x16(
     let bd = pic.qp_bd_offset();
     let max = pic.sample_max();
     let mode = ((mb_type - 1) % 4) as u8;
-    let cbp_chroma = ((mb_type - 1) / 4 % 3) as u8;
+    // Clause 7.4.5: 4:4:4 derives no chroma pattern. The oracle decodes
+    // an mb_type that carries one anyway, ignoring that part, so a
+    // tolerant decode does not lose the picture.
+    let cbp_chroma = if pic.chroma444 {
+        0
+    } else {
+        ((mb_type - 1) / 4 % 3) as u8
+    };
     let cbp_luma = mb_type >= 13;
-    if pic.chroma444 && cbp_chroma != 0 {
-        // Clause 7.4.5: 4:4:4 streams never derive a chroma pattern.
-        return Err(invalid("Intra_16x16 chroma pattern with 4:4:4"));
-    }
     {
         let state = &mut pic.mb[mb_addr];
         state.slice = slice_idx;
@@ -1967,6 +1970,44 @@ mod high_depth_tests {
         pic.mb[2].slice = 0;
         pic.mb[2].transform8 = true;
         assert_eq!(pic.transform8_context(3, 1), 1);
+    }
+
+    #[test]
+    fn intra16x16_chroma_pattern_is_ignored_in_444() {
+        // mb_type 7 is Intra_16x16 DC with a chroma pattern of 1; 4:4:4
+        // has no chroma pattern (clause 7.4.5) and the oracle decodes the
+        // macroblock ignoring that part, as the other planes are coded
+        // like luma. CAVLC: mb_qp_delta 0, then a zero coeff_token for
+        // the DC block of each plane; no AC without the luma pattern.
+        let nals =
+            rpv_core::bits::nal_units(include_bytes!("../tests/data/hi10-cabac-4x4.h264"), 0)
+                .unwrap();
+        let mut sps =
+            rpv_h264::syntax::parse_sps(nals.iter().find(|n| n[0] & 31 == 7).unwrap()).unwrap();
+        sps.width_mbs = 1;
+        sps.height_map_units = 1;
+        sps.chroma = 3;
+        let pps = crate::tests::test_pps();
+        let mut pic = Picture::new(&sps);
+        let data = [0b1111_1000u8, 0];
+        let mut front = Front::Cavlc(crate::entropy::CavlcFront::new(&data, 0, 2).unwrap());
+        let mut qp = 38;
+        decode_intra16x16(
+            &mut pic,
+            &mut front,
+            &pps,
+            0,
+            0,
+            false,
+            &Scaling::new(&pps, true),
+            &mut qp,
+            7,
+        )
+        .unwrap();
+        for plane in [&pic.luma, &pic.cb, &pic.cr] {
+            assert!(plane.iter().all(|&v| v == 512));
+        }
+        assert_eq!(pic.mb[0].cbp >> 4, 0);
     }
 
     #[test]
