@@ -301,11 +301,16 @@ impl Resampler {
                 let window = &self.history[channel][offset..offset + taps];
                 output.push(filter_channel(window, low, high, delta));
             }
-            self.position += self.step;
+            self.advance();
             self.emitted += 1;
             produced += 1;
         }
         produced
+    }
+
+    /// Moves to the input position of the next output frame.
+    fn advance(&mut self) {
+        self.position += self.step;
     }
 
     /// Drops history that no future output can reach.
@@ -381,6 +386,29 @@ mod tests {
         assert_eq!(resampler.rate_scale(), MIN_RATE_SCALE);
         resampler.set_rate_scale(1.0).unwrap();
         assert!((resampler.step() - 0.91875).abs() < 1e-15);
+    }
+
+    #[test]
+    fn nominal_position_stays_exact_over_hours() {
+        // One hour of 44.1 -> 48 kHz output: 172.8 M frames map to exactly 158.76 M input
+        // frames. Accumulating the step in f64 drifts by whole input frames over that span.
+        let mut resampler = Resampler::new(44_100, 48_000, 1).unwrap();
+        let frames: u64 = 48_000 * 3_600;
+        for _ in 0..frames {
+            resampler.advance();
+        }
+        assert_eq!(
+            resampler.input_position(),
+            (frames * 44_100 / 48_000) as f64,
+            "position drifted after one hour"
+        );
+        // A fractional mapping stays exact too: 7 output frames of 48 -> 44.1 kHz.
+        let mut resampler = Resampler::new(48_000, 44_100, 1).unwrap();
+        for _ in 0..(44_100 * 3_600 + 7) {
+            resampler.advance();
+        }
+        let exact = (48_000u64 * 3_600) as f64 + 7.0 * 48_000.0 / 44_100.0;
+        assert!((resampler.input_position() - exact).abs() < 1e-9);
     }
 
     #[test]

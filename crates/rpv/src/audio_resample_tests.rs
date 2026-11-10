@@ -481,3 +481,110 @@ fn a_timestamp_jump_restarts_the_converter_at_the_new_pts() {
         .unwrap();
     assert!((centroid(&output, peak, 96) - mapped).abs() < 0.02);
 }
+
+/// Feeds a continuous 1 kHz stereo tone in 1024-frame blocks whose timestamps jump by `jump`
+/// device frames from block 50 on; returns the converter segments, the gaps or overlaps in the
+/// queue and the drained left channel.
+fn jumped_tone(jump: f64) -> (u64, usize, Vec<f32>) {
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    let tone: Vec<f32> = sine(44_100, 1_000.0, 0.5, 100 * 1_024)
+        .into_iter()
+        .flat_map(|x| [x, x])
+        .collect();
+    for (index, block) in tone.chunks(2 * 1_024).enumerate() {
+        let shift = if index >= 50 { jump / 48_000.0 } else { 0.0 };
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 44_100,
+                channels: 2,
+                samples: block.to_vec(),
+            },
+            (index * 1_024) as f64 / 44_100.0 + shift,
+        );
+    }
+    audio.finish();
+    let joins = {
+        let state = audio.state.lock().unwrap();
+        state
+            .blocks
+            .iter()
+            .zip(state.blocks.iter().skip(1))
+            .filter(|(a, b)| a.0 + a.1 as i64 != b.0)
+            .count()
+    };
+    let frames = (100.0 * 1_024.0 * 48_000.0 / 44_100.0 + jump) as usize + 200;
+    let segments = audio.converter.segments;
+    (segments, joins, channel(&drain(&audio, frames), 2, 0))
+}
+
+#[test]
+fn timestamp_jumps_near_the_tolerance_cut_the_stream_at_most_once() {
+    let tolerance = 48_000.0 / 500.0;
+    let natural = 0.5 * 2.0 * (std::f64::consts::PI * 1_000.0 / 48_000.0).sin();
+    for tenth in (-20..=30).step_by(2) {
+        let jump = tolerance + f64::from(tenth) / 10.0;
+        let (segments, joins, output) = jumped_tone(jump);
+        // Sample-to-sample steps beyond the tone's own slope mark a cut in the waveform. The
+        // stream's own start (from silence) and end are not joins.
+        let loud: Vec<usize> = output
+            .windows(2)
+            .enumerate()
+            .take(output.len() - 400)
+            .skip(200)
+            .filter(|(_, pair)| f64::from((pair[1] - pair[0]).abs()) > natural * 1.01)
+            .map(|(index, _)| index)
+            .collect();
+        let spread = loud.last().zip(loud.first()).map_or(0, |(l, f)| l - f);
+        let worst = loud
+            .iter()
+            .map(|&n| f64::from((output[n + 1] - output[n]).abs()) / natural)
+            .fold(0.0, f64::max);
+        println!(
+            "jump {jump:.1} frames: {segments} segments, {joins} joins, cuts spread over \
+             {spread} frames, worst step {worst:.2}x the tone's slope"
+        );
+        assert!(segments <= 2, "jump {jump:.1}: {segments} segments");
+        assert_eq!(
+            joins as u64,
+            segments - 1,
+            "jump {jump:.1}: a restart must sit at its pts"
+        );
+        if jump <= tolerance - 1.0 {
+            assert_eq!(segments, 1, "jump {jump:.1} is within the snap tolerance");
+            assert!(loud.is_empty(), "jump {jump:.1} cut the waveform");
+        }
+        if jump >= tolerance + 1.0 {
+            assert_eq!(segments, 2, "jump {jump:.1} must restart once at its pts");
+        }
+        // One cut at most: the waveform is disturbed in a single place, a filter length long.
+        assert!(
+            spread < 400,
+            "jump {jump:.1}: cuts spread over {spread} frames"
+        );
+    }
+}
+
+#[test]
+fn seeks_and_timestamp_jumps_reuse_the_filter_table() {
+    let mut audio = device(48_000, 2);
+    let block = sine(44_100, 997.0, 0.5, 4 * 1_024);
+    for seek in 0..5 {
+        audio.reset(f64::from(seek) * 10.0);
+        feed(&mut audio, &block, 44_100, 1, f64::from(seek) * 10.0, 1_024);
+        // A 200 ms jump inside the same stream restarts the segment too.
+        feed(
+            &mut audio,
+            &block,
+            44_100,
+            1,
+            f64::from(seek) * 10.0 + 0.3,
+            1_024,
+        );
+    }
+    audio.finish();
+    audio.reset(100.0);
+    feed(&mut audio, &block, 44_100, 1, 100.0, 1_024);
+    assert_eq!(audio.converter.designs, 1, "the filter table was rebuilt");
+}

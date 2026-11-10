@@ -42,6 +42,10 @@ struct Converter {
     mapped: Vec<f32>,
     tail: Vec<f32>,
     converted: Vec<f32>,
+    /// Filter tables designed so far; seeks and timestamp jumps must reuse them.
+    designs: u64,
+    /// Converter segments started so far.
+    segments: u64,
 }
 
 /// One continuous run of input at one sample rate, converted from a fresh filter state.
@@ -275,7 +279,11 @@ impl Audio {
         let bypass = frame.sample_rate == self.rate;
         let fresh = !bypass && converter.segment.is_none();
         if !bypass {
+            let designs = &mut converter.designs;
+            let segments = &mut converter.segments;
             let segment = converter.segment.get_or_insert_with(|| {
+                *designs += 1;
+                *segments += 1;
                 Segment::new(generation, frame.sample_rate, self.rate, channels)
             });
             segment.process(
