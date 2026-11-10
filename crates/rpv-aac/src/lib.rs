@@ -135,6 +135,8 @@ struct AudioConfig {
     sample_rate: u32,
     frame_length_short: bool,
     layout: LayoutMap,
+    /// An indexed channel configuration, whose elements FFmpeg maps by position.
+    positional: bool,
     /// 1 = SBR signalled, -1 = implicit/possible, 0 = not present.
     sbr: i8,
     /// 1 = PS signalled, -1 = possible, 0 = not present.
@@ -295,6 +297,7 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
         sample_rate,
         frame_length_short,
         layout,
+        positional: channel_config != 0,
         sbr,
         ps,
         ext_sample_rate: ext_rate,
@@ -877,6 +880,8 @@ pub struct Decoder {
     m: usize,
     adts: bool,
     layout: Layout,
+    /// See `AudioConfig::positional`.
+    positional: bool,
     configured: bool,
     elements: Vec<Option<Element>>,
     transforms: (Transform, Transform),
@@ -975,6 +980,7 @@ impl Decoder {
             m,
             adts: config.is_none(),
             layout,
+            positional: config.as_ref().is_none_or(|c| c.positional),
             configured: config.is_some(),
             elements: Vec::new(),
             transforms: (Transform::new(m)?, Transform::new(m / 8)?),
@@ -1085,6 +1091,7 @@ impl Decoder {
         self.synthesis_out = vec![0.0; self.m];
         self.windows = WindowSet::new(self.m);
         self.layout = build_layout(&config.layout)?;
+        self.positional = config.positional;
         self.output_channels = if self.ps_enabled {
             2
         } else {
@@ -1106,6 +1113,7 @@ impl Decoder {
             sample_rate: header.sample_rate,
             frame_length_short: false,
             layout: default_layout(header.channel_config)?,
+            positional: true,
             sbr: -1,
             ps: -1,
             ext_sample_rate: 0,
@@ -1214,6 +1222,31 @@ impl Decoder {
         Ok(libfaac)
     }
 
+    /// The allocated element a coded SCE, CPE or LFE decodes into. An indexed channel
+    /// configuration maps the n-th coded element of a kind to the n-th of the layout,
+    /// whatever its instance tag, and trades a missing SCE for LFE (or back), as
+    /// FFmpeg's `get_che` does for streams that code 5.1 or 4.0 with the wrong tags.
+    fn slot(&self, kind: u8, id: u8, taken: &[(u8, u8)]) -> (u8, u8) {
+        if !self.positional || !matches!(kind, SCE | CPE | LFE) {
+            return (kind, id);
+        }
+        let free = |want: u8| {
+            self.layout
+                .elements
+                .iter()
+                .copied()
+                .find(|&(k, i)| k == want && !taken.contains(&(k, i)))
+        };
+        let other = match kind {
+            SCE => Some(LFE),
+            LFE => Some(SCE),
+            _ => None,
+        };
+        free(kind)
+            .or_else(|| other.and_then(free))
+            .unwrap_or((kind, id))
+    }
+
     fn decode_raw_block(&mut self, data: &[u8]) -> Result<Vec<f32>> {
         Ok(self.decode_raw_block_len(data)?.0)
     }
@@ -1230,7 +1263,7 @@ impl Decoder {
             if kind == END {
                 break;
             }
-            let id = bits.read(4)? as u8;
+            let (kind, id) = self.slot(kind, bits.read(4)? as u8, &touched);
             match kind {
                 SCE | LFE => {
                     let index = kind as usize * 16 + id as usize;
@@ -1320,6 +1353,7 @@ impl Decoder {
                         sample_rate,
                         frame_length_short: self.frame_length_short,
                         layout,
+                        positional: false,
                         sbr: self.sbr_signalled,
                         ps: if self.ps_enabled { 1 } else { 0 },
                         ext_sample_rate: self.ext_sample_rate,
@@ -1771,6 +1805,37 @@ pub(crate) fn swb_tables_960(sampling_index: usize) -> (&'static [u16], usize, u
 #[cfg(test)]
 mod asc_tests {
     use super::*;
+
+    #[test]
+    fn indexed_5_1_maps_elements_by_position_whatever_their_tags() {
+        let stream = StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Audio,
+            codec: rpv_core::Codec::Aac,
+            time_base: Rational { num: 1, den: 48000 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: vec![0x11, 0xb0], // LC, 48 kHz, channel configuration 6
+            width: 0,
+            height: 0,
+            sample_rate: 48000,
+            channels: 6,
+        };
+        let decoder = Decoder::new(&stream).unwrap();
+        // A 5.1 stream coded SCE 0, CPE 0, CPE 2, SCE 1.
+        assert_eq!(decoder.slot(CPE, 2, &[(SCE, 0), (CPE, 0)]), (CPE, 1));
+        assert_eq!(
+            decoder.slot(SCE, 1, &[(SCE, 0), (CPE, 0), (CPE, 1)]),
+            (LFE, 0)
+        );
+        assert_eq!(decoder.slot(CPE, 0, &[]), (CPE, 0));
+        // Instance tags of a program config element are kept.
+        let mut pce = decoder;
+        pce.positional = false;
+        assert_eq!(pce.slot(CPE, 2, &[(SCE, 0), (CPE, 0)]), (CPE, 2));
+    }
 
     #[test]
     fn al04_asc_pce_is_mono() {
