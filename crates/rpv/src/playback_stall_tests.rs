@@ -485,6 +485,22 @@ fn buffered_chained_track_metadata_follows_the_worker_without_a_command() {
 }
 
 #[test]
+fn old_ape_plays_to_the_end_through_the_media_worker() {
+    use crate::playback::native_audio_tests::{fixture, with_dsd};
+    // Monkey's Audio 3.80: bit coded residuals, the 3.80 predictor.
+    let ape = fixture("../rpv-ape/tests/data/old/v3800-c2000.ape");
+    let media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ape);
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    assert!(media.current.is_some());
+}
+
+#[test]
 fn dsd64_plays_to_the_end_through_the_media_worker() {
     use crate::playback::native_audio_tests::{fixture, with_dsd};
     let dsd = fixture("../rpv-dsd/tests/data/stereo-lsbf.dsf");

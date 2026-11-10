@@ -862,6 +862,23 @@ mod native_audio_tests {
         );
     }
 
+    #[test]
+    fn old_ape_decodes_natively_through_the_player_pump_to_its_end() {
+        let ape = fixture("../rpv-ape/tests/data/old/v3800-c2000.ape");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ape);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // Two frames of 9216 samples at 44.1 kHz: every packet was decoded.
+        let end = 18432.0 / 44100.0;
+        assert!(
+            (media.decoded_audio_end - end).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
     /// CPU seconds this thread has used, from `/proc/thread-self/stat`.
     fn thread_cpu() -> f64 {
         let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();

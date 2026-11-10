@@ -244,7 +244,8 @@ impl Decoder {
             Codec::Other(name) if name.starts_with("dsd_") && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_dsd::Decoder::new(info)?))
             }
-            // Versions before 3.99 report Unsupported and fall back with the same coding.
+            // 32 bit samples, more than two channels and versions before 3.80 report
+            // Unsupported and fall back with the same coding.
             Codec::Other(name) if name == "ape" => Inner::Native(Box::new(rpv_ape::Decoder::new(
                 info,
                 coding.bits_per_sample,
@@ -1777,13 +1778,31 @@ mod tests {
     }
 
     #[test]
-    fn ape_versions_before_3_99_fall_back_to_the_bridge_with_their_bit_depth() {
+    fn old_ape_versions_decode_natively_and_equal_the_bridge() {
+        // Monkey's Audio 3.80 cuts of FFmpeg's FATE files: normal and extra high compression.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-ape/tests/data/old");
+        for name in ["v3800-c2000.ape", "v3800-c4000.ape"] {
+            let path = root.join(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native"
+            );
+            let (native, bridge, backend) = player_bridge_and_final_backend(&path, "ape", "native");
+            assert_eq!(backend, "native", "{name}");
+            assert!(native.len() > 30_000, "{name}");
+            assert!(native.iter().any(|sample| sample.abs() > 0.01), "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn ape_versions_before_3_80_fall_back_to_the_bridge_with_their_bit_depth() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/ape-stereo16.ape");
         let source = crate::playback_source::open(&path).unwrap();
         let mut info = source.demux.streams()[0].clone();
-        // Version 3.98: the native decoder refuses it, FFmpeg's needs the container's depth.
-        info.extradata[..2].copy_from_slice(&3980u16.to_le_bytes());
+        // Version 3.79: the native decoder refuses it, FFmpeg's needs the container's depth.
+        info.extradata[..2].copy_from_slice(&3790u16.to_le_bytes());
         let coding = source.demux.audio_coding(info.index);
         let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
         assert_eq!(decoder.backend(), "ffmpeg");
