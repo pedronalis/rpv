@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 /// "RPVDSDM1".
 const SEED: u64 = 0x5250_5644_5344_4d31;
-/// Every DSD byte sums to at most the absolute sum of the 96 taps (about 1.1).
-const BOUND: f32 = 1.2;
+/// No output can exceed the absolute sum of the 96 taps, 1.2730.
+const BOUND: f32 = 1.2731;
 
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
