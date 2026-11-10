@@ -154,7 +154,7 @@ fn v2_dc_codes(sizes: &[(u16, u8)]) -> Vec<(u32, u8)> {
     for level in -256i32..256 {
         let size = 32 - level.unsigned_abs().leading_zeros();
         let bits = if level < 0 {
-            (level.unsigned_abs() ^ ((1 << size) - 1)) as u32
+            level.unsigned_abs() ^ ((1 << size) - 1)
         } else {
             level as u32
         };
@@ -550,7 +550,7 @@ impl<'a> MsPicture<'a> {
             if slice_height == 0
                 || self.mb_x != 0
                 || !ok
-                || self.mb_y % slice_height != 0
+                || !self.mb_y.is_multiple_of(slice_height)
                 || (br.position() as isize) > (bytes * 8) as isize
             {
                 break;

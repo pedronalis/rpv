@@ -51,7 +51,7 @@ fn mutated_pictures_never_panic() {
     while Instant::now() < deadline {
         let version = versions[(next(&mut state) % 3) as usize];
         // Mostly the fixture sizes, sometimes any size up to 720x576.
-        let (width, height) = if next(&mut state) % 4 == 0 {
+        let (width, height) = if next(&mut state).is_multiple_of(4) {
             (
                 1 + (next(&mut state) % 720) as u32,
                 1 + (next(&mut state) % 576) as u32,
@@ -105,7 +105,7 @@ fn mutated_pictures_never_panic() {
                 frames += 1;
             }
         }
-        if next(&mut state) % 8 == 0 {
+        if next(&mut state).is_multiple_of(8) {
             decoder.flush();
         }
     }
