@@ -327,6 +327,10 @@ impl Decoder {
             (*ctx).sample_rate = info.sample_rate as i32;
             (*ctx).block_align = block_align;
             (*ctx).bit_rate = bit_rate;
+            // FFmpeg refuses IMA WAV without its bit depth; the WAVE tag only exists at four.
+            if info.codec == Codec::Other("adpcm_ima_wav".into()) {
+                (*ctx).bits_per_coded_sample = 4;
+            }
             av::av_channel_layout_default(&mut (*ctx).ch_layout, info.channels as i32);
             (*ctx).pkt_timebase = av::AVRational {
                 num: info.time_base.num as i32,

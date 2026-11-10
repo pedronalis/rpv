@@ -1508,6 +1508,7 @@ dependencies = [
  "naga",
  "rpv-aac",
  "rpv-ac3",
+ "rpv-adpcm",
  "rpv-alac",
  "rpv-asf",
  "rpv-ass",
@@ -1571,6 +1572,13 @@ dependencies = [
  "rpv-mkv",
  "rpv-mp4",
  "rpv-ts",
+]
+
+[[package]]
+name = "rpv-adpcm"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]
