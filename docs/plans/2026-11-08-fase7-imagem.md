@@ -357,3 +357,7 @@ Ordem do Claude após6879804/45de027: concluir o que falta de7.5/7.6 offscreen, 
   `armed-commands.json`. Capturas `manifest-v12.json` e timing 7.8 usam o novo
   SHA, com o manifesto production histórico separado. Esperas armadas depois
   de 3.8 e A.3; capturas/timing novos ainda pendentes. Sem instalação ou push.
+
+## Política 80/20 — 10/11
+
+- Decisão do Pedro ("não precisa dessa completude, isso não é o 80/20"): capturas e timing 7.8 deixam de exigir as 13 integrais de A.3. Agora bastam a integral AAC do episódio inteiro aprovada para o mesmo candidato de áudio, os dois serviços de áudio parados e os 12 logs do oráculo PCM offline passando (`offline-oracle-*/track-N.log`); 3.8 aprovada, 16 oráculos numéricos, tela ligada 120s, isolado livre e Xid continuam obrigatórios. Janela nova na sessão real virou só registro (`real-session-activity-advisory.json`, anotado no resultado), sem abortar; o player instalado do Pedro, GPU indisponível e telas apagadas continuam abortando. Catálogo de timing e casos de captura inalterados. Commit `ad59a6b`; manifesto `captures-20261108/manifest-v17.json`, SHA `ac4d7e5aa3b9ad7dc69ae47c2d994986c734426556f8bd61e949b07011c69ee5`, timing `0da7a8ca…`, mesmo player `2948d0b1…`, 1.367 pins conferidos; esperas rearmadas por `target/phase7/policy-80-20-20261110/arm.py`.
