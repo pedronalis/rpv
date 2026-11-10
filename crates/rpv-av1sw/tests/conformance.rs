@@ -28,6 +28,17 @@ fn vectors() -> Vec<PathBuf> {
         );
     }
     assert_eq!(all.len(), 255, "approved AV1 corpus membership");
+    // Locally encoded clips for formats and tools the pinned corpus lacks;
+    // they are compared against the same oracle but are not part of it.
+    if let Ok(dir) = std::env::var("RPV_AV1SW_EXTRA") {
+        let mut extra: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("RPV_AV1SW_EXTRA directory")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ivf"))
+            .collect();
+        extra.sort();
+        all.extend(extra);
+    }
     all.into_iter()
         .filter(|p| {
             std::env::var("RPV_CONFORMANCE_FILTER").map_or(true, |filter| {
