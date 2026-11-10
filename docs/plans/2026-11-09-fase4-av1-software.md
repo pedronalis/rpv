@@ -21,7 +21,8 @@ Aceite: quadros bit-idênticos ao libdav1d da FFmpeg do sistema em todo o corpus
   Limite de cobertura: o corpus pinado tem só 2 a 39 quadros por vetor (231 deles com 2), então ferramentas inter raras (warp local, OBMC, wedge, diff-weighted, inter-intra) podem não ter sido exercidas; a igualdade prova o que o corpus contém, não cada ferramenta isolada.
 - [x] 4.A3 Film grain idêntico ao libdav1d (gerador, escalonamento, sobreposição de blocos). Prova: `film_grain` b8 iguais.
   Fechada em 2026-11-09. Grão aplicado numa cópia na saída (a referência fica sem grão), transliteração de 7.18.3. `av1-1-b8-23-film_grain-50.ivf` e `av1-1-b10-23-film_grain-50.ivf` iguais nas cópias fate e libaom (4 arquivos, 40 quadros). Sweep completo: 253 iguais (740 quadros), 0 diferentes, 0 erros, 2 fora (só `av1-1-b8-24-monochrome.ivf` e `av1-1-b10-24-monochrome.ivf`, formato gray); 364 s em debug. clippy -D warnings e fmt verdes.
-- [ ] 4.A4 10 bits (quantizer b10, film grain b10). Prova: sweep com b10 iguais.
+- [x] 4.A4 10 bits (quantizer b10, film grain b10). Prova: sweep com b10 iguais.
+  Fechada em 2026-11-09 sem código novo (os planos em u16 já cobriam): no sweep de 4.A3, os 66 vetores b10 coloridos estão iguais (148 quadros: 64 quantizer e o film_grain-50 nas duas cópias); só `av1-1-b10-24-monochrome.ivf` fica fora, por formato.
 - [ ] 4.A5 4:4:4/4:2:2 e 12 bits quando houver vetores; monocromático segue fora nominal. Prova: sweep completo com fora restrito a motivos de formato.
 - [ ] 4.A6 Desempenho: perfil, otimizações sem mudar pixels, threads por tile/quadro com saída idêntica para 1/2/4. Prova: FPS medido em release 1080p8 e 1080p10, igualdade mantida.
 - [ ] 4.A7 Player: placa → AV1 próprio → ponte, Unsupported troca de backend, busca/flush/EOF. Prova: testes CPU do worker, hashes iguais ao crate, clippy do workspace.
