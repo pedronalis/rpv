@@ -193,3 +193,39 @@ fn riff_codec_tags_keep_their_meaning_in_lowercase() {
         Codec::Other("zZzZ".into())
     );
 }
+
+#[test]
+fn payload_after_an_exactly_filled_compressed_payload_is_kept() {
+    // FFmpeg reads one byte past the last sub-payload and steps back over it; the regular
+    // payload that follows in the same packet, and the next packet, must survive.
+    let mut demux =
+        AsfDemuxer::from_bytes(include_bytes!("../tests/data/compressed-payload.asf").to_vec())
+            .unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push((packet.pts, packet.data.len(), packet.data[0]));
+    }
+    assert_eq!(
+        packets,
+        [
+            (Some(100), 40, 31),
+            (Some(110), 60, 62),
+            (Some(120), 50, 93)
+        ]
+    );
+}
+
+#[test]
+fn stream_properties_embedded_in_extended_stream_properties_are_exposed() {
+    // FFmpeg parses the Stream Properties object nested in an Extended Stream Properties
+    // object as the next header object; stream order follows the header.
+    let mut demux =
+        AsfDemuxer::from_bytes(include_bytes!("../tests/data/embedded-stream.asf").to_vec())
+            .unwrap();
+    assert_eq!(demux.streams().len(), 2);
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        packets.push((packet.stream, packet.pts, packet.data.len()));
+    }
+    assert_eq!(packets, [(0, Some(100), 30), (1, Some(100), 20)]);
+}
