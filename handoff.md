@@ -1,3 +1,9 @@
+## Integração enquanto a 3.8 roda — 09/11 22h20
+
+- O manifesto da 3.8 pina fontes da main (`crates/rpv`, `rpv-assrender`, `rpv-vkvideo`, `Cargo.lock`, scripts de prova). Código novo NÃO entra na main até a sequência 3.8/A.3/7.x terminar; só docs. Trabalho dos agentes acumula em `integration/next` (worktree `~/dev/worktrees/rpv-integration`), testado lá e mesclado na main depois.
+- Já em `integration/next`: HEVC software no player (feat/hevcsw-player, 37,92 fps aceite em janela quieta, 191 arquivos/9.734 quadros iguais). Pendentes de mescla: chore/bridge-trim, feat/h264sw-threads (+ codex/h264-chroma revisado sem bugs), feat/av1-software.
+- Medidas de FPS usam `target/cpu-proof-arbitration/benchmark-hold` (revezamento entre agentes, máx. 30 min).
+
 ## Instalado — 09/11 19h30
 
 - `~/.local` agora é a560701 (fontes do player iguais ao candidato a90ea9b provado 3/3 no Guin), compilado no clone limpo `~/dev/worktrees/rpv-review` pelo CPU guard; SHA rpv `2e55cfa3…`. Inclui reuso de bitstream HEVC, correção dos vazados do karaokê e MimeType dos formatos da fase 6. Anterior: 44d119d (`89a49bec…`). Origem em `~/.local/share/rpv/build-info.txt`.
