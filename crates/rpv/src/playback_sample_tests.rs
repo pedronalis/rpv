@@ -11,8 +11,13 @@
 use super::*;
 use std::time::Instant;
 
-/// Seconds played from the start of each file.
-const PLAYED: f64 = 3.0;
+/// Seconds played from the start of each file (`RPV_SAMPLE_SECONDS`, default 3).
+fn played() -> f64 {
+    std::env::var("RPV_SAMPLE_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3.0)
+}
 
 struct Played {
     demux: &'static str,
@@ -28,9 +33,10 @@ fn play(path: &Path) -> Result<Played> {
     let demux = source.backend;
     let mut media = Decoder::from_source(path, source)?;
     media.audio.pause(true);
+    let played = played();
     let target = media
         .duration()
-        .map_or(PLAYED, |d| PLAYED.min(d.as_secs_f64() - 0.2))
+        .map_or(played, |d| played.min(d.as_secs_f64() - 0.2))
         .max(0.2);
     let (mut frames, mut shown, mut last_pts) = (0, None, 0.0);
     let mut time = 0.0;
