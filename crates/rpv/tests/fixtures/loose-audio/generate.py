@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the loose audio fixtures (raw FLAC, MPEG audio and WAV) into the given directory.
+"""Writes the loose audio fixtures (raw FLAC, MPEG audio, WAV, ADTS, AC-3/E-AC-3 and DTS) into
+the given directory.
 
     nice -n 19 taskset -c 0-3 python3 generate.py OUTPUT_DIR
 
@@ -247,9 +248,27 @@ def main(out):
     data[at + 4:at + 8] = b"\xff\xff\xff\xff"
     unsized.write_bytes(bytes(data))
 
+    raw_elementary(out, cover)
+
     for path in work.iterdir():
         path.unlink()
     work.rmdir()
+
+
+def raw_elementary(out, cover):
+    """ADTS AAC, AC-3, E-AC-3 and DTS elementary streams from FFmpeg's own encoders."""
+    adts = out / "adts-stereo-id3.aac"
+    ffmpeg(*signal(44100, 2, 1.0), "-c:a", "aac", "-b:a", "128k", "-f", "adts", adts)
+    adts.write_bytes(id3v23_apic(cover.read_bytes()) + adts.read_bytes())
+    ffmpeg(*signal(22050, 1, 0.6), "-c:a", "aac", "-b:a", "48k", "-f", "adts",
+           out / "adts-mono-22k.aac")
+    ffmpeg(*signal(48000, 6, 0.5), "-c:a", "ac3", "-b:a", "384k", "-f", "ac3", out / "ac3-51.ac3")
+    ffmpeg(*signal(44100, 2, 0.5), "-c:a", "ac3", "-b:a", "160k", "-f", "ac3",
+           out / "ac3-stereo-44k.ac3")
+    ffmpeg(*signal(48000, 2, 0.5), "-c:a", "eac3", "-b:a", "192k", "-f", "eac3",
+           out / "eac3-stereo.eac3")
+    ffmpeg(*signal(48000, 6, 0.5), "-strict", "-2", "-c:a", "dca", "-b:a", "768k", "-f", "dts",
+           out / "dts-51.dts")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ enum Kind {
     Flac,
     Mpa,
     Wav,
+    /// Raw ADTS AAC, AC-3/E-AC-3 or DTS.
+    Raw,
 }
 
 /// The first 4 KiB after any ID3v2 tags at the start of the file.
@@ -81,6 +83,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
     } else if rpv_mp3::probe(&audio) {
         // Before the transport stream sniff: three 0x47 bytes 188 apart turn up in long MP3s.
         Some(Kind::Mpa)
+    } else if rpv_ts::raw::probe(path)?.is_some() {
+        Some(Kind::Raw)
     } else if rpv_ts::is_transport_stream(path)? {
         Some(Kind::Ts)
     } else if header.get(4..8).is_some_and(|tag| {
@@ -116,6 +120,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
         Kind::Mpa => Box::new(rpv_mp3::Mp3Demuxer::open(path)?),
         Kind::Wav => Box::new(rpv_pcm::WavDemuxer::open(path)?),
+        Kind::Raw => Box::new(rpv_ts::raw::RawAudioDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {

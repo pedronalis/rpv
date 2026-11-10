@@ -1956,6 +1956,7 @@ dependencies = [
 name = "rpv-ts"
 version = "0.1.0"
 dependencies = [
+ "rpv-ac3",
  "rpv-bridge",
  "rpv-core",
  "rpv-probe",

@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 mod au;
+pub mod raw;
 mod split;
 #[cfg(test)]
 mod tests;

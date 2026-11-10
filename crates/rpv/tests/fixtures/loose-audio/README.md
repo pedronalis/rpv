@@ -1,6 +1,6 @@
 # Loose audio fixtures
 
-Raw FLAC, MPEG audio and WAV files read by the native demuxers, written by
+Raw FLAC, MPEG audio, WAV, ADTS AAC, AC-3/E-AC-3 and DTS files read by the native demuxers, written by
 `generate.py` with `/usr/bin/ffmpeg` 8.1.3, libFLAC 1.5.0 (`flac`, `metaflac`) and
 LAME from synthetic chords (`nice -n 19 taskset -c 0-3 python3 generate.py <empty
 directory>`, then copy the files here). `SHA256SUMS` pins the committed bytes.
@@ -35,3 +35,9 @@ decoded samples, the duration `ffprobe` states, seeks and the cover bytes.
 | wav-id3-cover.wav | 0.3 s, 22.05 kHz mono, an `id3 ` chunk with an `APIC` front cover |
 | wav-truncated.wav | 0.3 s stereo with the last 1001 bytes cut: the data chunk claims more than the file holds |
 | wav-unsized-data.wav | 0.2 s mono whose data chunk size is 0xFFFFFFFF (streamed) |
+| adts-stereo-id3.aac | 1 s, 44.1 kHz stereo AAC-LC 128 kbit/s, FFmpeg's encoder, ADTS behind an ID3v2.3 `APIC` front cover |
+| adts-mono-22k.aac | 0.6 s, 22.05 kHz mono AAC-LC 48 kbit/s, ADTS |
+| ac3-51.ac3 | 0.5 s, 48 kHz 5.1 AC-3 384 kbit/s |
+| ac3-stereo-44k.ac3 | 0.5 s, 44.1 kHz stereo AC-3 160 kbit/s (frame sizes alternate) |
+| eac3-stereo.eac3 | 0.5 s, 48 kHz stereo E-AC-3 192 kbit/s |
+| dts-51.dts | 0.5 s, 48 kHz 5.1 DTS core 768 kbit/s, FFmpeg's experimental encoder |

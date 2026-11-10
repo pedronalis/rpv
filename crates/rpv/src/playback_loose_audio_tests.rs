@@ -1,4 +1,4 @@
-//! Loose FLAC, MPEG audio and WAV files through the native demuxers and the player's audio
+//! Loose FLAC, MPEG audio, WAV, ADTS, AC-3/E-AC-3 and DTS files through the native demuxers and the player's audio
 //! decoder, against FFmpeg: the same samples, the same duration, seeks that land within one
 //! packet of FFmpeg's and the same cover picture.
 //!
@@ -53,6 +53,10 @@ fn limit(codec: &Codec, channels: u16) -> f32 {
         Codec::Mp3 => 1. / 32768. + 1e-7,
         Codec::Mp2 => 1e-4,
         Codec::Other(name) if name == "mp1" => 1e-4,
+        // The bounds the player's bridge oracle holds these decoders to.
+        Codec::Aac => 2e-5,
+        Codec::Ac3 | Codec::Eac3 => 3e-5,
+        Codec::Dts => 2e-6,
         // Integer and float stereo convert exactly; FFmpeg's mono upmix and surround
         // downmix round in another order.
         _ if channels > 2 => 2e-6,
@@ -169,7 +173,12 @@ fn check(path: &Path) -> std::result::Result<Report, String> {
     .parse()
     .map_err(|_| "ffprobe duration")?;
     let duration = source.demux.duration().ok_or("no duration")?.as_secs_f64();
-    if (duration - reference).abs() > 2e-6 {
+    // Raw ADTS/AC-3/DTS durations are estimates in both demuxers, from different bit rates.
+    let tolerance = match stream.codec {
+        Codec::Aac | Codec::Ac3 | Codec::Eac3 | Codec::Dts => reference * 0.02,
+        _ => 2e-6,
+    };
+    if (duration - reference).abs() > tolerance {
         return fail(format!("duration {duration} instead of {reference}"));
     }
 
@@ -280,7 +289,114 @@ const FIXTURES: &[&str] = &[
     "../audio/fallback.wav",
     "../audio/adpcm-ima.wav",
     "../audio/adpcm-ms.wav",
+    "adts-stereo-id3.aac",
+    "adts-mono-22k.aac",
+    "ac3-stereo-44k.ac3",
+    "eac3-stereo.eac3",
 ];
+
+/// Raw ADTS, AC-3/E-AC-3 and DTS fixtures, surround included: FFmpeg's `-ac 2` downmix is
+/// not the player's, so these compare packets with FFmpeg's demuxer and parser instead.
+const RAW_ELEMENTARY: &[&str] = &[
+    "adts-stereo-id3.aac",
+    "adts-mono-22k.aac",
+    "ac3-51.ac3",
+    "ac3-stereo-44k.ac3",
+    "eac3-stereo.eac3",
+    "dts-51.dts",
+];
+
+/// The same packet bytes as FFmpeg's raw demuxer, at the same times; returns the count.
+fn same_packets(path: &Path) -> std::result::Result<usize, String> {
+    let source = crate::playback_source::open(path).map_err(|e| format!("open: {e}"))?;
+    if source.backend != "native" {
+        return fail("opened through FFmpeg".into());
+    }
+    let mut ours = source.demux;
+    let mut theirs = rpv_bridge::BridgeDemuxer::open(path).map_err(|e| e.to_string())?;
+    let stream = theirs
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio && theirs.attached_picture(s.index).is_none())
+        .ok_or("FFmpeg sees no audio")?
+        .clone();
+    if ours.streams()[0].codec != stream.codec {
+        return fail(format!(
+            "{:?} instead of {:?}",
+            ours.streams()[0].codec,
+            stream.codec
+        ));
+    }
+    let seconds =
+        |pts: Option<i64>, tb: Rational| pts.map(|p| p as f64 * tb.num as f64 / tb.den as f64);
+    let ours_tb = ours.streams()[0].time_base;
+    let mut count = 0;
+    loop {
+        let mine = ours.read_packet().map_err(|e| e.to_string())?;
+        let reference = loop {
+            match theirs.read_packet().map_err(|e| e.to_string())? {
+                Some(p) if p.stream != stream.index => (),
+                other => break other,
+            }
+        };
+        match (mine, reference) {
+            (None, None) => return Ok(count),
+            (Some(a), Some(b)) => {
+                if a.data != b.data {
+                    return fail(format!(
+                        "packet {count}: {} bytes instead of {}",
+                        a.data.len(),
+                        b.data.len()
+                    ));
+                }
+                if let (Some(x), Some(y)) =
+                    (seconds(a.pts, ours_tb), seconds(b.pts, stream.time_base))
+                    && (x - y).abs() > 1e-3
+                {
+                    return fail(format!("packet {count} at {x} instead of {y}"));
+                }
+                count += 1;
+            }
+            (a, _) => {
+                return fail(format!(
+                    "{} after {count} packets",
+                    if a.is_some() {
+                        "extra packets"
+                    } else {
+                        "missing packets"
+                    }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_elementary_audio_packets_match_ffmpeg() {
+    for name in RAW_ELEMENTARY {
+        let count = same_packets(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!("{name}: {count} packets");
+        assert!(count > 10, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "raw DTS/AC-3/ADTS files listed in RPV_RAW_AUDIO_LIST, read-only"]
+fn raw_elementary_audio_files_match_ffmpeg() {
+    let list = std::env::var("RPV_RAW_AUDIO_LIST").expect("RPV_RAW_AUDIO_LIST");
+    let list = std::fs::read_to_string(list).unwrap();
+    let mut different = Vec::new();
+    for line in list.lines().filter(|l| !l.trim().is_empty()) {
+        match same_packets(Path::new(line.trim())) {
+            Ok(count) => eprintln!("EQUAL {line}: {count} packets"),
+            Err(error) => {
+                eprintln!("DIFFERENT {line}: {error}");
+                different.push(line.to_owned());
+            }
+        }
+    }
+    assert!(different.is_empty(), "{different:?}");
+}
 
 #[test]
 fn loose_audio_fixtures_match_ffmpeg() {
