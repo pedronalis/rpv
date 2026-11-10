@@ -160,12 +160,57 @@ mod tests {
         }
     }
 
+    /// The Speex fixture's first page turned into a CELT header (a codec FFmpeg's Ogg
+    /// demuxer knows and the native one does not): 60 bytes, magic `CELT    `, the rate and
+    /// channel count where CELT keeps them and no extra headers.
+    fn celt_ogg() -> Vec<u8> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let speex = fs::read(root.join("speex-sine.spx")).unwrap();
+        assert_eq!(speex[26], 1, "the Speex header page has one segment");
+        let (header, rest) = speex.split_at(28 + speex[27] as usize);
+        let mut page = header[..27].to_vec();
+        page.push(60);
+        let mut body = header[28..28 + 60].to_vec();
+        body[..8].copy_from_slice(b"CELT    ");
+        body[40..44].copy_from_slice(&1u32.to_le_bytes());
+        body[56..60].fill(0);
+        page.extend(body);
+        page[22..26].fill(0);
+        let mut crc = 0u32;
+        for &byte in &page {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        [page, rest.to_vec()].concat()
+    }
+
     #[test]
     fn valid_ogg_with_an_unknown_codec_uses_bridge_without_hiding_tracks() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        let source = open(&root.join("unsupported.spx")).unwrap();
+        let tmp = std::env::temp_dir().join(format!("rpv-celt-{}.ogg", std::process::id()));
+        fs::write(&tmp, celt_ogg()).unwrap();
+        let source = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let source = source.unwrap();
         assert_eq!(source.backend, "ffmpeg");
         assert_eq!(source.demux.streams().len(), 1);
+    }
+
+    #[test]
+    fn ogg_speex_is_native() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let source = open(&root.join("speex-sine.spx")).unwrap();
+        assert_eq!(source.backend, "native");
+        let streams = source.demux.streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].codec, Codec::Other("speex".into()));
+        assert_eq!((streams[0].sample_rate, streams[0].channels), (16000, 1));
     }
 
     #[test]

@@ -239,6 +239,11 @@ impl Decoder {
             Codec::Other(name) if name == "amr_nb" || name == "amr_wb" => {
                 Inner::Native(Box::new(rpv_amr::Decoder::new(info)?))
             }
+            // Speex from Ogg, FLV and Matroska; a frame size FFmpeg would mangle reports
+            // Unsupported and stays with the bridge.
+            Codec::Other(name) if name == "speex" => {
+                Inner::Native(Box::new(rpv_speex::Decoder::new(info)?))
+            }
             codec => return Err(Error::Unsupported(format!("native audio {codec:?}"))),
         })
     }
@@ -305,11 +310,12 @@ impl Decoder {
     fn recover(&mut self) {
         // The WMA decoder drops its bit reservoir itself and keeps the overlap, as FFmpeg
         // does; a fresh one would lose that overlap and skip two more frames of start delay.
-        // AMR keeps its predictors across a bad frame, as FFmpeg does, and still holds the
-        // frames decoded before it.
+        // AMR and Speex keep their predictors across a bad frame, as FFmpeg does, and still
+        // hold the frames decoded before it.
         let keeps_state = matches!(self.inner, Inner::Wma(_))
             || matches!(self.inner, Inner::Native(_))
-                && rpv_amr::Band::of(&self.info.codec).is_some();
+                && (rpv_amr::Band::of(&self.info.codec).is_some()
+                    || rpv_speex::is_speex(&self.info.codec));
         if !keeps_state {
             if self.backend() == "native"
                 && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
@@ -1234,6 +1240,7 @@ mod tests {
             "wmav1-lsp-reservoir.asf",
             "amr-nb.amr",
             "amr-wb.3gp",
+            "speex-sine.spx",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")
@@ -1639,6 +1646,28 @@ mod tests {
     }
 
     #[test]
+    fn speex_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-speex/tests/data");
+        for name in [
+            "nb-q0.spx",
+            "nb-dtx.spx",
+            "wb-vbr.spx",
+            "uwb-stereo.spx",
+            "wb.flv",
+            "nb-stereo.mkv",
+        ] {
+            let path = root.join(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native"
+            );
+            let (native, bridge) = native_and_bridge_pcm(&path, "speex");
+            assert!(native.len() > 30000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
     fn ape_versions_before_3_99_fall_back_to_the_bridge_with_their_bit_depth() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/ape-stereo16.ape");
@@ -1689,6 +1718,7 @@ mod tests {
             "wma-lsp-reservoir.asf",
             "amr-nb.3gp",
             "amr-wb.awb",
+            "speex-sine.spx",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")

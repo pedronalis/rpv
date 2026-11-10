@@ -137,6 +137,9 @@ const MUSIC: &[(&str, f64)] = &[
     ("../rpv-wma/tests/data/v2-44k-stereo-48k.wma", 1.578),
     ("tests/fixtures/audio/aac.mka", 0.141),
     ("tests/fixtures/audio-only/cover.mka", 0.308),
+    ("../rpv-speex/tests/data/wb-vbr.spx", 3.0),
+    ("../rpv-speex/tests/data/wb.flv", 2.0),
+    ("../rpv-speex/tests/data/nb-stereo.mkv", 2.0),
 ];
 
 #[test]
@@ -442,4 +445,103 @@ fn audio_only_seek_pause_tracks_subtitles_restore_and_end_in_the_media_worker() 
         media.eof
     });
     assert!((media.duration().unwrap().as_secs_f64() - 5.837).abs() < 0.03);
+}
+
+/// A demuxer that hides the container duration, so the media worker's end notice reports
+/// the end of the audio it decoded.
+struct Undated(Box<dyn Demuxer>);
+
+impl Demuxer for Undated {
+    fn streams(&self) -> &[StreamInfo] {
+        self.0.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.0.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        None
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        self.0.read_packet()
+    }
+    fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
+        self.0.seek(to, mode)
+    }
+    fn has_stream_segments(&self) -> bool {
+        self.0.has_stream_segments()
+    }
+    fn packet_stream_info(&self, selected: u32) -> Option<PacketStreamInfo<'_>> {
+        self.0.packet_stream_info(selected)
+    }
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        self.0.audio_coding(stream)
+    }
+    fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
+        self.0.audio_trim(stream)
+    }
+    fn audio_presentation_end(&self, stream: u32) -> Option<i64> {
+        self.0.audio_presentation_end(stream)
+    }
+    fn packet_discard_padding(&self) -> Option<u64> {
+        self.0.packet_discard_padding()
+    }
+    fn attached_picture(&self, stream: u32) -> Option<&[u8]> {
+        self.0.attached_picture(stream)
+    }
+}
+
+/// Speex in Ogg plays to its end through the media worker on the native decoder, and the
+/// audio the worker decoded ends where FFmpeg's decode of the same file does: its first
+/// timestamp plus every sample it produced.
+#[test]
+fn speex_in_ogg_plays_to_its_end_natively_in_the_media_worker() {
+    let file = path("../rpv-speex/tests/data/wb-vbr.spx");
+    let (first, samples, rate) = {
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&file).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let mut decoder =
+            rpv_bridge::BridgeAudioDecoder::with_coding(&info, demux.audio_coding(info.index))
+                .unwrap();
+        let (mut first, mut samples) = (None, 0usize);
+        let mut count = |decoder: &mut rpv_bridge::BridgeAudioDecoder| {
+            while let Some(frame) = rpv_core::AudioDecoder::receive(decoder).unwrap() {
+                samples += frame.samples.len() / usize::from(frame.channels);
+            }
+        };
+        while let Some(packet) = demux.read_packet().unwrap() {
+            if packet.stream == info.index {
+                first.get_or_insert(seconds(packet.pts.unwrap(), info.time_base));
+                rpv_core::AudioDecoder::send(&mut decoder, &packet).unwrap();
+                count(&mut decoder);
+            }
+        }
+        decoder.finish().unwrap();
+        count(&mut decoder);
+        (first.unwrap(), samples, info.sample_rate)
+    };
+    assert_eq!(samples, 48_000, "FFmpeg decodes 3 s of wideband Speex");
+
+    let mut media = Decoder::open(&file).unwrap();
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    // Wrap the demuxer the decoder already reads from; the placeholder is never read.
+    let placeholder = Box::new(rpv_ogg::OggDemuxer::open(&file).unwrap());
+    let demux = std::mem::replace(&mut media.demux, placeholder);
+    media.demux = Box::new(Undated(demux));
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(media.audio.clock()).unwrap();
+        media.eof && media.duration().is_some()
+    });
+    let end = media.duration().unwrap().as_secs_f64();
+    let expected = first + samples as f64 / f64::from(rate);
+    assert!(
+        (end - expected).abs() < 0.5 / f64::from(rate),
+        "decoded audio ends at {end}, FFmpeg's at {expected}"
+    );
 }

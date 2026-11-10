@@ -176,6 +176,8 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
         0x0162 => other("wmapro"),
         0x0163 => other("wmalossless"),
         0xf1ac => Codec::Flac,
+        // The tail is the 80-byte Speex header, as FFmpeg passes it.
+        0xa109 => other("speex"),
         _ => Codec::Other(format!("wav:{tag:04x}")),
     };
     (codec, Some(extra.to_vec()))
