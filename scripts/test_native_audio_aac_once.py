@@ -107,6 +107,11 @@ class AacOnceTests(unittest.TestCase):
         self.assertIn('BindsTo='+once.UNIT,command);self.assertNotIn('BindsTo=rpv-native-audio-wait.service',command)
         self.assertEqual(command[-5:-2],[str(Path(once.__file__).resolve()),'--run','aac'])
 
+    def test_installed_attempt_command_does_not_recurse_into_itself(self):
+        with patch.object(once.native_wait,'attempt_command',once.attempt_command):
+            command=once.attempt_command(dict(name='aac',duration=1400),'rpv-native-audio-attempt-1-abcdefabcdef',Path('/r.json'))
+        self.assertEqual(command[-5:-2],[str(Path(once.__file__).resolve()),'--run','aac'])
+
     def test_attempt_guard_gets_the_advisory_window_watch(self):
         guard=types.SimpleNamespace(activity=types.SimpleNamespace(),new_activity_watch=None)
         base=types.SimpleNamespace(load=lambda name,file:guard if file=='phase3-screen-guard.py' else 'other')

@@ -37,12 +37,13 @@ def load(name, file):
 audio = load('aac_once_audio', 'native-audio-after-startup.py')
 captures = load('aac_once_captures', 'phase7-captures.py')
 native_wait = load('aac_once_native_wait', 'wait-native-audio-episodes.py')
+ORIGINAL_ATTEMPT_COMMAND = native_wait.attempt_command
 OUT = audio.OUT
 
 
 def attempt_command(item, unit, result):
     assert re.fullmatch(r'rpv-native-audio-attempt-[0-9]+-[0-9a-f]{12}', unit), 'foreign attempt unit prefix'
-    command = [word.replace('rpv-native-audio-wait.service', UNIT) for word in native_wait.attempt_command(item, unit, result)]
+    command = [word.replace('rpv-native-audio-wait.service', UNIT) for word in ORIGINAL_ATTEMPT_COMMAND(item, unit, result)]
     script = str(ROOT/'scripts/check-native-audio-episode.py')
     assert command.count(script) == 1
     return command[:command.index(script)] + [str(Path(__file__).resolve()), '--run', item['name'], '--result', str(result)]
