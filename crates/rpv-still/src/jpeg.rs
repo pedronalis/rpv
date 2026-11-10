@@ -8,13 +8,11 @@
 use crate::{Image, Limits, Pixels};
 use rpv_core::{Error, Result};
 
-/// Natural (row-major) position of the k-th coefficient in zig-zag order, with 16 extra
-/// entries so a corrupt run past 63 lands harmlessly on position 63.
-const ZIGZAG: [usize; 80] = [
+/// Natural (row-major) position of the k-th coefficient in zig-zag order.
+const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
-    63, 63, 63, 63, 63, 63,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 fn invalid(what: &str) -> Error {
@@ -408,6 +406,12 @@ impl<'a> Decoder<'a> {
         }
         let mcux = width.div_ceil(8 * hmax);
         let mcuy = height.div_ceil(8 * vmax);
+        // Every block costs at least one bit of entropy-coded data, so a short file cannot
+        // claim (and make us allocate for) a huge picture.
+        let blocks: usize = components.iter().map(|c| mcux * c.h * mcuy * c.v).sum();
+        if blocks > 8 * self.data.len() {
+            return Err(invalid("picture larger than its data"));
+        }
         for c in &mut components {
             c.width = (width * c.h).div_ceil(hmax);
             c.height = (height * c.v).div_ceil(vmax);
@@ -472,6 +476,7 @@ impl<'a> Decoder<'a> {
         if count > 1 && blocks > 10 {
             return Err(invalid("too many blocks in an MCU"));
         }
+        // A sequential scan's spectral selection is ignored, as libjpeg ignores it.
         if frame.progressive {
             let dc = scan.ss == 0;
             if scan.se < scan.ss
@@ -483,8 +488,6 @@ impl<'a> Decoder<'a> {
             {
                 return Err(invalid("progressive scan parameters"));
             }
-        } else if scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0 {
-            // Sequential decoders, libjpeg included, decode these scans as full ones.
         }
         Ok(scan)
     }

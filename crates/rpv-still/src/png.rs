@@ -252,7 +252,7 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
             b"eXIf" => exif = Some(body),
             b"IDAT" => idat.extend_from_slice(body),
             b"IEND" => break,
-            _ if kind[0] & 0x20 == 0 && kind != b"IDAT" => {
+            _ if kind[0] & 0x20 == 0 => {
                 return Err(Error::Unsupported(format!(
                     "png: critical chunk {}",
                     String::from_utf8_lossy(kind)
@@ -308,6 +308,11 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
         .iter()
         .map(|p| p.5 * (1 + header.row_bytes(p.4)))
         .sum();
+    // DEFLATE expands at most 1032:1, so a short stream cannot claim (and make us allocate
+    // for) a huge picture.
+    if raw_size > idat.len().saturating_mul(1032).saturating_add(1024) {
+        return Err(invalid("picture larger than its data"));
+    }
     let mut raw = Vec::new();
     if let Err(error) = inflate::zlib(&idat, &mut raw, raw_size)
         && raw.is_empty()
