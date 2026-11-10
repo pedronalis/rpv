@@ -161,16 +161,19 @@ impl Decoder {
         let f = self.frames[slot as usize]
             .clone()
             .ok_or_else(|| Error::Invalid("AV1 output of an empty slot".into()))?;
-        if f.header.data.flags.apply_grain() != 0 {
-            return Err(Error::Unsupported(
-                "AV1 software decoder: film grain".into(),
-            ));
-        }
         let seq = self
             .seq
             .as_ref()
             .ok_or_else(|| Error::Invalid("AV1 output before sequence header".into()))?;
-        self.out.push_back(to_video(&f, pts, seq));
+        // MC_IDENTITY is matrix_coefficients 0.
+        let grained = (f.header.data.flags.apply_grain() != 0)
+            .then(|| crate::grain::apply(&f, seq.color.matrix_coefficients as u32 == 0));
+        self.out.push_back(to_video(
+            &f,
+            grained.as_ref().unwrap_or(&f.planes),
+            pts,
+            seq,
+        ));
         Ok(())
     }
 
@@ -216,10 +219,15 @@ fn format(f: &RefFrame) -> PixelFormat {
     }
 }
 
-fn to_video(f: &RefFrame, pts: i64, seq: &rpv_av1::sequence::Sequence) -> VideoFrame {
+fn to_video(
+    f: &RefFrame,
+    src_planes: &[Plane; 3],
+    pts: i64,
+    seq: &rpv_av1::sequence::Sequence,
+) -> VideoFrame {
     let bytes = if f.bit_depth > 8 { 2 } else { 1 };
     let mut planes = Vec::with_capacity(3);
-    for (p, src) in f.planes.iter().enumerate().take(f.num_planes) {
+    for (p, src) in src_planes.iter().enumerate().take(f.num_planes) {
         let (sx, sy) = if p == 0 {
             (0, 0)
         } else {

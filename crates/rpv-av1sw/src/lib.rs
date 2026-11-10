@@ -20,6 +20,7 @@ mod cdf;
 mod decode;
 mod decoder;
 mod frame;
+mod grain;
 mod inter;
 mod intra;
 mod lf;
