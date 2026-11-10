@@ -25,6 +25,7 @@ rpv-prores = { path = "../rpv-prores" }
 rpv-dnxhd = { path = "../rpv-dnxhd" }
 rpv-vc1 = { path = "../rpv-vc1" }
 rpv-vp9sw = { path = "../rpv-vp9sw" }
+rpv-av1sw = { path = "../rpv-av1sw" }
 rpv-vkvideo = { path = "../rpv-vkvideo" }
 rpv-core = { path = "../rpv-core" }
 rpv-bridge = { path = "../rpv-bridge" }

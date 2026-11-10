@@ -12,6 +12,11 @@ impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
 impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_av1sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+}
 impl Native for rpv_vc1::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -64,6 +69,14 @@ impl Software {
                 decoder.set_threads(4);
                 Box::new(decoder)
             }
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(4);
+                    Box::new(d)
+                }
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
