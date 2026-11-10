@@ -1082,6 +1082,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                 bit_rate: u64::from(u32::from_le_bytes(
                     info.extradata[8..12].try_into().unwrap(),
                 )) * 8,
+                ..AudioCoding::default()
             }
         } else {
             AudioCoding::default()

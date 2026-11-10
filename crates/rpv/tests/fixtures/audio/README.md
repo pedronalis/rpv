@@ -140,6 +140,25 @@ for n in stereo16 stereo24 surround; do f -i wavpack-$n.wv -c:a copy wavpack-$n.
 python3 -I dsf.py "$tmp/dsd.dsf" && w "$tmp/dsd.dsf" -o wavpack-dsd.wv
 ```
 
+`ape-*.ape` come from the Monkey's Audio 13.46 CLI (`mac`, built from
+`MAC_1346_SDK.zip`; see `crates/rpv-ape/tests/data/generate.sh`), file version 3.99:
+
+```sh
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+f() { nice -n 19 /usr/bin/ffmpeg -v error -nostdin -threads 1 -filter_threads 1 -y "$@"; }
+m() { nice -n 19 "$MAC" "$@" >/dev/null; }
+A="0.6*sin(2*PI*(300+900*t)*t)+0.15*random(0)"
+B="0.4*sin(2*PI*1000*t)+0.05*random(1)"
+f -f lavfi -i "aevalsrc=$A|$B:s=8000:d=0.4:c=stereo" -c:a pcm_s16le $tmp/s16.wav
+f -f lavfi -i "aevalsrc=$A|$B:s=8000:d=0.4:c=stereo" -c:a pcm_s24le $tmp/s24.wav
+f -f lavfi -i "aevalsrc=$A:s=8000:d=0.4:c=mono" -c:a pcm_u8 $tmp/m8.wav
+m $tmp/s16.wav ape-stereo16.ape -c2000
+m $tmp/s16.wav ape-stereo16-extrahigh.ape -c4000
+m $tmp/s24.wav ape-stereo24-fast.ape -c1000
+m $tmp/s24.wav ape-stereo24-insane.ape -c5000
+m $tmp/m8.wav ape-mono8.ape -c3000
+```
+
 `dsf.py`:
 
 ```python

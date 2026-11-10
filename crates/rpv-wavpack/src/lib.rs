@@ -1194,7 +1194,8 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
     if format != Format::F32
         && let Some((extra, _)) = &block.extra
     {
-        let wanted = (i64::from(samples) * i64::from(block.extra_bits)) << u32::from(block.stereo_in);
+        let wanted =
+            (i64::from(samples) * i64::from(block.extra_bits)) << u32::from(block.stereo_in);
         if extra.left() < wanted {
             block.extra = None;
         }

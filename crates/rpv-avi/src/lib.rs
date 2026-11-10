@@ -1550,6 +1550,7 @@ impl Demuxer for AviDemuxer {
             .map(|track| AudioCoding {
                 block_align: track.block_align,
                 bit_rate: u64::from(track.byte_rate) * 8,
+                ..AudioCoding::default()
             })
             .unwrap_or_default()
     }

@@ -217,6 +217,11 @@ impl Decoder {
             Codec::Other(name) if name == "wavpack" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_wavpack::Decoder::new(info)?))
             }
+            // Versions before 3.99 report Unsupported and fall back with the same coding.
+            Codec::Other(name) if name == "ape" => Inner::Native(Box::new(rpv_ape::Decoder::new(
+                info,
+                coding.bits_per_sample,
+            )?)),
             Codec::Other(name) if name.starts_with("pcm_") => {
                 Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
             }
@@ -1401,6 +1406,40 @@ mod tests {
         let (player, bridge) = native_and_bridge_pcm(&path, "wavpack");
         assert!(player.len() > 4000);
         assert_eq!(player, bridge);
+    }
+
+    #[test]
+    fn ape_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in [
+            "ape-stereo16.ape",
+            "ape-stereo16-extrahigh.ape",
+            "ape-stereo24-fast.ape",
+            "ape-stereo24-insane.ape",
+            "ape-mono8.ape",
+        ] {
+            let path = root.join(name);
+            let source = crate::playback_source::open(&path).unwrap();
+            assert_eq!(source.backend, "native", "{name}");
+            assert!(source.demux.audio_coding(0).bits_per_sample > 0, "{name}");
+            let (native, bridge) = native_and_bridge_pcm(&path, "ape");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn ape_versions_before_3_99_fall_back_to_the_bridge_with_their_bit_depth() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/ape-stereo16.ape");
+        let source = crate::playback_source::open(&path).unwrap();
+        let mut info = source.demux.streams()[0].clone();
+        // Version 3.98: the native decoder refuses it, FFmpeg's needs the container's depth.
+        info.extradata[..2].copy_from_slice(&3980u16.to_le_bytes());
+        let coding = source.demux.audio_coding(info.index);
+        let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+        assert!(Decoder::with_coding(&info, None, true, AudioCoding::default()).is_err());
     }
 
     #[test]

@@ -633,6 +633,7 @@ impl AsfDemuxer {
         let coding = AudioCoding {
             block_align: u32::from(u16::from_le_bytes(data[12..14].try_into().unwrap())),
             bit_rate: u64::from(u32::from_le_bytes(data[8..12].try_into().unwrap())) * 8,
+            bits_per_sample: u32::from(bits),
         };
         Ok((wav_codec(tag, bits), rate, channels, extra, coding))
     }
