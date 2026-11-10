@@ -267,6 +267,33 @@ fn incomplete_avc_nal_cannot_be_a_random_access_point() {
 }
 
 #[test]
+fn the_last_tag_timestamp_stands_in_for_a_missing_duration_only() {
+    let tags: Vec<_> = (0..3u32)
+        .map(|i| tag(TAG_AUDIO, 0x0001_2345 * i, &[0xb6, 0x1e, 0x00, 0x7f]))
+        .collect();
+    let mut demux = open(file(0x04, &tags));
+    let expected = Some(Duration::from_millis(2 * 0x0001_2345));
+    assert_eq!(demux.duration(), expected);
+    while demux.read_packet().unwrap().is_some() {}
+    assert_eq!(demux.duration(), expected);
+    // A metadata duration stays after the last packet.
+    let mut with_metadata = vec![tag(
+        TAG_SCRIPT,
+        0,
+        &[
+            amf_string("onMetaData"),
+            amf_mixed(&[("duration", amf_number(0.05))]),
+        ]
+        .concat(),
+    )];
+    with_metadata.extend(tags);
+    let mut demux = open(file(0x04, &with_metadata));
+    assert_eq!(demux.duration(), Some(Duration::from_millis(50)));
+    while demux.read_packet().unwrap().is_some() {}
+    assert_eq!(demux.duration(), Some(Duration::from_millis(50)));
+}
+
+#[test]
 fn elementary_audio_headers_override_the_flv_rate_hint() {
     let demux = open(include_bytes!("../tests/data/audio48000.flv").to_vec());
     let info = &demux.streams()[0];

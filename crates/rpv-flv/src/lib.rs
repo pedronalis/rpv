@@ -907,7 +907,8 @@ impl Demuxer for FlvDemuxer {
                 return Ok(None);
             }
             if self.position >= self.input.len {
-                if !self.scanned_duration {
+                // Like FFmpeg, the last tag only stands in for a missing duration.
+                if !self.scanned_duration && self.duration.is_none() {
                     self.scanned_duration = true;
                     self.scan_trailing_duration();
                 }
@@ -958,13 +959,14 @@ impl FlvDemuxer {
             if end < 7 + size {
                 return;
             }
-            let Ok(header) = self.input.read(end - 3 - size, 4) else {
+            // The tag's data size, then its timestamp and extension byte.
+            let Ok(header) = self.input.read(end - 3 - size, 7) else {
                 return;
             };
             if u24(&header[..3]) as u64 + TAG_HEADER != size {
                 return;
             }
-            let ts = u24(&header[1..4]) as i64 | ((header[3] as i64) << 24);
+            let ts = u24(&header[3..6]) as i64 | ((header[6] as i64) << 24);
             if ts != 0 {
                 self.duration = Some(Duration::from_millis(ts as u64));
                 return;
