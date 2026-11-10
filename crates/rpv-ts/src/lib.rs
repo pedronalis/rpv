@@ -869,65 +869,104 @@ impl TsDemuxer {
     }
 
     /// Where the presentation ends, from the final `TAIL` bytes as FFmpeg's
-    /// `estimate_timings_from_pts` reads the end of the file: the last picture's PTS plus one
-    /// frame interval. An audio PES may hold several frames, so audio counts only by its
-    /// last PTS, unless the file has no video.
+    /// `estimate_timings_from_pts` reads the end of the file: the latest picture plus one
+    /// frame interval (the smallest step between consecutive PES timestamps, so B-frame
+    /// order does not stretch it), and the last audio PES plus its own length (its bytes at
+    /// the byte rate of the PES before it, since one PES may hold several frames).
     fn end_pts(&mut self) -> Option<i64> {
+        #[derive(Default)]
+        struct Tail {
+            /// Start and payload bytes of the PES being read, and of the one before it.
+            pes: Option<(i64, u64)>,
+            previous: Option<(i64, u64)>,
+            latest: i64,
+            step: Option<i64>,
+            video: bool,
+        }
         let base = self.base?;
         let len = self.reader.len();
-        let mut pos = self.aligned(len.saturating_sub(TAIL).max(self.start));
-        let mut tracks: HashMap<u16, (i64, i64)> = HashMap::new();
-        while pos + self.packet_size as u64 <= len {
+        let size = self.packet_size as u64;
+        // The tail need not be on the packet grid of the start: find its own sync.
+        let mut pos = self
+            .resync_at(len.saturating_sub(TAIL).max(self.start))
+            .ok()??;
+        let mut tracks: HashMap<u16, Tail> = HashMap::new();
+        while pos + size <= len {
             let Ok(packet) = self.reader.packet(pos, self.packet_size) else {
                 break;
             };
-            pos += self.packet_size as u64;
             let ts = &packet[self.sync_offset..self.sync_offset + PACKET];
-            let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
-            if ts[0] != SYNC
-                || ts[1] & 0x40 == 0
-                || !self
-                    .tracks
-                    .get(&pid)
-                    .is_some_and(|t| matches!(t.kind, StreamKind::Video | StreamKind::Audio))
-            {
-                continue;
+            if ts[0] != SYNC {
+                match self.resync_at(pos + 1) {
+                    Ok(Some(next)) if next > pos => {
+                        pos = next;
+                        continue;
+                    }
+                    _ => break,
+                }
             }
+            pos += size;
+            let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+            let Some(video) = self.tracks.get(&pid).and_then(|t| match t.kind {
+                StreamKind::Video => Some(true),
+                StreamKind::Audio => Some(false),
+                StreamKind::Subtitle => None,
+            }) else {
+                continue;
+            };
             let Ok((_, payload_at)) = Adaptation::parse(ts) else {
                 continue;
             };
-            let payload = &ts[payload_at..];
-            if payload_at + 14 < PACKET
-                && payload[..3] == [0, 0, 1]
-                && payload[7] & 0x80 != 0
-                && let Some(pts) = read_timestamp(&payload[9..14])
-            {
-                let pts = unwrap_ts(pts, base);
-                tracks
-                    .entry(pid)
-                    .and_modify(|(last, step)| {
-                        if (1..=90_000).contains(&(pts - *last)) {
-                            *step = pts - *last;
-                        }
-                        *last = (*last).max(pts);
-                    })
-                    .or_insert((pts, 0));
+            if payload_at >= PACKET {
+                continue;
             }
-        }
-        let video = |pid: &u16| {
-            self.tracks
-                .get(pid)
-                .is_some_and(|t| t.kind == StreamKind::Video)
-        };
-        let any_video = tracks.keys().any(video);
-        tracks
-            .iter()
-            .map(|(pid, &(last, step))| {
-                if video(pid) || !any_video {
-                    last + step
-                } else {
-                    last
+            let payload = &ts[payload_at..];
+            let tail = tracks.entry(pid).or_default();
+            tail.video = video;
+            let pts = (ts[1] & 0x40 != 0
+                && payload.len() > 14
+                && payload[..3] == [0, 0, 1]
+                && payload[7] & 0x80 != 0)
+                .then(|| read_timestamp(&payload[9..14]))
+                .flatten();
+            let Some(pts) = pts else {
+                if let Some((_, bytes)) = &mut tail.pes {
+                    *bytes += payload.len() as u64;
                 }
+                continue;
+            };
+            let pts = unwrap_ts(pts, base);
+            let header = (9 + payload[8] as usize).min(payload.len());
+            if let Some((last, _)) = tail.pes {
+                let step = pts - last;
+                if video && (1..=90_000).contains(&step) {
+                    tail.step = Some(tail.step.map_or(step, |s| s.min(step)));
+                }
+                tail.previous = tail.pes;
+                tail.latest = tail.latest.max(pts);
+            } else {
+                tail.latest = pts;
+            }
+            tail.pes = Some((pts, (payload.len() - header) as u64));
+        }
+        tracks
+            .into_values()
+            .filter_map(|tail| {
+                let (pts, bytes) = tail.pes?;
+                if tail.video {
+                    return Some(tail.latest + tail.step.unwrap_or(0));
+                }
+                // Audio: this PES lasts its bytes at the previous PES's byte rate.
+                let Some((before, before_bytes)) = tail.previous else {
+                    return Some(tail.latest);
+                };
+                let span = pts - before;
+                let length = if before_bytes > 0 && (1..=180_000).contains(&span) {
+                    (bytes as i128 * span as i128 / before_bytes as i128) as i64
+                } else {
+                    0
+                };
+                Some(tail.latest.max(pts + length))
             })
             .max()
     }

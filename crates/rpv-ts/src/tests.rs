@@ -534,6 +534,79 @@ fn seek_targets_are_on_the_container_clock() {
     assert_eq!(first.pts, Some(600 * 90_000 + 360_000));
 }
 
+/// 24 fps video in B-frame decode order (0, 3, 1, 2, 6, 4, 5, ...) and AAC with one frame per
+/// PES; with `audio_tail` the audio goes on for one second after the last picture. A
+/// `gap` puts one stray byte in the middle, off the packet grid. Returns the stream and
+/// where it ends, in 90 kHz ticks.
+fn ending(audio_tail: bool, gap: bool) -> (Vec<u8>, i64) {
+    const FRAME: i64 = 3750;
+    const AUDIO: i64 = 1920;
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(0, &[(0x1b, VIDEO_PID, vec![]), (0x0f, AUDIO_PID, vec![])]),
+    );
+    let mut order = vec![0i64];
+    for n in (1..240).step_by(3) {
+        order.extend([n + 2, n, n + 1]);
+    }
+    let mut audio = 0i64;
+    for (decoded, &n) in order.iter().enumerate() {
+        let (pts, dts) = (n * FRAME, decoded as i64 * FRAME);
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(n == 0), Some(pts), Some(dts), false),
+            Some(dts),
+            n == 0,
+        );
+        while audio <= dts {
+            b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(100), Some(audio), None, true);
+            audio += AUDIO;
+        }
+        if gap && decoded == 120 {
+            b.out.push(0);
+        }
+    }
+    let video_end = 241 * FRAME;
+    let end = if audio_tail {
+        let until = video_end + 90_000;
+        while audio < until {
+            b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(100), Some(audio), None, true);
+            audio += AUDIO;
+        }
+        audio
+    } else {
+        video_end
+    };
+    (b.out, end)
+}
+
+fn length_ticks(data: Vec<u8>) -> i64 {
+    let d = TsDemuxer::from_bytes(data).unwrap();
+    ((d.duration().unwrap().as_nanos() * 9 + 50_000) / 100_000) as i64
+}
+
+#[test]
+fn the_end_of_b_frame_video_is_its_last_picture_plus_one_frame() {
+    let (data, end) = ending(false, false);
+    // Audio stops before the last picture's display ends; video alone decides.
+    assert_eq!(length_ticks(data), end);
+}
+
+#[test]
+fn audio_that_outlasts_the_picture_counts_its_last_frame() {
+    let (data, end) = ending(true, false);
+    assert_eq!(length_ticks(data), end);
+}
+
+#[test]
+fn a_stray_byte_does_not_lose_the_end_of_the_file() {
+    let (data, end) = ending(true, true);
+    assert_eq!(length_ticks(data), end);
+}
+
 #[test]
 fn duration_is_estimated_from_the_probe() {
     let mut b = Builder::new(false);
