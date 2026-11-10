@@ -30,6 +30,12 @@ use std::sync::mpsc;
 /// so a batch exposes frame-level parallelism while keeping the number of
 /// decoded frames that wait for their `Output`/`Free` events bounded.
 const PICTURE_BATCH: usize = 32;
+/// Default bytes of decoded output the queue holds, and of u16
+/// reconstruction planes one batch retains.
+const BUDGET: usize = 64 * 1024 * 1024;
+/// Largest single picture (reconstruction or output) this decoder accepts;
+/// above it a stream is Unsupported whatever the configured budget.
+const CAPACITY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Decoder {
@@ -39,6 +45,7 @@ pub struct Decoder {
     ready: VecDeque<Arc<rpv_core::VideoFrame>>,
     colors: BTreeMap<u8, (ColorInfo, rpv_core::VideoMetadata)>,
     threads: usize,
+    budget: usize,
 }
 
 impl Decoder {
@@ -69,7 +76,16 @@ impl Decoder {
             ready: VecDeque::new(),
             colors: BTreeMap::new(),
             threads: threads.clamp(1, 8),
+            budget: BUDGET,
         })
+    }
+
+    /// Raises (or lowers) the bytes the output queue and one parallel batch
+    /// may hold, from the 64 MiB default; at least 64 MiB is kept. Larger
+    /// budgets let `send_batch` decode more pictures between barriers. The
+    /// largest single picture stays 64 MiB.
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes.max(BUDGET);
     }
 
     pub fn drain(&mut self) -> Result<()> {
@@ -88,13 +104,13 @@ impl Decoder {
             .flat_map(|f| &f.planes)
             .map(|p| p.data.len())
             .sum();
-        if bytes > 64 * 1024 * 1024 {
+        if bytes > CAPACITY {
             // One picture alone can never fit: a capacity limit, not corruption.
             return Err(Error::Unsupported(
                 "HEVC picture exceeds software output capacity".into(),
             ));
         }
-        if self.ready.len() >= 64 || queued.saturating_add(bytes) > 64 * 1024 * 1024 {
+        if self.ready.len() >= 64 || queued.saturating_add(bytes) > self.budget {
             return Err(Error::Invalid("HEVC software output queue limit".into()));
         }
         self.ready.push_back(Arc::new(frame));
@@ -102,21 +118,54 @@ impl Decoder {
     }
 
     fn handle(&mut self, events: Vec<Event>) -> Result<()> {
+        // A batch closes before the picture that would exceed either the
+        // picture count or the retained-plane budget, so a sequence of
+        // pictures that individually fit is never rejected for being sent
+        // together.
         let mut batch = Vec::new();
         let mut pictures = 0usize;
+        let mut bytes = 0u64;
+        let mut sps = self.params.as_ref().map(|p| p.sps.clone());
         for event in events {
-            if matches!(event, Event::Decode(_)) {
-                pictures += 1;
+            match &event {
+                Event::Params(p) => sps = Some(p.sps.clone()),
+                Event::Decode(_) => {
+                    let need = sps.as_deref().and_then(retained_bytes).unwrap_or(0);
+                    if pictures > 0
+                        && (pictures == PICTURE_BATCH
+                            || bytes.saturating_add(need) > self.budget as u64)
+                    {
+                        self.handle_batch(std::mem::take(&mut batch))?;
+                        pictures = 0;
+                        bytes = 0;
+                    }
+                    pictures += 1;
+                    bytes = bytes.saturating_add(need);
+                }
+                _ => {}
             }
             batch.push(event);
-            if pictures == PICTURE_BATCH {
-                self.handle_batch(std::mem::take(&mut batch))?;
-                pictures = 0;
-            }
         }
         if !batch.is_empty() {
             self.handle_batch(batch)?;
         }
+        Ok(())
+    }
+
+    /// Decodes several access units as one transaction, so pictures that do
+    /// not depend on each other are reconstructed in parallel. Either every
+    /// packet is applied or none is.
+    pub fn send_batch(&mut self, packets: &[Packet]) -> Result<()> {
+        let mut next = self.clone();
+        let mut events = Vec::new();
+        for pkt in packets {
+            if pkt.data.len() > 64 * 1024 * 1024 {
+                return Err(Error::Invalid("HEVC input exceeds limit".into()));
+            }
+            events.extend(next.parser.push(pkt)?);
+        }
+        next.handle(events)?;
+        *self = next;
         Ok(())
     }
 
@@ -185,7 +234,8 @@ impl Decoder {
                 Event::Free { slot } => actions.push(Action::Free(slot)),
             }
         }
-        let completed = self.run_jobs(jobs, 64 * 1024 * 1024)?;
+        let completed = self.run_jobs(jobs, CAPACITY, self.budget)?;
+        let mut outputs = Vec::new();
         for action in actions {
             match action {
                 Action::Insert(id) => {
@@ -212,19 +262,24 @@ impl Decoder {
                     let Some(stored) = self.store.get(&slot) else {
                         continue;
                     };
-                    let mut out = frame_from(&stored.frame, &sps, stored.crop);
-                    out.pts = pts;
-                    if let Some(color) = self.colors.get(&slot) {
-                        out.color = color.0;
-                        out = out.with_metadata(color.1);
-                    }
-                    self.queue_frame(out)?;
+                    outputs.push(Pending {
+                        frame: stored.frame.clone(),
+                        sps,
+                        crop: stored.crop,
+                        pts,
+                        color: self.colors.get(&slot).copied(),
+                    });
                 }
                 Action::Free(slot) => {
                     self.store.remove(&slot);
                     self.colors.remove(&slot);
                 }
             }
+        }
+        // Output conversion is independent per picture: spread it over the
+        // workers instead of running it on the caller after the batch.
+        for out in convert_outputs(outputs, self.threads) {
+            self.queue_frame(out)?;
         }
         Ok(())
     }
@@ -291,23 +346,13 @@ impl Decoder {
     fn run_jobs(
         &self,
         jobs: Vec<Job>,
+        picture_limit: usize,
         byte_limit: usize,
     ) -> Result<BTreeMap<usize, Arc<decode::Frame>>> {
         let mut retained = 0u64;
         for job in &jobs {
-            let w = u64::from(job.sps.data.pic_width_in_luma_samples);
-            let h = u64::from(job.sps.data.pic_height_in_luma_samples);
-            let (sx, sy) = match job.sps.chroma {
-                1 => (2, 2),
-                2 => (2, 1),
-                _ => (1, 1),
-            };
-            let bytes = w.checked_mul(h).and_then(|y| {
-                w.div_ceil(sx)
-                    .checked_mul(h.div_ceil(sy))
-                    .and_then(|c| c.checked_mul(2)?.checked_add(y)?.checked_mul(2))
-            });
-            if bytes.is_none_or(|v| v > byte_limit as u64) {
+            let bytes = retained_bytes(&job.sps);
+            if bytes.is_none_or(|v| v > picture_limit.min(byte_limit) as u64) {
                 // One picture alone can never fit: a capacity limit, not corruption.
                 return Err(Error::Unsupported(
                     "HEVC picture exceeds software reconstruction capacity".into(),
@@ -330,7 +375,16 @@ impl Decoder {
                 dependents[dep].push(id);
             }
         }
-        let mut ready: VecDeque<usize> = (0..total).filter(|&id| dep_count[id] == 0).collect();
+        // Longest chain of in-batch dependents below each picture. Starting
+        // the longest chain first keeps reference pictures moving while the
+        // pictures nobody waits for fill the remaining workers.
+        let mut height = vec![1usize; total];
+        for id in (0..total).rev() {
+            for &child in &dependents[id] {
+                height[id] = height[id].max(height[child] + 1);
+            }
+        }
+        let mut ready: Vec<usize> = (0..total).filter(|&id| dep_count[id] == 0).collect();
         let mut jobs: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
         let mut completed: BTreeMap<usize, Arc<decode::Frame>> = BTreeMap::new();
         let (tx, rx) = mpsc::channel();
@@ -342,7 +396,12 @@ impl Decoder {
         std::thread::scope(|scope| {
             'dispatch: while finished < total {
                 while running < workers {
-                    let Some(id) = ready.pop_front() else { break };
+                    let Some(at) = (0..ready.len())
+                        .max_by_key(|&i| (height[ready[i]], std::cmp::Reverse(ready[i])))
+                    else {
+                        break;
+                    };
+                    let id = ready.swap_remove(at);
                     let Some(job) = jobs[id].take() else { continue };
                     let refs = build_refs(
                         &job.picture,
@@ -378,7 +437,7 @@ impl Decoder {
                         for &child in &dependents[id] {
                             dep_count[child] -= 1;
                             if dep_count[child] == 0 {
-                                ready.push_back(child);
+                                ready.push(child);
                             }
                         }
                     }
@@ -410,6 +469,77 @@ impl Decoder {
         }
         Ok(completed)
     }
+}
+
+/// A picture whose output conversion was deferred until its batch finished.
+struct Pending {
+    frame: Arc<decode::Frame>,
+    sps: Arc<Sps>,
+    crop: decode::Crop,
+    pts: i64,
+    color: Option<(ColorInfo, rpv_core::VideoMetadata)>,
+}
+
+impl Pending {
+    fn convert(&self) -> rpv_core::VideoFrame {
+        let mut out = frame_from(&self.frame, &self.sps, self.crop);
+        out.pts = self.pts;
+        if let Some(color) = self.color {
+            out.color = color.0;
+            out = out.with_metadata(color.1);
+        }
+        out
+    }
+}
+
+/// Converts deferred outputs in their original order, on up to `threads`
+/// scoped workers. A worker that cannot be created leaves its share to the
+/// calling thread.
+fn convert_outputs(outputs: Vec<Pending>, threads: usize) -> Vec<rpv_core::VideoFrame> {
+    if threads <= 1 || outputs.len() <= 1 {
+        return outputs.iter().map(Pending::convert).collect();
+    }
+    let per = outputs.len().div_ceil(threads.min(outputs.len()));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = outputs
+            .chunks(per)
+            .map(|chunk| {
+                (
+                    chunk,
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        chunk.iter().map(Pending::convert).collect::<Vec<_>>()
+                    }),
+                )
+            })
+            .collect();
+        let mut frames = Vec::with_capacity(outputs.len());
+        for (chunk, handle) in handles {
+            match handle {
+                Ok(handle) => match handle.join() {
+                    Ok(part) => frames.extend(part),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                Err(_) => frames.extend(chunk.iter().map(Pending::convert)),
+            }
+        }
+        frames
+    })
+}
+
+/// Bytes of the u16 reconstruction planes one picture of `sps` retains.
+fn retained_bytes(sps: &Sps) -> Option<u64> {
+    let w = u64::from(sps.data.pic_width_in_luma_samples);
+    let h = u64::from(sps.data.pic_height_in_luma_samples);
+    let (sx, sy) = match sps.chroma {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    w.checked_mul(h).and_then(|y| {
+        w.div_ceil(sx)
+            .checked_mul(h.div_ceil(sy))
+            .and_then(|c| c.checked_mul(2)?.checked_add(y)?.checked_mul(2))
+    })
 }
 
 struct Job {
@@ -996,7 +1126,7 @@ mod contracts {
         // Each 64x64 4:2:0 reconstruction retains 12288 bytes of u16 planes.
         assert!(
             decoder
-                .run_jobs(vec![make_job(), make_job()], 12288)
+                .run_jobs(vec![make_job(), make_job()], 12288, 12288)
                 .is_err()
         );
     }
@@ -1046,7 +1176,29 @@ mod contracts {
         let decoder = Decoder::with_threads(&info(), 2).unwrap();
         // One 64x64 4:2:0 reconstruction retains 12288 bytes of u16 planes.
         assert!(matches!(
-            decoder.run_jobs(vec![job], 12287),
+            decoder.run_jobs(vec![job], 12287, 12287),
+            Err(Error::Unsupported(_))
+        ));
+    }
+    #[test]
+    fn raised_budget_holds_more_output_but_not_a_larger_picture() {
+        let big = || {
+            let mut f = frame();
+            f.planes[0].data.resize(40 * 1024 * 1024, 0);
+            f
+        };
+        let mut decoder = Decoder::new(&info()).unwrap();
+        decoder.queue_frame(big()).unwrap();
+        assert!(matches!(decoder.queue_frame(big()), Err(Error::Invalid(_))));
+        decoder.set_budget(1);
+        assert_eq!(decoder.budget, 64 * 1024 * 1024, "budget never shrinks");
+        decoder.set_budget(128 * 1024 * 1024);
+        decoder.queue_frame(big()).unwrap();
+        assert_eq!(decoder.ready.len(), 2);
+        let mut huge = frame();
+        huge.planes[0].data.resize(64 * 1024 * 1024 + 1, 0);
+        assert!(matches!(
+            decoder.queue_frame(huge),
             Err(Error::Unsupported(_))
         ));
     }

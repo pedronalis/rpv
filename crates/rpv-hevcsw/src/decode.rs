@@ -539,6 +539,18 @@ pub struct PictureDecoder<'a> {
     collocated_from_l0: bool,
     num_ref_l0: usize,
     num_ref_l1: usize,
+    mc: McScratch,
+}
+
+/// Buffers reused by every prediction unit of a picture, so motion
+/// compensation does not allocate per block.
+#[derive(Default)]
+struct McScratch {
+    q0: Vec<i32>,
+    q1: Vec<i32>,
+    tmp: Vec<i16>,
+    row: Vec<i32>,
+    pad: Vec<u16>,
 }
 
 impl<'a> PictureDecoder<'a> {
@@ -722,6 +734,7 @@ impl<'a> PictureDecoder<'a> {
             collocated_from_l0: true,
             num_ref_l0: 1,
             num_ref_l1: 1,
+            mc: McScratch::default(),
         })
     }
 
@@ -3880,34 +3893,35 @@ impl<'a> PictureDecoder<'a> {
         list: usize,
     ) -> Result<()> {
         let bd = self.frame.bit_depth;
-        let (weight, offset, denom) = self.luma_weight(list, mv.ref_idx[list]);
-        let pred: Vec<u16> = luma_pred_q(r, mv.mv[list], x, y, w, h, bd)
-            .into_iter()
-            .map(|q| uni_sample(q, weight, offset, denom, self.weighted, bd))
-            .collect();
-        for yy in 0..h {
-            self.frame.y.data[(y + yy) * self.pic_w + x..(y + yy) * self.pic_w + x + w]
-                .copy_from_slice(&pred[yy * w..yy * w + w]);
-        }
+        let weighted = self.weighted;
+        let wt = self.luma_weight(list, mv.ref_idx[list]);
+        let mut mc = std::mem::take(&mut self.mc);
+        let mut q = std::mem::take(&mut mc.q0);
+        luma_pred_q(r, mv.mv[list], x, y, w, h, bd, &mut q, &mut mc);
+        put_uni(&mut self.frame.y, x, y, w, &q, wt, weighted, bd);
         let (sx, sy) = self.frame.chroma_subsampling();
         let (cw, ch) = (w / sx, h / sy);
         for comp in 0..2 {
-            let (weight, offset, denom) = self.chroma_weight(list, comp, mv.ref_idx[list]);
-            let pred: Vec<u16> =
-                chroma_pred_q(r, mv.mv[list], x / sx, y / sy, cw, ch, comp, (sx, sy), bd)
-                    .into_iter()
-                    .map(|q| uni_sample(q, weight, offset, denom, self.weighted, bd))
-                    .collect();
+            let wt = self.chroma_weight(list, comp, mv.ref_idx[list]);
+            chroma_pred_q(
+                r,
+                mv.mv[list],
+                (x / sx, y / sy, cw, ch),
+                comp,
+                (sx, sy),
+                bd,
+                &mut q,
+                &mut mc,
+            );
             let plane = if comp == 0 {
                 &mut self.frame.u
             } else {
                 &mut self.frame.v
             };
-            for yy in 0..ch {
-                let row = (y / sy + yy) * plane.w + x / sx;
-                plane.data[row..row + cw].copy_from_slice(&pred[yy * cw..(yy + 1) * cw]);
-            }
+            put_uni(plane, x / sx, y / sy, cw, &q, wt, weighted, bd);
         }
+        mc.q0 = q;
+        self.mc = mc;
         Ok(())
     }
 
@@ -3925,41 +3939,33 @@ impl<'a> PictureDecoder<'a> {
         lb: usize,
     ) -> Result<()> {
         let bd = self.frame.bit_depth;
-        let (w0, o0, d0) = self.luma_weight(la, ma.ref_idx[la]);
-        let (w1, o1, d1) = self.luma_weight(lb, mb.ref_idx[lb]);
-        let q0 = luma_pred_q(a, ma.mv[la], x, y, w, h, bd);
-        let q1 = luma_pred_q(b, mb.mv[lb], x, y, w, h, bd);
-        let pred: Vec<u16> = q0
-            .iter()
-            .zip(&q1)
-            .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted, bd))
-            .collect();
-        for yy in 0..h {
-            self.frame.y.data[(y + yy) * self.pic_w + x..(y + yy) * self.pic_w + x + w]
-                .copy_from_slice(&pred[yy * w..yy * w + w]);
-        }
+        let weighted = self.weighted;
+        let wa = self.luma_weight(la, ma.ref_idx[la]);
+        let wb = self.luma_weight(lb, mb.ref_idx[lb]);
+        let mut mc = std::mem::take(&mut self.mc);
+        let mut q0 = std::mem::take(&mut mc.q0);
+        let mut q1 = std::mem::take(&mut mc.q1);
+        luma_pred_q(a, ma.mv[la], x, y, w, h, bd, &mut q0, &mut mc);
+        luma_pred_q(b, mb.mv[lb], x, y, w, h, bd, &mut q1, &mut mc);
+        put_bi(&mut self.frame.y, x, y, w, &q0, &q1, wa, wb, weighted, bd);
         let (sx, sy) = self.frame.chroma_subsampling();
         let (cw, ch) = (w / sx, h / sy);
+        let block = (x / sx, y / sy, cw, ch);
         for comp in 0..2 {
-            let (w0, o0, d0) = self.chroma_weight(la, comp, ma.ref_idx[la]);
-            let (w1, o1, d1) = self.chroma_weight(lb, comp, mb.ref_idx[lb]);
-            let q0 = chroma_pred_q(a, ma.mv[la], x / sx, y / sy, cw, ch, comp, (sx, sy), bd);
-            let q1 = chroma_pred_q(b, mb.mv[lb], x / sx, y / sy, cw, ch, comp, (sx, sy), bd);
-            let pred: Vec<u16> = q0
-                .iter()
-                .zip(&q1)
-                .map(|(&a, &b)| bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), self.weighted, bd))
-                .collect();
+            let wa = self.chroma_weight(la, comp, ma.ref_idx[la]);
+            let wb = self.chroma_weight(lb, comp, mb.ref_idx[lb]);
+            chroma_pred_q(a, ma.mv[la], block, comp, (sx, sy), bd, &mut q0, &mut mc);
+            chroma_pred_q(b, mb.mv[lb], block, comp, (sx, sy), bd, &mut q1, &mut mc);
             let plane = if comp == 0 {
                 &mut self.frame.u
             } else {
                 &mut self.frame.v
             };
-            for yy in 0..ch {
-                let row = (y / sy + yy) * plane.w + x / sx;
-                plane.data[row..row + cw].copy_from_slice(&pred[yy * cw..(yy + 1) * cw]);
-            }
+            put_bi(plane, x / sx, y / sy, cw, &q0, &q1, wa, wb, weighted, bd);
         }
+        mc.q0 = q0;
+        mc.q1 = q1;
+        self.mc = mc;
         Ok(())
     }
 
@@ -4605,13 +4611,13 @@ fn rotate_skip_residual(res: &mut [i32], size: usize, skip: bool, intra: bool, e
     }
 }
 
-const QPEL: [[i32; 8]; 4] = [
+const QPEL: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
     [-1, 4, -10, 58, 17, -5, 1, 0],
     [-1, 4, -11, 40, 40, -11, 4, -1],
     [0, 1, -5, 17, 58, -10, 4, -1],
 ];
-const EPEL: [[i32; 4]; 8] = [
+const EPEL: [[i16; 4]; 8] = [
     [0, 64, 0, 0],
     [-2, 58, 10, -2],
     [-4, 54, 16, -2],
@@ -4625,6 +4631,7 @@ const EPEL: [[i32; 4]; 8] = [
 /// Interpolated luma samples in HEVC's 14-bit intermediate scale
 /// (`14 - BitDepth` fractional bits), matching the FFmpeg qpel pipeline:
 /// the horizontal pass drops `BitDepth - 8` bits and the vertical pass six.
+#[allow(clippy::too_many_arguments)]
 fn luma_pred_q(
     r: &RefPic,
     mv: (i16, i16),
@@ -4633,96 +4640,206 @@ fn luma_pred_q(
     w: usize,
     h: usize,
     bd: u8,
-) -> Vec<i32> {
-    let plane = &r.frame.y;
+    out: &mut Vec<i32>,
+    mc: &mut McScratch,
+) {
     // Motion compensation addresses the coded picture; the conformance
     // window only crops the output frame.
-    let cw = plane.w as isize;
-    let ch = plane.h as isize;
     let mx = (mv.0 & 3) as usize;
     let my = (mv.1 & 3) as usize;
     let bx = x as isize + (mv.0 >> 2) as isize;
     let by = y as isize + (mv.1 >> 2) as isize;
-    // The tap window stays inside the plane for the vast majority of blocks,
-    // so the clamping is hoisted out of the per-sample loop.
-    let inside = bx - 3 >= 0 && by - 3 >= 0 && bx + w as isize + 3 < cw && by + h as isize + 3 < ch;
-    let get = |sx: isize, sy: isize| -> i32 {
-        if inside {
-            i32::from(plane.data[sy as usize * plane.w + sx as usize])
+    interpolate::<8>(
+        &r.frame.y,
+        (bx, by, w, h),
+        (mx != 0).then(|| &QPEL[mx]),
+        (my != 0).then(|| &QPEL[my]),
+        bd,
+        out,
+        mc,
+    );
+}
+
+/// Separable `T`-tap interpolation of a `w`x`h` block whose integer position
+/// is (`bx`, `by`), in the 14-bit intermediate scale: the first pass drops
+/// `BitDepth - 8` bits and the second six. Out-of-picture samples repeat the
+/// nearest edge sample. The tap window is gathered once (padded only at the
+/// picture edge) and every pass is a plain multiply-accumulate over a row,
+/// which the compiler vectorises; integer sums are exact, so the order of
+/// accumulation cannot change a sample.
+fn interpolate<const T: usize>(
+    plane: &Plane,
+    (bx, by, w, h): (isize, isize, usize, usize),
+    fh: Option<&[i16; T]>,
+    fv: Option<&[i16; T]>,
+    bd: u8,
+    out: &mut Vec<i32>,
+    mc: &mut McScratch,
+) {
+    let before = T / 2 - 1;
+    let (sw, sh) = (w + T - 1, h + T - 1);
+    let ox = bx - before as isize;
+    let oy = by - before as isize;
+    let (pw, ph) = (plane.w as isize, plane.h as isize);
+    let (src, stride): (&[u16], usize) =
+        if ox >= 0 && oy >= 0 && ox + sw as isize <= pw && oy + sh as isize <= ph {
+            (&plane.data[oy as usize * plane.w + ox as usize..], plane.w)
         } else {
-            let cx = sx.clamp(0, cw - 1);
-            let cy = sy.clamp(0, ch - 1);
-            i32::from(plane.data[cy as usize * plane.w + cx as usize])
-        }
-    };
+            mc.pad.clear();
+            mc.pad.resize(sw * sh, 0);
+            for (j, out) in mc.pad.chunks_exact_mut(sw).enumerate() {
+                let cy = (oy + j as isize).clamp(0, ph - 1) as usize;
+                let row = &plane.data[cy * plane.w..cy * plane.w + plane.w];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = row[(ox + i as isize).clamp(0, pw - 1) as usize];
+                }
+            }
+            (&mc.pad[..], sw)
+        };
     let drop = i32::from(bd) - 8;
-    let mut out = vec![0i32; w * h];
-    if mx == 0 && my == 0 {
-        for j in 0..h {
-            for i in 0..w {
-                out[j * w + i] = get(bx + i as isize, by + j as isize) << (14 - i32::from(bd));
-            }
-        }
-        return out;
-    }
-    if my == 0 {
-        let f = &QPEL[mx];
-        for j in 0..h {
-            for i in 0..w {
-                let cx = bx + i as isize;
-                let cy = by + j as isize;
-                let mut sum = 0i32;
-                for k in 0..8 {
-                    sum += f[k] * get(cx - 3 + k as isize, cy);
+    out.clear();
+    out.resize(w * h, 0);
+    match (fh, fv) {
+        (None, None) => {
+            let shift = 14 - i32::from(bd);
+            for (j, o) in out.chunks_exact_mut(w).enumerate() {
+                let row = &src[(j + before) * stride + before..][..w];
+                for (o, &s) in o.iter_mut().zip(row) {
+                    *o = i32::from(s) << shift;
                 }
-                out[j * w + i] = sum >> drop;
             }
         }
-        return out;
-    }
-    if mx == 0 {
-        let f = &QPEL[my];
-        for j in 0..h {
-            for i in 0..w {
-                let cx = bx + i as isize;
-                let cy = by + j as isize;
-                let mut sum = 0i32;
-                for k in 0..8 {
-                    sum += f[k] * get(cx, cy - 3 + k as isize);
+        (Some(f), None) => {
+            for (j, o) in out.chunks_exact_mut(w).enumerate() {
+                filter_h(&src[(j + before) * stride..][..sw], f, o, drop);
+            }
+        }
+        (None, Some(f)) => {
+            for (j, o) in out.chunks_exact_mut(w).enumerate() {
+                let rows = std::array::from_fn(|k| &src[(j + k) * stride + before..][..w]);
+                filter_v(rows, f, o, |s: u16| s as i16, drop);
+            }
+        }
+        (Some(fh), Some(fv)) => {
+            // The first pass fits 16 bits for every supported depth (HEVC
+            // sizes its intermediate for that), so it is stored as i16.
+            let row = &mut mc.row;
+            row.clear();
+            row.resize(w, 0);
+            let tmp = &mut mc.tmp;
+            tmp.clear();
+            tmp.resize(sh * w, 0);
+            for (j, t) in tmp.chunks_exact_mut(w).enumerate() {
+                filter_h(&src[j * stride..][..sw], fh, row, drop);
+                for (t, &v) in t.iter_mut().zip(row.iter()) {
+                    *t = v as i16;
                 }
-                out[j * w + i] = sum >> drop;
+            }
+            for (j, o) in out.chunks_exact_mut(w).enumerate() {
+                let rows = std::array::from_fn(|k| &tmp[(j + k) * w..][..w]);
+                filter_v(rows, fv, o, |t: i16| t, 6);
             }
         }
-        return out;
     }
-    // Two-dimensional fractional motion is separable: filter every needed
-    // source row horizontally once, then reuse those values vertically. This
-    // is the same intermediate 14-bit scale, with the same rounding.
-    let fh = &QPEL[mx];
-    let fv = &QPEL[my];
-    let rows = h + 7;
-    let mut tmp = vec![0i32; rows * w];
-    for (row, tmp_row) in tmp.chunks_exact_mut(w).enumerate() {
-        let sy = by - 3 + row as isize;
-        for (i, t) in tmp_row.iter_mut().enumerate() {
-            let cx = bx + i as isize;
-            let mut sum = 0i32;
-            for q in 0..8 {
-                sum += fh[q] * get(cx - 3 + q as isize, sy);
+}
+
+/// Horizontal pass: `out[i] = sum(f[k] * row[i + k]) >> drop`. Written as
+/// one dot product of 16-bit operands per output, which compiles to
+/// `pmaddwd` on baseline x86-64; samples are at most 12 bits, so reading
+/// them as i16 is exact. Integer sums are exact in any order.
+fn filter_h<const T: usize>(row: &[u16], f: &[i16; T], out: &mut [i32], drop: i32) {
+    let w = out.len();
+    let row = &row[..w + T - 1];
+    for (i, o) in out.iter_mut().enumerate() {
+        let win: &[u16; T] = row[i..i + T].try_into().expect("tap window");
+        let mut sum = 0i32;
+        for k in 0..T {
+            sum += i32::from(win[k] as i16) * i32::from(f[k]);
+        }
+        *o = sum >> drop;
+    }
+}
+
+/// Vertical pass over `T` rows: `out[i] = sum(f[k] * rows[k][i]) >> shift`,
+/// vectorised across `i` with 16-bit multiplies.
+fn filter_v<const T: usize, S: Copy>(
+    rows: [&[S]; T],
+    f: &[i16; T],
+    out: &mut [i32],
+    sample: impl Fn(S) -> i16,
+    shift: i32,
+) {
+    let w = out.len();
+    let rows = rows.map(|r| &r[..w]);
+    for (i, o) in out.iter_mut().enumerate() {
+        let mut sum = 0i32;
+        for k in 0..T {
+            sum += i32::from(sample(rows[k][i])) * i32::from(f[k]);
+        }
+        *o = sum >> shift;
+    }
+}
+
+/// Writes a uni-predicted `w`-wide block at (`x`, `y`).
+#[allow(clippy::too_many_arguments)]
+fn put_uni(
+    plane: &mut Plane,
+    x: usize,
+    y: usize,
+    w: usize,
+    q: &[i32],
+    (weight, offset, denom): (i32, i32, u32),
+    weighted: bool,
+    bd: u8,
+) {
+    let stride = plane.w;
+    let max = (1i32 << bd) - 1;
+    let shift = 14 - i32::from(bd);
+    let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
+    for (j, src) in q.chunks_exact(w).enumerate() {
+        let row = &mut plane.data[(y + j) * stride + x..][..w];
+        if weighted {
+            for (d, &v) in row.iter_mut().zip(src) {
+                *d = uni_sample(v, weight, offset, denom, true, bd);
             }
-            *t = sum >> drop;
+        } else {
+            for (d, &v) in row.iter_mut().zip(src) {
+                *d = ((v + add) >> shift).clamp(0, max) as u16;
+            }
         }
     }
-    for j in 0..h {
-        for i in 0..w {
-            let mut sum = 0i32;
-            for k in 0..8 {
-                sum += fv[k] * tmp[(j + k) * w + i];
+}
+
+/// Writes a bi-predicted `w`-wide block at (`x`, `y`).
+#[allow(clippy::too_many_arguments)]
+fn put_bi(
+    plane: &mut Plane,
+    x: usize,
+    y: usize,
+    w: usize,
+    q0: &[i32],
+    q1: &[i32],
+    (w0, o0, d0): (i32, i32, u32),
+    (w1, o1, d1): (i32, i32, u32),
+    weighted: bool,
+    bd: u8,
+) {
+    let stride = plane.w;
+    let max = (1i32 << bd) - 1;
+    let shift = 15 - i32::from(bd);
+    let add = 1 << (shift - 1);
+    for (j, (a, b)) in q0.chunks_exact(w).zip(q1.chunks_exact(w)).enumerate() {
+        let row = &mut plane.data[(y + j) * stride + x..][..w];
+        if weighted {
+            for (d, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
+                *d = bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), true, bd);
             }
-            out[j * w + i] = sum >> 6;
+        } else {
+            for (d, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
+                *d = ((a + b + add) >> shift).clamp(0, max) as u16;
+            }
         }
     }
-    out
 }
 
 /// Converts a 14-bit-scale prediction into the final sample. Weighted
@@ -4744,20 +4861,18 @@ fn uni_sample(q: i32, weight: i32, offset: i32, denom: u32, weighted: bool, bit_
 }
 
 /// Interpolated chroma samples in the same 14-bit intermediate scale.
+#[allow(clippy::too_many_arguments)]
 fn chroma_pred_q(
     r: &RefPic,
     mv: (i16, i16),
-    cx0: usize,
-    cy0: usize,
-    w: usize,
-    h: usize,
+    (cx0, cy0, w, h): (usize, usize, usize, usize),
     comp: usize,
     sub: (usize, usize),
     bd: u8,
-) -> Vec<i32> {
+    out: &mut Vec<i32>,
+    mc: &mut McScratch,
+) {
     let plane = if comp == 0 { &r.frame.u } else { &r.frame.v };
-    let cw = plane.w as isize;
-    let ch = plane.h as isize;
     let fx = if sub.0 == 2 { 3 } else { 2 };
     let fy = if sub.1 == 2 { 3 } else { 2 };
     let mx = (mv.0 & ((1 << fx) - 1)) as usize;
@@ -4769,81 +4884,15 @@ fn chroma_pred_q(
     let (px, py) = (mx << (3 - fx), my << (3 - fy));
     let bx = cx0 as isize + (mv.0 >> fx) as isize;
     let by = cy0 as isize + (mv.1 >> fy) as isize;
-    let inside = bx > 0 && by > 0 && bx + w as isize + 2 < cw && by + h as isize + 2 < ch;
-    let get = |sx: isize, sy: isize| -> i32 {
-        if inside {
-            i32::from(plane.data[sy as usize * plane.w + sx as usize])
-        } else {
-            let x = sx.clamp(0, cw - 1);
-            let y = sy.clamp(0, ch - 1);
-            i32::from(plane.data[y as usize * plane.w + x as usize])
-        }
-    };
-    let drop = i32::from(bd) - 8;
-    let mut out = vec![0i32; w * h];
-    if mx == 0 && my == 0 {
-        for j in 0..h {
-            for i in 0..w {
-                out[j * w + i] = get(bx + i as isize, by + j as isize) << (14 - i32::from(bd));
-            }
-        }
-        return out;
-    }
-    if my == 0 {
-        let f = &EPEL[px];
-        for j in 0..h {
-            for i in 0..w {
-                let x = bx + i as isize;
-                let y = by + j as isize;
-                let mut sum = 0i32;
-                for k in 0..4 {
-                    sum += f[k] * get(x - 1 + k as isize, y);
-                }
-                out[j * w + i] = sum >> drop;
-            }
-        }
-        return out;
-    }
-    if mx == 0 {
-        let f = &EPEL[py];
-        for j in 0..h {
-            for i in 0..w {
-                let x = bx + i as isize;
-                let y = by + j as isize;
-                let mut sum = 0i32;
-                for k in 0..4 {
-                    sum += f[k] * get(x, y - 1 + k as isize);
-                }
-                out[j * w + i] = sum >> drop;
-            }
-        }
-        return out;
-    }
-    let fh = &EPEL[px];
-    let fv = &EPEL[py];
-    let rows = h + 3;
-    let mut tmp = vec![0i32; rows * w];
-    for (row, tmp_row) in tmp.chunks_exact_mut(w).enumerate() {
-        let sy = by - 1 + row as isize;
-        for (i, t) in tmp_row.iter_mut().enumerate() {
-            let x = bx + i as isize;
-            let mut sum = 0i32;
-            for q in 0..4 {
-                sum += fh[q] * get(x - 1 + q as isize, sy);
-            }
-            *t = sum >> drop;
-        }
-    }
-    for j in 0..h {
-        for i in 0..w {
-            let mut sum = 0i32;
-            for k in 0..4 {
-                sum += fv[k] * tmp[(j + k) * w + i];
-            }
-            out[j * w + i] = sum >> 6;
-        }
-    }
-    out
+    interpolate::<4>(
+        plane,
+        (bx, by, w, h),
+        (mx != 0).then(|| &EPEL[px]),
+        (my != 0).then(|| &EPEL[py]),
+        bd,
+        out,
+        mc,
+    );
 }
 
 /// Combines two 14-bit-scale predictions. Weighted bi-prediction follows
