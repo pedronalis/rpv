@@ -708,6 +708,8 @@ Sondagem GPU concluída, `target/phase2-global-priority-probe.*`, código0/zeroX
 
 ## Estacionamento
 
+- 10/11: decodificadores nativos (HEVC confirmado em `hevc-g24.mkv`) pulam até a keyframe seguinte após dano dentro do GOP (1/25 quadros), enquanto a ponte mostra 25/25 com ocultação. Em gravações DVB com erros isso vira congelamento em vez de mancha. Política de recuperação/ocultação nativa a decidir para todos os codecs.
+
 - Áudio nativo/fase4: respeitar o recorte final de MP4/edit-list; `audio_trim.end=None` excede o fim comparado àFFmpeg9. Priming inicial e oráculos PCE continuam verdes; detalhes/logs no estado ativo.
 - Investigação WSI/driver suspensa pela ordem posterior do orquestrador. Supervisor DPMS armado desde07/11 10h29; a execução e os resultados futuros estão no topo de Próximo. Não tratar o estado WAITING como conclusão da2.11.
 - **2.11 aberta, 07/11:** duas rotas de reduçãoGPU medidas (cache e cache+RGB DEVICE_LOCAL) não fecharam o gate. Cache manteve uma perda na amostra; cache+VRAM passou duas amostras finais mas a integral parcial teve126 perdas/38 cadências/83,493 ms. Duas investigações adicionais: compute de 10 s não reproduz (janelas passam antes/depois); traceCPU encontra vkQueuePresentKHR: 30,194 ms com mutex 0,016 ms, refutando contenção nesse mutex. HIGH não anunciado nas filas pelo driver 615.78.08, portanto sem implementação de prioridade não testável. Sem nova integral, jobs ou isolado em voo. Não afirmar pronto, não relaxar gate, não atribuir todas as falhas ao Steam ou à saturaçãoSM.
