@@ -7,6 +7,18 @@ use rpv_core::{Codec, Error, Packet, Result, StreamInfo};
 use std::{collections::BTreeMap, sync::Arc};
 use syntax::invalid;
 
+const MAX_BATCH_EVENTS: usize = 16_384;
+
+fn batch_budget(out: &[Event]) -> Result<()> {
+    // A single DPB transition can emit at most 17 outputs and 17 frees.
+    if out.len() > MAX_BATCH_EVENTS - 64 {
+        return Err(Error::Unsupported(
+            "H.264 parser batch event budget exceeded".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     slot: u8,
@@ -24,6 +36,7 @@ struct Entry {
 struct Pending {
     hdr: rpv_core::hdr::HdrState,
     slice: Slice,
+    slices: Vec<Slice>,
     all_intra: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     params: Params,
@@ -31,12 +44,21 @@ struct Pending {
     offsets: Vec<u32>,
     pts: i64,
 }
+/// Largest parameter set NAL kept for re-derivation (a 4096x4096 FMO
+/// slice group map fits); 256 ids of each kind bound the retained bytes.
+const MAX_RETAINED_PARAMETER_NAL: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub struct Parser {
     initial_hdr: rpv_core::hdr::HdrState,
     hdr: rpv_core::hdr::HdrState,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
+    /// The NAL units of the stored SPSs and PPSs: a PPS is interpreted
+    /// against the SPS it names (list counts and fall-back lists depend on
+    /// its chroma format and matrices), so a changed SPS re-derives it.
+    sps_nal: BTreeMap<u8, Arc<[u8]>>,
+    pps_nal: BTreeMap<u8, Arc<[u8]>>,
     length_size: usize,
     poc: Poc,
     dpb: Vec<Entry>,
@@ -56,6 +78,8 @@ impl Parser {
             hdr: rpv_core::hdr::HdrState::default(),
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
+            sps_nal: BTreeMap::new(),
+            pps_nal: BTreeMap::new(),
             length_size: 0,
             poc: Poc::default(),
             dpb: Vec::new(),
@@ -94,6 +118,18 @@ impl Parser {
         p.initial_hdr = p.hdr;
         Ok(p)
     }
+    /// Completed, not-yet-output DPB pictures in the same order as bump().
+    /// The pending compressed AU is deliberately excluded. No payload is copied.
+    pub fn pending_outputs(&self) -> Vec<(u8, i64)> {
+        let mut entries: Vec<_> = self
+            .dpb
+            .iter()
+            .filter(|e| e.pending && e.fields == [true; 2])
+            .collect();
+        entries.sort_by_key(|e| e.poc[0].min(e.poc[1]));
+        entries.into_iter().map(|e| (e.slot, e.pts)).collect()
+    }
+
     pub fn pending_random_access(&self) -> bool {
         self.recovery.is_some()
             || self
@@ -112,8 +148,38 @@ impl Parser {
                 self.hdr.sei(&nal[1..]);
             }
             Some(7) => {
-                let s = syntax::parse_sps(nal)?;
-                self.sps.insert(s.id, Arc::new(s));
+                let s = Arc::new(syntax::parse_sps(nal)?);
+                let id = s.id;
+                let changed = self.sps_nal.get(&id).is_none_or(|old| **old != *nal);
+                self.sps.insert(id, s.clone());
+                if nal.len() <= MAX_RETAINED_PARAMETER_NAL {
+                    self.sps_nal.insert(id, nal.into());
+                } else {
+                    self.sps_nal.remove(&id);
+                }
+                if changed {
+                    // Re-derive every stored PPS of this SPS (clause
+                    // 7.4.2.2: chroma_format_idc decides the number of
+                    // 8x8 lists and the SPS matrices the fall-back
+                    // lists); one that no longer parses is dropped.
+                    let dependents: Vec<u8> = self
+                        .pps
+                        .iter()
+                        .filter(|(_, p)| p.sps_id == id)
+                        .map(|(&pid, _)| pid)
+                        .collect();
+                    for pid in dependents {
+                        match self.pps_nal.get(&pid).map(|raw| syntax::parse_pps(raw, &s)) {
+                            Some(Ok(p)) => {
+                                self.pps.insert(pid, Arc::new(p));
+                            }
+                            _ => {
+                                self.pps.remove(&pid);
+                                self.pps_nal.remove(&pid);
+                            }
+                        }
+                    }
+                }
                 self.generation += 1;
             }
             Some(8) => {
@@ -123,6 +189,12 @@ impl Parser {
                     .get(&sid)
                     .ok_or_else(|| invalid("PPS without SPS"))?;
                 let p = syntax::parse_pps(nal, s)?;
+                if nal.len() <= MAX_RETAINED_PARAMETER_NAL {
+                    self.pps_nal.insert(p.id, nal.into());
+                } else {
+                    // Too large to retain: a later SPS change drops it.
+                    self.pps_nal.remove(&p.id);
+                }
                 self.pps.insert(p.id, Arc::new(p));
                 self.generation += 1;
             }
@@ -148,6 +220,7 @@ impl Parser {
     fn push_inner(&mut self, pkt: &Packet) -> Result<Vec<Event>> {
         let mut out = Vec::new();
         for nal in nal_units(&pkt.data, self.length_size)? {
+            batch_budget(&out)?;
             match nal[0] & 31 {
                 7 | 8 => {
                     self.finish_pending(&mut out)?;
@@ -178,12 +251,14 @@ impl Parser {
                         all_intra: true,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
-                        slice,
+                        slices: Vec::new(),
+                        slice: slice.clone(),
                         params: Params { sps, pps },
                         bytes: Vec::new(),
                         offsets: Vec::new(),
                         pts: pkt.pts.unwrap_or(0),
                     });
+                    p.slices.push(slice);
                     p.all_intra &= intra;
                     if p.bytes.len() + nal.len() + 3 > 64 * 1024 * 1024 || p.offsets.len() >= 65536
                     {
@@ -215,8 +290,10 @@ impl Parser {
         Ok(out)
     }
     fn decode(&mut self, pending: Pending, out: &mut Vec<Event>) -> Result<()> {
+        batch_budget(out)?;
         let Pending {
             slice: s,
+            slices,
             params: p,
             bytes: bitstream,
             offsets,
@@ -255,6 +332,7 @@ impl Parser {
             if !s.idr && s.frame_num != prev && (s.frame_num as u32 != (prev as u32 + 1) % max) {
                 let mut frame = (prev as u32 + 1) % max;
                 while frame != s.frame_num as u32 {
+                    batch_budget(out)?;
                     self.sliding(sps.max_refs.max(1), frame as u16, max, out);
                     let slot = self.allocate(out)?;
                     let mut inferred = s.clone();
@@ -284,6 +362,7 @@ impl Parser {
                     out.push(Event::Decode(Picture {
                         hdr,
                         header,
+                        slices: Vec::new(),
                         bitstream: Vec::new(),
                         offsets: Vec::new(),
                         slot,
@@ -317,6 +396,7 @@ impl Parser {
         out.push(Event::Decode(Picture {
             hdr,
             header,
+            slices,
             bitstream,
             offsets,
             slot,
@@ -571,6 +651,19 @@ impl Parser {
         *self = next;
         Ok(events)
     }
+    /// Reset reference state after a decode error. A valid random-access
+    /// AU already buffered after the failed AU can still be reconstructed.
+    /// Parse errors must pass false because their partial AU is untrusted.
+    pub fn recover_after_error(&mut self, retain_pending_random_access: bool) -> bool {
+        let keep = retain_pending_random_access && self.pending_random_access();
+        let pending = if keep { self.pending.take() } else { None };
+        let hdr = self.hdr;
+        self.reset();
+        self.hdr = hdr;
+        self.pending = pending;
+        self.pending.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.hdr = self.initial_hdr;
         self.recovery = None;
@@ -616,7 +709,9 @@ fn dpb_limit(s: &Sps) -> usize {
         .map(|v| v.max_dpb.max(1) as usize)
         .unwrap_or(frames)
 }
-fn picture_header(
+/// Builds the Vulkan Video picture info view of one slice header; exposed
+/// for software decoders that reuse the parser's header representation.
+pub fn picture_header(
     s: &Slice,
     sps_id: u8,
     pps_id: u8,
