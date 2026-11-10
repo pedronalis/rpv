@@ -18,3 +18,9 @@ decoded samples, the duration `ffprobe` states, seeks and the cover bytes.
 | flac-51.flac | 0.15 s, 48 kHz 5.1, FFmpeg's encoder |
 | flac-id3-apic.flac | 0.6 s, 22.05 kHz stereo, an ID3v2.3 tag with an `APIC` front cover in front of `fLaC` |
 | flac-comment-picture.flac | the same audio, cover as a `METADATA_BLOCK_PICTURE` Vorbis comment |
+| mp3-vbr-lame-cover.mp3 | 2 s, 44.1 kHz stereo, LAME `-V 4`: Xing frame with the LAME tag (encoder delay and padding), ID3v2.3 `APIC` front cover |
+| mp3-cbr-info.mp3 | 1.5 s, 48 kHz mono, LAME CBR 128 kbit/s with an `Info` frame |
+| mp3-cbr-notag-id3v1.mp3 | 1.2 s, 32 kHz stereo, CBR 96 kbit/s, no Xing frame (`-t`), ID3v1 tag only: duration estimated from the bit rate |
+| mp3-lsf-vbr.mp3 | 1.5 s, 22.05 kHz mono (MPEG-2 LSF), LAME `-V 6` |
+| mp3-vbri.mp3 | LAME `-V 5` whose Xing frame was replaced by a Fraunhofer `VBRI` frame: no trimming |
+| mp2-stereo.mp2 | 1 s, 48 kHz stereo, MPEG-1 Layer II 192 kbit/s, FFmpeg's encoder |

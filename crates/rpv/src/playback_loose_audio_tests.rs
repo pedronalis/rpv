@@ -53,8 +53,10 @@ fn limit(codec: &Codec, channels: u16) -> f32 {
         Codec::Mp3 => 1. / 32768. + 1e-7,
         Codec::Mp2 => 1e-4,
         Codec::Other(name) if name == "mp1" => 1e-4,
-        // Integer and float PCM convert exactly; a downmix rounds in another order.
+        // Integer and float stereo convert exactly; FFmpeg's mono upmix and surround
+        // downmix round in another order.
         _ if channels > 2 => 2e-6,
+        _ if channels == 1 => 1e-7,
         _ => 0.0,
     }
 }
@@ -255,6 +257,15 @@ const FIXTURES: &[&str] = &[
     "flac-51.flac",
     "flac-id3-apic.flac",
     "flac-comment-picture.flac",
+    "mp3-vbr-lame-cover.mp3",
+    "mp3-cbr-info.mp3",
+    "mp3-cbr-notag-id3v1.mp3",
+    "mp3-lsf-vbr.mp3",
+    "mp3-vbri.mp3",
+    "mp2-stereo.mp2",
+    "../audio/mp1.mp1",
+    "../audio-only/cover.mp3",
+    "../../../../rpv-mp3/tests/data/sine.mp3",
 ];
 
 #[test]

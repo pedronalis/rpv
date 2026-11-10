@@ -379,7 +379,7 @@ fn bridge_marks_attached_pictures_and_native_demuxers_keep_covers_out_of_the_cat
             Some(cover_png().as_slice())
         );
     }
-    for file in ["cover.m4a", "cover.mka", "cover.flac"] {
+    for file in ["cover.m4a", "cover.mka", "cover.flac", "cover.mp3"] {
         let source =
             crate::playback_source::open(&path("tests/fixtures/audio-only").join(file)).unwrap();
         assert_eq!(source.backend, "native", "{file}");

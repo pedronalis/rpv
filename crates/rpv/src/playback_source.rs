@@ -23,6 +23,7 @@ enum Kind {
     Dsf,
     Dff,
     Flac,
+    Mpa,
 }
 
 /// The first 4 KiB after any ID3v2 tags at the start of the file.
@@ -82,6 +83,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
             .any(|kind| tag == *kind)
     }) {
         Some(Kind::Mp4)
+    } else if rpv_mp3::probe(&audio) {
+        Some(Kind::Mpa)
     } else {
         None
     })
@@ -107,6 +110,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Dsf => Box::new(rpv_dsd::DsfDemuxer::open(path)?),
         Kind::Dff => Box::new(rpv_dsd::DffDemuxer::open(path)?),
         Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
+        Kind::Mpa => Box::new(rpv_mp3::Mp3Demuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {
@@ -235,11 +239,24 @@ mod tests {
         assert_eq!((streams[0].sample_rate, streams[0].channels), (16000, 1));
     }
 
+    /// A Sun AU file (a container without a native demuxer): 0.06 s of 16 bit mono at 8 kHz.
+    fn au(name: &str) -> std::path::PathBuf {
+        let mut bytes = b".snd".to_vec();
+        for value in [24u32, 960, 3, 8000, 1] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend((0..480u32).flat_map(|i| (((i * 97) % 2000) as i16 - 1000).to_be_bytes()));
+        let path = std::env::temp_dir().join(format!("rpv-{name}-{}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn unsupported_container_uses_the_bridge_but_known_bad_input_fails() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
-        let source = open(&path).unwrap();
-        assert_eq!(source.backend, "ffmpeg");
+        let path = au("fallback.au");
+        let source = open(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(source.unwrap().backend, "ffmpeg");
         let tmp = std::env::temp_dir().join(format!("rpv-native-bad-{}.flv", std::process::id()));
         fs::write(&tmp, b"FLV").unwrap();
         let result = open(&tmp);
@@ -249,9 +266,7 @@ mod tests {
 
     #[test]
     fn an_unsupported_container_renamed_mp4_still_uses_the_bridge() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
-        let tmp = std::env::temp_dir().join(format!("rpv-renamed-wave-{}.mp4", std::process::id()));
-        fs::copy(path, &tmp).unwrap();
+        let tmp = au("renamed-au.mp4");
         let result = open(&tmp);
         fs::remove_file(tmp).unwrap();
         let source = result.unwrap();

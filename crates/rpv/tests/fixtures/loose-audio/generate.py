@@ -24,14 +24,15 @@ FLAC = ["flac", "-s", "-f", "--no-padding"]
 LAME = ["lame", "--quiet", "--noreplaygain"]
 
 
-def signal(rate, channels, duration):
+def signal(rate, channels, duration, layout=None):
     """A chord per channel with a slow tremolo, so neighbouring frames differ."""
     terms = []
     for c in range(channels):
         f = 220 * (c + 2)
         terms.append(f"0.4*sin({f}*2*PI*t)*(0.6+0.4*sin(3*PI*t))+0.1*sin({f * 3 + 17}*2*PI*t)")
+    layout = f":c={layout}" if layout else ""
     return ["-f", "lavfi", "-i",
-            f"aevalsrc={'|'.join(terms)}:s={rate}:d={duration}"]
+            f"aevalsrc={'|'.join(terms)}:s={rate}:d={duration}{layout}"]
 
 
 def ffmpeg(*args):
@@ -227,7 +228,7 @@ def main(out):
     ffmpeg(*signal(44100, 2, 0.15), "-c:a", "pcm_s16le", "-metadata", "title=odd",
            out / "wav-s16-list.wav")
     ffmpeg(*signal(48000, 6, 0.05), "-c:a", "pcm_s24le", out / "wav-s24-51-extensible.wav")
-    ffmpeg(*signal(44100, 4, 0.05), "-c:a", "pcm_f32le", out / "wav-f32-quad-extensible.wav")
+    ffmpeg(*signal(44100, 3, 0.05, "3.0"), "-c:a", "pcm_f32le", out / "wav-f32-3ch-extensible.wav")
     ffmpeg(*signal(16000, 1, 0.2), "-c:a", "pcm_f64le", out / "wav-f64-mono.wav")
     ffmpeg(*signal(11025, 1, 0.3), "-c:a", "pcm_u8", out / "wav-u8-mono.wav")
     ffmpeg(*signal(22050, 2, 0.2), "-c:a", "pcm_s32le", out / "wav-s32-stereo.wav")
