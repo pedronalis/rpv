@@ -28,6 +28,7 @@ const TYPE_CHANNELS: [u32; 8] = [0, 1, 2, 3, 4, 4, 5, 6];
 pub struct DsfDemuxer {
     input: Box<dyn Input>,
     streams: Vec<StreamInfo>,
+    attachments: Vec<Attachment>,
     channels: u64,
     block_align: u64,
     audio_size: u64,
@@ -107,8 +108,16 @@ impl DsfDemuxer {
             order,
             planar: true,
         };
+        // The `DSD ` chunk points at an ID3v2 tag, whose front cover the player shows.
+        let attachments = match le64(20) {
+            0 => vec![],
+            at => rpv_core::cover::id3v2_at(&mut input, at)
+                .into_iter()
+                .collect(),
+        };
         Ok(Self {
             input,
+            attachments,
             streams: vec![StreamInfo {
                 index: 0,
                 kind: StreamKind::Audio,
@@ -188,7 +197,7 @@ impl Demuxer for DsfDemuxer {
     }
 
     fn attachments(&self) -> &[Attachment] {
-        &[]
+        &self.attachments
     }
 
     fn duration(&self) -> Option<Duration> {

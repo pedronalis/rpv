@@ -1,4 +1,5 @@
 pub mod clock;
+pub mod cover;
 pub mod hdr;
 pub mod md5;
 pub mod video_metadata;
@@ -160,6 +161,11 @@ pub trait Demuxer: Send {
     }
     /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
     fn packet_discard_padding(&self) -> Option<u64> {
+        None
+    }
+    /// Encoded picture of a video stream that is cover art (an attached picture), not a
+    /// playable track. A player never selects such a stream as the main video.
+    fn attached_picture(&self, _stream: u32) -> Option<&[u8]> {
         None
     }
 }

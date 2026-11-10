@@ -84,6 +84,11 @@ impl Demuxer for BridgeDemuxer {
     }
 }
 
+/// Cover pictures need FFmpeg's image decoders; the player shows a plain frame instead.
+pub fn decode_picture(_data: &[u8], _max: u32) -> Result<VideoFrame> {
+    unavailable()
+}
+
 pub struct BridgeVideoDecoder;
 impl BridgeVideoDecoder {
     pub fn new(_info: &StreamInfo) -> Result<Self> {

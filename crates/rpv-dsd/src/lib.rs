@@ -10,8 +10,8 @@
 //!
 //! [`DsfDemuxer`] reads Sony's DSF (planar 4096 byte channel blocks, either bit order) and
 //! [`DffDemuxer`] Philips' DSDIFF with uncompressed (`DSD `) sound data; DST compressed
-//! DSDIFF is [`Error::Unsupported`]. ID3 tags are skipped, cover pictures included (FFmpeg
-//! exposes those as a video stream).
+//! DSDIFF is [`Error::Unsupported`]. ID3 tags are skipped; the front cover of a DSF tag is
+//! an attachment (FFmpeg exposes it as a video stream).
 
 #![forbid(unsafe_code)]
 

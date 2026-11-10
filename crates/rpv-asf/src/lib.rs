@@ -293,6 +293,9 @@ pub struct AsfDemuxer {
     index_read: bool,
     index_scanned: bool,
     languages: Vec<String>,
+    /// `WM/Picture` covers with their picture type, the front cover (3) preferred.
+    pictures: Vec<(u8, Attachment)>,
+    attachments: Vec<Attachment>,
 }
 
 impl AsfDemuxer {
@@ -343,6 +346,8 @@ impl AsfDemuxer {
             index_read: false,
             index_scanned: false,
             languages: Vec::new(),
+            pictures: Vec::new(),
+            attachments: Vec::new(),
         };
         this.read_header()?;
         this.reader.seek(this.data_offset);
@@ -386,12 +391,11 @@ impl AsfDemuxer {
                 self.language_list()?;
             } else if guid == GUID_CODEC_COMMENT || guid == GUID_CODEC_COMMENT1 {
                 self.codec_list()?;
-            } else if guid == GUID_COMMENT
-                || guid == GUID_EXT_CONTENT
-                || guid == GUID_METADATA
-                || guid == GUID_METADATA_LIBRARY
-                || guid == GUID_MARKER
-            {
+            } else if guid == GUID_EXT_CONTENT || guid == GUID_METADATA_LIBRARY {
+                // Descriptive metadata does not change stream mapping or packets; only its
+                // cover pictures are kept, and a damaged descriptor list is ignored.
+                let _ = self.descriptors(guid == GUID_METADATA_LIBRARY);
+            } else if guid == GUID_COMMENT || guid == GUID_METADATA || guid == GUID_MARKER {
                 // Descriptive metadata does not change stream mapping or packets.
             } else if guid == GUID_HEAD1 {
                 let _ = self.reader.guid()?;
@@ -414,6 +418,51 @@ impl AsfDemuxer {
         self.data_offset = self.reader.position();
         self.packet_size = self.header.max_packet as u64;
         self.apply_languages();
+        let pictures = std::mem::take(&mut self.pictures);
+        let front = pictures
+            .iter()
+            .position(|(kind, _)| *kind == 3)
+            .unwrap_or(0);
+        self.attachments
+            .extend(pictures.into_iter().nth(front).map(|(_, picture)| picture));
+        Ok(())
+    }
+
+    /// Reads the `WM/Picture` attributes of an Extended Content Description object or, with
+    /// `library`, of a Metadata Library object (where pictures over 64 KiB live).
+    fn descriptors(&mut self, library: bool) -> Result<()> {
+        let count = self.reader.u16()?;
+        for _ in 0..count {
+            let (name_len, kind, value_len) = if library {
+                let _language = self.reader.u16()?;
+                let _stream = self.reader.u16()?;
+                let name_len = self.reader.u16()?;
+                let kind = self.reader.u16()?;
+                (name_len, kind, self.reader.u32()?)
+            } else {
+                let name_len = self.reader.u16()?;
+                let name = self.reader.utf16(name_len as usize)?;
+                let kind = self.reader.u16()?;
+                let value_len = u32::from(self.reader.u16()?);
+                self.picture(&name, kind, value_len)?;
+                continue;
+            };
+            let name = self.reader.utf16(name_len as usize)?;
+            self.picture(&name, kind, value_len)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a byte-array `WM/Picture` value: picture type, data size, UTF-16 media type and
+    /// description, then the picture. Other attributes are skipped.
+    fn picture(&mut self, name: &str, kind: u16, len: u32) -> Result<()> {
+        if name != "WM/Picture" || kind != 1 || len as usize > rpv_core::cover::MAX_PICTURE {
+            return self.reader.skip(u64::from(len));
+        }
+        let value = self.reader.vector(len as usize)?;
+        if let Some(picture) = wm_picture(&value) {
+            self.pictures.push(picture);
+        }
         Ok(())
     }
 
@@ -1375,7 +1424,7 @@ impl Demuxer for AsfDemuxer {
     }
 
     fn attachments(&self) -> &[Attachment] {
-        &[]
+        &self.attachments
     }
 
     fn duration(&self) -> Option<Duration> {
@@ -1444,4 +1493,23 @@ impl Demuxer for AsfDemuxer {
         }
         Ok(())
     }
+}
+
+/// Picture type and cover of a `WM/Picture` value, whose picture data starts after the
+/// NUL-terminated UTF-16 media type and description.
+fn wm_picture(value: &[u8]) -> Option<(u8, Attachment)> {
+    let kind = *value.first()?;
+    let len = u32::from_le_bytes(value.get(1..5)?.try_into().ok()?) as usize;
+    let mut at = 5;
+    for _ in 0..2 {
+        let end = value
+            .get(at..)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|pair| pair == &[0, 0])?;
+        at += end * 2 + 2;
+    }
+    let picture = value.get(at..at.checked_add(len)?)?;
+    Some((kind, rpv_core::cover::attachment(picture)?))
 }

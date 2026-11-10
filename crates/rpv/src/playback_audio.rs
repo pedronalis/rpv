@@ -1556,13 +1556,23 @@ mod tests {
     }
 
     #[test]
-    fn a_dsf_cover_picture_is_dropped_by_the_native_demuxer() {
-        // FFmpeg exposes it as a video stream; the player could not show it anyway (the
-        // bridge's JPEG is yuvj420p, which the video path refuses).
+    fn a_dsf_cover_picture_is_an_attachment_not_a_stream() {
+        // FFmpeg exposes it as a video stream; the native demuxer keeps the audio-only
+        // catalog and hands the ID3 front cover over as an attachment.
         let path = dsd_fixture("cover.dsf");
         let source = crate::playback_source::open(&path).unwrap();
         assert_eq!(source.backend, "native");
         assert_eq!(source.demux.streams().len(), 1);
+        let cover = rpv_core::cover::choose(source.demux.attachments()).unwrap();
+        assert_eq!(cover.mime, "image/jpeg");
+        assert!(cover.data.starts_with(&[0xff, 0xd8, 0xff]));
+        assert!(
+            crate::playback_source::open(&dsd_fixture("tagged.dsf"))
+                .unwrap()
+                .demux
+                .attachments()
+                .is_empty()
+        );
         let (native, bridge, backend) =
             player_bridge_and_final_backend(&path, "dsd_lsbf_planar", "native");
         assert_eq!(backend, "native");

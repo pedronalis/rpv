@@ -979,6 +979,12 @@ impl Demuxer for OggDemuxer {
     fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
+    fn attached_picture(&self, stream: u32) -> Option<&[u8]> {
+        self.attached
+            .iter()
+            .find(|(info, _)| info.index == stream)
+            .map(|(_, packet)| packet.data.as_slice())
+    }
     fn duration(&self) -> Option<Duration> {
         self.duration
     }

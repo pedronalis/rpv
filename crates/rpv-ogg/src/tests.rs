@@ -592,7 +592,13 @@ fn chained_cover_art_keeps_public_track_indices_unique() {
                 .count(),
             1
         );
+        assert_eq!(
+            demux.attached_picture(index),
+            Some(b"\x89PNG\r\n\x1a\n".as_slice()),
+            "a cover stream must be marked as an attached picture"
+        );
     }
+    assert_eq!(demux.attached_picture(0), None);
     assert_eq!(demux.streams().len(), 3);
 }
 

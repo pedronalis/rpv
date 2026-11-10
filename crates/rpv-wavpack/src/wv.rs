@@ -120,6 +120,7 @@ fn block_metadata(body: &[u8]) -> (Option<u16>, Option<u32>, Option<u32>) {
 
 pub struct WvDemuxer {
     input: Box<dyn Input>,
+    attachments: Vec<Attachment>,
     streams: Vec<StreamInfo>,
     packets: Vec<Entry>,
     next: usize,
@@ -219,8 +220,11 @@ impl WvDemuxer {
         } else {
             total
         };
+        // The front cover of a trailing APEv2 tag, which the player shows.
+        let attachments = rpv_core::cover::ape_tag(&mut input).into_iter().collect();
         Ok(Self {
             input,
+            attachments,
             streams: vec![StreamInfo {
                 index: 0,
                 kind: StreamKind::Audio,
@@ -252,7 +256,7 @@ impl Demuxer for WvDemuxer {
     }
 
     fn attachments(&self) -> &[Attachment] {
-        &[]
+        &self.attachments
     }
 
     fn duration(&self) -> Option<Duration> {

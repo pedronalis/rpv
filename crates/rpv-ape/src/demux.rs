@@ -39,6 +39,7 @@ fn invalid(message: &str) -> Error {
 
 pub struct ApeDemuxer {
     input: Box<dyn Input>,
+    attachments: Vec<Attachment>,
     length: u64,
     streams: Vec<StreamInfo>,
     bits_per_sample: u32,
@@ -238,8 +239,11 @@ impl ApeDemuxer {
             compression,
             flags,
         };
+        // The front cover of a trailing APEv2 tag, which the player shows.
+        let attachments = rpv_core::cover::ape_tag(&mut input).into_iter().collect();
         Ok(Self {
             input,
+            attachments,
             length,
             streams: vec![StreamInfo {
                 index: 0,
@@ -277,7 +281,7 @@ impl Demuxer for ApeDemuxer {
     }
 
     fn attachments(&self) -> &[Attachment] {
-        &[]
+        &self.attachments
     }
 
     fn duration(&self) -> Option<Duration> {
