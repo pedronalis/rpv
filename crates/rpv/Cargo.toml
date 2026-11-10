@@ -42,6 +42,7 @@ rpv-resample = { path = "../rpv-resample" }
 rpv-tta = { path = "../rpv-tta" }
 rpv-wavpack = { path = "../rpv-wavpack" }
 rpv-ape = { path = "../rpv-ape" }
+rpv-dsd = { path = "../rpv-dsd" }
 rpv-wma = { path = "../rpv-wma" }
 rpv-amr = { path = "../rpv-amr" }
 rpv-alac = { path = "../rpv-alac" }

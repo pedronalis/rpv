@@ -219,9 +219,13 @@ impl Decoder {
             Codec::Other(name) if name == "tta" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
             }
-            // Mono and stereo only, like TTA; DSD packets report Unsupported and fall back.
+            // Mono and stereo only, like TTA; PCM and DSD alike.
             Codec::Other(name) if name == "wavpack" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_wavpack::Decoder::new(info)?))
+            }
+            // DSF, DSDIFF and DSD in other containers; surround stays with the bridge.
+            Codec::Other(name) if name.starts_with("dsd_") && info.channels <= 2 => {
+                Inner::Native(Box::new(rpv_dsd::Decoder::new(info)?))
             }
             // Versions before 3.99 report Unsupported and fall back with the same coding.
             Codec::Other(name) if name == "ape" => Inner::Native(Box::new(rpv_ape::Decoder::new(
@@ -1359,6 +1363,16 @@ mod tests {
 
     /// The player's decode of `path`, whose decoder starts on `backend`, and the bridge's.
     fn player_and_bridge_pcm(path: &Path, codec: &str, backend: &str) -> (Vec<f32>, Vec<f32>) {
+        let (player, bridge, _) = player_bridge_and_final_backend(path, codec, backend);
+        (player, bridge)
+    }
+
+    /// As `player_and_bridge_pcm`, with the backend the player's decoder ended on.
+    fn player_bridge_and_final_backend(
+        path: &Path,
+        codec: &str,
+        backend: &str,
+    ) -> (Vec<f32>, Vec<f32>, &'static str) {
         let mut source = crate::playback_source::open(path).unwrap();
         let mut reference = rpv_bridge::BridgeDemuxer::open(path).unwrap();
         let audio = |streams: &[StreamInfo]| {
@@ -1405,7 +1419,7 @@ mod tests {
             outputs.push(pcm);
         }
         let reference = outputs.pop().unwrap();
-        (outputs.pop().unwrap(), reference)
+        (outputs.pop().unwrap(), reference, actual.backend())
     }
 
     #[test]
@@ -1492,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn wavpack_surround_and_dsd_play_through_the_bridge() {
+    fn wavpack_surround_plays_through_the_bridge() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
         // Surround is routed to the bridge up front; Matroska blocks are rebuilt for it.
         for name in ["wavpack-surround.wv", "wavpack-surround.mka"] {
@@ -1500,11 +1514,78 @@ mod tests {
             assert!(player.len() > 4000, "{name}");
             assert_eq!(player, bridge, "{name}");
         }
-        // DSD is only known per packet: the native decoder hands its first packet over.
-        let path = root.join("wavpack-dsd.wv");
-        let (player, bridge) = native_and_bridge_pcm(&path, "wavpack");
+    }
+
+    #[test]
+    fn wavpack_dsd_decodes_natively_to_the_end_and_equals_the_bridge() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/wavpack-dsd.wv");
+        let (player, bridge, backend) = player_bridge_and_final_backend(&path, "wavpack", "native");
+        assert_eq!(backend, "native");
         assert!(player.len() > 4000);
         assert_eq!(player, bridge);
+    }
+
+    fn dsd_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rpv-dsd/tests/data")
+            .join(name)
+    }
+
+    #[test]
+    fn dsf_and_dsdiff_decode_natively_and_equal_the_bridge() {
+        for (name, codec) in [
+            ("stereo-lsbf.dsf", "dsd_lsbf_planar"),
+            ("mono-msbf.dsf", "dsd_msbf_planar"),
+            ("dsd128-exact.dsf", "dsd_lsbf_planar"),
+            ("tagged.dsf", "dsd_lsbf_planar"),
+            ("stereo.dff", "dsd_msbf"),
+            ("mono.dff", "dsd_msbf"),
+        ] {
+            let path = dsd_fixture(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native",
+                "{name}"
+            );
+            let (native, bridge, backend) = player_bridge_and_final_backend(&path, codec, "native");
+            assert_eq!(backend, "native", "{name}");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_dsf_cover_picture_is_dropped_by_the_native_demuxer() {
+        // FFmpeg exposes it as a video stream; the player could not show it anyway (the
+        // bridge's JPEG is yuvj420p, which the video path refuses).
+        let path = dsd_fixture("cover.dsf");
+        let source = crate::playback_source::open(&path).unwrap();
+        assert_eq!(source.backend, "native");
+        assert_eq!(source.demux.streams().len(), 1);
+        let (native, bridge, backend) =
+            player_bridge_and_final_backend(&path, "dsd_lsbf_planar", "native");
+        assert_eq!(backend, "native");
+        assert!(native.len() > 4000);
+        assert_eq!(native, bridge);
+    }
+
+    #[test]
+    fn dst_and_surround_dsd_stay_with_the_bridge() {
+        let source = crate::playback_source::open(&dsd_fixture("dst.dff")).unwrap();
+        assert_eq!(source.backend, "ffmpeg");
+        let info = source.demux.streams()[0].clone();
+        assert_eq!(info.codec, Codec::Other("dst".into()));
+        let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+        for name in ["surround51.dsf", "surround51.dff"] {
+            let source = crate::playback_source::open(&dsd_fixture(name)).unwrap();
+            assert_eq!(source.backend, "native", "{name}");
+            let info = source.demux.streams()[0].clone();
+            assert_eq!(info.channels, 6, "{name}");
+            let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+            assert_eq!(decoder.backend(), "ffmpeg", "{name}");
+        }
     }
 
     #[test]

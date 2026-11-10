@@ -37,6 +37,47 @@ pub const FIXTURES: &[(&str, &str)] = &[
     ("ffenc-mono8", "s16le"),
 ];
 
+/// DSD fixtures (`tests/data/generate-dsd.sh`); FFmpeg's `f32le` digests are in
+/// `dsd-expected.sha256`.
+pub const DSD_FIXTURES: &[&str] = &[
+    "dsd-copy",
+    "dsd-fast",
+    "dsd-high",
+    "dsd-mono-fast",
+    "dsd-mono-high",
+    "dsd-surround",
+];
+
+/// Each DSD fixture, the SHA-256 of FFmpeg's `f32le` decode and its sample count.
+pub fn dsd_expected() -> Vec<(String, String, usize)> {
+    std::fs::read_to_string(data("dsd-expected.sha256"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(' ');
+            (
+                fields.next().unwrap().to_owned(),
+                fields.next().unwrap().to_owned(),
+                fields.next().unwrap().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()[..64].to_owned()
+}
+
 pub struct Wv {
     pub info: StreamInfo,
     pub packets: Vec<Vec<u8>>,
@@ -59,6 +100,7 @@ pub fn bytes(samples: &Samples) -> Vec<u8> {
         Samples::S16(v) => v.iter().flat_map(|s| s.to_le_bytes()).collect(),
         Samples::S32(v) => v.iter().flat_map(|s| s.to_le_bytes()).collect(),
         Samples::F32(v) => v.iter().flat_map(|s| s.to_bits().to_le_bytes()).collect(),
+        Samples::Dsd(v) => v.clone(),
     }
 }
 

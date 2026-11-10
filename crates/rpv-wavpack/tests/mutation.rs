@@ -73,7 +73,9 @@ fn mutate(state: &mut u64, data: &mut Vec<u8>) -> u64 {
 fn campaign(duration: Duration) {
     let corpus: Vec<(Wv, Vec<u8>)> = FIXTURES
         .iter()
-        .map(|(name, _)| {
+        .map(|(name, _)| *name)
+        .chain(DSD_FIXTURES.iter().copied())
+        .map(|name| {
             (
                 load(name),
                 std::fs::read(data(&format!("{name}.wv"))).unwrap(),

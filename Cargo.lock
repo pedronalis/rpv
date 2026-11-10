@@ -1520,6 +1520,7 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-dnxhd",
+ "rpv-dsd",
  "rpv-dts",
  "rpv-dvbsub",
  "rpv-flac",
@@ -1686,6 +1687,13 @@ version = "0.1.0"
 dependencies = [
  "rpv-core",
  "rpv-mp4",
+]
+
+[[package]]
+name = "rpv-dsd"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]
@@ -2010,6 +2018,7 @@ name = "rpv-wavpack"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsd",
 ]
 
 [[package]]
