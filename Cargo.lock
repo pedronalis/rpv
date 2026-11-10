@@ -1680,6 +1680,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-dsd"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-dsp"
 version = "0.1.0"
 dependencies = [
