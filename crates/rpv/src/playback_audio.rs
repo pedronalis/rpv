@@ -15,6 +15,7 @@ enum Inner {
     Vorbis(Box<rpv_vorbis::Decoder>),
     Wma(Box<rpv_wma::Decoder>),
     WmaPro(Box<rpv_wma::pro::Decoder>),
+    WmaLossless(Box<rpv_wma::lossless::Decoder>),
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
 }
@@ -29,6 +30,7 @@ impl Inner {
             Self::Vorbis(d) => d.as_mut(),
             Self::Wma(d) => d.as_mut(),
             Self::WmaPro(d) => d.as_mut(),
+            Self::WmaLossless(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
         }
@@ -221,6 +223,9 @@ impl Decoder {
             Codec::Other(name) if name == "wmapro" => {
                 Inner::WmaPro(Box::new(rpv_wma::pro::Decoder::new(info, coding)?))
             }
+            Codec::Other(name) if name == "wmalossless" => {
+                Inner::WmaLossless(Box::new(rpv_wma::lossless::Decoder::new(info, coding)?))
+            }
             // The native path maps mono and stereo only; surround stays with the bridge.
             Codec::Other(name) if name == "tta" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
@@ -318,10 +323,12 @@ impl Decoder {
         // FFmpeg does; a fresh one would lose that overlap and skip more frames of start
         // delay. AMR and Speex keep their predictors across a bad frame, as FFmpeg does, and
         // still hold the frames decoded before it.
-        let keeps_state = matches!(self.inner, Inner::Wma(_) | Inner::WmaPro(_))
-            || matches!(self.inner, Inner::Native(_))
-                && (rpv_amr::Band::of(&self.info.codec).is_some()
-                    || rpv_speex::is_speex(&self.info.codec));
+        let keeps_state = matches!(
+            self.inner,
+            Inner::Wma(_) | Inner::WmaPro(_) | Inner::WmaLossless(_)
+        ) || matches!(self.inner, Inner::Native(_))
+            && (rpv_amr::Band::of(&self.info.codec).is_some()
+                || rpv_speex::is_speex(&self.info.codec));
         if !keeps_state {
             if self.backend() == "native"
                 && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
@@ -359,6 +366,10 @@ impl Decoder {
             Inner::Wma(_) => common(),
             // The extradata's speaker mask; streams without one use the common layouts.
             Inner::WmaPro(decoder) => match decoder.channel_mask() {
+                0 => common(),
+                mask => Some(u64::from(mask)),
+            },
+            Inner::WmaLossless(decoder) => match decoder.channel_mask() {
                 0 => common(),
                 mask => Some(u64::from(mask)),
             },
@@ -459,6 +470,11 @@ impl Decoder {
             Inner::Bridge(decoder) => decoder.finish(),
             // The overlap tail of the last frame, as FFmpeg's drain.
             Inner::Wma(decoder) => {
+                decoder.finish();
+                Ok(())
+            }
+            // The frames still in the bit reservoir, as FFmpeg's drain.
+            Inner::WmaLossless(decoder) => {
                 decoder.finish();
                 Ok(())
             }
@@ -1682,6 +1698,26 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(peak <= 2e-6, "{name}: peak {peak}");
+        }
+    }
+
+    #[test]
+    fn wma_lossless_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-wma/tests/data");
+        for name in [
+            "lossless-44k-16bit.wma",
+            "lossless-48k-24bit-mega-weird.wma",
+        ] {
+            let path = root.join(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native"
+            );
+            let (native, bridge) = native_and_bridge_pcm(&path, "wmalossless");
+            assert!(native.len() > 30_000, "{name}");
+            assert!(native.iter().any(|sample| sample.abs() > 0.01), "{name}");
+            // Bit exact, including the frames drained from the reservoir at the end.
+            assert!(native == bridge, "{name}");
         }
     }
 

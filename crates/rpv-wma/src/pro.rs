@@ -345,6 +345,9 @@ impl Reservoir {
         for at in from..from + count {
             let bit = (source[at >> 3] >> (7 - (at & 7))) & 1;
             let to = self.put_bits;
+            if to >> 3 >= self.data.len() {
+                return;
+            }
             if to & 7 == 0 {
                 self.data[to >> 3] = 0;
             }

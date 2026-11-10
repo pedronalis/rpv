@@ -30,6 +30,7 @@
 // The band loops mirror the reference indexing across several parallel arrays.
 #![allow(clippy::needless_range_loop)]
 
+pub mod lossless;
 pub mod pro;
 mod pro_tables;
 #[doc(hidden)]
@@ -76,6 +77,8 @@ pub(crate) struct Bits<'a> {
     pub(crate) data: &'a [u8],
     pub(crate) pos: usize,
     pub(crate) end: usize,
+    /// Bits a lenient reader may run past `end`; zero for a strict reader.
+    slack: usize,
 }
 
 impl<'a> Bits<'a> {
@@ -84,7 +87,31 @@ impl<'a> Bits<'a> {
             data,
             pos: 0,
             end: end.min(data.len() * 8),
+            slack: 0,
         }
+    }
+
+    /// A reader that, like FFmpeg's checked reader, never fails: past `end` it returns the
+    /// bytes that follow in `data` (zero beyond it) and stops advancing 8 bits past `end`.
+    /// Decoders whose reference reads a truncated frame this way use it to match the output.
+    pub(crate) fn lenient(data: &'a [u8], end: usize) -> Self {
+        Self {
+            slack: 8,
+            ..Self::new(data, end)
+        }
+    }
+
+    fn lenient_read(&mut self, count: u32) -> u32 {
+        let mut value = 0u64;
+        for at in self.pos..self.pos + count as usize {
+            let bit = self
+                .data
+                .get(at >> 3)
+                .map_or(0, |byte| (byte >> (7 - (at & 7))) & 1);
+            value = (value << 1) | u64::from(bit);
+        }
+        self.pos = (self.pos + count as usize).min(self.end + self.slack);
+        value as u32
     }
 
     pub(crate) fn left(&self) -> usize {
@@ -92,6 +119,9 @@ impl<'a> Bits<'a> {
     }
 
     pub(crate) fn bit(&mut self) -> Result<u32> {
+        if self.slack > 0 && self.pos >= self.end {
+            return Ok(self.lenient_read(1));
+        }
         if self.pos >= self.end {
             return Err(invalid("frame ends inside a field"));
         }
@@ -101,6 +131,9 @@ impl<'a> Bits<'a> {
     }
 
     pub(crate) fn read(&mut self, count: u32) -> Result<u32> {
+        if self.slack > 0 && count as usize > self.left() {
+            return Ok(self.lenient_read(count));
+        }
         if count as usize > self.left() {
             return Err(invalid("frame ends inside a field"));
         }
@@ -119,6 +152,10 @@ impl<'a> Bits<'a> {
     }
 
     pub(crate) fn skip(&mut self, count: usize) -> Result<()> {
+        if self.slack > 0 && count > self.left() {
+            self.pos = (self.pos + count).min(self.end + self.slack);
+            return Ok(());
+        }
         if count > self.left() {
             return Err(invalid("frame ends inside a field"));
         }

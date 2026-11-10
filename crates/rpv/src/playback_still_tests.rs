@@ -490,8 +490,9 @@ impl Demuxer for Undated {
     }
 }
 
-/// FFmpeg's decode of the first audio stream of `file`: its first packet timestamp in
-/// seconds, the samples per channel it produced, the sample rate and the time base tick.
+/// FFmpeg's decode of the first audio stream of `file`: its first frame's timestamp in
+/// seconds (a decoder with a packet of delay starts at the second packet), the samples per
+/// channel it produced, the sample rate and the time base tick.
 fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     let mut demux = rpv_bridge::BridgeDemuxer::open(file).unwrap();
     let info = demux
@@ -505,12 +506,12 @@ fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     let (mut first, mut samples) = (None, 0usize);
     let mut count = |decoder: &mut rpv_bridge::BridgeAudioDecoder| {
         while let Some(frame) = rpv_core::AudioDecoder::receive(decoder).unwrap() {
+            first.get_or_insert(seconds(frame.pts, info.time_base));
             samples += frame.samples.len() / usize::from(frame.channels);
         }
     };
     while let Some(packet) = demux.read_packet().unwrap() {
         if packet.stream == info.index {
-            first.get_or_insert(seconds(packet.pts.unwrap(), info.time_base));
             // A truncated last packet is an error for FFmpeg as well.
             let _ = rpv_core::AudioDecoder::send(&mut decoder, &packet);
             count(&mut decoder);
@@ -566,4 +567,14 @@ fn wma_pro_plays_to_its_end_natively_in_the_media_worker() {
     let placeholder = Box::new(rpv_asf::AsfDemuxer::open(&file).unwrap());
     let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
     assert!(samples > 30_000, "FFmpeg decodes {samples} samples");
+}
+
+/// WMA Lossless in ASF plays to its end through the media worker on the native decoder;
+/// the last frames come out of the bit reservoir when the stream ends.
+#[test]
+fn wma_lossless_plays_to_its_end_natively_in_the_media_worker() {
+    let file = path("../rpv-wma/tests/data/lossless-44k-16bit.wma");
+    let placeholder = Box::new(rpv_asf::AsfDemuxer::open(&file).unwrap());
+    let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+    assert!(samples > 20_000, "FFmpeg decodes {samples} samples");
 }

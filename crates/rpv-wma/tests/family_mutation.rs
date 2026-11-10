@@ -25,6 +25,7 @@ const SEED: u64 = 0x5250_5657_4d41_4631;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Pro,
+    Lossless,
 }
 
 const CORPUS: &[(Kind, &str)] = &[
@@ -33,6 +34,8 @@ const CORPUS: &[(Kind, &str)] = &[
     (Kind::Pro, "pro-48k-5.1-24bit.wma"),
     (Kind::Pro, "pro-96k-24bit-stereo.wma"),
     (Kind::Pro, "pro-16k-mono.wma"),
+    (Kind::Lossless, "lossless-44k-16bit.wma"),
+    (Kind::Lossless, "lossless-48k-24bit-mega-weird.wma"),
 ];
 
 fn next(state: &mut u64) -> u64 {
@@ -42,12 +45,41 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-fn decoder(kind: Kind, info: &StreamInfo, coding: AudioCoding) -> Option<Box<dyn AudioDecoder>> {
+enum Under {
+    Pro(Box<rpv_wma::pro::Decoder>),
+    Lossless(Box<rpv_wma::lossless::Decoder>),
+}
+
+impl Under {
+    fn audio(&mut self) -> &mut dyn AudioDecoder {
+        match self {
+            Self::Pro(d) => d.as_mut(),
+            Self::Lossless(d) => d.as_mut(),
+        }
+    }
+
+    /// The end-of-stream drain, for the decoders that have one.
+    fn finish(&mut self) {
+        if let Self::Lossless(d) = self {
+            d.finish();
+        }
+    }
+}
+
+fn decoder(kind: Kind, info: &StreamInfo, coding: AudioCoding) -> Option<Under> {
     match kind {
         Kind::Pro => rpv_wma::pro::Decoder::new(info, coding)
             .ok()
-            .map(|d| Box::new(d) as Box<dyn AudioDecoder>),
+            .map(|d| Under::Pro(Box::new(d))),
+        Kind::Lossless => rpv_wma::lossless::Decoder::new(info, coding)
+            .ok()
+            .map(|d| Under::Lossless(Box::new(d))),
     }
+}
+
+fn check(out: &rpv_core::AudioFrame) {
+    assert!(out.samples.iter().all(|s| s.is_finite()));
+    assert_eq!(out.samples.len() % usize::from(out.channels), 0);
 }
 
 /// Decodes `inputs` with a fresh decoder; returns the accepted and rejected packet counts.
@@ -65,17 +97,20 @@ fn run(kind: Kind, info: &StreamInfo, coding: AudioCoding, inputs: &[Vec<u8>]) -
             keyframe: true,
             data: data.clone(),
         };
-        match decoder.send(&packet) {
+        match decoder.audio().send(&packet) {
             Ok(()) => ok += 1,
             Err(_) => bad += 1,
         }
-        while let Some(out) = decoder.receive().unwrap() {
-            assert!(out.samples.iter().all(|s| s.is_finite()));
-            assert_eq!(out.samples.len() % usize::from(out.channels), 0);
+        while let Some(out) = decoder.audio().receive().unwrap() {
+            check(&out);
         }
         if index == 3 {
-            decoder.flush();
+            decoder.audio().flush();
         }
+    }
+    decoder.finish();
+    while let Some(out) = decoder.audio().receive().unwrap() {
+        check(&out);
     }
     (ok, bad)
 }
@@ -174,6 +209,11 @@ fn pro_mutation_smoke_never_panics() {
 }
 
 #[test]
+fn lossless_mutation_smoke_never_panics() {
+    campaign(Some(Kind::Lossless), Duration::from_secs(2));
+}
+
+#[test]
 #[ignore = "long mutation campaign; set RPV_FUZZ_SECS and optionally RPV_FUZZ_CODEC"]
 fn mutation_campaign() {
     let seconds = std::env::var("RPV_FUZZ_SECS")
@@ -182,6 +222,7 @@ fn mutation_campaign() {
         .unwrap_or(600);
     let only = match std::env::var("RPV_FUZZ_CODEC").as_deref() {
         Ok("pro") => Some(Kind::Pro),
+        Ok("lossless") => Some(Kind::Lossless),
         Ok(other) => panic!("unknown codec {other}"),
         Err(_) => None,
     };

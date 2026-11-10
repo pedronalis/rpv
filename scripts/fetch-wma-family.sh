@@ -43,4 +43,6 @@ if [[ ${1:-} == --fixtures ]]; then
     cut 8_Channel_ID.wma 1 pro-48k-7.1.wma
     cut Classical_48_24_6_Q25_2_3.wma 1 pro-48k-5.1-24bit.wma
     cp fate-latin_192_mulitchannel_cut.wma "$data/pro-48k-5.1-latin.wma"
+    cut fate-luckynight-partial.wma 0.4 lossless-44k-16bit.wma
+    cp fate-Mega_Weird_Audio_Test_24bit.wma "$data/lossless-48k-24bit-mega-weird.wma"
 fi
