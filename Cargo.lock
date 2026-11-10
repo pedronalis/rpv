@@ -1510,6 +1510,7 @@ dependencies = [
  "rpv-ac3",
  "rpv-adpcm",
  "rpv-alac",
+ "rpv-amr",
  "rpv-ape",
  "rpv-asf",
  "rpv-ass",
@@ -1592,6 +1593,14 @@ version = "0.1.0"
 dependencies = [
  "rpv-core",
  "rpv-mkv",
+ "rpv-mp4",
+]
+
+[[package]]
+name = "rpv-amr"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
  "rpv-mp4",
 ]
 

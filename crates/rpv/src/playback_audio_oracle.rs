@@ -129,6 +129,9 @@ fn whole_file_pcm_matches_ffmpeg() {
         Codec::Opus => 0.02,
         // WMA v1/v2 measured at most 3.6e-7 against FFmpeg (rpv-wma oracle).
         Codec::Other(ref name) if name == "wmav1" || name == "wmav2" => 2e-6,
+        // AMR speech is bit exact with FFmpeg (rpv-amr oracle); SID comfort noise has no
+        // FFmpeg counterpart.
+        Codec::Other(ref name) if name == "amr_nb" || name == "amr_wb" => 1e-6,
         _ => 2e-6,
     };
     assert!(peak <= limit, "PCM peak {peak} exceeds {limit}");

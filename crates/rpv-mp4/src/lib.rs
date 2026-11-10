@@ -720,6 +720,8 @@ fn parse_description(
         b"Opus" => Codec::Opus,
         b"fLaC" => Codec::Flac,
         b"alac" => Codec::Alac,
+        b"samr" => Codec::Other("amr_nb".into()),
+        b"sawb" => Codec::Other("amr_wb".into()),
         b"twos" => pcm_by_depth(audio_depth, true)?,
         b"sowt" => pcm_by_depth(audio_depth, false)?,
         b"in24" => Codec::Other("pcm_s24be".into()),
@@ -761,6 +763,13 @@ fn parse_description(
         }
         StreamKind::Subtitle => return Ok(()),
     };
+    // 3GPP TS 26.244 fixes the AMR sample entry's channel count at 2 and its rate field is
+    // not authoritative; FFmpeg's reader forces mono at the codec's rate.
+    match &a.kind {
+        b"samr" => (info.channels, info.sample_rate) = (1, 8000),
+        b"sawb" => (info.channels, info.sample_rate) = (1, 16000),
+        _ => {}
+    }
     let children = a
         .data
         .get(start..)
