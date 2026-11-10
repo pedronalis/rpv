@@ -24,3 +24,14 @@ decoded samples, the duration `ffprobe` states, seeks and the cover bytes.
 | mp3-lsf-vbr.mp3 | 1.5 s, 22.05 kHz mono (MPEG-2 LSF), LAME `-V 6` |
 | mp3-vbri.mp3 | LAME `-V 5` whose Xing frame was replaced by a Fraunhofer `VBRI` frame: no trimming |
 | mp2-stereo.mp2 | 1 s, 48 kHz stereo, MPEG-1 Layer II 192 kbit/s, FFmpeg's encoder |
+| wav-s16-list.wav | 0.15 s, 44.1 kHz stereo 16 bit, `LIST INFO` chunk with an odd-length title |
+| wav-s24-51-extensible.wav | 0.05 s, 48 kHz 5.1, 24 bit WAVE_FORMAT_EXTENSIBLE |
+| wav-f32-3ch-extensible.wav | 0.05 s, 44.1 kHz 3.0, 32 bit float WAVE_FORMAT_EXTENSIBLE |
+| wav-f64-mono.wav | 0.2 s, 16 kHz mono, 64 bit float |
+| wav-u8-mono.wav | 0.3 s, 11.025 kHz mono, 8 bit unsigned |
+| wav-s32-stereo.wav | 0.2 s, 22.05 kHz stereo, 32 bit extensible |
+| wav-rf64.wav | 0.2 s, 22.05 kHz stereo 16 bit, RF64 with `ds64` |
+| wav-mp3.wav | 1 s, 44.1 kHz stereo, MP3 (format tag 0x55) with a `fact` sample count |
+| wav-id3-cover.wav | 0.3 s, 22.05 kHz mono, an `id3 ` chunk with an `APIC` front cover |
+| wav-truncated.wav | 0.3 s stereo with the last 1001 bytes cut: the data chunk claims more than the file holds |
+| wav-unsized-data.wav | 0.2 s mono whose data chunk size is 0xFFFFFFFF (streamed) |

@@ -20,6 +20,9 @@ use rpv_core::StreamInfo as CoreStreamInfo;
 use rpv_core::{AudioDecoder, AudioFrame, Codec, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
+mod wav;
+pub use wav::{WavDemuxer, is_wav};
+
 /// One of the PCM sample layouts understood by the containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {

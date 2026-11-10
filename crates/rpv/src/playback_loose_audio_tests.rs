@@ -266,6 +266,20 @@ const FIXTURES: &[&str] = &[
     "../audio/mp1.mp1",
     "../audio-only/cover.mp3",
     "../../../../rpv-mp3/tests/data/sine.mp3",
+    "wav-s16-list.wav",
+    "wav-s24-51-extensible.wav",
+    "wav-f32-3ch-extensible.wav",
+    "wav-f64-mono.wav",
+    "wav-u8-mono.wav",
+    "wav-s32-stereo.wav",
+    "wav-rf64.wav",
+    "wav-mp3.wav",
+    "wav-id3-cover.wav",
+    "wav-truncated.wav",
+    "wav-unsized-data.wav",
+    "../audio/fallback.wav",
+    "../audio/adpcm-ima.wav",
+    "../audio/adpcm-ms.wav",
 ];
 
 #[test]

@@ -24,6 +24,7 @@ enum Kind {
     Dff,
     Flac,
     Mpa,
+    Wav,
 }
 
 /// The first 4 KiB after any ID3v2 tags at the start of the file.
@@ -71,6 +72,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c,
     ]) {
         Some(Kind::Asf)
+    } else if rpv_pcm::is_wav(header) {
+        Some(Kind::Wav)
     } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"AVI ") {
         Some(Kind::Avi)
     } else if header.starts_with(&[0, 0, 1, 0xba]) {
@@ -111,6 +114,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Dff => Box::new(rpv_dsd::DffDemuxer::open(path)?),
         Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
         Kind::Mpa => Box::new(rpv_mp3::Mp3Demuxer::open(path)?),
+        Kind::Wav => Box::new(rpv_pcm::WavDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {
