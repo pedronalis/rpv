@@ -192,7 +192,7 @@ impl Decoder {
     pub(super) fn from_source(path: &Path, source: crate::playback_source::Source) -> Result<Self> {
         eprintln!("rpv: demux={}", source.backend);
         let subtitle_source = source.matroska.then(|| path.to_owned());
-        let demux = source.demux;
+        let demux = crate::playback_source::rebase(source.demux);
         // Cover art travels as an attached-picture video stream; it is never the main video.
         let info = demux
             .streams()
@@ -749,6 +749,9 @@ mod mp4_corruption_tests {
 #[cfg(test)]
 #[path = "playback_sample_tests.rs"]
 mod sample_tests;
+#[cfg(test)]
+#[path = "playback_start_tests.rs"]
+mod start_tests;
 
 // A damaged compressed packet must not terminate subsequent audio/video playback.
 fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {

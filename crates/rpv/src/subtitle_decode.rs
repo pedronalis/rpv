@@ -210,6 +210,8 @@ pub struct SubtitleReader {
     pending: Option<(Packet, Option<Vec<u8>>)>,
     webm: bool,
     failed: bool,
+    /// The file's start time, as the player's main demuxer subtracts it.
+    start: std::time::Duration,
 }
 impl SubtitleReader {
     pub fn open(path: &std::path::Path, index: u32) -> Result<Self> {
@@ -223,8 +225,10 @@ impl SubtitleReader {
         let webm = source
             .codec_id(index)
             .is_some_and(|id| id.starts_with("D_WEBVTT"));
-        source.subtitle_only(index, std::time::Duration::ZERO)?;
+        let start = source.start_time().unwrap_or_default();
+        source.subtitle_only(index, start)?;
         Ok(Self {
+            start,
             source,
             decoder: SubtitleDecoder::new(&info),
             info,
@@ -249,15 +253,19 @@ impl SubtitleReader {
     }
     fn read(&mut self, time: f64, cues: &mut Vec<Cue>) -> Result<bool> {
         let ahead = time + 0.2;
-        self.source.subtitle_until(std::time::Duration::from_millis(
-            (ahead * 1000.0).ceil().max(0.0) as u64,
-        ));
+        self.source.subtitle_until(
+            std::time::Duration::from_millis((ahead * 1000.0).ceil().max(0.0) as u64)
+                .saturating_add(self.start),
+        );
+        let offset = crate::playback_source::start_ticks(self.start, self.info.time_base);
         let mut changed = false;
         loop {
             if self.pending.is_none() {
-                let Some(packet) = self.source.read_packet()? else {
+                let Some(mut packet) = self.source.read_packet()? else {
                     break;
                 };
+                packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
+                packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
                 let addition = self
                     .source
                     .block_additions()

@@ -1,6 +1,6 @@
 //! Container selection shared by the player's opening path.
 use rpv_core::*;
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 pub(super) struct Source {
     pub demux: Box<dyn Demuxer>,
@@ -132,6 +132,104 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         }
     })
 }
+/// `start` in ticks of `time_base`, rounded to the nearest tick.
+pub(crate) fn start_ticks(start: Duration, time_base: Rational) -> i64 {
+    let scale = time_base.num as i128 * 1_000_000_000;
+    if scale <= 0 {
+        return 0;
+    }
+    let ticks = (start.as_nanos() as i128 * time_base.den as i128 + scale / 2) / scale;
+    ticks.clamp(0, i64::MAX as i128) as i64
+}
+
+/// Puts the player's clock at zero where the container's begins (FFmpeg's `start_time`, mpv's
+/// `--rebase-start-time`). Every timestamp the player reads from the file comes through here,
+/// so video, audio, embedded subtitles, seeking, the resume position, the end of the file and
+/// the time bar all count from the first sample. A file that starts at zero is returned as is.
+pub(crate) fn rebase(demux: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+    match demux.start_time().filter(|start| !start.is_zero()) {
+        Some(start) => {
+            eprintln!("rpv: start={:.6}", start.as_secs_f64());
+            Box::new(Rebased {
+                inner: demux,
+                start,
+            })
+        }
+        None => demux,
+    }
+}
+
+struct Rebased {
+    inner: Box<dyn Demuxer>,
+    start: Duration,
+}
+impl Rebased {
+    fn offset(&self, stream: u32) -> Option<i64> {
+        self.inner
+            .streams()
+            .iter()
+            .find(|s| s.index == stream)
+            .map(|s| start_ticks(self.start, s.time_base))
+    }
+}
+// Every method is forwarded: a default left in place would silently drop the container's answer.
+impl Demuxer for Rebased {
+    fn streams(&self) -> &[StreamInfo] {
+        self.inner.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.inner.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        self.inner.duration()
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        let Some(mut packet) = self.inner.read_packet()? else {
+            return Ok(None);
+        };
+        if let Some(offset) = self.offset(packet.stream) {
+            packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
+            packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
+        }
+        Ok(Some(packet))
+    }
+    fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
+        self.inner.seek(to.saturating_add(self.start), mode)
+    }
+    /// Already applied: the rebased clock starts at zero.
+    fn start_time(&self) -> Option<Duration> {
+        None
+    }
+    fn has_stream_segments(&self) -> bool {
+        self.inner.has_stream_segments()
+    }
+    fn packet_stream_info(&self, selected: u32) -> Option<PacketStreamInfo<'_>> {
+        self.inner.packet_stream_info(selected)
+    }
+    fn video_metadata(&self, stream: u32) -> Option<video_metadata::FrameMetadata> {
+        self.inner.video_metadata(stream)
+    }
+    fn audio_coding(&self, stream: u32) -> AudioCoding {
+        self.inner.audio_coding(stream)
+    }
+    fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
+        self.inner.audio_trim(stream)
+    }
+    fn audio_presentation_end(&self, stream: u32) -> Option<i64> {
+        let end = self.inner.audio_presentation_end(stream)?;
+        Some(end.saturating_sub(self.offset(stream).unwrap_or(0)))
+    }
+    fn packet_discard_padding(&self) -> Option<u64> {
+        self.inner.packet_discard_padding()
+    }
+    fn attached_picture(&self, stream: u32) -> Option<&[u8]> {
+        self.inner.attached_picture(stream)
+    }
+    fn audio_channel_mask(&self, stream: u32) -> Option<u64> {
+        self.inner.audio_channel_mask(stream)
+    }
+}
+
 pub(super) fn open(path: &Path) -> Result<Source> {
     let mut refused = None;
     if let Some(kind) = detect(path)? {
