@@ -1915,6 +1915,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-still"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "rpv-core",
+]
+
+[[package]]
 name = "rpv-text"
 version = "0.1.0"
 dependencies = [
