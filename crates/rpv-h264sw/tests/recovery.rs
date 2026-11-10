@@ -326,3 +326,50 @@ fn thread_count_is_bounded() {
     }
     assert!(matches!(dec.set_threads(5), Err(Error::Unsupported(_))));
 }
+
+/// BA1_Sony_D: one IDR, then only I pictures that the demuxer flags as
+/// keyframes. A flush (a seek) resumes at such a picture, like FFmpeg;
+/// damage after decoding resumed still waits for an IDR or a recovery
+/// point.
+#[test]
+fn flush_resumes_at_a_keyframe_i_picture_but_damage_still_waits_for_an_idr() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/conformance/h264/fate/BA1_Sony_D.jsv");
+    let mut demux = BridgeDemuxer::open(&path).unwrap();
+    let info = demux.streams()[0].clone();
+    let mut packets = Vec::new();
+    while let Some(mut packet) = demux.read_packet().unwrap() {
+        packet.pts = Some(packets.len() as i64);
+        packets.push(packet);
+    }
+    let mut dec = Decoder::new(&info).unwrap();
+    for packet in &packets {
+        dec.send(packet).unwrap();
+    }
+    dec.finish().unwrap();
+    let all = drain(&mut dec);
+    assert_eq!(all.len(), packets.len());
+    let key = 9;
+    assert!(packets[key].keyframe);
+
+    dec.flush();
+    for packet in &packets[key..] {
+        dec.send(packet).unwrap();
+    }
+    dec.finish().unwrap();
+    assert_eq!(drain(&mut dec), all[key..]);
+
+    dec.flush();
+    for packet in &packets[key..key + 2] {
+        dec.send(packet).unwrap();
+    }
+    let mut bad = packets[key + 2].clone();
+    bad.data = vec![0, 0, 1, 1];
+    assert!(matches!(dec.send(&bad), Err(Error::Invalid(_))));
+    for packet in &packets[key + 3..] {
+        dec.send(packet).unwrap();
+    }
+    dec.finish().unwrap();
+    // The parse error also drops the picture still pending at it.
+    assert_eq!(drain(&mut dec), all[key..key + 1]);
+}

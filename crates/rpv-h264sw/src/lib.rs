@@ -845,6 +845,45 @@ enum Input {
     Finish,
 }
 
+/// A seek resumed at an I picture that is neither an IDR nor a recovery
+/// point. FFmpeg resumes there too (an unmarked random access point) but
+/// shows only that picture and the ones decoded after it left FFmpeg's
+/// reorder buffer: the pictures decoded in between, among them the
+/// leading pictures that may reference pictures before the seek point,
+/// are dropped. Ends at the next IDR or memory reset.
+#[derive(Clone, Debug, Default)]
+struct SeekResume {
+    /// Order (POC) of the resume picture, once decoded.
+    order: Option<i32>,
+    /// Orders of the pictures in FFmpeg's reorder buffer while the resume
+    /// picture is still in it.
+    held: Vec<i32>,
+    /// The resume picture left the reorder buffer.
+    out: bool,
+}
+
+impl SeekResume {
+    /// FFmpeg's output step for a picture of order `order`: it joins the
+    /// buffer, and the lowest order leaves once more than `depth` wait.
+    fn step(&mut self, order: i32, depth: usize) {
+        if self.out {
+            return;
+        }
+        self.held.push(order);
+        if self.held.len() > depth
+            && let Some(i) = (0..self.held.len()).min_by_key(|&i| self.held[i])
+        {
+            let first = self.held.remove(i);
+            self.out = Some(first) == self.order;
+        }
+    }
+}
+
+/// Display order of a frame picture, as FFmpeg orders it.
+fn picture_order(pic: &ParserPicture) -> i32 {
+    pic.header.PicOrderCnt[0].min(pic.header.PicOrderCnt[1])
+}
+
 /// The decoder state before a batch, restored when one of the batch's
 /// pictures fails on a worker thread.
 struct Snapshot {
@@ -855,6 +894,9 @@ struct Snapshot {
     checkpoint: Vec<HeldPicture>,
     unoutput: HashSet<u8>,
     recovering: bool,
+    after_seek: bool,
+    seek_resume: Option<SeekResume>,
+    suppressed: HashSet<u8>,
 }
 
 /// One `send`/`finish` call of the threaded mode whose pictures are not
@@ -900,7 +942,15 @@ pub struct Decoder {
     /// back from a `receive` that one thread would have answered with them.
     offered: usize,
     offered_bytes: usize,
+    /// Pictures are dropped until one that needs no earlier picture.
     recovering: bool,
+    /// The recovery follows a flush (a seek), not damage: an all-intra
+    /// picture of a packet flagged as a keyframe resumes it as well, as
+    /// FFmpeg resumes at an I picture (its unmarked random access point).
+    after_seek: bool,
+    seek_resume: Option<SeekResume>,
+    /// Slots of pictures decoded but never output (see `SeekResume`).
+    suppressed: HashSet<u8>,
     threads: usize,
     /// Batch sequence number of the current call.
     seq: u64,
@@ -936,6 +986,9 @@ impl Decoder {
             offered: 0,
             offered_bytes: 0,
             recovering: false,
+            after_seek: false,
+            seek_resume: None,
+            suppressed: HashSet::new(),
             threads: 1,
             seq: 0,
             batches: VecDeque::new(),
@@ -1071,6 +1124,7 @@ impl Decoder {
         self.parser
             .pending_outputs()
             .into_iter()
+            .filter(|(slot, _)| !self.suppressed.contains(slot))
             .filter_map(|(slot, pts)| {
                 self.slots
                     .get(&slot)
@@ -1174,10 +1228,50 @@ impl Decoder {
         }
     }
 
+    /// Applies `SeekResume` to a picture about to be decoded. Returns
+    /// whether it is dropped from the output; a leading picture is not
+    /// decoded either (it becomes a gray gap filler), as it may reference
+    /// pictures from before the seek point.
+    fn seek_filter(&mut self, pic: &mut ParserPicture) -> bool {
+        let Some(resume) = &mut self.seek_resume else {
+            return false;
+        };
+        if pic.missing {
+            return false;
+        }
+        if pic
+            .slices
+            .iter()
+            .any(|s| s.idr || s.mmco.iter().any(|m| m.0 == 5))
+        {
+            self.seek_resume = None;
+            return false;
+        }
+        let order = picture_order(pic);
+        let depth = self.parser.reorder_depth();
+        let Some(start) = resume.order else {
+            resume.order = Some(order);
+            resume.step(order, depth);
+            return false;
+        };
+        let shown = resume.out;
+        resume.step(order, depth);
+        if order < start {
+            pic.missing = true;
+            return true;
+        }
+        !shown
+    }
+
     fn reset_references(&mut self, keep_random_access: bool) {
         self.recovering = !self.parser.recover_after_error(keep_random_access);
+        // Damage after decoding resumed waits for an IDR or a recovery
+        // point again; before, the seek still resumes at a keyframe.
+        self.after_seek &= self.recovering;
+        self.seek_resume = None;
         self.slots.clear();
         self.unoutput.clear();
+        self.suppressed.clear();
     }
 
     /// Output queue entries and bytes that count against the budgets: the
@@ -1231,11 +1325,12 @@ impl Decoder {
                     self.sps.insert(sps.id, sps);
                     self.pps.insert(pps.id, pps);
                 }
-                Event::Decode(pic) => {
+                Event::Decode(mut pic) => {
                     #[cfg(test)]
                     {
                         self.decoded_attempts += 1;
                     }
+                    let suppress = self.seek_filter(&mut pic);
                     let sps = self
                         .sps
                         .get(&pic.header.seq_parameter_set_id)
@@ -1296,13 +1391,19 @@ impl Decoder {
                             job.run()?;
                         }
                     }
-                    if !missing {
-                        self.unoutput.insert(slot);
+                    if suppress {
+                        self.suppressed.insert(slot);
+                    } else {
+                        self.suppressed.remove(&slot);
+                        if !missing {
+                            self.unoutput.insert(slot);
+                        }
                     }
                     if self.slots.insert(slot, (sps, decoded)).is_some() {
                         return Err(invalid("slot reused before it was freed"));
                     }
                 }
+                Event::Output { slot, .. } if self.suppressed.remove(&slot) => {}
                 Event::Output { slot, pts } => {
                     // The picture stays in the DPB: with output reordering
                     // it can be output while it is still a reference for
@@ -1333,6 +1434,7 @@ impl Decoder {
                 Event::Free { slot } => {
                     self.slots.remove(&slot);
                     self.unoutput.remove(&slot);
+                    self.suppressed.remove(&slot);
                 }
             }
         }
@@ -1384,6 +1486,9 @@ impl Decoder {
                 checkpoint: self.checkpoint.clone(),
                 unoutput: self.unoutput.clone(),
                 recovering: self.recovering,
+                after_seek: self.after_seek,
+                seek_resume: self.seek_resume.clone(),
+                suppressed: self.suppressed.clone(),
             },
             input,
             pictures: Vec::new(),
@@ -1455,6 +1560,9 @@ impl Decoder {
                 checkpoint,
                 unoutput,
                 recovering,
+                after_seek,
+                seek_resume,
+                suppressed,
             } = first.snapshot;
             self.parser = parser;
             self.sps = sps;
@@ -1463,6 +1571,9 @@ impl Decoder {
             self.checkpoint = checkpoint;
             self.unoutput = unoutput;
             self.recovering = recovering;
+            self.after_seek = after_seek;
+            self.seek_resume = seek_resume;
+            self.suppressed = suppressed;
             self.frames.retain(|f| f.batch < first_seq);
             self.queued_bytes = self.frames.iter().map(|f| f.frame.bytes()).sum();
             self.offered = self.offered.min(self.frames.len());
@@ -1533,25 +1644,53 @@ impl Decoder {
             }
         };
         if self.recovering {
-            let boundary = events.iter().position(|e| {
-                matches!(e, Event::Decode(p) if p.slices.iter().any(|s| s.idr)
-                    || p.recovery.is_some() && p.slices.iter().all(|s| s.kind % 5 == 2))
-            });
+            let after_seek = self.after_seek;
+            let random_access = |p: &ParserPicture| {
+                p.slices.iter().any(|s| s.idr)
+                    || p.recovery.is_some() && p.slices.iter().all(|s| s.kind % 5 == 2)
+            };
+            let boundary = events.iter().position(
+                |e| matches!(e, Event::Decode(p) if random_access(p) || after_seek && p.keyframe),
+            );
             if let Some(boundary) = boundary {
+                if let Event::Decode(p) = &events[boundary]
+                    && !random_access(p)
+                {
+                    self.seek_resume = Some(SeekResume::default());
+                    // Pictures dropped before it stay in the parser's DPB
+                    // (no IDR empties it): never output them.
+                    for event in &events[..boundary] {
+                        match event {
+                            Event::Decode(p) => {
+                                self.suppressed.insert(p.slot);
+                            }
+                            Event::Output { slot, .. } | Event::Free { slot } => {
+                                self.suppressed.remove(slot);
+                            }
+                            Event::Params(_) => {}
+                        }
+                    }
+                }
                 let mut index = 0;
                 events.retain(|event| {
                     let keep = index >= boundary || matches!(event, Event::Params(_));
                     index += 1;
                     keep
                 });
-            } else if self.parser.pending_random_access() {
-                self.parser.recover_after_error(true);
+            } else if self.parser.pending_random_access()
+                || after_seek && self.parser.pending_keyframe()
+            {
+                if !self.parser.pending_random_access() {
+                    self.seek_resume = Some(SeekResume::default());
+                }
+                self.parser.restart_at_pending();
                 events.retain(|event| matches!(event, Event::Params(_)));
             } else {
                 self.reset_references(false);
                 return Ok(());
             }
             self.recovering = false;
+            self.after_seek = false;
         }
         let result = self.handle(events);
         if self.rollback {
@@ -1645,6 +1784,9 @@ impl VideoDecoder for Decoder {
         self.offered = 0;
         self.offered_bytes = 0;
         self.recovering = true;
+        self.after_seek = true;
+        self.seek_resume = None;
+        self.suppressed.clear();
     }
 }
 
@@ -1762,6 +1904,7 @@ mod tests {
             references: Vec::new(),
             pts: 0,
             missing: false,
+            keyframe: false,
             recovery: None,
         }
     }

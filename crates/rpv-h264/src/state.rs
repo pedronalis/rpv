@@ -40,6 +40,9 @@ struct Pending {
     slice: Slice,
     slices: Vec<Slice>,
     all_intra: bool,
+    /// The container flagged the packet that started this access unit
+    /// as a keyframe.
+    keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     params: Params,
     bytes: Vec<u8>,
@@ -159,6 +162,20 @@ impl Parser {
                 .as_ref()
                 .is_some_and(|p| p.slice.idr || p.all_intra && p.recovery.is_some())
     }
+    /// Pictures held for output reordering, as observed or signalled
+    /// (FFmpeg's has_b_frames); kept across resets like FFmpeg keeps it
+    /// across a flush.
+    pub fn reorder_depth(&self) -> usize {
+        self.best_effort.depth
+    }
+    /// The pending access unit is an all-intra picture of a packet the
+    /// container flags as a keyframe: where a seek resumes when it lands
+    /// on no IDR or recovery point.
+    pub fn pending_keyframe(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.all_intra && p.keyframe)
+    }
     pub fn initial_params(&self) -> Option<Params> {
         let pps = self.pps.values().next()?.clone();
         let sps = self.sps.get(&pps.sps_id)?.clone();
@@ -271,6 +288,7 @@ impl Parser {
                     let intra = matches!(slice.kind, 2 | 4);
                     let p = self.pending.get_or_insert_with(|| Pending {
                         all_intra: true,
+                        keyframe: pkt.keyframe,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
                         slices: Vec::new(),
@@ -327,6 +345,7 @@ impl Parser {
             timed,
             dts,
             all_intra,
+            keyframe,
             recovery,
             hdr,
         } = pending;
@@ -402,6 +421,7 @@ impl Parser {
                         references: Vec::new(),
                         pts: 0,
                         missing: true,
+                        keyframe: false,
                         recovery: None,
                     }));
                     self.dpb.push(e);
@@ -436,6 +456,7 @@ impl Parser {
             references,
             pts,
             missing: false,
+            keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
@@ -703,13 +724,22 @@ impl Parser {
     /// AU already buffered after the failed AU can still be reconstructed.
     /// Parse errors must pass false because their partial AU is untrusted.
     pub fn recover_after_error(&mut self, retain_pending_random_access: bool) -> bool {
-        let keep = retain_pending_random_access && self.pending_random_access();
-        let pending = if keep { self.pending.take() } else { None };
+        if retain_pending_random_access && self.pending_random_access() {
+            self.restart_at_pending();
+        } else {
+            let hdr = self.hdr;
+            self.reset();
+            self.hdr = hdr;
+        }
+        self.pending.is_some()
+    }
+    /// Reset reference state and resume at the pending access unit.
+    pub fn restart_at_pending(&mut self) {
+        let pending = self.pending.take();
         let hdr = self.hdr;
         self.reset();
         self.hdr = hdr;
         self.pending = pending;
-        self.pending.is_some()
     }
 
     pub fn reset(&mut self) {

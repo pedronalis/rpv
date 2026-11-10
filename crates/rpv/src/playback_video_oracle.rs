@@ -1701,3 +1701,78 @@ fn h264_unsupported_picture_reported_on_the_next_keyframe_is_replayed() {
     assert_eq!(video.backend(), "ffmpeg");
     assert_eq!(got, want);
 }
+
+/// Records after a seek: `packets[..cut]` played, a flush, then
+/// `packets[from..]` to the end.
+fn seek_records(video: &mut Video, packets: &[Packet], cut: usize, from: usize) -> Vec<Record> {
+    let mut got = Vec::new();
+    for packet in &packets[..cut] {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.flush();
+    got.clear();
+    for packet in &packets[from..] {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        got.push(record(frame));
+    }
+    got
+}
+
+/// Whether an Annex B packet carries an IDR slice.
+fn has_idr(data: &[u8]) -> bool {
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x9f == 5)
+}
+
+/// Demuxers flag plain I pictures as keyframes, so a seek lands on one
+/// that is no IDR. The native decoder resumes there like the bridge
+/// instead of showing nothing until the next IDR (or the end, when the
+/// stream has no other).
+#[test]
+fn h264_seek_to_a_non_idr_keyframe_resumes_like_the_bridge() {
+    for name in [
+        "BA1_Sony_D.jsv",
+        "CABA1_Sony_D.jsv",
+        "FRext/HPCV_BRCM_A.264",
+    ] {
+        let (info, mut packets) = inputs(&format!("../test-data/conformance/h264/fate/{name}"));
+        // Timed by decode order only, like AVI.
+        for (i, packet) in packets.iter_mut().enumerate() {
+            packet.pts = None;
+            packet.dts = Some(i as i64);
+        }
+        let from = (packets.len() / 2..packets.len())
+            .find(|&i| packets[i].keyframe)
+            .unwrap();
+        assert!(
+            !has_idr(&packets[from].data),
+            "{name}: the seek lands on an IDR"
+        );
+        let cut = (from + 5).min(packets.len());
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        let got = seek_records(&mut video, &packets, cut, from);
+        assert_eq!(video.backend(), "native", "{name}");
+        let mut bridge = Video::new(&info, None).unwrap();
+        bridge.inner = super::Decoder::Cpu(super::Software::bridge(&info).unwrap());
+        let want = seek_records(&mut bridge, &packets, cut, from);
+        assert!(!want.is_empty(), "{name}");
+        assert_eq!(got.len(), want.len(), "{name}: frames after the seek");
+        // The bridge stamps 0 on the pictures it drains at the end.
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got.5, want.5, "{name}: picture {i}");
+            if want.0 != 0 {
+                assert_eq!(got.0, want.0, "{name}: timestamp of picture {i}");
+            }
+        }
+    }
+}
