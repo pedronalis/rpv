@@ -26,6 +26,7 @@ const SEED: u64 = 0x5250_5657_4d41_4631;
 enum Kind {
     Pro,
     Lossless,
+    Voice,
 }
 
 const CORPUS: &[(Kind, &str)] = &[
@@ -36,6 +37,7 @@ const CORPUS: &[(Kind, &str)] = &[
     (Kind::Pro, "pro-16k-mono.wma"),
     (Kind::Lossless, "lossless-44k-16bit.wma"),
     (Kind::Lossless, "lossless-48k-24bit-mega-weird.wma"),
+    (Kind::Voice, "voice-8k-cbr-7k.wma"),
 ];
 
 fn next(state: &mut u64) -> u64 {
@@ -48,6 +50,7 @@ fn next(state: &mut u64) -> u64 {
 enum Under {
     Pro(Box<rpv_wma::pro::Decoder>),
     Lossless(Box<rpv_wma::lossless::Decoder>),
+    Voice(Box<rpv_wma::voice::Decoder>),
 }
 
 impl Under {
@@ -55,13 +58,16 @@ impl Under {
         match self {
             Self::Pro(d) => d.as_mut(),
             Self::Lossless(d) => d.as_mut(),
+            Self::Voice(d) => d.as_mut(),
         }
     }
 
     /// The end-of-stream drain, for the decoders that have one.
     fn finish(&mut self) {
-        if let Self::Lossless(d) = self {
-            d.finish();
+        match self {
+            Self::Pro(_) => {}
+            Self::Lossless(d) => d.finish(),
+            Self::Voice(d) => d.finish(),
         }
     }
 }
@@ -74,6 +80,9 @@ fn decoder(kind: Kind, info: &StreamInfo, coding: AudioCoding) -> Option<Under> 
         Kind::Lossless => rpv_wma::lossless::Decoder::new(info, coding)
             .ok()
             .map(|d| Under::Lossless(Box::new(d))),
+        Kind::Voice => rpv_wma::voice::Decoder::new(info, coding.block_align)
+            .ok()
+            .map(|d| Under::Voice(Box::new(d))),
     }
 }
 
@@ -214,6 +223,11 @@ fn lossless_mutation_smoke_never_panics() {
 }
 
 #[test]
+fn voice_mutation_smoke_never_panics() {
+    campaign(Some(Kind::Voice), Duration::from_secs(2));
+}
+
+#[test]
 #[ignore = "long mutation campaign; set RPV_FUZZ_SECS and optionally RPV_FUZZ_CODEC"]
 fn mutation_campaign() {
     let seconds = std::env::var("RPV_FUZZ_SECS")
@@ -223,6 +237,7 @@ fn mutation_campaign() {
     let only = match std::env::var("RPV_FUZZ_CODEC").as_deref() {
         Ok("pro") => Some(Kind::Pro),
         Ok("lossless") => Some(Kind::Lossless),
+        Ok("voice") => Some(Kind::Voice),
         Ok(other) => panic!("unknown codec {other}"),
         Err(_) => None,
     };

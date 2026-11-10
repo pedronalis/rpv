@@ -2047,6 +2047,7 @@ dependencies = [
 name = "rpv-wma"
 version = "0.1.0"
 dependencies = [
+ "rpv-amr",
  "rpv-asf",
  "rpv-core",
  "rpv-dsp",

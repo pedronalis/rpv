@@ -136,6 +136,9 @@ fn whole_file_pcm_matches_ffmpeg() {
         Codec::Other(ref name) if name == "wmav1" || name == "wmav2" || name == "wmapro" => 2e-6,
         // WMA Lossless is bit exact with FFmpeg (rpv-wma lossless oracle).
         Codec::Other(ref name) if name == "wmalossless" => 1e-7,
+        // WMA Voice's postfilter rounds its FFTs differently from FFmpeg: at most 3.7e-3 on
+        // the public samples (rpv-wma voice oracle, which allows 5e-3).
+        Codec::Other(ref name) if name == "wmavoice" => 5e-3,
         // AMR speech is bit exact with FFmpeg (rpv-amr oracle). Streams with SID frames
         // differ by design: FFmpeg drops them, the native decoder plays comfort noise.
         Codec::Other(ref name) if name == "amr_nb" || name == "amr_wb" => 1e-6,

@@ -490,9 +490,11 @@ impl Demuxer for Undated {
     }
 }
 
-/// FFmpeg's decode of the first audio stream of `file`: its first frame's timestamp in
-/// seconds (a decoder with a packet of delay starts at the second packet), the samples per
-/// channel it produced, the sample rate and the time base tick.
+/// FFmpeg's decode of the first audio stream of `file`: where its audio ends in seconds (the
+/// first frame's timestamp, as a decoder with a packet of delay starts at the second packet,
+/// plus every sample and every forward jump between frames: WMA Voice stamps a superframe
+/// that spills into the next packet with that packet's time), the samples per channel it
+/// produced, the sample rate and the time base tick.
 fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     let mut demux = rpv_bridge::BridgeDemuxer::open(file).unwrap();
     let info = demux
@@ -503,11 +505,22 @@ fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
         .clone();
     let mut decoder =
         rpv_bridge::BridgeAudioDecoder::with_coding(&info, demux.audio_coding(info.index)).unwrap();
-    let (mut first, mut samples) = (None, 0usize);
+    let tick = seconds(1, info.time_base);
+    let (mut first, mut samples, mut jumps, mut last_end) = (None, 0usize, 0.0, None);
     let mut count = |decoder: &mut rpv_bridge::BridgeAudioDecoder| {
         while let Some(frame) = rpv_core::AudioDecoder::receive(decoder).unwrap() {
-            first.get_or_insert(seconds(frame.pts, info.time_base));
-            samples += frame.samples.len() / usize::from(frame.channels);
+            let start = seconds(frame.pts, info.time_base);
+            let length = frame.samples.len() / usize::from(frame.channels);
+            first.get_or_insert(start);
+            // Millisecond time bases round packet times by a few ticks; a restamped
+            // superframe jumps by 30 to 60 ms.
+            if let Some(last_end) = last_end
+                && start - last_end > 0.01
+            {
+                jumps += start - last_end;
+            }
+            last_end = Some(start + length as f64 / f64::from(frame.sample_rate));
+            samples += length;
         }
     };
     while let Some(packet) = demux.read_packet().unwrap() {
@@ -519,17 +532,17 @@ fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     }
     decoder.finish().unwrap();
     count(&mut decoder);
-    let tick = seconds(1, info.time_base);
-    (first.unwrap(), samples, info.sample_rate, tick)
+    let end = first.unwrap() + jumps + samples as f64 / f64::from(info.sample_rate);
+    (end, samples, info.sample_rate, tick)
 }
 
 /// Plays `file` through the media worker with the container duration hidden (`placeholder`
 /// stands in for the demuxer while it is wrapped) on the native decoder, and checks that
-/// the audio it decoded ends where FFmpeg's decode of the same file does: its first
-/// timestamp plus every sample it produced, to half a sample or one time base tick.
+/// the audio it decoded ends where FFmpeg's decode of the same file does, to half a sample
+/// or one time base tick.
 /// Returns FFmpeg's samples per channel.
 fn plays_to_ffmpegs_end_natively(file: &Path, placeholder: Box<dyn Demuxer>) -> usize {
-    let (first, samples, rate, tick) = ffmpeg_audio_extent(file);
+    let (expected, samples, rate, tick) = ffmpeg_audio_extent(file);
     let mut media = Decoder::open(file).unwrap();
     assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
     // Wrap the demuxer the decoder already reads from; the placeholder is never read.
@@ -542,7 +555,6 @@ fn plays_to_ffmpegs_end_natively(file: &Path, placeholder: Box<dyn Demuxer>) -> 
         media.eof && media.duration().is_some()
     });
     let end = media.duration().unwrap().as_secs_f64();
-    let expected = first + samples as f64 / f64::from(rate);
     assert!(
         (end - expected).abs() < tick.max(0.5 / f64::from(rate)),
         "{}: decoded audio ends at {end}, FFmpeg's at {expected}",
@@ -577,4 +589,14 @@ fn wma_lossless_plays_to_its_end_natively_in_the_media_worker() {
     let placeholder = Box::new(rpv_asf::AsfDemuxer::open(&file).unwrap());
     let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
     assert!(samples > 20_000, "FFmpeg decodes {samples} samples");
+}
+
+/// WMA Voice in ASF plays to its end through the media worker on the native decoder; the
+/// last superframe comes out of the spillover cache when the stream ends.
+#[test]
+fn wma_voice_plays_to_its_end_natively_in_the_media_worker() {
+    let file = path("../rpv-wma/tests/data/voice-8k-cbr-7k.wma");
+    let placeholder = Box::new(rpv_asf::AsfDemuxer::open(&file).unwrap());
+    let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+    assert_eq!(samples, 32_160, "FFmpeg decodes 4 s of WMA Voice");
 }

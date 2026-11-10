@@ -35,6 +35,8 @@ pub mod pro;
 mod pro_tables;
 #[doc(hidden)]
 pub mod tables;
+pub mod voice;
+mod voice_tables;
 
 use rpv_core::{
     AudioCoding, AudioDecoder, AudioFrame, Codec, Error, Packet, Rational, Result, StreamInfo,

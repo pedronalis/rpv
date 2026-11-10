@@ -167,6 +167,7 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
         0x0003 => other(if bits == 64 { "pcm_f64le" } else { "pcm_f32le" }),
         0x0011 => other("adpcm_ima_wav"),
         0x0050 => Codec::Mp2,
+        0x000a => other("wmavoice"),
         0x0055 => Codec::Mp3,
         0x00ff | 0x1610 | 0x706d => Codec::Aac,
         0x2000 => Codec::Ac3,
