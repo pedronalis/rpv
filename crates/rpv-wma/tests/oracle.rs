@@ -7,8 +7,9 @@
 //! 3.6e-7 over these fixtures, the synthetic streams and 19 real-world files from
 //! samples.ffmpeg.org (WMA v1 and v2, LSP and VLC exponents, bit reservoir and variable
 //! blocks, 16 to 48 kHz, mono and stereo, 38 minutes; run them with
-//! `external_files_match_ffmpeg`), i.e. a few ULPs at full scale. [`TOLERANCE`] leaves a 5x
-//! margin and stays 50x tighter than the 1e-4 MP2 bound.
+//! `external_files_match_ffmpeg`), i.e. a few ULPs at full scale. The synthetic gain-escape
+//! stream peaks at 3.8 and reaches 8.9e-7, the same relative error. [`TOLERANCE`] stays 50x
+//! tighter than the 1e-4 MP2 bound.
 
 mod common;
 use common::*;

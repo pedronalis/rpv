@@ -118,6 +118,7 @@ fn synthetic_streams_cover_every_syntax_element() {
     assert!(any(&|_, s| s.ms_blocks > 0
         && s.uncoded_channels > 0
         && s.escapes > 0));
+    assert!(any(&|_, s| s.gain_escapes > 3));
     // The reservoir: several frames per superframe, frames crossing boundaries, and frames
     // both with and without explicit block length codes.
     assert!(any(&|c, s| layout(c).use_bit_reservoir

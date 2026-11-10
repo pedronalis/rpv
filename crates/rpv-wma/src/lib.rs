@@ -17,7 +17,7 @@
 //! (its MDCT delay) are discarded, and [`Decoder::finish`] produces the extra frame of
 //! overlap tail at end of stream. Floating point evaluation order matches the reference; the
 //! residual differences come from the FFT and fused multiply-add rounding and measured at
-//! most `3.6e-7` against FFmpeg (see `tests/oracle.rs`).
+//! most `3.6e-7` at full scale against FFmpeg (see `tests/oracle.rs`).
 //!
 //! Corrupt input yields [`Error::Invalid`] (including non-finite output) and the decoder
 //! stays usable. WMA version 1 streams that combine variable block lengths with VLC

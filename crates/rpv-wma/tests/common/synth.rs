@@ -47,6 +47,8 @@ pub struct Config {
     /// Average frames per superframe with the bit reservoir.
     pub frames_per_superframe: f64,
     pub seed: u64,
+    /// Codes some blocks with a total gain above 127 (the 7-bit escape).
+    pub gain_escapes: bool,
 }
 
 /// The synthetic fixtures committed under `tests/data` as `synth-<name>.wav`.
@@ -62,6 +64,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 40,
         frames_per_superframe: 2.3,
         seed: 0x5752_4d41_0001,
+        gain_escapes: false,
     },
     // VLC exponents, reservoir, three block sizes, noise coding.
     Config {
@@ -74,6 +77,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 50,
         frames_per_superframe: 2.7,
         seed: 0x5752_4d41_0002,
+        gain_escapes: false,
     },
     // High rate: no noise coding, coefficient table 2, five block sizes.
     Config {
@@ -86,6 +90,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 30,
         frames_per_superframe: 1.6,
         seed: 0x5752_4d41_0003,
+        gain_escapes: false,
     },
     // Variable blocks without the reservoir, LSP, 16 kHz class.
     Config {
@@ -98,6 +103,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 50,
         frames_per_superframe: 1.0,
         seed: 0x5752_4d41_0004,
+        gain_escapes: false,
     },
     // Flags 0xd: the variable block length bit is ignored by the reference.
     Config {
@@ -110,6 +116,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 30,
         frames_per_superframe: 1.0,
         seed: 0x5752_4d41_0005,
+        gain_escapes: false,
     },
     // Version 1, LSP, stereo with per-channel byte alignment, variable blocks.
     Config {
@@ -122,6 +129,7 @@ pub const CONFIGS: &[Config] = &[
         frames: 30,
         frames_per_superframe: 1.0,
         seed: 0x5752_4d41_0006,
+        gain_escapes: false,
     },
     // Version 1, LSP, mono with the reservoir.
     Config {
@@ -134,6 +142,20 @@ pub const CONFIGS: &[Config] = &[
         frames: 60,
         frames_per_superframe: 2.5,
         seed: 0x5752_4d41_0007,
+        gain_escapes: false,
+    },
+    // Total gain escapes (127 followed by the remainder), VLC exponents, noise coding.
+    Config {
+        name: "v2-gain-escape-22k-mono",
+        version: 2,
+        sample_rate: 22050,
+        channels: 1,
+        bit_rate: 24000,
+        flags: 0x0f,
+        frames: 40,
+        frames_per_superframe: 2.0,
+        seed: 0x5752_4d41_0008,
+        gain_escapes: true,
     },
 ];
 
@@ -236,6 +258,8 @@ pub struct Stats {
     pub noise_bands: usize,
     pub reused_exponents: usize,
     pub escapes: usize,
+    /// Blocks whose total gain needed the 127 escape.
+    pub gain_escapes: usize,
     /// Frames carrying explicit previous/current block length codes.
     pub explicit_frames: usize,
     /// Frames that continue into a later superframe (reservoir only).
@@ -260,6 +284,7 @@ struct State {
     initialized: [bool; 2],
     rng: Rng,
     stats: Stats,
+    gain_escapes: bool,
 }
 
 impl Clone for Rng {
@@ -316,8 +341,20 @@ fn frame(l: &Layout, state: &mut State, explicit: bool, density: f64) -> Vec<boo
         }
         if coded.iter().any(|&c| c) {
             // Version 1 scales by sqrt(block/2) more; keep both near full scale.
-            let gain = if l.version == 1 { 35 } else { 60 } + rng.below(35) as u32;
-            w.put(gain, 7);
+            // An escaped gain is ~70 dB louder, so those blocks carry an empty spectrum and
+            // no noise bands: they check the escape parse and the blocks that follow it.
+            let escaped = state.gain_escapes && rng.chance(15);
+            let gain = if escaped {
+                state.stats.gain_escapes += 1;
+                let rest = rng.below(6) as u32;
+                w.put(127, 7);
+                w.put(rest, 7);
+                127 + rest
+            } else {
+                let gain = if l.version == 1 { 35 } else { 60 } + rng.below(35) as u32;
+                w.put(gain, 7);
+                gain
+            };
             let total_gain = gain + 1;
             let coef_nb_bits = total_gain_to_bits(total_gain);
             let base = l.coefs_end[bsize] - l.coefs_start;
@@ -328,7 +365,7 @@ fn frame(l: &Layout, state: &mut State, explicit: bool, density: f64) -> Vec<boo
                 for ch in 0..channels {
                     if coded[ch] {
                         for (i, &width) in high.iter().enumerate() {
-                            flags[ch][i] = rng.chance(45);
+                            flags[ch][i] = !escaped && rng.chance(45);
                             w.bit(flags[ch][i]);
                             state.stats.noise_bands += usize::from(flags[ch][i]);
                             if flags[ch][i] {
@@ -379,7 +416,11 @@ fn frame(l: &Layout, state: &mut State, explicit: bool, density: f64) -> Vec<boo
                         table,
                         nb_coefs[ch],
                         coef_nb_bits,
-                        density * block_len as f64,
+                        if escaped {
+                            0.0
+                        } else {
+                            density * block_len as f64
+                        },
                     );
                 }
                 if l.version == 1 && channels >= 2 {
@@ -502,6 +543,7 @@ pub fn superframes(config: &Config, block_align: Option<usize>) -> Option<Packed
         initialized: [false; 2],
         rng: Rng::new(config.seed),
         stats: Stats::default(),
+        gain_escapes: config.gain_escapes,
     };
     let nominal = config.frame_bits();
     let density = nominal / f64::from(1u32 << l.frame_len_bits) / (5.0 * l.channels as f64);
