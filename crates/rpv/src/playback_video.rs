@@ -15,22 +15,81 @@ pub(super) struct Video {
     info: StreamInfo,
     replay: VecDeque<Packet>,
     replay_bytes: usize,
+    /// Packets in `replay` without a timestamp.
+    replay_untimed: usize,
     /// Packets at the front of `replay` from before its latest keyframe,
-    /// kept until that keyframe is sent: a decoder can report the previous
-    /// packet's picture while the next one is sent.
+    /// kept until a picture at or after that keyframe comes out: a decoder
+    /// can refuse the keyframe late, with earlier pictures still pending.
     replay_previous: usize,
-    /// `replay` holds every packet since the decoder last had no pending
-    /// output, and none of them has a timestamp: a fallback then skips the
-    /// `produced` pictures already taken by count instead of by timestamp.
-    untimed_whole: bool,
-    /// Frames the current decoder produced since `replay` starts.
+    /// Timestamp of that keyframe.
+    key_pts: Option<i64>,
+    /// `replay` starts where the decoder had no pending output and
+    /// `produced` counts every frame it produced since, so a replay can skip
+    /// the frames already taken by count when timestamps are missing.
+    whole: bool,
     produced: usize,
-    /// The latest packet had no timestamp.
-    untimed: bool,
+    /// A packet without timestamp arrived since the decoder was last idle.
+    untimed_seen: bool,
+    /// Recovery already restarted the decoder at the latest keyframe.
+    restarted: bool,
     last_pts: Option<i64>,
     discard_through: Option<i64>,
     buffered: VecDeque<Frame>,
     waiting_keyframe: bool,
+}
+fn frame_bytes(f: &Frame) -> usize {
+    match f {
+        Frame::Cpu(f) => f.planes.iter().map(|p| p.data.len()).sum(),
+        Frame::Gpu(_) => 0,
+    }
+}
+/// What a replay into a software decoder gave.
+struct Replayed {
+    result: Result<()>,
+    kept: VecDeque<Frame>,
+    produced: usize,
+    /// Frames from the first one at or after the marked keyframe on.
+    since_key: Option<usize>,
+}
+/// Sends `packets` and keeps the frames `keep(frame, index from 1)` accepts,
+/// within the output bounds shared with `held` frames.
+fn replay_into<'a>(
+    cpu: &mut Software,
+    packets: impl IntoIterator<Item = &'a Packet>,
+    held: &VecDeque<Frame>,
+    key_pts: Option<i64>,
+    mut keep: impl FnMut(&VideoFrame, usize) -> bool,
+) -> Replayed {
+    let mut bytes: usize = held.iter().map(frame_bytes).sum();
+    let mut out = Replayed {
+        result: Ok(()),
+        kept: VecDeque::new(),
+        produced: 0,
+        since_key: None,
+    };
+    out.result = (|| {
+        for p in packets {
+            cpu.send(p)?;
+            while let Some(f) = cpu.receive()? {
+                out.produced += 1;
+                if let Some(n) = &mut out.since_key {
+                    *n += 1;
+                } else if key_pts.is_some_and(|k| f.pts >= k) {
+                    out.since_key = Some(1);
+                }
+                if keep(&f, out.produced) {
+                    let f = Frame::Cpu(f);
+                    bytes = bytes.saturating_add(frame_bytes(&f));
+                    if bytes > 128 << 20 || held.len() + out.kept.len() >= 64 {
+                        return Err(Error::Invalid("video replay output limit".into()));
+                    }
+                    out.kept.push_back(f);
+                }
+            }
+        }
+        Ok(())
+    })();
+    out
 }
 impl Video {
     pub fn backend(&self) -> &'static str {
@@ -58,10 +117,13 @@ impl Video {
             info: info.clone(),
             replay: VecDeque::new(),
             replay_bytes: 0,
+            replay_untimed: 0,
             replay_previous: 0,
-            untimed_whole: true,
+            key_pts: None,
+            whole: true,
             produced: 0,
-            untimed: false,
+            untimed_seen: false,
+            restarted: false,
             last_pts: None,
             discard_through: None,
             buffered: VecDeque::new(),
@@ -76,68 +138,59 @@ impl Video {
         } else {
             Software::bridge(&self.info)?
         };
-        let cutoff = self.buffered.back().map(Frame::pts).or(self.last_pts);
-        let by_count = self.untimed_whole && !self.replay.is_empty();
-        if self.untimed && !by_count {
-            // No timestamps and no complete history: continue from the next
-            // keyframe rather than repeat or drop pictures by a zero timestamp.
-            self.replay.clear();
+        let timed = !self.replay.is_empty() && self.replay_untimed == 0;
+        let by_count = !timed && self.whole && !self.replay.is_empty();
+        if !timed && !by_count {
+            // Neither timestamps nor a complete history tell which pictures
+            // were already taken: continue from the next keyframe.
+            self.clear_replay(false);
         }
-        let pending_bytes: usize = self
-            .buffered
-            .iter()
-            .map(|f| match f {
-                Frame::Cpu(f) => f.planes.iter().map(|p| p.data.len()).sum::<usize>(),
-                Frame::Gpu(_) => 0,
-            })
-            .sum();
+        let cutoff = self.buffered.back().map(Frame::pts).or(self.last_pts);
+        let skip = self.produced;
         loop {
-            let mut buffered = VecDeque::new();
-            let mut bytes = pending_bytes;
-            let mut produced = 0;
-            let result = (|| {
-                for p in &self.replay {
-                    cpu.send(p)?;
-                    while let Some(f) = cpu.receive()? {
-                        produced += 1;
-                        let new = if by_count {
-                            produced > self.produced
-                        } else {
-                            cutoff.is_none_or(|last| f.pts > last)
-                        };
-                        if new {
-                            bytes = bytes.saturating_add(
-                                f.planes.iter().map(|p| p.data.len()).sum::<usize>(),
-                            );
-                            if bytes > 128 << 20 || self.buffered.len() + buffered.len() >= 64 {
-                                return Err(Error::Invalid("video replay output limit".into()));
-                            }
-                            buffered.push_back(Frame::Cpu(f));
-                        }
+            let mut replayed = replay_into(
+                &mut cpu,
+                &self.replay,
+                &self.buffered,
+                self.key_pts,
+                |f, n| {
+                    if by_count {
+                        n > skip
+                    } else {
+                        cutoff.is_none_or(|last| f.pts > last)
                     }
-                }
-                Ok(())
-            })();
-            match result {
+                },
+            );
+            match replayed.result {
                 Err(Error::Unsupported(_)) if cpu.is_native() => {
                     cpu = Software::bridge(&self.info)?;
                     continue;
                 }
                 Err(Error::Invalid(_)) => {
                     cpu.flush();
-                    buffered.clear();
+                    replayed.kept.clear();
                     self.waiting_keyframe = true;
                 }
                 Err(e) => return Err(e),
                 Ok(()) => self.waiting_keyframe = self.replay.is_empty(),
             }
-            self.buffered.append(&mut buffered);
-            let keep = by_count && !self.waiting_keyframe && cpu.is_native();
+            self.buffered.append(&mut replayed.kept);
+            let native = cpu.is_native();
             self.inner = Decoder::Cpu(cpu);
-            self.discard_through = if self.untimed { None } else { self.last_pts };
-            if keep {
-                // A later refusal replays the same history into the bridge.
-                self.produced = produced;
+            self.discard_through = if self.untimed_seen {
+                None
+            } else {
+                self.buffered.back().map(Frame::pts).or(self.last_pts)
+            };
+            if native && !self.waiting_keyframe {
+                // The new decoder started on `replay`: a later refusal
+                // replays the same packets into the bridge.
+                self.whole = true;
+                self.produced = replayed.produced;
+                if let Some(n) = replayed.since_key {
+                    self.forget_previous(true);
+                    self.produced = n;
+                }
             } else {
                 self.clear_replay(self.waiting_keyframe);
             }
@@ -149,82 +202,136 @@ impl Video {
         matches!(&self.inner, Decoder::Gpu(_))
             || matches!(&self.inner, Decoder::Cpu(d) if d.is_native())
     }
-    fn recover_native(&mut self) {
-        if let Decoder::Cpu(d) = &mut self.inner
-            && d.is_native()
-        {
-            // Publish complete pending pictures before discarding damaged references.
-            let _ = d.finish();
-            let mut bytes: usize = self
-                .buffered
-                .iter()
-                .map(|f| match f {
-                    Frame::Cpu(f) => f.planes.iter().map(|p| p.data.len()).sum::<usize>(),
-                    Frame::Gpu(_) => 0,
-                })
-                .sum();
-            for _ in 0..=64 {
-                let Ok(Some(frame)) = d.receive() else {
-                    break;
-                };
-                if !self.untimed && self.last_pts.is_some_and(|last| frame.pts <= last) {
-                    continue;
-                }
-                let size = frame.planes.iter().map(|p| p.data.len()).sum::<usize>();
-                if self.buffered.len() >= 64 || size > (128usize << 20).saturating_sub(bytes) {
-                    break;
-                }
-                bytes += size;
-                self.buffered.push_back(Frame::Cpu(frame));
+    /// Restarts a native decoder after a corrupt picture. Returns whether it
+    /// resumed at the latest remembered keyframe instead of waiting for the
+    /// next one (frame threads report a picture's failure a few packets
+    /// late, after that keyframe was already accepted).
+    fn recover_native(&mut self) -> bool {
+        let Decoder::Cpu(d) = &mut self.inner else {
+            return false;
+        };
+        if !d.is_native() {
+            return false;
+        }
+        // Publish complete pending pictures before discarding damaged references.
+        let _ = d.finish();
+        let mut bytes: usize = self.buffered.iter().map(frame_bytes).sum();
+        for _ in 0..=64 {
+            let Ok(Some(frame)) = d.receive() else {
+                break;
+            };
+            let taken = self.buffered.back().map(Frame::pts).or(self.last_pts);
+            if !self.untimed_seen && taken.is_some_and(|last| frame.pts <= last) {
+                continue;
+            }
+            let frame = Frame::Cpu(frame);
+            let size = frame_bytes(&frame);
+            if self.buffered.len() >= 64 || size > (128usize << 20).saturating_sub(bytes) {
+                break;
+            }
+            bytes += size;
+            self.buffered.push_back(frame);
+        }
+        d.flush();
+        // Timestamps tell which pictures of the restarted GOP were taken.
+        let key = (!self.restarted && !self.untimed_seen)
+            .then(|| self.replay.iter().rposition(|p| p.keyframe))
+            .flatten();
+        if let Some(key) = key {
+            for p in self.replay.drain(..key) {
+                self.replay_bytes -= p.data.len() + std::mem::size_of::<Packet>();
+            }
+            self.replay_previous = 0;
+            self.key_pts = None;
+            let cutoff = self.buffered.back().map(Frame::pts).or(self.last_pts);
+            let Decoder::Cpu(d) = &mut self.inner else {
+                unreachable!()
+            };
+            let mut replayed = replay_into(d, &self.replay, &self.buffered, None, |f, _| {
+                cutoff.is_none_or(|last| f.pts > last)
+            });
+            if replayed.result.is_ok() {
+                self.buffered.append(&mut replayed.kept);
+                self.discard_through = self.buffered.back().map(Frame::pts).or(self.last_pts);
+                self.whole = true;
+                self.produced = replayed.produced;
+                self.restarted = true;
+                self.waiting_keyframe = false;
+                return true;
             }
             d.flush();
-            self.waiting_keyframe = true;
-            self.clear_replay(true);
         }
+        self.waiting_keyframe = true;
+        self.clear_replay(true);
+        false
     }
     /// Empties the replay; `idle` when the decoder has no pending output, so
     /// the next packets form a complete history again.
     fn clear_replay(&mut self, idle: bool) {
         self.replay.clear();
-        self.replay_previous = 0;
         self.replay_bytes = 0;
+        self.replay_untimed = 0;
+        self.replay_previous = 0;
+        self.key_pts = None;
         self.produced = 0;
-        self.untimed_whole = idle;
+        self.whole = idle;
+        if idle {
+            self.untimed_seen = false;
+        }
     }
     fn remember(&mut self, p: &Packet) {
-        self.untimed = p.pts.is_none();
-        self.untimed_whole &= self.untimed;
-        if p.keyframe && !self.untimed_whole {
+        if p.keyframe {
+            self.restarted = false;
             if self.replay_bytes == usize::MAX {
-                self.replay.clear();
-                self.replay_previous = 0;
-                self.replay_bytes = 0;
+                self.clear_replay(false);
             }
-            self.forget_previous();
-            self.replay_previous = self.replay.len();
+            // An earlier keyframe whose picture has not come out yet keeps
+            // its mark: pictures before it may still be pending. One without
+            // a timestamp is never recognised, so the next keyframe replaces it.
+            if self.key_pts.is_none() {
+                self.forget_previous(false);
+            }
+            // A complete history keeps growing past keyframes without one.
+            if self.replay_previous == 0
+                && !self.replay.is_empty()
+                && (p.pts.is_some() || !self.whole)
+            {
+                self.replay_previous = self.replay.len();
+                self.key_pts = p.pts;
+            }
         }
-        if self.replay.len() < 16384
-            && self
-                .replay_bytes
-                .saturating_add(p.data.len())
-                .saturating_add(std::mem::size_of::<Packet>())
-                <= REPLAY_LIMIT
-        {
-            self.replay_bytes += p.data.len() + std::mem::size_of::<Packet>();
+        self.untimed_seen |= p.pts.is_none();
+        let size = p.data.len() + std::mem::size_of::<Packet>();
+        let fits = |v: &Self| {
+            v.replay.len() < 16384 && v.replay_bytes.saturating_add(size) <= REPLAY_LIMIT
+        };
+        if !fits(self) && self.replay_previous > 0 {
+            self.forget_previous(false);
+        }
+        if fits(self) {
+            self.replay_bytes += size;
+            self.replay_untimed += usize::from(p.pts.is_none());
             self.replay.push_back(p.clone());
         } else {
-            self.replay.clear();
+            self.clear_replay(false);
             self.replay_bytes = usize::MAX;
-            self.replay_previous = 0;
-            self.untimed_whole = false;
         }
     }
-    /// Drops the packets from before the latest keyframe once it was sent.
-    fn forget_previous(&mut self) {
+    /// Drops the packets from before the latest keyframe: `reached` when a
+    /// frame at or after it just came out, so every earlier picture did too
+    /// and the count restarts at that frame.
+    fn forget_previous(&mut self, reached: bool) {
         for p in self.replay.drain(..self.replay_previous) {
             self.replay_bytes -= p.data.len() + std::mem::size_of::<Packet>();
+            self.replay_untimed -= usize::from(p.pts.is_none());
+        }
+        if reached {
+            self.produced = 1;
+        } else if self.replay_previous > 0 {
+            self.whole = false;
         }
         self.replay_previous = 0;
+        self.key_pts = None;
     }
     pub fn send(&mut self, p: &Packet) -> Result<()> {
         if self.waiting_keyframe {
@@ -240,9 +347,6 @@ impl Video {
             Decoder::Cpu(d) => d.send(p),
             Decoder::Gpu(d) => d.send(p),
         };
-        if result.is_ok() {
-            self.forget_previous();
-        }
         match result {
             Err(Error::Unsupported(_)) if self.can_fallback() => self.fallback(),
             Err(e @ Error::Invalid(_)) => {
@@ -261,7 +365,7 @@ impl Video {
                     Decoder::Cpu(d) => d.receive().map(|f| f.map(Frame::Cpu)),
                     Decoder::Gpu(d) => d.receive().map(|f| f.map(Frame::Gpu)),
                 };
-                match result {
+                let f = match result {
                     Err(Error::Unsupported(_)) if self.can_fallback() => {
                         self.fallback()?;
                         continue;
@@ -271,14 +375,21 @@ impl Video {
                         return Err(e);
                     }
                     other => other?,
+                };
+                if let Some(f) = &f {
+                    self.produced += 1;
+                    if self.key_pts.is_some_and(|k| f.pts() >= k) {
+                        self.forget_previous(true);
+                    }
+                    // Pictures a replaced or restarted decoder repeats.
+                    if self.discard_through.is_some_and(|p| f.pts() <= p) {
+                        continue;
+                    }
+                    self.discard_through = None;
                 }
-                .inspect(|_| self.produced += 1)
+                f
             };
             if let Some(f) = &f {
-                if self.discard_through.is_some_and(|p| f.pts() <= p) {
-                    continue;
-                }
-                self.discard_through = None;
                 self.last_pts = Some(f.pts());
             }
             return Ok(f);
@@ -295,7 +406,10 @@ impl Video {
                 self.finish()
             }
             Err(e @ Error::Invalid(_)) => {
-                self.recover_native();
+                if self.recover_native() {
+                    // The restarted decoder must still reach EOF.
+                    self.finish()?;
+                }
                 Err(e)
             }
             other => other,
@@ -303,6 +417,7 @@ impl Video {
     }
     pub fn flush(&mut self) {
         self.clear_replay(true);
+        self.restarted = false;
         self.buffered.clear();
         self.waiting_keyframe = false;
         self.last_pts = None;

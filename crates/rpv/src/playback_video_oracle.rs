@@ -1242,6 +1242,126 @@ fn h264_refused_after_shown_pictures_continues_like_the_bridge_alone() {
     }
 }
 
+/// Transport streams time only the first access unit of each PES; a
+/// refusal on an untimed packet with nothing shown yet must replay the
+/// whole history (CAFI1 is refused on its first picture).
+#[test]
+fn h264_mixed_timestamps_refused_before_anything_shown_play_like_the_bridge() {
+    let (info, mut packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    for (i, p) in packets.iter_mut().enumerate() {
+        p.pts = (i % 2 == 0).then_some(i as i64 * 10);
+    }
+    let want = bridge_player(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "ffmpeg");
+    assert_eq!(got.len(), want.len());
+    assert_eq!(got, want);
+}
+
+/// An in-scope stream followed at an IDR by an out-of-scope one: rpv-h264sw
+/// refuses the IDR picture only on the next send, with pictures of the
+/// previous GOP still pending, so those must replay into the bridge too.
+#[test]
+fn h264_refused_idr_keeps_the_previous_gop_tail() {
+    let (info, a) = inputs("rpv-h264sw/tests/data/synth-high8-cabac.h264");
+    let (_, b) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    let mut d = rpv_h264sw::Decoder::new(&info).unwrap();
+    let mut order = Vec::new();
+    for (i, p) in a.iter().enumerate() {
+        d.send(&with_pts(p, i as i64)).unwrap();
+        while let Some(f) = d.receive().unwrap() {
+            order.push((f.pts, record(f).5));
+        }
+    }
+    d.finish().unwrap();
+    while let Some(f) = d.receive().unwrap() {
+        order.push((f.pts, record(f).5));
+    }
+    let mut packets = a.clone();
+    for (rank, (index, _)) in order.iter().enumerate() {
+        packets[*index as usize].pts = Some(rank as i64 * 10);
+    }
+    let n = packets.len();
+    packets.extend(
+        b.iter()
+            .enumerate()
+            .map(|(i, p)| with_pts(p, (n + i) as i64 * 10)),
+    );
+    assert!(packets[n].keyframe);
+    let a_hashes: Vec<String> = order.into_iter().map(|o| o.1).collect();
+    let in_a = |r: &[Record]| r.iter().filter(|r| a_hashes.contains(&r.5)).count();
+    let want = bridge_player(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "ffmpeg");
+    assert_eq!(in_a(&want), a_hashes.len());
+    assert_eq!(in_a(&got), a_hashes.len());
+    assert_eq!(got, want);
+}
+
+/// Frame threads report a corrupt picture up to a few sends late, after
+/// the next keyframe was accepted; recovery must not drop that keyframe's
+/// GOP (nor when one thread reports it on the keyframe's own send).
+#[test]
+fn h264_corrupt_picture_before_a_keyframe_keeps_the_next_gop() {
+    for path in [
+        "../test-data/conformance/h264/fate/MIDR_MW_D.264",
+        "../test-data/conformance/h264/fate/BA_MW_D.264",
+    ] {
+        let (info, mut packets) = inputs(path);
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.pts = Some(i as i64);
+        }
+        let keys: Vec<usize> = (0..packets.len())
+            .filter(|&i| packets[i].keyframe)
+            .collect();
+        let k = *keys.iter().find(|&&k| k >= 6).unwrap();
+        let end = keys
+            .iter()
+            .find(|&&e| e > k)
+            .map_or(i64::MAX, |&e| e as i64);
+        let clean = expected(&info, &packets);
+        let gop = |r: &[Record]| -> Vec<Record> {
+            r.iter()
+                .filter(|r| r.0 >= k as i64 && r.0 < end)
+                .cloned()
+                .collect()
+        };
+        let want = gop(&clean);
+        assert!(!want.is_empty());
+        for back in 1..=5usize {
+            let mut bad = packets.clone();
+            let data = &mut bad[k - back].data;
+            let mut x = 0x1234_5678u32;
+            let from = data.len() / 3;
+            for b in &mut data[from..] {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (x >> 24) as u8;
+            }
+            let mut video = Video::new(&info, None).unwrap();
+            let got = tolerant_records(&mut video, &bad);
+            assert_eq!(video.backend(), "native");
+            assert_eq!(
+                gop(&got),
+                want,
+                "{path}: corrupt {back} before keyframe {k}"
+            );
+            assert!(
+                got.windows(2).all(|w| w[0].0 < w[1].0),
+                "{path}: pictures repeated or out of order"
+            );
+        }
+    }
+}
+
+fn with_pts(packet: &Packet, pts: i64) -> Packet {
+    Packet {
+        pts: Some(pts),
+        ..packet.clone()
+    }
+}
+
 /// What the player showed before rpv-h264sw: the facade on the bridge,
 /// skipping packets the bridge reports as corrupt like the media worker.
 fn bridge_player(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
