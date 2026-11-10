@@ -44,7 +44,8 @@ impl Rng {
 /// CABAC engine and macroblock layer; `CAPCM1_Sand_E.264` adds the
 /// CABAC I_PCM path (sample alignment and engine re-initialisation) of
 /// task 421; the P and B vectors cover the motion layer of task 41 and
-/// the weighted prediction table of task 411.
+/// the weighted prediction table of task 411. The versioned 4:2:2/4:4:4 and
+/// lossless fixtures join through `tests/data`.
 const CORPUS: &[&str] = &[
     "BA1_Sony_D.jsv",
     "BAMQ1_JVC_C.264",
@@ -68,6 +69,8 @@ const CORPUS: &[&str] = &[
     "CVWP1_TOSHIBA_E.264",
     "cvmp_mot_frm0_full_B.26l",
     "SVA_CL1_E.264",
+    // Task 4.H4: High 4:4:4 Predictive transform bypass from x264 core 68.
+    "lossless.h264",
 ];
 
 fn corpus(external: bool) -> Vec<(rpv_core::StreamInfo, Vec<rpv_core::Packet>)> {

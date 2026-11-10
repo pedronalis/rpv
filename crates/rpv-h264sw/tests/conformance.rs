@@ -1,8 +1,9 @@
 //! Native decoder against FFmpeg framemd5 on the pinned H.264 corpus.
 //! Each file reports exact equality, a separately classified scope exclusion,
-//! or a failure. The supported scope is progressive 4:2:0/4:2:2 at 8/10 bits with
-//! CAVLC/CABAC and 4x4/8x8 transforms. Every in-scope failure rejects the run;
-//! the complete sweep must retain at least 109 exact vectors.
+//! or a failure. The supported scope is progressive 4:2:0/4:2:2/4:4:4 at 8/10
+//! bits with CAVLC/CABAC, 4x4/8x8 transforms and High 4:4:4 Predictive
+//! transform bypass. Every in-scope failure rejects the run; the complete
+//! sweep must retain at least 111 exact vectors.
 
 mod common;
 
@@ -113,6 +114,118 @@ fn framemd5(path: &Path, pix_fmt: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// The pixel format matching an SPS: native sampling and depth.
+fn pix_fmt_of(sps: &rpv_h264::syntax::Sps) -> String {
+    let base = match sps.chroma {
+        0 => "gray",
+        1 => "yuv420p",
+        2 => "yuv422p",
+        3 => "yuv444p",
+        _ => unreachable!(),
+    };
+    if sps.depth_luma == 8 {
+        base.into()
+    } else {
+        format!("{base}{}le", sps.depth_luma)
+    }
+}
+
+/// Byte ranges of an Annex B stream that change output format (sampling,
+/// depth or size) at an access unit, with the pixel format of each. One
+/// FFmpeg invocation converts every frame to one pixel format, so a
+/// stream that changes format is hashed per segment, each in its own
+/// native format. A new format starts at the first NAL unit after the last
+/// slice of the previous picture.
+fn format_segments(data: &[u8]) -> Vec<(std::ops::Range<usize>, String)> {
+    let Ok(nals) = rpv_core::bits::nal_units(data, 0) else {
+        return Vec::new();
+    };
+    let mut sps = std::collections::BTreeMap::new();
+    let mut pps = std::collections::BTreeMap::new();
+    // (start byte, (chroma, depth, width, height), pixel format) per segment.
+    type Format = (u32, u8, u32, u32);
+    let mut segments: Vec<(usize, Format, String)> = Vec::new();
+    let mut au_start = Some(0);
+    for nal in nals {
+        let offset = nal.as_ptr() as usize - data.as_ptr() as usize;
+        let mut start = offset.saturating_sub(3);
+        while start > 0 && data[start - 1] == 0 {
+            start -= 1;
+        }
+        match nal.first().copied().unwrap_or(0) & 31 {
+            1 | 5 => {
+                let picture = (|| {
+                    let pid = rpv_h264::syntax::slice_pps_id(nal).ok()?;
+                    let p: &rpv_h264::syntax::Pps = pps.get(&pid)?;
+                    let s: &rpv_h264::syntax::Sps = sps.get(&p.sps_id)?;
+                    let slice = rpv_h264::syntax::parse_slice(nal, s, p).ok()?;
+                    Some((slice.first_mb, s.clone()))
+                })();
+                if let Some((0, s)) = picture {
+                    let key = (s.chroma, s.depth_luma, s.width, s.height);
+                    if segments.last().is_none_or(|last| last.1 != key) {
+                        let at = if segments.is_empty() {
+                            0
+                        } else {
+                            au_start.unwrap_or(start)
+                        };
+                        segments.push((at, key, pix_fmt_of(&s)));
+                    }
+                }
+                au_start = None;
+            }
+            7 => {
+                au_start.get_or_insert(start);
+                if let Ok(s) = rpv_h264::syntax::parse_sps(nal) {
+                    sps.insert(s.id, s);
+                }
+            }
+            8 => {
+                au_start.get_or_insert(start);
+                if let Ok((_, sid)) = rpv_h264::syntax::pps_ids(nal)
+                    && let Some(s) = sps.get(&sid)
+                    && let Ok(p) = rpv_h264::syntax::parse_pps(nal, s)
+                {
+                    pps.insert(p.id, p);
+                }
+            }
+            _ => {
+                au_start.get_or_insert(start);
+            }
+        }
+    }
+    let ends: Vec<usize> = segments
+        .iter()
+        .skip(1)
+        .map(|s| s.0)
+        .chain([data.len()])
+        .collect();
+    segments
+        .into_iter()
+        .zip(ends)
+        .map(|((start, _, pix), end)| (start..end, pix))
+        .collect()
+}
+
+/// The FFmpeg oracle of a whole vector: one framemd5 run, or one per
+/// format segment of an Annex B stream that changes format.
+fn oracle_frames(path: &Path, pix: &str) -> Vec<(u64, String)> {
+    let data = std::fs::read(path).unwrap();
+    let segments = format_segments(&data);
+    if segments.len() < 2 {
+        return framemd5(path, pix);
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("h264-format-segments");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = Vec::new();
+    for (index, (range, pix)) in segments.into_iter().enumerate() {
+        let part = dir.join(format!("{}.{index}.h264", name(path)));
+        std::fs::write(&part, &data[range]).unwrap();
+        out.extend(framemd5(&part, &pix));
+    }
+    out
+}
+
 /// PSNR (dB) of the software decode against the FFmpeg decode over the
 /// `first` output frames, comparing sample by sample in packed yuv420p.
 fn prefix_psnr(path: &Path, own: &[Vec<u8>], first: usize, pix: &str) -> f64 {
@@ -161,18 +274,7 @@ fn oracle_pix_fmt(path: &Path) -> String {
         if nal.first().copied().unwrap_or(0) & 31 == 7
             && let Ok(sps) = rpv_h264::syntax::parse_sps(nal)
         {
-            let base = match sps.chroma {
-                0 => "gray",
-                1 => "yuv420p",
-                2 => "yuv422p",
-                3 => "yuv444p",
-                _ => unreachable!(),
-            };
-            return if sps.depth_luma == 8 {
-                base.into()
-            } else {
-                format!("{base}{}le", sps.depth_luma)
-            };
+            return pix_fmt_of(&sps);
         }
     }
     "yuv420p".into()
@@ -186,7 +288,7 @@ fn verdict(path: &Path) -> Verdict {
         Err(e) => return Verdict::Diferente(0, 0.0, format!("decode error: {e:?}")),
     };
     let pix = oracle_pix_fmt(path);
-    let oracle = framemd5(path, &pix);
+    let oracle = oracle_frames(path, &pix);
     if own.len() != oracle.len() {
         let first = own.len().min(oracle.len());
         let psnr = prefix_psnr(path, &own, first, &pix);
@@ -231,16 +333,75 @@ fn profile(path: &Path) -> String {
     "?".into()
 }
 
-/// Whether the task declares one Annex B elementary stream inside the
-/// supported scope: CAVLC or CABAC, progressive 4:2:0/4:2:2, 8/10 bit,
-/// 4x4/8x8 transforms, no FMO and no SP/SI slices. This is decided from the vector's own parameter
+/// The NAL units of a vector: the Annex B file itself, or for a container
+/// (the XAVC MXF sample) the parameter sets and packets of its video
+/// stream as the bridge demuxer reads them.
+fn vector_nals(path: &Path) -> Option<Vec<Vec<u8>>> {
+    let data = std::fs::read(path).ok()?;
+    if let Ok(nals) = rpv_core::bits::nal_units(&data, 0) {
+        return Some(nals.into_iter().map(<[u8]>::to_vec).collect());
+    }
+    let mut demux = BridgeDemuxer::open(path).ok()?;
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)?
+        .clone();
+    let mut nals: Vec<Vec<u8>> = Vec::new();
+    let extradata = &info.extradata;
+    let length_size = if extradata.first() == Some(&1) {
+        // avcC: SPS and PPS arrays with 16-bit lengths.
+        let mut at = 6;
+        let take = |count: usize, at: &mut usize, nals: &mut Vec<Vec<u8>>| -> Option<()> {
+            for _ in 0..count {
+                let n = usize::from(u16::from_be_bytes(
+                    extradata.get(*at..*at + 2)?.try_into().ok()?,
+                ));
+                nals.push(extradata.get(*at + 2..*at + 2 + n)?.to_vec());
+                *at += 2 + n;
+            }
+            Some(())
+        };
+        take(usize::from(*extradata.get(5)? & 31), &mut at, &mut nals)?;
+        let count = usize::from(*extradata.get(at)?);
+        at += 1;
+        take(count, &mut at, &mut nals)?;
+        usize::from(extradata.get(4)? & 3) + 1
+    } else {
+        if !extradata.is_empty() {
+            nals.extend(
+                rpv_core::bits::nal_units(extradata, 0)
+                    .ok()?
+                    .into_iter()
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        0
+    };
+    while let Ok(Some(pkt)) = demux.read_packet() {
+        if pkt.stream == info.index {
+            nals.extend(
+                rpv_core::bits::nal_units(&pkt.data, length_size)
+                    .ok()?
+                    .into_iter()
+                    .map(<[u8]>::to_vec),
+            );
+        }
+    }
+    Some(nals)
+}
+
+/// Whether the task declares one elementary stream inside the supported
+/// scope: CAVLC or CABAC, progressive 4:2:0/4:2:2/4:4:4, 8/10 bit, 4x4/8x8
+/// transforms or High 4:4:4 Predictive transform bypass, no FMO and no
+/// SP/SI slices. This is decided from the vector's own parameter
 /// sets and slice headers, independently of what the decoder accepts, so a
 /// parse failure in an unsupported stream cannot count against the proof.
 /// `None` when the scope cannot be determined (the sweep then stays strict
 /// and treats any divergence as a failure).
 fn declared_supported(path: &Path) -> Option<bool> {
-    let data = std::fs::read(path).ok()?;
-    let nals = rpv_core::bits::nal_units(&data, 0).ok()?;
+    let nals = vector_nals(path)?;
+    let nals = nals.iter().map(Vec::as_slice);
     let mut sps = std::collections::BTreeMap::new();
     let mut pps = std::collections::BTreeMap::new();
     let mut saw_slice = false;
@@ -250,7 +411,7 @@ fn declared_supported(path: &Path) -> Option<bool> {
                 let s = rpv_h264::syntax::parse_sps(nal).ok()?;
                 if !matches!(s.chroma, 1..=3)
                     || s.separate_plane
-                    || s.qp_bypass
+                    || s.qp_bypass && s.profile != 244
                     || !matches!(s.depth_luma, 8 | 10)
                     || s.depth_luma != s.depth_chroma
                     || !s.frame_only
@@ -381,8 +542,12 @@ fn sweep(paths: &[PathBuf], full: bool) {
     // whose sample bytes started at the wrong aligned byte after the
     // pcm_alignment_zero_bits.
     // Only the full sweep proves the floor; a filtered run checks vectors.
+    // Task 4.H4 adds the FATE samples lossless.h264 (High 4:4:4 Predictive
+    // 4:2:0 transform bypass, x264 core 68) and
+    // reinit-small_420_8-to-large_444_10.h264 (4:2:0 8 bit, then 4:4:4
+    // 10 bit CABAC from x264 core 129): 111.
     if full {
-        assert!(equal >= 109, "too few vectors equal to the oracle");
+        assert!(equal >= 111, "too few vectors equal to the oracle");
     }
 }
 

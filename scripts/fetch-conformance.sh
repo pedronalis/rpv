@@ -2,6 +2,7 @@
 # Downloads the public decoder conformance vectors into test-data/conformance/<codec>/<source>
 # and verifies them: FATE by an rsync checksum pass against the server, GCS buckets by the
 # server md5, and everything against the pinned scripts/conformance.sha256 once it exists.
+# Selected FATE samples outside the conformance sets go to test-data/fate-samples/<codec>.
 # Usage: scripts/fetch-conformance.sh [--pin]   (--pin rewrites the sha256 manifest)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,6 +12,10 @@ pin=${1:-}
 low='nice -n 10 ionice -c 3'
 
 fate=(h264:h264-conformance hevc:hevc-conformance vp9:vp9-test-vectors av1:av1-test-vectors)
+# 4:2:2/4:4:4, lossless and format-change samples of FATE's h264 directory (task 4.H4).
+samples=(h264:h264/lossless.h264 h264:h264/reinit-small_420_8-to-large_444_10.h264
+         h264:h264/reinit-small_422_9-to-small_420_9.h264
+         h264:h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF)
 gcs=(av1:aom-test-data:av1-1-b8- av1:aom-test-data:av1-1-b10-
      vp9:downloads.webmproject.org:test_data/libvpx/vp90-2-
      vp9:downloads.webmproject.org:test_data/libvpx/vp91-2-
@@ -83,13 +88,25 @@ PY
     expected=$((expected + n))
 done
 
+for entry in "${samples[@]}"; do
+    codec=${entry%%:*} src=${entry#*:}
+    out=$root/test-data/fate-samples/$codec
+    mkdir -p "$out"
+    url=rsync://fate-suite.ffmpeg.org/fate-suite/$src
+    $low rsync -t "$url" "$out/"
+    differ=$(rsync -cn --itemize-changes "$url" "$out/" | grep -c . || true)
+    echo "fate sample $src: differ $differ"
+    [[ $differ == 0 ]] || { echo "FALHA: $src" >&2; exit 1; }
+done
+
 total=$(find "$dest" -type f | wc -l)
 echo "total: listed $expected, local $total"
 [[ $expected == "$total" ]] || { echo "FALHA: arquivos sobrando ou faltando" >&2; exit 1; }
 
 cd "$root"
 if [[ $pin == --pin || ! -f $manifest ]]; then
-    find test-data/conformance -type f -print0 | sort -z | xargs -0 $low sha256sum >"$manifest"
+    find test-data/conformance test-data/fate-samples -type f -print0 | sort -z |
+        xargs -0 $low sha256sum >"$manifest"
     echo "manifesto gravado: $(wc -l <"$manifest") arquivos"
 fi
 $low sha256sum --quiet -c "$manifest"
