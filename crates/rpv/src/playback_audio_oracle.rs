@@ -86,13 +86,16 @@ fn whole_file_pcm_matches_ffmpeg() {
             }
         }
     };
+    let mut rejected = 0usize;
     while let Some(packet) = source.demux.read_packet().unwrap() {
         if packet.stream != stream.index {
             continue;
         }
-        decoder
-            .send(&packet, source.demux.packet_discard_padding())
-            .unwrap();
+        // Like the player (recover_decode) and FFmpeg, a corrupt packet is skipped.
+        match decoder.send(&packet, source.demux.packet_discard_padding()) {
+            Err(Error::Invalid(_)) => rejected += 1,
+            result => result.unwrap(),
+        }
         assert_eq!(
             decoder.backend(),
             "native",
@@ -105,14 +108,14 @@ fn whole_file_pcm_matches_ffmpeg() {
     assert_eq!(
         pipe.read(&mut [0u8; 1]).unwrap(),
         0,
-        "native output is shorter than FFmpeg"
+        "native output is shorter than FFmpeg after {count} samples ({rejected} rejected packets)"
     );
     assert!(oracle.0.wait().unwrap().success());
     assert!(count > 0);
     let rms = (squared / count as f64).sqrt();
     let relative = (squared / energy.max(1e-30)).sqrt();
     eprintln!(
-        "file={} ordinal={ordinal} codec={:?} demux={} backend={} samples={count} first_pts={first_pts:?} last_pts={last_pts:?} peak={peak:.9} rms={rms:.9} relative={relative:.9} lsb16={lsb}",
+        "file={} ordinal={ordinal} codec={:?} demux={} backend={} samples={count} first_pts={first_pts:?} last_pts={last_pts:?} peak={peak:.9} rms={rms:.9} relative={relative:.9} lsb16={lsb} rejected={rejected}",
         path.display(),
         stream.codec,
         source.backend,

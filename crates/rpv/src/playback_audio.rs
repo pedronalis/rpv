@@ -286,12 +286,16 @@ impl Decoder {
         self.collect()
     }
     fn recover(&mut self) {
-        if self.backend() == "native"
-            && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
-        {
-            self.inner = inner;
-        } else {
-            self.inner.decoder().flush();
+        // The WMA decoder drops its bit reservoir itself and keeps the overlap, as FFmpeg
+        // does; a fresh one would lose that overlap and skip two more frames of start delay.
+        if !matches!(self.inner, Inner::Wma(_)) {
+            if self.backend() == "native"
+                && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
+            {
+                self.inner = inner;
+            } else {
+                self.inner.decoder().flush();
+            }
         }
         self.head_skip = 0;
         self.packet_padding = None;
@@ -670,6 +674,56 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(peak <= 2e-6, "{name}: peak {peak}");
         }
+    }
+
+    #[test]
+    fn a_corrupt_wma_packet_keeps_the_decoder_state_like_ffmpeg() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/wma-lsp-reservoir.asf");
+        let mut source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let coding = source.demux.audio_coding(info.index);
+        let mut packets = Vec::new();
+        while let Some(packet) = source.demux.read_packet().unwrap() {
+            if packet.stream == info.index {
+                packets.push(packet);
+            }
+        }
+        let corrupt = packets.len() / 2;
+        packets[corrupt].data.fill(0xff);
+        // rpv-wma continuing past the error is what FFmpeg outputs (rpv-wma's oracle).
+        let mut reference = rpv_wma::Decoder::new(&info, coding).unwrap();
+        let mut expected = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            match reference.decode_packet(&packet.data) {
+                Ok(samples) => expected.extend(samples),
+                Err(Error::Invalid(_)) => assert_eq!(index, corrupt),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        expected.extend(reference.drain());
+        let mut decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        let mut actual = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let result = decoder.send(packet, None);
+            assert_eq!(result.is_err(), index == corrupt, "packet {index}");
+            while let Some(frame) = decoder.receive().unwrap() {
+                actual.extend(frame.samples);
+            }
+        }
+        decoder.finish().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            actual.extend(frame.samples);
+        }
+        assert_eq!(decoder.backend(), "native");
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual == expected);
     }
 
     #[test]
