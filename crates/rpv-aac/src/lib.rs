@@ -1,4 +1,4 @@
-//! AAC-LC decoder.
+//! AAC decoder (LC, HE-AAC v1/v2, Main, LTP, SSR, ER AAC LC/LD).
 //!
 //! Implements the MPEG-4 AAC Low Complexity tool set used by MP4/MKV tracks
 //! (`mp4a` with an AudioSpecificConfig) and by ADTS streams from MPEG-TS:
@@ -9,6 +9,13 @@
 //! data, long/start/short/stop window sequences with sine and KBD shapes,
 //! IMDCT and overlap-add, and FFmpeg's channel order for layouts up to 7.1
 //! plus PCE height-extension layers (top and bottom).
+//!
+//! The other general audio object types FFmpeg decodes share that core: AAC
+//! Main (backward-adaptive frequency-domain prediction), AAC LTP (long-term
+//! prediction through a forward MDCT of the past output), SSR (decoded as LC
+//! with its gain control skipped, as FFmpeg does), and the error resilient
+//! ER AAC LC and ER AAC LD (512-sample frames, low-overlap window) without
+//! resilience tools. ADTS frames may carry several raw data blocks.
 //!
 //! HE-AAC v1/v2 are decoded by the SBR (`sbr`) and Parametric Stereo (`ps`)
 //! modules: explicit and implicit signalling, QMF analysis/synthesis at the
@@ -124,8 +131,6 @@ fn default_layout(config: u8) -> Result<LayoutMap> {
 /// Parsed AudioSpecificConfig.
 struct AudioConfig {
     object_type: u8,
-    /// Indexed channel configuration, 0 when a PCE describes the layout.
-    channel_config: u8,
     sampling_index: usize,
     sample_rate: u32,
     frame_length_short: bool,
@@ -286,7 +291,6 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     let _ = (ext_index, explicit_ps);
     Ok(AudioConfig {
         object_type,
-        channel_config,
         sampling_index,
         sample_rate,
         frame_length_short,
@@ -1098,7 +1102,6 @@ impl Decoder {
         }
         self.apply_audio_config(AudioConfig {
             object_type: header.object_type,
-            channel_config: header.channel_config,
             sampling_index: header.sampling_index,
             sample_rate: header.sample_rate,
             frame_length_short: false,
@@ -1313,7 +1316,6 @@ impl Decoder {
                     };
                     self.apply_audio_config(AudioConfig {
                         object_type: self.object_type,
-                        channel_config: 0,
                         sampling_index,
                         sample_rate,
                         frame_length_short: self.frame_length_short,

@@ -59,7 +59,7 @@ reproduz a diferença conhecida no recorte final de edit-list; não está verde.
 | rpv-vorbis | Ogg/MKV versionados e mutação | Corpus FATE e álbuns reais |
 | rpv-mp3 | Fixture `tests/data/sine.mp3` contra FFmpeg e mutação curta | FATE, arquivos reais, mutação longa |
 | rpv-opus | Fixtures e vetores versionados em `tests/data`; timeline, canais, mutações | Métricas espectrais pesadas já ignoradas, referências completas e arquivos reais |
-| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC v1/v2 e ADTS); episódios reais |
+| rpv-aac | Mono/stereo AAC-LC gerados e versionados; cortes Main/LTP/ER AAC LD de `scripts/fetch-aac-family.sh`; SSR, ER AAC LC e dois blocos por quadro ADTS derivados do LC; hashes fixos da saída LC (`pinned`); mutação MP4/ADTS e da família | Testes FATE (mono/stereo, multicanal, HE-AAC v1/v2, ADTS, Main/LTP/LD inteiros) e hashes fixos LC/HE-AAC; episódios reais |
 | rpv-ac3 | Sintéticos/header e pacote vazio | FATE AC-3/E-AC-3, quatro testes de containers e arquivos reais |
 | rpv-pcm | Layouts sintéticos, raw gerado de seno e containers gerados pelo teste | Mutação longa também pode usar corpus raw local |
 | rpv-alac | Fixtures versionadas 20/32 bits, oráculo multicanal gerado pelo teste e mutação curta | Mutação longa também inclui corpus 16/24 bits gerado |
@@ -76,6 +76,8 @@ padrão; quando invocada, exige `target/fate/aac/al_sbr_ps_06_new.mp4` (SBR+PS),
 sem sucesso silencioso se faltar o vetor. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
 
 ## Fixtures novas versionadas
+
+AAC Main/LTP/ER AAC LD: a FFmpeg 8 não codifica mais Main nem LTP, então `scripts/fetch-aac-family.sh --fixtures` versiona cortes por cópia de stream dos vetores FATE `am00_88`, `am05_44`, `ap05_48` e `er_ad6000np_44_ep0` e do FLV AAC Main do samples.ffmpeg.org (originais em `test-data/aac-family`, fixados em `scripts/aac-family.sha256`), mais um LC sem TNS que o teste de ER AAC LC converte. Todos ficam no limite do LC (pico < 2e-6, RMS < 2e-7).
 
 AAC: tons de 5.120 amostras, mono 44,1 kHz e stereo 48 kHz. Desativar edit list e terminar no limite de bloco evita confundir o oráculo do codec com descarte final do container. Os dois PCM decodificados são comparados integralmente com FFmpeg, mesma contagem, pico < 2e-6 e RMS < 2e-7.
 
