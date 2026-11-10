@@ -124,6 +124,8 @@ fn whole_file_pcm_matches_ffmpeg() {
         Codec::Mp3 => 1. / 32768. + 1e-7,
         Codec::Mp2 => 1e-4,
         Codec::Opus => 0.02,
+        // WMA v1/v2 measured at most 3.6e-7 against FFmpeg (rpv-wma oracle).
+        Codec::Other(ref name) if name == "wmav1" || name == "wmav2" => 2e-6,
         _ => 2e-6,
     };
     assert!(peak <= limit, "PCM peak {peak} exceeds {limit}");
