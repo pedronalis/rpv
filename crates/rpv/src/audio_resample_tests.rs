@@ -558,10 +558,16 @@ fn timestamp_jumps_near_the_tolerance_cut_the_stream_at_most_once() {
         if jump >= tolerance + 1.0 {
             assert_eq!(segments, 2, "jump {jump:.1} must restart once at its pts");
         }
-        // One cut at most: the waveform is disturbed in a single place, a filter length long.
+        // One cut at most: the waveform is disturbed in a single place, a filter length long,
+        // where the tone fades into the gap and restarts from silence. That single band-limited
+        // cut measures at most 1.8x the tone's slope; stacked restarts step further.
         assert!(
             spread < 400,
             "jump {jump:.1}: cuts spread over {spread} frames"
+        );
+        assert!(
+            worst < 2.5,
+            "jump {jump:.1}: a join steps {worst:.2}x the tone's slope"
         );
     }
 }
