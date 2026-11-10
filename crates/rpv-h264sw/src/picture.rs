@@ -583,8 +583,36 @@ fn slice_bounds(slices: &[Slice], pic_size: usize) -> Result<Vec<usize>> {
     Ok(bounds)
 }
 
-/// Decode ordered slices, returning the reconstructed picture before deblocking.
-/// `inter` supplies reference lists per slice; intra-only slices use None.
+/// Reports macroblock rows as they become fully constructed: slices
+/// arrive in address order, so the decoded macroblocks form a growing
+/// prefix of the picture until a slice leaves a gap.
+pub struct RowProgress<'a> {
+    prefix: usize,
+    sink: &'a mut dyn FnMut(&mut Picture, usize) -> Result<()>,
+}
+
+impl<'a> RowProgress<'a> {
+    /// `sink(pic, row)` runs once row `row` and every row above it are
+    /// constructed, before any later macroblock is.
+    pub fn new(sink: &'a mut dyn FnMut(&mut Picture, usize) -> Result<()>) -> Self {
+        Self { prefix: 0, sink }
+    }
+
+    fn mb_done(&mut self, pic: &mut Picture, addr: usize) -> Result<()> {
+        if addr == self.prefix {
+            self.prefix += 1;
+            if self.prefix.is_multiple_of(pic.width_mbs) {
+                (self.sink)(pic, self.prefix / pic.width_mbs - 1)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode ordered slices, returning the reconstructed picture before
+/// deblocking of rows `progress` has not handled. `inter` supplies
+/// reference lists per slice; intra-only slices use None.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_picture(
     sps: &Sps,
     pps: &Pps,
@@ -592,6 +620,7 @@ pub fn decode_picture(
     bitstream: &[u8],
     offsets: &[u32],
     inter: &[Option<&crate::inter::InterCtx<'_>>],
+    progress: &mut RowProgress,
 ) -> Result<Picture> {
     let bounds = slice_bounds(
         slices,
@@ -629,6 +658,7 @@ pub fn decode_picture(
             index as u32,
             bound,
             inter.get(index).copied().flatten(),
+            progress,
         )?;
     }
     if let Some(first_missing) = pic.mb.iter().position(|m| m.slice == u32::MAX) {
@@ -652,6 +682,7 @@ fn decode_slice(
     slice_idx: u32,
     bound: usize,
     inter: Option<&crate::inter::InterCtx<'_>>,
+    progress: &mut RowProgress,
 ) -> Result<()> {
     let scaling = Scaling::new(pps, pic.chroma444);
     let bd = pic.qp_bd_offset();
@@ -718,6 +749,7 @@ fn decode_slice(
                     pic, &mut front, pps, mb_addr, slice_idx, cabac, &scaling, &mut qp, mb_type,
                 )?,
             }
+            progress.mb_done(pic, mb_addr)?;
             mb_addr += 1;
             if !front.end_mb()? {
                 break;
@@ -846,6 +878,7 @@ fn decode_slice(
                 }
             }
         }
+        progress.mb_done(pic, mb_addr)?;
         mb_addr += 1;
         if !front.end_mb()? {
             break;

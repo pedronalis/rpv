@@ -32,7 +32,8 @@ use rpv_core::{ColorInfo, Error, PixelFormat, Plane, VideoDecoder, VideoFrame};
 use rpv_h264::syntax::{Pps, PredWeights, Sps};
 use rpv_h264::{Event, Params, Parser, Picture as ParserPicture};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 fn unsupported(s: &str) -> Error {
     Error::Unsupported(format!("H.264 software: {s}"))
@@ -119,29 +120,215 @@ fn prune_obsolete_missing(events: &mut Vec<Event>) {
     });
 }
 
-/// A fully reconstructed picture: deblocked planes with padding, plus
-/// the per 4x4 block motion data and reference list identities that
-/// B_Direct of later pictures reads as the colocated picture.
-struct Decoded {
+/// One published macroblock row of a decoded picture: its deblocked
+/// samples (16 luma rows, the chroma rows of one macroblock row), the
+/// per 4x4 block motion data and the slice index of its macroblocks.
+struct Band {
+    luma: Box<[u16]>,
+    cb: Box<[u16]>,
+    cr: Box<[u16]>,
+    motion: Box<[picture::Motion]>,
+    mb_slice: Box<[u16]>,
+}
+
+/// A reconstructed picture, shared between its decoding job and the
+/// pictures that reference it. Macroblock rows are published top to
+/// bottom once final (deblocked, including the bottom samples the next
+/// row's filter changes), so later pictures can predict from the top of a
+/// reference while its bottom is still being decoded. Published rows never
+/// change. B_Direct of later pictures reads the motion data and the
+/// reference list identities as the colocated picture.
+pub(crate) struct Decoded {
     metadata: rpv_core::VideoMetadata,
     stride: usize,
     chroma_stride: usize,
-    luma: Vec<u16>,
-    cb: Vec<u16>,
-    cr: Vec<u16>,
-    motion: Vec<picture::Motion>,
-    mb_slice: Vec<u16>,
+    width_mbs: usize,
+    height_mbs: usize,
+    /// Chroma sample rows per macroblock row: 8, or 16 for 4:2:2/4:4:4.
+    chroma_mb_height: usize,
     /// Per slice of the picture: the identity (DPB slot, `u16::MAX` for
     /// none) of its list 0 entries.
     lists: Vec<[u16; 32]>,
+    bands: Vec<OnceLock<Band>>,
+    /// Number of published rows; rows are published in order.
+    published: AtomicUsize,
+    /// The decode stopped before publishing every row.
+    failed: AtomicBool,
+    lock: Mutex<()>,
+    progress: Condvar,
 }
 
 impl Decoded {
+    fn new(sps: &Sps, metadata: rpv_core::VideoMetadata, lists: Vec<[u16; 32]>) -> Self {
+        let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
+        let stride = width_mbs * 16;
+        Self {
+            metadata,
+            stride,
+            chroma_stride: if sps.chroma == 3 { stride } else { stride / 2 },
+            width_mbs,
+            height_mbs,
+            chroma_mb_height: if sps.chroma == 1 { 8 } else { 16 },
+            lists,
+            bands: (0..height_mbs).map(|_| OnceLock::new()).collect(),
+            published: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            progress: Condvar::new(),
+        }
+    }
+
+    /// Non-existing pictures of frame number gaps: gray fill, matching the
+    /// concealment of the software oracle without a prior reference, and
+    /// zeroed motion data (every block of the concealed picture seems to
+    /// reference index zero).
+    fn gray(sps: &Sps, metadata: rpv_core::VideoMetadata, slices: usize) -> Self {
+        let decoded = Self::new(sps, metadata, vec![[u16::MAX; 32]; slices]);
+        let gray = 1u16 << (sps.depth_luma - 1);
+        for row in 0..decoded.height_mbs {
+            decoded.publish(
+                row,
+                Band {
+                    luma: vec![gray; decoded.stride * 16].into(),
+                    cb: vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                    cr: vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                    motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
+                    mb_slice: vec![0; decoded.width_mbs].into(),
+                },
+            );
+        }
+        decoded
+    }
+
+    /// A complete picture from contiguous planes (tests).
+    #[cfg(test)]
+    fn from_planes(sps: &Sps, luma: &[u16], cb: &[u16], cr: &[u16]) -> Self {
+        let decoded = Self::new(sps, metadata_of(sps, Default::default()), Vec::new());
+        let (s, cs, ch, w) = (
+            decoded.stride,
+            decoded.chroma_stride,
+            decoded.chroma_mb_height,
+            decoded.width_mbs,
+        );
+        for r in 0..decoded.height_mbs {
+            decoded.publish(
+                r,
+                Band {
+                    luma: luma[r * 16 * s..(r + 1) * 16 * s].into(),
+                    cb: cb[r * ch * cs..(r + 1) * ch * cs].into(),
+                    cr: cr[r * ch * cs..(r + 1) * ch * cs].into(),
+                    motion: vec![picture::Motion::default(); w * 16].into(),
+                    mb_slice: vec![0; w].into(),
+                },
+            );
+        }
+        decoded
+    }
+
     fn storage_bytes(&self) -> usize {
-        (self.luma.capacity() + self.cb.capacity() + self.cr.capacity()) * 2
-            + self.motion.capacity() * std::mem::size_of::<picture::Motion>()
-            + self.mb_slice.capacity() * 2
+        let mbs = self.width_mbs * self.height_mbs;
+        (self.stride * 16 + 2 * self.chroma_stride * self.chroma_mb_height) * self.height_mbs * 2
+            + mbs * 16 * std::mem::size_of::<picture::Motion>()
+            + mbs * 2
             + self.lists.capacity() * 64
+    }
+
+    fn band(&self, row: usize) -> &Band {
+        self.bands[row]
+            .get()
+            .expect("macroblock row read before it was published")
+    }
+
+    /// Sample row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), from column 0 to
+    /// the coded width. The caller has waited for the row.
+    pub(crate) fn row(&self, p: usize, y: usize) -> &[u16] {
+        if p == 0 {
+            let at = (y % 16) * self.stride;
+            &self.band(y / 16).luma[at..at + self.stride]
+        } else {
+            let band = self.band(y / self.chroma_mb_height);
+            let at = (y % self.chroma_mb_height) * self.chroma_stride;
+            let plane = if p == 1 { &band.cb } else { &band.cr };
+            &plane[at..at + self.chroma_stride]
+        }
+    }
+
+    /// The 16 motion entries of macroblock `mb`, which must be published.
+    pub(crate) fn mb_motion(&self, mb: usize) -> &[picture::Motion] {
+        let x = mb % self.width_mbs;
+        &self.band(mb / self.width_mbs).motion[x * 16..x * 16 + 16]
+    }
+
+    /// Slice index of macroblock `mb`, `None` outside the picture.
+    pub(crate) fn mb_slice(&self, mb: usize) -> Option<u16> {
+        (mb < self.width_mbs * self.height_mbs)
+            .then(|| self.band(mb / self.width_mbs).mb_slice[mb % self.width_mbs])
+    }
+
+    pub(crate) fn mb_rows(&self) -> usize {
+        self.height_mbs
+    }
+
+    /// Blocks until macroblock rows `0..rows` are published; fails when the
+    /// picture's decode stopped first.
+    pub(crate) fn wait_rows(&self, rows: usize) -> Result<()> {
+        let rows = rows.min(self.height_mbs);
+        if self.published.load(Ordering::Acquire) >= rows {
+            return Ok(());
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.published.load(Ordering::Acquire) >= rows {
+                return Ok(());
+            }
+            if self.failed.load(Ordering::Acquire) {
+                return Err(invalid("reference picture failed to decode"));
+            }
+            guard = self.progress.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn publish(&self, row: usize, band: Band) {
+        debug_assert_eq!(row, self.published.load(Ordering::Relaxed));
+        if self.bands[row].set(band).is_ok() {
+            self.published.store(row + 1, Ordering::Release);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.progress.notify_all();
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.progress.notify_all();
+    }
+
+    fn complete(&self) -> bool {
+        self.published.load(Ordering::Acquire) == self.height_mbs
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire) && !self.complete()
+    }
+}
+
+/// Copies the final row `r` of a constructed, deblocked picture.
+fn band_of(pic: &picture::Picture, r: usize) -> Band {
+    let (s, cs, ch, w) = (
+        pic.stride,
+        pic.chroma_stride,
+        pic.chroma_mb_height,
+        pic.width_mbs,
+    );
+    Band {
+        luma: pic.luma[r * 16 * s..(r + 1) * 16 * s].into(),
+        cb: pic.cb[r * ch * cs..(r + 1) * ch * cs].into(),
+        cr: pic.cr[r * ch * cs..(r + 1) * ch * cs].into(),
+        motion: pic.motion[r * w * 16..(r + 1) * w * 16].into(),
+        mb_slice: pic.mb[r * w..(r + 1) * w]
+            .iter()
+            .map(|m| m.slice as u16)
+            .collect(),
     }
 }
 
@@ -182,15 +369,52 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
     Ok(())
 }
 
-/// Reconstructs one picture from the parser's bitstream (clauses 8.3,
-/// 8.4 and 8.5) and applies the deblocking filter.
-fn decode_one(
+/// Marks the output picture failed unless the job published every row,
+/// so pictures waiting on it never block forever (errors, cancellation,
+/// a dropped job or a panic alike).
+struct Completion(Arc<Decoded>);
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if !self.0.complete() {
+            self.0.fail();
+        }
+    }
+}
+
+/// The pixel reconstruction of one picture (clauses 8.3, 8.4 and 8.5) and
+/// its deblocking filter, with every input owned so that it can run on a
+/// worker thread. Everything that can be refused without decoding the
+/// slice data was checked when the job was prepared.
+struct Job {
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    pic: ParserPicture,
+    /// Reference pictures, in the order the parser reports them.
+    refs: Vec<Arc<Decoded>>,
+    meta: Vec<refs::RefMeta>,
+    /// Per slice: the flattened reference lists, the colocated picture
+    /// (index into `refs`, long-term flag) and the weight table flag.
+    lists0: Vec<Vec<u32>>,
+    lists1: Vec<Vec<u32>>,
+    colocated: Vec<Option<(usize, bool)>>,
+    use_weights: Vec<bool>,
+    out: Completion,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Validates one picture against the scope, the memory budget and its
+/// references and builds its reference lists. Returns the shared output
+/// picture and, unless the picture is a gray gap filler that is complete
+/// already, the job that reconstructs it.
+fn prepare(
     slots: &HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
-    sps: &Sps,
-    pps: &Pps,
-    pic: &ParserPicture,
-) -> Result<Decoded> {
-    check_scope(sps, pps, pic)?;
+    sps: &Arc<Sps>,
+    pps: &Arc<Pps>,
+    pic: ParserPicture,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Arc<Decoded>, Option<Job>)> {
+    check_scope(sps, pps, &pic)?;
     let retained: usize = slots.values().map(|(_, d)| d.storage_bytes()).sum();
     let scratch = picture_storage_budget(sps, pic.slices.len())?;
     if scratch > MAX_RECONSTRUCTION_BYTES.saturating_sub(retained) {
@@ -198,28 +422,14 @@ fn decode_one(
             "aggregate DPB/reconstruction memory budget exceeded",
         ));
     }
-    let stride = sps.width_mbs as usize * 16;
-    let chroma_stride = if sps.chroma == 3 { stride } else { stride / 2 };
-    let chroma_rows = sps.height_map_units as usize * if sps.chroma == 1 { 8 } else { 16 };
-    let coded = (stride, sps.height_map_units as usize * 16);
     if pic.missing {
-        // Non-existing pictures of frame number gaps: gray fill, matching
-        // the concealment of the software oracle without a prior
-        // reference, and zeroed motion data (every block of the
-        // concealed picture seems to reference index zero).
-        let gray = 1u16 << (sps.depth_luma - 1);
-        return Ok(Decoded {
-            metadata: metadata_of(sps, pic.hdr),
-            stride,
-            chroma_stride,
-            luma: vec![gray; stride * coded.1],
-            cb: vec![gray; chroma_stride * chroma_rows],
-            cr: vec![gray; chroma_stride * chroma_rows],
-            motion: vec![picture::Motion::default(); coded.0 / 16 * coded.1 / 16 * 16],
-            mb_slice: vec![0; coded.0 / 16 * coded.1 / 16],
-            lists: vec![[u16::MAX; 32]; pic.slices.len()],
-        });
+        let metadata = metadata_of(sps, pic.hdr);
+        return Ok((
+            Arc::new(Decoded::gray(sps, metadata, pic.slices.len())),
+            None,
+        ));
     }
+    let shape = Decoded::new(sps, metadata_of(sps, pic.hdr), Vec::new());
     // Reference metadata and pictures of this picture's DPB view, in the
     // order the parser reports the references.
     let meta: Vec<refs::RefMeta> = pic
@@ -243,26 +453,15 @@ fn decode_one(
             || reference_sps.depth_luma != sps.depth_luma
             || reference_sps.depth_chroma != sps.depth_chroma
             || reference_sps.chroma != sps.chroma
-            || decoded.stride != coded.0
-            || decoded.chroma_stride != chroma_stride
-            || decoded.luma.len() != coded.0 * coded.1
-            || decoded.cb.len() != chroma_stride * chroma_rows
-            || decoded.cr.len() != chroma_stride * chroma_rows
-            || decoded.motion.len() != coded.0 * coded.1 / 16
-            || decoded.mb_slice.len() != coded.0 * coded.1 / 256
+            || decoded.stride != shape.stride
+            || decoded.chroma_stride != shape.chroma_stride
+            || decoded.width_mbs != shape.width_mbs
+            || decoded.height_mbs != shape.height_mbs
+            || decoded.chroma_mb_height != shape.chroma_mb_height
         {
             return Err(unsupported("incompatible SPS/reference geometry or depth"));
         }
-        ref_pics.push(mc::RefPic {
-            luma: &decoded.luma,
-            cb: &decoded.cb,
-            cr: &decoded.cr,
-            stride: decoded.stride,
-            width: coded.0,
-            height: coded.1,
-            chroma_height: chroma_rows,
-            depth: sps.depth_luma as u32,
-        });
+        ref_pics.push(decoded.clone());
     }
     let default_weights = PredWeights {
         luma_log2: 0,
@@ -271,19 +470,16 @@ fn decode_one(
         chroma: [[[(1, 0); 2]; 32]; 2],
     };
     let curr_poc = pic.header.PicOrderCnt[0];
-    // Per slice: the flattened reference lists, the colocated picture of B
-    // slices, the weight table flag and the list 0 identities. The contexts
-    // borrow them, so they live for the whole picture decode.
     let mut lists0 = Vec::with_capacity(pic.slices.len());
     let mut lists1 = Vec::with_capacity(pic.slices.len());
-    let mut colocateds = Vec::with_capacity(pic.slices.len());
+    let mut colocated = Vec::with_capacity(pic.slices.len());
     let mut use_weights = Vec::with_capacity(pic.slices.len());
     let mut lists = Vec::with_capacity(pic.slices.len());
     for slice in &pic.slices {
         if slice.kind % 5 == 2 {
             lists0.push(Vec::new());
             lists1.push(Vec::new());
-            colocateds.push(None);
+            colocated.push(None);
             use_weights.push(false);
             lists.push([u16::MAX; 32]);
             continue;
@@ -291,8 +487,8 @@ fn decode_one(
         let (l0, l1) = refs::build_lists(sps, slice, &meta, curr_poc)?;
         // The modification syntax can leave "no picture" entries; the
         // builder already concealed them, so flatten the picture indices.
-        lists0.push(l0.iter().map(|e| e.unwrap_or(0)).collect());
-        lists1.push(l1.iter().map(|e| e.unwrap_or(0)).collect());
+        lists0.push(l0.iter().map(|e| e.unwrap_or(0)).collect::<Vec<u32>>());
+        lists1.push(l1.iter().map(|e| e.unwrap_or(0)).collect::<Vec<u32>>());
         let weights = slice.weights.as_deref().unwrap_or(&default_weights);
         use_weights.push(slice_active(slice).iter().any(|&(list, n)| {
             (0..n).any(|i| {
@@ -308,18 +504,13 @@ fn decode_one(
                 .unwrap()
                 .first()
                 .ok_or_else(|| invalid("B slice without list 1"))?;
-            let slot = meta[entry as usize].slot;
-            let (_, decoded) = slots
-                .get(&slot)
-                .ok_or_else(|| invalid("colocated slot not decoded yet"))?;
-            colocateds.push(Some(inter::Colocated {
-                motion: &decoded.motion,
-                lists: &decoded.lists,
-                mb_slice: &decoded.mb_slice,
-                long_term: meta[entry as usize].long.is_some(),
-            }));
+            let entry = entry as usize;
+            if entry >= ref_pics.len() {
+                return Err(invalid("colocated slot not decoded yet"));
+            }
+            colocated.push(Some((entry, meta[entry].long.is_some())));
         } else {
-            colocateds.push(None);
+            colocated.push(None);
         }
         let mut identity = [u16::MAX; 32];
         for (i, &e) in lists0.last().unwrap().iter().enumerate() {
@@ -327,52 +518,148 @@ fn decode_one(
         }
         lists.push(identity);
     }
-    let mut ctxs = Vec::with_capacity(pic.slices.len());
-    for (index, slice) in pic.slices.iter().enumerate() {
-        if slice.kind % 5 == 2 {
-            ctxs.push(None);
-            continue;
-        }
-        ctxs.push(Some(inter::InterCtx {
+    let out = Arc::new(Decoded { lists, ..shape });
+    let job = Job {
+        sps: sps.clone(),
+        pps: pps.clone(),
+        pic,
+        refs: ref_pics,
+        meta,
+        lists0,
+        lists1,
+        colocated,
+        use_weights,
+        out: Completion(out.clone()),
+        cancel: cancel.clone(),
+    };
+    Ok((out, Some(job)))
+}
+
+impl Job {
+    /// Reconstructs the picture, deblocking each macroblock row once the
+    /// row below it is constructed and publishing each row once final.
+    fn run(self) -> Result<()> {
+        let Job {
             sps,
             pps,
-            slice,
-            refs: &ref_pics,
-            meta: &meta,
-            list0: &lists0[index],
-            list1: &lists1[index],
-            col: colocateds[index].as_ref(),
-            poc: curr_poc,
-            use_weight: use_weights[index],
-            weights: slice.weights.as_deref().unwrap_or(&default_weights),
-        }));
+            pic,
+            refs,
+            meta,
+            lists0,
+            lists1,
+            colocated,
+            use_weights,
+            out,
+            cancel,
+        } = self;
+        let (sps, pps, out) = (&*sps, &*pps, &*out.0);
+        let chroma_rows = out.height_mbs * out.chroma_mb_height;
+        let ref_pics: Vec<mc::RefPic> = refs
+            .iter()
+            .map(|decoded| mc::RefPic {
+                planes: mc::Planes::Banded(decoded),
+                stride: decoded.stride,
+                chroma_stride: decoded.chroma_stride,
+                width: decoded.stride,
+                height: decoded.height_mbs * 16,
+                chroma_width: decoded.chroma_stride,
+                chroma_height: chroma_rows,
+                depth: sps.depth_luma as u32,
+            })
+            .collect();
+        let colocateds: Vec<Option<inter::Colocated>> = colocated
+            .iter()
+            .map(|c| {
+                c.map(|(entry, long_term)| inter::Colocated {
+                    source: inter::ColSource::Banded(&refs[entry]),
+                    lists: &refs[entry].lists,
+                    long_term,
+                })
+            })
+            .collect();
+        let default_weights = PredWeights {
+            luma_log2: 0,
+            chroma_log2: 0,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        let curr_poc = pic.header.PicOrderCnt[0];
+        let mut ctxs = Vec::with_capacity(pic.slices.len());
+        for (index, slice) in pic.slices.iter().enumerate() {
+            if slice.kind % 5 == 2 {
+                ctxs.push(None);
+                continue;
+            }
+            ctxs.push(Some(inter::InterCtx {
+                sps,
+                pps,
+                slice,
+                refs: &ref_pics,
+                meta: &meta,
+                list0: &lists0[index],
+                list1: &lists1[index],
+                col: colocateds[index].as_ref(),
+                poc: curr_poc,
+                use_weight: use_weights[index],
+                weights: slice.weights.as_deref().unwrap_or(&default_weights),
+            }));
+        }
+        let ctx_refs: Vec<Option<&inter::InterCtx<'_>>> = ctxs.iter().map(|c| c.as_ref()).collect();
+        let offsets = [pps.chroma_qp as i32, pps.second_chroma_qp as i32];
+        // Deblocking a row changes the three bottom sample rows of the
+        // row above, and intra prediction of the next row reads the
+        // unfiltered bottom row: filter row r-1 once row r is
+        // constructed, and publish row r-2, final from then on.
+        let mut sink = |frame: &mut picture::Picture, row: usize| -> Result<()> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(invalid("picture decode cancelled"));
+            }
+            if row >= 1 {
+                deblock::deblock_row(frame, row - 1, offsets);
+            }
+            if row >= 2 {
+                out.publish(row - 2, band_of(frame, row - 2));
+            }
+            Ok(())
+        };
+        let mut progress = picture::RowProgress::new(&mut sink);
+        let mut frame = picture::decode_picture(
+            sps,
+            pps,
+            &pic.slices,
+            &pic.bitstream,
+            &pic.offsets,
+            &ctx_refs,
+            &mut progress,
+        )?;
+        let rows = frame.height_mbs;
+        deblock::deblock_row(&mut frame, rows - 1, offsets);
+        for row in out.published.load(Ordering::Relaxed)..rows {
+            out.publish(row, band_of(&frame, row));
+        }
+        Ok(())
     }
-    // The contexts borrow `ref_pics` and the decoded references; decode
-    // before returning them to the mutable decoder state.
-    let ctx_refs: Vec<Option<&inter::InterCtx<'_>>> = ctxs.iter().map(|c| c.as_ref()).collect();
-    let mut frame = picture::decode_picture(
-        sps,
-        pps,
-        &pic.slices,
-        &pic.bitstream,
-        &pic.offsets,
-        &ctx_refs,
+}
+
+/// Reconstructs one picture on the calling thread.
+#[cfg(test)]
+fn decode_one(
+    slots: &HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    sps: &Sps,
+    pps: &Pps,
+    pic: &ParserPicture,
+) -> Result<Decoded> {
+    let (decoded, job) = prepare(
+        slots,
+        &Arc::new(sps.clone()),
+        &Arc::new(pps.clone()),
+        pic.clone(),
+        &Arc::new(AtomicBool::new(false)),
     )?;
-    deblock::deblock_picture(
-        &mut frame,
-        [pps.chroma_qp as i32, pps.second_chroma_qp as i32],
-    );
-    Ok(Decoded {
-        metadata: metadata_of(sps, pic.hdr),
-        stride,
-        chroma_stride,
-        luma: frame.luma,
-        cb: frame.cb,
-        cr: frame.cr,
-        motion: frame.motion,
-        mb_slice: frame.mb.iter().map(|m| m.slice as u16).collect(),
-        lists,
-    })
+    if let Some(job) = job {
+        job.run()?;
+    }
+    Ok(Arc::into_inner(decoded).expect("job finished"))
 }
 
 /// Per list of one slice: the list index and its active reference count.
@@ -424,33 +711,21 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
     let (luma_x, luma_y) = (sx * sps.crop[0] as usize, sy * sps.crop[2] as usize);
     let (chroma_x, chroma_y) = (sps.crop[0] as usize, sps.crop[2] as usize);
     let mut planes = Vec::with_capacity(3);
-    for (src, src_stride, width, height, off_x, off_y) in [
-        (&decoded.luma, decoded.stride, w, h, luma_x, luma_y),
-        (
-            &decoded.cb,
-            decoded.chroma_stride,
-            cw,
-            ch,
-            chroma_x,
-            chroma_y,
-        ),
-        (
-            &decoded.cr,
-            decoded.chroma_stride,
-            cw,
-            ch,
-            chroma_x,
-            chroma_y,
-        ),
+    for (p, width, height, off_x, off_y) in [
+        (0, w, h, luma_x, luma_y),
+        (1, cw, ch, chroma_x, chroma_y),
+        (2, cw, ch, chroma_x, chroma_y),
     ] {
-        let mut data = Vec::with_capacity(width * height * bytes);
-        for row in 0..height {
-            let at = (off_y + row) * src_stride + off_x;
+        let mut data = vec![0u8; width * height * bytes];
+        for (row, dst) in data.chunks_exact_mut(width * bytes).enumerate() {
+            let src = &decoded.row(p, off_y + row)[off_x..off_x + width];
             if bytes == 1 {
-                data.extend(src[at..at + width].iter().map(|&s| s as u8));
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s as u8;
+                }
             } else {
-                for &sample in &src[at..at + width] {
-                    data.extend_from_slice(&sample.to_le_bytes());
+                for (d, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *d = s.to_le_bytes();
                 }
             }
         }
@@ -481,42 +756,109 @@ type HeldPicture = (Arc<Sps>, Arc<Decoded>, i64);
 
 enum QueuedFrame {
     Ready(VideoFrame),
+    /// An output whose picture another thread is still decoding; it
+    /// counts against the output budget exactly like a ready frame.
+    Pending(HeldPicture),
     Held(HeldPicture),
 }
 impl QueuedFrame {
     fn bytes(&self) -> usize {
         match self {
             Self::Ready(frame) => frame.planes.iter().map(|p| p.data.len()).sum(),
-            Self::Held((sps, _, _)) => output_bytes(sps).expect("validated output geometry"),
+            Self::Pending((sps, _, _)) | Self::Held((sps, _, _)) => {
+                output_bytes(sps).expect("validated output geometry")
+            }
         }
     }
     fn materialize(self) -> VideoFrame {
         match self {
             Self::Ready(frame) => frame,
-            Self::Held((sps, decoded, pts)) => crop(&decoded, &sps, pts),
-        }
-    }
-    #[cfg(test)]
-    fn identity(&self) -> u64 {
-        match self {
-            Self::Ready(frame) => frame.identity(),
-            Self::Held(_) => panic!("expected ready frame"),
+            Self::Pending((sps, decoded, pts)) | Self::Held((sps, decoded, pts)) => {
+                crop(&decoded, &sps, pts)
+            }
         }
     }
 }
 
+/// An output queue entry and the batch (`send`/`finish` call) that
+/// queued it.
+struct Queued {
+    batch: u64,
+    frame: QueuedFrame,
+}
+impl Queued {
+    #[cfg(test)]
+    fn identity(&self) -> u64 {
+        match &self.frame {
+            QueuedFrame::Ready(frame) => frame.identity(),
+            _ => panic!("expected ready frame"),
+        }
+    }
+}
+
+/// The input of one batch, kept until the batch is confirmed so that it
+/// can be replayed.
+enum Input {
+    Packet(rpv_core::Packet),
+    Finish,
+}
+
+/// The decoder state before a batch, restored when one of the batch's
+/// pictures fails on a worker thread.
+struct Snapshot {
+    parser: Parser,
+    sps: BTreeMap<u8, Arc<Sps>>,
+    pps: BTreeMap<u8, Arc<Pps>>,
+    slots: HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    checkpoint: Vec<HeldPicture>,
+    unoutput: HashSet<u8>,
+    recovering: bool,
+}
+
+/// One `send`/`finish` call of the threaded mode whose pictures are not
+/// all decoded yet. Its outputs stay queued until it and every earlier
+/// batch are confirmed.
+struct Batch {
+    seq: u64,
+    snapshot: Snapshot,
+    input: Input,
+    pictures: Vec<Arc<Decoded>>,
+}
+
+/// More unconfirmed batches than this block the caller until the oldest
+/// pictures finish, bounding the retained inputs and snapshots.
+const MAX_BATCHES: usize = 16;
+
 /// Software H.264 `VideoDecoder` on top of the `rpv-h264` parser.
+///
+/// With more than one thread, pictures are reconstructed on worker
+/// threads while the caller keeps parsing: each picture publishes its
+/// macroblock rows as they become final and pictures that reference it
+/// wait per row (frame threading). Errors of the slice data only show up
+/// on the workers; the decoder then restores the state before the first
+/// failed batch and replays the retained inputs on the calling thread, so
+/// the output frames and the internal state are those of one thread.
 pub struct Decoder {
     parser: Parser,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
     /// Decoded pictures per DPB slot, with the SPS needed to crop them.
     slots: HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
-    frames: VecDeque<QueuedFrame>,
+    frames: VecDeque<Queued>,
     checkpoint: Vec<HeldPicture>,
     unoutput: HashSet<u8>,
     queued_bytes: usize,
     recovering: bool,
+    threads: usize,
+    /// Batch sequence number of the current call.
+    seq: u64,
+    batches: VecDeque<Batch>,
+    running: VecDeque<std::thread::JoinHandle<()>>,
+    /// Inputs are being replayed on the calling thread.
+    replaying: bool,
+    /// A worker failure was found where an error is being handled.
+    rollback: bool,
+    cancel: Arc<AtomicBool>,
     #[cfg(test)]
     decoded_attempts: usize,
 }
@@ -534,14 +876,64 @@ impl Decoder {
             unoutput: HashSet::new(),
             queued_bytes: 0,
             recovering: false,
+            threads: 1,
+            seq: 0,
+            batches: VecDeque::new(),
+            running: VecDeque::new(),
+            replaying: false,
+            rollback: false,
+            cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             decoded_attempts: 0,
         })
     }
 
+    /// Sets the number of pictures decoded concurrently: 1 to 4, or 0 for
+    /// automatic (the available parallelism, at most 4). The output is
+    /// identical for every count. Takes effect for the following calls.
+    pub fn set_threads(&mut self, threads: usize) -> Result<()> {
+        let threads = match threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            1..=4 => threads,
+            _ => return Err(unsupported("thread count above 4")),
+        };
+        if threads == 1 {
+            // Pending pictures must not wait for a replay that the
+            // single-threaded path never performs.
+            self.settle()?;
+        }
+        self.threads = threads;
+        Ok(())
+    }
+
+    fn parallel(&self) -> bool {
+        self.threads > 1 && !self.replaying
+    }
+
     /// Signals the end of the stream; pending pictures are decoded and
     /// queued, mirroring `BridgeVideoDecoder::finish`.
     pub fn finish(&mut self) -> Result<()> {
+        if !self.parallel() {
+            return self.finish_inner();
+        }
+        self.reap();
+        if self.any_failed() {
+            return self.replay(Some(Input::Finish));
+        }
+        self.begin_batch(Input::Finish);
+        let result = self.finish_inner();
+        if self.rollback {
+            return self.replay(None);
+        }
+        // Every picture completes at the end of the stream.
+        self.drain();
+        if self.any_failed() {
+            return self.replay(None);
+        }
+        result
+    }
+
+    fn finish_inner(&mut self) -> Result<()> {
         if self.recovering {
             return Ok(());
         }
@@ -549,6 +941,9 @@ impl Decoder {
         let mut events = match self.parser.end_access_unit() {
             Ok(events) => events,
             Err(error) => {
+                if self.barrier() {
+                    return Err(error);
+                }
                 self.preserve_checkpoint();
                 self.reset_references(false);
                 return Err(error);
@@ -556,6 +951,9 @@ impl Decoder {
         };
         events.extend(self.parser.flush());
         let result = self.handle(events);
+        if self.rollback {
+            return result;
+        }
         if result.is_err() {
             self.preserve_checkpoint();
         } else {
@@ -580,7 +978,10 @@ impl Decoder {
         for picture in self.checkpoint.drain(..) {
             let frame = QueuedFrame::Held(picture);
             self.queued_bytes += frame.bytes();
-            self.frames.push_back(frame);
+            self.frames.push_back(Queued {
+                batch: self.seq,
+                frame,
+            });
         }
         debug_assert!(self.frames.len() <= MAX_OUTPUT_FRAMES);
         debug_assert!(self.queued_bytes <= MAX_OUTPUT_BYTES);
@@ -593,7 +994,7 @@ impl Decoder {
             .values()
             .map(|(_, d)| d)
             .chain(self.checkpoint.iter().map(|(_, d, _)| d))
-            .chain(self.frames.iter().filter_map(|f| match f {
+            .chain(self.frames.iter().filter_map(|f| match &f.frame {
                 QueuedFrame::Held((_, d, _)) => Some(d),
                 _ => None,
             }));
@@ -609,11 +1010,33 @@ impl Decoder {
         self.unoutput.clear();
     }
 
+    /// Output queue entries and bytes that count against the budgets. In
+    /// the threaded mode the entries of earlier unconfirmed batches are
+    /// held back from `receive`; one thread would have handed them out
+    /// already, so they do not count.
+    fn queue_usage(&self) -> (usize, usize) {
+        let Some(oldest) = self.batches.front().map(|b| b.seq) else {
+            return (self.frames.len(), self.queued_bytes);
+        };
+        let held: Vec<_> = self
+            .frames
+            .iter()
+            .filter(|f| f.batch >= oldest && f.batch < self.seq)
+            .collect();
+        (
+            self.frames.len() - held.len(),
+            self.queued_bytes - held.iter().map(|f| f.frame.bytes()).sum::<usize>(),
+        )
+    }
+
     fn handle(&mut self, events: Vec<Event>) -> Result<()> {
         let count = self.frames.len();
         let bytes = self.queued_bytes;
         let result = self.handle_inner(events);
         if result.is_err() {
+            if self.barrier() {
+                return result;
+            }
             self.frames.truncate(count);
             self.queued_bytes = bytes;
             self.reset_references(true);
@@ -667,20 +1090,30 @@ impl Decoder {
                                 output_bytes(&self.slots[slot].0).expect("validated geometry")
                             })
                             .sum();
-                        if self.frames.len() + self.unoutput.len() >= MAX_OUTPUT_FRAMES
+                        let (queued, queued_bytes) = self.queue_usage();
+                        if queued + self.unoutput.len() >= MAX_OUTPUT_FRAMES
                             || output_bytes(&sps)?
-                                > MAX_OUTPUT_BYTES.saturating_sub(self.queued_bytes + pending_bytes)
+                                > MAX_OUTPUT_BYTES.saturating_sub(queued_bytes + pending_bytes)
                         {
                             return Err(unsupported(
                                 "complete picture/output credit budget exceeded",
                             ));
                         }
                     }
-                    let decoded = Arc::new(decode_one(&self.slots, &sps, &pps, &pic)?);
-                    if !pic.missing {
-                        self.unoutput.insert(pic.slot);
+                    let slot = pic.slot;
+                    let missing = pic.missing;
+                    let (decoded, job) = prepare(&self.slots, &sps, &pps, pic, &self.cancel)?;
+                    if let Some(job) = job {
+                        if self.parallel() {
+                            self.spawn(job);
+                        } else {
+                            job.run()?;
+                        }
                     }
-                    if self.slots.insert(pic.slot, (sps, decoded)).is_some() {
+                    if !missing {
+                        self.unoutput.insert(slot);
+                    }
+                    if self.slots.insert(slot, (sps, decoded)).is_some() {
                         return Err(invalid("slot reused before it was freed"));
                     }
                 }
@@ -693,13 +1126,21 @@ impl Decoder {
                         .get(&slot)
                         .ok_or_else(|| invalid("output of an unknown slot"))?;
                     let bytes = output_bytes(sps)?;
-                    if self.frames.len() >= MAX_OUTPUT_FRAMES
-                        || bytes > MAX_OUTPUT_BYTES.saturating_sub(self.queued_bytes)
+                    let (queued, queued_bytes) = self.queue_usage();
+                    if queued >= MAX_OUTPUT_FRAMES
+                        || bytes > MAX_OUTPUT_BYTES.saturating_sub(queued_bytes)
                     {
                         return Err(unsupported("decoded output queue budget exceeded"));
                     }
-                    self.frames
-                        .push_back(QueuedFrame::Ready(crop(decoded, sps, pts)));
+                    let frame = if decoded.complete() {
+                        QueuedFrame::Ready(crop(decoded, sps, pts))
+                    } else {
+                        QueuedFrame::Pending((sps.clone(), decoded.clone(), pts))
+                    };
+                    self.frames.push_back(Queued {
+                        batch: self.seq,
+                        frame,
+                    });
                     self.unoutput.remove(&slot);
                     self.queued_bytes += bytes;
                 }
@@ -711,14 +1152,164 @@ impl Decoder {
         }
         Ok(())
     }
-}
 
-impl VideoDecoder for Decoder {
-    fn send(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
+    /// Starts a picture on a worker thread, first waiting for the oldest
+    /// running picture when every thread is busy.
+    fn spawn(&mut self, job: Job) {
+        while self.running.len() >= self.threads {
+            if let Some(handle) = self.running.pop_front() {
+                let _ = handle.join();
+            }
+        }
+        let Some(batch) = self.batches.back_mut() else {
+            // Every threaded call opens a batch first; never reached.
+            let _ = job.run();
+            return;
+        };
+        batch.pictures.push(job.out.0.clone());
+        // A job that cannot start is dropped, which marks its picture
+        // failed: the batch is then replayed on the calling thread.
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("h264sw-picture".into())
+            .spawn(move || {
+                let _ = job.run();
+            })
+        {
+            self.running.push_back(handle);
+        }
+    }
+
+    fn begin_batch(&mut self, input: Input) {
+        if self.batches.len() >= MAX_BATCHES {
+            self.drain();
+        }
+        self.seq += 1;
+        self.batches.push_back(Batch {
+            seq: self.seq,
+            snapshot: Snapshot {
+                parser: self.parser.clone(),
+                sps: self.sps.clone(),
+                pps: self.pps.clone(),
+                slots: self.slots.clone(),
+                checkpoint: self.checkpoint.clone(),
+                unoutput: self.unoutput.clone(),
+                recovering: self.recovering,
+            },
+            input,
+            pictures: Vec::new(),
+        });
+    }
+
+    /// Joins finished workers and confirms the batches whose pictures, and
+    /// every earlier batch's, are complete.
+    fn reap(&mut self) {
+        while self.running.front().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = self.running.pop_front() {
+                let _ = handle.join();
+            }
+        }
+        while self
+            .batches
+            .front()
+            .is_some_and(|b| b.pictures.iter().all(|d| d.complete()))
+        {
+            self.batches.pop_front();
+        }
+    }
+
+    /// Waits for every running picture.
+    fn drain(&mut self) {
+        for handle in self.running.drain(..) {
+            let _ = handle.join();
+        }
+        self.reap();
+    }
+
+    fn any_failed(&self) -> bool {
+        self.batches
+            .iter()
+            .any(|b| b.pictures.iter().any(|d| d.has_failed()))
+    }
+
+    /// Before handling an error of the current call in the threaded mode:
+    /// waits for every picture and reports whether an earlier one failed,
+    /// in which case the call must be replayed instead (one thread would
+    /// have stopped at that failure first).
+    fn barrier(&mut self) -> bool {
+        if !self.parallel() {
+            return false;
+        }
+        self.drain();
+        self.rollback = self.any_failed();
+        self.rollback
+    }
+
+    /// Restores the state before the first batch with a failed picture and
+    /// replays that batch, the later ones and `extra` on this thread.
+    /// Returns the first error of the replay.
+    fn replay(&mut self, extra: Option<Input>) -> Result<()> {
+        self.rollback = false;
+        self.drain();
+        let mut inputs = Vec::with_capacity(self.batches.len() + 1);
+        if let Some(first) = self.batches.front() {
+            let first_seq = first.seq;
+            let batches: Vec<Batch> = self.batches.drain(..).collect();
+            let mut batches = batches.into_iter();
+            let first = batches.next().expect("non-empty");
+            let Snapshot {
+                parser,
+                sps,
+                pps,
+                slots,
+                checkpoint,
+                unoutput,
+                recovering,
+            } = first.snapshot;
+            self.parser = parser;
+            self.sps = sps;
+            self.pps = pps;
+            self.slots = slots;
+            self.checkpoint = checkpoint;
+            self.unoutput = unoutput;
+            self.recovering = recovering;
+            self.frames.retain(|f| f.batch < first_seq);
+            self.queued_bytes = self.frames.iter().map(|f| f.frame.bytes()).sum();
+            inputs.push(first.input);
+            inputs.extend(batches.map(|b| b.input));
+        }
+        inputs.extend(extra);
+        self.replaying = true;
+        let mut result = Ok(());
+        for input in inputs {
+            let step = match input {
+                Input::Packet(pkt) => self.send(&pkt),
+                Input::Finish => self.finish(),
+            };
+            if result.is_ok() {
+                result = step;
+            }
+        }
+        self.replaying = false;
+        result
+    }
+
+    /// Waits for every picture, replaying a failed batch on this thread.
+    fn settle(&mut self) -> Result<()> {
+        self.drain();
+        if self.any_failed() {
+            return self.replay(None);
+        }
+        Ok(())
+    }
+
+    fn send_inner(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
         self.checkpoint = self.pending_complete();
         let mut events = match self.parser.push(pkt) {
             Ok(events) => events,
             Err(error) => {
+                if self.barrier() {
+                    return Err(error);
+                }
                 self.preserve_checkpoint();
                 self.reset_references(false);
                 return Err(error);
@@ -746,6 +1337,9 @@ impl VideoDecoder for Decoder {
             self.recovering = false;
         }
         let result = self.handle(events);
+        if self.rollback {
+            return result;
+        }
         if result.is_err() {
             self.preserve_checkpoint();
         } else {
@@ -754,14 +1348,62 @@ impl VideoDecoder for Decoder {
         result
     }
 
+    /// Cancels and joins every running picture.
+    fn stop_workers(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        for handle in self.running.drain(..) {
+            let _ = handle.join();
+        }
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.batches.clear();
+        self.rollback = false;
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.stop_workers();
+    }
+}
+
+impl VideoDecoder for Decoder {
+    fn send(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
+        if !self.parallel() {
+            return self.send_inner(pkt);
+        }
+        self.reap();
+        if self.any_failed() {
+            return self.replay(Some(Input::Packet(pkt.clone())));
+        }
+        self.begin_batch(Input::Packet(pkt.clone()));
+        let result = self.send_inner(pkt);
+        if self.rollback {
+            return self.replay(None);
+        }
+        result
+    }
+
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
-        Ok(self.frames.pop_front().map(|frame| {
-            self.queued_bytes -= frame.bytes();
-            frame.materialize()
+        if self.parallel() {
+            self.reap();
+        }
+        // Frames of unconfirmed batches wait: a failure there replays them.
+        let oldest = self.batches.front().map(|b| b.seq);
+        if self
+            .frames
+            .front()
+            .is_none_or(|f| oldest.is_some_and(|seq| f.batch >= seq))
+        {
+            return Ok(None);
+        }
+        Ok(self.frames.pop_front().map(|queued| {
+            self.queued_bytes -= queued.frame.bytes();
+            queued.frame.materialize()
         }))
     }
 
     fn flush(&mut self) {
+        self.stop_workers();
         self.parser.reset();
         self.slots.clear();
         self.frames.clear();
@@ -1233,17 +1875,7 @@ mod tests {
             let chroma: Vec<u16> = (0..512)
                 .map(|i| (base + i % 16 + i / 16 * 3) as u16)
                 .collect();
-            let decoded = Decoded {
-                metadata: metadata_of(&s, Default::default()),
-                stride: 32,
-                chroma_stride: 16,
-                luma: luma.clone(),
-                cb: chroma.clone(),
-                cr: chroma.clone(),
-                motion: Vec::new(),
-                mb_slice: Vec::new(),
-                lists: Vec::new(),
-            };
+            let decoded = Decoded::from_planes(&s, &luma, &chroma, &chroma);
             let frame = crop(&decoded, &s, 0);
             let bytes = if depth == 8 { 1 } else { 2 };
             assert_eq!((frame.width, frame.height), (28, 30));
@@ -1294,17 +1926,7 @@ mod tests {
         let chroma: Vec<u16> = (0..16u32 * 16)
             .map(|i| (i % 16 + i / 16 * 5) as u16)
             .collect();
-        let decoded = Decoded {
-            metadata: metadata_of(&s, Default::default()),
-            stride,
-            chroma_stride: 16,
-            luma: luma.clone(),
-            cb: chroma.clone(),
-            cr: chroma.clone(),
-            motion: Vec::new(),
-            mb_slice: Vec::new(),
-            lists: Vec::new(),
-        };
+        let decoded = Decoded::from_planes(&s, &luma, &chroma, &chroma);
         let frame = crop(&decoded, &s, 0);
         assert_eq!((frame.width, frame.height), (28, 28));
         for y in 0..28usize {
@@ -1337,9 +1959,14 @@ mod tests {
         let mut pic = test_picture();
         pic.missing = true;
         let decoded = decode_one(&HashMap::new(), &sps, &pps, &pic).unwrap();
-        assert_eq!(decoded.luma.len(), 32 * 32);
-        assert!(decoded.luma.iter().all(|&v| v == 128));
-        assert!(decoded.cb.iter().all(|&v| v == 128));
-        assert!(decoded.cr.iter().all(|&v| v == 128));
+        assert!(decoded.complete());
+        for p in 0..3 {
+            let rows = if p == 0 { 32 } else { 16 };
+            for y in 0..rows {
+                let row = decoded.row(p, y);
+                assert_eq!(row.len(), if p == 0 { 32 } else { 16 });
+                assert!(row.iter().all(|&v| v == 128));
+            }
+        }
     }
 }

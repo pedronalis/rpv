@@ -1,6 +1,9 @@
 //! Bounded-memory decode/framemd5 proof. Never retains raw video or all hashes.
 //! RPV_PERF_FILE selects read-only media; RPV_PERF_VERIFY enables the oracle.
 //! RPV_PERF_FRAMES limits diagnostic prefixes; only EOF counts as a full proof.
+//! RPV_PERF_THREADS selects the decoder thread count (default 1).
+//! RPV_PERF_NATIVE_MD5 writes `frame,md5` of every native frame (no oracle
+//! needed; compare offline against a complete FFmpeg framemd5 list).
 use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Demuxer, StreamKind, VideoDecoder, VideoFrame};
 use rpv_h264sw::Decoder;
@@ -90,6 +93,21 @@ impl Drop for Oracle {
     }
 }
 
+fn write_native(native: &mut BufWriter<std::fs::File>, frame: &VideoFrame, count: usize) {
+    let bytes: Vec<_> = frame
+        .planes
+        .iter()
+        .flat_map(|p| p.data.iter().copied())
+        .collect();
+    writeln!(
+        native,
+        "{count},{},{}",
+        bytes.len(),
+        rpv_bridge::md5(&bytes)
+    )
+    .unwrap();
+}
+
 #[test]
 #[ignore = "external CPU-only input; RPV_PERF_VERIFY=1 proves every native frame against FFmpeg"]
 fn perf_decode() {
@@ -107,6 +125,12 @@ fn perf_decode() {
         .unwrap()
         .clone();
     let mut dec = Decoder::new(&info).unwrap();
+    let threads = std::env::var("RPV_PERF_THREADS")
+        .ok()
+        .map_or(1, |v| v.parse::<usize>().unwrap());
+    dec.set_threads(threads).unwrap();
+    let mut native = std::env::var_os("RPV_PERF_NATIVE_MD5")
+        .map(|path| BufWriter::new(std::fs::File::create(path).unwrap()));
     let limit = std::env::var("RPV_PERF_FRAMES")
         .ok()
         .map(|v| v.parse::<usize>().unwrap());
@@ -124,6 +148,9 @@ fn perf_decode() {
         while let Some(frame) = dec.receive().unwrap() {
             if let Some(oracle) = &mut oracle {
                 oracle.check(&frame, frames);
+            }
+            if let Some(native) = &mut native {
+                write_native(native, &frame, frames);
             }
             frames += 1;
             if frames % 1000 == 0 {
@@ -146,6 +173,9 @@ fn perf_decode() {
             if let Some(oracle) = &mut oracle {
                 oracle.check(&frame, frames);
             }
+            if let Some(native) = &mut native {
+                write_native(native, &frame, frames);
+            }
             frames += 1;
         }
         if let Some(oracle) = &mut oracle {
@@ -157,8 +187,11 @@ fn perf_decode() {
         }
     }
     assert!(frames > 0, "empty proof");
+    if let Some(native) = &mut native {
+        native.flush().unwrap();
+    }
     println!(
-        "{}: {frames} frames, {}x{}, {:.3}s, {:.3} fps, threads=1, oracle={}, {}",
+        "{}: {frames} frames, {}x{}, {:.3}s, {:.3} fps, threads={threads}, oracle={}, {}",
         path.display(),
         info.width,
         info.height,

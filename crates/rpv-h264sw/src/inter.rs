@@ -312,27 +312,63 @@ pub struct InterCtx<'a> {
     pub weights: &'a PredWeights,
 }
 
+/// Where the motion data and slice map of a colocated picture live.
+pub enum ColSource<'a> {
+    /// Per 4x4 block motion data and the slice index of every macroblock
+    /// of the whole picture.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Flat {
+        motion: &'a [Motion],
+        mb_slice: &'a [u16],
+    },
+    /// The published rows of a (possibly still decoding) picture; read
+    /// through `colocated`, which waits for the macroblock's row.
+    Banded(&'a crate::Decoded),
+}
+
 /// The colocated picture of B_Direct (clause 8.4.1.2).
 pub struct Colocated<'a> {
-    /// Per 4x4 block motion data of the whole picture.
-    pub motion: &'a [Motion],
+    pub source: ColSource<'a>,
     /// Per slice of the colocated picture: the identity (DPB slot, or
     /// `u16::MAX` for none) of its list 0 entries; frames carry list 0's
     /// identity for list 1 (the oracle copies list 0 over list 1).
     pub lists: &'a [[u16; 32]],
-    /// Slice index of every macroblock of the colocated picture.
-    pub mb_slice: &'a [u16],
     /// Whether the colocated picture is a long-term reference.
     pub long_term: bool,
 }
 
+/// The colocated picture of B_Direct for macroblock `mb`, once the
+/// colocated macroblock's row is final.
+fn colocated<'c>(ctx: &'c InterCtx, mb: usize) -> Result<&'c Colocated<'c>> {
+    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    if let ColSource::Banded(decoded) = col.source {
+        let width_mbs = ctx.sps.width_mbs as usize;
+        decoded.wait_rows(mb / width_mbs + 1)?;
+    }
+    Ok(col)
+}
+
 impl Colocated<'_> {
+    /// The 16 motion entries of macroblock `mb`.
+    fn blocks(&self, mb: usize) -> &[Motion] {
+        match self.source {
+            ColSource::Flat { motion, .. } => &motion[mb * 16..mb * 16 + 16],
+            ColSource::Banded(decoded) => decoded.mb_motion(mb),
+        }
+    }
+
+    fn mb_slice(&self, mb: usize) -> Option<u16> {
+        match self.source {
+            ColSource::Flat { mb_slice, .. } => mb_slice.get(mb).copied(),
+            ColSource::Banded(decoded) => decoded.mb_slice(mb),
+        }
+    }
+
     /// The reference index the colocated 8x8 `i8` used on `list`
     /// (stored per 8x8, taken from the top-left 4x4 block), or negative
     /// when it did not use the list.
     fn refidx(&self, mb: usize, i8: usize, list: usize) -> i32 {
-        let block = mb * 16 + 8 * (i8 >> 1) + 4 * (i8 & 1);
-        let m = &self.motion[block];
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1)];
         if m.written && !m.intra && m.pred[list] {
             i32::from(m.refidx[list])
         } else if !m.written {
@@ -347,15 +383,13 @@ impl Colocated<'_> {
     /// The motion vector of the representative 4x4 block of 8x8 `i8`:
     /// the oracle uses the block at `(3*x8, 3*y8)`.
     fn mv(&self, mb: usize, i8: usize, list: usize) -> [i32; 2] {
-        let block = mb * 16 + 5 * i8;
-        let m = &self.motion[block];
+        let m = &self.blocks(mb)[5 * i8];
         [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
     }
 
     /// The motion vector of the 4x4 block `i4` of 8x8 `i8`.
     fn mv4(&self, mb: usize, i8: usize, i4: usize, list: usize) -> [i32; 2] {
-        let block = mb * 16 + 8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1);
-        let m = &self.motion[block];
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)];
         [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
     }
 
@@ -367,7 +401,7 @@ impl Colocated<'_> {
         if idx < 0 || idx as usize >= 32 {
             return 0;
         }
-        let Some(&slice) = self.mb_slice.get(mb) else {
+        let Some(slice) = self.mb_slice(mb) else {
             return 0;
         };
         let Some(slots) = self.lists.get(slice as usize) else {
@@ -384,14 +418,15 @@ impl Colocated<'_> {
     }
 
     fn intra(&self, mb: usize) -> bool {
-        self.motion[mb * 16].intra
+        self.blocks(mb)[0].intra
     }
 
     /// Whether all 16 blocks of the colocated macroblock carry the same
     /// motion: the oracle's 16x16 macroblock type check.
     fn uniform(&self, mb: usize) -> bool {
-        let f = &self.motion[mb * 16];
-        self.motion[mb * 16..mb * 16 + 16]
+        let blocks = self.blocks(mb);
+        let f = &blocks[0];
+        blocks
             .iter()
             .all(|m| m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv)
     }
@@ -408,13 +443,13 @@ impl Colocated<'_> {
         if rows {
             // The top half y < 8 holds the top-left and top-right 8x8s,
             // Figure 6-10 blocks 0..7; the bottom half is 8..15.
-            same(&self.motion[mb * 16..mb * 16 + 8])
-                && same(&self.motion[mb * 16 + 8..mb * 16 + 16])
+            let blocks = self.blocks(mb);
+            same(&blocks[..8]) && same(&blocks[8..])
         } else {
             let left = [0usize, 1, 2, 3, 8, 9, 10, 11];
             let right = [4usize, 5, 6, 7, 12, 13, 14, 15];
-            same(&left.map(|i| self.motion[mb * 16 + i]))
-                && same(&right.map(|i| self.motion[mb * 16 + i]))
+            let blocks = self.blocks(mb);
+            same(&left.map(|i| blocks[i])) && same(&right.map(|i| blocks[i]))
         }
     }
 }
@@ -564,9 +599,7 @@ impl Partition {
         };
         let chroma_row = 16 / sub_x;
         let (cw, ch) = (w / sub_x, h / sub_y);
-        let mut buf0 = [0u16; 256];
-        let mut buf1 = [0u16; 256];
-        let mut out = [0u16; 256];
+        let mut bufs = [[0u16; 256]; 2];
         for comp in 0..3 {
             let (pw, ph) = if comp == 0 { (w, h) } else { (cw, ch) };
             for (list, used) in self.pred.iter().enumerate() {
@@ -578,68 +611,54 @@ impl Partition {
                     .refs
                     .get(entry)
                     .ok_or_else(|| invalid("reference picture missing"))?;
-                if comp == 0 {
-                    luma_block(
-                        pic,
-                        full[0],
-                        full[1],
-                        self.mv[list],
-                        pw,
-                        ph,
-                        &mut out[..pw * ph],
-                    );
-                } else if chroma444 {
-                    let plane = if comp == 1 { pic.cb } else { pic.cr };
-                    let view = crate::mc::RefPic {
-                        luma: plane,
-                        ..*pic
-                    };
-                    luma_block(
-                        &view,
-                        full[0],
-                        full[1],
-                        self.mv[list],
-                        pw,
-                        ph,
-                        &mut out[..pw * ph],
-                    );
+                if comp == 0 || chroma444 {
+                    pic.wait_luma(full[1], self.mv[list][1], ph)?;
                 } else {
-                    chroma_block(
-                        pic,
-                        comp - 1,
-                        full[0],
-                        full[1],
-                        self.mv[list],
-                        pw,
-                        ph,
-                        &mut out[..pw * ph],
-                    );
+                    pic.wait_chroma(full[1], self.mv[list][1], ph)?;
                 }
-                let dst = if list == 0 { &mut buf0 } else { &mut buf1 };
-                dst[..pw * ph].copy_from_slice(&out[..pw * ph]);
+                let out = &mut bufs[list][..pw * ph];
+                if comp == 0 || chroma444 {
+                    luma_block(pic, comp, full[0], full[1], self.mv[list], pw, ph, out);
+                } else {
+                    chroma_block(pic, comp - 1, full[0], full[1], self.mv[list], pw, ph, out);
+                }
             }
-            let mut sink = |dy: i32, dx: i32, v: i32| {
-                if comp == 0 {
-                    pred_luma[(self.y + dy) as usize * 16 + (self.x + dx) as usize] = v as u16;
-                } else {
-                    pred_chroma[comp - 1][(self.y / sub_y as i32 + dy) as usize * chroma_row
-                        + (self.x / sub_x as i32 + dx) as usize] = v as u16;
-                }
+            let (dst, row, at) = if comp == 0 {
+                (
+                    &mut pred_luma[..],
+                    16,
+                    self.y as usize * 16 + self.x as usize,
+                )
+            } else {
+                (
+                    &mut pred_chroma[comp - 1][..],
+                    chroma_row,
+                    (self.y / sub_y as i32) as usize * chroma_row
+                        + (self.x / sub_x as i32) as usize,
+                )
             };
-            for dy in 0..ph as i32 {
-                for dx in 0..pw as i32 {
-                    let at = dy as usize * pw + dx as usize;
-                    let v = if comp == 0 {
-                        luma.sample(self.pred, i32::from(buf0[at]), i32::from(buf1[at]), max[0])
-                    } else {
-                        chroma[comp - 1].sample(
-                            self.pred,
-                            i32::from(buf0[at]),
-                            i32::from(buf1[at]),
-                            max[comp],
-                        )
-                    };
-                    sink(dy, dx, v);
+            let weighting = if comp == 0 { luma } else { chroma[comp - 1] };
+            let [b0, b1] = &bufs;
+            for (dy, (s0, s1)) in b0[..pw * ph]
+                .chunks_exact(pw)
+                .zip(b1[..pw * ph].chunks_exact(pw))
+                .enumerate()
+            {
+                let d = &mut dst[at + dy * row..at + dy * row + pw];
+                match (weighting, self.pred) {
+                    (Weighting::Default, [true, false]) => d.copy_from_slice(s0),
+                    (Weighting::Default, [false, true]) => d.copy_from_slice(s1),
+                    (Weighting::Default, [true, true]) => {
+                        for ((d, &a), &b) in d.iter_mut().zip(s0).zip(s1) {
+                            *d = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
+                        }
+                    }
+                    _ => {
+                        for ((d, &a), &b) in d.iter_mut().zip(s0).zip(s1) {
+                            *d = weighting.sample(self.pred, i32::from(a), i32::from(b), max[comp])
+                                as u16;
+                        }
+                    }
                 }
             }
         }
@@ -927,7 +946,7 @@ fn direct(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<Dir
 /// and whether the 8x8 blocks split into 4x4 (direct_8x8_inference_flag
 /// of 0 without a colocated 16x8/8x16 structure).
 fn direct_structure(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<(bool, bool)> {
-    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    let col = colocated(ctx, mb)?;
     let intra = col.intra(mb);
     let uniform = col.uniform(mb);
     let sixteen = intra || (uniform && !is_b8x8);
@@ -941,7 +960,7 @@ fn direct_structure(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<(bool, b
 /// prediction, and colocated zero vectors replace them when the colocated
 /// block references index zero with a near zero vector.
 fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
-    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    let col = colocated(ctx, mb)?;
     let mut refidx = [-1i32; 2];
     let mut mv = [[0i32; 2]; 2];
     for list in 0..2 {
@@ -1027,7 +1046,7 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
 /// the ratio of the picture order count distances and the current list 0
 /// reference is the picture the colocated block referenced.
 fn direct_temporal(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
-    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    let col = colocated(ctx, mb)?;
     let col_poc = ctx.meta[ctx.list1[0] as usize].poc;
     let (sixteen, four) = direct_structure(ctx, mb, is_b8x8)?;
     let intra = col.intra(mb);
@@ -1502,9 +1521,11 @@ mod tests {
         let slices = vec![[u16::MAX; 32]; 1];
         let mb_slice = vec![0u16; 1];
         let col = Colocated {
-            motion: &motion,
+            source: ColSource::Flat {
+                motion: &motion,
+                mb_slice: &mb_slice,
+            },
             lists: &slices,
-            mb_slice: &mb_slice,
             long_term: false,
         };
         for i8 in 0..4usize {
@@ -1536,9 +1557,11 @@ mod tests {
             })
             .collect();
         let col = Colocated {
-            motion: &uniform,
+            source: ColSource::Flat {
+                motion: &uniform,
+                mb_slice: &mb_slice,
+            },
             lists: &lists,
-            mb_slice: &mb_slice,
             long_term: false,
         };
         assert!(col.halves(0, false), "left/right halves");
@@ -1558,9 +1581,11 @@ mod tests {
             })
             .collect();
         let col = Colocated {
-            motion: &split,
+            source: ColSource::Flat {
+                motion: &split,
+                mb_slice: &mb_slice,
+            },
             lists: &lists,
-            mb_slice: &mb_slice,
             long_term: false,
         };
         assert!(col.halves(0, false), "left/right halves of a column split");

@@ -267,3 +267,58 @@ fn pending_idr_after_discarded_inter_cannot_output_its_unreconstructed_dpb() {
     dec.finish().unwrap();
     assert_eq!(drain(&mut dec).len(), 1);
 }
+
+/// A slice whose data ends early fails on a worker thread: the decoder
+/// replays from the state before that packet, so the frames match one
+/// thread exactly and the error still reaches the caller.
+#[test]
+fn threaded_reconstruction_error_replays_to_single_thread_output() {
+    let (info, packets) = input_file("synth-high10-cabac.h264");
+    let nals = rpv_h264::nal_units(&packets[0].data, 0).unwrap();
+    let sps = rpv_h264::syntax::parse_sps(nals.iter().find(|n| n[0] & 31 == 7).unwrap()).unwrap();
+    let pps =
+        rpv_h264::syntax::parse_pps(nals.iter().find(|n| n[0] & 31 == 8).unwrap(), &sps).unwrap();
+    let mut bad = packets[2].clone();
+    let nals = rpv_h264::nal_units(&bad.data, 0).unwrap();
+    let nal = nals.iter().find(|n| n[0] & 31 == 1).unwrap();
+    let header = rpv_h264::syntax::parse_slice(nal, &sps, &pps).unwrap();
+    let end =
+        nal.as_ptr() as usize - bad.data.as_ptr() as usize + 1 + header.header_bits.div_ceil(8);
+    bad.data.truncate(end);
+    let mut idr = packets[0].clone();
+    idr.pts = Some(1000);
+    let mut inputs = vec![packets[0].clone(), packets[1].clone(), bad];
+    inputs.extend(packets[3..].iter().cloned());
+    inputs.push(idr);
+    inputs.extend(packets[1..].iter().cloned());
+    let run = |threads: usize| {
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(threads).unwrap();
+        let (mut frames, mut errors) = (Vec::new(), 0);
+        for packet in &inputs {
+            errors += usize::from(dec.send(packet).is_err());
+            frames.extend(drain(&mut dec));
+        }
+        errors += usize::from(dec.finish().is_err());
+        frames.extend(drain(&mut dec));
+        (frames, errors)
+    };
+    let (single, single_errors) = run(1);
+    assert!(single_errors > 0 && single.len() > 3);
+    for threads in [2, 4] {
+        let (frames, errors) = run(threads);
+        assert_eq!(frames, single, "{threads} threads");
+        assert!(errors > 0, "{threads} threads hid the error");
+    }
+}
+
+/// Thread counts are limited to 1..=4, with 0 picking one automatically.
+#[test]
+fn thread_count_is_bounded() {
+    let (info, _) = input();
+    let mut dec = Decoder::new(&info).unwrap();
+    for threads in 0..=4 {
+        dec.set_threads(threads).unwrap();
+    }
+    assert!(matches!(dec.set_threads(5), Err(Error::Unsupported(_))));
+}

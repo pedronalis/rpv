@@ -3,13 +3,20 @@
 //! The normal smoke uses only versioned fixtures; the ignored campaign adds
 //! pinned FATE streams and runs for 600 seconds by default. Reconstruction,
 //! retained references and output queues have explicit memory/work budgets.
+//!
+//! `RPV_FUZZ_THREADS=N` (2 to 4) decodes every mutation twice, with one and
+//! with N threads, and requires the same frames in the same order. A
+//! watchdog fails the campaign when one mutation does not finish within
+//! `RPV_FUZZ_WATCHDOG_SECS` (default 60 s): a deadlock is a failure.
 
 mod common;
 
 use rpv_bridge::BridgeDemuxer;
 use rpv_core::{Demuxer, StreamKind, VideoDecoder};
 use rpv_h264sw::Decoder;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// xorshift64*, fixed and registered.
@@ -116,35 +123,96 @@ fn corpus(external: bool) -> Vec<(rpv_core::StreamInfo, Vec<rpv_core::Packet>)> 
 /// Drives one mutated packet through a fresh decoder: valid prime packets
 /// first (so parameter sets are known), then the mutation, then drain,
 /// finish and flush.
-fn decode(info: &rpv_core::StreamInfo, packets: &[rpv_core::Packet], mutation: &rpv_core::Packet) {
+/// Returns the hash of every frame received, in order.
+fn decode(
+    info: &rpv_core::StreamInfo,
+    packets: &[rpv_core::Packet],
+    mutation: &rpv_core::Packet,
+    threads: usize,
+) -> Vec<u64> {
     let Ok(mut dec) = Decoder::new(info) else {
-        return;
+        return Vec::new();
+    };
+    dec.set_threads(threads).unwrap();
+    let mut frames = Vec::new();
+    let mut drain = |dec: &mut Decoder| {
+        while let Some(frame) = dec.receive().unwrap_or(None) {
+            let mut hasher = DefaultHasher::new();
+            (frame.pts, frame.width, frame.height).hash(&mut hasher);
+            for plane in &frame.planes {
+                plane.data.hash(&mut hasher);
+            }
+            frames.push(hasher.finish());
+        }
     };
     for pkt in packets.iter().take(3) {
         let _ = dec.send(pkt);
-        while dec.receive().unwrap_or(None).is_some() {}
+        drain(&mut dec);
     }
     let _ = dec.send(mutation);
-    while dec.receive().unwrap_or(None).is_some() {}
+    drain(&mut dec);
     // Exercise resynchronization after a corrupt packet, then seek/flush.
     for packet in packets.iter().take(3) {
         let _ = dec.send(packet);
-        while dec.receive().unwrap_or(None).is_some() {}
+        drain(&mut dec);
     }
     let _ = dec.finish();
-    while dec.receive().unwrap_or(None).is_some() {}
+    drain(&mut dec);
     dec.flush();
     for packet in packets.iter().take(3) {
         let _ = dec.send(packet);
-        while dec.receive().unwrap_or(None).is_some() {}
+        drain(&mut dec);
     }
     let _ = dec.finish();
-    while dec.receive().unwrap_or(None).is_some() {}
+    drain(&mut dec);
+    frames
+}
+
+/// Decodes one mutation on a watched thread: with one thread, and with
+/// `threads` when above one, requiring identical frames.
+fn check(
+    info: &rpv_core::StreamInfo,
+    packets: &[rpv_core::Packet],
+    mutation: &rpv_core::Packet,
+    threads: usize,
+    watchdog: Duration,
+) -> Result<(), String> {
+    let (info, packets, mutation) = (info.clone(), packets.to_vec(), mutation.clone());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            let single = decode(&info, &packets, &mutation, 1);
+            if threads > 1 {
+                let parallel = decode(&info, &packets, &mutation, threads);
+                assert!(
+                    single == parallel,
+                    "{threads} threads produced {} frames, one thread {}, or different content",
+                    parallel.len(),
+                    single.len()
+                );
+            }
+        });
+        let _ = tx.send(result.is_ok());
+    });
+    match rx.recv_timeout(watchdog) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("panic".into()),
+        Err(_) => Err(format!("watchdog: no result within {watchdog:?}")),
+    }
 }
 
 fn mutation_fuzz(seconds: u64, external: bool) {
     let corpus = corpus(external);
     assert!(!corpus.is_empty(), "no corpus vectors found");
+    let threads = std::env::var("RPV_FUZZ_THREADS")
+        .ok()
+        .map_or(1, |v| v.parse::<usize>().unwrap());
+    assert!((1..=4).contains(&threads));
+    let watchdog = Duration::from_secs(
+        std::env::var("RPV_FUZZ_WATCHDOG_SECS")
+            .ok()
+            .map_or(60, |v| v.parse().unwrap()),
+    );
     let mut rng = Rng(SEED);
     let mut count = 0u64;
     let start = Instant::now();
@@ -167,22 +235,20 @@ fn mutation_fuzz(seconds: u64, external: bool) {
                     .truncate(rng.next() as usize % packet.data.len());
             }
         }
-        let result = std::panic::catch_unwind(|| {
-            decode(&info, packets, &packet);
-        });
-        if result.is_err() {
+        let result = check(&info, packets, &packet, threads, watchdog);
+        if let Err(reason) = result {
             let dir = std::env::var_os("RPV_FUZZ_ARTIFACT_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("h264sw-panic-packet.bin"), &packet.data).unwrap();
             std::fs::write(dir.join("h264sw-panic-extradata.bin"), &info.extradata).unwrap();
-            panic!("seed={SEED:#x}, iteration={count}");
+            panic!("seed={SEED:#x}, iteration={count}, threads={threads}: {reason}");
         }
         count += 1;
     }
     println!(
-        "seed={SEED:#x}; {count} mutations in {:.3} s; 0 panics; {} corpus streams",
+        "seed={SEED:#x}; {count} mutations in {:.3} s; 0 panics; {} corpus streams; threads={threads}",
         start.elapsed().as_secs_f64(),
         corpus.len()
     );

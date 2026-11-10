@@ -4,7 +4,14 @@ use rpv_core::{Demuxer, StreamKind, VideoDecoder};
 use rpv_h264sw::Decoder;
 use std::path::Path;
 
+/// Every fixture decodes identically with one, two and four threads.
 fn verify(name: &str, hashes: &str) {
+    for threads in [1, 2, 4] {
+        verify_threads(name, hashes, threads);
+    }
+}
+
+fn verify_threads(name: &str, hashes: &str, threads: usize) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
         .join(name);
@@ -16,6 +23,7 @@ fn verify(name: &str, hashes: &str) {
         .unwrap()
         .clone();
     let mut dec = Decoder::new(&info).unwrap();
+    dec.set_threads(threads).unwrap();
     let expected: Vec<_> = hashes
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
@@ -40,7 +48,11 @@ fn verify(name: &str, hashes: &str) {
             }
             assert!(count < expected.len(), "extra output frame {count}");
             assert_eq!(bytes.len(), expected[count].0);
-            assert_eq!(rpv_bridge::md5(&bytes), expected[count].1, "frame {count}");
+            assert_eq!(
+                rpv_bridge::md5(&bytes),
+                expected[count].1,
+                "frame {count}, {threads} threads"
+            );
             count += 1;
         }
     };

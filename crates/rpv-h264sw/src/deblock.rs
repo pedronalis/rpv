@@ -151,43 +151,56 @@ fn filter_edge(
     sample_max: i32,
     chroma: bool,
 ) {
+    if b_s.iter().all(|&b| b == 0) {
+        return;
+    }
     let t = [1, 2, 3, 4].map(|b| thresholds(b, qp_avg, alpha_off, beta_off, sample_max));
+    let n = 4 * per_group;
+    if vertical {
+        for g in 0..4 {
+            let b_s = b_s[g];
+            if b_s == 0 {
+                continue;
+            }
+            let t = &t[(b_s - 1) as usize];
+            for pos in 0..per_group {
+                let at = (start + g * per_group + pos) * stride + edge;
+                // p3 p2 p1 p0 | q0 q1 q2 q3 of one row.
+                let seg = &mut plane[at - 4..at + 4];
+                let mut p = [3, 2, 1, 0].map(|i| i32::from(seg[i]));
+                let mut q = [4, 5, 6, 7].map(|i| i32::from(seg[i]));
+                filter_set(&mut p, &mut q, b_s, t, chroma);
+                for i in 0..3 {
+                    seg[3 - i] = p[i] as u16;
+                    seg[4 + i] = q[i] as u16;
+                }
+            }
+        }
+        return;
+    }
+    // Horizontal edge: rows p3..p0 above the edge and q0..q3 below,
+    // each limited to the `n` filtered columns.
+    let (above, below) = plane.split_at_mut(edge * stride);
+    let mut above = above[(edge - 4) * stride..].chunks_exact_mut(stride);
+    let mut below = below[..4 * stride].chunks_exact_mut(stride);
+    let rows: [&mut [u16]; 8] = std::array::from_fn(|i| {
+        let row = if i < 4 { above.next() } else { below.next() };
+        &mut row.expect("four rows on each side of an edge")[start..start + n]
+    });
     for g in 0..4 {
         let b_s = b_s[g];
         if b_s == 0 {
             continue;
         }
         let t = &t[(b_s - 1) as usize];
-        for pos in 0..per_group {
-            let (row, col) = if vertical {
-                (start + g * per_group + pos, edge)
-            } else {
-                (edge, start + g * per_group + pos)
-            };
-            let at = |r: usize, c: usize| r * stride + c;
-            let mut p = [0i32; 4];
-            let mut q = [0i32; 4];
-            for i in 0..4 {
-                p[i] = i32::from(if vertical {
-                    plane[at(row, edge - 1 - i)]
-                } else {
-                    plane[at(edge - 1 - i, col)]
-                });
-                q[i] = i32::from(if vertical {
-                    plane[at(row, edge + i)]
-                } else {
-                    plane[at(edge + i, col)]
-                });
-            }
+        #[allow(clippy::needless_range_loop)] // `col` indexes eight rows
+        for col in g * per_group..(g + 1) * per_group {
+            let mut p = [3, 2, 1, 0].map(|i| i32::from(rows[i][col]));
+            let mut q = [4, 5, 6, 7].map(|i| i32::from(rows[i][col]));
             filter_set(&mut p, &mut q, b_s, t, chroma);
             for i in 0..3 {
-                if vertical {
-                    plane[at(row, edge - 1 - i)] = p[i] as u16;
-                    plane[at(row, edge + i)] = q[i] as u16;
-                } else {
-                    plane[at(edge - 1 - i, col)] = p[i] as u16;
-                    plane[at(edge + i, col)] = q[i] as u16;
-                }
+                rows[3 - i][col] = p[i] as u16;
+                rows[4 + i][col] = q[i] as u16;
             }
         }
     }
@@ -371,15 +384,16 @@ fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3
     }
 }
 
-/// Applies the deblocking filter to a fully constructed picture.
-///
-/// `chroma_offsets` are `chroma_qp_index_offset` and
-/// `second_chroma_qp_index_offset` of the active PPS.
-pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
+/// Deblocks the macroblocks of row `mb_y` in address order. Filtering
+/// the row reads and writes the three bottom sample rows of the row above
+/// (already deblocked) and must precede the construction of no sample it
+/// changes: the caller runs it once the row below has been constructed,
+/// since intra prediction reads unfiltered samples.
+pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
     let stride = pic.stride;
     let chroma_stride = pic.chroma_stride;
-    for mb in 0..pic.mb.len() {
-        let (mb_x, mb_y) = (mb % pic.width_mbs, mb / pic.width_mbs);
+    for mb in mb_y * pic.width_mbs..(mb_y + 1) * pic.width_mbs {
+        let mb_x = mb % pic.width_mbs;
         let slice_idx = pic.mb[mb].slice as usize;
         let slice = &pic.slices[slice_idx];
         let disable = slice.disable;
@@ -417,8 +431,22 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
             bs_top = edge_bs(pic, mb, false, 0);
         }
         let transform8 = pic.mb[mb].transform8;
-        let bs_v = [1, 2, 3].map(|edge| edge_bs(pic, mb, true, edge));
-        let bs_h = [1, 2, 3].map(|edge| edge_bs(pic, mb, false, edge));
+        // Only the internal edges some plane filters: with the 8x8
+        // transform luma (and 4:2:0/4:4:4 chroma) uses the middle edges,
+        // while 4:2:2 chroma filters every horizontal one.
+        let chroma422 = pic.chroma_mb_height == 16 && !pic.chroma444;
+        let mut bs_v = [[0u8; 4]; 3];
+        let mut bs_h = [[0u8; 4]; 3];
+        if internal {
+            for edge in 1..=3 {
+                if !transform8 || edge == 2 {
+                    bs_v[edge - 1] = edge_bs(pic, mb, true, edge);
+                }
+                if !transform8 || edge == 2 || chroma422 {
+                    bs_h[edge - 1] = edge_bs(pic, mb, false, edge);
+                }
+            }
+        }
         let edges = MbEdges {
             x0,
             y0,

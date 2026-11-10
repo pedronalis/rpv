@@ -52,6 +52,13 @@ fn decode(path: &Path) -> Result<Vec<Vec<u8>>, Error> {
         .cloned()
         .ok_or_else(|| Error::Invalid("no video stream".into()))?;
     let mut dec = Decoder::new(&info)?;
+    // RPV_CONFORMANCE_THREADS repeats the sweep with frame threads.
+    if let Some(threads) = std::env::var("RPV_CONFORMANCE_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        dec.set_threads(threads)?;
+    }
     let mut frames = Vec::new();
     while let Some(mut pkt) = demux.read_packet()? {
         if pkt.stream != info.index {

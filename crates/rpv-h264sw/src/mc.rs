@@ -2,28 +2,134 @@
 //! interpolation with the 6-tap half-sample filter and quarter-sample
 //! averaging, chroma bilinear interpolation at eighth-sample precision,
 //! both with per-sample edge replication outside the picture.
+//!
+//! Each partition first gathers the rows of its source window (with the
+//! filter halo), borrowing them from the reference when the window lies
+//! horizontally inside the picture and replicating edge samples into a
+//! small scratch tile otherwise; the filters then run row by row.
 
-/// A reference picture: the padded, deblocked planes of a decoded picture.
+/// Where the samples of a reference picture live.
+pub enum Planes<'a> {
+    /// Contiguous planes (`stride` and `chroma_stride` samples per row).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Flat {
+        luma: &'a [u16],
+        cb: &'a [u16],
+        cr: &'a [u16],
+    },
+    /// The published macroblock-row bands of a (possibly still decoding)
+    /// picture; the caller waits for the rows it reads beforehand.
+    Banded(&'a crate::Decoded),
+}
+
+/// A reference picture: the deblocked planes of a decoded picture.
 pub struct RefPic<'a> {
-    pub luma: &'a [u16],
-    pub cb: &'a [u16],
-    pub cr: &'a [u16],
+    pub planes: Planes<'a>,
     pub stride: usize,
+    pub chroma_stride: usize,
     pub width: usize,
     pub height: usize,
+    pub chroma_width: usize,
     pub chroma_height: usize,
     /// Bit depth of the reference samples, for the clip to the
     /// representable range of equation 8-238.
     pub depth: u32,
 }
 
-impl RefPic<'_> {
-    fn chroma_plane(&self, comp: usize) -> &[u16] {
-        if comp == 0 { self.cb } else { self.cr }
-    }
+/// Largest source window: a 16 sample partition plus the six-tap halo.
+const TILE: usize = 21;
+/// Row capacity of the scratch tile (window width, rounded up).
+const TILE_W: usize = 24;
 
+impl<'a> RefPic<'a> {
     fn sample_max(&self) -> i32 {
         (1i32 << self.depth) - 1
+    }
+
+    /// Row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), starting at column 0.
+    pub fn row(&self, p: usize, y: usize) -> &'a [u16] {
+        match self.planes {
+            Planes::Flat { luma, cb, cr } => {
+                let (data, stride) = match p {
+                    0 => (luma, self.stride),
+                    1 => (cb, self.chroma_stride),
+                    _ => (cr, self.chroma_stride),
+                };
+                &data[y * stride..]
+            }
+            Planes::Banded(decoded) => decoded.row(p, y),
+        }
+    }
+
+    /// Waits until the rows a luma (or 4:4:4 chroma) partition of height
+    /// `h` at row `y` with vertical vector `mv_y` reads are final.
+    pub fn wait_luma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
+        let Planes::Banded(decoded) = self.planes else {
+            return Ok(());
+        };
+        // The six-tap filter reads three rows below the partition.
+        let last = (y + (mv_y >> 2) + h as i32 + 3).clamp(0, self.height as i32 - 1) as usize;
+        decoded.wait_rows(last / 16 + 1)
+    }
+
+    /// Waits until the rows a chroma partition of height `h` (in chroma
+    /// rows) at luma row `y` with luma vertical vector `mv_y` reads are
+    /// final; mirrors the geometry of `chroma_block`.
+    pub fn wait_chroma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
+        let Planes::Banded(decoded) = self.planes else {
+            return Ok(());
+        };
+        let full_height = self.chroma_height == self.height;
+        let (mv, cy) = if full_height {
+            (mv_y * 2, y)
+        } else {
+            (mv_y, y / 2)
+        };
+        // Bilinear interpolation reads one row below the partition.
+        let last = (cy + (mv >> 3) + h as i32).clamp(0, self.chroma_height as i32 - 1) as usize;
+        let rows_per_mb = self.chroma_height / decoded.mb_rows();
+        decoded.wait_rows(last / rows_per_mb + 1)
+    }
+
+    /// The `th` rows of `tw` samples of plane `p` whose top-left sample
+    /// is `(x, y)`, with samples outside the `width`x`height` plane edge
+    /// replicated (equations 8-239, 8-240, 8-228 and 8-229).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn window<'s>(
+        &self,
+        p: usize,
+        (width, height): (usize, usize),
+        x: i32,
+        y: i32,
+        tw: usize,
+        th: usize,
+        scratch: &'s mut [[u16; TILE_W]; TILE],
+    ) -> [&'s [u16]; TILE]
+    where
+        'a: 's,
+    {
+        let clamp_y = |i: usize| (y + i as i32).clamp(0, height as i32 - 1) as usize;
+        let inside = x >= 0 && x as usize + tw <= width;
+        if !inside {
+            for (i, dst) in scratch.iter_mut().enumerate().take(th) {
+                let src = self.row(p, clamp_y(i));
+                for (t, d) in dst.iter_mut().enumerate().take(tw) {
+                    *d = src[(x + t as i32).clamp(0, width as i32 - 1) as usize];
+                }
+            }
+        }
+        let scratch: &'s [[u16; TILE_W]; TILE] = scratch;
+        let mut rows: [&'s [u16]; TILE] = [&[]; TILE];
+        for (i, row) in rows.iter_mut().enumerate().take(th) {
+            *row = if inside {
+                let x = x as usize;
+                &self.row(p, clamp_y(i))[x..x + tw]
+            } else {
+                &scratch[i][..tw]
+            };
+        }
+        rows
     }
 }
 
@@ -33,6 +139,7 @@ fn clip1(max: i32, v: i32) -> i32 {
 }
 
 /// The 6-tap filter with tap values (1, -5, 20, 20, -5, 1).
+#[inline(always)]
 fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
     a - 5 * b + 20 * c + 20 * d - 5 * e + f
 }
@@ -40,14 +147,14 @@ fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
 /// One predicted luma sample at full-sample position `(x, y)` and
 /// fractional offset `(fx, fy)` in quarter samples (clause 8.4.2.2.1,
 /// Table 8-12); samples outside the picture are edge replicated
-/// (equations 8-239 and 8-240).
+/// (equations 8-239 and 8-240). The per-sample reference definition.
 fn pred_luma(pic: &RefPic, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
     let at = |cx: i32, cy: i32| -> i32 {
         let (cx, cy) = (
             cx.clamp(0, pic.width as i32 - 1),
             cy.clamp(0, pic.height as i32 - 1),
         );
-        i32::from(pic.luma[cy as usize * pic.stride + cx as usize])
+        i32::from(pic.row(0, cy as usize)[cx as usize])
     };
     match (fx, fy) {
         (0, 0) => at(x, y),
@@ -142,11 +249,23 @@ fn pred_luma(pic: &RefPic, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
 /// Predicts one luma partition of `w`x`h` samples at full-sample origin
 /// `(x, y)` of the current picture with motion vector `mv` in quarter
 /// samples (clause 8.4.2.2, equations 8-223 to 8-226). `out` is row major
-/// with `w` samples per row.
-pub fn luma_block(pic: &RefPic, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [u16]) {
+/// with `w` samples per row. `plane` selects luma, or Cb/Cr of 4:4:4
+/// frames, which use the luma interpolation and geometry.
+#[allow(clippy::too_many_arguments)]
+pub fn luma_block(
+    pic: &RefPic,
+    plane: usize,
+    x: i32,
+    y: i32,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    out: &mut [u16],
+) {
     let (x0, y0) = (x + (mv[0] >> 2), y + (mv[1] >> 2));
     let (fx, fy) = (mv[0] & 3, mv[1] & 3);
     if w > 16 || h > 16 {
+        debug_assert_eq!(plane, 0, "only partitions reach the window path");
         for dy in 0..h {
             for dx in 0..w {
                 out[dy * w + dx] = pred_luma(pic, x0 + dx as i32, y0 + dy as i32, fx, fy) as u16;
@@ -154,132 +273,136 @@ pub fn luma_block(pic: &RefPic, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize
         }
         return;
     }
-    if fx == 0 && fy == 0 {
-        copy_integer(pic, x0, y0, w, h, out);
-        return;
-    }
-    // Prepare replicated edge samples once per partition, not per filter tap.
-    // At most 16x16 output samples plus the -2..+3 six-tap halo.
-    const STRIDE: usize = 21;
-    let mut tile = [0i32; STRIDE * STRIDE];
     let (left, top) = (if fx == 0 { 0 } else { 2 }, if fy == 0 { 0 } else { 2 });
     let (tw, th) = (
         w + if fx == 0 { 0 } else { 5 },
         h + if fy == 0 { 0 } else { 5 },
     );
-    for ty in 0..th {
-        let sy = (y0 + ty as i32 - top).clamp(0, pic.height as i32 - 1) as usize;
-        for tx in 0..tw {
-            let sx = (x0 + tx as i32 - left).clamp(0, pic.width as i32 - 1) as usize;
-            tile[ty * STRIDE + tx] = i32::from(pic.luma[sy * pic.stride + sx]);
-        }
-    }
+    let mut scratch = [[0u16; TILE_W]; TILE];
+    let rows = pic.window(
+        plane,
+        (pic.width, pic.height),
+        x0 - left,
+        y0 - top,
+        tw,
+        th,
+        &mut scratch,
+    );
     let max = pic.sample_max();
-    let horizontal = |tx: usize, ty: usize| {
-        let at = ty * STRIDE + tx;
+    // Literal widths let the row loops specialise and vectorise.
+    match w {
+        16 => luma_filter(&rows, 16, h, fx, fy, max, out),
+        8 => luma_filter(&rows, 8, h, fx, fy, max, out),
+        4 => luma_filter(&rows, 4, h, fx, fy, max, out),
+        _ => luma_filter(&rows, w, h, fx, fy, max, out),
+    }
+}
+
+/// The interpolation of Table 8-12 over a gathered window: `rows` start
+/// two samples left of / above the partition for the filtered directions.
+#[inline(always)]
+fn luma_filter(
+    rows: &[&[u16]; TILE],
+    w: usize,
+    h: usize,
+    fx: i32,
+    fy: i32,
+    max: i32,
+    out: &mut [u16],
+) {
+    let s = |v: u16| i32::from(v);
+    // Raw horizontal six-tap of window row `r` at output column `dx`.
+    let hraw = |r: &[u16], dx: usize| {
         tap6(
-            tile[at],
-            tile[at + 1],
-            tile[at + 2],
-            tile[at + 3],
-            tile[at + 4],
-            tile[at + 5],
+            s(r[dx]),
+            s(r[dx + 1]),
+            s(r[dx + 2]),
+            s(r[dx + 3]),
+            s(r[dx + 4]),
+            s(r[dx + 5]),
         )
     };
-    let vertical = |tx: usize, ty: usize| {
-        let at = ty * STRIDE + tx;
+    // Raw vertical six-tap of window column `c` starting at row `top`.
+    let vraw = |top: usize, c: usize| {
         tap6(
-            tile[at],
-            tile[at + STRIDE],
-            tile[at + 2 * STRIDE],
-            tile[at + 3 * STRIDE],
-            tile[at + 4 * STRIDE],
-            tile[at + 5 * STRIDE],
+            s(rows[top][c]),
+            s(rows[top + 1][c]),
+            s(rows[top + 2][c]),
+            s(rows[top + 3][c]),
+            s(rows[top + 4][c]),
+            s(rows[top + 5][c]),
         )
     };
-    if fy == 0 {
-        for dy in 0..h {
-            for dx in 0..w {
-                let half = clip1(max, (horizontal(dx, dy) + 16) >> 5);
-                out[dy * w + dx] = if fx == 2 {
+    let out = &mut out[..w * h];
+    if fx == 0 && fy == 0 {
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            dst.copy_from_slice(&rows[dy][..w]);
+        }
+    } else if fy == 0 {
+        let q = 2 + usize::from(fx == 3);
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            let r = &rows[dy][..w + 5];
+            for (dx, d) in dst.iter_mut().enumerate() {
+                let half = clip1(max, (hraw(r, dx) + 16) >> 5);
+                *d = if fx == 2 {
                     half
                 } else {
-                    (half + tile[dy * STRIDE + dx + 2 + usize::from(fx == 3)] + 1) >> 1
+                    (half + s(r[dx + q]) + 1) >> 1
                 } as u16;
             }
         }
     } else if fx == 0 {
-        for dy in 0..h {
-            for dx in 0..w {
-                let half = clip1(max, (vertical(dx, dy) + 16) >> 5);
-                out[dy * w + dx] = if fy == 2 {
+        let q = 2 + usize::from(fy == 3);
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            let near = &rows[dy + q][..w];
+            for (dx, d) in dst.iter_mut().enumerate() {
+                let half = clip1(max, (vraw(dy, dx) + 16) >> 5);
+                *d = if fy == 2 {
                     half
                 } else {
-                    (half + tile[(dy + 2 + usize::from(fy == 3)) * STRIDE + dx] + 1) >> 1
+                    (half + s(near[dx]) + 1) >> 1
                 } as u16;
             }
         }
     } else if fx & 1 != 0 && fy & 1 != 0 {
         // Odd/odd quarter positions average two half samples, never j.
-        for dy in 0..h {
-            for dx in 0..w {
-                let b = clip1(
-                    max,
-                    (horizontal(dx, dy + 2 + usize::from(fy == 3)) + 16) >> 5,
-                );
-                let h = clip1(max, (vertical(dx + 2 + usize::from(fx == 3), dy) + 16) >> 5);
-                out[dy * w + dx] = ((b + h + 1) >> 1) as u16;
+        let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            let r = &rows[dy + qy][..w + 5];
+            for (dx, d) in dst.iter_mut().enumerate() {
+                let b = clip1(max, (hraw(r, dx) + 16) >> 5);
+                let v = clip1(max, (vraw(dy, dx + qx) + 16) >> 5);
+                *d = ((b + v + 1) >> 1) as u16;
             }
         }
     } else {
         // j uses unrounded horizontal intermediates followed by a vertical
         // filter. Reuse them across six overlapping output rows.
-        let mut half_rows = [0i32; STRIDE * 16];
-        for ty in 0..h + 5 {
-            for dx in 0..w {
-                half_rows[ty * 16 + dx] = horizontal(dx, ty);
+        let mut half_rows = [[0i32; 16]; TILE];
+        for (ty, hr) in half_rows.iter_mut().enumerate().take(h + 5) {
+            let r = &rows[ty][..w + 5];
+            for (dx, v) in hr.iter_mut().enumerate().take(w) {
+                *v = hraw(r, dx);
             }
         }
-        for dy in 0..h {
-            for dx in 0..w {
-                let at = dy * 16 + dx;
+        let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            let hr = &half_rows[dy..dy + 6];
+            for (dx, d) in dst.iter_mut().enumerate() {
                 let raw = tap6(
-                    half_rows[at],
-                    half_rows[at + 16],
-                    half_rows[at + 32],
-                    half_rows[at + 48],
-                    half_rows[at + 64],
-                    half_rows[at + 80],
+                    hr[0][dx], hr[1][dx], hr[2][dx], hr[3][dx], hr[4][dx], hr[5][dx],
                 );
                 let j = clip1(max, (raw + 512) >> 10);
                 let value = if fx == 2 && fy == 2 {
                     j
                 } else if fx == 2 {
-                    let b = clip1(
-                        max,
-                        (half_rows[(dy + 2 + usize::from(fy == 3)) * 16 + dx] + 16) >> 5,
-                    );
+                    let b = clip1(max, (half_rows[dy + qy][dx] + 16) >> 5);
                     (b + j + 1) >> 1
                 } else {
-                    let h = clip1(max, (vertical(dx + 2 + usize::from(fx == 3), dy) + 16) >> 5);
-                    (h + j + 1) >> 1
+                    let v = clip1(max, (vraw(dy, dx + qx) + 16) >> 5);
+                    (v + j + 1) >> 1
                 };
-                out[dy * w + dx] = value as u16;
-            }
-        }
-    }
-}
-
-fn copy_integer(pic: &RefPic, x: i32, y: i32, w: usize, h: usize, out: &mut [u16]) {
-    for dy in 0..h {
-        let sy = (y + dy as i32).clamp(0, pic.height as i32 - 1) as usize;
-        if x >= 0 && x as usize + w <= pic.width {
-            let at = sy * pic.stride + x as usize;
-            out[dy * w..(dy + 1) * w].copy_from_slice(&pic.luma[at..at + w]);
-        } else {
-            for dx in 0..w {
-                let sx = (x + dx as i32).clamp(0, pic.width as i32 - 1) as usize;
-                out[dy * w + dx] = pic.luma[sy * pic.stride + sx];
+                *d = value as u16;
             }
         }
     }
@@ -301,32 +424,69 @@ pub fn chroma_block(
     h: usize,
     out: &mut [u16],
 ) {
-    let plane = pic.chroma_plane(comp);
-    let stride = pic.stride / 2;
-    let (cw, ch) = (pic.width / 2, pic.chroma_height);
-    let sub_y = (pic.height / ch) as i32;
-    let mv_y = mv[1] * (2 / sub_y);
-    let at = |cx: i32, cy: i32| -> i32 {
-        let (cx, cy) = (cx.clamp(0, cw as i32 - 1), cy.clamp(0, ch as i32 - 1));
-        i32::from(plane[cy as usize * stride + cx as usize])
+    let (cw, ch) = (pic.chroma_width, pic.chroma_height);
+    // 4:2:2 chroma has full vertical resolution: its vertical vector
+    // has quarter-sample units of the half height (equation 8-230).
+    let full_height = ch == pic.height;
+    let sub_y = if full_height { 1 } else { 2 };
+    let (mv_y, cy) = if full_height {
+        (mv[1] * 2, y)
+    } else {
+        (mv[1], y / 2)
     };
-    let (x0, y0) = (x / 2, y / sub_y);
+    let (x0, y0) = (x / 2 + (mv[0] >> 3), cy + (mv_y >> 3));
     let (fx, fy) = (mv[0] & 7, mv_y & 7);
-    for dy in 0..h as i32 {
-        for dx in 0..w as i32 {
-            let cx = x0 + (mv[0] >> 3) + dx;
-            let cy = y0 + (mv_y >> 3) + dy;
-            let a = at(cx, cy);
-            let b = at(cx + 1, cy);
-            let c = at(cx, cy + 1);
-            let d = at(cx + 1, cy + 1);
-            let value = ((8 - fx) * (8 - fy) * a
-                + fx * (8 - fy) * b
-                + (8 - fx) * fy * c
-                + fx * fy * d
+    let max = pic.sample_max();
+    if w + 1 > TILE_W || h + 1 > TILE {
+        // Never reached by partitions; kept for arbitrary callers.
+        for dy in 0..h {
+            for dx in 0..w {
+                let mut one = [0u16; 1];
+                chroma_block(
+                    pic,
+                    comp,
+                    x + 2 * dx as i32,
+                    y + sub_y * dy as i32,
+                    mv,
+                    1,
+                    1,
+                    &mut one,
+                );
+                out[dy * w + dx] = one[0];
+            }
+        }
+        return;
+    }
+    let mut scratch = [[0u16; TILE_W]; TILE];
+    let rows = pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
+    let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+    match w {
+        8 => chroma_filter(&rows, 8, h, weights, max, out),
+        4 => chroma_filter(&rows, 4, h, weights, max, out),
+        2 => chroma_filter(&rows, 2, h, weights, max, out),
+        _ => chroma_filter(&rows, w, h, weights, max, out),
+    }
+}
+
+#[inline(always)]
+fn chroma_filter(
+    rows: &[&[u16]; TILE],
+    w: usize,
+    h: usize,
+    [wa, wb, wc, wd]: [i32; 4],
+    max: i32,
+    out: &mut [u16],
+) {
+    for (dy, dst) in out[..w * h].chunks_exact_mut(w).enumerate() {
+        let (r0, r1) = (&rows[dy][..w + 1], &rows[dy + 1][..w + 1]);
+        for (dx, d) in dst.iter_mut().enumerate() {
+            let value = (wa * i32::from(r0[dx])
+                + wb * i32::from(r0[dx + 1])
+                + wc * i32::from(r1[dx])
+                + wd * i32::from(r1[dx + 1])
                 + 32)
                 >> 6;
-            out[dy as usize * w + dx as usize] = value.clamp(0, pic.sample_max()) as u16;
+            *d = value.clamp(0, max) as u16;
         }
     }
 }
@@ -347,12 +507,16 @@ mod tests {
                 })
                 .collect();
             let pic = RefPic {
-                luma: &data,
-                cb: &data,
-                cr: &data,
+                planes: Planes::Flat {
+                    luma: &data,
+                    cb: &data,
+                    cr: &data,
+                },
                 stride: w,
+                chroma_stride: w / 2,
                 width: w,
                 height: h,
+                chroma_width: w / 2,
                 chroma_height: h / 2,
                 depth,
             };
@@ -369,7 +533,7 @@ mod tests {
                     for fx in 0..4 {
                         for fy in 0..4 {
                             let mut got = [0u16; 256];
-                            luma_block(&pic, x, y, [fx - 8, fy + 4], bw, bh, &mut got);
+                            luma_block(&pic, 0, x, y, [fx - 8, fy + 4], bw, bh, &mut got);
                             for dy in 0..bh {
                                 for dx in 0..bw {
                                     assert_eq!(
@@ -402,12 +566,16 @@ mod tests {
             .map(|i| ((i as u32).wrapping_mul(747796405).wrapping_add(2891336453) & 1023) as u16)
             .collect();
         let pic = RefPic {
-            luma: &data,
-            cb: &data,
-            cr: &data,
+            planes: Planes::Flat {
+                luma: &data,
+                cb: &data,
+                cr: &data,
+            },
             stride: w,
+            chroma_stride: w / 2,
             width: w,
             height: h,
+            chroma_width: w / 2,
             chroma_height: h / 2,
             depth: 10,
         };
@@ -421,7 +589,7 @@ mod tests {
                 let fx = (i % 4) as i32;
                 let fy = ((i / 4) % 4) as i32;
                 if fast {
-                    luma_block(black_box(&pic), x, y, [fx, fy], 16, 16, &mut output)
+                    luma_block(black_box(&pic), 0, x, y, [fx, fy], 16, 16, &mut output)
                 } else {
                     for dy in 0..16 {
                         for dx in 0..16 {
@@ -455,12 +623,16 @@ mod tests {
 
     fn refpic(buf: &[u16], w: usize, h: usize) -> RefPic<'_> {
         RefPic {
-            luma: buf,
-            cb: buf,
-            cr: buf,
+            planes: Planes::Flat {
+                luma: buf,
+                cb: buf,
+                cr: buf,
+            },
             stride: 16,
+            chroma_stride: 8,
             width: w,
             height: h,
+            chroma_width: w / 2,
             chroma_height: h / 2,
             depth: 8,
         }
@@ -472,7 +644,7 @@ mod tests {
         let pic = refpic(&buf, 12, 4);
         let mut out = [0u16; 8];
         // Two samples right, one down from (2, 1).
-        luma_block(&pic, 2, 1, [8, 4], 4, 2, &mut out);
+        luma_block(&pic, 0, 2, 1, [8, 4], 4, 2, &mut out);
         assert_eq!(
             out[..4],
             [
@@ -504,16 +676,16 @@ mod tests {
         let pic = refpic(&buf, w, h);
         let mut out = [0u16; 1];
         // The quarter sample a = (G + b + 1) >> 1 = 26.
-        luma_block(&pic, 4, 4, [1, 0], 1, 1, &mut out);
+        luma_block(&pic, 0, 4, 4, [1, 0], 1, 1, &mut out);
         assert_eq!(out[0], 26);
         // The half sample itself is b = 20.
-        luma_block(&pic, 4, 4, [2, 0], 1, 1, &mut out);
+        luma_block(&pic, 0, 4, 4, [2, 0], 1, 1, &mut out);
         assert_eq!(out[0], 20);
         // The vertical half sample h = 20; the quarter sample below it,
         // n = (M + h + 1) >> 1 with M = 0, is 10.
-        luma_block(&pic, 4, 4, [0, 2], 1, 1, &mut out);
+        luma_block(&pic, 0, 4, 4, [0, 2], 1, 1, &mut out);
         assert_eq!(out[0], 20);
-        luma_block(&pic, 4, 4, [0, 3], 1, 1, &mut out);
+        luma_block(&pic, 0, 4, 4, [0, 3], 1, 1, &mut out);
         assert_eq!(out[0], 10);
     }
 
@@ -527,7 +699,7 @@ mod tests {
         buf[4 * stride + 4] = 32;
         let pic = refpic(&buf, w, h);
         let mut out = [0u16; 1];
-        luma_block(&pic, 4, 4, [2, 2], 1, 1, &mut out);
+        luma_block(&pic, 0, 4, 4, [2, 2], 1, 1, &mut out);
         assert_eq!(out[0], 13);
     }
 
@@ -538,10 +710,10 @@ mod tests {
         let mut out = [0u16; 4];
         // Motion vector far outside; every fetched sample clamps to the
         // top-left corner sample 0, so the prediction is 0.
-        luma_block(&pic, 2, 2, [-4096, -4096], 2, 2, &mut out);
+        luma_block(&pic, 0, 2, 2, [-4096, -4096], 2, 2, &mut out);
         assert!(out.iter().all(|&v| v == 0));
         // Clamping to the right edge: the last column sample 11*17 = 187.
-        luma_block(&pic, 0, 0, [12 * 4, 0], 1, 1, &mut out);
+        luma_block(&pic, 0, 0, 0, [12 * 4, 0], 1, 1, &mut out);
         assert_eq!(out[0], 11 * 17);
     }
 
