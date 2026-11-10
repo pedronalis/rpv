@@ -199,7 +199,10 @@ impl WavDemuxer {
                     }
                 }
                 b"fact" if sample_count == 0 && size >= 4 => {
-                    sample_count = u64::from(le32(&read_at(&mut input, body, 4)?, 0));
+                    let fact = read_at(&mut input, body, 4)?;
+                    if fact.len() == 4 {
+                        sample_count = u64::from(le32(&fact, 0));
+                    }
                 }
                 b"id3 " | b"ID3 " if attachments.is_empty() => {
                     let size = size.min(rpv_core::cover::MAX_PICTURE as u64) as usize;
