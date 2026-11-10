@@ -225,10 +225,14 @@ impl Decoder {
                 || audio_index.is_none()
                 || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
-        let sidecar = match std::fs::read_to_string(path.with_extension("srt")) {
-            Ok(text) => crate::subtitle::parse_srt(&text).cues,
+        // A sidecar that cannot be read never stops the video from opening.
+        let sidecar = match std::fs::read(path.with_extension("srt")) {
+            Ok(bytes) => crate::subtitle::parse_srt(&crate::subtitle::decode_text(bytes)).cues,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                eprintln!("rpv: sidecar subtitle ignored: {e}");
+                vec![]
+            }
         };
         Ok(Self {
             discard_audio_before: None,

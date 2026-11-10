@@ -12,6 +12,14 @@ mod tests {
         assert_eq!(active(&parsed.cues, 4.0), "");
     }
     #[test]
+    fn sidecar_text_falls_back_to_windows_1252() {
+        assert_eq!(decode_text("Olá “ok”".as_bytes().to_vec()), "Olá “ok”");
+        assert_eq!(
+            decode_text(b"Ol\xe1, \x93a\xe7\xe3o\x94 \x80".to_vec()),
+            "Olá, “ação” €"
+        );
+    }
+    #[test]
     fn broken_timecodes_are_rejected_without_discarding_valid_cues() {
         let parsed = parse_srt(
             "1\ninvalid --> 00:00:03,000\nBad\n\n2\n00:00:04,000 --> 00:00:02,000\nBackwards\n\n3\n00:00:05,000 --> 00:00:06,000\n<b>Good</b>\n",
@@ -107,6 +115,23 @@ fn plain_srt(text: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
 }
+/// Sidecar text as written: UTF-8 when it is valid, otherwise Windows-1252, the usual
+/// encoding of older Portuguese and Western subtitle files.
+pub fn decode_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+        let high: Vec<char> = HIGH.chars().collect();
+        error
+            .into_bytes()
+            .into_iter()
+            .map(|b| match b {
+                0x80..=0x9f => high[usize::from(b - 0x80)],
+                _ => char::from(b),
+            })
+            .collect()
+    })
+}
+
 pub fn parse_srt(text: &str) -> Parsed {
     let normalized = text
         .trim_start_matches('\u{feff}')
