@@ -240,6 +240,11 @@ pub struct Decoder {
     queue: VecDeque<Arc<Frame>>,
     buffer: Vec<u8>,
     buffer_pts: Option<i64>,
+    /// Stamp for a picture without a PTS: FFmpeg's best effort, the DTS of the packet
+    /// being decoded when the picture leaves the reorder queue (AVI gives I/P no PTS).
+    output_dts: Option<i64>,
+    packet_dts: Option<i64>,
+    dts_step: i64,
     flushed: bool,
     draining: bool,
     decoded_pictures: usize,
@@ -262,6 +267,9 @@ impl Decoder {
             queue: VecDeque::new(),
             buffer: Vec::new(),
             buffer_pts: None,
+            output_dts: None,
+            packet_dts: None,
+            dts_step: 1,
             flushed: false,
             draining: false,
             decoded_pictures: 0,
@@ -529,6 +537,13 @@ impl VideoDecoder for Decoder {
             next.h263 = true;
         }
         next.buffer_pts = pkt.pts;
+        if let Some(dts) = pkt.dts {
+            if let Some(step) = next.packet_dts.map(|last| dts - last).filter(|&s| s > 0) {
+                next.dts_step = step;
+            }
+            next.packet_dts = Some(dts);
+            next.output_dts = Some(dts);
+        }
         if next.h263 {
             next.parse_h263_buffer(&pkt.data)?;
         } else {
@@ -562,8 +577,14 @@ impl VideoDecoder for Decoder {
                 return Ok(None);
             };
             let frame = self.queue.remove(index).expect("index in range");
-            if let Some(frame) = Self::convert(&frame) {
-                return Ok(Some(frame));
+            if let Some(mut out) = Self::convert(&frame) {
+                if let Some(dts) = self.output_dts {
+                    if frame.pts.is_none() {
+                        out.pts = dts;
+                    }
+                    self.output_dts = Some(dts.max(out.pts) + self.dts_step);
+                }
+                return Ok(Some(out));
             }
         }
     }
