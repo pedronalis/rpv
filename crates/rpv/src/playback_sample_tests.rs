@@ -117,3 +117,62 @@ fn real_sample_plays_its_first_seconds() {
     eprintln!("sample: {played} play, {} fail", failed.len());
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Each listed file's presentation through the media worker, one line per 1/48 s step:
+/// the clock, the picture shown (its PTS in microseconds, as the timing CSV logs it), the
+/// end of stream and the subtitle intervals, for the first 5 s and then after each seek in
+/// `RPV_TRACE_SEEKS` (`target:seconds,...`, default `3:1`). A change that must not move
+/// timing leaves this output byte-identical. How far audio and video are decoded ahead is
+/// left out: frame-threaded decoders make it differ from run to run.
+///
+/// ```text
+/// RPV_SAMPLE_LIST=files.txt RPV_TRACE_OUT=trace.txt python3 scripts/cpu-proof-guard.py \
+///     --heavy -- cargo test -j 4 --release -p rpv presentation_trace -- --ignored
+/// ```
+#[test]
+#[ignore = "real files listed in RPV_SAMPLE_LIST, read-only; release build"]
+fn presentation_trace() {
+    use std::fmt::Write;
+    let list = std::fs::read_to_string(std::env::var("RPV_SAMPLE_LIST").unwrap()).unwrap();
+    let mut out = String::new();
+    for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        writeln!(out, "file {line}").unwrap();
+        let mut media = match Decoder::open(Path::new(line)) {
+            Ok(media) => media,
+            Err(error) => {
+                writeln!(out, "error {error}").unwrap();
+                continue;
+            }
+        };
+        media.audio.pause(true);
+        let seeks = std::env::var("RPV_TRACE_SEEKS").unwrap_or_else(|_| "3:1".into());
+        let windows = seeks.split(',').map(|seek| {
+            let (target, span) = seek.split_once(':').unwrap();
+            let target: f64 = target.parse().unwrap();
+            (target, target + span.parse::<f64>().unwrap())
+        });
+        for (from, until) in std::iter::once((0.0, 5.0)).chain(windows) {
+            if from > 0.0 {
+                media.seek(from).unwrap();
+                writeln!(out, "seek {from}").unwrap();
+            }
+            let mut time: f64 = from;
+            while time <= until {
+                media.advance(time).unwrap();
+                let pts = media
+                    .current
+                    .as_ref()
+                    .map(|f| (seconds(f.pts(), media.time_base) * 1e6).round() as i64);
+                let cues: Vec<_> = media
+                    .subtitle_cues
+                    .iter()
+                    .map(|c| format!("{:.6}-{:.6}", c.start, c.end))
+                    .collect();
+                writeln!(out, "{time:.6} {pts:?} eof={} cues={cues:?}", media.eof).unwrap();
+                time += 1.0 / 48.0;
+            }
+        }
+        writeln!(out, "duration {:?}", media.duration()).unwrap();
+    }
+    std::fs::write(std::env::var("RPV_TRACE_OUT").unwrap(), out).unwrap();
+}
