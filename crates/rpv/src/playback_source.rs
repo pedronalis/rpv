@@ -78,6 +78,9 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         Some(Kind::Avi)
     } else if header.starts_with(&[0, 0, 1, 0xba]) {
         Some(Kind::Ps)
+    } else if rpv_mp3::probe(&audio) {
+        // Before the transport stream sniff: three 0x47 bytes 188 apart turn up in long MP3s.
+        Some(Kind::Mpa)
     } else if rpv_ts::is_transport_stream(path)? {
         Some(Kind::Ts)
     } else if header.get(4..8).is_some_and(|tag| {
@@ -86,8 +89,6 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
             .any(|kind| tag == *kind)
     }) {
         Some(Kind::Mp4)
-    } else if rpv_mp3::probe(&audio) {
-        Some(Kind::Mpa)
     } else {
         None
     })
@@ -188,6 +189,22 @@ mod tests {
             fs::remove_file(tmp).unwrap();
             assert_eq!(source.unwrap().backend, "native");
         }
+    }
+    #[test]
+    fn mp3_with_transport_stream_like_bytes_stays_mpeg_audio() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/loose-audio/mp3-cbr-info.mp3");
+        let mut bytes = fs::read(fixture).unwrap();
+        for at in [9000, 9188, 9376] {
+            bytes[at] = 0x47;
+        }
+        let tmp = std::env::temp_dir().join(format!("rpv-ts-like-{}.mp3", std::process::id()));
+        fs::write(&tmp, bytes).unwrap();
+        let source = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let source = source.unwrap();
+        assert_eq!(source.backend, "native");
+        assert_eq!(source.demux.streams()[0].codec, rpv_core::Codec::Mp3);
     }
 
     /// The Speex fixture's first page turned into a CELT header (a codec FFmpeg's Ogg
