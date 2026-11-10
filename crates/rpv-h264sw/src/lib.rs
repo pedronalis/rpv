@@ -870,6 +870,9 @@ struct Batch {
     drained: bool,
 }
 
+/// Separates the errors `finish` folds into one at the end of the stream.
+pub const LATER_ERRORS: &str = " | later: ";
+
 /// More unconfirmed batches than this block the caller until the oldest
 /// pictures finish, bounding the retained inputs and snapshots.
 const MAX_BATCHES: usize = 16;
@@ -986,12 +989,29 @@ impl Decoder {
     ///
     /// With threads, an error of a picture decoded on a worker is reported
     /// by a later `send` or `finish` call: every error one thread reports
-    /// is reported, one per call and in the same order. When several are
-    /// left at the end of the stream, each further `finish` call reports
-    /// the next one and succeeds once none is left.
+    /// is reported, one per call and in the same order. `finish` ends the
+    /// stream, so it reports every error still left at once: the first
+    /// one, with the later ones appended to its message after
+    /// `LATER_ERRORS`. Nothing is left for a further call.
     pub fn finish(&mut self) -> Result<()> {
         let result = self.finish_step();
-        self.surface(result)
+        match self.surface(result) {
+            Err(mut first) => {
+                for later in self.pending_errors.drain(..) {
+                    if let Error::Invalid(message) | Error::Unsupported(message) = &mut first {
+                        message.push_str(LATER_ERRORS);
+                        match later {
+                            Error::Invalid(text) | Error::Unsupported(text) => {
+                                message.push_str(&text)
+                            }
+                            other => message.push_str(&format!("{other:?}")),
+                        }
+                    }
+                }
+                Err(first)
+            }
+            ok => ok,
+        }
     }
 
     fn finish_step(&mut self) -> Result<()> {
@@ -1611,10 +1631,11 @@ impl VideoDecoder for Decoder {
     /// Discards everything before the flush: queued frames, frames held
     /// for pictures still decoding on workers (one thread would have
     /// handed those out already; call `finish` and drain first to keep
-    /// them) and the failures of those pictures. Errors already found are
-    /// still reported by the next `send`/`finish`.
+    /// them), the failures of those pictures and errors not reported yet,
+    /// which belong to data before the flush.
     fn flush(&mut self) {
         self.stop_workers();
+        self.pending_errors.clear();
         self.parser.reset();
         self.slots.clear();
         self.frames.clear();
@@ -1844,16 +1865,101 @@ mod tests {
         packet
     }
 
-    /// Errors of the calling sequence: one entry per failing call, then
-    /// further `finish` calls until one succeeds.
-    fn errors_after(dec: &mut Decoder, mut errors: Vec<String>) -> Vec<String> {
-        for _ in 0..8 {
-            match dec.finish() {
-                Ok(()) => return errors,
-                Err(e) => errors.push(format!("{e:?}")),
+    /// The message of each error one reported error stands for.
+    fn messages(error: &Error) -> Vec<String> {
+        match error {
+            Error::Invalid(m) | Error::Unsupported(m) => {
+                m.split(LATER_ERRORS).map(str::to_owned).collect()
             }
+            other => vec![format!("{other:?}")],
         }
-        panic!("finish keeps failing: {errors:?}");
+    }
+
+    /// Errors of the calling sequence: the messages of the failing calls
+    /// so far, then those `finish` reports; a second `finish` succeeds.
+    fn errors_after(dec: &mut Decoder, mut errors: Vec<String>) -> Vec<String> {
+        if let Err(e) = dec.finish() {
+            errors.extend(messages(&e));
+        }
+        assert!(dec.finish().is_ok(), "errors left after finish");
+        errors
+    }
+
+    /// How many errors one reported error stands for: errors still queued
+    /// at the end of the stream are folded into the one `finish` reports.
+    fn reported(error: &Error) -> usize {
+        1 + format!("{error:?}").matches(LATER_ERRORS).count()
+    }
+
+    /// A caller that calls `finish` once at the end of the stream learns
+    /// of every error one thread reported, and a second call succeeds.
+    #[test]
+    fn one_finish_reports_every_late_error() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let inputs = [
+            packets[0].clone(),
+            with_pts(&truncated(&packets, &packets[2]), 2),
+            with_pts(&packets[0], 1000),
+            with_pts(&truncated(&packets, &packets[2]), 1002),
+        ];
+        let run = |threads: usize| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.gate.set(threads > 1);
+            let mut errors = 0;
+            for packet in &inputs {
+                errors += dec.send(packet).err().map_or(0, |e| reported(&e));
+                drain_pts(&mut dec);
+            }
+            dec.gate.set(false);
+            errors += dec.finish().err().map_or(0, |e| reported(&e));
+            drain_pts(&mut dec);
+            assert!(
+                dec.finish().is_ok(),
+                "{threads} threads: errors left after finish"
+            );
+            errors
+        };
+        let single = run(1);
+        assert!(single >= 2);
+        assert_eq!(run(4), single);
+    }
+
+    /// Errors found before a flush belong to the data before it: after a
+    /// seek the decoder reports what one thread reports, nothing older.
+    #[test]
+    fn flush_discards_queued_errors() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let inputs = [
+            packets[0].clone(),
+            with_pts(&truncated(&packets, &packets[2]), 2),
+            with_pts(&packets[0], 1000),
+        ];
+        let restart: Vec<_> = packets
+            .iter()
+            .map(|p| with_pts(p, 2000 + p.pts.unwrap()))
+            .collect();
+        let run = |threads: usize| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.gate.set(threads > 1);
+            for packet in &inputs {
+                let _ = dec.send(packet);
+                drain_pts(&mut dec);
+            }
+            // The failure is found here and replayed; its error is queued.
+            dec.wait_workers();
+            drain_pts(&mut dec);
+            dec.flush();
+            let mut results = Vec::new();
+            for packet in &restart {
+                results.push(dec.send(packet).is_ok());
+                drain_pts(&mut dec);
+            }
+            results.push(dec.finish().is_ok());
+            results
+        };
+        assert_eq!(run(4), run(1));
     }
 
     /// Two pictures that fail on workers before either failure is seen:
@@ -1875,7 +1981,7 @@ mod tests {
             let (mut frames, mut errors) = (Vec::new(), Vec::new());
             for packet in &inputs {
                 if let Err(e) = dec.send(packet) {
-                    errors.push(format!("{e:?}"));
+                    errors.extend(messages(&e));
                 }
                 frames.extend(drain_pts(&mut dec));
             }
@@ -1901,7 +2007,7 @@ mod tests {
         let mut expected = Vec::new();
         for packet in [&packets[0], &bad, &next] {
             if let Err(e) = single.send(packet) {
-                expected.push(format!("{e:?}"));
+                expected.extend(messages(&e));
             }
         }
         let expected = errors_after(&mut single, expected);

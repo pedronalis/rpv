@@ -299,11 +299,11 @@ fn threaded_reconstruction_error_replays_to_single_thread_output() {
             errors += usize::from(dec.send(packet).is_err());
             frames.extend(drain(&mut dec));
         }
-        // Errors left at the end come from further `finish` calls.
-        while dec.finish().is_err() {
-            errors += 1;
-            assert!(errors <= inputs.len(), "finish keeps failing");
+        // `finish` reports every error left, folded into one.
+        if let Err(e) = dec.finish() {
+            errors += 1 + format!("{e:?}").matches(rpv_h264sw::LATER_ERRORS).count();
         }
+        assert!(dec.finish().is_ok(), "errors left after finish");
         frames.extend(drain(&mut dec));
         (frames, errors)
     };

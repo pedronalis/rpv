@@ -121,12 +121,19 @@ fn corpus(external: bool) -> Vec<(rpv_core::StreamInfo, Vec<rpv_core::Packet>)> 
     out
 }
 
+/// How many errors the result of a `finish` call reports.
+fn reported(result: rpv_core::Result<()>) -> usize {
+    result.err().map_or(0, |e| {
+        1 + format!("{e:?}").matches(rpv_h264sw::LATER_ERRORS).count()
+    })
+}
+
 /// Drives one mutated packet through a fresh decoder: valid prime packets
 /// first (so parameter sets are known), then the mutation, then drain,
 /// finish and flush.
 /// Returns the hash of every frame received, in order, and the number of
-/// failed `send`/`finish` calls, with further `finish` calls at the end
-/// until one succeeds (threads report worker errors on later calls).
+/// errors reported (threads report worker errors on later calls, and
+/// `finish` folds those left into one).
 fn decode(
     info: &rpv_core::StreamInfo,
     packets: &[rpv_core::Packet],
@@ -160,19 +167,14 @@ fn decode(
         errors += usize::from(dec.send(packet).is_err());
         drain(&mut dec);
     }
-    errors += usize::from(dec.finish().is_err());
+    errors += reported(dec.finish());
     drain(&mut dec);
     dec.flush();
     for packet in packets.iter().take(3) {
         errors += usize::from(dec.send(packet).is_err());
         drain(&mut dec);
     }
-    for _ in 0..64 {
-        if dec.finish().is_ok() {
-            break;
-        }
-        errors += 1;
-    }
+    errors += reported(dec.finish());
     drain(&mut dec);
     (frames, errors)
 }
