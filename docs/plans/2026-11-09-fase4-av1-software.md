@@ -26,6 +26,7 @@ Aceite: quadros bit-idênticos ao libdav1d da FFmpeg do sistema em todo o corpus
 - [x] 4.A5 4:4:4/4:2:2 e 12 bits quando houver vetores; monocromático segue fora nominal. Prova: sweep completo com fora restrito a motivos de formato.
   Fechada em 2026-11-09 sem código novo. O corpus pinado não tem 4:4:4, 4:2:2 nem 12 bits, então `tools/encode_extra.sh` gera 11 clipes de 24 quadros com o libaom do sistema (via guard): 4:4:4 8 e 12 bits, 4:2:2 10 bits, 4:2:0 12 bits, grão 4:4:4 10 bits, resize, superres 8 e 10 bits e dois em preset lento. Sweep completo com `RPV_AV1SW_EXTRA` (406 s em debug): 264 iguais (1004 quadros), 0 diferentes, 0 erros; fora só `av1-1-b8-24-monochrome.ivf` e `av1-1-b10-24-monochrome.ivf` (rpv-core não tem formato gray). Os 11 clipes extras ficam em `target/av1-extra` e não entram no corpus pinado.
 - [ ] 4.A6 Desempenho: perfil, otimizações sem mudar pixels, threads por tile/quadro com saída idêntica para 1/2/4. Prova: FPS medido em release 1080p8 e 1080p10, igualdade mantida.
+  Linha de base em 2026-11-09 (aberta): clipes 1080p de 60 quadros gerados com libsvtav1 em `target/av1-perf` (iguais ao libdav1d em release); `tests/perf.rs` em release, 1 thread, pelo guard: 8 bits 10,04 quadros/s, 10 bits 7,20 quadros/s. Referência libdav1d com 1 thread no mesmo guard: 0,274 s e 0,322 s para os 60 quadros (cerca de 219 e 186 quadros/s).
 - [ ] 4.A7 Player: placa → AV1 próprio → ponte, Unsupported troca de backend, busca/flush/EOF. Prova: testes CPU do worker, hashes iguais ao crate, clippy do workspace.
 
 ## Riscos
