@@ -37,4 +37,7 @@ if [[ ${1:-} == --fixtures ]]; then
     cut fate-er_ad6000np_44_ep0.mp4 0.5 er-ld-5.1.m4a "${m4a[@]}" # ER AAC LD 512, 5.1
     # Main through ADTS (profile 0), from its third second where the music starts.
     f -ss 3 -i hulu-aac-main.flv -map 0:a:0 -c copy -t 1 -f adts "$data/main-hulu.aac"
+    # AAC-LC without TNS: the ER AAC LC test strips its element types into ER frames.
+    f -f lavfi -i "aevalsrc=0.3*sin(2*PI*220*t)+0.2*sin(2*PI*1760*t)+0.05*random(0):s=44100:d=1" \
+        -af atrim=end_sample=10240 -c:a aac -aac_tns 0 -b:a 64k -f adts "$data/lc-mono-notns.aac"
 fi
