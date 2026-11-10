@@ -10,18 +10,8 @@ import csv
 
 getcontext().prec = 80
 
-# H.273 section 8.2: alpha/beta meet in value AND first derivative. Solve at
-# high precision rather than reusing rounded constants from the Rust reference.
-lo, hi = D('.01'), D('.03')
-for _ in range(256):
-    b = (lo+hi)/2
-    f = ((1+D('5.5')*b)*(-D('.55')*b.ln()).exp())-10
-    if f > 0:
-        lo = b
-    else:
-        hi = b
-BETA = (lo+hi)/2
-ALPHA = 1+D('5.5')*BETA
+# sRGB alpha/beta meet in value AND first derivative. Solve at high
+# precision rather than reusing rounded constants from the Rust reference.
 lo, hi = D('.002'), D('.004')
 for _ in range(256):
     b = (lo+hi)/2
@@ -46,8 +36,8 @@ def eotf(v, code):
         e = v*v/3 if v <= D('.5') else (((v-D('.55991073'))/D('.17883277')).exp()+D('.28466892'))/12
         return 1000*power(e, D('1.2'))
     if code in (1, 6, 14, 15):
-        a, b = ALPHA, BETA
-        e = v/D('4.5') if v < D('4.5')*b else power((v+a-1)/a, 1/D('.45'))
+        # Display-referred SDR: BT.1886 annex 1 with zero black (pure 2.4), not the inverse OETF.
+        e = power(v, D('2.4'))
     elif code in (4, 5):
         e = power(v, D('2.2') if code == 4 else D('2.8'))
     elif code == 13:

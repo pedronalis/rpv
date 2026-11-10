@@ -201,14 +201,9 @@ fn decode(v: f64, code: u16, white: f64) -> f64 {
     }
     white
         * match code {
-            1 | 6 | 14 | 15 => {
-                let (a, b) = (1.099296826809442, 0.018053968510807);
-                if v < 4.5 * b {
-                    v / 4.5
-                } else {
-                    ((v + a - 1.0) / a).powf(1.0 / 0.45)
-                }
-            }
+            // BT.709/601/2020 signals are display-referred: BT.1886 EOTF with
+            // zero black (as libplacebo/mpv), never the inverse camera OETF.
+            1 | 6 | 14 | 15 => v.powf(2.4),
             4 => v.powf(2.2),
             5 => v.powf(2.8),
             8 => v,
@@ -222,14 +217,7 @@ fn encode(nits: f64, code: u16, white: f64) -> f64 {
     }
     let v = (nits / white).clamp(0.0, 1.0);
     match code {
-        1 | 6 | 14 | 15 => {
-            let (a, b) = (1.099296826809442, 0.018053968510807);
-            if v < b {
-                4.5 * v
-            } else {
-                a * v.powf(0.45) - (a - 1.0)
-            }
-        }
+        1 | 6 | 14 | 15 => v.powf(1.0 / 2.4),
         4 => v.powf(1.0 / 2.2),
         5 => v.powf(1.0 / 2.8),
         8 => v,

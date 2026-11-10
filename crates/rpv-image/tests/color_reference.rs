@@ -136,6 +136,48 @@ fn roundtrip_and_output_black_are_explicit() {
     assert_eq!(tr.decode_rgb([f64::NAN; 3]), [0.0; 3]);
     assert_eq!(tr.encode_rgb([f64::INFINITY; 3]), [0.0; 3]);
 }
+// BT.709/601/2020 signals are display-referred: decoding with the inverse camera
+// OETF and re-encoding with BT.1886 lifted shadows (grey 108 -> 128, dark red
+// 43 -> 69 on the phase 7 bars). mpv/libplacebo and FFmpeg keep SDR unchanged.
+#[test]
+fn sdr_signal_decodes_with_bt1886_and_reaches_the_sdr_target_unchanged() {
+    for transfer in [1, 6, 14, 15] {
+        let tr = Transform::new(spec(transfer), Target::sdr(203.0)).unwrap();
+        for code in [0.0, 1.0, 16.0, 43.0, 65.0, 108.0, 131.0, 198.0, 255.0] {
+            let v = code / 255.0;
+            let linear = tr.decode_rgb([v; 3]);
+            close(linear[0], 203.0 * f64::powf(v, 2.4), 1e-9);
+            let output = tr.encode_rgb(linear);
+            close(output[0] * 255.0, code, 1e-9);
+        }
+        // Limited-range Y'CbCr grey and dark red from the bars clip, end to end.
+        let mut s = spec(transfer);
+        s.bit_depth = 8;
+        let tr = Transform::new(s, Target::sdr(203.0)).unwrap();
+        for (rgb, codes) in [
+            (
+                [108.0, 108.0, 108.0],
+                [16.0 + 219.0 * 108.0 / 255.0, 128.0, 128.0],
+            ),
+            ([43.0, 0.0, 0.0], ycbcr([43.0, 0.0, 0.0])),
+        ] {
+            let signal = tr.ycbcr_to_rgb(codes);
+            let output = tr.encode_rgb(tr.decode_rgb(signal));
+            for i in 0..3 {
+                close(output[i] * 255.0, rgb[i], 1e-4);
+            }
+        }
+    }
+}
+fn ycbcr(rgb: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = rgb.map(|v| v / 255.0);
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    [
+        16.0 + 219.0 * y,
+        128.0 + 224.0 * (b - y) / 1.8556,
+        128.0 + 224.0 * (r - y) / 1.5748,
+    ]
+}
 #[test]
 fn metadata_absence_zero_and_provenance_remain_distinct() {
     use rpv_image::color::{ContentLight, FrameMetadata, Origin, Tagged};

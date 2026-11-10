@@ -174,10 +174,8 @@ fn wide_transfer(value:vec2<f32>)->vec2<f32>{
  let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
  var result=v;
  switch code {
-  case 1u,6u,14u,15u:{
-   if wide_less(v,vec2<f32>(0.081242859363555908,-1.0649243986637913e-09)){result=wide_div(v,wide(4.5));}
-   else{result=wide_power(wide_div(wide_add(v,wide_add(vec2<f32>(1.0992968082427979,1.8566644222062223e-08),wide(-1.0))),vec2<f32>(1.0992968082427979,1.8566644222062223e-08)),vec2<f32>(2.2222223281860352,-1.0596381283534129e-07));}
-  }
+  // BT.1886 with zero black, as the CPU reference.
+  case 1u,6u,14u,15u:{result=wide_power(v,vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
   case 4u:{result=wide_power(v,vec2<f32>(2.2000000476837158,-4.7683715642676816e-08));}
   case 5u:{result=wide_power(v,vec2<f32>(2.7999999523162842,4.7683715642676816e-08));}
   case 13u:{
