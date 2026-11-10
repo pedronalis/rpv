@@ -47,6 +47,7 @@ impl<'a> RefPic<'a> {
     }
 
     /// Row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), starting at column 0.
+    #[inline]
     pub fn row(&self, p: usize, y: usize) -> &'a [u16] {
         match self.planes {
             Planes::Flat { luma, cb, cr } => {
@@ -63,6 +64,7 @@ impl<'a> RefPic<'a> {
 
     /// Waits until the rows a luma (or 4:4:4 chroma) partition of height
     /// `h` at row `y` with vertical vector `mv_y` reads are final.
+    #[inline]
     pub fn wait_luma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
         let Planes::Banded(decoded) = self.planes else {
             return Ok(());
@@ -75,6 +77,7 @@ impl<'a> RefPic<'a> {
     /// Waits until the rows a chroma partition of height `h` (in chroma
     /// rows) at luma row `y` with luma vertical vector `mv_y` reads are
     /// final; mirrors the geometry of `chroma_block`.
+    #[inline]
     pub fn wait_chroma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
         let Planes::Banded(decoded) = self.planes else {
             return Ok(());
@@ -87,8 +90,7 @@ impl<'a> RefPic<'a> {
         };
         // Bilinear interpolation reads one row below the partition.
         let last = (cy + (mv >> 3) + h as i32).clamp(0, self.chroma_height as i32 - 1) as usize;
-        let rows_per_mb = self.chroma_height / decoded.mb_rows();
-        decoded.wait_rows(last / rows_per_mb + 1)
+        decoded.wait_rows(last / decoded.chroma_mb_height() + 1)
     }
 
     /// The `th` rows of `tw` samples of plane `p` whose top-left sample

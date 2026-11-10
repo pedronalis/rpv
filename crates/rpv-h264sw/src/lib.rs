@@ -233,6 +233,7 @@ impl Decoded {
             + self.lists.capacity() * 64
     }
 
+    #[inline]
     fn band(&self, row: usize) -> &Band {
         self.bands[row]
             .get()
@@ -241,16 +242,24 @@ impl Decoded {
 
     /// Sample row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), from column 0 to
     /// the coded width. The caller has waited for the row.
+    #[inline]
     pub(crate) fn row(&self, p: usize, y: usize) -> &[u16] {
         if p == 0 {
-            let at = (y % 16) * self.stride;
-            &self.band(y / 16).luma[at..at + self.stride]
+            let at = (y & 15) * self.stride;
+            &self.band(y >> 4).luma[at..at + self.stride]
         } else {
-            let band = self.band(y / self.chroma_mb_height);
-            let at = (y % self.chroma_mb_height) * self.chroma_stride;
+            // 8 or 16 chroma rows per macroblock row.
+            let shift = self.chroma_mb_height.trailing_zeros();
+            let band = self.band(y >> shift);
+            let at = (y & (self.chroma_mb_height - 1)) * self.chroma_stride;
             let plane = if p == 1 { &band.cb } else { &band.cr };
             &plane[at..at + self.chroma_stride]
         }
+    }
+
+    /// Chroma sample rows per macroblock row.
+    pub(crate) fn chroma_mb_height(&self) -> usize {
+        self.chroma_mb_height
     }
 
     /// The 16 motion entries of macroblock `mb`, which must be published.
@@ -265,17 +274,18 @@ impl Decoded {
             .then(|| self.band(mb / self.width_mbs).mb_slice[mb % self.width_mbs])
     }
 
-    pub(crate) fn mb_rows(&self) -> usize {
-        self.height_mbs
-    }
-
     /// Blocks until macroblock rows `0..rows` are published; fails when the
     /// picture's decode stopped first.
+    #[inline]
     pub(crate) fn wait_rows(&self, rows: usize) -> Result<()> {
-        let rows = rows.min(self.height_mbs);
-        if self.published.load(Ordering::Acquire) >= rows {
+        if self.published.load(Ordering::Acquire) >= rows.min(self.height_mbs) {
             return Ok(());
         }
+        self.wait_slow(rows.min(self.height_mbs))
+    }
+
+    #[cold]
+    fn wait_slow(&self, rows: usize) -> Result<()> {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.published.load(Ordering::Acquire) >= rows {
