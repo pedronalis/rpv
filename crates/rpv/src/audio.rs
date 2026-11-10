@@ -243,6 +243,10 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 #[cfg(test)]
+#[path = "audio_resample_tests.rs"]
+mod resample_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
