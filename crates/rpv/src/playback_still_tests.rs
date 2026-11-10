@@ -490,46 +490,48 @@ impl Demuxer for Undated {
     }
 }
 
-/// Speex in Ogg plays to its end through the media worker on the native decoder, and the
-/// audio the worker decoded ends where FFmpeg's decode of the same file does: its first
-/// timestamp plus every sample it produced.
-#[test]
-fn speex_in_ogg_plays_to_its_end_natively_in_the_media_worker() {
-    let file = path("../rpv-speex/tests/data/wb-vbr.spx");
-    let (first, samples, rate) = {
-        let mut demux = rpv_bridge::BridgeDemuxer::open(&file).unwrap();
-        let info = demux
-            .streams()
-            .iter()
-            .find(|s| s.kind == StreamKind::Audio)
-            .unwrap()
-            .clone();
-        let mut decoder =
-            rpv_bridge::BridgeAudioDecoder::with_coding(&info, demux.audio_coding(info.index))
-                .unwrap();
-        let (mut first, mut samples) = (None, 0usize);
-        let mut count = |decoder: &mut rpv_bridge::BridgeAudioDecoder| {
-            while let Some(frame) = rpv_core::AudioDecoder::receive(decoder).unwrap() {
-                samples += frame.samples.len() / usize::from(frame.channels);
-            }
-        };
-        while let Some(packet) = demux.read_packet().unwrap() {
-            if packet.stream == info.index {
-                first.get_or_insert(seconds(packet.pts.unwrap(), info.time_base));
-                rpv_core::AudioDecoder::send(&mut decoder, &packet).unwrap();
-                count(&mut decoder);
-            }
+/// FFmpeg's decode of the first audio stream of `file`: its first packet timestamp in
+/// seconds, the samples per channel it produced, the sample rate and the time base tick.
+fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
+    let mut demux = rpv_bridge::BridgeDemuxer::open(file).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio)
+        .unwrap()
+        .clone();
+    let mut decoder =
+        rpv_bridge::BridgeAudioDecoder::with_coding(&info, demux.audio_coding(info.index)).unwrap();
+    let (mut first, mut samples) = (None, 0usize);
+    let mut count = |decoder: &mut rpv_bridge::BridgeAudioDecoder| {
+        while let Some(frame) = rpv_core::AudioDecoder::receive(decoder).unwrap() {
+            samples += frame.samples.len() / usize::from(frame.channels);
         }
-        decoder.finish().unwrap();
-        count(&mut decoder);
-        (first.unwrap(), samples, info.sample_rate)
     };
-    assert_eq!(samples, 48_000, "FFmpeg decodes 3 s of wideband Speex");
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if packet.stream == info.index {
+            first.get_or_insert(seconds(packet.pts.unwrap(), info.time_base));
+            // A truncated last packet is an error for FFmpeg as well.
+            let _ = rpv_core::AudioDecoder::send(&mut decoder, &packet);
+            count(&mut decoder);
+        }
+    }
+    decoder.finish().unwrap();
+    count(&mut decoder);
+    let tick = seconds(1, info.time_base);
+    (first.unwrap(), samples, info.sample_rate, tick)
+}
 
-    let mut media = Decoder::open(&file).unwrap();
+/// Plays `file` through the media worker with the container duration hidden (`placeholder`
+/// stands in for the demuxer while it is wrapped) on the native decoder, and checks that
+/// the audio it decoded ends where FFmpeg's decode of the same file does: its first
+/// timestamp plus every sample it produced, to half a sample or one time base tick.
+/// Returns FFmpeg's samples per channel.
+fn plays_to_ffmpegs_end_natively(file: &Path, placeholder: Box<dyn Demuxer>) -> usize {
+    let (first, samples, rate, tick) = ffmpeg_audio_extent(file);
+    let mut media = Decoder::open(file).unwrap();
     assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
     // Wrap the demuxer the decoder already reads from; the placeholder is never read.
-    let placeholder = Box::new(rpv_ogg::OggDemuxer::open(&file).unwrap());
     let demux = std::mem::replace(&mut media.demux, placeholder);
     media.demux = Box::new(Undated(demux));
     let mut media = Playback::from_decoder(media);
@@ -541,7 +543,27 @@ fn speex_in_ogg_plays_to_its_end_natively_in_the_media_worker() {
     let end = media.duration().unwrap().as_secs_f64();
     let expected = first + samples as f64 / f64::from(rate);
     assert!(
-        (end - expected).abs() < 0.5 / f64::from(rate),
-        "decoded audio ends at {end}, FFmpeg's at {expected}"
+        (end - expected).abs() < tick.max(0.5 / f64::from(rate)),
+        "{}: decoded audio ends at {end}, FFmpeg's at {expected}",
+        file.display()
     );
+    samples
+}
+
+/// Speex in Ogg plays to its end through the media worker on the native decoder.
+#[test]
+fn speex_in_ogg_plays_to_its_end_natively_in_the_media_worker() {
+    let file = path("../rpv-speex/tests/data/wb-vbr.spx");
+    let placeholder = Box::new(rpv_ogg::OggDemuxer::open(&file).unwrap());
+    let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+    assert_eq!(samples, 48_000, "FFmpeg decodes 3 s of wideband Speex");
+}
+
+/// WMA Pro 7.1 in ASF plays to its end through the media worker on the native decoder.
+#[test]
+fn wma_pro_plays_to_its_end_natively_in_the_media_worker() {
+    let file = path("../rpv-wma/tests/data/pro-48k-7.1.wma");
+    let placeholder = Box::new(rpv_asf::AsfDemuxer::open(&file).unwrap());
+    let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+    assert!(samples > 30_000, "FFmpeg decodes {samples} samples");
 }

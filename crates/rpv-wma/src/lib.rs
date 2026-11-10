@@ -30,6 +30,8 @@
 // The band loops mirror the reference indexing across several parallel arrays.
 #![allow(clippy::needless_range_loop)]
 
+pub mod pro;
+mod pro_tables;
 #[doc(hidden)]
 pub mod tables;
 
@@ -70,14 +72,14 @@ fn log2(value: u32) -> u32 {
 }
 
 /// Most-significant-bit-first reader limited to `end` bits.
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    end: usize,
+pub(crate) struct Bits<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) end: usize,
 }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8], end: usize) -> Self {
+    pub(crate) fn new(data: &'a [u8], end: usize) -> Self {
         Self {
             data,
             pos: 0,
@@ -85,11 +87,11 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.end.saturating_sub(self.pos)
     }
 
-    fn bit(&mut self) -> Result<u32> {
+    pub(crate) fn bit(&mut self) -> Result<u32> {
         if self.pos >= self.end {
             return Err(invalid("frame ends inside a field"));
         }
@@ -98,7 +100,7 @@ impl<'a> Bits<'a> {
         Ok(u32::from(bit))
     }
 
-    fn read(&mut self, count: u32) -> Result<u32> {
+    pub(crate) fn read(&mut self, count: u32) -> Result<u32> {
         if count as usize > self.left() {
             return Err(invalid("frame ends inside a field"));
         }
@@ -116,7 +118,7 @@ impl<'a> Bits<'a> {
         Ok(value as u32)
     }
 
-    fn skip(&mut self, count: usize) -> Result<()> {
+    pub(crate) fn skip(&mut self, count: usize) -> Result<()> {
         if count > self.left() {
             return Err(invalid("frame ends inside a field"));
         }
@@ -124,7 +126,7 @@ impl<'a> Bits<'a> {
         Ok(())
     }
 
-    fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         self.pos = (self.pos + 7) & !7;
     }
 }
@@ -132,7 +134,7 @@ impl<'a> Bits<'a> {
 const LEAF: u32 = 1 << 31;
 
 /// Prefix code decoder: a binary tree walked one bit at a time. Child `0` is "no code".
-struct Vlc {
+pub(crate) struct Vlc {
     nodes: Vec<[u32; 2]>,
 }
 
@@ -164,7 +166,19 @@ impl Vlc {
         Self { nodes }
     }
 
-    fn decode(&self, bits: &mut Bits) -> Result<u32> {
+    /// Canonical code from lengths alone, as the reference builds its tables: entry `i`
+    /// (symbol `i`) takes the next code of its length in list order, left aligned.
+    pub(crate) fn from_lengths(lens: impl IntoIterator<Item = u8>) -> Self {
+        let mut next = 0u64;
+        Self::new(lens.into_iter().enumerate().map(|(symbol, len)| {
+            let shift = 32 - u32::from(len);
+            let code = (next >> shift) as u32;
+            next += 1 << shift;
+            (code, len, symbol as u32)
+        }))
+    }
+
+    pub(crate) fn decode(&self, bits: &mut Bits) -> Result<u32> {
         let mut node = 0usize;
         loop {
             let entry = self.nodes[node][bits.bit()? as usize];

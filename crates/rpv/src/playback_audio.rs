@@ -14,6 +14,7 @@ enum Inner {
     TrueHd(Box<rpv_truehd::Decoder>),
     Vorbis(Box<rpv_vorbis::Decoder>),
     Wma(Box<rpv_wma::Decoder>),
+    WmaPro(Box<rpv_wma::pro::Decoder>),
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
 }
@@ -27,6 +28,7 @@ impl Inner {
             Self::TrueHd(d) => d.as_mut(),
             Self::Vorbis(d) => d.as_mut(),
             Self::Wma(d) => d.as_mut(),
+            Self::WmaPro(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
         }
@@ -211,9 +213,13 @@ impl Decoder {
             Codec::Other(name) if name == "adpcm_ima_wav" || name == "adpcm_ms" => {
                 Inner::Native(Box::new(rpv_adpcm::Decoder::new(info, coding.block_align)?))
             }
-            // WMA v1/v2; Pro, Lossless and Voice stay with the bridge.
             Codec::Other(name) if name == "wmav1" || name == "wmav2" => {
                 Inner::Wma(Box::new(rpv_wma::Decoder::new(info, coding)?))
+            }
+            // Up to 7.1; streams the reference refuses report Unsupported and stay with the
+            // bridge.
+            Codec::Other(name) if name == "wmapro" => {
+                Inner::WmaPro(Box::new(rpv_wma::pro::Decoder::new(info, coding)?))
             }
             // The native path maps mono and stereo only; surround stays with the bridge.
             Codec::Other(name) if name == "tta" && info.channels <= 2 => {
@@ -308,11 +314,11 @@ impl Decoder {
         self.collect()
     }
     fn recover(&mut self) {
-        // The WMA decoder drops its bit reservoir itself and keeps the overlap, as FFmpeg
-        // does; a fresh one would lose that overlap and skip two more frames of start delay.
-        // AMR and Speex keep their predictors across a bad frame, as FFmpeg does, and still
-        // hold the frames decoded before it.
-        let keeps_state = matches!(self.inner, Inner::Wma(_))
+        // The WMA decoders drop their bit reservoir themselves and keep the overlap, as
+        // FFmpeg does; a fresh one would lose that overlap and skip more frames of start
+        // delay. AMR and Speex keep their predictors across a bad frame, as FFmpeg does, and
+        // still hold the frames decoded before it.
+        let keeps_state = matches!(self.inner, Inner::Wma(_) | Inner::WmaPro(_))
             || matches!(self.inner, Inner::Native(_))
                 && (rpv_amr::Band::of(&self.info.codec).is_some()
                     || rpv_speex::is_speex(&self.info.codec));
@@ -351,6 +357,11 @@ impl Decoder {
             Inner::Vorbis(_) => common(),
             // Mono or stereo only.
             Inner::Wma(_) => common(),
+            // The extradata's speaker mask; streams without one use the common layouts.
+            Inner::WmaPro(decoder) => match decoder.channel_mask() {
+                0 => common(),
+                mask => Some(u64::from(mask)),
+            },
             Inner::Native(_) => match self.info.codec {
                 Codec::Alac if channels == 4 => Some(0x107),
                 Codec::Alac | Codec::Flac | Codec::Vorbis | Codec::Mp2 | Codec::Mp3 => common(),
@@ -1642,6 +1653,35 @@ mod tests {
             let (native, bridge) = native_and_bridge_pcm(&path, codec);
             assert!(native.len() > 40000, "{name}");
             assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn wma_pro_decodes_natively_within_tolerance_of_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-wma/tests/data");
+        for name in [
+            "pro-48k-5.1-24bit.wma",
+            "pro-48k-7.1.wma",
+            "pro-96k-24bit-stereo.wma",
+            "pro-16k-mono.wma",
+        ] {
+            let path = root.join(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native"
+            );
+            let (native, bridge) = native_and_bridge_pcm(&path, "wmapro");
+            assert!(native.len() > 40_000, "{name}");
+            assert!(native.iter().any(|sample| sample.abs() > 0.01), "{name}");
+            assert_eq!(native.len(), bridge.len(), "{name}");
+            // The inverse MDCT rounds a few ULPs from FFmpeg (rpv-wma's pro oracle); the
+            // stereo downmix of up to eight channels adds the rest.
+            let peak = native
+                .iter()
+                .zip(&bridge)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(peak <= 2e-6, "{name}: peak {peak}");
         }
     }
 
