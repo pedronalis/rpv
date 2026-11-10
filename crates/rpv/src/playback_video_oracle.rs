@@ -31,7 +31,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 12] {
+pub(super) fn fixtures() -> [&'static str; 15] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -45,6 +45,10 @@ pub(super) fn fixtures() -> [&'static str; 12] {
         "rpv-vc1/tests/data/main-b.rcv",
         "rpv-vc1/tests/data/SA00040.vc1",
         "rpv-vc1/tests/data/SA00050.vc1",
+        // HEVC: Annex-B with B reordering (8 bit), TS (8 bit), MKV hvcC (10 bit).
+        "rpv-hevcsw/tests/data/tiny.hevc",
+        "../test-data/ts-hevc-ac3.ts",
+        "../test-data/hevc.mkv",
     ]
 }
 #[test]
@@ -152,6 +156,14 @@ pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
             |d| d.drain(),
         ),
         Codec::Vp9 => reference(rpv_vp9sw::Decoder::new(), info, packets, false, |_| Ok(())),
+        // Serial construction: independent of the player's worker count.
+        Codec::Hevc => reference(
+            rpv_hevcsw::Decoder::with_threads(info, 1).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
         other => panic!("missing direct crate oracle {other:?}"),
     }
 }
@@ -555,4 +567,306 @@ fn corrupt_native_recovery_keeps_bounded_output_and_accepts_a_new_key() {
     video.send(&key).unwrap();
     assert_eq!(video.receive().unwrap().unwrap().pts(), 1000);
     assert_eq!(video.backend(), "native");
+}
+
+fn facade_records(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
+    let mut got = Vec::new();
+    for packet in packets {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        got.push(record(frame));
+    }
+    got
+}
+
+/// HEVC the software decoder cannot hold (picture area, retained 4:4:4 bytes)
+/// starts on it, reports Unsupported and replays into the bridge without
+/// losing or repeating a picture.
+#[test]
+fn hevc_capacity_limits_replay_into_the_bridge_with_its_complete_output() {
+    for path in [
+        "rpv-hevcsw/tests/data/area-8192x2064.hevc",
+        "rpv-hevcsw/tests/data/rext444-4096x2752.hevc",
+    ] {
+        let (info, packets) = inputs(path);
+        let want = reference(
+            BridgeVideoDecoder::new(&info).unwrap(),
+            &info,
+            &packets,
+            false,
+            |d| d.finish(),
+        );
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{path}");
+        let got = facade_records(&mut video, &packets);
+        assert_eq!(video.backend(), "ffmpeg", "{path}");
+        assert_eq!(got, want, "{path}");
+    }
+}
+
+#[test]
+fn corrupt_hevc_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs("../test-data/hevc.mkv");
+    let first = expected(&info, &packets[..1]);
+    let mut video = Video::new(&info, None).unwrap();
+    video.send(&packets[0]).unwrap();
+    let mut bad = packets[1].clone();
+    bad.data = vec![0];
+    // Batched access units surface the damage when the batch is decoded:
+    // at the latest when the stream is finished.
+    let failed = matches!(video.send(&bad), Err(Error::Invalid(_)))
+        || matches!(video.finish(), Err(Error::Invalid(_)));
+    assert!(failed, "damaged access unit was accepted");
+    assert_eq!(video.backend(), "native");
+    for packet in packets[1..].iter().filter(|p| !p.keyframe) {
+        video.send(packet).unwrap();
+    }
+    let mut before = Vec::new();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        before.push(record(frame));
+    }
+    // Only the complete picture decoded before the damage survives.
+    assert_eq!(before, first);
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    let Some(Frame::Cpu(frame)) = video.receive().unwrap() else {
+        panic!("no picture after the new keyframe")
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, first[0].5);
+    assert_eq!(video.backend(), "native");
+}
+
+fn ffmpeg_framemd5(path: &Path) -> Vec<String> {
+    let out = std::process::Command::new("/usr/bin/ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffmpeg framemd5 {}", path.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+fn ffprobe_format(path: &Path) -> (String, String) {
+    let out = std::process::Command::new("/usr/bin/ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "stream=profile,pix_fmt",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_default()
+            .to_string()
+    };
+    (field("profile="), field("pix_fmt="))
+}
+
+/// Pinned HEVC conformance plus the 8/10-bit fixtures, decoded by the CPU
+/// player facade (no card), against `/usr/bin/ffmpeg` 8.1.3 framemd5.
+/// Vectors the crate classifies outside its profile set are listed, run
+/// through the facade for the record, and never counted as equal.
+#[test]
+#[ignore = "external: pinned HEVC conformance through the CPU player facade vs /usr/bin/ffmpeg"]
+fn hevc_conformance_through_the_player_equals_ffmpeg_framemd5() {
+    use std::fs;
+    let version = std::process::Command::new("/usr/bin/ffmpeg")
+        .arg("-version")
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout);
+    assert!(
+        version.starts_with("ffmpeg version 8.1.3 "),
+        "oracle must be /usr/bin/ffmpeg 8.1.3: {}",
+        version.lines().next().unwrap_or_default()
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let prefix = "test-data/conformance/hevc/fate/";
+    let manifest: String = include_str!("../../../scripts/conformance.sha256")
+        .lines()
+        .filter_map(|line| {
+            let (hash, path) = line.split_once("  ")?;
+            let name = path.strip_prefix(prefix)?;
+            (!name.ends_with("md5sum")).then(|| format!("{hash}  {name}\n"))
+        })
+        .collect();
+    let mut cases = corpus::verify_corpus(&root.join(prefix), &manifest).unwrap();
+    assert_eq!(cases.len(), 188, "pinned HEVC identities");
+    for fixture in [
+        "crates/rpv-hevcsw/tests/data/tiny.hevc",
+        "test-data/ts-hevc-ac3.ts",
+        "test-data/hevc.mkv",
+        "test-data/hevc.mp4",
+        "test-data/hevc-fragmented.mp4",
+    ] {
+        cases.push(root.join(fixture));
+    }
+    let (mut equal, mut different, mut frames) = (0, 0, 0);
+    let mut results = Vec::new();
+    let mut outside = Vec::new();
+    for path in cases {
+        let (profile, pix) = ffprobe_format(&path);
+        let supported = matches!(
+            pix.as_str(),
+            "yuv420p"
+                | "yuv420p10le"
+                | "yuv420p12le"
+                | "yuv422p10le"
+                | "yuv422p12le"
+                | "yuv444p"
+                | "yuv444p10le"
+                | "yuv444p12le"
+        ) && matches!(
+            profile.as_str(),
+            "Main" | "Main Still Picture" | "Main 10" | "Main 12" | "Rext" | "0" | "5"
+        );
+        if !supported {
+            let (info, packets) = inputs_path(&path);
+            let mut video = match Video::new(&info, None) {
+                Ok(video) => video,
+                Err(e) => {
+                    let note = format!("{profile}/{pix}: open {e:?}");
+                    println!("{}: fora ({note})", path.display());
+                    outside.push(serde_json::json!({"path":path,"note":note}));
+                    continue;
+                }
+            };
+            let mut outcome = Ok(0usize);
+            for packet in &packets {
+                let step = video.send(packet).and_then(|_| {
+                    let mut n = 0;
+                    while video.receive()?.is_some() {
+                        n += 1;
+                    }
+                    Ok(n)
+                });
+                outcome = match (outcome, step) {
+                    (Ok(a), Ok(b)) => Ok(a + b),
+                    (_, Err(e)) | (Err(e), _) => Err(e),
+                };
+                if outcome.is_err() {
+                    break;
+                }
+            }
+            let note = format!("{profile}/{pix}: backend={} {outcome:?}", video.backend());
+            println!("{}: fora ({note})", path.display());
+            outside.push(serde_json::json!({"path":path,"note":note}));
+            continue;
+        }
+        let (info, packets) = inputs_path(&path);
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{}", path.display());
+        let got = facade_records(&mut video, &packets);
+        assert_eq!(video.backend(), "native", "{}", path.display());
+        let oracle = ffmpeg_framemd5(&path);
+        assert!(!oracle.is_empty(), "{}", path.display());
+        let ours: Vec<_> = got.iter().map(|r| r.5.clone()).collect();
+        let same = ours.len() == oracle.len() && ours == oracle;
+        if same {
+            equal += 1;
+            frames += oracle.len();
+        } else {
+            different += 1;
+        }
+        println!(
+            "{}: {} ({} frames, oracle {})",
+            path.display(),
+            if same { "igual" } else { "diferente" },
+            ours.len(),
+            oracle.len()
+        );
+        results.push(serde_json::json!({"path":path,"profile":profile,"pix_fmt":pix,"packets":packets.len(),"frames":ours.len(),"oracle_frames":oracle.len(),"equal":same,"records":got}));
+    }
+    let out = root.join("target/phase4-hevcsw-player-20261109");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("conformance-results.json"),
+        serde_json::to_string(&serde_json::json!({"ffmpeg":version.lines().next(),"equal":equal,"different":different,"frames":frames,"outside":outside,"results":results})).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "hevc player: {equal} igual, {different} diferente, {} fora, {frames} frames",
+        outside.len()
+    );
+    assert_eq!(different, 0);
+    assert!(equal >= 186 + 5, "HEVC player floor: {equal}");
+}
+
+/// Decode speed of a real file through the CPU facade, for the first
+/// `RPV_HEVC_PERF_SECONDS` of video. Reports, never asserts real time.
+#[test]
+#[ignore = "external: set RPV_HEVC_PERF_FILE (and optionally RPV_HEVC_PERF_SECONDS)"]
+fn hevc_cpu_decode_speed_of_a_real_file() {
+    let path = std::env::var_os("RPV_HEVC_PERF_FILE").expect("RPV_HEVC_PERF_FILE");
+    let seconds: f64 = std::env::var("RPV_HEVC_PERF_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120.0);
+    let mut source = crate::playback_source::open(Path::new(&path)).unwrap();
+    let info = source
+        .demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let limit = (seconds * info.time_base.den as f64 / info.time_base.num as f64) as i64;
+    let mut packets = Vec::new();
+    while let Some(packet) = source.demux.read_packet().unwrap() {
+        if packet.stream != info.index {
+            continue;
+        }
+        if packet.pts.is_some_and(|pts| pts >= limit) {
+            break;
+        }
+        packets.push(packet);
+    }
+    for backend in ["native", "ffmpeg"] {
+        let mut video = Video::new(&info, None).unwrap();
+        if backend == "ffmpeg" {
+            video.inner = Decoder::Cpu(Software::bridge(&info).unwrap());
+        }
+        let start = std::time::Instant::now();
+        let mut frames = 0usize;
+        for packet in &packets {
+            video.send(packet).unwrap();
+            while video.receive().unwrap().is_some() {
+                frames += 1;
+            }
+        }
+        video.finish().unwrap();
+        while video.receive().unwrap().is_some() {
+            frames += 1;
+        }
+        let wall = start.elapsed().as_secs_f64();
+        assert_eq!(video.backend(), backend);
+        println!(
+            "{backend}: {}x{} {:?} {} packets, {frames} frames in {wall:.2}s = {:.2} fps",
+            info.width,
+            info.height,
+            info.codec,
+            packets.len(),
+            frames as f64 / wall
+        );
+    }
 }
