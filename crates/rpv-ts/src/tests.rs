@@ -666,3 +666,77 @@ fn dvb_subtitle_pes_prefix_is_removed_and_segments_are_concatenated() {
     let packet = d.read_packet().unwrap().expect("subtitle packet");
     assert_eq!(packet.data, payload[2..16]);
 }
+
+/// Bytes from a fixed linear congruential generator, standing in for compressed audio.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x5250_5654_5331_u64;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
+fn sniff(bytes: &[u8]) -> bool {
+    let path = std::env::temp_dir().join(format!(
+        "rpv-ts-sniff-{}-{}",
+        std::process::id(),
+        bytes.len()
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let result = is_transport_stream(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    result
+}
+
+#[test]
+fn a_few_aligned_sync_bytes_in_other_data_are_not_a_transport_stream() {
+    // An MP3 once opened as a transport stream: three or more 0x47 bytes with plausible
+    // headers, 188 bytes apart, inside half a megabyte of compressed audio.
+    for run in [3, 5, 8] {
+        let mut bytes = noise(512 << 10);
+        for k in 0..run {
+            bytes[70_000 + k * PACKET..][..4].copy_from_slice(&[SYNC, 0x01, 0x00, 0x10]);
+        }
+        // The lenient resynchronisation search of the demuxer itself still finds them.
+        assert!(detect(&mut Reader::new(Input::memory(bytes.clone()))).is_ok());
+        assert!(!sniff(&bytes), "{run} syncs");
+    }
+    assert!(!sniff(&noise(4096)));
+    assert!(!sniff(&[SYNC; 100]));
+}
+
+#[test]
+fn real_packet_runs_are_a_transport_stream_in_every_wrapper() {
+    for m2ts in [false, true] {
+        let mut b = base_builder(m2ts);
+        for frame in 0..30 {
+            b.pes_packet(
+                VIDEO_PID,
+                0xe0,
+                &h264_frame(frame % 10 == 0),
+                Some(90_000 + frame * 3600),
+                None,
+                false,
+            );
+        }
+        assert!(sniff(&b.out), "m2ts {m2ts}");
+        // Behind junk, and stretched to 204-byte packets.
+        let mut prefixed = noise(511);
+        prefixed.extend_from_slice(&b.out);
+        assert!(sniff(&prefixed), "prefixed m2ts {m2ts}");
+        if !m2ts {
+            let dvhs: Vec<u8> = b
+                .out
+                .as_chunks::<PACKET>()
+                .0
+                .iter()
+                .flat_map(|packet| [&packet[..], &[0xff; 16]].concat())
+                .collect();
+            assert!(sniff(&dvhs));
+        }
+    }
+}

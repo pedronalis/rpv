@@ -1510,14 +1510,67 @@ impl Demuxer for TsDemuxer {
     }
 }
 
-/// Recognizes all packet sizes and resynchronization prefixes accepted by the demuxer.
+/// Whether a file of unknown type is a transport stream, as FFmpeg's `mpegts_probe` decides:
+/// in blocks of up to 100 packets, the transport packet headers that line up at one of the
+/// 188/192/204-byte spacings, less the noise of headers at other offsets, must stand out. A
+/// few `0x47` bytes that happen to sit 188 bytes apart in an MP3 or other file do not.
 pub fn is_transport_stream(path: &Path) -> Result<bool> {
     let mut reader = Reader::new(Input::open(path)?);
+    let take = reader.len().min(512 << 10) as usize;
+    if !probe_score(reader.read(0, take)?) {
+        return Ok(false);
+    }
     match detect(&mut reader) {
         Ok(_) => Ok(true),
         Err(Error::Unsupported(_)) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// FFmpeg's `analyze` with `probe` set: the most headers that share one offset modulo
+/// `size`, less a tenth of the headers beyond ten times that count. A header counts when its
+/// PID is the null PID or its adaptation field control is not the reserved zero.
+fn sync_score(data: &[u8], size: usize) -> i64 {
+    let mut stat = [0i64; DVHS_PACKET];
+    let (mut all, mut best) = (0i64, 0i64);
+    for i in 0..data.len().saturating_sub(3) {
+        if data[i] != SYNC {
+            continue;
+        }
+        let pid = u16::from_be_bytes([data[i + 1], data[i + 2]]) & 0x1fff;
+        if pid == 0x1fff || data[i + 3] & 0x30 != 0 {
+            let slot = &mut stat[i % size];
+            *slot += 1;
+            all += 1;
+            best = best.max(*slot);
+        }
+    }
+    best - (all - 10 * best).max(0) / 10
+}
+
+/// FFmpeg's `mpegts_probe` acceptance over the first bytes of a file.
+fn probe_score(data: &[u8]) -> bool {
+    const CHECK_COUNT: i64 = 10;
+    const CHECK_BLOCK: usize = 100;
+    let count = data.len() / DVHS_PACKET;
+    if count == 0 {
+        return false;
+    }
+    let (mut sum, mut max) = (0i64, 0i64);
+    for first in (0..count).step_by(CHECK_BLOCK) {
+        let left = (count - first).min(CHECK_BLOCK);
+        let score = [PACKET, M2TS_PACKET, DVHS_PACKET]
+            .into_iter()
+            .map(|size| sync_score(&data[size * first..size * (first + left)], size))
+            .max()
+            .unwrap();
+        sum += score;
+        max = max.max(score);
+    }
+    let count = count as i64;
+    let sum = sum * CHECK_COUNT / count;
+    let max = max * CHECK_COUNT / CHECK_BLOCK as i64;
+    sum > 6 || count > CHECK_COUNT && max > 6
 }
 
 fn detect(reader: &mut Reader) -> Result<(usize, usize, u64)> {
