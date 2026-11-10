@@ -32,6 +32,7 @@ use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
 mod decode;
+mod demux;
 pub mod layer12;
 mod tables;
 
@@ -39,6 +40,7 @@ use decode::{Bits, Granule};
 use tables::SAMPLE_RATES;
 
 use decode::dsp;
+pub use demux::{Mp3Demuxer, probe};
 
 /// Number of decoded samples the synthesis bank delays at the start of a Layer III stream.
 pub const DECODER_DELAY: u64 = 529;

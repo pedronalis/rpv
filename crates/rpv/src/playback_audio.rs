@@ -1,5 +1,8 @@
 //! Audio backend selection shared by opening, seeking and track changes.
 #[cfg(test)]
+#[path = "playback_loose_audio_tests.rs"]
+mod loose_audio_tests;
+#[cfg(test)]
 #[path = "playback_audio_oracle.rs"]
 mod oracle;
 use rpv_bridge::BridgeAudioDecoder;
@@ -50,6 +53,7 @@ pub(super) struct Decoder {
     vorbis_priming: bool,
     end_pts: Option<i64>,
     segment: Option<u64>,
+    channel_mask: Option<u64>,
 }
 
 impl Decoder {
@@ -61,6 +65,7 @@ impl Decoder {
             demux.audio_coding(info.index),
         )?;
         decoder.end_pts = demux.audio_presentation_end(info.index);
+        decoder.channel_mask = demux.audio_channel_mask(info.index);
         eprintln!(
             "rpv: audio stream={} codec={:?} backend={}",
             info.index,
@@ -113,6 +118,7 @@ impl Decoder {
             vorbis_priming: at_start && info.codec == Codec::Vorbis,
             end_pts: None,
             segment: None,
+            channel_mask: None,
         })
     }
     /// Route a selected logical track through parameter/state changes between links.
@@ -383,6 +389,8 @@ impl Decoder {
             Inner::Native(_) => match self.info.codec {
                 Codec::Alac if channels == 4 => Some(0x107),
                 Codec::Alac | Codec::Flac | Codec::Vorbis | Codec::Mp2 | Codec::Mp3 => common(),
+                // A speaker mask the container states (WAV).
+                _ if self.channel_mask.is_some() => self.channel_mask,
                 _ if channels <= 2 => common(),
                 _ => None,
             },

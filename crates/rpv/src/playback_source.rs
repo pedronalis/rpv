@@ -22,6 +22,26 @@ enum Kind {
     Amr,
     Dsf,
     Dff,
+    Flac,
+    Mpa,
+    Wav,
+}
+
+/// The first 4 KiB after any ID3v2 tags at the start of the file.
+fn after_id3(path: &Path) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let (mut at, mut bytes) = (0, Vec::new());
+    for _ in 0..16 {
+        bytes.clear();
+        file.seek(SeekFrom::Start(at as u64))?;
+        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        match rpv_core::cover::id3v2_size(&bytes) {
+            Some(size) => at += size,
+            None => break,
+        }
+    }
+    Ok(bytes)
 }
 
 fn detect(path: &Path) -> Result<Option<Kind>> {
@@ -29,7 +49,10 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
     let mut header = [0; 512];
     let length = std::fs::File::open(path)?.read(&mut header)?;
     let header = &header[..length];
-    Ok(if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+    let audio = after_id3(path)?;
+    Ok(if audio.starts_with(b"fLaC") {
+        Some(Kind::Flac)
+    } else if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         Some(Kind::Mkv)
     } else if header.starts_with(b"OggS") {
         Some(Kind::Ogg)
@@ -49,10 +72,15 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c,
     ]) {
         Some(Kind::Asf)
+    } else if rpv_pcm::is_wav(header) {
+        Some(Kind::Wav)
     } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"AVI ") {
         Some(Kind::Avi)
     } else if header.starts_with(&[0, 0, 1, 0xba]) {
         Some(Kind::Ps)
+    } else if rpv_mp3::probe(&audio) {
+        // Before the transport stream sniff: three 0x47 bytes 188 apart turn up in long MP3s.
+        Some(Kind::Mpa)
     } else if rpv_ts::is_transport_stream(path)? {
         Some(Kind::Ts)
     } else if header.get(4..8).is_some_and(|tag| {
@@ -85,6 +113,9 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Amr => Box::new(rpv_amr::AmrDemuxer::open(path)?),
         Kind::Dsf => Box::new(rpv_dsd::DsfDemuxer::open(path)?),
         Kind::Dff => Box::new(rpv_dsd::DffDemuxer::open(path)?),
+        Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
+        Kind::Mpa => Box::new(rpv_mp3::Mp3Demuxer::open(path)?),
+        Kind::Wav => Box::new(rpv_pcm::WavDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {
@@ -159,6 +190,22 @@ mod tests {
             assert_eq!(source.unwrap().backend, "native");
         }
     }
+    #[test]
+    fn mp3_with_transport_stream_like_bytes_stays_mpeg_audio() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/loose-audio/mp3-cbr-info.mp3");
+        let mut bytes = fs::read(fixture).unwrap();
+        for at in [9000, 9188, 9376] {
+            bytes[at] = 0x47;
+        }
+        let tmp = std::env::temp_dir().join(format!("rpv-ts-like-{}.mp3", std::process::id()));
+        fs::write(&tmp, bytes).unwrap();
+        let source = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let source = source.unwrap();
+        assert_eq!(source.backend, "native");
+        assert_eq!(source.demux.streams()[0].codec, rpv_core::Codec::Mp3);
+    }
 
     /// The Speex fixture's first page turned into a CELT header (a codec FFmpeg's Ogg
     /// demuxer knows and the native one does not): 60 bytes, magic `CELT    `, the rate and
@@ -213,11 +260,24 @@ mod tests {
         assert_eq!((streams[0].sample_rate, streams[0].channels), (16000, 1));
     }
 
+    /// A Sun AU file (a container without a native demuxer): 0.06 s of 16 bit mono at 8 kHz.
+    fn au(name: &str) -> std::path::PathBuf {
+        let mut bytes = b".snd".to_vec();
+        for value in [24u32, 960, 3, 8000, 1] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend((0..480u32).flat_map(|i| (((i * 97) % 2000) as i16 - 1000).to_be_bytes()));
+        let path = std::env::temp_dir().join(format!("rpv-{name}-{}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn unsupported_container_uses_the_bridge_but_known_bad_input_fails() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
-        let source = open(&path).unwrap();
-        assert_eq!(source.backend, "ffmpeg");
+        let path = au("fallback.au");
+        let source = open(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(source.unwrap().backend, "ffmpeg");
         let tmp = std::env::temp_dir().join(format!("rpv-native-bad-{}.flv", std::process::id()));
         fs::write(&tmp, b"FLV").unwrap();
         let result = open(&tmp);
@@ -227,9 +287,7 @@ mod tests {
 
     #[test]
     fn an_unsupported_container_renamed_mp4_still_uses_the_bridge() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/fallback.wav");
-        let tmp = std::env::temp_dir().join(format!("rpv-renamed-wave-{}.mp4", std::process::id()));
-        fs::copy(path, &tmp).unwrap();
+        let tmp = au("renamed-au.mp4");
         let result = open(&tmp);
         fs::remove_file(tmp).unwrap();
         let source = result.unwrap();

@@ -169,6 +169,11 @@ pub trait Demuxer: Send {
     fn attached_picture(&self, _stream: u32) -> Option<&[u8]> {
         None
     }
+    /// Speaker mask (WAVE_FORMAT_EXTENSIBLE bits) the container states for an audio stream
+    /// whose codec carries none.
+    fn audio_channel_mask(&self, _stream: u32) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
