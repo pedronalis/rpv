@@ -44,12 +44,21 @@ struct Pending {
     offsets: Vec<u32>,
     pts: i64,
 }
+/// Largest parameter set NAL kept for re-derivation (a 4096x4096 FMO
+/// slice group map fits); 256 ids of each kind bound the retained bytes.
+const MAX_RETAINED_PARAMETER_NAL: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub struct Parser {
     initial_hdr: rpv_core::hdr::HdrState,
     hdr: rpv_core::hdr::HdrState,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
+    /// The NAL units of the stored SPSs and PPSs: a PPS is interpreted
+    /// against the SPS it names (list counts and fall-back lists depend on
+    /// its chroma format and matrices), so a changed SPS re-derives it.
+    sps_nal: BTreeMap<u8, Arc<[u8]>>,
+    pps_nal: BTreeMap<u8, Arc<[u8]>>,
     length_size: usize,
     poc: Poc,
     dpb: Vec<Entry>,
@@ -69,6 +78,8 @@ impl Parser {
             hdr: rpv_core::hdr::HdrState::default(),
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
+            sps_nal: BTreeMap::new(),
+            pps_nal: BTreeMap::new(),
             length_size: 0,
             poc: Poc::default(),
             dpb: Vec::new(),
@@ -137,8 +148,38 @@ impl Parser {
                 self.hdr.sei(&nal[1..]);
             }
             Some(7) => {
-                let s = syntax::parse_sps(nal)?;
-                self.sps.insert(s.id, Arc::new(s));
+                let s = Arc::new(syntax::parse_sps(nal)?);
+                let id = s.id;
+                let changed = self.sps_nal.get(&id).is_none_or(|old| **old != *nal);
+                self.sps.insert(id, s.clone());
+                if nal.len() <= MAX_RETAINED_PARAMETER_NAL {
+                    self.sps_nal.insert(id, nal.into());
+                } else {
+                    self.sps_nal.remove(&id);
+                }
+                if changed {
+                    // Re-derive every stored PPS of this SPS (clause
+                    // 7.4.2.2: chroma_format_idc decides the number of
+                    // 8x8 lists and the SPS matrices the fall-back
+                    // lists); one that no longer parses is dropped.
+                    let dependents: Vec<u8> = self
+                        .pps
+                        .iter()
+                        .filter(|(_, p)| p.sps_id == id)
+                        .map(|(&pid, _)| pid)
+                        .collect();
+                    for pid in dependents {
+                        match self.pps_nal.get(&pid).map(|raw| syntax::parse_pps(raw, &s)) {
+                            Some(Ok(p)) => {
+                                self.pps.insert(pid, Arc::new(p));
+                            }
+                            _ => {
+                                self.pps.remove(&pid);
+                                self.pps_nal.remove(&pid);
+                            }
+                        }
+                    }
+                }
                 self.generation += 1;
             }
             Some(8) => {
@@ -148,6 +189,12 @@ impl Parser {
                     .get(&sid)
                     .ok_or_else(|| invalid("PPS without SPS"))?;
                 let p = syntax::parse_pps(nal, s)?;
+                if nal.len() <= MAX_RETAINED_PARAMETER_NAL {
+                    self.pps_nal.insert(p.id, nal.into());
+                } else {
+                    // Too large to retain: a later SPS change drops it.
+                    self.pps_nal.remove(&p.id);
+                }
                 self.pps.insert(p.id, Arc::new(p));
                 self.generation += 1;
             }
