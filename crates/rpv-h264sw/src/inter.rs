@@ -1,0 +1,1628 @@
+//! Inter macroblock layer for P and B slices with CAVLC (spec clauses
+//! 7.3.5, 7.3.5.1, 7.3.5.2, 8.4.1, 8.4.2, 8.4.3): motion vector prediction
+//! and derivation, P_Skip, spatial and temporal B_Direct, motion
+//! compensation with weighted prediction. Residual parsing stays in the
+//! picture driver; this module consumes the bitstream up to and including
+//! the motion vector data and produces the predicted samples.
+//!
+//! The derivation mirrors the software oracle exactly where the spec text
+//! leaves room: unavailable neighbours contribute zero vectors (the
+//! median then sees zeros), P_Skip keeps the median prediction unless a
+//! neighbouring block references index zero with a zero vector, and the
+//! colocated 8x8 block of B_Direct is represented by the 4x4 block at
+//! `(3*x8, 3*y8)` while its reference index comes from the top-left 4x4
+//! block of the 8x8.
+
+use crate::entropy::{Entropy, Front};
+use crate::mc::{RefPic, chroma_block, luma_block};
+use crate::picture::{Motion, Picture, store_mvd, store_refidx};
+use crate::refs::RefMeta;
+use rpv_core::{Error, Result};
+use rpv_h264::syntax::{Pps, PredWeights, Slice, Sps};
+
+fn invalid(s: &str) -> Error {
+    Error::Invalid(format!("H.264 inter: {s}"))
+}
+
+/// One of the three neighbouring partitions of clause 8.4.1.3.2:
+/// `NotAvailable` is outside the picture, in another slice or not decoded
+/// yet (the oracle's PART_NOT_AVAILABLE), `NotUsed` covers intra
+/// macroblocks and partitions that do not predict from this list
+/// (LIST_NOT_USED); both carry a zero motion vector.
+#[derive(Clone, Copy, PartialEq)]
+enum Nb {
+    NotAvailable,
+    NotUsed,
+    Used { refidx: u8, mv: [i32; 2] },
+}
+
+impl Nb {
+    fn mv(&self) -> [i32; 2] {
+        match self {
+            Nb::Used { mv, .. } => *mv,
+            _ => [0; 2],
+        }
+    }
+
+    fn refidx(&self) -> i32 {
+        match self {
+            Nb::Used { refidx, .. } => i32::from(*refidx),
+            _ => -2,
+        }
+    }
+
+    fn used(&self) -> bool {
+        matches!(self, Nb::Used { .. })
+    }
+}
+
+/// Motion data of the neighbouring partition covering luma 4x4 block
+/// `(x, y)` relative to macroblock `mb` (Table 6-3 with clause 6.4.9).
+/// Coordinates can span into the macroblock to the right (the C
+/// neighbour of a 16 wide partition sits at `x + w == 16`).
+fn nb(pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> Nb {
+    let width_mbs = pic.width_mbs as i32;
+    let mb_x = mb as i32 % width_mbs;
+    let mb_y = mb as i32 / width_mbs;
+    let (tx, ty) = (mb_x + (x >> 4), mb_y + (y >> 4));
+    if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+        return Nb::NotAvailable;
+    }
+    // The macroblock to the right of the current one has a higher address
+    // and is never decoded yet (clause 6.4.8); the oracle parks those C
+    // fetches in slots it marks unavailable once per slice.
+    if tx > mb_x && ty == mb_y {
+        return Nb::NotAvailable;
+    }
+    let target = (ty * width_mbs + tx) as usize;
+    if pic.mb[target].slice != pic.mb[mb].slice {
+        return Nb::NotAvailable;
+    }
+    let idx = crate::intra::luma_block_idx((x & 15) as usize, (y & 15) as usize);
+    let motion = &pic.motion[target * 16 + idx];
+    // The U marks of the current macroblock (clause 8.4.1.3.1's C fallback
+    // to D): blocks (8,0) and (8,8) read as unavailable for `list` until
+    // their sub-macroblock's turn, even when earlier derivation (B_Direct)
+    // already stored motion there.
+    if target == mb && matches!(idx, 4 | 12) && motion.u_not_avail[list] {
+        return Nb::NotAvailable;
+    }
+    if !motion.written || motion.intra || !motion.pred[list] {
+        return Nb::NotUsed;
+    }
+    Nb::Used {
+        refidx: motion.refidx[list],
+        mv: [i32::from(motion.mv[list][0]), i32::from(motion.mv[list][1])],
+    }
+}
+
+/// The C neighbour of a partition at `(x, y)` with width `w` in samples
+/// (clauses 6.4.11.7 and 6.4.9): the partition to the top right, falling
+/// back to D when that is unavailable.
+fn nb_c(pic: &Picture, mb: usize, x: i32, y: i32, w: i32, list: usize) -> Nb {
+    let c = nb(pic, mb, x + w, y - 4, list);
+    if c == Nb::NotAvailable {
+        nb(pic, mb, x - 4, y - 4, list)
+    } else {
+        c
+    }
+}
+
+fn median3(a: i32, b: i32, c: i32) -> i32 {
+    a.max(b).min(c.max(a.min(b)))
+}
+
+/// The median prediction process with the single match rule of clause
+/// 8.4.1.3.1: neighbours with the same reference index vote, more than one
+/// votes the median, exactly one takes that vector, and none takes A when
+/// only the top and diagonal are missing (the median otherwise, with
+/// missing neighbours contributing zero vectors).
+fn predict_mv(
+    pic: &Picture,
+    mb: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    refidx: u8,
+    list: usize,
+) -> [i32; 2] {
+    let a = nb(pic, mb, x - 4, y, list);
+    let b = nb(pic, mb, x, y - 4, list);
+    let c = nb_c(pic, mb, x, y, w, list);
+    let same = |n: Nb| n.refidx() == i32::from(refidx);
+    let median = || {
+        [
+            median3(a.mv()[0], b.mv()[0], c.mv()[0]),
+            median3(a.mv()[1], b.mv()[1], c.mv()[1]),
+        ]
+    };
+    match [same(a), same(b), same(c)].iter().filter(|&&v| v).count() {
+        0 => {
+            if b == Nb::NotAvailable && c == Nb::NotAvailable && a != Nb::NotAvailable {
+                a.mv()
+            } else {
+                median()
+            }
+        }
+        1 => {
+            if same(a) {
+                a.mv()
+            } else if same(b) {
+                b.mv()
+            } else {
+                c.mv()
+            }
+        }
+        _ => median(),
+    }
+}
+
+/// Directional prediction of 16x8 partitions (clause 8.4.1.3, cases 2 and
+/// 3): the top half takes B when its reference matches, the bottom half A.
+fn predict_16x8(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) -> [i32; 2] {
+    let (x, y) = if part == 0 { (0, 0) } else { (0, 8) };
+    let n = if part == 0 {
+        nb(pic, mb, x, y - 4, list)
+    } else {
+        nb(pic, mb, x - 4, y, list)
+    };
+    if n.refidx() == i32::from(refidx) {
+        return n.mv();
+    }
+    predict_mv(pic, mb, x, y, 16, refidx, list)
+}
+
+/// Directional prediction of 8x16 partitions (clause 8.4.1.3, cases 4 and
+/// 5): the left half takes A when its reference matches, the right half C.
+fn predict_8x16(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) -> [i32; 2] {
+    let (x, y) = if part == 0 { (0, 0) } else { (8, 0) };
+    if part == 0 {
+        let a = nb(pic, mb, x - 4, y, list);
+        if a.refidx() == i32::from(refidx) {
+            return a.mv();
+        }
+    } else {
+        let c = nb_c(pic, mb, x, y, 8, list);
+        if c.refidx() == i32::from(refidx) {
+            return c.mv();
+        }
+    }
+    predict_mv(pic, mb, x, y, 8, refidx, list)
+}
+
+/// P_Skip motion derivation (clause 8.4.1.1) as the oracle implements it:
+/// refIdxL0 is zero and the vector is the median prediction, except that
+/// an available left or top neighbour referencing index zero with a zero
+/// vector, or a missing left or top neighbour, gives the zero vector.
+fn predict_p_skip(pic: &Picture, mb: usize) -> [i32; 2] {
+    let a = nb(pic, mb, -4, 0, 0);
+    if a == Nb::NotAvailable {
+        return [0; 2];
+    }
+    // An available left or top neighbour referencing index zero with a
+    // zero vector makes the whole prediction the zero vector.
+    let zero = |n: Nb| matches!(n, Nb::Used { refidx: 0, mv } if mv == [0; 2]);
+    if zero(a) {
+        return [0; 2];
+    }
+    let b = nb(pic, mb, 0, -4, 0);
+    if b == Nb::NotAvailable {
+        return [0; 2];
+    }
+    if zero(b) {
+        return [0; 2];
+    }
+    let c = nb_c(pic, mb, 0, 0, 16, 0);
+    let matches = |n: Nb| matches!(n, Nb::Used { refidx: 0, .. });
+    let median = || {
+        [
+            median3(a.mv()[0], b.mv()[0], c.mv()[0]),
+            median3(a.mv()[1], b.mv()[1], c.mv()[1]),
+        ]
+    };
+    match [matches(a), matches(b), matches(c)]
+        .iter()
+        .filter(|&&v| v)
+        .count()
+    {
+        1 => {
+            if matches(a) {
+                a.mv()
+            } else if matches(b) {
+                b.mv()
+            } else {
+                c.mv()
+            }
+        }
+        _ => median(),
+    }
+}
+
+/// How the two list predictions of one component combine (clauses 8.4.2.3
+/// and 8.4.3): default averaging, explicit weights from the prediction
+/// weight table, or implicit weights from the picture order counts.
+#[derive(Clone, Copy)]
+enum Weighting {
+    Default,
+    /// `(log2_denom, weight_l0, weight_l1, offset_l0, offset_l1)`.
+    Explicit(i32, i32, i32, i32, i32),
+}
+
+impl Weighting {
+    /// One predicted sample of the component (equations 8-273 to 8-276).
+    fn sample(self, pred: [bool; 2], s0: i32, s1: i32, max: i32) -> i32 {
+        match (self, pred) {
+            (Weighting::Default, [true, false]) | (Weighting::Default, [false, true]) => {
+                if pred[0] { s0 } else { s1 }
+            }
+            (Weighting::Default, [true, true]) => (s0 + s1 + 1) >> 1,
+            (Weighting::Default, [false, false]) => 0,
+            (Weighting::Explicit(..), [true, false]) => {
+                let (log2, w, _, o, _) = self.explicit();
+                Self::single(log2, w, o, s0, max)
+            }
+            (Weighting::Explicit(..), [false, true]) => {
+                let (log2, _, w, _, o) = self.explicit();
+                Self::single(log2, w, o, s1, max)
+            }
+            (Weighting::Explicit(..), [true, true]) => {
+                let (log2, w0, w1, o0, o1) = self.explicit();
+                // The oracle folds ((o0+o1+1)>>1) into the shifted sum via
+                // ((o0+o1+1)|1) << log2, which equals the spec formula.
+                ((s0 * w0 + s1 * w1 + (((o0 + o1 + 1) | 1) << log2)) >> (log2 + 1)).clamp(0, max)
+            }
+            (Weighting::Explicit(..), [false, false]) => 0,
+        }
+    }
+
+    fn explicit(self) -> (i32, i32, i32, i32, i32) {
+        match self {
+            Weighting::Explicit(log2, w0, w1, o0, o1) => (log2, w0, w1, o0, o1),
+            _ => (0, 0, 0, 0, 0),
+        }
+    }
+
+    fn single(log2: i32, w: i32, o: i32, sample: i32, max: i32) -> i32 {
+        let v = if log2 > 0 {
+            ((sample * w + (1 << (log2 - 1))) >> log2) + o
+        } else {
+            sample * w + o
+        };
+        v.clamp(0, max)
+    }
+}
+
+/// Everything an inter macroblock needs from outside the picture.
+pub struct InterCtx<'a> {
+    pub sps: &'a Sps,
+    pub pps: &'a Pps,
+    pub slice: &'a Slice,
+    /// Reference pictures, indexed like `meta`.
+    pub refs: &'a [RefPic<'a>],
+    pub meta: &'a [RefMeta],
+    /// Picture indices (into `meta`) of this slice's lists.
+    pub list0: &'a [u32],
+    pub list1: &'a [u32],
+    /// Colocated picture of B_Direct; `None` when list 1 is empty.
+    pub col: Option<&'a Colocated<'a>>,
+    /// Picture order count of the current picture.
+    pub poc: i32,
+    /// The slice's explicit weight table has a non-default entry.
+    pub use_weight: bool,
+    pub weights: &'a PredWeights,
+}
+
+/// Where the motion data and slice map of a colocated picture live.
+pub enum ColSource<'a> {
+    /// Per 4x4 block motion data and the slice index of every macroblock
+    /// of the whole picture.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Flat {
+        motion: &'a [Motion],
+        mb_slice: &'a [u16],
+    },
+    /// The published rows of a (possibly still decoding) picture; read
+    /// through `colocated`, which waits for the macroblock's row.
+    Banded(&'a crate::Decoded),
+}
+
+/// The colocated picture of B_Direct (clause 8.4.1.2).
+pub struct Colocated<'a> {
+    pub source: ColSource<'a>,
+    /// Per slice of the colocated picture: the identity (DPB slot, or
+    /// `u16::MAX` for none) of its list 0 entries; frames carry list 0's
+    /// identity for list 1 (the oracle copies list 0 over list 1).
+    pub lists: &'a [[u16; 32]],
+    /// Whether the colocated picture is a long-term reference.
+    pub long_term: bool,
+}
+
+/// The colocated picture of B_Direct for macroblock `mb`, once the
+/// colocated macroblock's row is final.
+fn colocated<'c>(ctx: &'c InterCtx, mb: usize) -> Result<&'c Colocated<'c>> {
+    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    if let ColSource::Banded(decoded) = col.source {
+        let width_mbs = ctx.sps.width_mbs as usize;
+        decoded.wait_rows(mb / width_mbs + 1)?;
+    }
+    Ok(col)
+}
+
+impl Colocated<'_> {
+    /// The 16 motion entries of macroblock `mb`.
+    fn blocks(&self, mb: usize) -> &[Motion] {
+        match self.source {
+            ColSource::Flat { motion, .. } => &motion[mb * 16..mb * 16 + 16],
+            ColSource::Banded(decoded) => decoded.mb_motion(mb),
+        }
+    }
+
+    fn mb_slice(&self, mb: usize) -> Option<u16> {
+        match self.source {
+            ColSource::Flat { mb_slice, .. } => mb_slice.get(mb).copied(),
+            ColSource::Banded(decoded) => decoded.mb_slice(mb),
+        }
+    }
+
+    /// The reference index the colocated 8x8 `i8` used on `list`
+    /// (stored per 8x8, taken from the top-left 4x4 block), or negative
+    /// when it did not use the list.
+    fn refidx(&self, mb: usize, i8: usize, list: usize) -> i32 {
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1)];
+        if m.written && !m.intra && m.pred[list] {
+            i32::from(m.refidx[list])
+        } else if !m.written {
+            // Concealed pictures keep the oracle's zeroed reference data:
+            // every block seems to reference index zero.
+            0
+        } else {
+            -2
+        }
+    }
+
+    /// The motion vector of the representative 4x4 block of 8x8 `i8`:
+    /// the oracle uses the block at `(3*x8, 3*y8)`.
+    fn mv(&self, mb: usize, i8: usize, list: usize) -> [i32; 2] {
+        let m = &self.blocks(mb)[5 * i8];
+        [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
+    }
+
+    /// The motion vector of the 4x4 block `i4` of 8x8 `i8`.
+    fn mv4(&self, mb: usize, i8: usize, i4: usize, list: usize) -> [i32; 2] {
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)];
+        [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
+    }
+
+    /// Maps a reference index the colocated picture used to the index of
+    /// the same picture in the current list 0, defaulting to zero like
+    /// the oracle's map (identity by DPB slot; list 1 carries list 0's
+    /// identity for frame pictures).
+    fn map_to_list0(&self, ctx: &InterCtx, mb: usize, idx: i32) -> usize {
+        if idx < 0 || idx as usize >= 32 {
+            return 0;
+        }
+        let Some(slice) = self.mb_slice(mb) else {
+            return 0;
+        };
+        let Some(slots) = self.lists.get(slice as usize) else {
+            return 0;
+        };
+        let slot = slots[idx as usize];
+        if slot == u16::MAX {
+            return 0;
+        }
+        ctx.list0
+            .iter()
+            .position(|&e| u16::from(ctx.meta[e as usize].slot) == slot)
+            .unwrap_or(0)
+    }
+
+    fn intra(&self, mb: usize) -> bool {
+        self.blocks(mb)[0].intra
+    }
+
+    /// Whether all 16 blocks of the colocated macroblock carry the same
+    /// motion: the oracle's 16x16 macroblock type check.
+    fn uniform(&self, mb: usize) -> bool {
+        let blocks = self.blocks(mb);
+        let f = &blocks[0];
+        blocks
+            .iter()
+            .all(|m| m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv)
+    }
+
+    /// Whether the top and bottom halves (or the left and right halves)
+    /// each carry uniform motion: the oracle's 16x8 / 8x16 check.
+    fn halves(&self, mb: usize, rows: bool) -> bool {
+        let same = |blocks: &[Motion]| {
+            let f = &blocks[0];
+            blocks.iter().all(|m| {
+                m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv
+            })
+        };
+        if rows {
+            // The top half y < 8 holds the top-left and top-right 8x8s,
+            // Figure 6-10 blocks 0..7; the bottom half is 8..15.
+            let blocks = self.blocks(mb);
+            same(&blocks[..8]) && same(&blocks[8..])
+        } else {
+            let left = [0usize, 1, 2, 3, 8, 9, 10, 11];
+            let right = [4usize, 5, 6, 7, 12, 13, 14, 15];
+            let blocks = self.blocks(mb);
+            same(&left.map(|i| blocks[i])) && same(&right.map(|i| blocks[i]))
+        }
+    }
+}
+
+/// The distScaleFactor of one current list 0 reference (equations 8-194
+/// to 8-197): 256 is identity, used when the temporal distance is zero or
+/// the reference is long-term.
+fn dist_scale_factor(ctx: &InterCtx, poc1: i32, i: usize) -> i32 {
+    let meta = &ctx.meta[ctx.list0[i] as usize];
+    let poc0 = meta.poc;
+    let td = (i64::from(poc1) - i64::from(poc0)).clamp(-128, 127) as i32;
+    if td == 0 || meta.long.is_some() {
+        return 256;
+    }
+    let tb = (i64::from(ctx.poc) - i64::from(poc0)).clamp(-128, 127) as i32;
+    let tx = (16384 + (td.abs() >> 1)) / td;
+    ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+}
+
+/// The implicit biprediction weight of list 0 for the reference pair
+/// (clause 8.4.3, equations 8-277 to 8-283): 32 unless both pictures are
+/// short-term and the temporal distances differ.
+fn implicit_weight(ctx: &InterCtx, ref0: usize, ref1: usize) -> i32 {
+    let meta0 = &ctx.meta[ctx.list0[ref0] as usize];
+    let meta1 = &ctx.meta[ctx.list1[ref1] as usize];
+    let mut w = 32;
+    if meta0.long.is_none() && meta1.long.is_none() {
+        let td = (i64::from(meta1.poc) - i64::from(meta0.poc)).clamp(-128, 127) as i32;
+        if td != 0 {
+            let tb = (i64::from(ctx.poc) - i64::from(meta0.poc)).clamp(-128, 127) as i32;
+            let tx = (16384 + (td.abs() >> 1)) / td;
+            let dsf = (tb * tx + 32) >> 8;
+            if (-64..=128).contains(&dsf) {
+                w = 64 - dsf;
+            }
+        }
+    }
+    w
+}
+
+/// The weighting of one component of one partition (clauses 8.4.2.3 and
+/// 8.4.3): implicit weights apply to bipredicted samples only, explicit
+/// ones to every prediction of the slice when the table is non-default.
+fn weighting(ctx: &InterCtx, comp: usize, pred: [bool; 2], refidx: [usize; 2]) -> Weighting {
+    let table = ctx.weights;
+    let entry = |list: usize, i: usize, c: usize| -> (i32, i32) {
+        let ((weight, offset), depth) = if c == 0 {
+            (table.luma[list][i], ctx.sps.depth_luma)
+        } else {
+            (table.chroma[list][i][c - 1], ctx.sps.depth_chroma)
+        };
+        // Equations 8-286..8-292: coded offsets are in 8-bit units.
+        (weight, offset * (1 << (depth - 8)))
+    };
+    let log2 = |c: usize| -> i32 {
+        if c == 0 {
+            i32::from(table.luma_log2)
+        } else {
+            i32::from(table.chroma_log2)
+        }
+    };
+    if ctx.slice.kind % 5 == 1 {
+        match ctx.pps.weighted_bipred {
+            1 => {
+                if !ctx.use_weight {
+                    return Weighting::Default;
+                }
+                let (w0, o0) = entry(0, refidx[0], comp);
+                let (w1, o1) = entry(1, refidx[1], comp);
+                Weighting::Explicit(log2(comp), w0, w1, o0, o1)
+            }
+            2 if pred == [true, true] => {
+                let w = implicit_weight(ctx, refidx[0], refidx[1]);
+                if w == 32 {
+                    Weighting::Default
+                } else {
+                    Weighting::Explicit(5, w, 64 - w, 0, 0)
+                }
+            }
+            _ => Weighting::Default,
+        }
+    } else if ctx.pps.weighted && ctx.use_weight {
+        let (w0, o0) = entry(0, refidx[0], comp);
+        Weighting::Explicit(log2(comp), w0, 1, o0, 0)
+    } else {
+        Weighting::Default
+    }
+}
+
+/// One motion compensated partition of the macroblock.
+#[derive(Clone, Copy)]
+struct Partition {
+    /// Luma origin relative to the macroblock, and size in samples.
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pred: [bool; 2],
+    refidx: [u8; 2],
+    /// Identity (DPB slot) of the referenced pictures, for deblocking.
+    refid: [u16; 2],
+    mv: [[i32; 2]; 2],
+}
+
+impl Partition {
+    fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            pred: [false; 2],
+            refidx: [0; 2],
+            refid: [u16::MAX; 2],
+            mv: [[0; 2]; 2],
+        }
+    }
+
+    /// Motion compensates the partition into the prediction buffers of
+    /// the macroblock (clauses 8.4.2.2 and 8.4.2.3).
+    fn compensate(
+        &self,
+        ctx: &InterCtx,
+        mb_x: i32,
+        mb_y: i32,
+        pred_luma: &mut [u16; 256],
+        pred_chroma: &mut [[u16; 256]; 2],
+    ) -> Result<()> {
+        let full = [mb_x + self.x, mb_y + self.y];
+        let idx = [self.refidx[0] as usize, self.refidx[1] as usize];
+        let depth = ctx.sps.depth_luma as i32;
+        let depth_c = ctx.sps.depth_chroma as i32;
+        let max = [(1 << depth) - 1, (1 << depth_c) - 1, (1 << depth_c) - 1];
+        let luma = weighting(ctx, 0, self.pred, idx);
+        let chroma = [
+            weighting(ctx, 1, self.pred, idx),
+            weighting(ctx, 2, self.pred, idx),
+        ];
+        let (w, h) = (self.w as usize, self.h as usize);
+        // 4:4:4 predicts Cb and Cr with the luma interpolation and the
+        // luma geometry (clause 8.4.2.2); 4:2:0/4:2:2 halve the width.
+        let chroma444 = ctx.sps.chroma == 3;
+        let (sub_x, sub_y) = match ctx.sps.chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let chroma_row = 16 / sub_x;
+        let (cw, ch) = (w / sub_x, h / sub_y);
+        let mut bufs = [[0u16; 256]; 2];
+        for comp in 0..3 {
+            let (pw, ph) = if comp == 0 { (w, h) } else { (cw, ch) };
+            for (list, used) in self.pred.iter().enumerate() {
+                if !*used {
+                    continue;
+                }
+                let entry = Self::entry(ctx, list, self.refidx[list])?;
+                let pic = ctx
+                    .refs
+                    .get(entry)
+                    .ok_or_else(|| invalid("reference picture missing"))?;
+                if comp == 0 || chroma444 {
+                    pic.wait_luma(full[1], self.mv[list][1], ph)?;
+                } else {
+                    pic.wait_chroma(full[1], self.mv[list][1], ph)?;
+                }
+                let out = &mut bufs[list][..pw * ph];
+                if comp == 0 || chroma444 {
+                    luma_block(pic, comp, full[0], full[1], self.mv[list], pw, ph, out);
+                } else {
+                    chroma_block(pic, comp - 1, full[0], full[1], self.mv[list], pw, ph, out);
+                }
+            }
+            let (dst, row, at) = if comp == 0 {
+                (
+                    &mut pred_luma[..],
+                    16,
+                    self.y as usize * 16 + self.x as usize,
+                )
+            } else {
+                (
+                    &mut pred_chroma[comp - 1][..],
+                    chroma_row,
+                    (self.y / sub_y as i32) as usize * chroma_row
+                        + (self.x / sub_x as i32) as usize,
+                )
+            };
+            let weighting = if comp == 0 { luma } else { chroma[comp - 1] };
+            let [b0, b1] = &bufs;
+            for (dy, (s0, s1)) in b0[..pw * ph]
+                .chunks_exact(pw)
+                .zip(b1[..pw * ph].chunks_exact(pw))
+                .enumerate()
+            {
+                let d = &mut dst[at + dy * row..at + dy * row + pw];
+                match (weighting, self.pred) {
+                    (Weighting::Default, [true, false]) => d.copy_from_slice(s0),
+                    (Weighting::Default, [false, true]) => d.copy_from_slice(s1),
+                    (Weighting::Default, [true, true]) => {
+                        for ((d, &a), &b) in d.iter_mut().zip(s0).zip(s1) {
+                            *d = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
+                        }
+                    }
+                    _ => {
+                        for ((d, &a), &b) in d.iter_mut().zip(s0).zip(s1) {
+                            *d = weighting.sample(self.pred, i32::from(a), i32::from(b), max[comp])
+                                as u16;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn entry(ctx: &InterCtx, list: usize, refidx: u8) -> Result<usize> {
+        let entries = if list == 0 { ctx.list0 } else { ctx.list1 };
+        let entry = entries
+            .get(refidx as usize)
+            .ok_or_else(|| invalid("reference index out of range"))?;
+        Ok(*entry as usize)
+    }
+}
+
+/// Writes the motion data of one partition into the per 4x4 block store
+/// of the picture, so later macroblocks, the deblocking filter and future
+/// colocated reads see it.
+fn store_motion(pic: &mut Picture, mb: usize, p: &Partition) {
+    for by in 0..(p.h / 4) {
+        for bx in 0..(p.w / 4) {
+            let block = mb * 16
+                + crate::intra::luma_block_idx((p.x + bx * 4) as usize, (p.y + by * 4) as usize);
+            let m = &mut pic.motion[block];
+            m.written = true;
+            m.intra = false;
+            for list in 0..2 {
+                m.pred[list] = p.pred[list];
+                m.refidx[list] = p.refidx[list];
+                m.refid[list] = if p.pred[list] {
+                    p.refid[list]
+                } else {
+                    u16::MAX
+                };
+                m.mv[list] = [p.mv[list][0] as i16, p.mv[list][1] as i16];
+            }
+        }
+    }
+}
+
+/// Marks all 16 blocks of the macroblock as intra with zero motion.
+pub fn store_intra_motion(pic: &mut Picture, mb: usize) {
+    for m in &mut pic.motion[mb * 16..mb * 16 + 16] {
+        m.written = true;
+        m.intra = true;
+        m.pred = [false; 2];
+        m.refidx = [0; 2];
+        m.refid = [u16::MAX; 2];
+        m.mv = [[0; 2]; 2];
+    }
+}
+
+/// Reads `ref_idx_lX` of one partition (clause 7.3.5.2) and spreads it
+/// over the partition's blocks, so the CABAC context of the next
+/// partition's read sees it (clause 9.3.3.1.2).
+fn read_refidx(
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+    p: &Partition,
+    list: usize,
+    count: usize,
+) -> Result<u8> {
+    let refidx = front.ref_idx(pic, mb, p.x, p.y, list, count)?;
+    store_refidx(pic, mb, p.x, p.y, p.w, p.h, list, refidx);
+    Ok(refidx)
+}
+
+/// Reads `mvd_lX`, stores its magnitudes for the CABAC context of the
+/// next read, adds it to the predictor and wraps the result like the
+/// oracle's 16 bit motion vector store (clauses 7.3.5.2 and 8.4.1).
+fn read_mvd(
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+    p: &Partition,
+    list: usize,
+) -> Result<[i32; 2]> {
+    let pred = match (p.w, p.h) {
+        (16, 8) => predict_16x8(pic, mb, usize::from(p.y != 0), p.refidx[list], list),
+        (8, 16) => predict_8x16(pic, mb, usize::from(p.x != 0), p.refidx[list], list),
+        _ => predict_mv(pic, mb, p.x, p.y, p.w, p.refidx[list], list),
+    };
+    let mvd = front.mvd(pic, mb, p.x, p.y, list)?;
+    store_mvd(pic, mb, p.x, p.y, p.w, p.h, list, &mvd);
+    Ok([
+        pred[0].wrapping_add(mvd[0]) as i16 as i32,
+        pred[1].wrapping_add(mvd[1]) as i16 as i32,
+    ])
+}
+
+/// Identity (DPB slot) of `list`'s entry `refidx` of the current slice.
+fn slot_of(ctx: &InterCtx, list: usize, refidx: u8) -> Result<u16> {
+    let entries = if list == 0 { ctx.list0 } else { ctx.list1 };
+    let entry = entries
+        .get(refidx as usize)
+        .ok_or_else(|| invalid("reference index out of range"))?;
+    Ok(u16::from(ctx.meta[*entry as usize].slot))
+}
+
+/// The decoded prediction of one inter macroblock. Macroblocks coded in
+/// intra mode inside a P or B slice carry no prediction here; the picture
+/// driver decodes them with the intra path.
+pub struct InterMb {
+    /// The macroblock type of an intra macroblock coded inside the P or B
+    /// slice, with the Table 7-13/7-14 offset already removed.
+    pub intra_type: Option<u32>,
+    pub pred_luma: [u16; 256],
+    pub pred_chroma: [[u16; 256]; 2],
+    /// Whether all partitions are at least 8x8 and any direct partitions
+    /// allow direct_8x8_inference, permitting transform_size_8x8_flag.
+    pub all8x8: bool,
+}
+
+/// Parses the motion data of one coded inter macroblock (clauses 7.3.5.1
+/// and 7.3.5.2) and motion compensates it. The bitstream is consumed up to
+/// and including the motion vector differences; the coded block pattern
+/// and residual follow in the picture driver.
+pub fn parse_mb(
+    ctx: &InterCtx,
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+) -> Result<InterMb> {
+    let kind = ctx.slice.kind % 5;
+    let mb_type = front.mb_type(pic, mb)?;
+    let mut pred_luma = [0u16; 256];
+    let mut pred_chroma = [[0u16; 256]; 2];
+    // Intra macroblocks of P and B slices (Table 7-13/7-14 offsets).
+    let intra_from = if kind == 0 { 5 } else { 23 };
+    if let Some(intra_type) = mb_type.checked_sub(intra_from).filter(|&t| t <= 25) {
+        store_intra_motion(pic, mb);
+        return Ok(InterMb {
+            intra_type: Some(intra_type),
+            pred_luma,
+            pred_chroma,
+            all8x8: false,
+        });
+    }
+    let mb_x = (mb % pic.width_mbs) as i32 * 16;
+    let mb_y = (mb / pic.width_mbs) as i32 * 16;
+    let mut parts = Vec::new();
+    if kind == 0 {
+        parse_p(ctx, pic, front, mb, mb_type, &mut parts)?;
+    } else {
+        parse_b(ctx, pic, front, mb, mb_type, &mut parts)?;
+    }
+    // The 8x8 transform requires no partition smaller than 8x8;
+    // 16x16, 16x8 and 8x16 also qualify (clause 7.3.5). Direct 8x8
+    // sub-macroblocks count when direct_8x8_inference allows).
+    let has_direct = pic.motion[mb * 16..(mb + 1) * 16].iter().any(|m| m.direct);
+    // Syntax eligibility depends on direct_8x8_inference_flag, even if
+    // identical colocated motion let us merge direct predictions to 8x8.
+    let all8x8 = parts.iter().all(|p| p.w >= 8 && p.h >= 8) && (ctx.sps.direct_8x8 || !has_direct);
+    for p in &parts {
+        p.compensate(ctx, mb_x, mb_y, &mut pred_luma, &mut pred_chroma)?;
+    }
+    Ok(InterMb {
+        intra_type: None,
+        pred_luma,
+        pred_chroma,
+        all8x8,
+    })
+}
+
+/// Parses the motion data of a P_Skip or B_Skip macroblock and predicts
+/// it (clauses 8.4.1.1 and 8.4.1.2 with the skip semantics of 7.4.5).
+pub fn parse_skip(ctx: &InterCtx, pic: &mut Picture, mb: usize) -> Result<InterMb> {
+    let mut pred_luma = [0u16; 256];
+    let mut pred_chroma = [[0u16; 256]; 2];
+    let mb_x = (mb % pic.width_mbs) as i32 * 16;
+    let mb_y = (mb / pic.width_mbs) as i32 * 16;
+    if ctx.slice.kind % 5 == 1 {
+        // B_Skip is B_Direct_16x16: the macroblock counts as direct for
+        // the CABAC context of the next mb_type (clause 9.3.3.1.1) and
+        // its blocks never contribute to ref_idx's context.
+        pic.mb[mb].direct16 = true;
+        let blocks = direct(ctx, pic, mb, false)?;
+        let mut parts = Vec::new();
+        for (i8, per) in blocks.iter().enumerate() {
+            for (i4, b) in per.iter().enumerate() {
+                store_direct(pic, ctx, mb, i8, (per.len() > 1).then_some(i4), b)?;
+                parts.push(direct_partition(i8, per.len() > 1, i4, b));
+            }
+        }
+        for p in &parts {
+            p.compensate(ctx, mb_x, mb_y, &mut pred_luma, &mut pred_chroma)?;
+        }
+        return Ok(InterMb {
+            intra_type: None,
+            pred_luma,
+            pred_chroma,
+            all8x8: false,
+        });
+    }
+    let mut p = Partition::new(0, 0, 16, 16);
+    p.mv[0] = predict_p_skip(pic, mb);
+    p.pred[0] = true;
+    p.refid[0] = slot_of(ctx, 0, 0)?;
+    store_motion(pic, mb, &p);
+    p.compensate(ctx, mb_x, mb_y, &mut pred_luma, &mut pred_chroma)?;
+    Ok(InterMb {
+        intra_type: None,
+        pred_luma,
+        pred_chroma,
+        all8x8: false,
+    })
+}
+
+/// The motion data of one derived direct block over the 4x4 blocks of 8x8
+/// `i8` (sub-block `i4` when split).
+fn direct_partition(i8: usize, four: bool, i4: usize, b: &DirectBlock) -> Partition {
+    let (x, y, w, h) = if four {
+        (
+            8 * (i8 & 1) as i32 + 4 * (i4 & 1) as i32,
+            8 * (i8 >> 1) as i32 + 4 * (i4 >> 1) as i32,
+            4,
+            4,
+        )
+    } else {
+        (8 * (i8 & 1) as i32, 8 * (i8 >> 1) as i32, 8, 8)
+    };
+    let mut p = Partition::new(x, y, w, h);
+    p.pred = b.pred;
+    for list in 0..2 {
+        if b.pred[list] {
+            p.refidx[list] = b.refidx[list];
+            p.mv[list] = b.mv[list];
+        }
+    }
+    p
+}
+
+/// Stores one derived direct block over the 4x4 blocks of 8x8 `i8`
+/// (sub-block `i4` when split).
+fn store_direct(
+    pic: &mut Picture,
+    ctx: &InterCtx,
+    mb: usize,
+    i8: usize,
+    i4: Option<usize>,
+    b: &DirectBlock,
+) -> Result<()> {
+    let mut p = direct_partition(i8, i4.is_some(), i4.unwrap_or(0), b);
+    #[allow(clippy::needless_range_loop)]
+    for list in 0..2 {
+        if p.pred[list] {
+            p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+        }
+    }
+    // Blocks derived by B_Direct never contribute to the CABAC context
+    // of ref_idx (clause 9.3.3.1.2).
+    for by in 0..(p.h / 4) {
+        for bx in 0..(p.w / 4) {
+            let block = mb * 16
+                + crate::intra::luma_block_idx((p.x + bx * 4) as usize, (p.y + by * 4) as usize);
+            pic.motion[block].direct = true;
+        }
+    }
+    store_motion(pic, mb, &p);
+    Ok(())
+}
+
+/// Direct motion data per 8x8 block (four entries when split into 4x4).
+type DirectBlocks = Vec<Vec<DirectBlock>>;
+
+#[derive(Clone, Copy)]
+struct DirectBlock {
+    pred: [bool; 2],
+    refidx: [u8; 2],
+    mv: [[i32; 2]; 2],
+}
+
+/// B_Direct of one macroblock, spatial or temporal (clause 8.4.1.2).
+fn direct(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
+    if ctx.slice.direct_spatial {
+        direct_spatial(ctx, pic, mb, is_b8x8)
+    } else {
+        direct_temporal(ctx, mb, is_b8x8)
+    }
+}
+
+/// The colocated structure of the direct derivation: whether the whole
+/// block takes the representative of macroblock position (0,0) (16x16),
+/// and whether the 8x8 blocks split into 4x4 (direct_8x8_inference_flag
+/// of 0 without a colocated 16x8/8x16 structure).
+fn direct_structure(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<(bool, bool)> {
+    let col = colocated(ctx, mb)?;
+    let intra = col.intra(mb);
+    let uniform = col.uniform(mb);
+    let sixteen = intra || (uniform && !is_b8x8);
+    let halves = col.halves(mb, true) || col.halves(mb, false);
+    let four = !ctx.sps.direct_8x8 && !intra && !sixteen && !(halves && !is_b8x8);
+    Ok((sixteen, four))
+}
+
+/// Spatial B_Direct (clause 8.4.1.2.2): the reference indices are the
+/// minimum of the neighbours' on each list, the vectors the neighbour
+/// prediction, and colocated zero vectors replace them when the colocated
+/// block references index zero with a near zero vector.
+fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
+    let col = colocated(ctx, mb)?;
+    let mut refidx = [-1i32; 2];
+    let mut mv = [[0i32; 2]; 2];
+    for list in 0..2 {
+        let a = nb(pic, mb, -4, 0, list);
+        let b = nb(pic, mb, 0, -4, list);
+        let c = nb_c(pic, mb, 0, 0, 16, list);
+        let used: Vec<Nb> = [a, b, c].iter().copied().filter(|n| n.used()).collect();
+        let mut min = None;
+        for n in used {
+            min = Some(match min {
+                Some(m) if m <= n.refidx() => m,
+                _ => n.refidx(),
+            });
+        }
+        if let Some(min) = min {
+            refidx[list] = min;
+            mv[list] = predict_mv(pic, mb, 0, 0, 16, min as u8, list);
+        }
+    }
+    if refidx[0] < 0 && refidx[1] < 0 {
+        refidx = [0; 2];
+    }
+    let (sixteen, four) = direct_structure(ctx, mb, is_b8x8)?;
+    let intra = col.intra(mb);
+    let mut out = Vec::new();
+    for i8 in 0..4 {
+        let mut per = Vec::new();
+        let count = if four { 4 } else { 1 };
+        for i4 in 0..count {
+            let mut blk = DirectBlock {
+                pred: [refidx[0] >= 0, refidx[1] >= 0],
+                refidx: [refidx[0].max(0) as u8, refidx[1].max(0) as u8],
+                mv,
+            };
+            let near_zero = |v: [i32; 2]| v[0].abs() <= 1 && v[1].abs() <= 1;
+            // The colocated vector of the colZeroFlag check comes from
+            // the list of the colocated block that references index
+            // zero: list 0 when the block predicts from it, list 1 when
+            // the block does not use list 0 and references list 1 index
+            // zero (the second condition of clause 8.4.1.2.4). The
+            // oracle gates the list 1 case behind `x264_build > 33U`,
+            // but x264_build defaults to -1 and the unsigned comparison
+            // then holds for every stream without an x264 SEI -- all
+            // the vectors of this suite; a B colocated referencing only
+            // list 1 with a near zero vector then zeroes the direct
+            // prediction, which task 412 found diverging in HCMP1_HHI_A
+            // (display frame 4 and the whole B-pyramid above it).
+            let col_mv = |list: usize| {
+                if sixteen {
+                    col.mv(mb, 0, list)
+                } else if four {
+                    col.mv4(mb, i8, i4, list)
+                } else {
+                    col.mv(mb, i8, list)
+                }
+            };
+            let col_ref = col.refidx(mb, if sixteen { 0 } else { i8 }, 0);
+            let colzero = !intra
+                && !col.long_term
+                && if col_ref == 0 {
+                    near_zero(col_mv(0))
+                } else {
+                    col_ref < 0
+                        && col.refidx(mb, if sixteen { 0 } else { i8 }, 1) == 0
+                        && near_zero(col_mv(1))
+                };
+            if colzero {
+                #[allow(clippy::needless_range_loop)]
+                for list in 0..2 {
+                    if refidx[list] == 0 {
+                        blk.mv[list] = [0; 2];
+                    }
+                }
+            }
+            per.push(blk);
+        }
+        out.push(per);
+    }
+    Ok(out)
+}
+
+/// Temporal B_Direct (clause 8.4.1.2.1): the colocated vector is scaled by
+/// the ratio of the picture order count distances and the current list 0
+/// reference is the picture the colocated block referenced.
+fn direct_temporal(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
+    let col = colocated(ctx, mb)?;
+    let col_poc = ctx.meta[ctx.list1[0] as usize].poc;
+    let (sixteen, four) = direct_structure(ctx, mb, is_b8x8)?;
+    let intra = col.intra(mb);
+    let mut out = Vec::new();
+    for i8 in 0..4 {
+        let mut per = Vec::new();
+        let count = if four { 4 } else { 1 };
+        for i4 in 0..count {
+            let blk = if intra {
+                DirectBlock {
+                    pred: [true; 2],
+                    refidx: [0; 2],
+                    mv: [[0; 2]; 2],
+                }
+            } else {
+                let raw0 = col.refidx(mb, i8, 0);
+                let (raw, mv_col) = if raw0 >= 0 {
+                    let m = if sixteen {
+                        col.mv(mb, 0, 0)
+                    } else if four {
+                        col.mv4(mb, i8, i4, 0)
+                    } else {
+                        col.mv(mb, i8, 0)
+                    };
+                    (raw0, m)
+                } else {
+                    let raw1 = col.refidx(mb, i8, 1);
+                    let m = if sixteen {
+                        col.mv(mb, 0, 1)
+                    } else if four {
+                        col.mv4(mb, i8, i4, 1)
+                    } else {
+                        col.mv(mb, i8, 1)
+                    };
+                    (raw1, m)
+                };
+                let ref0 = col.map_to_list0(ctx, mb, raw) as u8;
+                let scale = dist_scale_factor(ctx, col_poc, ref0 as usize);
+                let mv0 = [
+                    (scale * mv_col[0] + 128) >> 8,
+                    (scale * mv_col[1] + 128) >> 8,
+                ];
+                let mv0_wrap = [mv0[0] as i16 as i32, mv0[1] as i16 as i32];
+                DirectBlock {
+                    pred: [true; 2],
+                    refidx: [ref0, 0],
+                    mv: [mv0_wrap, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]]],
+                }
+            };
+            per.push(blk);
+        }
+        out.push(per);
+    }
+    Ok(out)
+}
+
+/// Parses the motion of a P slice macroblock (Table 7-13 and 7-15).
+fn parse_p(
+    ctx: &InterCtx,
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+    mb_type: u32,
+    parts: &mut Vec<Partition>,
+) -> Result<()> {
+    let refs0 = ctx.slice.active_refs[0] as usize;
+    match mb_type {
+        0 => {
+            let mut p = Partition::new(0, 0, 16, 16);
+            p.refidx[0] = read_refidx(pic, front, mb, &p, 0, refs0)?;
+            p.refid[0] = slot_of(ctx, 0, p.refidx[0])?;
+            p.mv[0] = read_mvd(pic, front, mb, &p, 0)?;
+            p.pred[0] = true;
+            store_motion(pic, mb, &p);
+            parts.push(p);
+        }
+        1 | 2 => {
+            let vertical = mb_type == 1;
+            let mut locals = Vec::new();
+            for i in 0..2 {
+                let mut p = if vertical {
+                    Partition::new(0, 8 * i, 16, 8)
+                } else {
+                    Partition::new(8 * i, 0, 8, 16)
+                };
+                p.refidx[0] = read_refidx(pic, front, mb, &p, 0, refs0)?;
+                p.refid[0] = slot_of(ctx, 0, p.refidx[0])?;
+                locals.push(p);
+            }
+            for p in &mut locals {
+                p.mv[0] = read_mvd(pic, front, mb, p, 0)?;
+                p.pred[0] = true;
+                // Store immediately: the second partition's prediction
+                // reads the first one's blocks (the oracle's vector cache).
+                store_motion(pic, mb, p);
+            }
+            for p in &locals {
+                parts.push(*p);
+            }
+        }
+        3 | 4 => {
+            let refs0 = if mb_type == 4 { 1 } else { refs0 };
+            parse_8x8(ctx, pic, front, mb, false, refs0, parts)?;
+        }
+        _ => return Err(invalid("P mb_type out of range")),
+    }
+    Ok(())
+}
+
+/// Parses the four sub-macroblocks of an 8x8 macroblock (Table 7-15 for
+/// P, 7-17 for B): sub types, references, then the vector differences of
+/// every sub-partition, direct sub-blocks taking derived motion.
+fn parse_8x8(
+    ctx: &InterCtx,
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+    b_slice: bool,
+    refs0: usize,
+    parts: &mut Vec<Partition>,
+) -> Result<()> {
+    let b_refs1 = ctx.slice.active_refs[1] as usize;
+    let mut subs = [0u32; 4];
+    for sub in &mut subs {
+        *sub = front.sub_mb_type()?;
+    }
+    // Direct sub-blocks take their motion from the derivation and are
+    // stored right away; the rest parse references first.
+    if b_slice && subs.contains(&0) {
+        let direct_blocks = direct(ctx, pic, mb, true)?;
+        for (i8, per) in direct_blocks.iter().enumerate() {
+            if subs[i8] != 0 {
+                continue;
+            }
+            for (i4, b) in per.iter().enumerate() {
+                store_direct(pic, ctx, mb, i8, (per.len() > 1).then_some(i4), b)?;
+                parts.push(direct_partition(i8, per.len() > 1, i4, b));
+            }
+        }
+    }
+    type Cell = (i32, i32, i32, i32);
+    let layout = |sub: u32| -> Result<(Vec<Cell>, [bool; 2])> {
+        Ok(if b_slice {
+            // Table 7-17: the 8x8 shape runs through L0, L1 and
+            // bipredicted, then 8x4, 4x8 and 4x4 each do the same. Task
+            // 411 round 3 verified this order against the reference
+            // table and the mv-oracle (the unused list of a sub is not
+            // exported per sub, but per macroblock).
+            match sub {
+                1 => (vec![(0, 0, 8, 8)], [true, false]),
+                2 => (vec![(0, 0, 8, 8)], [false, true]),
+                3 => (vec![(0, 0, 8, 8)], [true, true]),
+                4 => (vec![(0, 0, 8, 4), (0, 4, 8, 4)], [true, false]),
+                5 => (vec![(0, 0, 4, 8), (4, 0, 4, 8)], [true, false]),
+                6 => (vec![(0, 0, 8, 4), (0, 4, 8, 4)], [false, true]),
+                7 => (vec![(0, 0, 4, 8), (4, 0, 4, 8)], [false, true]),
+                8 => (vec![(0, 0, 8, 4), (0, 4, 8, 4)], [true, true]),
+                9 => (vec![(0, 0, 4, 8), (4, 0, 4, 8)], [true, true]),
+                10 => (
+                    vec![(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)],
+                    [true, false],
+                ),
+                11 => (
+                    vec![(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)],
+                    [false, true],
+                ),
+                12 => (
+                    vec![(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)],
+                    [true, true],
+                ),
+                _ => return Err(invalid("B sub_mb_type out of range")),
+            }
+        } else {
+            match sub {
+                0 => (vec![(0, 0, 8, 8)], [true, false]),
+                1 => (vec![(0, 0, 8, 4), (0, 4, 8, 4)], [true, false]),
+                2 => (vec![(0, 0, 4, 8), (4, 0, 4, 8)], [true, false]),
+                3 => (
+                    vec![(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)],
+                    [true, false],
+                ),
+                _ => return Err(invalid("P sub_mb_type out of range")),
+            }
+        })
+    };
+    // Reference indices per sub-macroblock and list (clause 7.3.5.1):
+    // list 0 covers every sub-macroblock before list 1 starts, like the
+    // vector differences below.
+    let mut sub_refidx = [[0u8; 2]; 4];
+    for list in 0..2 {
+        #[allow(clippy::needless_range_loop)]
+        for i8 in 0..4 {
+            if b_slice && subs[i8] == 0 {
+                continue;
+            }
+            let (_, uses) = layout(subs[i8])?;
+            if !uses[list] {
+                continue;
+            }
+            let count = if list == 0 { refs0 } else { b_refs1 };
+            let origin = (8 * (i8 & 1) as i32, 8 * (i8 >> 1) as i32);
+            let probe = Partition::new(origin.0, origin.1, 8, 8);
+            sub_refidx[i8][list] = read_refidx(pic, front, mb, &probe, list, count)?;
+        }
+    }
+    // Vector differences per sub-partition: list 0 covers every
+    // sub-macroblock before list 1 starts (clause 7.3.5.1 order). The
+    // oracle writes one sub-macroblock's reference cache (and its zero
+    // vectors) only at that sub-macroblock's own turn; before that its
+    // blocks read as unavailable to the C neighbours of the left-hand
+    // sub-macroblocks, which fall back to D. The top-left blocks of the
+    // right-hand sub-macroblocks (luma (8,0) and (8,8)) are those C
+    // positions: mark them per list, and lift a mark at the sub's turn.
+    let mut sub_parts: Vec<Vec<Partition>> = (0..4)
+        .map(|i8| {
+            if b_slice && subs[i8] == 0 {
+                return Vec::new();
+            }
+            let (cells, uses) = layout(subs[i8]).unwrap_or_default();
+            let origin = (8 * (i8 & 1) as i32, 8 * (i8 >> 1) as i32);
+            cells
+                .iter()
+                .map(|&(dx, dy, w, h)| {
+                    let mut p = Partition::new(origin.0 + dx, origin.1 + dy, w, h);
+                    for list in 0..2 {
+                        p.pred[list] = uses[list];
+                        if uses[list] {
+                            p.refidx[list] = sub_refidx[i8][list];
+                        }
+                    }
+                    p
+                })
+                .collect()
+        })
+        .collect();
+    for block in [4usize, 12] {
+        pic.motion[mb * 16 + block].u_not_avail = [true; 2];
+    }
+    #[allow(clippy::needless_range_loop)]
+    for list in 0..2 {
+        for (i8, parts8) in sub_parts.iter_mut().enumerate() {
+            // The sub-macroblock's turn: its reference cache entry is
+            // written now, so its top-left block stops reading as
+            // unavailable for this list.
+            if matches!(i8, 1 | 3) {
+                pic.motion[mb * 16 + if i8 == 1 { 4 } else { 12 }].u_not_avail[list] = false;
+            }
+            for p in parts8.iter_mut() {
+                if !p.pred[list] {
+                    continue;
+                }
+                p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                p.mv[list] = read_mvd(pic, front, mb, p, list)?;
+                store_motion(pic, mb, p);
+            }
+        }
+    }
+    for parts8 in &sub_parts {
+        for p in parts8 {
+            parts.push(*p);
+        }
+    }
+    Ok(())
+}
+
+/// Per-partition list usage of the B two-partition modes (Table 7-14):
+/// the first and second entry are partition 0 and partition 1. The `B_Bi_*`
+/// names bipredict the FIRST half (task 411 found both halves assigned one
+/// list there), so B_Bi_L0 is `[[L0+L1], [L0]]` and B_Bi_L1 is
+/// `[[L0+L1], [L1]]`.
+fn b_two_partition_lists(t: u32) -> [[bool; 2]; 2] {
+    match t {
+        // B_L0_L0: both halves list 0 (only one list).
+        4 | 5 => [[true, false], [true, false]],
+        // B_L1_L1: both halves list 1.
+        6 | 7 => [[false, true], [false, true]],
+        // B_L0_L1: first half list 0, second list 1.
+        8 | 9 => [[true, false], [false, true]],
+        // B_L1_L0.
+        10 | 11 => [[false, true], [true, false]],
+        // B_L0_Bi: first half list 0, second bipredicted.
+        12 | 13 => [[true, false], [true, true]],
+        // B_L1_Bi.
+        14 | 15 => [[false, true], [true, true]],
+        // B_Bi_L0: first half bipredicted, second list 0.
+        16 | 17 => [[true, true], [true, false]],
+        // B_Bi_L1: first half bipredicted, second list 1.
+        18 | 19 => [[true, true], [false, true]],
+        // B_Bi_Bi.
+        20 | 21 => [[true, true], [true, true]],
+        _ => [[false, false]; 2],
+    }
+}
+
+/// Parses the motion of a B slice macroblock (Table 7-14 and 7-17).
+fn parse_b(
+    ctx: &InterCtx,
+    pic: &mut Picture,
+    front: &mut Front,
+    mb: usize,
+    mb_type: u32,
+    parts: &mut Vec<Partition>,
+) -> Result<()> {
+    let refs = [
+        ctx.slice.active_refs[0] as usize,
+        ctx.slice.active_refs[1] as usize,
+    ];
+    let per_part = b_two_partition_lists;
+    match mb_type {
+        0 => {
+            // B_Direct_16x16 counts as a direct macroblock for the CABAC
+            // context of the next mb_type (clause 9.3.3.1.1).
+            pic.mb[mb].direct16 = true;
+            let blocks = direct(ctx, pic, mb, false)?;
+            for (i8, per) in blocks.iter().enumerate() {
+                for (i4, b) in per.iter().enumerate() {
+                    store_direct(pic, ctx, mb, i8, (per.len() > 1).then_some(i4), b)?;
+                    parts.push(direct_partition(i8, per.len() > 1, i4, b));
+                }
+            }
+        }
+        1..=3 => {
+            let uses = [mb_type == 1 || mb_type == 3, mb_type == 2 || mb_type == 3];
+            let mut p = Partition::new(0, 0, 16, 16);
+            for list in 0..2 {
+                if uses[list] {
+                    p.refidx[list] = read_refidx(pic, front, mb, &p, list, refs[list])?;
+                    p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                }
+            }
+            #[allow(clippy::needless_range_loop)]
+            for list in 0..2 {
+                if uses[list] {
+                    p.mv[list] = read_mvd(pic, front, mb, &p, list)?;
+                    p.pred[list] = true;
+                }
+            }
+            store_motion(pic, mb, &p);
+            parts.push(p);
+        }
+        4..=21 => {
+            let vertical = matches!(mb_type, 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20);
+            let uses = per_part(mb_type);
+            let mut locals = Vec::new();
+            for i in 0..2 {
+                let p = if vertical {
+                    Partition::new(0, 8 * i, 16, 8)
+                } else {
+                    Partition::new(8 * i, 0, 8, 16)
+                };
+                locals.push(p);
+            }
+            #[allow(clippy::needless_range_loop)]
+            for list in 0..2 {
+                for (i, p) in locals.iter_mut().enumerate() {
+                    if !uses[i][list] {
+                        continue;
+                    }
+                    p.refidx[list] = read_refidx(pic, front, mb, p, list, refs[list])?;
+                    p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                }
+            }
+            for list in 0..2 {
+                for p in &mut locals {
+                    if !p.refid_set(list) {
+                        continue;
+                    }
+                    p.mv[list] = read_mvd(pic, front, mb, p, list)?;
+                    p.pred[list] = true;
+                    // Store immediately: the second partition's
+                    // prediction reads the first one's blocks (the
+                    // oracle's vector cache).
+                    store_motion(pic, mb, p);
+                }
+            }
+            for p in &locals {
+                parts.push(*p);
+            }
+        }
+        22 => {
+            parse_8x8(ctx, pic, front, mb, true, refs[0], parts)?;
+        }
+        _ => return Err(invalid("B mb_type out of range")),
+    }
+    Ok(())
+}
+
+impl Partition {
+    /// Whether `list`'s reference index has been parsed for this
+    /// partition (the per-partition list usage of Table 7-14).
+    fn refid_set(&self, list: usize) -> bool {
+        self.refid[list] != u16::MAX
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distant_legal_pocs_clip_before_temporal_scaling() {
+        let sps = crate::tests::test_sps();
+        let pps = crate::tests::test_pps();
+        let pic = crate::tests::test_picture();
+        let meta = [
+            RefMeta {
+                slot: 0,
+                frame_num: 0,
+                long: None,
+                poc: -1_500_000_000,
+                missing: false,
+            },
+            RefMeta {
+                slot: 1,
+                frame_num: 1,
+                long: None,
+                poc: 1_500_000_000,
+                missing: false,
+            },
+        ];
+        let weights = PredWeights {
+            luma_log2: 0,
+            chroma_log2: 0,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        let ctx = InterCtx {
+            sps: &sps,
+            pps: &pps,
+            slice: &pic.slices[0],
+            refs: &[],
+            meta: &meta,
+            list0: &[0],
+            list1: &[1],
+            col: None,
+            poc: -1_499_999_900,
+            use_weight: false,
+            weights: &weights,
+        };
+        // td=127, tb=100, tx=129: DSF=202; implicit L0 weight=14.
+        assert_eq!(dist_scale_factor(&ctx, 1_500_000_000, 0), 202);
+        assert_eq!(implicit_weight(&ctx, 0, 0), 14);
+    }
+
+    /// Motion data of one 4x4 block for the colocated read tests: each
+    /// block carries its Figure 6-10 index as its vector.
+    fn indexed_motion() -> Vec<Motion> {
+        (0..16)
+            .map(|b| Motion {
+                written: true,
+                intra: false,
+                pred: [true, false],
+                refidx: [b as u8; 2],
+                refid: [b as u16; 2],
+                mv: [[b as i16, b as i16]; 2],
+                u_not_avail: [false; 2],
+                direct: false,
+            })
+            .collect()
+    }
+
+    /// The colocated reads must follow the Figure 6-10 block scan: the
+    /// representative block of 8x8 `i8` is `5 * i8` (the spec's
+    /// `luma4x4BlkIdx = 5 * mbPartIdx`), the 8x8's top-left is `4 * i8`,
+    /// and the 4x4 `i4` of 8x8 `i8` sits at
+    /// `8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)`.
+    /// Task 411 found these reading the raster positions instead of the
+    /// scan positions.
+    #[test]
+    fn colocated_reads_follow_the_figure_6_10_scan() {
+        let motion = indexed_motion();
+        let slices = vec![[u16::MAX; 32]; 1];
+        let mb_slice = vec![0u16; 1];
+        let col = Colocated {
+            source: ColSource::Flat {
+                motion: &motion,
+                mb_slice: &mb_slice,
+            },
+            lists: &slices,
+            long_term: false,
+        };
+        for i8 in 0..4usize {
+            assert_eq!(
+                col.mv(0, i8, 0),
+                [5 * i8 as i32; 2],
+                "representative of i8={i8}"
+            );
+            assert_eq!(col.refidx(0, i8, 0), 4 * i8 as i32, "top-left of i8={i8}");
+            for i4 in 0..4usize {
+                let want = 8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1);
+                assert_eq!(col.mv4(0, i8, i4, 0), [want as i32; 2], "i8={i8} i4={i4}");
+            }
+        }
+    }
+
+    /// `halves` splits the picture column sets of Figure 6-10 (scan blocks
+    /// 0-3 and 8-11 are the left half) and the row sets (0-7 the top).
+    #[test]
+    fn colocated_halves_split_the_columns() {
+        let lists = vec![[u16::MAX; 32]; 1];
+        let mb_slice = vec![0u16; 1];
+        let uniform: Vec<Motion> = indexed_motion()
+            .iter()
+            .map(|m| Motion {
+                refidx: [0; 2],
+                mv: [[1, 2]; 2],
+                ..*m
+            })
+            .collect();
+        let col = Colocated {
+            source: ColSource::Flat {
+                motion: &uniform,
+                mb_slice: &mb_slice,
+            },
+            lists: &lists,
+            long_term: false,
+        };
+        assert!(col.halves(0, false), "left/right halves");
+        assert!(col.halves(0, true), "top/bottom halves");
+        // Left half x < 8 (blocks 0-3, 8-11) against right half x >= 8:
+        // the column split holds, the row split does not.
+        let split: Vec<Motion> = indexed_motion()
+            .iter()
+            .enumerate()
+            .map(|(b, m)| {
+                let left = b < 4 || (8..12).contains(&b);
+                Motion {
+                    refidx: [u8::from(left); 2],
+                    mv: [[i16::from(left), 0]; 2],
+                    ..*m
+                }
+            })
+            .collect();
+        let col = Colocated {
+            source: ColSource::Flat {
+                motion: &split,
+                mb_slice: &mb_slice,
+            },
+            lists: &lists,
+            long_term: false,
+        };
+        assert!(col.halves(0, false), "left/right halves of a column split");
+        assert!(!col.halves(0, true), "top/bottom halves of a column split");
+    }
+
+    /// The explicit weighted prediction of list 0 must apply the list 0
+    /// offset: task 411 found the sample() destructure discarding `o0` and
+    /// using `o1` for the list 0 monopredicted case.
+    #[test]
+    fn explicit_luma_weighting_applies_the_l0_offset() {
+        let w = Weighting::Explicit(4, 5, 1, -6, 0);
+        assert_eq!(w.sample([true, false], 129, 0, 255), 34);
+        let w = Weighting::Explicit(4, 1, 5, -6, 7);
+        assert_eq!(w.sample([false, true], 0, 129, 255), 47);
+        // Biprediction keeps folding both offsets like the oracle:
+        // ((100*64 + 100*64 + ((-109)|1) << 6) >> 7) = 5824 >> 7 = 45.
+        let w = Weighting::Explicit(6, 64, 64, -55, -55);
+        assert_eq!(w.sample([true, true], 100, 100, 255), 45);
+        // Default weights with zero offsets stay the plain average.
+        let w = Weighting::Explicit(6, 64, 64, 0, 0);
+        assert_eq!(w.sample([true, true], 100, 102, 255), 101);
+    }
+
+    /// The B_Bi_L0 and B_Bi_L1 rows of Table 7-14: the first half is
+    /// bipredicted and the second half uses a single list (task 411 found
+    /// both halves assigned one list).
+    #[test]
+    fn b_bi_l0_partitions_bipredict_the_first_half() {
+        assert_eq!(b_two_partition_lists(16), [[true, true], [true, false]]);
+        assert_eq!(b_two_partition_lists(17), [[true, true], [true, false]]);
+        assert_eq!(b_two_partition_lists(18), [[true, true], [false, true]]);
+        assert_eq!(b_two_partition_lists(19), [[true, true], [false, true]]);
+        // The unipartition-list rows keep their single list per half.
+        assert_eq!(b_two_partition_lists(4), [[true, false], [true, false]]);
+        assert_eq!(b_two_partition_lists(9), [[true, false], [false, true]]);
+        assert_eq!(b_two_partition_lists(12), [[true, false], [true, true]]);
+        assert_eq!(b_two_partition_lists(20), [[true, true], [true, true]]);
+    }
+}

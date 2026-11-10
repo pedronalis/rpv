@@ -1551,6 +1551,7 @@ dependencies = [
  "rpv-vp9sw",
  "rpv-wavpack",
  "rpv-webvtt",
+ "rpv-wma",
  "serde_json",
  "wayland-client",
  "wayland-protocols",
@@ -1725,6 +1726,15 @@ dependencies = [
  "ash",
  "rpv-bridge",
  "rpv-core",
+]
+
+[[package]]
+name = "rpv-h264sw"
+version = "0.1.0"
+dependencies = [
+ "rpv-bridge",
+ "rpv-core",
+ "rpv-h264",
 ]
 
 [[package]]
@@ -2000,6 +2010,15 @@ dependencies = [
  "rpv-ass",
  "rpv-core",
  "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-wma"
+version = "0.1.0"
+dependencies = [
+ "rpv-asf",
+ "rpv-core",
+ "rpv-dsp",
 ]
 
 [[package]]

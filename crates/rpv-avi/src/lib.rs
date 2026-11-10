@@ -82,6 +82,8 @@ struct Track {
     sample_size: u32,
     block_align: u32,
     byte_rate: u32,
+    /// WAVEFORMATEX `wBitsPerSample`.
+    bits_per_sample: u32,
     frame_offset: i64,
     initial_offset: i64,
     /// Running counter while OpenDML indexes are being read.
@@ -480,6 +482,7 @@ impl AviDemuxer {
             sample_size,
             block_align: 0,
             byte_rate: 0,
+            bits_per_sample: 0,
             frame_offset: initial_offset,
             initial_offset,
             index_cum: initial_offset,
@@ -604,6 +607,7 @@ impl AviDemuxer {
         self.tracks[track].codec = codec.clone();
         self.tracks[track].block_align = block_align;
         self.tracks[track].byte_rate = byte_rate;
+        self.tracks[track].bits_per_sample = u32::from(bits);
         // Several AVI muxers copy the codec frame size into dwSampleSize. FFmpeg
         // recognises the common MP3/AAC values and treats them as frame durations, not as
         // raw PCM sample sizes.
@@ -1550,7 +1554,7 @@ impl Demuxer for AviDemuxer {
             .map(|track| AudioCoding {
                 block_align: track.block_align,
                 bit_rate: u64::from(track.byte_rate) * 8,
-                ..AudioCoding::default()
+                bits_per_sample: track.bits_per_sample,
             })
             .unwrap_or_default()
     }

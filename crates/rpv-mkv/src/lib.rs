@@ -1082,7 +1082,11 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                 bit_rate: u64::from(u32::from_le_bytes(
                     info.extradata[8..12].try_into().unwrap(),
                 )) * 8,
-                ..AudioCoding::default()
+                // FFmpeg reads WAVEFORMATEX `wBitsPerSample`, or assumes 8 without it.
+                bits_per_sample: info
+                    .extradata
+                    .get(14..16)
+                    .map_or(8, |b| u32::from(u16::from_le_bytes([b[0], b[1]]))),
             }
         } else {
             AudioCoding::default()

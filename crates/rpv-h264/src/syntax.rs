@@ -522,7 +522,10 @@ pub fn parse_pps(nal: &[u8], sps: &Sps) -> Result<Pps> {
                 } else {
                     0
                 },
-                Some(&sps.scaling),
+                // Clause 7.4.2.2: absent PPS lists fall back to the SPS
+                // lists (rule B) only when the SPS carries a matrix;
+                // otherwise rule A applies, with the default lists.
+                sps.scaling_present.then_some(&sps.scaling),
             )?;
         }
         p.second_chroma_qp = se(&mut r, -12, 12)? as i8;
@@ -561,6 +564,14 @@ mod tests {
             mmco: Vec::new(),
             modifications: [Vec::new(), Vec::new()],
             active_refs: [1; 2],
+            direct_spatial: false,
+            init_idc: 0,
+            weights: None,
+            qp_delta: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            header_bits: 0,
         };
         let mut p = Poc::default();
         assert_eq!(p.compute(&sps, &s).unwrap(), [0, 0]);
@@ -609,6 +620,14 @@ mod tests {
             mmco: Vec::new(),
             modifications: [Vec::new(), Vec::new()],
             active_refs: [1; 2],
+            direct_spatial: false,
+            init_idc: 0,
+            weights: None,
+            qp_delta: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            header_bits: 0,
         };
         let mut p = Poc::default();
         assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 1]);
@@ -666,6 +685,25 @@ mod tests {
         assert!(parse_slice(&[0x65, 0xb8, 0xca, 0x80], &sps, &pps).is_err());
     }
     #[test]
+    fn absent_pps_scaling_lists_use_defaults_without_an_sps_matrix() {
+        // Clause 7.4.2.2: pic_scaling_matrix_present_flag=1 with every
+        // list absent and no SPS matrix selects fall-back rule A (the
+        // default lists), as x264 --cqm jvt streams rely on.
+        let sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        assert!(!sps.scaling_present);
+        let pps = parse_pps(&[0x68, 0xce, 0x3c, 0xc0, 0x30], &sps).unwrap();
+        assert!(pps.scaling_present && pps.transform8);
+        assert_eq!(pps.scaling.ScalingList4x4[0], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[2], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[3], DEFAULT_4_INTER);
+        assert_eq!(pps.scaling.ScalingList8x8[0], DEFAULT_8_INTRA);
+        assert_eq!(pps.scaling.ScalingList8x8[1], DEFAULT_8_INTER);
+    }
+    #[test]
     fn baseline_sps_crops_coded_height_and_reads_vui() {
         let s = parse_sps(&[
             0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
@@ -674,6 +712,32 @@ mod tests {
         .unwrap();
         assert_eq!((s.width, s.height), (320, 180));
         assert!(parse_sps(&[0x67, 0x42]).is_err());
+    }
+}
+
+#[derive(Clone, Debug)]
+/// `pred_weight_table` (clause 7.3.3.2) of one slice: explicit weighted
+/// prediction weights and offsets per reference index and list, with the
+/// inferred defaults (weight `1 << log2_denom`, offset 0) already applied.
+pub struct PredWeights {
+    pub luma_log2: u8,
+    pub chroma_log2: u8,
+    /// `luma_weight/offset_lX[i]` per list and reference index.
+    pub luma: [[(i32, i32); 32]; 2],
+    /// `chroma_weight/offset_lX[i][j]` per list, reference index and Cb/Cr.
+    pub chroma: [[[(i32, i32); 2]; 32]; 2],
+}
+
+impl PredWeights {
+    fn new(luma_log2: u8, chroma_log2: u8) -> Self {
+        let luma = [[(1 << luma_log2, 0); 32]; 2];
+        let chroma = [[[(1 << chroma_log2, 0); 2]; 32]; 2];
+        Self {
+            luma_log2,
+            chroma_log2,
+            luma,
+            chroma,
+        }
     }
 }
 
@@ -697,6 +761,22 @@ pub struct Slice {
     pub mmco: Vec<(u32, u32, u32)>,
     pub modifications: [Vec<(u32, u32)>; 2],
     pub active_refs: [u8; 2],
+    /// `direct_spatial_mv_pred_flag` of B slices (clause 7.4.3).
+    pub direct_spatial: bool,
+    /// `cabac_init_idc` of CABAC inter slices (clause 7.4.3); 0 for I
+    /// slices, CAVLC slices and when the syntax element is absent.
+    pub init_idc: u8,
+    /// The prediction weight table, present when the slice carries one.
+    pub weights: Option<Box<PredWeights>>,
+    /// `slice_qp_delta`; `SliceQPY` is `26 + pic_init_qp_minus26 + qp_delta`.
+    pub qp_delta: i32,
+    /// `disable_deblocking_filter_idc`; 0 when the PPS has no filter control.
+    pub disable_deblock: u8,
+    /// `slice_alpha_c0_offset` / `slice_beta_offset`; absent means 0.
+    pub alpha_offset: i8,
+    pub beta_offset: i8,
+    /// Bit position after the slice header inside the unescaped NAL payload.
+    pub header_bits: usize,
 }
 pub fn slice_pps_id(nal: &[u8]) -> Result<u8> {
     if nal.is_empty() {
@@ -752,6 +832,14 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         mmco: Vec::new(),
         modifications: [Vec::new(), Vec::new()],
         active_refs: [1; 2],
+        direct_spatial: false,
+        init_idc: 0,
+        weights: None,
+        qp_delta: 0,
+        disable_deblock: 0,
+        alpha_offset: 0,
+        beta_offset: 0,
+        header_bits: 0,
     };
     if sps.poc_type == 0 {
         s.poc_lsb = r.u(sps.log2_poc as u32)?;
@@ -769,7 +857,7 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         ue(&mut r, 127)?;
     }
     if kind == 1 {
-        r.flag()?;
+        s.direct_spatial = r.flag()?;
     }
     let mut refs = pps.default_refs;
     if [0, 1, 3].contains(&kind) && r.flag()? {
@@ -801,25 +889,23 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         }
     }
     if (pps.weighted && (kind == 0 || kind == 3)) || (pps.weighted_bipred == 1 && kind == 1) {
-        ue(&mut r, 7)?;
+        let luma_log2 = ue(&mut r, 7)? as u8;
         let chroma = sps.chroma != 0 && !sps.separate_plane;
-        if chroma {
-            ue(&mut r, 7)?;
-        }
-        for &n in refs.iter().take(if kind == 1 { 2 } else { 1 }) {
-            for _ in 0..n {
+        let chroma_log2 = if chroma { ue(&mut r, 7)? as u8 } else { 0 };
+        let mut table = PredWeights::new(luma_log2, chroma_log2);
+        for (list, &n) in refs.iter().enumerate().take(if kind == 1 { 2 } else { 1 }) {
+            for i in 0..n as usize {
                 if r.flag()? {
-                    se(&mut r, -128, 127)?;
-                    se(&mut r, -128, 127)?;
+                    table.luma[list][i] = (se(&mut r, -128, 127)?, se(&mut r, -128, 127)?);
                 }
                 if chroma && r.flag()? {
-                    for _ in 0..2 {
-                        se(&mut r, -128, 127)?;
-                        se(&mut r, -128, 127)?;
+                    for slot in table.chroma[list][i].iter_mut() {
+                        *slot = (se(&mut r, -128, 127)?, se(&mut r, -128, 127)?);
                     }
                 }
             }
         }
+        s.weights = Some(Box::new(table));
     }
     if s.reference {
         if idr {
@@ -851,9 +937,9 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         }
     }
     if pps.entropy && kind != 2 && kind != 4 {
-        ue(&mut r, 2)?;
+        s.init_idc = ue(&mut r, 2)? as u8;
     }
-    se(&mut r, -87, 77)?;
+    s.qp_delta = se(&mut r, -87, 77)?;
     if kind == 3 || kind == 4 {
         if kind == 3 {
             r.flag()?;
@@ -862,9 +948,10 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     }
     if pps.deblock {
         let disable = ue(&mut r, 2)?;
+        s.disable_deblock = disable as u8;
         if disable != 1 {
-            se(&mut r, -6, 6)?;
-            se(&mut r, -6, 6)?;
+            s.alpha_offset = se(&mut r, -6, 6)? as i8;
+            s.beta_offset = se(&mut r, -6, 6)? as i8;
         }
     }
     if pps.groups > 1 && (3..=5).contains(&pps.map_type) {
@@ -872,6 +959,7 @@ pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         let values = units.div_ceil(pps.change_rate) + 1;
         r.u(32 - (values - 1).leading_zeros())?;
     }
+    s.header_bits = r.position();
     Ok(s)
 }
 
