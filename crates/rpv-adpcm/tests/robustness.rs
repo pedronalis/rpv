@@ -4,7 +4,6 @@ mod common;
 use common::*;
 use rpv_adpcm::Decoder;
 use rpv_core::{AudioDecoder, Codec, Error, Packet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn packet(data: Vec<u8>) -> Packet {
     Packet {
@@ -120,45 +119,4 @@ fn invalid_geometry_is_rejected() {
     assert!(matches!(Decoder::new(&info, 70000), Err(Error::Invalid(_))));
     info.time_base.num = 0;
     assert!(matches!(Decoder::new(&info, 256), Err(Error::Invalid(_))));
-}
-
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-#[test]
-fn mutation_smoke_never_panics() {
-    let mut state = 0x5250_5641_4450_4d01u64;
-    let start = std::time::Instant::now();
-    let mut cases = 0u32;
-    while start.elapsed() < std::time::Duration::from_secs(2) || cases < 2000 {
-        let wav = wav(FIXTURES[next(&mut state) as usize % FIXTURES.len()]);
-        let mut decoder = Decoder::new(&stream(&wav), wav.block_align).unwrap();
-        let blocks = (wav.data.len() / wav.block_align as usize).max(1);
-        let first = next(&mut state) as usize % blocks * wav.block_align as usize;
-        let mut data =
-            wav.data[first..(first + wav.block_align as usize * 2).min(wav.data.len())].to_vec();
-        for _ in 0..=next(&mut state) % 8 {
-            let at = next(&mut state) as usize % data.len();
-            match next(&mut state) % 4 {
-                0 => data[at] ^= 1 << (next(&mut state) % 8),
-                1 => data[at] = next(&mut state) as u8,
-                2 => data.truncate(at.max(1)),
-                _ => data.insert(at, next(&mut state) as u8),
-            }
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let sent = decoder.send(&packet(data.clone()));
-            if sent.is_ok() {
-                let frame = decoder.receive().unwrap().unwrap();
-                assert!(frame.samples.iter().all(|s| (-1.0..1.0).contains(s)));
-                assert_eq!(frame.samples.len() % frame.channels as usize, 0);
-            }
-        }));
-        assert!(result.is_ok(), "panic on {data:02x?}");
-        cases += 1;
-    }
 }

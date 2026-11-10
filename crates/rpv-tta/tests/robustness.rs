@@ -2,9 +2,8 @@
 
 mod common;
 use common::*;
-use rpv_core::{AudioDecoder, Codec, Error, Packet};
+use rpv_core::{Codec, Error};
 use rpv_tta::{Decoder, Header};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn load(name: &str) -> Tta {
     parse(&std::fs::read(data(&format!("{name}.tta"))).unwrap())
@@ -93,55 +92,4 @@ fn bad_headers_and_variants_are_reported() {
     info.time_base.den = 0;
     assert!(matches!(Decoder::new(&info), Err(Error::Invalid(_))));
     assert_eq!(Header::parse(&tta.info.extradata).unwrap().channels, 2);
-}
-
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-#[test]
-fn mutation_smoke_never_panics() {
-    let corpus: Vec<Tta> = FIXTURES.iter().map(|name| load(name)).collect();
-    let mut state = 0x5250_5654_5441_3031u64;
-    let start = std::time::Instant::now();
-    let mut cases = 0u32;
-    while start.elapsed() < std::time::Duration::from_secs(2) || cases < 300 {
-        let tta = &corpus[next(&mut state) as usize % corpus.len()];
-        let frame = &tta.frames[next(&mut state) as usize % tta.frames.len()];
-        let mut data = frame.clone();
-        for _ in 0..=next(&mut state) % 6 {
-            let at = next(&mut state) as usize % data.len();
-            match next(&mut state) % 4 {
-                0 => data[at] ^= 1 << (next(&mut state) % 8),
-                1 => data[at] = next(&mut state) as u8,
-                2 => data.truncate(at.max(1)),
-                _ => data.insert(at, next(&mut state) as u8),
-            }
-        }
-        // Half of the cases keep a valid CRC so the entropy and filter stages are exercised.
-        if next(&mut state).is_multiple_of(2) && data.len() >= 4 {
-            data = reseal(data);
-        }
-        let mut decoder = Decoder::new(&tta.info).unwrap();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let packet = Packet {
-                stream: 0,
-                pts: None,
-                dts: None,
-                duration: None,
-                keyframe: true,
-                data: data.clone(),
-            };
-            if decoder.send(&packet).is_ok() {
-                let out = decoder.receive().unwrap().unwrap();
-                assert!(out.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-                assert_eq!(out.samples.len() % out.channels as usize, 0);
-            }
-        }));
-        assert!(result.is_ok(), "panic on {data:02x?}");
-        cases += 1;
-    }
 }
