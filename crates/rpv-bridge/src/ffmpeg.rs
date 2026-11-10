@@ -235,6 +235,7 @@ impl Demuxer for BridgeDemuxer {
             AudioCoding {
                 block_align: p.block_align.max(0) as u32,
                 bit_rate: p.bit_rate.max(0) as u64,
+                bits_per_sample: p.bits_per_coded_sample.max(0) as u32,
             }
         }
     }
@@ -330,6 +331,11 @@ impl Decoder {
             // FFmpeg refuses IMA WAV without its bit depth; the WAVE tag only exists at four.
             if info.codec == Codec::Other("adpcm_ima_wav".into()) {
                 (*ctx).bits_per_coded_sample = 4;
+            }
+            // Monkey's Audio keeps its sample depth in the container header only.
+            if info.codec == Codec::Other("ape".into()) {
+                (*ctx).bits_per_coded_sample = i32::try_from(coding.bits_per_sample)
+                    .map_err(|_| Error::Invalid("audio bit depth overflow".into()))?;
             }
             av::av_channel_layout_default(&mut (*ctx).ch_layout, info.channels as i32);
             (*ctx).pkt_timebase = av::AVRational {

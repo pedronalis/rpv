@@ -149,6 +149,7 @@ fn frames_spanning_superframes_decode_like_the_regular_packing() {
         let coding = |block_align: usize| rpv_core::AudioCoding {
             block_align: block_align as u32,
             bit_rate: config.bit_rate,
+            ..rpv_core::AudioCoding::default()
         };
         let expected = decode_packets(&info, coding(regular.block_align), &regular.superframes);
         let spanning = (24..regular.block_align / 2)

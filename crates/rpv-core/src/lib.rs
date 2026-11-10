@@ -122,6 +122,8 @@ pub struct PacketStreamInfo<'a> {
 pub struct AudioCoding {
     pub block_align: u32,
     pub bit_rate: u64,
+    /// Coded bits per sample when the container states it, else zero.
+    pub bits_per_sample: u32,
 }
 
 pub trait Demuxer: Send {

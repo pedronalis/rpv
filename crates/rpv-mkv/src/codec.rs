@@ -75,6 +75,10 @@ pub fn resolve(
         Codec::Flac if private.starts_with(b"fLaC") && private.len() >= 42 => {
             Some(private[8..42].to_vec())
         }
+        // FFmpeg assumes WavPack 4.10 when CodecPrivate lacks the stream version.
+        Codec::Other(ref name) if name == "wavpack" && private.len() < 2 => {
+            Some(0x410u16.to_le_bytes().to_vec())
+        }
         _ => None,
     };
     (codec, extradata)

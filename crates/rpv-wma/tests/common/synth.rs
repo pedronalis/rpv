@@ -199,6 +199,7 @@ impl Config {
         let coding = AudioCoding {
             block_align: 1,
             bit_rate: self.bit_rate,
+            ..AudioCoding::default()
         };
         rpv_wma::layout(&self.info(), coding).unwrap()
     }
@@ -753,6 +754,7 @@ pub fn read_wav(bytes: &[u8]) -> (StreamInfo, AudioCoding, Vec<Vec<u8>>) {
                 coding = Some(AudioCoding {
                     block_align: u32::from(u16le(at + 20)),
                     bit_rate: u64::from(u32le(at + 16)) * 8,
+                    ..AudioCoding::default()
                 });
             }
             b"data" => {

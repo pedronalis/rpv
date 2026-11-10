@@ -1506,6 +1506,7 @@ mod tests {
         let coding = AudioCoding {
             block_align: 1000,
             bit_rate: 64000,
+            ..AudioCoding::default()
         };
         let p = Params::new(2, &info, coding).unwrap();
         for x in [1e-6f32, 0.01, 0.5, 1.0, 3.7, 1234.5, 1e7] {
