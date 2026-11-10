@@ -1512,6 +1512,7 @@ dependencies = [
  "rpv-asf",
  "rpv-ass",
  "rpv-assrender",
+ "rpv-av1sw",
  "rpv-avi",
  "rpv-bridge",
  "rpv-core",
@@ -1612,6 +1613,15 @@ name = "rpv-av1"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "rpv-bridge",
+ "rpv-core",
+]
+
+[[package]]
+name = "rpv-av1sw"
+version = "0.1.0"
+dependencies = [
+ "rpv-av1",
  "rpv-bridge",
  "rpv-core",
 ]

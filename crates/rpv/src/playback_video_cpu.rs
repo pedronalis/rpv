@@ -12,6 +12,11 @@ impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
 impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_av1sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+}
 impl Native for rpv_vc1::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -171,6 +176,14 @@ impl Software {
             // surface as Unsupported while decoding and replay into the bridge.
             Codec::Hevc => match HevcBatch::new(info) {
                 Ok(d) => Box::new(d),
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(4);
+                    Box::new(d)
+                }
                 Err(Error::Unsupported(_)) => return Self::bridge(info),
                 Err(e) => return Err(e),
             },

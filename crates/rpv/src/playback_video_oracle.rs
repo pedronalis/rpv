@@ -31,7 +31,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 15] {
+pub(super) fn fixtures() -> [&'static str; 16] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -49,8 +49,10 @@ pub(super) fn fixtures() -> [&'static str; 15] {
         "rpv-hevcsw/tests/data/tiny.hevc",
         "../test-data/ts-hevc-ac3.ts",
         "../test-data/hevc.mkv",
+        "rpv-av1sw/tests/data/tiny.ivf",
     ]
 }
+const AV1: &str = "rpv-av1sw/tests/data/tiny.ivf";
 #[test]
 fn approved_cpu_formats_do_not_enter_the_bridge() {
     for path in fixtures() {
@@ -159,6 +161,15 @@ pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
         // Serial construction: independent of the player's worker count.
         Codec::Hevc => reference(
             rpv_hevcsw::Decoder::with_threads(info, 1).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
+        // The direct crate with one thread: the player runs it with frame
+        // threads, whose output must be identical.
+        Codec::Av1 => reference(
+            rpv_av1sw::Decoder::new(info).unwrap(),
             info,
             packets,
             false,
@@ -869,4 +880,146 @@ fn hevc_cpu_decode_speed_of_a_real_file() {
             frames as f64 / wall
         );
     }
+}
+
+#[test]
+fn av1_flush_with_frames_in_flight_restarts_cleanly() {
+    let (info, packets) = inputs(AV1);
+    let want = expected(&info, &packets);
+    for cut in [1, packets.len() / 2, packets.len() - 1] {
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        for packet in &packets[..cut] {
+            video.send(packet).unwrap();
+        }
+        video.flush();
+        assert!(video.receive().unwrap().is_none(), "cut {cut}");
+        assert_eq!(actual(&mut video, &packets), want, "cut {cut}");
+    }
+}
+
+#[test]
+fn av1_corrupt_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs(AV1);
+    let want = expected(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let mut bad = packets[1].clone();
+    bad.data = vec![0x12, 0x00, 0x32, 0x01, 0xff];
+    video.send(&packets[0]).unwrap();
+    assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+    assert_eq!(video.backend(), "native");
+    for packet in &packets[2..] {
+        assert!(!packet.keyframe);
+        video.send(packet).unwrap();
+    }
+    video.flush();
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    let Some(Frame::Cpu(frame)) = video.receive().unwrap() else {
+        panic!("no picture after the new keyframe")
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, want[0].5);
+    assert_eq!(video.backend(), "native");
+}
+
+/// Every pinned AV1 vector (and `RPV_AV1SW_EXTRA` clips) through the
+/// player's media worker equals `/usr/bin/ffmpeg` with libdav1d frame by
+/// frame; monochrome (no gray format in rpv-core) must reach the bridge and
+/// be refused there.
+#[test]
+#[ignore = "external: pinned AV1 corpus and /usr/bin/ffmpeg libdav1d"]
+fn av1_vectors_through_the_media_worker_equal_libdav1d() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = include_str!("../../../scripts/conformance.sha256");
+    let mut cases = Vec::new();
+    for directory in ["fate", "libaom"] {
+        let prefix = format!("test-data/conformance/av1/{directory}/");
+        let manifest: String = manifest
+            .lines()
+            .filter_map(|line| {
+                let (hash, path) = line.split_once("  ")?;
+                let name = path.strip_prefix(&prefix)?;
+                Some(format!("{hash}  {name}\n"))
+            })
+            .collect();
+        cases.extend(corpus::verify_corpus(&root.join(&prefix), &manifest).unwrap());
+    }
+    assert_eq!(cases.len(), 255, "approved AV1 corpus membership");
+    if let Ok(dir) = std::env::var("RPV_AV1SW_EXTRA") {
+        let mut extra: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ivf"))
+            .collect();
+        extra.sort();
+        cases.extend(extra);
+    }
+    let (mut files, mut frames, mut refused) = (0, 0, 0);
+    for path in cases {
+        let out = std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v", "error", "-nostdin", "-threads", "2", "-c:v", "libdav1d", "-i",
+            ])
+            .arg(&path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-noautoscale",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "framemd5",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        let want = corpus::parse_framemd5(out).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut media = crate::playback::Decoder::open(&path).unwrap();
+        let mut got = Vec::new();
+        let mut pumps = 0;
+        let result = loop {
+            while let Some(frame) = media.pending.pop_front() {
+                let Frame::Cpu(frame) = frame else {
+                    panic!("CPU-only media proof")
+                };
+                got.push(record(frame).5);
+            }
+            if media.eof {
+                break Ok(());
+            }
+            if let Err(e) = media.pump(1_000_000.0, false, 1) {
+                break Err(e);
+            }
+            pumps += 1;
+            assert!(pumps < 100_000, "{name}: no EOF");
+        };
+        let backend = media.video.backend();
+        if name.contains("monochrome") {
+            // rpv-core has no gray format: the native decoder hands the
+            // stream to the bridge, which refuses it instead of showing a
+            // wrong picture.
+            assert_eq!(backend, "ffmpeg", "{name}");
+            assert!(
+                matches!(&result, Err(Error::Unsupported(m)) if m.starts_with("pixel format")),
+                "{name}: {result:?}"
+            );
+            assert!(got.is_empty(), "{name}");
+            refused += 1;
+            println!("{name}: refused by the bridge (gray)");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(backend, "native", "{name}");
+        assert_eq!(got, want, "{name}");
+        files += 1;
+        frames += got.len();
+        println!("{name}: {} frames equal", got.len());
+    }
+    assert_eq!(refused, 2, "the two pinned monochrome vectors");
+    println!("{files} files, {frames} frames equal to libdav1d, {refused} gray refused");
 }
