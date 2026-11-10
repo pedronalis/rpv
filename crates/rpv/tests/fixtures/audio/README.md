@@ -113,3 +113,17 @@ cp ../../../../rpv-mp3/tests/data/layer12/synth.mp1 mp1.mp1
 
 `tta-*.tta` are copies of `crates/rpv-tta/tests/data/{mono8,stereo16,stereo24,surround16}.tta`
 (FFmpeg's TTA encoder; see `generate.sh` there). Surround stays on the bridge.
+
+`wma-lsp-reservoir.asf` and `wmav1-lsp-reservoir.asf` remux, without recoding, two
+synthetic WMA streams written by `crates/rpv-wma/tests/common/synth.rs` (FFmpeg's WMA
+encoder never emits LSP exponents, variable block lengths or the bit reservoir). The v2
+stream uses LSP exponents, five block sizes, noise coding and mid/side stereo; the v1 stream
+is mono LSP with the reservoir. Generate each with:
+
+```sh
+D=../../../../rpv-wma/tests/data
+/usr/bin/ffmpeg -nostdin -v error -threads 1 -i $D/synth-v2-lsp-var-res-44k-stereo.wav \
+  -c:a copy -f asf -n wma-lsp-reservoir.asf
+/usr/bin/ffmpeg -nostdin -v error -threads 1 -i $D/synth-v1-lsp-res-16k-mono.wav \
+  -c:a copy -f asf -n wmav1-lsp-reservoir.asf
+```

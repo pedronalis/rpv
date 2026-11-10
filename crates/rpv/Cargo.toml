@@ -40,6 +40,7 @@ rpv-opus = { path = "../rpv-opus" }
 rpv-pcm = { path = "../rpv-pcm" }
 rpv-resample = { path = "../rpv-resample" }
 rpv-tta = { path = "../rpv-tta" }
+rpv-wma = { path = "../rpv-wma" }
 rpv-alac = { path = "../rpv-alac" }
 rpv-dts = { path = "../rpv-dts" }
 rpv-truehd = { path = "../rpv-truehd" }

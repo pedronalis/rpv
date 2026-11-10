@@ -1549,6 +1549,7 @@ dependencies = [
  "rpv-vp8",
  "rpv-vp9sw",
  "rpv-webvtt",
+ "rpv-wma",
  "serde_json",
  "wayland-client",
  "wayland-protocols",
@@ -1984,6 +1985,15 @@ dependencies = [
  "rpv-ass",
  "rpv-core",
  "rpv-mkv",
+]
+
+[[package]]
+name = "rpv-wma"
+version = "0.1.0"
+dependencies = [
+ "rpv-asf",
+ "rpv-core",
+ "rpv-dsp",
 ]
 
 [[package]]

@@ -633,22 +633,14 @@ mod native_audio_tests {
             let index = media.audio_index.expect(extension);
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media.seek(0.1).unwrap();
             assert_eq!(media.audio_index, Some(index), "{extension}");
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media
@@ -667,11 +659,7 @@ mod native_audio_tests {
             );
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
         }
