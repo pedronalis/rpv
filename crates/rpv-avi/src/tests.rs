@@ -32,6 +32,8 @@ struct Spec {
     audio: bool,
     /// One audio chunk with this many bytes is written instead of one per video frame.
     big_pcm: Option<usize>,
+    /// This video frame is written as an empty chunk (the index skips it, its time slot stays).
+    empty_video: Option<usize>,
 }
 
 impl Default for Spec {
@@ -42,6 +44,7 @@ impl Default for Spec {
             video_frames: 5,
             audio: true,
             big_pcm: None,
+            empty_video: None,
         }
     }
 }
@@ -134,9 +137,13 @@ fn build(spec: &Spec) -> Vec<u8> {
     let mut index_entries: Vec<([u8; 4], u64, u32)> = Vec::new();
     for frame in 0..spec.video_frames {
         let header_at = 12 + hdrl.len() as u64 + 8 + movi_body.len() as u64;
-        let data = [frame as u8, 1, 2, 3];
+        let data: &[u8] = if spec.empty_video == Some(frame) {
+            &[]
+        } else {
+            &[frame as u8, 1, 2, 3]
+        };
         index_entries.push((*b"00dc", header_at, data.len() as u32));
-        movi_body.extend(chunk(b"00dc", &data));
+        movi_body.extend(chunk(b"00dc", data));
         if spec.audio {
             match spec.big_pcm {
                 Some(size) if frame == 2 => {
@@ -397,4 +404,42 @@ fn an_adversarial_mpeg4_index_has_a_bounded_seek_cost() {
             "NI={ni} unbounded key scan accepted"
         );
     }
+}
+
+#[test]
+fn non_interleaved_read_ends_when_the_index_skips_a_frame() {
+    // An empty chunk leaves a gap in the video index timestamps. The non-interleaved
+    // reader used to rewind to the entry before the gap and return it forever.
+    let mut demux = AviDemuxer::from_bytes(build(&Spec {
+        video_frames: 6,
+        audio: false,
+        empty_video: Some(2),
+        ..Spec::default()
+    }))
+    .unwrap();
+    demux.non_interleaved = true;
+    let mut packets = 0;
+    while demux.read_packet().unwrap().is_some() {
+        packets += 1;
+        assert!(packets <= 100, "the demuxer never reached end of file");
+    }
+    assert_eq!(packets, 5, "six frames minus the empty one");
+}
+
+#[test]
+fn non_interleaved_read_ends_when_the_file_is_cut_inside_an_indexed_chunk() {
+    // The index still lists chunks the truncated file no longer holds. A track that owed
+    // bytes of such a chunk was never retired and the reader spun without a packet.
+    let data = build(&Spec::default());
+    let idx1 = 8 + 16 * 10;
+    let cut = (data.len() - idx1 - 8) as u64;
+    let mut demux = AviDemuxer::from_bytes(data).unwrap();
+    demux.non_interleaved = true;
+    demux.input.len = cut;
+    let mut packets = 0;
+    while demux.read_packet().unwrap().is_some() {
+        packets += 1;
+        assert!(packets <= 100, "the demuxer never reached end of file");
+    }
+    assert!(packets >= 9, "everything before the cut is still read");
 }

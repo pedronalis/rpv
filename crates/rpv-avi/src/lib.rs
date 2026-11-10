@@ -1255,10 +1255,21 @@ impl AviDemuxer {
             )
         };
         let ts = self.tracks[track_index].frame_offset;
-        let Some(entry_index) = self.ni_entry(track_index, ts, remaining == 0) else {
+        let Some(mut entry_index) = self.ni_entry(track_index, ts, remaining == 0) else {
             self.tracks[track_index].frame_offset = last_ts + 1;
             return Ok(true);
         };
+        // A new packet whose entry starts before the wanted timestamp sits in an index gap
+        // (idx1 and the OpenDML index can skip entries): that entry was already read.
+        // Taking it again would rewind `frame_offset` and loop forever, so move to the
+        // next entry, or finish the track when there is none.
+        if remaining == 0 && self.tracks[track_index].index[entry_index].timestamp < ts {
+            entry_index += 1;
+            if entry_index >= self.tracks[track_index].index.len() {
+                self.tracks[track_index].frame_offset = last_ts + 1;
+                return Ok(true);
+            }
+        }
         let (pos, entry_ts, entry_size, keyframe) = {
             let entry = self.tracks[track_index].index[entry_index];
             (entry.pos, entry.timestamp, entry.size, entry.keyframe)
@@ -1283,7 +1294,12 @@ impl AviDemuxer {
         let available = self.input.len.saturating_sub(data_at);
         let read_len = want.min(available);
         if read_len == 0 {
-            self.tracks[track_index].frame_offset = last_ts + 1;
+            // The entry lies past the end of a truncated file: finish the track. Dropping
+            // `remaining` matters, because a track that still owes bytes is never skipped.
+            let track = &mut self.tracks[track_index];
+            track.frame_offset = last_ts + 1;
+            track.remaining = 0;
+            track.packet_size = 0;
             return Ok(true);
         }
         let data = self.input.read(data_at, read_len)?;
