@@ -4,6 +4,9 @@ use crate::acelp_tables::{B60_SINC, POW_0_7, POW_0_55, POW_0_75};
 use crate::celp::{self, Fixed};
 use crate::nb_tables::*;
 
+#[path = "nb_dtx.rs"]
+mod dtx;
+
 pub const SUBFRAME: usize = 40;
 pub const FRAME: usize = 160;
 const ORDER: usize = 10;
@@ -21,6 +24,7 @@ pub const MODE_7K95: u8 = 5;
 pub const MODE_10K2: u8 = 6;
 pub const MODE_12K2: u8 = 7;
 pub const MODE_SID: u8 = 8;
+pub const MODE_NO_DATA: u8 = 15;
 
 const SAMPLE_BOUND: f32 = 32768.0;
 const SAMPLE_SCALE: f64 = 2.0 / 32768.0;
@@ -119,6 +123,8 @@ pub struct State {
     postfilter_agc: f32,
     high_pass_mem: [f32; 2],
     samples_in: [f32; ORDER + SUBFRAME],
+    /// Energy of the last frame's synthesis before the postfilter, for comfort noise.
+    synth_energy: f64,
 }
 
 impl Default for State {
@@ -156,6 +162,7 @@ impl Default for State {
             postfilter_agc: 0.0,
             high_pass_mem: [0.0; 2],
             samples_in: [0.0; ORDER + SUBFRAME],
+            synth_energy: 0.0,
         }
     }
 }
@@ -718,6 +725,7 @@ impl State {
             celp::lsp_to_lpc(&self.lsp[i], &mut self.lpc[i], 5);
         }
         let mut fixed = Fixed::default();
+        self.synth_energy = 0.0;
         for sub in 0..4 {
             self.decode_pitch_vector(&params, mode, sub)?;
             decode_fixed_sparse(&mut fixed, params.pulses(sub), mode, sub);
@@ -754,6 +762,10 @@ impl State {
             if self.synthesis(sub, synth_gain, &vector, mode, false) {
                 self.synthesis(sub, synth_gain, &vector, mode, true);
             }
+            self.synth_energy += self.samples_in[ORDER..]
+                .iter()
+                .map(|s| f64::from(*s).powi(2))
+                .sum::<f64>();
             self.postfilter(sub, mode, &mut out[sub * SUBFRAME..(sub + 1) * SUBFRAME]);
             fixed.clear(&mut self.fixed_vector);
             self.update_state();
@@ -783,28 +795,78 @@ impl State {
 #[derive(Default)]
 pub struct Channel {
     speech: State,
+    dtx: dtx::Dtx,
+    /// Whether a SID frame was seen: until then `NO_DATA` is an error, as in FFmpeg.
+    discontinuous: bool,
+    prev_mode: u8,
+}
+
+fn invalid(message: &str) -> rpv_core::Error {
+    rpv_core::Error::Invalid(format!("AMR-NB: {message}"))
 }
 
 impl Channel {
     /// Decodes the frame at the start of `data` into `out`; returns the bytes it used.
     pub fn decode_frame(&mut self, data: &[u8], out: &mut Vec<f32>) -> rpv_core::Result<usize> {
         let mode = (data[0] >> 3) & 15;
-        if mode > MODE_SID {
-            return Err(rpv_core::Error::Invalid(format!(
-                "AMR-NB frame type {mode} without speech"
-            )));
+        let good = data[0] & 4 != 0;
+        if mode > MODE_SID && mode != MODE_NO_DATA {
+            return Err(invalid(&format!("reserved frame type {mode}")));
         }
-        let size = FRAME_BYTES[usize::from(mode)] + 1;
+        let size = if mode == MODE_NO_DATA {
+            1
+        } else {
+            FRAME_BYTES[usize::from(mode)] + 1
+        };
         if data.len() < size {
-            return Err(rpv_core::Error::Invalid("truncated AMR-NB frame".into()));
-        }
-        if mode == MODE_SID {
-            return Err(rpv_core::Error::Invalid("AMR-NB SID frame".into()));
+            return Err(invalid("truncated frame"));
         }
         let mut frame = [0.0f32; FRAME];
-        self.speech
-            .decode(mode, &data[1..size], &mut frame)
-            .map_err(|Corrupt| rpv_core::Error::Invalid("corrupt AMR-NB frame".into()))?;
+        if mode < MODE_SID {
+            // The quality bit is ignored for speech, as in FFmpeg.
+            self.speech
+                .decode(mode, &data[1..size], &mut frame)
+                .map_err(|Corrupt| invalid("corrupt frame"))?;
+            self.dtx.handle(dtx::Rx::Speech);
+            self.dtx.activity_update(&self.speech);
+            self.dtx.phase = dtx::Phase::Speech;
+            self.prev_mode = mode;
+        } else if mode == MODE_SID {
+            let mut bits = [0u16; 39];
+            for (k, bit) in bits.iter_mut().enumerate() {
+                *bit = u16::from(data[1 + k / 8] >> (7 - k % 8) & 1);
+            }
+            let field = |from: usize, len: usize| {
+                bits[from..from + len]
+                    .iter()
+                    .fold(0u16, |acc, bit| (acc << 1) | bit)
+            };
+            let params = [
+                field(0, 3),
+                field(3, 8),
+                field(11, 9),
+                field(20, 9),
+                field(29, 6),
+            ];
+            let rx = match (good, bits[35]) {
+                (false, _) => dtx::Rx::SidBad,
+                (true, 0) => dtx::Rx::SidFirst,
+                _ => dtx::Rx::SidUpdate,
+            };
+            self.prev_mode = (bits[36] | bits[37] << 1 | bits[38] << 2) as u8;
+            self.discontinuous = true;
+            let next = self.dtx.handle(rx);
+            let sid = (rx == dtx::Rx::SidUpdate).then_some(&params);
+            self.dtx
+                .decode(&mut self.speech, next, self.prev_mode, sid, &mut frame);
+        } else {
+            if !self.discontinuous || self.dtx.phase == dtx::Phase::Speech {
+                return Err(invalid("NO_DATA frame outside a silence period"));
+            }
+            let next = self.dtx.handle(dtx::Rx::NoData);
+            self.dtx
+                .decode(&mut self.speech, next, self.prev_mode, None, &mut frame);
+        }
         out.extend_from_slice(&frame);
         Ok(size)
     }

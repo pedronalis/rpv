@@ -16,7 +16,11 @@ Outputs, all in the RFC 4867 storage format unless stated:
                                  stream carries SID_FIRST, SID_UPDATE and NO_DATA frames
   nb-dtx.ref / wb-dtx.ref        per-frame RMS (dB re full scale) of the DTX streams as
                                  decoded by the fixed-point reference decoders
-                                 (libopencore-amrnb, libopencore-amrwb)
+                                 (libopencore-amrnb, libopencore-amrwb). The NB levels
+                                 come from opencore-amr 0.1.6 built from source
+                                 (`AMRNB_DECODER`, see generate.sh): Fedora's packaged
+                                 0.1.6 binary plays some comfort noise frames up to 6 dB
+                                 louder than the same source built here at -O0 or -O2.
   nb-multi.3gp / wb-multi.3gp    the switch stream in a 3GP file with five frames per sample
   nb-single.3gp / wb-single.3gp  the same with one frame per sample
   nb-lossy-multi.3gp / wb-lossy-multi.3gp  the lossy stream with five frames per sample, so
@@ -27,6 +31,7 @@ Run `sh generate.sh`; `sha256sum --check SHA256SUMS` pins the committed bytes.
 
 import ctypes
 import math
+import os
 import struct
 import sys
 
@@ -208,7 +213,7 @@ def reference_rms(wide, frames):
         state = lib.D_IF_init()
         decode, count = lib.D_IF_decode, 320
     else:
-        lib = ctypes.CDLL('libopencore-amrnb.so.0')
+        lib = ctypes.CDLL(os.environ.get('AMRNB_DECODER', 'libopencore-amrnb.so.0'))
         lib.Decoder_Interface_init.restype = ctypes.c_void_p
         lib.Decoder_Interface_Decode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_short),
                                                  ctypes.c_int]

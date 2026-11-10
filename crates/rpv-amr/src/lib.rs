@@ -14,8 +14,15 @@
 //! 20 ms of silence. An error inside a packet drops the rest of that packet, again like
 //! FFmpeg; the decoder state is kept.
 //!
-//! SID frames (comfort noise parameters of discontinuous transmission) are an error, as in
-//! FFmpeg, which does not implement them.
+//! FFmpeg does not decode SID frames. Here they generate comfort noise as specified by
+//! 3GPP TS 26.092 (NB) and TS 26.193 (WB): the noise spectrum and level come from the SID
+//! parameters (or, for a first SID, from the last eight speech frames), are interpolated
+//! between updates, and `NO_DATA` (and, for WB, lost or bad) frames inside a silence period
+//! continue the noise. The speech decoder then resumes from the state the reference resets
+//! it to. The noise uses the reference's pseudo-random generators but is evaluated in
+//! floating point: its level stays within 0.5 dB of the fixed-point reference on every
+//! frame (see `tests/dtx.rs`), the waveform is not bit exact. Outside a silence period,
+//! `NO_DATA` keeps FFmpeg's behaviour above.
 
 #![forbid(unsafe_code)]
 // Index loops mirror the reference decoder's order of evaluation.

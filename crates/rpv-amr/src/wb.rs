@@ -4,6 +4,9 @@ use crate::celp::{self};
 use crate::nb::unpack;
 use crate::wb_tables::*;
 
+#[path = "wb_dtx.rs"]
+mod dtx;
+
 pub const SUBFRAME: usize = 64;
 pub const SUBFRAME_16K: usize = 80;
 pub const FRAME: usize = 4 * SUBFRAME_16K;
@@ -118,6 +121,17 @@ impl Params {
     }
 }
 
+/// How a subframe's high band is generated.
+struct Hb {
+    /// The mode deciding the gain: `MODE_23K85` reads `index`, others follow the tilt.
+    gain_mode: u8,
+    index: usize,
+    vad: u16,
+    /// `MODE_6K60` extrapolates the ISFs to 16 kHz; others weight the core LPC.
+    filter_mode: u8,
+    lowpass: bool,
+}
+
 /// Decoder state of one channel.
 #[derive(Clone)]
 pub struct State {
@@ -149,6 +163,9 @@ pub struct State {
     lpf_7_mem: [f32; HB_FIR_SIZE],
     prng: Lfg,
     first_frame: bool,
+    /// Energy of the last frame's excitation and its VAD flag, for comfort noise.
+    exc_energy: f64,
+    vad: u16,
 }
 
 impl Default for State {
@@ -188,6 +205,8 @@ impl Default for State {
                 index: 0,
             },
             first_frame: true,
+            exc_energy: 0.0,
+            vad: 1,
         }
     }
 }
@@ -840,6 +859,63 @@ impl State {
         self.samples_hb.copy_within(SUBFRAME_16K.., 0);
     }
 
+    /// Everything after the LP synthesis of one subframe: de-emphasis, high-pass filter and
+    /// upsampling of the core band, then the 6.4 to 7 kHz band; adds 80 samples to `sub_out`.
+    fn render_subframe(
+        &mut self,
+        sub: usize,
+        sub_out: &mut [f32],
+        synth_exc: &[f32; SUBFRAME],
+        hb: &Hb,
+    ) {
+        // De-emphasis into the upsampling buffer.
+        let up = &mut self.samples_up;
+        let az = &self.samples_az[ORDER..];
+        up[UPS_MEM_SIZE] = az[0] + PREEMPH_FAC * self.demph_mem;
+        for i in 1..SUBFRAME {
+            up[UPS_MEM_SIZE + i] = az[i] + up[UPS_MEM_SIZE + i - 1] * PREEMPH_FAC;
+        }
+        self.demph_mem = up[UPS_MEM_SIZE + SUBFRAME - 1];
+        celp::order_2_transfer(
+            &mut up[UPS_MEM_SIZE..],
+            &HPF_ZEROS,
+            &HPF_31_POLES,
+            HPF_31_GAIN,
+            &mut self.hpf_31_mem,
+        );
+        upsample_5_4(sub_out, &self.samples_up);
+
+        // High band (6.4 to 7 kHz).
+        let mut hb_samples = [0.0f32; SUBFRAME_16K];
+        hb_samples[..SUBFRAME].copy_from_slice(&self.samples_up[UPS_MEM_SIZE..]);
+        celp::order_2_transfer(
+            &mut hb_samples[..SUBFRAME],
+            &HPF_ZEROS,
+            &HPF_400_POLES,
+            HPF_400_GAIN,
+            &mut self.hpf_400_mem,
+        );
+        let hb_gain = self.find_hb_gain(&hb_samples, hb.index, hb.vad, hb.gain_mode);
+        let mut hb_exc = [0.0f32; SUBFRAME_16K];
+        self.scaled_hb_excitation(&mut hb_exc, synth_exc, hb_gain);
+        self.hb_synthesis(sub, &hb_exc, hb.filter_mode);
+        let hb_in = self.samples_hb;
+        hb_fir_filter(
+            &mut hb_samples,
+            &BPF_6_7_COEF,
+            &mut self.bpf_6_7_mem,
+            &hb_in[ORDER_16K..],
+        );
+        if hb.lowpass {
+            let copy = hb_samples;
+            hb_fir_filter(&mut hb_samples, &LPF_7_COEF, &mut self.lpf_7_mem, &copy);
+        }
+        for i in 0..SUBFRAME_16K {
+            sub_out[i] = (sub_out[i] + hb_samples[i]) * Q15;
+        }
+        self.update_sub_state();
+    }
+
     /// Decodes the payload of a speech frame (modes 0 to 8) into 320 samples in [-1, 1].
     pub fn decode(
         &mut self,
@@ -849,6 +925,8 @@ impl State {
     ) -> Result<(), Corrupt> {
         let mut params = Params([0; 56]);
         unpack(&mut params.0, payload, order(mode));
+        self.exc_energy = 0.0;
+        self.vad = params.vad();
         if mode == MODE_6K60 {
             decode_isf_indices_36b(&params, &mut self.isf_cur);
         } else {
@@ -906,6 +984,10 @@ impl State {
                 *e += self.fixed_gain[0] * self.fixed_vector[i];
                 *e = e.trunc();
             }
+            self.exc_energy += self.excitation[HISTORY..HISTORY + SUBFRAME]
+                .iter()
+                .map(|e| f64::from(*e).powi(2))
+                .sum::<f64>();
             let synth_gain = noise_enhancer(
                 self.fixed_gain[0],
                 &mut self.prev_tr_gain,
@@ -922,52 +1004,14 @@ impl State {
             let mut synth_exc = [0.0f32; SUBFRAME];
             self.synthesis(sub, &mut synth_exc, synth_gain, &vector, mode);
 
-            // De-emphasis into the upsampling buffer.
-            let up = &mut self.samples_up;
-            let az = &self.samples_az[ORDER..];
-            up[UPS_MEM_SIZE] = az[0] + PREEMPH_FAC * self.demph_mem;
-            for i in 1..SUBFRAME {
-                up[UPS_MEM_SIZE + i] = az[i] + up[UPS_MEM_SIZE + i - 1] * PREEMPH_FAC;
-            }
-            self.demph_mem = up[UPS_MEM_SIZE + SUBFRAME - 1];
-            celp::order_2_transfer(
-                &mut up[UPS_MEM_SIZE..],
-                &HPF_ZEROS,
-                &HPF_31_POLES,
-                HPF_31_GAIN,
-                &mut self.hpf_31_mem,
-            );
-            upsample_5_4(sub_out, &self.samples_up);
-
-            // High band (6.4 to 7 kHz).
-            let mut hb_samples = [0.0f32; SUBFRAME_16K];
-            hb_samples[..SUBFRAME].copy_from_slice(&self.samples_up[UPS_MEM_SIZE..]);
-            celp::order_2_transfer(
-                &mut hb_samples[..SUBFRAME],
-                &HPF_ZEROS,
-                &HPF_400_POLES,
-                HPF_400_GAIN,
-                &mut self.hpf_400_mem,
-            );
-            let hb_gain = self.find_hb_gain(&hb_samples, params.hb_gain(sub), params.vad(), mode);
-            let mut hb_exc = [0.0f32; SUBFRAME_16K];
-            self.scaled_hb_excitation(&mut hb_exc, &synth_exc, hb_gain);
-            self.hb_synthesis(sub, &hb_exc, mode);
-            let hb_in = self.samples_hb;
-            hb_fir_filter(
-                &mut hb_samples,
-                &BPF_6_7_COEF,
-                &mut self.bpf_6_7_mem,
-                &hb_in[ORDER_16K..],
-            );
-            if mode == MODE_23K85 {
-                let copy = hb_samples;
-                hb_fir_filter(&mut hb_samples, &LPF_7_COEF, &mut self.lpf_7_mem, &copy);
-            }
-            for i in 0..SUBFRAME_16K {
-                sub_out[i] = (sub_out[i] + hb_samples[i]) * Q15;
-            }
-            self.update_sub_state();
+            let hb = Hb {
+                gain_mode: mode,
+                index: params.hb_gain(sub),
+                vad: params.vad(),
+                filter_mode: mode,
+                lowpass: mode == MODE_23K85,
+            };
+            self.render_subframe(sub, sub_out, &synth_exc, &hb);
         }
         self.isp_sub4_past = self.isp[3];
         self.isf_past_final = self.isf_cur;
@@ -979,6 +1023,14 @@ impl State {
 #[derive(Default)]
 pub struct Channel {
     speech: State,
+    dtx: dtx::Dtx,
+    prev_mode: u8,
+    /// Consecutive good speech frames flagged inactive.
+    vad_hist: u32,
+}
+
+fn invalid(message: &str) -> rpv_core::Error {
+    rpv_core::Error::Invalid(format!("AMR-WB: {message}"))
 }
 
 impl Channel {
@@ -988,26 +1040,67 @@ impl Channel {
         let mode = (data[0] >> 3) & 15;
         let good = data[0] & 4 != 0;
         let size = payload_bits(mode).div_ceil(8) + 1;
-        if mode == 15 || !good {
-            // FFmpeg: silence, and the state stays as it was.
-            out.extend_from_slice(&[0.0; FRAME]);
-            return Ok(size);
-        }
-        if mode > MODE_SID {
-            return Err(rpv_core::Error::Invalid(format!(
-                "AMR-WB frame type {mode}"
-            )));
-        }
-        if data.len() < size {
-            return Err(rpv_core::Error::Invalid("truncated AMR-WB frame".into()));
-        }
-        if mode == MODE_SID {
-            return Err(rpv_core::Error::Invalid("AMR-WB SID frame".into()));
+        let rx = match (mode, good) {
+            (0..=8, true) => dtx::Rx::Speech,
+            (0..=8, false) => dtx::Rx::SpeechBad,
+            (MODE_SID, true) if data.len() >= size && data[1 + 35 / 8] >> (7 - 35 % 8) & 1 != 0 => {
+                dtx::Rx::SidUpdate
+            }
+            (MODE_SID, true) => dtx::Rx::SidFirst,
+            (MODE_SID, false) => dtx::Rx::SidBad,
+            (14, _) => dtx::Rx::SpeechLost,
+            (15, _) => dtx::Rx::NoData,
+            (_, true) => return Err(invalid(&format!("reserved frame type {mode}"))),
+            // FFmpeg: a bad frame of any type is silence.
+            (_, false) => dtx::Rx::NoData,
+        };
+        if matches!(rx, dtx::Rx::Speech | dtx::Rx::SidUpdate | dtx::Rx::SidFirst)
+            && data.len() < size
+        {
+            return Err(invalid("truncated frame"));
         }
         let mut frame = [0.0f32; FRAME];
-        self.speech
-            .decode(mode, &data[1..size], &mut frame)
-            .map_err(|Corrupt| rpv_core::Error::Invalid("corrupt AMR-WB frame".into()))?;
+        let next = self.dtx.handle(rx);
+        if next == dtx::Phase::Speech {
+            match rx {
+                dtx::Rx::Speech => {
+                    self.speech
+                        .decode(mode, &data[1..size], &mut frame)
+                        .map_err(|Corrupt| invalid("corrupt frame"))?;
+                    self.dtx.activity_update(&self.speech);
+                    self.prev_mode = mode;
+                    if self.speech.vad == 0 {
+                        self.vad_hist += 1;
+                    } else {
+                        self.vad_hist = 0;
+                    }
+                }
+                // Lost outside a pause: FFmpeg's silence, the state untouched.
+                dtx::Rx::SpeechLost if good => {
+                    return Err(invalid("frame type 14"));
+                }
+                _ => {}
+            }
+            self.dtx.phase = dtx::Phase::Speech;
+        } else {
+            let mut bits = [0u8; 35];
+            if rx == dtx::Rx::SidUpdate {
+                for (k, bit) in bits.iter_mut().enumerate() {
+                    *bit = data[1 + k / 8] >> (7 - k % 8) & 1;
+                }
+            }
+            let sid = (rx == dtx::Rx::SidUpdate).then_some(&bits);
+            let bad = !matches!(rx, dtx::Rx::SidUpdate | dtx::Rx::SidFirst);
+            self.dtx.decode(
+                &mut self.speech,
+                next,
+                sid,
+                self.prev_mode,
+                self.vad_hist,
+                bad,
+                &mut frame,
+            );
+        }
         out.extend_from_slice(&frame);
         Ok(size)
     }
