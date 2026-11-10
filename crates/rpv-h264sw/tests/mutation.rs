@@ -5,7 +5,8 @@
 //! retained references and output queues have explicit memory/work budgets.
 //!
 //! `RPV_FUZZ_THREADS=N` (2 to 4) decodes every mutation twice, with one and
-//! with N threads, and requires the same frames in the same order. A
+//! with N threads, and requires the same frames in the same order and the
+//! same number of errors (threads report them on later calls). A
 //! watchdog fails the campaign when one mutation does not finish within
 //! `RPV_FUZZ_WATCHDOG_SECS` (default 60 s): a deadlock is a failure.
 
@@ -123,18 +124,21 @@ fn corpus(external: bool) -> Vec<(rpv_core::StreamInfo, Vec<rpv_core::Packet>)> 
 /// Drives one mutated packet through a fresh decoder: valid prime packets
 /// first (so parameter sets are known), then the mutation, then drain,
 /// finish and flush.
-/// Returns the hash of every frame received, in order.
+/// Returns the hash of every frame received, in order, and the number of
+/// failed `send`/`finish` calls, with further `finish` calls at the end
+/// until one succeeds (threads report worker errors on later calls).
 fn decode(
     info: &rpv_core::StreamInfo,
     packets: &[rpv_core::Packet],
     mutation: &rpv_core::Packet,
     threads: usize,
-) -> Vec<u64> {
+) -> (Vec<u64>, usize) {
     let Ok(mut dec) = Decoder::new(info) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     dec.set_threads(threads).unwrap();
     let mut frames = Vec::new();
+    let mut errors = 0;
     let mut drain = |dec: &mut Decoder| {
         while let Some(frame) = dec.receive().unwrap_or(None) {
             let mut hasher = DefaultHasher::new();
@@ -146,26 +150,31 @@ fn decode(
         }
     };
     for pkt in packets.iter().take(3) {
-        let _ = dec.send(pkt);
+        errors += usize::from(dec.send(pkt).is_err());
         drain(&mut dec);
     }
-    let _ = dec.send(mutation);
+    errors += usize::from(dec.send(mutation).is_err());
     drain(&mut dec);
     // Exercise resynchronization after a corrupt packet, then seek/flush.
     for packet in packets.iter().take(3) {
-        let _ = dec.send(packet);
+        errors += usize::from(dec.send(packet).is_err());
         drain(&mut dec);
     }
-    let _ = dec.finish();
+    errors += usize::from(dec.finish().is_err());
     drain(&mut dec);
     dec.flush();
     for packet in packets.iter().take(3) {
-        let _ = dec.send(packet);
+        errors += usize::from(dec.send(packet).is_err());
         drain(&mut dec);
     }
-    let _ = dec.finish();
+    for _ in 0..64 {
+        if dec.finish().is_ok() {
+            break;
+        }
+        errors += 1;
+    }
     drain(&mut dec);
-    frames
+    (frames, errors)
 }
 
 /// Decodes one mutation on a watched thread: with one thread, and with
@@ -186,9 +195,12 @@ fn check(
                 let parallel = decode(&info, &packets, &mutation, threads);
                 assert!(
                     single == parallel,
-                    "{threads} threads produced {} frames, one thread {}, or different content",
-                    parallel.len(),
-                    single.len()
+                    "{threads} threads produced {} frames and {} errors, one thread {} and {}, \
+                     or different content",
+                    parallel.0.len(),
+                    parallel.1,
+                    single.0.len(),
+                    single.1
                 );
             }
         });

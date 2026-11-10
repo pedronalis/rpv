@@ -908,6 +908,9 @@ pub struct Decoder {
     replaying: bool,
     /// A worker failure was found where an error is being handled.
     rollback: bool,
+    /// Errors found by a replay, reported one per `send`/`finish` call in
+    /// the order one thread reported them.
+    pending_errors: VecDeque<Error>,
     cancel: Arc<AtomicBool>,
     #[cfg(test)]
     decoded_attempts: usize,
@@ -936,6 +939,7 @@ impl Decoder {
             running: VecDeque::new(),
             replaying: false,
             rollback: false,
+            pending_errors: VecDeque::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             decoded_attempts: 0,
@@ -946,7 +950,8 @@ impl Decoder {
 
     /// Sets the number of pictures decoded concurrently: 1 to 4, or 0 for
     /// automatic (the available parallelism, at most 4). The output is
-    /// identical for every count. Takes effect for the following calls.
+    /// identical for every count. Takes effect for the following calls;
+    /// only an invalid count fails, and then nothing changes.
     pub fn set_threads(&mut self, threads: usize) -> Result<()> {
         let threads = match threads {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
@@ -955,11 +960,21 @@ impl Decoder {
         };
         if threads == 1 {
             // Pending pictures must not wait for a replay that the
-            // single-threaded path never performs.
-            self.settle()?;
+            // single-threaded path never performs; a failure among them
+            // is reported by the next call.
+            self.settle();
         }
         self.threads = threads;
         Ok(())
+    }
+
+    /// Reports `result` after the errors a replay found earlier, keeping
+    /// one error per call in the order of one thread.
+    fn surface(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            self.pending_errors.push_back(error);
+        }
+        self.pending_errors.pop_front().map_or(Ok(()), Err)
     }
 
     fn parallel(&self) -> bool {
@@ -968,23 +983,37 @@ impl Decoder {
 
     /// Signals the end of the stream; pending pictures are decoded and
     /// queued, mirroring `BridgeVideoDecoder::finish`.
+    ///
+    /// With threads, an error of a picture decoded on a worker is reported
+    /// by a later `send` or `finish` call: every error one thread reports
+    /// is reported, one per call and in the same order. When several are
+    /// left at the end of the stream, each further `finish` call reports
+    /// the next one and succeeds once none is left.
     pub fn finish(&mut self) -> Result<()> {
+        let result = self.finish_step();
+        self.surface(result)
+    }
+
+    fn finish_step(&mut self) -> Result<()> {
         if !self.parallel() {
             return self.finish_inner();
         }
         self.reap();
         if self.any_failed() {
-            return self.replay(Some(Input::Finish));
+            self.replay(Some(Input::Finish));
+            return Ok(());
         }
         self.begin_batch(Input::Finish);
         let result = self.finish_inner();
         if self.rollback {
-            return self.replay(None);
+            self.replay(None);
+            return Ok(());
         }
         // Every picture completes at the end of the stream.
         self.drain();
         if self.any_failed() {
-            return self.replay(None);
+            self.replay(None);
+            return Ok(());
         }
         result
     }
@@ -1387,9 +1416,9 @@ impl Decoder {
     }
 
     /// Restores the state before the first batch with a failed picture and
-    /// replays that batch, the later ones and `extra` on this thread.
-    /// Returns the first error of the replay.
-    fn replay(&mut self, extra: Option<Input>) -> Result<()> {
+    /// replays that batch, the later ones and `extra` on this thread. Every
+    /// error of the replay is queued for the caller, in order.
+    fn replay(&mut self, extra: Option<Input>) {
         self.rollback = false;
         self.drain();
         let mut inputs = Vec::with_capacity(self.batches.len() + 1);
@@ -1428,14 +1457,13 @@ impl Decoder {
         }
         inputs.extend(extra.map(|input| (input, false)));
         self.replaying = true;
-        let mut result = Ok(());
         for (input, drained) in inputs {
             let step = match input {
-                Input::Packet(pkt) => self.send(&pkt),
-                Input::Finish => self.finish(),
+                Input::Packet(pkt) => self.send_step(&pkt),
+                Input::Finish => self.finish_step(),
             };
-            if result.is_ok() {
-                result = step;
+            if let Err(error) = step {
+                self.pending_errors.push_back(error);
             }
             // The caller drained the queue after this call.
             if drained {
@@ -1443,16 +1471,32 @@ impl Decoder {
             }
         }
         self.replaying = false;
-        result
     }
 
     /// Waits for every picture, replaying a failed batch on this thread.
-    fn settle(&mut self) -> Result<()> {
+    fn settle(&mut self) {
         self.drain();
         if self.any_failed() {
-            return self.replay(None);
+            self.replay(None);
         }
-        Ok(())
+    }
+
+    fn send_step(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
+        if !self.parallel() {
+            return self.send_inner(pkt);
+        }
+        self.reap();
+        if self.any_failed() {
+            self.replay(Some(Input::Packet(pkt.clone())));
+            return Ok(());
+        }
+        self.begin_batch(Input::Packet(pkt.clone()));
+        let result = self.send_inner(pkt);
+        if self.rollback {
+            self.replay(None);
+            return Ok(());
+        }
+        result
     }
 
     fn send_inner(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
@@ -1523,19 +1567,8 @@ impl Drop for Decoder {
 
 impl VideoDecoder for Decoder {
     fn send(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
-        if !self.parallel() {
-            return self.send_inner(pkt);
-        }
-        self.reap();
-        if self.any_failed() {
-            return self.replay(Some(Input::Packet(pkt.clone())));
-        }
-        self.begin_batch(Input::Packet(pkt.clone()));
-        let result = self.send_inner(pkt);
-        if self.rollback {
-            return self.replay(None);
-        }
-        result
+        let result = self.send_step(pkt);
+        self.surface(result)
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
@@ -1548,6 +1581,12 @@ impl VideoDecoder for Decoder {
                 && (self.frames.len() > MAX_OUTPUT_FRAMES || self.queued_bytes > MAX_OUTPUT_BYTES)
             {
                 self.drain();
+            }
+            // A failed picture would hold its frames back for good when
+            // no further call comes: replay now, the error is reported by
+            // the next `send`/`finish`.
+            if self.any_failed() {
+                self.replay(None);
             }
         }
         // Frames of unconfirmed batches wait: a failure there replays them.
@@ -1569,6 +1608,11 @@ impl VideoDecoder for Decoder {
         }))
     }
 
+    /// Discards everything before the flush: queued frames, frames held
+    /// for pictures still decoding on workers (one thread would have
+    /// handed those out already; call `finish` and drain first to keep
+    /// them) and the failures of those pictures. Errors already found are
+    /// still reported by the next `send`/`finish`.
     fn flush(&mut self) {
         self.stop_workers();
         self.parser.reset();
@@ -1774,6 +1818,182 @@ mod tests {
         many.extend(drain_pts(&mut threaded));
         assert_eq!(many, one);
         assert!(one.len() == packets.len());
+    }
+
+    /// `packet` cut right after its first slice header: the picture fails
+    /// during reconstruction, on a worker thread when threaded.
+    fn truncated(packets: &[rpv_core::Packet], packet: &rpv_core::Packet) -> rpv_core::Packet {
+        let nals = rpv_h264::nal_units(&packets[0].data, 0).unwrap();
+        let sps =
+            rpv_h264::syntax::parse_sps(nals.iter().find(|n| n[0] & 31 == 7).unwrap()).unwrap();
+        let pps = rpv_h264::syntax::parse_pps(nals.iter().find(|n| n[0] & 31 == 8).unwrap(), &sps)
+            .unwrap();
+        let mut bad = packet.clone();
+        let nals = rpv_h264::nal_units(&bad.data, 0).unwrap();
+        let nal = nals.iter().find(|n| matches!(n[0] & 31, 1 | 5)).unwrap();
+        let header = rpv_h264::syntax::parse_slice(nal, &sps, &pps).unwrap();
+        let end =
+            nal.as_ptr() as usize - bad.data.as_ptr() as usize + 1 + header.header_bits.div_ceil(8);
+        bad.data.truncate(end);
+        bad
+    }
+
+    fn with_pts(packet: &rpv_core::Packet, pts: i64) -> rpv_core::Packet {
+        let mut packet = packet.clone();
+        packet.pts = Some(pts);
+        packet
+    }
+
+    /// Errors of the calling sequence: one entry per failing call, then
+    /// further `finish` calls until one succeeds.
+    fn errors_after(dec: &mut Decoder, mut errors: Vec<String>) -> Vec<String> {
+        for _ in 0..8 {
+            match dec.finish() {
+                Ok(()) => return errors,
+                Err(e) => errors.push(format!("{e:?}")),
+            }
+        }
+        panic!("finish keeps failing: {errors:?}");
+    }
+
+    /// Two pictures that fail on workers before either failure is seen:
+    /// one thread reports one error per failing packet, in order, and so
+    /// must the threaded mode (later, but none merged or lost).
+    #[test]
+    fn threaded_errors_match_one_thread_in_count_and_order() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let inputs = [
+            packets[0].clone(),
+            with_pts(&truncated(&packets, &packets[2]), 2),
+            with_pts(&packets[0], 1000),
+            with_pts(&truncated(&packets, &packets[2]), 1002),
+        ];
+        let run = |threads: usize| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.gate.set(threads > 1);
+            let (mut frames, mut errors) = (Vec::new(), Vec::new());
+            for packet in &inputs {
+                if let Err(e) = dec.send(packet) {
+                    errors.push(format!("{e:?}"));
+                }
+                frames.extend(drain_pts(&mut dec));
+            }
+            dec.gate.set(false);
+            let errors = errors_after(&mut dec, errors);
+            frames.extend(drain_pts(&mut dec));
+            (frames, errors)
+        };
+        let single = run(1);
+        assert!(single.1.len() >= 2, "{:?}", single.1);
+        assert_eq!(run(4), single);
+    }
+
+    /// Going back to one thread with a failed picture in flight succeeds
+    /// and takes effect; the failure is reported by the next call.
+    #[test]
+    fn switching_to_one_thread_is_atomic_and_keeps_the_error() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let bad = with_pts(&truncated(&packets, &packets[2]), 2);
+        // The parser hands a picture over once the next one starts.
+        let next = with_pts(&packets[0], 1000);
+        let mut single = Decoder::new(&info).unwrap();
+        let mut expected = Vec::new();
+        for packet in [&packets[0], &bad, &next] {
+            if let Err(e) = single.send(packet) {
+                expected.push(format!("{e:?}"));
+            }
+        }
+        let expected = errors_after(&mut single, expected);
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(4).unwrap();
+        dec.gate.set(true);
+        dec.send(&packets[0]).unwrap();
+        dec.send(&bad).unwrap();
+        dec.send(&next).unwrap();
+        assert!(dec.batches.iter().any(|b| !b.pictures.is_empty()));
+        dec.gate.set(false);
+        dec.set_threads(1).unwrap();
+        assert_eq!(dec.threads, 1);
+        assert_eq!(errors_after(&mut dec, Vec::new()), expected);
+    }
+
+    /// A caller that only receives after its last send, without
+    /// `finish`, still gets the frames one thread gives after a picture
+    /// failed on a worker.
+    #[test]
+    fn receive_surfaces_a_failed_batch_without_finish() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let inputs = [
+            packets[0].clone(),
+            packets[1].clone(),
+            with_pts(&truncated(&packets, &packets[2]), 2),
+            with_pts(&packets[0], 1000),
+        ];
+        let run = |threads: usize| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.gate.set(threads > 1);
+            let mut frames = Vec::new();
+            for packet in &inputs {
+                let _ = dec.send(packet);
+                frames.extend(drain_pts(&mut dec));
+            }
+            dec.wait_workers();
+            frames.extend(drain_pts(&mut dec));
+            frames
+        };
+        assert_eq!(run(4), run(1));
+    }
+
+    /// `flush` discards the frames held for pictures still decoding (one
+    /// thread would have handed them out already) and restarts cleanly;
+    /// `finish` and a drain before the flush keep every frame.
+    #[test]
+    fn flush_discards_held_frames_and_finish_first_keeps_them() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let restart: Vec<_> = packets
+            .iter()
+            .map(|p| with_pts(p, 1000 + p.pts.unwrap()))
+            .collect();
+        let decode = |dec: &mut Decoder, packets: &[rpv_core::Packet]| {
+            let mut frames = Vec::new();
+            for packet in packets {
+                dec.send(packet).unwrap();
+                frames.extend(drain_pts(dec));
+            }
+            frames
+        };
+        let decode_all = |dec: &mut Decoder, packets: &[rpv_core::Packet]| {
+            let mut frames = decode(dec, packets);
+            dec.finish().unwrap();
+            frames.extend(drain_pts(dec));
+            frames
+        };
+        let mut single = Decoder::new(&info).unwrap();
+        let one = decode_all(&mut single, &packets);
+        single.flush();
+        let one_after = decode_all(&mut single, &restart);
+
+        // Finish and drain first: every frame, then the same restart.
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(4).unwrap();
+        let many = decode_all(&mut dec, &packets);
+        dec.flush();
+        assert_eq!(many, one);
+        assert_eq!(decode_all(&mut dec, &restart), one_after);
+
+        // Flush with pictures in flight: their frames are gone, the
+        // frames handed out before are a prefix of one thread's.
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(4).unwrap();
+        dec.gate.set(true);
+        let before = decode(&mut dec, &packets[..3]);
+        assert!(!dec.frames.is_empty());
+        dec.flush();
+        assert!(dec.frames.is_empty() && dec.batches.is_empty() && dec.running.is_empty());
+        assert_eq!(before, one[..before.len()]);
+        assert_eq!(decode_all(&mut dec, &restart), one_after);
     }
 
     /// What the reconstruction budget compares against in the threaded mode.

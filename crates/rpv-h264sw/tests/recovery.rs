@@ -270,7 +270,7 @@ fn pending_idr_after_discarded_inter_cannot_output_its_unreconstructed_dpb() {
 
 /// A slice whose data ends early fails on a worker thread: the decoder
 /// replays from the state before that packet, so the frames match one
-/// thread exactly and the error still reaches the caller.
+/// thread exactly and every error of one thread reaches the caller.
 #[test]
 fn threaded_reconstruction_error_replays_to_single_thread_output() {
     let (info, packets) = input_file("synth-high10-cabac.h264");
@@ -299,7 +299,11 @@ fn threaded_reconstruction_error_replays_to_single_thread_output() {
             errors += usize::from(dec.send(packet).is_err());
             frames.extend(drain(&mut dec));
         }
-        errors += usize::from(dec.finish().is_err());
+        // Errors left at the end come from further `finish` calls.
+        while dec.finish().is_err() {
+            errors += 1;
+            assert!(errors <= inputs.len(), "finish keeps failing");
+        }
         frames.extend(drain(&mut dec));
         (frames, errors)
     };
@@ -308,7 +312,7 @@ fn threaded_reconstruction_error_replays_to_single_thread_output() {
     for threads in [2, 4] {
         let (frames, errors) = run(threads);
         assert_eq!(frames, single, "{threads} threads");
-        assert!(errors > 0, "{threads} threads hid the error");
+        assert_eq!(errors, single_errors, "{threads} threads");
     }
 }
 
