@@ -12,6 +12,8 @@ struct Entry {
     slot: u8,
     poc: i32,
     pts: i64,
+    /// The access unit carried a pts (else `pts` is its dts or 0).
+    timed: bool,
     reference: bool,
     long: bool,
     output: bool,
@@ -26,6 +28,8 @@ struct Pending {
     offsets: Vec<u32>,
     addresses: Vec<u32>,
     pts: i64,
+    timed: bool,
+    dts: Option<i64>,
 }
 impl Pending {
     fn append(&mut self, nal: &[u8], address: u32) -> Result<()> {
@@ -60,6 +64,8 @@ pub struct Parser {
     generation: u64,
     active: Option<(u64, u8)>,
     pending: Option<Pending>,
+    /// Output timestamps of pictures without pts.
+    best_effort: rpv_core::best_effort::BestEffort,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -82,6 +88,7 @@ impl Parser {
             generation: 0,
             active: None,
             pending: None,
+            best_effort: Default::default(),
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -214,6 +221,8 @@ impl Parser {
                             offsets: Vec::new(),
                             addresses: Vec::new(),
                             pts: pkt.pts.or(pkt.dts).unwrap_or(0),
+                            timed: pkt.pts.is_some(),
+                            dts: pkt.dts,
                         });
                     }
                     let pending = self
@@ -427,10 +436,14 @@ impl Parser {
             missing: false,
             incomplete_refs: incomplete,
         }));
+        if h.output {
+            self.best_effort.decoded(p.dts);
+        }
         self.dpb.push(Entry {
             slot,
             poc,
             pts: p.pts,
+            timed: p.timed,
             reference: is_ref,
             long: false,
             output: h.output,
@@ -442,6 +455,7 @@ impl Parser {
             .ok_or_else(|| invalid("HEVC decode count overflow"))?;
         let layer = s.max_sub_layers as usize;
         let reorder = s.dpb.max_num_reorder_pics[layer] as usize;
+        self.best_effort.depth = reorder;
         let capacity = s.dpb.max_dec_pic_buffering_minus1[layer] as usize + 1;
         let latency = s.dpb.max_latency_increase_plus1[layer];
         while self.dpb.iter().filter(|e| e.output).count() > reorder
@@ -483,8 +497,13 @@ impl Parser {
         let e = &mut self.dpb[i];
         out.push(Event::Output {
             slot: e.slot,
-            pts: e.pts,
+            pts: if e.timed {
+                e.pts
+            } else {
+                self.best_effort.stamp(0)
+            },
         });
+        self.best_effort.output();
         e.output = false;
         true
     }
@@ -499,6 +518,7 @@ impl Parser {
     pub fn flush(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         self.output_all(&mut out);
+        self.best_effort.reset();
         self.clear(&mut out);
         out
     }
@@ -512,6 +532,7 @@ impl Parser {
         self.irap_poc = 0;
         self.active = None;
         self.decode_count = 0;
+        self.best_effort.reset();
     }
 }
 fn same_picture(first: &Slice, next: &Slice) -> bool {
@@ -599,6 +620,8 @@ mod tests {
             offsets: Vec::new(),
             addresses: Vec::new(),
             pts: 0,
+            timed: true,
+            dts: None,
         };
         p.append(&[2, 1, 0x80], 0).unwrap();
         assert!(p.append(&[2, 1, 0x80], 0).is_err());
@@ -618,6 +641,8 @@ mod tests {
             offsets: Vec::new(),
             addresses: Vec::new(),
             pts: 0,
+            timed: true,
+            dts: None,
         };
         p.append(&[2, 1, 0x80], 0).unwrap();
         assert!(p.append(&[2, 1, 0x80], 1).is_err());
@@ -641,6 +666,7 @@ mod tests {
                 slot: 0,
                 poc: 0,
                 pts: 0,
+                timed: true,
                 reference: false,
                 long: false,
                 output: true,
@@ -668,6 +694,8 @@ mod tests {
                 offsets: vec![0],
                 addresses: vec![0],
                 pts: 1,
+                timed: true,
+                dts: None,
             });
             let mut events = Vec::new();
             parser.finish_picture(&mut events).unwrap();

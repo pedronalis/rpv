@@ -94,6 +94,35 @@ fn replay_into<'a>(
     })();
     out
 }
+/// Takes the pictures a finished decoder still holds, after `last_pts` and
+/// what `buffered` holds, and before `before` when given.
+fn drain_finished(
+    d: &mut Software,
+    buffered: &mut VecDeque<Frame>,
+    last_pts: Option<i64>,
+    untimed: bool,
+    before: Option<i64>,
+) {
+    let mut bytes: usize = buffered.iter().map(frame_bytes).sum();
+    for _ in 0..=64 {
+        let Ok(Some(frame)) = d.receive() else {
+            break;
+        };
+        let taken = buffered.back().map(Frame::pts).or(last_pts);
+        if !untimed && taken.is_some_and(|last| frame.pts <= last)
+            || before.is_some_and(|key| frame.pts >= key)
+        {
+            continue;
+        }
+        let frame = Frame::Cpu(frame);
+        let size = frame_bytes(&frame);
+        if buffered.len() >= 64 || size > (128usize << 20).saturating_sub(bytes) {
+            break;
+        }
+        bytes += size;
+        buffered.push_back(frame);
+    }
+}
 impl Video {
     pub fn backend(&self) -> &'static str {
         match self.inner {
@@ -218,26 +247,6 @@ impl Video {
         if !d.is_native() {
             return false;
         }
-        // Publish complete pending pictures before discarding damaged references.
-        let _ = d.finish();
-        let mut bytes: usize = self.buffered.iter().map(frame_bytes).sum();
-        for _ in 0..=64 {
-            let Ok(Some(frame)) = d.receive() else {
-                break;
-            };
-            let taken = self.buffered.back().map(Frame::pts).or(self.last_pts);
-            if !self.untimed_seen && taken.is_some_and(|last| frame.pts <= last) {
-                continue;
-            }
-            let frame = Frame::Cpu(frame);
-            let size = frame_bytes(&frame);
-            if self.buffered.len() >= 64 || size > (128usize << 20).saturating_sub(bytes) {
-                break;
-            }
-            bytes += size;
-            self.buffered.push_back(frame);
-        }
-        d.flush();
         // Restart only at a keyframe sent after the damaged packet could have
         // been: within the decoder's error delay (one restart per keyframe;
         // timestamps tell which pictures of the restarted GOP were taken).
@@ -246,6 +255,20 @@ impl Video {
             .then(|| self.replay.iter().rposition(|p| p.keyframe))
             .flatten()
             .filter(|&key| key >= window);
+        // Publish complete pending pictures before discarding damaged
+        // references. Finishing flushes the reorder buffer, so pictures of the
+        // GOP to restart may come out early, ahead of earlier ones: the
+        // restart produces those instead.
+        let _ = d.finish();
+        let restart_pts = key.and_then(|key| self.replay[key].pts);
+        drain_finished(
+            d,
+            &mut self.buffered,
+            self.last_pts,
+            self.untimed_seen,
+            restart_pts,
+        );
+        d.flush();
         if let Some(key) = key {
             #[cfg(test)]
             {
@@ -263,8 +286,8 @@ impl Video {
             let mut replayed = replay_into(d, &self.replay, &self.buffered, None, |f, _| {
                 cutoff.is_none_or(|last| f.pts > last)
             });
+            self.buffered.append(&mut replayed.kept);
             if replayed.result.is_ok() {
-                self.buffered.append(&mut replayed.kept);
                 self.discard_through = self.buffered.back().map(Frame::pts).or(self.last_pts);
                 self.whole = true;
                 self.produced = replayed.produced;
@@ -272,6 +295,15 @@ impl Video {
                 self.waiting_keyframe = false;
                 return true;
             }
+            // The damage was at or after the keyframe: keep what decoded before it.
+            let _ = d.finish();
+            drain_finished(
+                d,
+                &mut self.buffered,
+                self.last_pts,
+                self.untimed_seen,
+                None,
+            );
             d.flush();
         }
         self.waiting_keyframe = true;

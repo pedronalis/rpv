@@ -1351,8 +1351,9 @@ fn h264_corrupt_picture_before_a_keyframe_keeps_the_next_gop() {
                 got.windows(2).all(|w| w[0].0 < w[1].0),
                 "{path}: pictures repeated or out of order"
             );
+            // At most rpv-h264sw's error delay (4 threads + 2) is re-sent.
             assert!(
-                video.restart_packets <= 5,
+                video.restart_packets <= 6,
                 "{path}: {}",
                 video.restart_packets
             );
@@ -1394,17 +1395,41 @@ fn corrupt_packet_mid_gop_is_not_decoded_again() {
 }
 
 /// AVI carries only decode timestamps and transport streams time only the
-/// first access unit of a PES: pictures take the packet's pts, else its
-/// dts, as the bridge's best-effort timestamp does.
+/// first access unit of a PES: a picture without pts takes, like the
+/// bridge's best-effort timestamp, the dts of the access unit decoded when
+/// FFmpeg outputs it, which stays in display order with B-frames too.
 #[test]
-fn h264_pictures_without_pts_take_the_bridges_timestamps() {
-    let avi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/gen-h264-mp3vbr.avi");
-    let (result, backend, got) = media_worker_records(&avi);
-    result.unwrap();
-    assert_eq!(backend, "native");
-    let (info, packets) = inputs_path(&avi);
-    assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
-    assert_eq!(got, bridge_player(&info, &packets), "AVI");
+fn pictures_without_pts_take_the_bridges_timestamps() {
+    for (name, codec) in [
+        ("gen-h264-mp3vbr.avi", "H.264"),
+        ("h5-review/h264-bframes.avi", "H.264 B-frames"),
+        ("h5-review/hevc-g20.avi", "HEVC B-frames"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data")
+            .join(name);
+        let (result, backend, got) = media_worker_records(&path);
+        result.unwrap();
+        assert_eq!(backend, "native", "{codec}");
+        let (info, packets) = inputs_path(&path);
+        assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
+        let want = bridge_player(&info, &packets);
+        assert_eq!(got.len(), want.len(), "{codec}");
+        // The bridge drains its last pictures without a timestamp (0); they
+        // continue the decoded spacing here instead.
+        let tail = want.iter().rev().take_while(|r| r.0 == 0).count();
+        let shown = want.len() - tail;
+        assert!(shown > 1, "{codec}");
+        assert_eq!(got[..shown], want[..shown], "{codec}");
+        for (g, w) in got[shown..].iter().zip(&want[shown..]) {
+            assert_eq!(
+                (g.1, g.2, &g.3, g.4, &g.5),
+                (w.1, w.2, &w.3, w.4, &w.5),
+                "{codec}"
+            );
+        }
+        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{codec}");
+    }
     let (info, mut packets) = inputs("../test-data/ts-h264-aac.ts");
     for p in packets.iter_mut().skip(1).step_by(2) {
         p.pts = None;
@@ -1414,6 +1439,84 @@ fn h264_pictures_without_pts_take_the_bridges_timestamps() {
     let got = tolerant_records(&mut video, &packets);
     assert_eq!(video.backend(), "native");
     assert_eq!(got, bridge_player(&info, &packets), "TS");
+}
+
+/// Frames of one GOP in `records`, by the timestamps of its first packet
+/// and of the next keyframe.
+fn gop_of(packets: &[Packet], key: usize, records: &[Record]) -> Vec<Record> {
+    let start = packets[key].pts.unwrap();
+    let end = packets[key + 1..]
+        .iter()
+        .find(|p| p.keyframe)
+        .map_or(i64::MAX, |p| p.pts.unwrap());
+    records
+        .iter()
+        .filter(|r| r.0 >= start && r.0 < end)
+        .cloned()
+        .collect()
+}
+
+fn scrambled(packets: &[Packet], index: usize) -> Vec<Packet> {
+    let mut bad = packets.to_vec();
+    let data = &mut bad[index].data;
+    let mut x = 0x1234_5678u32;
+    let from = data.len() / 3;
+    for b in &mut data[from..] {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (x >> 24) as u8;
+    }
+    bad
+}
+
+/// rpv-hevcsw batches access units up to a keyframe, so a damaged batch
+/// fails on the keyframe's own send: that keyframe's GOP must still play.
+#[test]
+fn hevc_damaged_batch_reported_on_the_keyframe_keeps_its_gop() {
+    let (info, packets) = inputs("../test-data/h5-review/hevc-g20.mkv");
+    let keys: Vec<usize> = (0..packets.len())
+        .filter(|&i| packets[i].keyframe)
+        .collect();
+    assert_eq!(keys, [0, 17, 37, 57]);
+    let clean = expected(&info, &packets);
+    let want = gop_of(&packets, 37, &clean);
+    assert_eq!(want.len(), 20);
+    for back in [1, 2, 4, 8] {
+        let bad = scrambled(&packets, 37 - back);
+        let mut video = Video::new(&info, None).unwrap();
+        let got = tolerant_records(&mut video, &bad);
+        assert_eq!(video.backend(), "native");
+        assert_eq!(gop_of(&packets, 37, &got), want, "corrupt {}", 37 - back);
+        assert!(
+            got.windows(2).all(|w| w[0].0 < w[1].0),
+            "corrupt {}",
+            37 - back
+        );
+    }
+}
+
+/// Finishing the damaged decoder flushes its reorder buffer: a P picture of
+/// the GOP being restarted comes out before its B pictures and must not
+/// hide them (1080p, so the error arrives late; timing varies, so repeated).
+#[test]
+fn h264_restart_keeps_the_b_pictures_of_the_restarted_gop() {
+    let (info, packets) = inputs("../test-data/h5-review/h264-1080-g12.mkv");
+    let clean = expected(&info, &packets);
+    for key in [12, 24, 36] {
+        let want = gop_of(&packets, key, &clean);
+        for round in 0..3 {
+            for back in [1, 2] {
+                let bad = scrambled(&packets, key - back);
+                let mut video = Video::new(&info, None).unwrap();
+                let got = tolerant_records(&mut video, &bad);
+                assert_eq!(
+                    gop_of(&packets, key, &got),
+                    want,
+                    "keyframe {key}, corrupt {}, round {round}",
+                    key - back
+                );
+            }
+        }
+    }
 }
 
 fn with_pts(packet: &Packet, pts: i64) -> Packet {

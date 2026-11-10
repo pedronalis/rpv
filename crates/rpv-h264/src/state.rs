@@ -25,6 +25,8 @@ struct Entry {
     frame_num: u16,
     poc: [i32; 2],
     pts: i64,
+    /// The access unit carried a pts (else `pts` is its dts or 0).
+    timed: bool,
     reference: bool,
     long: Option<u32>,
     pending: bool,
@@ -43,6 +45,8 @@ struct Pending {
     bytes: Vec<u8>,
     offsets: Vec<u32>,
     pts: i64,
+    timed: bool,
+    dts: Option<i64>,
 }
 /// Largest parameter set NAL kept for re-derivation (a 4096x4096 FMO
 /// slice group map fits); 256 ids of each kind bound the retained bytes.
@@ -67,6 +71,8 @@ pub struct Parser {
     generation: u64,
     pending: Option<Pending>,
     recovery: Option<crate::sei::RecoveryPoint>,
+    /// Output timestamps of pictures without pts.
+    best_effort: rpv_core::best_effort::BestEffort,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -88,6 +94,7 @@ impl Parser {
             generation: 0,
             pending: None,
             recovery: None,
+            best_effort: Default::default(),
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -127,7 +134,18 @@ impl Parser {
             .filter(|e| e.pending && e.fields == [true; 2])
             .collect();
         entries.sort_by_key(|e| e.poc[0].min(e.poc[1]));
-        entries.into_iter().map(|e| (e.slot, e.pts)).collect()
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let pts = if e.timed {
+                    e.pts
+                } else {
+                    self.best_effort.stamp(i)
+                };
+                (e.slot, pts)
+            })
+            .collect()
     }
 
     pub fn pending_random_access(&self) -> bool {
@@ -259,6 +277,8 @@ impl Parser {
                         // Best effort like FFmpeg: AVI and later access
                         // units of a TS PES carry only a decode timestamp.
                         pts: pkt.pts.or(pkt.dts).unwrap_or(0),
+                        timed: pkt.pts.is_some(),
+                        dts: pkt.dts,
                     });
                     p.slices.push(slice);
                     p.all_intra &= intra;
@@ -300,6 +320,8 @@ impl Parser {
             bytes: bitstream,
             offsets,
             pts,
+            timed,
+            dts,
             all_intra,
             recovery,
             hdr,
@@ -315,6 +337,10 @@ impl Parser {
                     && !e.fields[usize::from(s.bottom)]
             })
             .map(|e| e.slot);
+        // A second field completes a frame already counted.
+        if complementary.is_none() {
+            self.best_effort.decoded(dts);
+        }
         if s.idr && complementary.is_none() {
             if !s.no_prior_output {
                 self.output_all(out);
@@ -353,6 +379,7 @@ impl Parser {
                         frame_num: frame as u16,
                         poc,
                         pts: 0,
+                        timed: true,
                         reference: true,
                         long: None,
                         pending: false,
@@ -427,6 +454,7 @@ impl Parser {
                 },
                 poc,
                 pts,
+                timed,
                 reference: s.reference,
                 long,
                 pending: true,
@@ -450,7 +478,7 @@ impl Parser {
                 s.frame_num
             });
         }
-        let reorder = if let Some(v) = &sps.vui {
+        let reorder: usize = if let Some(v) = &sps.vui {
             if v.restriction {
                 v.reorder as usize
             } else {
@@ -462,6 +490,7 @@ impl Parser {
         } else {
             dpb_limit(sps)
         };
+        self.best_effort.depth = reorder;
         while self
             .dpb
             .iter()
@@ -623,8 +652,13 @@ impl Parser {
             e.pending = false;
             out.push(Event::Output {
                 slot: e.slot,
-                pts: e.pts,
+                pts: if e.timed {
+                    e.pts
+                } else {
+                    self.best_effort.stamp(0)
+                },
             });
+            self.best_effort.output();
             true
         } else {
             false
@@ -641,6 +675,7 @@ impl Parser {
             out.extend(final_events);
         }
         self.output_all(&mut out);
+        self.best_effort.reset();
         for e in self.dpb.drain(..) {
             out.push(Event::Free { slot: e.slot });
         }
@@ -674,6 +709,7 @@ impl Parser {
         self.poc = Poc::default();
         self.last_ref = None;
         self.active = None;
+        self.best_effort.reset();
     }
 }
 fn new_picture(a: &Slice, b: &Slice) -> bool {
