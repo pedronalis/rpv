@@ -2008,6 +2008,7 @@ name = "rpv-wavpack"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsd",
 ]
 
 [[package]]

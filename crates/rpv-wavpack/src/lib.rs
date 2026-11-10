@@ -11,16 +11,20 @@
 //! Lossless and hybrid lossy integer audio (8 to 32 bit) and 32 bit float are decoded, mono,
 //! stereo, false stereo and multichannel (several blocks per packet). Output is bit identical
 //! to FFmpeg's `wavpack` decoder: 8 and 16 bit material as `s16`, 24 and 32 bit as `s32`
-//! (left aligned), float as `f32`. DSD streams are [`Error::Unsupported`].
+//! (left aligned), float as `f32`. DSD blocks (all three of FFmpeg's modes) decode to DSD
+//! bytes, which [`Decoder`] converts to float PCM at an eighth of the DSD rate with
+//! `rpv-dsd`'s filter, keeping its history across packets as FFmpeg does.
 
 #![forbid(unsafe_code)]
 
+mod dsd;
 mod tables;
 pub mod wv;
 
 pub use wv::WvDemuxer;
 
 use rpv_core::{AudioDecoder, AudioFrame, Codec, Error, Packet, Rational, Result, StreamInfo};
+use rpv_dsd::{BitOrder, Fir};
 use std::collections::VecDeque;
 use tables::{EXP2, LOG2};
 
@@ -239,6 +243,8 @@ enum Format {
     S16,
     S32,
     F32,
+    /// DSD bytes; FFmpeg decodes them into float planes, hence four bytes per sample.
+    Dsd,
 }
 
 impl Format {
@@ -254,6 +260,7 @@ impl Format {
 enum Plane {
     Int(Vec<i32>),
     Float(Vec<f32>),
+    Dsd(Vec<u8>),
 }
 
 /// Decoded samples of one packet, interleaved in channel (block) order.
@@ -264,6 +271,8 @@ pub enum Samples {
     /// 17 to 32 bit material, left aligned in 32 bits.
     S32(Vec<i32>),
     F32(Vec<f32>),
+    /// DSD bytes, most significant bit first, one per channel per sample.
+    Dsd(Vec<u8>),
 }
 
 impl Samples {
@@ -272,6 +281,7 @@ impl Samples {
             Self::S16(v) => v.len(),
             Self::S32(v) => v.len(),
             Self::F32(v) => v.len(),
+            Self::Dsd(v) => v.len(),
         }
     }
 
@@ -279,13 +289,15 @@ impl Samples {
         self.len() == 0
     }
 
-    /// Scales to `[-1, 1)` exactly as FFmpeg's resampler converts these sample formats.
-    pub fn to_f32(&self) -> Vec<f32> {
-        match self {
+    /// PCM scaled to `[-1, 1)` exactly as FFmpeg's resampler converts these sample formats;
+    /// `None` for DSD, whose conversion needs [`Decoder`]'s filter history.
+    pub fn to_f32(&self) -> Option<Vec<f32>> {
+        Some(match self {
             Self::S16(v) => v.iter().map(|&s| f32::from(s) / 32768.0).collect(),
             Self::S32(v) => v.iter().map(|&s| s as f32 / 2_147_483_648.0).collect(),
             Self::F32(v) => v.clone(),
-        }
+            Self::Dsd(_) => return None,
+        })
     }
 }
 
@@ -296,6 +308,8 @@ pub struct Frame {
     pub sample_rate: u32,
     /// Coded bits per sample (8, 16, 24 or 32).
     pub bits_per_sample: u32,
+    /// Channel mask of a multichannel packet, zero when the default layout applies.
+    pub channel_mask: u32,
     pub samples: Samples,
 }
 
@@ -309,8 +323,11 @@ impl Frame {
 /// Per-packet assembly state: what the first block fixed for the following ones.
 struct Assembly {
     samples: u32,
+    /// Whether the packet's first block header says DSD (FFmpeg's modulation).
+    dsd: bool,
     format: Option<Format>,
     channels: usize,
+    channel_mask: u32,
     sample_rate: u32,
     bits_per_sample: u32,
     planes: Vec<Plane>,
@@ -904,10 +921,9 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         return Err(invalid("blocks of one packet disagree on their length"));
     }
     let flags = le32(body, 4);
-    if flags & DSD_DATA != 0 {
-        return Err(Error::Unsupported("WavPack DSD".into()));
-    }
-    let format = if flags & FLOAT_DATA != 0 {
+    let format = if flags & DSD_DATA != 0 {
+        Format::Dsd
+    } else if flags & FLOAT_DATA != 0 {
         Format::F32
     } else if flags & 3 <= 1 {
         Format::S16
@@ -956,6 +972,8 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         (false, false, false, false);
     let (mut got_hybrid, mut got_float) = (false, false);
     let mut data = None;
+    let mut dsd_data: Option<(u8, &[u8])> = None;
+    let mut rate_x = 1u64;
     let mut chan = 0usize;
     let mut chmask = 0u32;
     let mut sample_rate = 0u32;
@@ -1165,7 +1183,18 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
                     _ => (),
                 }
             }
-            0xe => return Err(Error::Unsupported("WavPack DSD".into())),
+            // FFmpeg skips a DSD block too short for its rate and mode bytes.
+            0xe if size >= 2 => {
+                if payload[0] > 30 {
+                    return Err(invalid("invalid DSD rate multiplier"));
+                }
+                rate_x = 1 << payload[0];
+                let mode = payload[1];
+                if ![0, 1, 3].contains(&mode) {
+                    return Err(invalid("invalid DSD encoding mode"));
+                }
+                dsd_data = Some((mode, &payload[2..]));
+            }
             0x27 => {
                 if size != 3 {
                     return Err(invalid("invalid custom sample rate"));
@@ -1179,26 +1208,31 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         at += padded;
     }
 
-    let Some(bits) = data else {
-        return Err(invalid("packed samples not found"));
-    };
-    if !(got_terms && got_weights && got_samples && got_entropy) {
-        return Err(invalid("decorrelation or entropy information missing"));
-    }
-    if block.hybrid && !got_hybrid {
-        return Err(invalid("hybrid configuration missing"));
-    }
-    if format == Format::F32 && !got_float {
-        return Err(invalid("float information missing"));
-    }
-    if format != Format::F32
-        && let Some((extra, _)) = &block.extra
-    {
-        let wanted =
-            (i64::from(samples) * i64::from(block.extra_bits)) << u32::from(block.stereo_in);
-        if extra.left() < wanted {
-            block.extra = None;
+    if data.is_some() {
+        if !(got_terms && got_weights && got_samples && got_entropy) {
+            return Err(invalid("decorrelation or entropy information missing"));
         }
+        if block.hybrid && !got_hybrid {
+            return Err(invalid("hybrid configuration missing"));
+        }
+        if matches!(format, Format::F32 | Format::Dsd) && !got_float {
+            return Err(invalid("float information missing"));
+        }
+        if !matches!(format, Format::F32 | Format::Dsd)
+            && let Some((extra, _)) = &block.extra
+        {
+            let wanted =
+                (i64::from(samples) * i64::from(block.extra_bits)) << u32::from(block.stereo_in);
+            if extra.left() < wanted {
+                block.extra = None;
+            }
+        }
+    }
+    if data.is_none() && dsd_data.is_none() {
+        return Err(invalid("packed samples not found"));
+    }
+    if (data.is_some() && assembly.dsd) || (dsd_data.is_some() && !assembly.dsd) {
+        return Err(invalid("PCM and DSD blocks mixed in a packet"));
     }
 
     if assembly.format.is_none() {
@@ -1211,9 +1245,10 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         } else {
             RATES[index as usize]
         };
-        if rate > i32::MAX as u32 {
+        if u64::from(rate) * rate_x > i32::MAX as u64 {
             return Err(invalid("sample rate out of range"));
         }
+        let rate = rate * rate_x as u32;
         let channels = if multiblock {
             if chmask != 0 {
                 let count = chmask.count_ones() as usize;
@@ -1232,6 +1267,7 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         }
         assembly.format = Some(format);
         assembly.channels = channels;
+        assembly.channel_mask = if multiblock { chmask } else { 0 };
         assembly.sample_rate = rate;
         assembly.bits_per_sample = orig_bits;
     }
@@ -1244,6 +1280,20 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
         // FFmpeg ignores surplus blocks after the first.
         return Ok(());
     }
+    if let Some((mode, payload)) = dsd_data {
+        let (left, right, checksum) =
+            dsd::unpack(mode, payload, samples as usize, block.stereo_in)?;
+        block.check(checksum, 0)?;
+        let right = right.unwrap_or_else(|| left.clone());
+        assembly.planes.push(Plane::Dsd(left));
+        if stereo {
+            assembly.planes.push(Plane::Dsd(right));
+        }
+        return Ok(());
+    }
+    let Some(bits) = data else {
+        return Err(invalid("packed samples not found"));
+    };
     if block.stereo_in {
         let (left, right) = block.unpack_stereo(bits, format)?;
         assembly.planes.push(left);
@@ -1254,6 +1304,7 @@ fn decode_block(assembly: &mut Assembly, body: &[u8]) -> Result<()> {
             let copy = match &plane {
                 Plane::Int(v) => Plane::Int(v.clone()),
                 Plane::Float(v) => Plane::Float(v.clone()),
+                Plane::Dsd(v) => Plane::Dsd(v.clone()),
             };
             assembly.planes.push(plane);
             assembly.planes.push(copy);
@@ -1274,13 +1325,12 @@ pub fn decode_packet(data: &[u8]) -> Result<Frame> {
     if samples == 0 || samples > MAX_SAMPLES {
         return Err(invalid("invalid number of samples"));
     }
-    if le32(data, 24) & DSD_DATA != 0 {
-        return Err(Error::Unsupported("WavPack DSD".into()));
-    }
     let mut assembly = Assembly {
         samples,
+        dsd: le32(data, 24) & DSD_DATA != 0,
         format: None,
         channels: 0,
+        channel_mask: 0,
         sample_rate: 0,
         bits_per_sample: 0,
         planes: Vec::new(),
@@ -1316,6 +1366,17 @@ pub fn decode_packet(data: &[u8]) -> Result<Frame> {
             }
             Samples::F32(out)
         }
+        Format::Dsd => {
+            let mut out = vec![0u8; frames * channels];
+            for (c, plane) in assembly.planes.iter().enumerate() {
+                if let Plane::Dsd(v) = plane {
+                    for (i, &s) in v.iter().enumerate() {
+                        out[i * channels + c] = s;
+                    }
+                }
+            }
+            Samples::Dsd(out)
+        }
         Format::S16 | Format::S32 => {
             let mut out = vec![0i32; frames * channels];
             for (c, plane) in assembly.planes.iter().enumerate() {
@@ -1336,8 +1397,17 @@ pub fn decode_packet(data: &[u8]) -> Result<Frame> {
         channels,
         sample_rate: assembly.sample_rate,
         bits_per_sample: assembly.bits_per_sample,
+        channel_mask: assembly.channel_mask,
         samples,
     })
+}
+
+/// DSD conversion state: FFmpeg keeps it while the channel count, layout and rate stay.
+struct DsdState {
+    channels: usize,
+    channel_mask: u32,
+    sample_rate: u32,
+    filters: Vec<Fir>,
 }
 
 /// Streaming WavPack decoder; one [`AudioFrame`] per packet.
@@ -1345,11 +1415,11 @@ pub struct Decoder {
     time_base: Rational,
     next_pts: Option<i64>,
     pending: VecDeque<AudioFrame>,
+    dsd: Option<DsdState>,
 }
 
 impl Decoder {
-    /// Accepts any `wavpack` stream; the coding mode is only known per block, so DSD
-    /// packets report [`Error::Unsupported`] when they arrive.
+    /// Accepts any `wavpack` stream; PCM and DSD are told apart per packet.
     pub fn new(stream: &StreamInfo) -> Result<Self> {
         if stream.codec != Codec::Other("wavpack".into()) {
             return Err(Error::Unsupported(format!(
@@ -1364,11 +1434,49 @@ impl Decoder {
             time_base: stream.time_base,
             next_pts: None,
             pending: VecDeque::new(),
+            dsd: None,
         })
     }
 
+    /// Decodes one packet without touching the DSD filter history (DSD stays as bytes).
     pub fn decode_packet(&self, data: &[u8]) -> Result<Frame> {
         decode_packet(data)
+    }
+
+    /// Decodes one packet to interleaved float samples, converting DSD with the filter
+    /// history of the previous DSD packets.
+    pub fn decode_f32(&mut self, data: &[u8]) -> Result<(Frame, Vec<f32>)> {
+        let frame = decode_packet(data)?;
+        let Samples::Dsd(bytes) = &frame.samples else {
+            self.dsd = None;
+            let samples = frame.samples.to_f32().unwrap_or_default();
+            return Ok((frame, samples));
+        };
+        let channels = frame.channels;
+        if !self.dsd.as_ref().is_some_and(|state| {
+            state.channels == channels
+                && state.channel_mask == frame.channel_mask
+                && state.sample_rate == frame.sample_rate
+        }) {
+            self.dsd = Some(DsdState {
+                channels,
+                channel_mask: frame.channel_mask,
+                sample_rate: frame.sample_rate,
+                filters: vec![Fir::filled(0x69); channels],
+            });
+        }
+        let state = self.dsd.as_mut().unwrap();
+        let mut samples = vec![0f32; bytes.len()];
+        for (c, filter) in state.filters.iter_mut().enumerate() {
+            filter.translate(
+                BitOrder::Msbf,
+                &bytes[c..],
+                channels,
+                &mut samples[c..],
+                channels,
+            );
+        }
+        Ok((frame, samples))
     }
 
     fn duration(&self, frames: usize, rate: u32) -> i64 {
@@ -1380,14 +1488,14 @@ impl Decoder {
 
 impl AudioDecoder for Decoder {
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        let frame = decode_packet(&packet.data)?;
+        let (frame, samples) = self.decode_f32(&packet.data)?;
         let pts = packet.pts.or(self.next_pts).unwrap_or(0);
         self.next_pts = Some(pts.saturating_add(self.duration(frame.frames(), frame.sample_rate)));
         self.pending.push_back(AudioFrame {
             pts,
             sample_rate: frame.sample_rate,
             channels: frame.channels as u16,
-            samples: frame.samples.to_f32(),
+            samples,
         });
         Ok(())
     }
@@ -1396,9 +1504,11 @@ impl AudioDecoder for Decoder {
         Ok(self.pending.pop_front())
     }
 
+    /// Also drops the DSD filter history, as FFmpeg's flush does.
     fn flush(&mut self) {
         self.pending.clear();
         self.next_pts = None;
+        self.dsd = None;
     }
 }
 

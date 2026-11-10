@@ -6,3 +6,4 @@ publish.workspace = true
 
 [dependencies]
 rpv-core = { path = "../rpv-core" }
+rpv-dsd = { path = "../rpv-dsd" }
