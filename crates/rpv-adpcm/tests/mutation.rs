@@ -39,7 +39,7 @@ fn campaign(duration: Duration) {
         let wav = &corpus[next(&mut state) as usize % corpus.len()];
         let align = wav.block_align as usize;
         // Mostly the real block size; sometimes a wrong one, which the container could lie about.
-        let block_align = if next(&mut state) % 8 == 0 {
+        let block_align = if next(&mut state).is_multiple_of(8) {
             (next(&mut state) % 600) as u32
         } else {
             wav.block_align
@@ -64,7 +64,7 @@ fn campaign(duration: Duration) {
             mutations += 1;
         }
         let mut info = stream(wav);
-        if next(&mut state) % 16 == 0 {
+        if next(&mut state).is_multiple_of(16) {
             info.channels = 1 + (next(&mut state) % 3) as u16;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {

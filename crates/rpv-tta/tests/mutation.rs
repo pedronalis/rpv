@@ -59,7 +59,7 @@ fn campaign(duration: Duration) {
         let frame = &tta.frames[next(&mut state) as usize % tta.frames.len()];
         let mut data = frame.clone();
         let mut info = tta.info.clone();
-        if next(&mut state) % 10 == 0 {
+        if next(&mut state).is_multiple_of(10) {
             let at = next(&mut state) as usize % info.extradata.len();
             info.extradata[at] = next(&mut state) as u8;
             bad_headers += 1;
@@ -79,7 +79,7 @@ fn campaign(duration: Duration) {
             }
             mutations += 1;
         }
-        if next(&mut state) % 4 != 0 && data.len() >= 4 {
+        if !next(&mut state).is_multiple_of(4) && data.len() >= 4 {
             data = reseal(data);
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
