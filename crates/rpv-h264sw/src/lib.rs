@@ -343,8 +343,8 @@ fn band_of(pic: &picture::Picture, r: usize) -> Band {
 }
 
 /// Checks that a picture is inside the scope of this decoder: progressive
-/// 4:2:0 pictures of 8 or 10 bit depth, CAVLC or CABAC, 4x4 and 8x8
-/// transforms, no FMO.
+/// 4:2:0, 4:2:2 and 4:4:4 pictures of 8 or 10 bit depth, CAVLC or CABAC,
+/// 4x4 and 8x8 transforms or transform bypass, no FMO.
 fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
     if !matches!(sps.chroma, 1..=3) || sps.separate_plane {
         return Err(unsupported(
@@ -352,8 +352,13 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
         ));
     }
     picture_storage_budget(sps, pic.slices.len())?;
-    if sps.qp_bypass {
-        return Err(unsupported("transform bypass is not implemented"));
+    if sps.qp_bypass && sps.profile != 244 {
+        // FFmpeg applies the lossless intra DPCM (clause 8.5.15) only to
+        // High 4:4:4 Predictive streams; CAVLC 4:4:4 Intra lossless stays
+        // on the bridge so the output matches it.
+        return Err(unsupported(
+            "transform bypass outside High 4:4:4 Predictive",
+        ));
     }
     // The output pixel formats above 10 bit (yuv420p12le and friends)
     // are not wired into the frame contract yet, so depths above 10
@@ -432,6 +437,8 @@ struct Job {
     lists1: Vec<Vec<u32>>,
     colocated: Vec<Option<(usize, bool)>>,
     use_weights: Vec<bool>,
+    /// The x264 build the stream names (`Parser::x264_build`).
+    x264_build: Option<u32>,
     out: Completion,
     cancel: Arc<AtomicBool>,
     #[cfg(test)]
@@ -448,6 +455,7 @@ fn prepare(
     pps: &Arc<Pps>,
     pic: ParserPicture,
     cancel: &Arc<AtomicBool>,
+    x264_build: Option<u32>,
 ) -> Result<(Arc<Decoded>, Option<Job>)> {
     check_scope(sps, pps, &pic)?;
     let retained: usize = slots.values().map(|(_, d)| d.storage_bytes()).sum();
@@ -564,6 +572,7 @@ fn prepare(
         lists1,
         colocated,
         use_weights,
+        x264_build,
         out: Completion(out.clone()),
         cancel: cancel.clone(),
         #[cfg(test)]
@@ -590,6 +599,7 @@ impl Job {
             lists1,
             colocated,
             use_weights,
+            x264_build,
             out,
             cancel,
             ..
@@ -673,6 +683,7 @@ impl Job {
             &pic.offsets,
             &ctx_refs,
             &mut progress,
+            x264_build,
         )?;
         let rows = frame.height_mbs;
         deblock::deblock_row(&mut frame, rows - 1, offsets);
@@ -697,6 +708,7 @@ fn decode_one(
         &Arc::new(pps.clone()),
         pic.clone(),
         &Arc::new(AtomicBool::new(false)),
+        None,
     )?;
     if let Some(job) = job {
         job.run()?;
@@ -1383,7 +1395,14 @@ impl Decoder {
                     }
                     let slot = pic.slot;
                     let missing = pic.missing;
-                    let (decoded, job) = prepare(&self.slots, &sps, &pps, pic, &self.cancel)?;
+                    let (decoded, job) = prepare(
+                        &self.slots,
+                        &sps,
+                        &pps,
+                        pic,
+                        &self.cancel,
+                        self.parser.x264_build(),
+                    )?;
                     if let Some(job) = job {
                         if self.parallel() {
                             self.spawn(job, bytes);
@@ -2482,12 +2501,17 @@ mod tests {
             check_scope(&nine, &pps, &pic),
             Err(Error::Unsupported(_))
         ));
+        // Lossless is decoded for High 4:4:4 Predictive only; FFmpeg skips
+        // the intra DPCM elsewhere, so CAVLC 4:4:4 Intra stays on the bridge.
         let mut bypass = sps;
         bypass.qp_bypass = true;
+        bypass.profile = 44;
         assert!(matches!(
             check_scope(&bypass, &pps, &pic),
             Err(Error::Unsupported(_))
         ));
+        bypass.profile = 244;
+        assert!(check_scope(&bypass, &pps, &pic).is_ok());
     }
 
     #[test]
