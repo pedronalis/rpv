@@ -485,7 +485,21 @@ fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
             .join("..")
             .join(relative);
         let (info, packets) = inputs_path(&path);
-        let want = expected(&info, &packets);
+        // The player counts from the container's start time (1.47 s in FFmpeg's TS).
+        let start = crate::playback_source::open(&path)
+            .unwrap()
+            .demux
+            .start_time()
+            .map_or(0, |start| {
+                crate::playback_source::start_ticks(start, info.time_base)
+            });
+        let want: Vec<_> = expected(&info, &packets)
+            .into_iter()
+            .map(|mut picture| {
+                picture.0 -= start;
+                picture
+            })
+            .collect();
         let mut media = crate::playback::Decoder::open(&path).unwrap();
         assert_eq!(media.video.as_ref().unwrap().backend(), "native");
         let mut got = Vec::new();
