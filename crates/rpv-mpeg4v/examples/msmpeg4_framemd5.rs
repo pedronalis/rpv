@@ -48,6 +48,16 @@ fn main() {
             for plane in &frame.planes {
                 bytes.extend_from_slice(&plane.data);
             }
+            if let Ok(dump) = std::env::var("MSMPEG4_DUMP") {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dump)
+                    .unwrap()
+                    .write_all(&bytes)
+                    .unwrap();
+            }
             ours.push(md5_hex(&bytes));
         }
     }
@@ -59,27 +69,36 @@ fn main() {
         ours.len(),
         ours.len() as f64 / decode_time.max(1e-9)
     );
-    let mut command = Command::new("/usr/bin/ffmpeg");
-    command.args(["-v", "error", "-i"]).arg(path);
-    if limit != usize::MAX {
-        command.args(["-frames:v", &limit.to_string()]);
+    // The CLI default, then the C reference: without +bitexact FFmpeg's x86
+    // no-rounding half-pel kernels average approximately (one LSB off).
+    for bitexact in [false, true] {
+        let mut command = Command::new("/usr/bin/ffmpeg");
+        command.args(["-v", "error"]);
+        if bitexact {
+            command.args(["-flags", "+bitexact"]);
+        }
+        command.arg("-i").arg(path);
+        if limit != usize::MAX {
+            command.args(["-frames:v", &limit.to_string()]);
+        }
+        command.args([
+            "-map", "0:v:0", "-f", "framemd5", "-pix_fmt", "yuv420p", "-",
+        ]);
+        let out = command.output().unwrap();
+        let want: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+            .collect();
+        let equal = ours.iter().zip(&want).filter(|(a, b)| a == b).count();
+        let first_diff = ours.iter().zip(&want).position(|(a, b)| a != b);
+        println!(
+            "{}: ours {} ffmpeg {} equal {} first difference {:?}",
+            if bitexact { "bitexact" } else { "default" },
+            ours.len(),
+            want.len(),
+            equal,
+            first_diff
+        );
     }
-    command.args([
-        "-map", "0:v:0", "-f", "framemd5", "-pix_fmt", "yuv420p", "-",
-    ]);
-    let out = command.output().unwrap();
-    let want: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
-        .collect();
-    let equal = ours.iter().zip(&want).filter(|(a, b)| a == b).count();
-    let first_diff = ours.iter().zip(&want).position(|(a, b)| a != b);
-    println!(
-        "ours {} ffmpeg {} equal {} first difference {:?}",
-        ours.len(),
-        want.len(),
-        equal,
-        first_diff
-    );
 }
