@@ -35,7 +35,9 @@ mod sbr_tables;
 mod tables;
 
 use bits::Bits;
-use decode::{Element, Params, Tables};
+use decode::{
+    AOT_ER_LC, AOT_ER_LD, AOT_LC, AOT_LTP, AOT_MAIN, Element, LtpTools, Params, Tables, is_er,
+};
 use huffman::Huffman;
 use imdct::{Transform, WindowSet};
 use tables::{NUM_SWB_128, NUM_SWB_960, NUM_SWB_1024, SWB_LONG, SWB_LONG960, SWB_SHORT};
@@ -121,6 +123,9 @@ fn default_layout(config: u8) -> Result<LayoutMap> {
 
 /// Parsed AudioSpecificConfig.
 struct AudioConfig {
+    object_type: u8,
+    /// Indexed channel configuration, 0 when a PCE describes the layout.
+    channel_config: u8,
     sampling_index: usize,
     sample_rate: u32,
     frame_length_short: bool,
@@ -130,6 +135,22 @@ struct AudioConfig {
     /// 1 = PS signalled, -1 = possible, 0 = not present.
     ps: i8,
     ext_sample_rate: u32,
+}
+
+/// Object types decoded natively: AAC Main (backward-adaptive prediction),
+/// LC, SSR (decoded as LC without its gain control, as FFmpeg does), LTP,
+/// and the error resilient ER AAC LC and ER AAC LD without resilience tools.
+fn check_object_type(object_type: u8, frame_length_short: bool) -> Result<()> {
+    match object_type {
+        AOT_MAIN | AOT_LC | 3 | AOT_ER_LC => Ok(()),
+        // FFmpeg's LTP transform assumes 1024-sample frames, and its LD
+        // filterbank 512-sample ones (it runs the 512 MDCT on 480 frames).
+        AOT_LTP | AOT_ER_LD if !frame_length_short => Ok(()),
+        _ => Err(Error::Unsupported(format!(
+            "aac: audio object type {object_type}{}",
+            if frame_length_short { " (960)" } else { "" }
+        ))),
+    }
 }
 
 fn read_aot(bits: &mut Bits) -> Result<u8> {
@@ -192,6 +213,33 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     } else {
         default_layout(channel_config)?
     };
+    if is_er(object_type) {
+        // Error resilience tools (VCB11, RVLC, HCR) and the error protection
+        // configuration are not decoded, by FFmpeg either.
+        if extension {
+            let resilience = bits.read(3)?;
+            if resilience != 0 {
+                return Err(Error::Unsupported(format!(
+                    "aac: error resilience flags {resilience:#x}"
+                )));
+            }
+            bits.skip(1)?; // extensionFlag3
+        }
+        let ep_config = bits.read(2)?;
+        if ep_config != 0 {
+            return Err(Error::Unsupported(format!("aac: epConfig {ep_config}")));
+        }
+        if !matches!(channel_config, 1..=7 | 11 | 12) {
+            return Err(Error::Unsupported(format!(
+                "aac: ER channel configuration {channel_config}"
+            )));
+        }
+        if object_type == AOT_ER_LD && !(3..=7).contains(&sampling_index) {
+            return Err(Error::Unsupported(format!(
+                "aac: ER AAC LD at {sample_rate} Hz"
+            )));
+        }
+    }
     let mut sbr = if explicit_sbr { 1i8 } else { -1i8 };
     let mut ps = if explicit_ps { 1i8 } else { -1i8 };
     if !extension {
@@ -219,11 +267,7 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
             bits.skip(1)?;
         }
     }
-    if object_type != 2 {
-        return Err(Error::Unsupported(format!(
-            "aac: audio object type {object_type} (only AAC-LC)"
-        )));
-    }
+    check_object_type(object_type, frame_length_short)?;
     // Parametric Stereo only exists for a one-channel core; a CPE or any
     // multichannel layout carries real stereo and must not be folded into PS.
     let core_channels: usize = layout
@@ -241,6 +285,8 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     }
     let _ = (ext_index, explicit_ps);
     Ok(AudioConfig {
+        object_type,
+        channel_config,
         sampling_index,
         sample_rate,
         frame_length_short,
@@ -806,6 +852,12 @@ fn build_layout(map: &[(u8, u8, u8, u8)]) -> Result<Layout> {
 
 /// Decoder state.
 pub struct Decoder {
+    object_type: u8,
+    ltp: Option<LtpTools>,
+    /// ER AAC LD low-overlap slope (sine, 128 samples).
+    ld_short: Vec<f32>,
+    /// Element order of an error resilient frame (empty otherwise).
+    er_elements: Vec<(u8, u8)>,
     sample_rate: u32,
     core_sample_rate: u32,
     ext_sample_rate: u32,
@@ -885,13 +937,25 @@ impl Decoder {
             )));
         }
         let frame_length_short = config.as_ref().is_some_and(|c| c.frame_length_short);
-        let m = if frame_length_short { 960 } else { 1024 };
+        let m = frame_samples(
+            config.as_ref().map_or(AOT_LC, |c| c.object_type),
+            frame_length_short,
+        );
         let layout = match &config {
             Some(c) => build_layout(&c.layout)?,
             None => build_layout(&[(SCE, 0, FRONT, 0)])?,
         };
         let output_channels = if ps_enabled { 2 } else { layout.channels.len() };
+        let object_type = config.as_ref().map_or(AOT_LC, |c| c.object_type);
+        let er_elements = match &config {
+            Some(c) if is_er(c.object_type) => c.layout.iter().map(|e| (e.0, e.1)).collect(),
+            _ => Vec::new(),
+        };
         let mut decoder = Self {
+            object_type,
+            ltp: None,
+            ld_short: Vec::new(),
+            er_elements,
             sample_rate,
             core_sample_rate,
             ext_sample_rate,
@@ -927,6 +991,7 @@ impl Decoder {
             cbrt: decode::cbrt_table(),
         };
         decoder.reset_elements()?;
+        decoder.set_object_type(object_type)?;
         Ok(decoder)
     }
 
@@ -968,6 +1033,30 @@ impl Decoder {
         Ok(())
     }
 
+    /// Select the object type's tools; LTP keeps a forward MDCT and scratch.
+    fn set_object_type(&mut self, object_type: u8) -> Result<()> {
+        check_object_type(object_type, self.frame_length_short)?;
+        if frame_samples(object_type, self.frame_length_short) != self.m {
+            return Err(Error::Unsupported(format!(
+                "aac: object type {object_type} changes the frame length"
+            )));
+        }
+        self.object_type = object_type;
+        self.ld_short = if object_type == AOT_ER_LD {
+            imdct::HalfWindow::new(128).sine
+        } else {
+            Vec::new()
+        };
+        if object_type == AOT_LTP {
+            if self.ltp.is_none() {
+                self.ltp = Some(LtpTools::new()?);
+            }
+        } else {
+            self.ltp = None;
+        }
+        Ok(())
+    }
+
     fn apply_audio_config(&mut self, config: AudioConfig) -> Result<()> {
         if config.sampling_index >= 13 {
             return Err(Error::Unsupported(format!(
@@ -981,7 +1070,12 @@ impl Decoder {
         }
         self.sampling_index = config.sampling_index;
         self.frame_length_short = config.frame_length_short;
-        self.m = if self.frame_length_short { 960 } else { 1024 };
+        self.m = frame_samples(config.object_type, self.frame_length_short);
+        self.er_elements = if is_er(config.object_type) {
+            config.layout.iter().map(|e| (e.0, e.1)).collect()
+        } else {
+            Vec::new()
+        };
         self.transforms = (Transform::new(self.m)?, Transform::new(self.m / 8)?);
         self.synthesis_buf = vec![0.0; self.m];
         self.synthesis_out = vec![0.0; self.m];
@@ -994,20 +1088,17 @@ impl Decoder {
         };
         self.configured = true;
         self.reset_elements()?;
-        Ok(())
+        self.set_object_type(config.object_type)
     }
 
     fn adts_configure(&mut self, header: &AdtsHeader) -> Result<()> {
-        if header.object_type != 2 {
-            return Err(Error::Unsupported(format!(
-                "aac: ADTS profile {} (only AAC-LC)",
-                header.object_type
-            )));
-        }
+        // Profiles 0-3 are AAC Main, LC, SSR and LTP.
         if header.channel_config == 0 {
-            return Ok(());
+            return self.set_object_type(header.object_type);
         }
         self.apply_audio_config(AudioConfig {
+            object_type: header.object_type,
+            channel_config: header.channel_config,
             sampling_index: header.sampling_index,
             sample_rate: header.sample_rate,
             frame_length_short: false,
@@ -1023,6 +1114,7 @@ impl Decoder {
             m: self.m,
             frame_length_short: self.frame_length_short,
             sampling_index: self.sampling_index,
+            object_type: self.object_type,
         }
     }
 
@@ -1120,6 +1212,12 @@ impl Decoder {
     }
 
     fn decode_raw_block(&mut self, data: &[u8]) -> Result<Vec<f32>> {
+        Ok(self.decode_raw_block_len(data)?.0)
+    }
+
+    /// Decode one raw data block and also return its byte-aligned length,
+    /// for ADTS frames that carry several blocks.
+    fn decode_raw_block_len(&mut self, data: &[u8]) -> Result<(Vec<f32>, usize)> {
         let mut bits = Bits::new(data);
         let mut touched: Vec<(u8, u8)> = Vec::new();
         let mut previous: Option<(u8, u8)> = None;
@@ -1214,6 +1312,8 @@ impl Decoder {
                         self.sample_rate
                     };
                     self.apply_audio_config(AudioConfig {
+                        object_type: self.object_type,
+                        channel_config: 0,
                         sampling_index,
                         sample_rate,
                         frame_length_short: self.frame_length_short,
@@ -1245,6 +1345,52 @@ impl Decoder {
         if !saw_audio {
             return Err(Error::Invalid("aac: raw block without audio".into()));
         }
+        let length = bits.bit_pos().div_ceil(8);
+        Ok((self.render(&touched), length))
+    }
+
+    /// Error resilient frame (ER AAC LC/LD): the elements of the indexed
+    /// channel configuration in order, each after its 4-bit instance tag,
+    /// with no element types and no terminator.
+    fn decode_er_block(&mut self, data: &[u8]) -> Result<Vec<f32>> {
+        let mut bits = Bits::new(data);
+        let params = self.params();
+        let tables = Tables {
+            spectral: &self.huffman,
+            scalefactor: &self.sf_huffman,
+            cbrt: &self.cbrt,
+        };
+        let mut rng = self.random_state;
+        let mut touched = Vec::with_capacity(self.er_elements.len());
+        for &(kind, id) in &self.er_elements {
+            let index = kind as usize * 16 + id as usize;
+            let element = self
+                .elements
+                .get_mut(index)
+                .and_then(|slot| slot.as_mut())
+                .ok_or_else(|| Error::Invalid(format!("aac: unexpected element {kind}.{id}")))?;
+            element.present = true;
+            touched.push((kind, id));
+            bits.skip(4)?;
+            if kind == CPE {
+                decode::decode_cpe(element, &mut bits, params, &tables, &mut rng)?;
+            } else {
+                decode::decode_ics(
+                    element.channel(0),
+                    &mut bits,
+                    false,
+                    params,
+                    &tables,
+                    &mut rng,
+                )?;
+            }
+        }
+        self.random_state = rng;
+        Ok(self.render(&touched))
+    }
+
+    /// Run the filterbank of every present element and interleave the output.
+    fn render(&mut self, touched: &[(u8, u8)]) -> Vec<f32> {
         for kind in [LFE, CCE, CPE, SCE] {
             for id in 0..16u8 {
                 let index = kind as usize * 16 + id as usize;
@@ -1265,8 +1411,26 @@ impl Decoder {
                 let out = &mut self.synthesis_out;
                 if let Some(Some(element)) = elements.get_mut(index) {
                     let do_imdct = kind != CCE || point == 3;
+                    if self.object_type == AOT_ER_LD {
+                        decode::synthesize_ld(
+                            element,
+                            &mut transforms.0,
+                            windows.long.get(false),
+                            &self.ld_short,
+                            buf,
+                            out,
+                        );
+                        continue;
+                    }
                     decode::synthesize_element(
-                        element, transforms, windows, self.m, do_imdct, buf, out,
+                        element,
+                        transforms,
+                        windows,
+                        self.m,
+                        do_imdct,
+                        buf,
+                        out,
+                        self.ltp.as_mut(),
                     );
                 }
                 if kind <= CCE {
@@ -1358,13 +1522,13 @@ impl Decoder {
                 }
             }
         }
-        for &(kind, id) in &touched {
+        for &(kind, id) in touched {
             let index = kind as usize * 16 + id as usize;
             if let Some(Some(element)) = self.elements.get_mut(index) {
                 element.present = false;
             }
         }
-        Ok(samples)
+        samples
     }
 
     /// Apply every coupling channel that targets `kind.id` at `point`.
@@ -1489,19 +1653,38 @@ impl AudioDecoder for Decoder {
                         self.crc_errors += 1;
                     }
                 }
-                if header.raw_blocks != 1 {
+                // With CRC protection the header lists the block positions
+                // and every block carries its own CRC; FFmpeg misreads that
+                // layout, so it stays with the bridge.
+                if header.raw_blocks != 1 && !header.crc_absent {
                     return Err(Error::Unsupported(
-                        "aac: multiple raw data blocks in one ADTS frame".into(),
+                        "aac: multiple CRC-protected raw data blocks in one ADTS frame".into(),
                     ));
                 }
                 if !self.configured || header.sample_rate != self.core_sample_rate {
                     self.adts_configure(&header)?;
                 }
                 let payload = &data[pos + header.header_len..pos + header.frame_length];
-                let samples = self.decode_raw_block(payload)?;
-                let frame_samples = samples.len() / self.output_channels.max(1);
-                self.push_frame(samples, base, consumed);
-                consumed += frame_samples;
+                if header.raw_blocks == 1 {
+                    let samples = self.decode_raw_block(payload)?;
+                    let frame_samples = samples.len() / self.output_channels.max(1);
+                    self.push_frame(samples, base, consumed);
+                    consumed += frame_samples;
+                } else {
+                    // Byte-aligned raw data blocks back to back (VLB audio in
+                    // NSV carries two per frame).
+                    let mut offset = 0;
+                    for _ in 0..header.raw_blocks {
+                        if offset >= payload.len() {
+                            return Err(Error::Invalid("aac: ADTS raw block overread".into()));
+                        }
+                        let (samples, length) = self.decode_raw_block_len(&payload[offset..])?;
+                        let frame_samples = samples.len() / self.output_channels.max(1);
+                        self.push_frame(samples, base, consumed);
+                        consumed += frame_samples;
+                        offset += length;
+                    }
+                }
                 pos += header.frame_length;
             }
             if consumed > 0 {
@@ -1510,7 +1693,11 @@ impl AudioDecoder for Decoder {
                         / (self.sample_rate as i64 * self.time_base.num);
             }
         } else {
-            let samples = self.decode_raw_block(&pkt.data)?;
+            let samples = if self.er_elements.is_empty() {
+                self.decode_raw_block(&pkt.data)?
+            } else {
+                self.decode_er_block(&pkt.data)?
+            };
             let frame_samples = samples.len() / self.output_channels.max(1);
             self.push_frame(samples, base, 0);
             self.next_pts = base
@@ -1532,6 +1719,12 @@ impl AudioDecoder for Decoder {
         // delayed samples beyond the overlap already held in the channel state.
         self.next_pts = 0;
     }
+}
+
+/// Samples per frame: 1024 or 960, halved for the low-delay coder.
+fn frame_samples(object_type: u8, frame_length_short: bool) -> usize {
+    let m = if frame_length_short { 960 } else { 1024 };
+    if object_type == AOT_ER_LD { m / 2 } else { m }
 }
 
 /// Check whether a byte slice looks like ADTS.

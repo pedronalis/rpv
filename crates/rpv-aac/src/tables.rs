@@ -2016,3 +2016,45 @@ pub static CODEBOOKS: [Codebook; 11] = [
         escape: &ESC11,
     },
 ];
+
+/// Highest scalefactor band that carries backward-adaptive prediction in AAC
+/// Main, per sampling frequency index (ISO/IEC 14496-3, 4.6.7, `PRED_SFB_MAX`).
+pub const PRED_SFB_MAX: [usize; 13] = [33, 33, 38, 40, 40, 40, 41, 41, 37, 37, 37, 34, 34];
+
+/// Long-term prediction gains indexed by `ltp_coef` (ISO/IEC 14496-3, 4.6.6).
+pub const LTP_COEF: [f32; 8] = [
+    0.570_829, 0.696_616, 0.813_004, 0.911_304, 0.984_900, 1.067_894, 1.194_601, 1.369_533,
+];
+
+/// Scalefactor bands that may use long-term prediction in a long window.
+pub const LTP_LONG_SFB: usize = 40;
+
+/// Frequency-domain predictors per channel (bins below the last predicted band).
+pub const PREDICTORS: usize = 672;
+
+/// ER AAC LD scalefactor bands of the 512-sample frame (ISO/IEC 14496-3,
+/// tables 4.150 to 4.152): 48/44.1 kHz, 32 kHz and 24/22.05 kHz.
+pub const SWB_LD512_48: [u16; 37] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 68, 76, 84, 92, 100, 112, 124,
+    136, 148, 164, 184, 208, 236, 268, 300, 332, 364, 396, 428, 460, 512,
+];
+pub const SWB_LD512_32: [u16; 38] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
+    144, 160, 176, 192, 212, 236, 260, 288, 320, 352, 384, 416, 448, 480, 512,
+];
+pub const SWB_LD512_24: [u16; 32] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 80, 92, 104, 120, 140, 164, 192, 224,
+    256, 288, 320, 352, 384, 416, 448, 480, 512,
+];
+
+/// ER AAC LD band table and TNS band limit for sampling indices 3 to 7
+/// (48 kHz to 22.05 kHz, the only rates the low-delay coder defines).
+pub fn swb_ld512(sampling_index: usize) -> Option<(&'static [u16], usize)> {
+    match sampling_index {
+        3 => Some((&SWB_LD512_48, 31)),
+        4 => Some((&SWB_LD512_48, 32)),
+        5 => Some((&SWB_LD512_32, 37)),
+        6 | 7 => Some((&SWB_LD512_24, 31)),
+        _ => None,
+    }
+}

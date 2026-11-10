@@ -879,6 +879,23 @@ mod native_audio_tests {
         );
     }
 
+    #[test]
+    fn aac_ltp_decodes_natively_through_the_player_pump_to_its_end() {
+        let ltp = fixture("../rpv-aac/tests/data/family/ltp-short.m4a");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ltp);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // 19 frames of 1024 samples at 48 kHz, FFmpeg's length: every packet was decoded.
+        let end = 19456.0 / 48000.0;
+        assert!(
+            (media.decoded_audio_end - end).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
     /// CPU seconds this thread has used, from `/proc/thread-self/stat`.
     fn thread_cpu() -> f64 {
         let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
