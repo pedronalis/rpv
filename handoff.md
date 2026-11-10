@@ -1,7 +1,8 @@
 ## Integração enquanto a 3.8 roda — 09/11 22h20
 
 - O manifesto da 3.8 pina fontes da main (`crates/rpv`, `rpv-assrender`, `rpv-vkvideo`, `Cargo.lock`, scripts de prova). Código novo NÃO entra na main até a sequência 3.8/A.3/7.x terminar; só docs. Trabalho dos agentes acumula em `integration/next` (worktree `~/dev/worktrees/rpv-integration`), testado lá e mesclado na main depois.
-- Já em `integration/next`: HEVC software no player (feat/hevcsw-player, 37,92 fps aceite em janela quieta, 191 arquivos/9.734 quadros iguais). Pendentes de mescla: chore/bridge-trim, feat/h264sw-threads (+ codex/h264-chroma revisado sem bugs), feat/av1-software.
+- Já em `integration/next` (29bd9a3, 10/11 05h, 372 testes/Clippy/fmt verdes): HEVC software no player; chore/bridge-trim; AV1 próprio no player (feat/av1-software, 71 fps 1080p10 com 4 threads, 266 arquivos iguais); reamostrador próprio no player (feat/resample-player, −137 dB vs −50 dB, revisado, 3 achados corrigidos); ADPCM IMA/MS, MP1 e TTA nativos (feat/rare-audio-simple, fuzz 600 s cada); WMA v1/v2 nativo + 3 correções do demuxer ASF (feat/wma, 20 amostras públicas iguais, fuzz 600 s). Pendentes: feat/h264sw-threads (4.H3 aceita 77,1 fps episódio 4 threads; corrigindo 3 achados da revisão de concorrência), feat/lossless-audio (WavPack/APE, em andamento).
+- 3.8 integrais PASSED 6/6 (09/11 23h48). Sequência em WAITING_NORMAL_RESOURCES: precisa dos monitores acesos (supervisor recusa com telas apagadas); depois A.3 e fase 7. `sem-audio-tocando.sh` segura DPMS/lock só enquanto unidades de prova estão ativas (aprovado pelo Pedro; backup `.bak-rpv-*`).
 - Medidas de FPS usam `target/cpu-proof-arbitration/benchmark-hold` (revezamento entre agentes, máx. 30 min).
 
 ## Instalado — 09/11 19h30
