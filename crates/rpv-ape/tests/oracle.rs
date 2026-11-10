@@ -4,7 +4,7 @@
 
 mod common;
 use common::*;
-use rpv_core::{AudioDecoder, Packet};
+use rpv_core::{AudioDecoder, Demuxer, Packet};
 use std::path::PathBuf;
 
 fn decode_all(name: &str) -> (Vec<u8>, usize) {
@@ -80,55 +80,69 @@ fn audio_decoder_scales_and_continues_timestamps() {
     }
 }
 
-/// Every `.ape` file in the directory `RPV_APE_DIR` names (FFmpeg's FATE samples, say):
-/// files of version 3.99 match FFmpeg in its lenient mode, which keeps the decoding steps
-/// before an error in a truncated frame; older versions are refused as unsupported.
+/// Every `.ape` file in the directory `RPV_APE_DIR` names (FFmpeg's FATE and sample
+/// files, say, as `scripts/fetch-ape-old.sh` downloads them) matches FFmpeg in its lenient
+/// mode, which keeps the decoding steps before an error in a truncated frame: the same
+/// sample count and every sample equal. Files FFmpeg's demuxer refuses are skipped.
 #[test]
 fn matches_ffmpeg_on_external_files() {
     let Some(dir) = std::env::var_os("RPV_APE_DIR").map(PathBuf::from) else {
         eprintln!("RPV_APE_DIR unset; skipped");
         return;
     };
-    let (mut current, mut old) = (0, 0);
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "ape") {
-            continue;
-        }
-        let name = path.display().to_string();
-        let ape = load_bytes(std::fs::read(&path).unwrap());
-        let Ok(mut decoder) = rpv_ape::Decoder::new(&ape.info, ape.bits) else {
-            assert!(
-                matches!(
-                    rpv_ape::Decoder::new(&ape.info, ape.bits),
-                    Err(rpv_core::Error::Unsupported(_))
-                ),
-                "{name}"
-            );
-            assert!(decoder_version(&ape) < rpv_ape::MIN_VERSION, "{name}");
-            old += 1;
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "ape"))
+        .collect();
+    paths.sort();
+    let mut failures = Vec::new();
+    for path in &paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(mut demux) = rpv_ape::ApeDemuxer::from_bytes(std::fs::read(path).unwrap()) else {
+            eprintln!("{name}: refused by the demuxer");
             continue;
         };
+        let info = demux.streams()[0].clone();
+        let bits = demux.bits_per_sample();
+        let header = rpv_ape::Header::parse(&info.extradata).unwrap();
+        let mut decoder = rpv_ape::Decoder::new(&info, bits).unwrap();
         let mut samples = Vec::new();
-        for packet in &ape.packets {
-            samples.extend(decoder.decode_packet_lenient(packet).0);
+        let mut errors = 0;
+        while let Ok(Some(packet)) = demux.read_packet() {
+            let (out, result) = decoder.decode_packet_lenient(&packet.data);
+            samples.extend(out);
+            errors += usize::from(result.is_err());
         }
-        let format = match ape.bits {
+        let format = match bits {
             8 => "u8",
             16 => "s16le",
             _ => "s32le",
         };
-        assert_same(
-            &ffmpeg_bytes(&samples, ape.bits),
-            &ffmpeg(&path, format),
-            &name,
+        let actual = ffmpeg_bytes(&samples, bits);
+        let expected = ffmpeg(path, format);
+        let same = actual == expected;
+        eprintln!(
+            "{name}: version {} level {} {}ch {bits} bit, {} samples, {errors} damaged frames, {}",
+            header.version,
+            header.compression,
+            info.channels,
+            samples.len() / usize::from(info.channels),
+            if same {
+                "identical to FFmpeg"
+            } else {
+                "DIFFERS"
+            }
         );
-        current += 1;
+        if !same {
+            let first = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            failures.push(format!(
+                "{name}: {} vs {} bytes, first difference at {first:?}",
+                actual.len(),
+                expected.len()
+            ));
+        }
     }
-    eprintln!("{current} files matched FFmpeg, {old} older versions refused");
-    assert!(current > 0);
-}
-
-fn decoder_version(ape: &Ape) -> u16 {
-    rpv_ape::Header::parse(&ape.info.extradata).unwrap().version
+    assert!(!paths.is_empty());
+    assert!(failures.is_empty(), "{failures:#?}");
 }

@@ -1,13 +1,13 @@
-//! Mutation fuzzing of the Monkey's Audio decoder and `.ape` demuxer: bit flips, byte
-//! overwrites, truncation, insertion, duplicated runs, rewritten block counts, offsets and
-//! frame headers, and whole-file damage fed through the demuxer (descriptor, header and seek
-//! table included). Every case runs under `catch_unwind`; a panic saves the input to
+//! Mutation fuzzing of the Monkey's Audio decoder and `.ape` demuxer on files of versions
+//! 3.80 to 3.99: bit flips, byte overwrites, truncation, insertion, duplicated runs,
+//! rewritten block counts, offsets and frame headers, and whole-file damage fed through the
+//! demuxer (descriptor, header and seek table included). Every case runs under `catch_unwind`; a panic saves the input to
 //! `target/ape-fuzz-last-input.bin` and fails.
 //!
 //! The normal suite runs a two-second smoke campaign; the 600 s campaign is opt-in:
 //!
 //! ```text
-//! RPV_FUZZ_SECS=600 python3 scripts/cpu-proof-guard.py --heavy -- \
+//! RPV_FUZZ_SECS=600 [RPV_FUZZ_ONLY=old/] python3 scripts/cpu-proof-guard.py --heavy -- \
 //!     cargo test -j 4 --release -p rpv-ape --test mutation mutation_campaign -- --ignored --nocapture
 //! ```
 
@@ -80,11 +80,22 @@ fn mutate(state: &mut u64, data: &mut Vec<u8>, whole_file: bool) -> u64 {
 }
 
 fn campaign(duration: Duration) {
-    let corpus: Vec<(Ape, Vec<u8>)> = fixtures()
-        .iter()
-        .map(|(name, _, _)| {
+    // The 3.99 fixtures and the cuts of versions 3.80 to 3.97; RPV_FUZZ_ONLY keeps the
+    // names starting with it ("old/" for the old versions alone).
+    let old = std::fs::read_to_string(data("old/expected.sha256")).unwrap();
+    let only = std::env::var("RPV_FUZZ_ONLY").unwrap_or_default();
+    let names = fixtures()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .chain(
+            old.lines()
+                .map(|line| format!("old/{}", line.split(' ').next().unwrap())),
+        )
+        .filter(|name| name.starts_with(&only));
+    let corpus: Vec<(Ape, Vec<u8>)> = names
+        .map(|name| {
             (
-                load(name),
+                load(&name),
                 std::fs::read(data(&format!("{name}.ape"))).unwrap(),
             )
         })

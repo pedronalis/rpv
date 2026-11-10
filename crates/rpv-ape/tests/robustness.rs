@@ -80,7 +80,7 @@ fn unsupported_streams_are_refused() {
     assert!(matches!(refused(&info, 16), Some(Error::Unsupported(_))));
     let mut info = ape.info.clone();
     info.extradata = Header {
-        version: 3980,
+        version: 3790,
         ..header
     }
     .to_extradata();

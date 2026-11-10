@@ -1,26 +1,32 @@
-//! Monkey's Audio (APE) decoder for file versions 3.99 and later, and a minimal `.ape`
+//! Monkey's Audio (APE) decoder for file versions 3.80 and later, and a minimal `.ape`
 //! demuxer.
 //!
 //! A packet is one APE frame in the layout of FFmpeg's `ape` demuxer, which [`ApeDemuxer`]
-//! reproduces: the block count and a byte offset (both little endian), then the frame
-//! data, stored as little endian 32 bit words that the decoder reads big endian. The stream
-//! extradata is FFmpeg's six bytes (file version, compression level, format flags); the
-//! sample size comes from the container. Each frame starts with a CRC and optional frame
-//! flags, then a range coded residual stream with adaptive Rice-like parameters, undone by
-//! one to three sign-sign LMS ("NN") filters per compression level, an adaptive 64 bit
-//! predictor and, for stereo, mid/side decorrelation.
+//! reproduces: the block count and a byte (before 3.81, bit) offset, both little endian,
+//! then the frame data, stored as little endian 32 bit words that the decoder reads big
+//! endian. The stream extradata is FFmpeg's six bytes (file version, compression level,
+//! format flags); the sample size comes from the container. Each frame starts with a CRC
+//! and optional frame flags, then the residuals: Rice codes read bit by bit before version
+//! 3.90, range coded after it, with the symbol tables and parameter rules of each version.
+//! Before 3.93 long sign-sign LMS filters (high and extra high levels) and a 32 bit
+//! predictor undo them; from 3.93 one to three sign-sign LMS ("NN") filters per compression
+//! level, with the adaptation rule of 3.98 or of the versions before it, and a 32 bit
+//! (3.93) or 64 bit (3.95 and later) predictor. Stereo ends with mid/side decorrelation.
 //!
 //! Output is bit identical to FFmpeg's `ape` decoder, including its 4608 block decoding
-//! steps and its two-pass choice between 32 and 64 bit prediction for 24 bit stereo, which
-//! carries over from one frame to the next. [`Decoder::decode_packet`] returns right aligned
-//! samples and rejects frames whose CRC does not match; [`Decoder::decode_packet_lenient`]
+//! steps (a whole frame per step before 3.93), its two-pass choice between 32 and 64 bit
+//! prediction for 24 bit stereo, which carries over from one frame to the next, and its
+//! reading of two zero bytes past the end of frames before version 3.95.
+//! [`Decoder::decode_packet`] returns right aligned samples and rejects frames whose CRC
+//! does not match (versions 3.90 and later carry one); [`Decoder::decode_packet_lenient`]
 //! keeps FFmpeg's behaviour of emitting the steps decoded before an error and only noting a
-//! CRC mismatch. Versions before 3.99, 32 bit samples and more than two channels are
-//! [`Error::Unsupported`].
+//! CRC mismatch. Versions before 3.80, insane compression before 3.93, 32 bit samples and
+//! more than two channels are refused, as by FFmpeg.
 
 #![forbid(unsafe_code)]
 
 pub mod demux;
+mod legacy;
 
 pub use demux::ApeDemuxer;
 
@@ -31,7 +37,8 @@ use std::collections::VecDeque;
 const STEP: usize = 4608;
 /// The largest frame Monkey's Audio writes (insane compression).
 pub const MAX_FRAME_BLOCKS: u32 = 73728 * 16;
-pub const MIN_VERSION: u16 = 3990;
+/// The oldest file version FFmpeg's demuxer accepts.
+pub const MIN_VERSION: u16 = 3800;
 
 const HISTORY_SIZE: usize = 512;
 const PREDICTOR_SIZE: usize = 50;
@@ -56,8 +63,14 @@ const FILTERS: [&[(usize, u32)]; 5] = [
     &[(16, 11), (256, 13), (1280, 15)],
 ];
 
-/// Cumulative frequencies of the first 21 overflow symbols (version 3.98 and later).
-const COUNTS: [u32; 22] = [
+/// Cumulative frequencies of the first 21 overflow symbols before version 3.99.
+const COUNTS_3970: [u32; 22] = [
+    0, 14824, 28224, 39348, 47855, 53994, 58171, 60926, 62682, 63786, 64463, 64878, 65126, 65276,
+    65365, 65419, 65450, 65469, 65480, 65487, 65491, 65493,
+];
+
+/// Cumulative frequencies of the first 21 overflow symbols (version 3.99 and later).
+const COUNTS_3980: [u32; 22] = [
     0, 19578, 36160, 48417, 56323, 60899, 63265, 64435, 64971, 65232, 65351, 65416, 65447, 65466,
     65476, 65482, 65485, 65488, 65490, 65491, 65492, 65493,
 ];
@@ -186,7 +199,7 @@ impl Range<'_> {
         symbol
     }
 
-    fn symbol(&mut self) -> u32 {
+    fn symbol(&mut self, counts: &[u32; 22]) -> u32 {
         let cf = self.culshift(16);
         if cf > 65492 {
             self.update(1, cf);
@@ -195,11 +208,11 @@ impl Range<'_> {
             }
             return cf.wrapping_sub(65535 - 63);
         }
-        let symbol = COUNTS[1..]
+        let symbol = counts[1..]
             .iter()
             .position(|&count| count > cf)
             .unwrap_or(20);
-        self.update(COUNTS[symbol + 1] - COUNTS[symbol], COUNTS[symbol]);
+        self.update(counts[symbol + 1] - counts[symbol], counts[symbol]);
         symbol as u32
     }
 }
@@ -234,7 +247,7 @@ impl Rice {
 
 fn decode_value(rc: &mut Range, rice: &mut Rice) -> i32 {
     let pivot = (rice.ksum >> 5).max(1);
-    let mut overflow = rc.symbol();
+    let mut overflow = rc.symbol(&COUNTS_3980);
     if overflow == 63 {
         overflow = rc.bits(16) << 16;
         overflow |= rc.bits(16);
@@ -258,15 +271,44 @@ fn decode_value(rc: &mut Range, rice: &mut Rice) -> i32 {
     };
     let x = base.wrapping_add(overflow.wrapping_mul(pivot));
     rice.update(x);
-    ((x >> 1) ^ (x & 1).wrapping_sub(1)).wrapping_add(1) as i32
+    legacy::to_signed(x)
+}
+
+/// One range coded value of versions 3.90 to 3.98: an overflow symbol, then `k - 1` raw
+/// bits (an escape codes the bit count). A bit count out of range yields FFmpeg's error
+/// code as the value, without stopping the frame.
+fn decode_value_3900(rc: &mut Range, rice: &mut Rice, version: u16) -> i32 {
+    let mut overflow = rc.symbol(&COUNTS_3970);
+    let bits = if overflow == 63 {
+        overflow = 0;
+        rc.bits(5)
+    } else {
+        rice.k.saturating_sub(1)
+    };
+    let x = if bits <= 16 || version < 3910 {
+        if bits > 23 {
+            return legacy::INVALID_SAMPLE;
+        }
+        rc.bits(bits)
+    } else if bits <= 31 {
+        let low = rc.bits(16);
+        low | rc.bits(bits - 16).wrapping_shl(16)
+    } else {
+        return legacy::INVALID_SAMPLE;
+    };
+    let x = x.wrapping_add(overflow.wrapping_shl(bits));
+    rice.update(x);
+    legacy::to_signed(x)
 }
 
 /// Sign-sign LMS filter over 16 bit history, sharing one buffer for the clipped outputs
-/// and the adaptation steps the way the reference lays them out.
+/// and the adaptation steps the way the reference lays them out. Before version 3.98 the
+/// step is a fixed +-4 instead of one scaled by the running average.
 #[derive(Clone)]
 struct NnFilter {
     order: usize,
     shift: u32,
+    legacy: bool,
     coeffs: Vec<i16>,
     history: Vec<i16>,
     pos: usize,
@@ -274,10 +316,11 @@ struct NnFilter {
 }
 
 impl NnFilter {
-    fn new(order: usize, shift: u32) -> Self {
+    fn new(order: usize, shift: u32, legacy: bool) -> Self {
         Self {
             order,
             shift,
+            legacy,
             coeffs: vec![0; order],
             history: vec![0; order * 2 + HISTORY_SIZE],
             pos: 0,
@@ -307,21 +350,17 @@ impl NnFilter {
             let out = self.pos + 2 * order;
             let step = self.pos + order;
             self.history[out] = res.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-            let magnitude = res.unsigned_abs();
-            self.history[step] = if magnitude != 0 {
-                let avg = u64::from(self.avg);
-                let scale = u32::from(u64::from(magnitude) > avg * 3)
-                    + u32::from(magnitude > self.avg.wrapping_add(self.avg / 3));
-                (apesign(i64::from(res)) as i16).wrapping_mul(8 << scale)
+            if self.legacy {
+                self.history[step] = match res.signum() {
+                    0 => 0,
+                    -1 => 4,
+                    _ => -4,
+                };
+                self.history[step - 4] >>= 1;
+                self.history[step - 8] >>= 1;
             } else {
-                0
-            };
-            self.avg = self
-                .avg
-                .wrapping_add((magnitude.wrapping_sub(self.avg) as i32 / 16) as u32);
-            self.history[step - 1] >>= 1;
-            self.history[step - 2] >>= 1;
-            self.history[step - 8] >>= 1;
+                self.adapt(res, step);
+            }
             self.pos += 1;
             if self.pos == HISTORY_SIZE {
                 self.history
@@ -329,6 +368,25 @@ impl NnFilter {
                 self.pos = 0;
             }
         }
+    }
+
+    /// Version 3.98's step, scaled by how far the output exceeds the running average.
+    fn adapt(&mut self, res: i32, step: usize) {
+        let magnitude = res.unsigned_abs();
+        self.history[step] = if magnitude != 0 {
+            let avg = u64::from(self.avg);
+            let scale = u32::from(u64::from(magnitude) > avg * 3)
+                + u32::from(magnitude > self.avg.wrapping_add(self.avg / 3));
+            (apesign(i64::from(res)) as i16).wrapping_mul(8 << scale)
+        } else {
+            0
+        };
+        self.avg = self
+            .avg
+            .wrapping_add((magnitude.wrapping_sub(self.avg) as i32 / 16) as u32);
+        self.history[step - 1] >>= 1;
+        self.history[step - 2] >>= 1;
+        self.history[step - 8] >>= 1;
     }
 }
 
@@ -453,16 +511,33 @@ impl Predictor {
     }
 }
 
+/// Where the residuals come from: bits before version 3.90, the range coder after.
+enum Entropy<'a> {
+    Bits(legacy::Bits<'a>),
+    Range(Range<'a>),
+}
+
 /// Decoding state of the frame in progress.
 struct Frame<'a> {
-    range: Range<'a>,
+    entropy: Entropy<'a>,
+    /// A damaged bit coded frame; the range coder keeps its own flag.
+    error: bool,
     rice_x: Rice,
     rice_y: Rice,
     crc: u32,
     crc_state: u32,
     flags: u32,
+    /// The 64 bit predictor of versions 3.95 and later.
     predictor: Predictor,
+    /// The 32 bit predictor of earlier versions.
+    old: legacy::Predictor32,
     filters: Vec<[NnFilter; 2]>,
+}
+
+impl Frame<'_> {
+    fn failed(&self) -> bool {
+        self.error || matches!(&self.entropy, Entropy::Range(range) if range.error)
+    }
 }
 
 /// Streaming Monkey's Audio decoder; one [`AudioFrame`] per packet (APE frame).
@@ -516,6 +591,9 @@ impl Decoder {
                 header.version
             )));
         }
+        if header.version < 3930 && compression == 5000 {
+            return Err(invalid("insane compression before version 3.93"));
+        }
         Ok(Self {
             header,
             bits: bits_per_sample,
@@ -559,95 +637,135 @@ impl Decoder {
         (out, result)
     }
 
-    /// Appends each completed step to `out`; returns whether the frame CRC matched.
+    /// Appends each completed step to `out`; returns whether the frame CRC matched (always
+    /// true before version 3.90, which has no CRC of the output).
     fn decode(&mut self, data: &[u8], out: &mut Vec<i32>) -> Result<bool> {
         if data.len() < 8 {
             return Err(invalid("packet is too small"));
         }
+        let version = self.header.version;
         let size = data.len() & !3;
         let blocks = u32::from_le_bytes(data[..4].try_into().unwrap());
-        let offset = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-        let swapped: Vec<u8> = data[8..size]
+        let offset = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let mut swapped: Vec<u8> = data[8..size]
             .as_chunks::<4>()
             .0
             .iter()
             .flat_map(|&[a, b, c, d]| [d, c, b, a])
             .collect();
-        if offset > 3 || swapped.len() < offset {
-            return Err(invalid("incorrect frame offset"));
+        // FFmpeg reads two zero bytes past the frame before version 3.95.
+        if version < 3950 {
+            swapped.extend_from_slice(&[0, 0]);
         }
         if blocks == 0 || blocks > MAX_FRAME_BLOCKS {
             return Err(invalid("invalid block count"));
         }
-        let mut at = offset;
         let be32 = |at: usize| u32::from_be_bytes(swapped[at..at + 4].try_into().unwrap());
-        if swapped.len() - at < 6 {
-            return Err(invalid("frame header truncated"));
-        }
-        let mut crc = be32(at);
-        at += 4;
-        let mut flags = 0;
-        if crc & 0x8000_0000 != 0 {
-            crc &= !0x8000_0000;
+        let (entropy, crc, flags) = if version >= 3900 {
+            let offset = offset as usize;
+            if offset > 3 || swapped.len() < offset {
+                return Err(invalid("incorrect frame offset"));
+            }
+            let mut at = offset;
             if swapped.len() - at < 6 {
                 return Err(invalid("frame header truncated"));
             }
-            flags = be32(at);
+            let mut crc = be32(at);
             at += 4;
-        }
-        // The first byte of the range coded data is not used.
-        at += 1;
-        let mut frame = Frame {
-            range: Range {
+            let mut flags = 0;
+            if crc & 0x8000_0000 != 0 {
+                crc &= !0x8000_0000;
+                if swapped.len() - at < 6 {
+                    return Err(invalid("frame header truncated"));
+                }
+                flags = be32(at);
+                at += 4;
+            }
+            // The first byte of the range coded data is not used.
+            let mut range = Range {
                 data: &swapped,
-                at,
+                at: at + 1,
                 low: 0,
                 range: 0,
                 help: 0,
                 buffer: 0,
                 error: false,
-            },
+            };
+            range.start();
+            (Entropy::Range(range), crc, flags)
+        } else {
+            let mut bits = legacy::Bits::new(&swapped);
+            // A bit offset in version 3.80, a byte offset after it.
+            let skip = if version > 3800 {
+                offset.wrapping_mul(8)
+            } else {
+                offset
+            };
+            bits.skip(skip as i32);
+            let mut crc = bits.read(32);
+            let mut flags = 0;
+            if version > 3820 && crc & 0x8000_0000 != 0 {
+                crc &= !0x8000_0000;
+                if swapped.len() < 6 {
+                    return Err(invalid("frame header truncated"));
+                }
+                // FFmpeg takes them from the start of the frame data, not after the CRC.
+                flags = be32(0);
+            }
+            (Entropy::Bits(bits), crc, flags)
+        };
+        let mut frame = Frame {
+            entropy,
+            error: false,
             rice_x: Rice::new(),
             rice_y: Rice::new(),
             crc,
             crc_state: u32::MAX,
             flags,
             predictor: Predictor::new(),
-            filters: FILTERS[self.level]
-                .iter()
-                .map(|&(order, shift)| [NnFilter::new(order, shift), NnFilter::new(order, shift)])
-                .collect(),
+            old: legacy::Predictor32::new(version, self.header.compression),
+            filters: if version >= 3930 {
+                FILTERS[self.level]
+                    .iter()
+                    .map(|&(order, shift)| {
+                        let legacy = version < 3980;
+                        [
+                            NnFilter::new(order, shift, legacy),
+                            NnFilter::new(order, shift, legacy),
+                        ]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
-        frame.range.start();
 
+        // Before version 3.93 the channels are not interleaved: one step is the whole frame.
+        let step = if version < 3930 {
+            blocks as usize
+        } else {
+            STEP
+        };
         let mut left = blocks as usize;
         while left > 0 {
-            let count = left.min(STEP);
+            let count = left.min(step);
             let mut d0 = vec![0i32; count];
             let mut d1 = vec![0i32; count];
             if self.channels == 1 || frame.flags & PSEUDO_STEREO != 0 {
                 if frame.flags & STEREO_SILENCE == 0 {
-                    for value in &mut d0 {
-                        *value = decode_value(&mut frame.range, &mut frame.rice_y);
+                    self.entropy_mono(&mut frame, &mut d0);
+                    if frame.failed() {
+                        return Err(invalid("frame residuals are damaged or end early"));
                     }
-                    if frame.range.error {
-                        return Err(invalid("frame data ends early"));
-                    }
-                    for filter in &mut frame.filters {
-                        filter[0].apply(&mut d0);
-                    }
-                    frame.predictor.mono(&mut d0);
+                    self.predict_mono(&mut frame, &mut d0);
                     if self.channels == 2 {
                         d1.copy_from_slice(&d0);
                     }
                 }
             } else if frame.flags & STEREO_SILENCE != STEREO_SILENCE {
-                for (y, x) in d0.iter_mut().zip(&mut d1) {
-                    *y = decode_value(&mut frame.range, &mut frame.rice_y);
-                    *x = decode_value(&mut frame.range, &mut frame.rice_x);
-                }
-                if frame.range.error {
-                    return Err(invalid("frame data ends early"));
+                self.entropy_stereo(&mut frame, &mut d0, &mut d1);
+                if frame.failed() {
+                    return Err(invalid("frame residuals are damaged or end early"));
                 }
                 self.predict_stereo(&mut frame, &mut d0, &mut d1);
                 for (y, x) in d0.iter_mut().zip(&mut d1) {
@@ -660,13 +778,107 @@ impl Decoder {
             self.emit(&mut frame, &d0, &d1, out);
             left -= count;
         }
-        Ok((!frame.crc_state >> 1) == frame.crc)
+        Ok(version < 3900 || (!frame.crc_state >> 1) == frame.crc)
+    }
+
+    fn entropy_mono(&self, frame: &mut Frame, d0: &mut [i32]) {
+        let version = self.header.version;
+        let (rice, error) = (&mut frame.rice_y, &mut frame.error);
+        match &mut frame.entropy {
+            Entropy::Bits(bits) if version < 3860 => legacy::decode_array_0000(bits, d0, error),
+            Entropy::Bits(bits) => {
+                for value in d0 {
+                    *value = legacy::decode_value_3860(bits, rice, version, error);
+                }
+            }
+            Entropy::Range(rc) if version < 3990 => {
+                for value in d0 {
+                    *value = decode_value_3900(rc, rice, version);
+                }
+            }
+            Entropy::Range(rc) => {
+                for value in d0 {
+                    *value = decode_value(rc, rice);
+                }
+            }
+        }
+    }
+
+    fn entropy_stereo(&self, frame: &mut Frame, d0: &mut [i32], d1: &mut [i32]) {
+        let version = self.header.version;
+        let (y, x, error) = (&mut frame.rice_y, &mut frame.rice_x, &mut frame.error);
+        match &mut frame.entropy {
+            Entropy::Bits(bits) if version < 3860 => {
+                legacy::decode_array_0000(bits, d0, error);
+                legacy::decode_array_0000(bits, d1, error);
+            }
+            Entropy::Bits(bits) => {
+                for value in d0 {
+                    *value = legacy::decode_value_3860(bits, y, version, error);
+                }
+                for value in d1 {
+                    *value = legacy::decode_value_3860(bits, x, version, error);
+                }
+            }
+            // Versions 3.90 to 3.92 code each channel apart and restart the range coder on
+            // the last byte it read.
+            Entropy::Range(rc) if version < 3930 => {
+                for value in d0 {
+                    *value = decode_value_3900(rc, y, version);
+                }
+                rc.normalize();
+                rc.at = rc.at.saturating_sub(1);
+                rc.start();
+                for value in d1 {
+                    *value = decode_value_3900(rc, x, version);
+                }
+            }
+            Entropy::Range(rc) if version < 3990 => {
+                for (a, b) in d0.iter_mut().zip(d1) {
+                    *a = decode_value_3900(rc, y, version);
+                    *b = decode_value_3900(rc, x, version);
+                }
+            }
+            Entropy::Range(rc) => {
+                for (a, b) in d0.iter_mut().zip(d1) {
+                    *a = decode_value(rc, y);
+                    *b = decode_value(rc, x);
+                }
+            }
+        }
+    }
+
+    fn predict_mono(&self, frame: &mut Frame, d0: &mut [i32]) {
+        let version = self.header.version;
+        if version < 3930 {
+            frame.old.mono_3800(version, self.header.compression, d0);
+            return;
+        }
+        for filter in &mut frame.filters {
+            filter[0].apply(d0);
+        }
+        if version < 3950 {
+            frame.old.mono_3930(d0);
+        } else {
+            frame.predictor.mono(d0);
+        }
     }
 
     fn predict_stereo(&mut self, frame: &mut Frame, d0: &mut Vec<i32>, d1: &mut Vec<i32>) {
+        let version = self.header.version;
+        if version < 3930 {
+            frame
+                .old
+                .stereo_3800(version, self.header.compression, d0, d1);
+            return;
+        }
         for filter in &mut frame.filters {
             filter[0].apply(d0);
             filter[1].apply(d1);
+        }
+        if version < 3950 {
+            frame.old.stereo_3930(d0, d1);
+            return;
         }
         let two_passes = self.interim_mode == -1;
         let mut interim = two_passes.then(|| (frame.predictor.clone(), d0.clone(), d1.clone()));

@@ -1,8 +1,9 @@
 //! Minimal `.ape` demuxer, following FFmpeg's `ape` reader: the descriptor and header of
 //! file versions 3.80 to 3.99, the seek table that locates each frame, and packets made of
 //! the block count, the frame's byte (or, before 3.81, bit) offset into its first 32 bit
-//! word, and the word-aligned frame data. Versions this crate cannot decode still demux, so
-//! the player can hand their packets to FFmpeg's decoder.
+//! word, and the word-aligned frame data. Streams this crate cannot decode (32 bit samples,
+//! more than two channels) still demux, so the player can hand their packets to FFmpeg's
+//! decoder.
 
 use crate::Header;
 use rpv_core::{
