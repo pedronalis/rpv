@@ -113,3 +113,58 @@ cp ../../../../rpv-mp3/tests/data/layer12/synth.mp1 mp1.mp1
 
 `tta-*.tta` are copies of `crates/rpv-tta/tests/data/{mono8,stereo16,stereo24,surround16}.tta`
 (FFmpeg's TTA encoder; see `generate.sh` there). Surround stays on the bridge.
+
+`wavpack-*` come from the WavPack 5.9.0 CLI (`--threads=1`, absolute niceness 19) and are
+remuxed to Matroska (`A_WAVPACK4`) with `-c:a copy`. Surround (5.1) stays on the bridge;
+`wavpack-dsd.wv` is DSD64 made from a synthetic DSF, so its packets fall back to the bridge.
+
+```sh
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+f() { nice -n 19 /usr/bin/ffmpeg -v error -nostdin -threads 1 -filter_threads 1 -y "$@"; }
+w() { nice -n 19 wavpack -q -y --threads=1 "$@"; }
+A="0.6*sin(2*PI*(300+900*t)*t)+0.15*random(0)"
+B="0.4*sin(2*PI*1000*t)+0.05*random(1)"
+f -f lavfi -i "aevalsrc=$A|$B:s=8000:d=0.4:c=stereo" -c:a pcm_s16le $tmp/s16.wav
+f -f lavfi -i "aevalsrc=$A|$B:s=8000:d=0.4:c=stereo" -c:a pcm_s24le $tmp/s24.wav
+f -f lavfi -i "aevalsrc=$A:s=8000:d=0.4:c=mono" -c:a pcm_u8 $tmp/m8.wav
+f -f lavfi -i "aevalsrc=1.3*($A)|$B:s=8000:d=0.4:c=stereo" -c:a pcm_f32le $tmp/flt.wav
+f -f lavfi -i "aevalsrc=$A|$B|0.2*sin(2*PI*500*t)|0.1*random(2)|0.3*sin(2*PI*700*t)|0.25*sin(2*PI*1300*t):s=8000:d=0.3:c=5.1" -c:a pcm_s16le $tmp/six.wav
+w $tmp/s16.wav --blocksize=1024 -o wavpack-stereo16.wv
+w $tmp/s24.wav -h --blocksize=1024 -o wavpack-stereo24.wv
+w $tmp/m8.wav --blocksize=1024 -o wavpack-mono8.wv
+w $tmp/flt.wav --blocksize=1024 -o wavpack-float.wv
+w $tmp/s16.wav -b3 --blocksize=1024 -o wavpack-hybrid.wv
+w $tmp/six.wav --blocksize=1024 -o wavpack-surround.wv
+for n in stereo16 stereo24 surround; do f -i wavpack-$n.wv -c:a copy wavpack-$n.mka; done
+# wavpack-dsd.wv: a first-order sigma-delta of 440 Hz and 1 kHz, 20 ms of stereo DSD64
+python3 -I dsf.py "$tmp/dsd.dsf" && w "$tmp/dsd.dsf" -o wavpack-dsd.wv
+```
+
+`dsf.py`:
+
+```python
+"""Writes a tiny stereo DSF (DSD64) file: a first-order sigma-delta of two sines."""
+import math, struct, sys
+rate, seconds, block = 2822400, 0.02, 4096
+n = int(rate * seconds)
+chans = []
+for freq in (440.0, 1000.0):
+    acc, bits = 0.0, []
+    for i in range(n):
+        x = 0.5 * math.sin(2 * math.pi * freq * i / rate)
+        y = 1.0 if acc >= 0 else -1.0
+        acc += x - y
+        bits.append(1 if y > 0 else 0)
+    data = bytearray((n + 7) // 8)
+    for i, b in enumerate(bits):
+        data[i // 8] |= b << (i % 8)  # DSF stores the earliest bit in the LSB
+    data += bytes(-len(data) % block)
+    chans.append(data)
+blocks = len(chans[0]) // block
+payload = b"".join(chans[c][k * block:(k + 1) * block] for k in range(blocks) for c in range(2))
+fmt = b"fmt " + struct.pack("<QIIIIIIQII", 52, 1, 0, 2, 2, rate, 1, n, block, 0)
+dat = b"data" + struct.pack("<Q", 12 + len(payload)) + payload
+total = 28 + len(fmt) + len(dat)
+dsd = b"DSD " + struct.pack("<QQQ", 28, total, 0)
+open(sys.argv[1], "wb").write(dsd + fmt + dat)
+```

@@ -17,6 +17,7 @@ enum Kind {
     Flv,
     Asf,
     Ogg,
+    WavPack,
 }
 
 fn detect(path: &Path) -> Result<Option<Kind>> {
@@ -28,6 +29,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         Some(Kind::Mkv)
     } else if header.starts_with(b"OggS") {
         Some(Kind::Ogg)
+    } else if header.starts_with(b"wvpk") {
+        Some(Kind::WavPack)
     } else if header.starts_with(b"FLV") {
         Some(Kind::Flv)
     } else if header.starts_with(&[
@@ -65,6 +68,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Avi => Box::new(rpv_avi::AviDemuxer::open_unpacked(path)?),
         Kind::Flv => Box::new(rpv_flv::FlvDemuxer::open(path)?),
         Kind::Asf => Box::new(rpv_asf::AsfDemuxer::open(path)?),
+        Kind::WavPack => Box::new(rpv_wavpack::WvDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {

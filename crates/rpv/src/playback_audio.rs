@@ -213,6 +213,10 @@ impl Decoder {
             Codec::Other(name) if name == "tta" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
             }
+            // Mono and stereo only, like TTA; DSD packets report Unsupported and fall back.
+            Codec::Other(name) if name == "wavpack" && info.channels <= 2 => {
+                Inner::Native(Box::new(rpv_wavpack::Decoder::new(info)?))
+            }
             Codec::Other(name) if name.starts_with("pcm_") => {
                 Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
             }
@@ -1246,6 +1250,11 @@ mod tests {
     /// Decodes `path` with the player's decoder selection and with the FFmpeg bridge reading
     /// the same file; returns `(native samples, bridge samples)` and checks both backends.
     fn native_and_bridge_pcm(path: &Path, codec: &str) -> (Vec<f32>, Vec<f32>) {
+        player_and_bridge_pcm(path, codec, "native")
+    }
+
+    /// The player's decode of `path`, whose decoder starts on `backend`, and the bridge's.
+    fn player_and_bridge_pcm(path: &Path, codec: &str, backend: &str) -> (Vec<f32>, Vec<f32>) {
         let mut source = crate::playback_source::open(path).unwrap();
         let mut reference = rpv_bridge::BridgeDemuxer::open(path).unwrap();
         let audio = |streams: &[StreamInfo]| {
@@ -1260,7 +1269,7 @@ mod tests {
         assert_eq!(info.codec, Codec::Other(codec.into()), "{path:?}");
         assert_eq!(expected.codec, info.codec, "{path:?}");
         let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
-        assert_eq!(actual.backend(), "native", "{path:?}");
+        assert_eq!(actual.backend(), backend, "{path:?}");
         let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
         oracle.inner = Inner::Bridge(
             Decoder::bridge(&expected, reference.audio_coding(expected.index)).unwrap(),
@@ -1355,6 +1364,43 @@ mod tests {
         assert_eq!(info.channels, 6);
         let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
         assert_eq!(decoder.backend(), "ffmpeg");
+    }
+
+    #[test]
+    fn wavpack_in_wv_and_matroska_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in [
+            "wavpack-stereo16.wv",
+            "wavpack-stereo24.wv",
+            "wavpack-mono8.wv",
+            "wavpack-float.wv",
+            "wavpack-hybrid.wv",
+            "wavpack-stereo16.mka",
+            "wavpack-stereo24.mka",
+        ] {
+            let path = root.join(name);
+            let container = crate::playback_source::open(&path).unwrap().backend;
+            assert_eq!(container, "native", "{name}");
+            let (native, bridge) = native_and_bridge_pcm(&path, "wavpack");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn wavpack_surround_and_dsd_play_through_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        // Surround is routed to the bridge up front; Matroska blocks are rebuilt for it.
+        for name in ["wavpack-surround.wv", "wavpack-surround.mka"] {
+            let (player, bridge) = player_and_bridge_pcm(&root.join(name), "wavpack", "ffmpeg");
+            assert!(player.len() > 4000, "{name}");
+            assert_eq!(player, bridge, "{name}");
+        }
+        // DSD is only known per packet: the native decoder hands its first packet over.
+        let path = root.join("wavpack-dsd.wv");
+        let (player, bridge) = native_and_bridge_pcm(&path, "wavpack");
+        assert!(player.len() > 4000);
+        assert_eq!(player, bridge);
     }
 
     #[test]

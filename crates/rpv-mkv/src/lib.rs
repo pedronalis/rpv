@@ -551,7 +551,12 @@ impl MkvDemuxer {
         let mut running = Some(0i64);
         for (lace, size) in sizes.into_iter().enumerate() {
             let payload = take(data, &mut at, size)?;
-            let bytes = decode(&track.encodings, payload)?;
+            let mut bytes = decode(&track.encodings, payload)?;
+            if track.codec_id.starts_with("A_WAVPACK4")
+                && let Some(blocks) = wavpack_blocks(&bytes, &track.info.extradata)
+            {
+                bytes = blocks;
+            }
             let lace = lace as i128;
             let (offset, explicit) = match block_duration {
                 Some(d) => {
@@ -1120,6 +1125,42 @@ fn decode(encodings: &[Encoding], payload: &[u8]) -> Result<Vec<u8>> {
         };
     }
     Ok(data)
+}
+/// Rebuilds the complete WavPack blocks of one frame from Matroska's stripped form, as
+/// FFmpeg's reader does: the sample count once, then per block its flags, checksum and, when
+/// the frame holds several blocks, their size. Malformed frames are left for the decoder to
+/// reject.
+fn wavpack_blocks(data: &[u8], extradata: &[u8]) -> Option<Vec<u8>> {
+    let version = extradata.get(..2)?;
+    let le32 = |data: &[u8]| u32::from_le_bytes(data[..4].try_into().unwrap());
+    let samples = data.get(..4)?;
+    if data.len() < 12 {
+        return None;
+    }
+    let mut rest = &data[4..];
+    let mut out = Vec::with_capacity(data.len() + 64);
+    while rest.len() >= 8 {
+        let (flags, crc) = (&rest[..4], &rest[4..8]);
+        rest = &rest[8..];
+        let size = if le32(flags) & 0x1800 != 0x1800 {
+            let size = le32(rest.get(..4)?) as usize;
+            rest = &rest[4..];
+            size
+        } else {
+            rest.len()
+        };
+        let body = rest.get(..size)?;
+        out.extend_from_slice(b"wvpk");
+        out.extend_from_slice(&(size as u32 + 24).to_le_bytes());
+        out.extend_from_slice(version);
+        out.extend_from_slice(&[0; 10]);
+        out.extend_from_slice(samples);
+        out.extend_from_slice(flags);
+        out.extend_from_slice(crc);
+        out.extend_from_slice(body);
+        rest = &rest[size..];
+    }
+    Some(out)
 }
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {

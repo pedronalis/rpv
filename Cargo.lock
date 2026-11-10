@@ -1548,6 +1548,7 @@ dependencies = [
  "rpv-vorbis",
  "rpv-vp8",
  "rpv-vp9sw",
+ "rpv-wavpack",
  "rpv-webvtt",
  "serde_json",
  "wayland-client",
@@ -1975,6 +1976,13 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-vp9",
+]
+
+[[package]]
+name = "rpv-wavpack"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]
