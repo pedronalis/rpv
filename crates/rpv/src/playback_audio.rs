@@ -209,6 +209,10 @@ impl Decoder {
             Codec::Other(name) if name == "adpcm_ima_wav" || name == "adpcm_ms" => {
                 Inner::Native(Box::new(rpv_adpcm::Decoder::new(info, coding.block_align)?))
             }
+            // The native path maps mono and stereo only; surround stays with the bridge.
+            Codec::Other(name) if name == "tta" && info.channels <= 2 => {
+                Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
+            }
             Codec::Other(name) if name.starts_with("pcm_") => {
                 Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
             }
@@ -1328,6 +1332,28 @@ mod tests {
         let coding = source.demux.audio_coding(info.index);
         assert!(coding.block_align > 0);
         let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+    }
+
+    #[test]
+    fn tta_decodes_natively_and_equals_the_bridge_except_for_surround() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in ["tta-mono8.tta", "tta-stereo16.tta", "tta-stereo24.tta"] {
+            let (native, bridge) = native_and_bridge_pcm(&root.join(name), "tta");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+        let path = root.join("tta-surround16.tta");
+        let source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        assert_eq!(info.channels, 6);
+        let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
         assert_eq!(decoder.backend(), "ffmpeg");
     }
 

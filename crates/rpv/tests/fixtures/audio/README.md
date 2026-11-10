@@ -110,3 +110,6 @@ f -i adpcm-ms.avi -c:a copy -f asf adpcm-ms.asf
 f -i ../../../../rpv-mp3/tests/data/layer12/synth.mp1 -c:a copy mp1.mka
 cp ../../../../rpv-mp3/tests/data/layer12/synth.mp1 mp1.mp1
 ```
+
+`tta-*.tta` are copies of `crates/rpv-tta/tests/data/{mono8,stereo16,stereo24,surround16}.tta`
+(FFmpeg's TTA encoder; see `generate.sh` there). Surround stays on the bridge.

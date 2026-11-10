@@ -1540,6 +1540,7 @@ dependencies = [
  "rpv-theora",
  "rpv-truehd",
  "rpv-ts",
+ "rpv-tta",
  "rpv-vc1",
  "rpv-vkvideo",
  "rpv-vobsub",
@@ -1896,6 +1897,13 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-probe",
+]
+
+[[package]]
+name = "rpv-tta"
+version = "0.1.0"
+dependencies = [
+ "rpv-core",
 ]
 
 [[package]]
