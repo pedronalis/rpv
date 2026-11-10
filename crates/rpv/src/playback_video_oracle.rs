@@ -31,7 +31,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 22] {
+pub(super) fn fixtures() -> [&'static str; 23] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -59,6 +59,8 @@ pub(super) fn fixtures() -> [&'static str; 22] {
         "rpv-h264sw/tests/data/yuv444p10le-cavlc-tools.h264",
         "rpv-h264sw/tests/data/yuv444p-cabac-lossless.h264",
         "../test-data/h264.mkv",
+        // MS-MPEG-4 v3 with the DivX ;-) 3.11 fourcc and MP3 audio.
+        "rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi",
     ]
 }
 const AV1: &str = "rpv-av1sw/tests/data/tiny.ivf";
@@ -152,6 +154,16 @@ pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
         }
         Codec::Other(name) if name == "dnxhd" => {
             reference(rpv_dnxhd::Decoder::new(), info, packets, false, |_| Ok(()))
+        }
+        Codec::Other(_) if rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).is_some() => {
+            let version = rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).unwrap();
+            reference(
+                rpv_mpeg4v::msmpeg4::Decoder::new(version, info.width, info.height).unwrap(),
+                info,
+                packets,
+                false,
+                |_| Ok(()),
+            )
         }
         Codec::Vc1 => reference(
             rpv_vc1::Decoder::new(info).unwrap(),

@@ -3,7 +3,8 @@
 //! The reference is FFmpeg's C path (`-flags +bitexact`). The plain CLI on
 //! x86 swaps in approximate SIMD kernels for the no-rounding half-pel average
 //! that version 3 flip-flop pictures use, which moves chroma by one LSB on a
-//! few blocks (`v3-noise-q31-g300.avi` shows it from its third picture).
+//! few blocks (`v3-noise-q31-g300.avi` and `v3-div3-mp3.avi` show it from their third
+//! picture).
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -86,7 +87,7 @@ fn fixtures_match_the_reference_frames() {
     let dir = root().join("crates/rpv-mpeg4v/tests/data/msmpeg4");
     let files = support::oracle::verify_corpus(&dir, include_str!("data/msmpeg4/SHA256SUMS"))
         .expect("pinned fixtures");
-    assert_eq!(files.len(), 10);
+    assert_eq!(files.len(), 11);
     let mut versions = Vec::new();
     for path in files {
         let want: Vec<String> = std::fs::read_to_string(path.with_extension("md5"))
@@ -170,7 +171,8 @@ fn fixtures_against_the_default_cli() {
             equal(&ours, &cli),
             cli.len()
         );
-        if name != "v3-noise-q31-g300.avi" {
+        // Version 3 flip-flop pictures with half-pel chroma: see the top.
+        if !["v3-noise-q31-g300.avi", "v3-div3-mp3.avi"].contains(&name.as_str()) {
             assert_eq!(ours, cli, "{name}");
         }
     }

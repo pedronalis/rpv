@@ -514,3 +514,22 @@ fn dsd64_plays_to_the_end_through_the_media_worker() {
     });
     assert!(media.current.is_some());
 }
+
+#[test]
+fn divx3_avi_plays_to_the_end_through_the_media_worker() {
+    // DivX ;-) 3.11 fourcc (MS-MPEG-4 v3) with MP3 audio: 30 pictures at 25 fps,
+    // the muxer skipped timestamp 1, so the last one is at 30/25 s.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi");
+    let media = Decoder::open(&path).unwrap();
+    assert_eq!(media.video.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    let last = media.current.as_ref().expect("a presented picture").pts();
+    let at = seconds(last, media.time_base);
+    assert!((at - 30.0 / 25.0).abs() < 1e-6, "last picture at {at}");
+}

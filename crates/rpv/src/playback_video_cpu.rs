@@ -49,6 +49,7 @@ impl Native for rpv_mpeg4v::Decoder {
         self.drain()
     }
 }
+impl Native for rpv_mpeg4v::msmpeg4::Decoder {}
 
 /// Feeds `rpv-hevcsw` several access units per call, so pictures that do not
 /// depend on each other are reconstructed in parallel. The batch never spans
@@ -226,6 +227,14 @@ impl Software {
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
+            }
+            // MS-MPEG-4 v1/v2/v3 (MP41/MP42/MP43/DIV3 and relatives).
+            Codec::Other(_) if rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).is_some() => {
+                let version = rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).unwrap();
+                match rpv_mpeg4v::msmpeg4::Decoder::new(version, info.width, info.height) {
+                    Ok(d) => Box::new(d),
+                    Err(_) => return Self::bridge(info),
+                }
             }
             _ => return Self::bridge(info),
         };

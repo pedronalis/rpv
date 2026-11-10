@@ -39,6 +39,10 @@ data = data.replace(old, struct.pack("<II", 201, 137))
 open(path, "wb").write(data)
 PY
 done
+# What the real DivX ;-) 3.11 rips look like: DIV3 fourcc with MP3 audio.
+nice -n 19 "$ff" -v error -y -f lavfi -i testsrc2=size=320x240:rate=25 \
+    -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1.2 -c:v msmpeg4 -q:v 10 -g 25 \
+    -vtag DIV3 -c:a libmp3lame -b:a 32k -fflags +bitexact -flags +bitexact "$out/v3-div3-mp3.avi"
 # Expected frames from FFmpeg's C reference path: without +bitexact its x86
 # no-rounding half-pel kernels average approximately (see the test).
 for f in "$out"/*.avi; do
