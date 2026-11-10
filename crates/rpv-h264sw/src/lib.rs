@@ -437,7 +437,7 @@ struct Job {
     lists1: Vec<Vec<u32>>,
     colocated: Vec<Option<(usize, bool)>>,
     use_weights: Vec<bool>,
-    /// The x264 build the stream names (`Parser::x264_build`).
+    /// The x264 build named by the last SEI before this picture.
     x264_build: Option<u32>,
     out: Completion,
     cancel: Arc<AtomicBool>,
@@ -1395,14 +1395,9 @@ impl Decoder {
                     }
                     let slot = pic.slot;
                     let missing = pic.missing;
-                    let (decoded, job) = prepare(
-                        &self.slots,
-                        &sps,
-                        &pps,
-                        pic,
-                        &self.cancel,
-                        self.parser.x264_build(),
-                    )?;
+                    let x264_build = pic.x264_build;
+                    let (decoded, job) =
+                        prepare(&self.slots, &sps, &pps, pic, &self.cancel, x264_build)?;
                     if let Some(job) = job {
                         if self.parallel() {
                             self.spawn(job, bytes);
@@ -1925,6 +1920,7 @@ mod tests {
             missing: false,
             keyframe: false,
             recovery: None,
+            x264_build: None,
         }
     }
 

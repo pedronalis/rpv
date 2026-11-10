@@ -231,6 +231,7 @@ mod tests {
             missing: false,
             keyframe: false,
             recovery: None,
+            x264_build: None,
         }
     }
     #[test]

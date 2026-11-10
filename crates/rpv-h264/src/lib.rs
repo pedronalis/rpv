@@ -49,6 +49,8 @@ pub struct Picture {
     /// An all-intra picture of a packet the container flags as a keyframe.
     pub keyframe: bool,
     pub recovery: Option<sei::RecoveryPoint>,
+    /// The x264 build named by the last SEI before this picture started (FFmpeg's `x264_build`).
+    pub x264_build: Option<u32>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {

@@ -44,6 +44,7 @@ struct Pending {
     /// as a keyframe.
     keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
+    x264_build: Option<u32>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -171,13 +172,6 @@ impl Parser {
     pub fn reorder_depth(&self) -> usize {
         self.best_effort.depth
     }
-    /// The x264 build named by the latest user data unregistered SEI seen
-    /// (`x264 - core N`), which software decoders use to reproduce known
-    /// encoder deviations as FFmpeg does; kept across resets like FFmpeg
-    /// keeps it across a flush.
-    pub fn x264_build(&self) -> Option<u32> {
-        self.x264_build
-    }
     /// The pending access unit is an all-intra picture of a packet the
     /// container flags as a keyframe: where a seek resumes when it lands
     /// on no IDR or recovery point.
@@ -301,6 +295,7 @@ impl Parser {
                         keyframe: pkt.keyframe,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
+                        x264_build: self.x264_build,
                         slices: Vec::new(),
                         slice: slice.clone(),
                         params: Params { sps, pps },
@@ -360,6 +355,7 @@ impl Parser {
             all_intra,
             keyframe,
             recovery,
+            x264_build,
             hdr,
         } = pending;
         let sps = &p.sps;
@@ -436,6 +432,7 @@ impl Parser {
                         missing: true,
                         keyframe: false,
                         recovery: None,
+                        x264_build,
                     }));
                     self.dpb.push(e);
                     frame = (frame + 1) % max;
@@ -471,6 +468,7 @@ impl Parser {
             missing: false,
             keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
+            x264_build,
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
             self.output_all(out);
