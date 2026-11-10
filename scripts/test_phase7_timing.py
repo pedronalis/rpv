@@ -178,3 +178,103 @@ class ImageTimingTests(unittest.TestCase):
             self.assertEqual(result['milliseconds']['total_ns']['median'],.1)
             self.assertEqual(result['by_frame_kind']['fresh']['milliseconds']['total_ns']['median'],3)
             self.assertEqual(result['by_frame_kind']['repeat']['rows'],2)
+
+class LightweightTimingWaitTests(unittest.TestCase):
+    def test_blocked_wait_does_not_rehash_candidate_before_sleeping(self):
+        import json, tempfile, types
+        from unittest.mock import patch
+        class Window:
+            def update(self, *args): return False
+        modules = types.SimpleNamespace(ReadyWindow=Window)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'candidate').mkdir()
+            manifest = {'sha256': 'candidate', 'files': {}}
+            (root/'candidate/manifest.json').write_text(json.dumps(manifest))
+            with patch.object(timing,'OUT',root), patch.object(timing,'load',return_value=modules), \
+                 patch.object(timing,'verify_admission') as verify, \
+                 patch.object(timing,'capture_snapshot',side_effect=timing.episode.GpuUnavailable('prior proof pending')), \
+                 patch.object(timing.time,'sleep',side_effect=[None]*19+[KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    timing.wait_main(manifest,[{'name':'test'}])
+                verify.assert_not_called()
+
+    def test_active_capture_waiter_blocks_before_dependency_verification(self):
+        import json, tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);capture=root/'capture.json'
+            capture.write_text(json.dumps({'player':'player','player_sha256':'candidate'}))
+            manifest=dict(capture_manifest=str(capture),capture_sha256=timing.captures.sha(capture),binary='player',sha256='candidate')
+            with patch.object(timing,'status',return_value='ActiveState=active\nMainPID=123\nResult=success\n'), \
+                 patch.object(timing.captures,'require_capture') as verify:
+                with self.assertRaises(timing.episode.GpuUnavailable):timing.capture_snapshot(manifest)
+                verify.assert_not_called()
+
+    def test_pin_watch_detects_same_size_change_with_restored_mtime(self):
+        import os, tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'candidate').mkdir()
+            manifest=root/'candidate/manifest.json';manifest.write_text('{}')
+            pin=root/'pin';pin.write_bytes(b'aaaa');before=pin.stat()
+            with patch.object(timing,'OUT',root):watch=timing.PinWatch({'files':{str(pin):'hash'}})
+            pin.write_bytes(b'bbbb');os.utime(pin,ns=(before.st_atime_ns,before.st_mtime_ns))
+            with self.assertRaisesRegex(AssertionError,'pinned timing input changed'):watch.check()
+
+    def test_lost_availability_during_final_hash_blocks_pmon_and_player(self):
+        import json, tempfile, types
+        from unittest.mock import patch
+        class Window:
+            def update(self,*args):return True
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'candidate').mkdir();manifest={'sha256':'candidate','files':{}}
+            (root/'candidate/manifest.json').write_text(json.dumps(manifest))
+            modules=types.SimpleNamespace(ReadyWindow=Window,monitored_attempt=lambda *args:None)
+            with patch.object(timing,'OUT',root),patch.object(timing,'load',return_value=modules), \
+                 patch.object(timing,'verify_admission') as verify, \
+                 patch.object(timing,'capture_snapshot',side_effect=[{'service':'same'},timing.episode.GpuUnavailable('display changed'),KeyboardInterrupt]), \
+                 patch.object(modules,'monitored_attempt') as launch,patch.object(timing.time,'sleep'):
+                with self.assertRaises(KeyboardInterrupt):timing.wait_main(manifest,[{'name':'test'}])
+                verify.assert_called_once_with(manifest)
+                launch.assert_not_called()
+
+    def test_capture_service_identity_change_restarts_qualification(self):
+        import json, tempfile, types
+        from unittest.mock import patch
+        class Window:
+            def __init__(self):self.calls=0
+            def update(self,*args):
+                self.calls+=1
+                return self.calls>=3
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'candidate').mkdir();manifest={'sha256':'candidate','files':{}}
+            (root/'candidate/manifest.json').write_text(json.dumps(manifest))
+            modules=types.SimpleNamespace(ReadyWindow=Window,monitored_attempt=lambda *args:None)
+            with patch.object(timing,'OUT',root),patch.object(timing,'load',return_value=modules), \
+                 patch.object(timing,'verify_admission') as verify, \
+                 patch.object(timing,'capture_snapshot',side_effect=[{'service':'first'},{'service':'first'},{'service':'second'}]), \
+                 patch.object(modules,'monitored_attempt') as launch, \
+                 patch.object(timing.time,'sleep',side_effect=[None,None,KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):timing.wait_main(manifest,[{'name':'test'}])
+                verify.assert_not_called();launch.assert_not_called()
+
+    def test_light_wait_translates_the_real_foreign_probe_unavailable_class(self):
+        import json,tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);folder=root/'attempt-capture';folder.mkdir();(folder/'shots').mkdir()
+            state,result,capture,_=ImageTimingTests().fixture()
+            state['folder']=str(folder);capture['player']='player'
+            path=root/'manifest.json';path.write_text(json.dumps(capture))
+            manifest=dict(capture_manifest=str(path),capture_sha256=timing.captures.sha(path),binary='player',sha256='candidate')
+            (root/'state.json').write_text(json.dumps(state));(folder/'result.json').write_text(json.dumps(result))
+            for row in capture['cases']:
+                for renderer in ('rpv','mpv'):
+                    (folder/'shots'/(row['id']+'-'+renderer+'.png')).write_bytes(b'image')
+                    (folder/(row['id']+'-'+renderer+'.log')).write_bytes(b'log')
+            with patch.object(timing.captures,'OUT',root), \
+                 patch.object(timing,'status',return_value='ActiveState=inactive\nMainPID=0\nResult=success\nInvocationID=one\n'), \
+                 patch.object(timing.episode,'require_gpu_available'), \
+                 patch.object(timing.captures.audio.base,'require_no_probe',side_effect=timing.captures.audio.base.episode.GpuUnavailable('probe active')):
+                with self.assertRaises(timing.episode.GpuUnavailable):
+                    timing.capture_snapshot(manifest,verify_dependencies=False)

@@ -724,3 +724,30 @@ The player test independently compares every remux payload to the pinned origina
 RIFF follow-up: known video tags are ASCII case-insensitive, unknown spellings are preserved, and DVR maps to MPEG2. AVI derives MPEG-4 key flags from VOP headers even when idx1 disagrees, following the [FFmpeg parser output policy](https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0/libavformat/demux.c). Both AVI seek modes share anchor selection with at most 4096 candidate probes/256 KiB across the entire operation; exceeding the bound fails explicitly before committing any seek state. The post-review pktcmp repetition is 104 positive files/294087 identical packets/zero differences, plus the same explicit no-A/V negative.
 
 Evidence is under `target/phase4-player-20261109`: `external-results.json`, per-frame hashes, `external-exclusions.json`, `packets-postreview/results.json`, normal/check logs, red/green regressions, per-crate fuzz source snapshots, and `frozen/` with source, normal fixtures, binaries and complete quiet-run logs. Protected graphical candidates and their 1954 pins stay unchanged. Phase 4 as a whole remains open for the other codecs and 1080p/4K real-time measurements.
+
+## Abertura ASS do Bokurano — pixels exatos
+
+A fixture `crates/rpv-assrender/tests/fixtures/bokurano-opening.ass` contém só os
+Dialogue 53/54 relatados pelo Pedro. Não exige o episódio. A prova opt-in exige
+`cc`, headers/libass, `sha256sum` e a face Trebuchet MS cujo SHA está na referência;
+fonte ausente ou diferente reprova explicitamente. A suíte comum continua sem
+exigir fontes proprietárias. Os testes geométricos comuns cobrem vazados nos dois
+sentidos e preservam componentes de desenho com sentidos opostos.
+
+```sh
+python3 scripts/cpu-proof-guard.py --heavy -- env RPV_KARAOKE_OUTPUT="$PWD/target/ass-opening-proof" cargo test --release -p rpv-assrender --test karaoke bokurano_opening_libass_and_exact_pixels -j4 -- --ignored --nocapture
+```
+
+São 253 instantes em 2560×1440: 167 dos eventos originais, incluindo 29,9–37,8 s
+a cada 100 ms e 32,5 s, e 86 da variante `\k` da linha 53. A original já contém
+`\kf` e `\ko`. O hash compara **todos os pixels RGBA** da faixa y=0–200, que contém
+a tinta inteira; a fixture registra o SHA da fonte. Sem modo de atualizar goldens.
+Separadamente, cada instante exige ao menos 98% dos pixels da união da tinta a
+até 12/255 do libass. Isso não alega rasterização bit-idêntica ao libass.
+O recibo `exact-pixels.json` só nasce após todos os instantes passarem.
+
+A entrada funcional de fase 3 executa essa guarda por `cpu-proof-guard.py` antes
+de adquirir o isolado. O manifesto novo precisa trazer `ass_pixel_test_binary`
+incluído em `files`. Retorno 75 preserva a tentativa e cede ao timing/player real;
+zero testes ou ausência de recibo não autorizam capturas. Manifestos históricos
+continuam associados aos binários com os quais foram medidos.

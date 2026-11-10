@@ -333,3 +333,27 @@ Ordem do Claude após6879804/45de027: concluir o que falta de7.5/7.6 offscreen, 
 - Regressões vermelho→verde cobrem: captura incompleta/candidato incorreto, comando sem qualidade, Path do binário, unit de áudio usada por engano, descarte de pós-check ambiental como falha, cleanup que não reaproveitava o filho e catálogo que reutilizava H.264 sob rótulo4K. Probe rejeita codec/resolução/FPS/faixa/duração incorretos; perfil rejeita dados corrompidos e separa fresh/repeat. SIGTERM durante registro da unidade encerra somente o filho possuído.16 testes novos e52 Python afetados verdes (`/tmp/quiet-run-uupwbuhc.log`); revisão independente somente leitura sem bloqueadores remanescentes. A exigência inicial equivocada do revisor de upload rico para SubRip foi retirada após conferir os dois caminhos reais.
 - Checker reconstruído fresco e congelado, SHA **ff64c6a3cecc4828c8a75d5c9be155c5369c22c9374e53ac2433fd0fb1c3d451**; mantém desvio **total≤10ms**, zero perdas/cadências/relatórios ausentes. Jitter explicado não altera o gate. Falha real interrompe a sequência; interrupção ambiental preserva parcial e reinicia qualificação, inclusive se ocorre depois do checker passar.
 - Manifesto `target/phase7/timing-20261109/candidate/manifest.json`, SHA **64c936abb3a8261864538b551ebe41d6be519b882e6d9d97132aa89beb266d28**,1095 pins conferidos, fontes/helpers/checker preservados. Preparo CPU28s; reprodução líquida prevista7691,872s, aproximadamente2h08 mais inicialização/qualificação e a espera anterior; custo externoUS$0. Serviço `rpv-phase7-timing-wait.service`, PID1831128/invocation54a9b93991274809ae443e698a377107, nice19/CPU0–3/quota30%/512MiB/sem swap. **WAITING, passed=[]**, admitido somente depois das capturas. Não há timing7.8 aprovado. Estado final será `PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE`; revisão visual e HDR físico continuam separados.
+
+## Candidata com leitura de áudio corrigida — 09/11
+
+- Fonte privada `e09c6fa`, sobre `5e9d31d`, muda somente o horizonte de leitura
+  de áudio e suas regressões. RED fresco; 126 testes de biblioteca, reprodução
+  real Guin/FLAC, Clippy, fmt e release verdes em build limpo com target
+  exclusivo (`/tmp/quiet-run-ytq4ohvp.log`). Novo player SHA-256
+  `2948d0b1dc6e03278f534de7610621cdc6bdcf9e5154d49eb603349b1dd23da2`.
+- A primeira compilação compartilhada incorporou um shader OSD de outra versão,
+  com quatro campos de Screen em vez dos cinco da fonte HDR. Foi rejeitada
+  antes de qualquer execução GPU. O guard agora define seu cache por checkout
+  real, e o coletor exige o mesmo target usado pelo produtor. Teste do defeito
+  vermelho→verde; 120 testes Python afetados e revisão independente verdes.
+- Após recompilar isoladamente, foram conferidas **101 fontes GPU iguais e
+  47 SPVs embutidos byte-idênticos** aos históricos. Os 16 relatórios numéricos
+  continuam ligados ao checker production imutável, sem atribuir sua execução
+  ao novo player. Um helper histórico alterado depois da prova foi recuperado
+  pelo SHA a partir do Git; manifesto e relatórios antigos permanecem intactos.
+- Proveniência e promoção em
+  `target/phase3-8/guin14-investigation-20261109/downstream-read-ahead/isolated-build-v2/`:
+  `image-production-lineage.json`, `promotion.json` (1.519 pins conferidos) e
+  `armed-commands.json`. Capturas `manifest-v12.json` e timing 7.8 usam o novo
+  SHA, com o manifesto production histórico separado. Esperas armadas depois
+  de 3.8 e A.3; capturas/timing novos ainda pendentes. Sem instalação ou push.

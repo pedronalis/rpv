@@ -199,7 +199,6 @@ def require_audio_gpu(manifest, *, owns_isolate=False):
 
 def main():
     manifest = json.loads((OUT / 'candidate/manifest.json').read_text())
-    episode.verify_candidate(manifest)
     catalog = validate_catalog(json.loads((OUT / 'media.json').read_text()))
     item = next(m for m in catalog if m['name'] == sys.argv[1])
 
@@ -218,6 +217,7 @@ def main():
         guard.proof = types.SimpleNamespace(require_gpu_available=require, GpuUnavailable=episode.GpuUnavailable)
         os.environ['RPV_NATIVE_AUDIO_GUARDED'] = '1'
         return guard.run_guard([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    episode.verify_candidate(manifest)
     result_path = Path(sys.argv[sys.argv.index('--result')+1]) if '--result' in sys.argv else None
     verify_source(item,result_path,manifest)
     episode.START_ISOLATE = isolate_start(item)

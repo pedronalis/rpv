@@ -203,9 +203,12 @@ def isolate_command(folder):
 
 
 def highrate_mode(folder):
-    namespace = {'json': json, 'run': run, 'TARGET': folder, 'PREFIX': 'display'}
-    exec((ROOT / 'target/phase2-dpms-supervisor/frozen/highrate-mode.py').read_text(), namespace)
-    namespace['set_highrate_mode'](165)
+    import importlib.util
+    path = ROOT / 'scripts/phase3-output-mode.py'
+    spec = importlib.util.spec_from_file_location('isolated_output_mode', path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.configure(folder, run, ROOT / 'target/phase2-dpms-supervisor/frozen/highrate-mode.py')
 
 
 def configure_compositors(sid, folder):

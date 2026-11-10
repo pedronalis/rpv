@@ -87,7 +87,8 @@ def monitored_attempt(item, result, path):
 def main():
     manifest=json.loads((OUT/'candidate/manifest.json').read_text())
     media=proof.validate_catalog(json.loads((OUT/'media.json').read_text()))
-    proof.episode.verify_candidate(manifest)
+    cpu=load('audio_wait_cpu_watch','cpu-proof-guard.py')
+    watch=cpu.FileWatch(manifest,OUT/'candidate/manifest.json')
     state=dict(state='WAITING',candidate=manifest['sha256'],source=manifest['source'],passed=[])
     for item in media:
         window=wait.ReadyWindow()
@@ -95,7 +96,7 @@ def main():
         while True:
             for alert in (ROOT/'target/GPU-XID-STOP', Path.home()/'.local/share/hypr-isolado/run/XID-ALERT'):
                 if alert.exists(): raise RuntimeError('Xid alert: stop all GPU work')
-            proof.episode.verify_candidate(manifest)
+            watch.check()
             assert json.loads((OUT/'candidate/manifest.json').read_text())==manifest, 'candidate changed'
             allowed=False
             try:

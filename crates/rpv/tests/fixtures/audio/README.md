@@ -94,3 +94,36 @@ alignment/bitrate in ASF, AVI and Matroska A_MS/ACM. Generate each with:
 /usr/bin/ffmpeg -nostdin -v error -threads 1 -i container.asf \
   -map 0:a:0 -c:a copy -f matroska -n wma.mka
 ```
+
+ADPCM and MPEG Layer I fixtures (FFmpeg 8.1.3, synthetic chirps, 44.1 kHz stereo
+0.12 s / 22.05 kHz mono 0.15 s, `-threads 1`):
+
+```sh
+f() { /usr/bin/ffmpeg -v error -nostdin -threads 1 -y "$@"; }
+CH2="aevalsrc=0.6*sin(2*PI*(300+900*t)*t)|0.5*sin(2*PI*(200+1500*t)*t):s=44100:d=0.12:c=stereo"
+CH1="aevalsrc=0.6*sin(2*PI*(300+900*t)*t)+0.3*sin(2*PI*3100*t):s=22050:d=0.15"
+f -f lavfi -i "$CH1" -c:a adpcm_ima_wav -block_size 256 adpcm-ima.wav
+f -f lavfi -i "$CH1" -c:a adpcm_ms -block_size 256 adpcm-ms.wav
+f -f lavfi -i "$CH2" -c:a adpcm_ima_wav adpcm-ima.avi   # and adpcm-ima.mka
+f -f lavfi -i "$CH2" -c:a adpcm_ms adpcm-ms.avi         # and adpcm-ms.mka
+f -i adpcm-ms.avi -c:a copy -f asf adpcm-ms.asf
+f -i ../../../../rpv-mp3/tests/data/layer12/synth.mp1 -c:a copy mp1.mka
+cp ../../../../rpv-mp3/tests/data/layer12/synth.mp1 mp1.mp1
+```
+
+`tta-*.tta` are copies of `crates/rpv-tta/tests/data/{mono8,stereo16,stereo24,surround16}.tta`
+(FFmpeg's TTA encoder; see `generate.sh` there). Surround stays on the bridge.
+
+`wma-lsp-reservoir.asf` and `wmav1-lsp-reservoir.asf` remux, without recoding, two
+synthetic WMA streams written by `crates/rpv-wma/tests/common/synth.rs` (FFmpeg's WMA
+encoder never emits LSP exponents, variable block lengths or the bit reservoir). The v2
+stream uses LSP exponents, five block sizes, noise coding and mid/side stereo; the v1 stream
+is mono LSP with the reservoir. Generate each with:
+
+```sh
+D=../../../../rpv-wma/tests/data
+/usr/bin/ffmpeg -nostdin -v error -threads 1 -i $D/synth-v2-lsp-var-res-44k-stereo.wav \
+  -c:a copy -f asf -n wma-lsp-reservoir.asf
+/usr/bin/ffmpeg -nostdin -v error -threads 1 -i $D/synth-v1-lsp-res-16k-mono.wav \
+  -c:a copy -f asf -n wmav1-lsp-reservoir.asf
+```

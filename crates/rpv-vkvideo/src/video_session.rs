@@ -209,6 +209,17 @@ impl VideoSession {
         image: &Arc<Image>,
         buffer: Buffer,
     ) -> Result<bool> {
+        self.submit_reusing(info, bound, image, buffer)
+            .map(|(successful, _buffer)| successful)
+    }
+    /// Return the bitstream only after its GPU readers have completed.
+    pub fn submit_reusing(
+        &mut self,
+        info: &vk::VideoDecodeInfoKHR<'_>,
+        bound: &[vk::VideoReferenceSlotInfoKHR<'_>],
+        image: &Arc<Image>,
+        buffer: Buffer,
+    ) -> Result<(bool, Buffer)> {
         let ctx = &self.ctx;
         unsafe {
             ctx.device
@@ -340,7 +351,7 @@ impl VideoSession {
         {
             successful &= !FAILED_QUERY.take();
         }
-        Ok(successful)
+        Ok((successful, buffer))
     }
     pub fn frame(
         &self,

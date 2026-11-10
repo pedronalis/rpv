@@ -13,6 +13,7 @@ enum Inner {
     Dts(Box<rpv_dts::Decoder>),
     TrueHd(Box<rpv_truehd::Decoder>),
     Vorbis(Box<rpv_vorbis::Decoder>),
+    Wma(Box<rpv_wma::Decoder>),
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
 }
@@ -25,6 +26,7 @@ impl Inner {
             Self::Dts(d) => d.as_mut(),
             Self::TrueHd(d) => d.as_mut(),
             Self::Vorbis(d) => d.as_mut(),
+            Self::Wma(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
         }
@@ -74,7 +76,7 @@ impl Decoder {
         if info.time_base.num <= 0 || info.time_base.den <= 0 {
             return Err(Error::Invalid("invalid audio time base".into()));
         }
-        let inner = match Self::native(info, trim, at_start) {
+        let inner = match Self::native(info, trim, at_start, coding) {
             Ok(inner) => inner,
             Err(Error::Unsupported(_)) => Inner::Bridge(Self::bridge(info, coding)?),
             Err(error) => return Err(error),
@@ -157,7 +159,12 @@ impl Decoder {
         }
         BridgeAudioDecoder::with_coding(&info, coding)
     }
-    fn native(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Inner> {
+    fn native(
+        info: &StreamInfo,
+        trim: Option<AudioTrim>,
+        at_start: bool,
+        coding: AudioCoding,
+    ) -> Result<Inner> {
         Ok(match &info.codec {
             Codec::Aac => {
                 let mut decoder = rpv_aac::Decoder::new(info)?;
@@ -188,11 +195,30 @@ impl Decoder {
                 }
                 Inner::Native(Box::new(decoder))
             }
+            // MPEG audio Layer I: the same decoder handles all three layers per frame header.
+            Codec::Other(name) if name == "mp1" => {
+                let mut decoder = rpv_mp3::Decoder::new(info)?;
+                if trim.is_some() || !at_start {
+                    decoder.set_gapless(false);
+                }
+                Inner::Native(Box::new(decoder))
+            }
             Codec::Vorbis => Inner::Vorbis(Box::new(rpv_vorbis::Decoder::new(info)?)),
             Codec::Alac => Inner::Native(Box::new(rpv_alac::Decoder::new(info)?)),
             Codec::Dts => Inner::Dts(Box::new(rpv_dts::Decoder::new(info)?)),
             Codec::TrueHd => Inner::TrueHd(Box::new(rpv_truehd::Decoder::new(info)?)),
             Codec::Pcm => Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?)),
+            Codec::Other(name) if name == "adpcm_ima_wav" || name == "adpcm_ms" => {
+                Inner::Native(Box::new(rpv_adpcm::Decoder::new(info, coding.block_align)?))
+            }
+            // WMA v1/v2; Pro, Lossless and Voice stay with the bridge.
+            Codec::Other(name) if name == "wmav1" || name == "wmav2" => {
+                Inner::Wma(Box::new(rpv_wma::Decoder::new(info, coding)?))
+            }
+            // The native path maps mono and stereo only; surround stays with the bridge.
+            Codec::Other(name) if name == "tta" && info.channels <= 2 => {
+                Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
+            }
             Codec::Other(name) if name.starts_with("pcm_") => {
                 Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
             }
@@ -260,12 +286,16 @@ impl Decoder {
         self.collect()
     }
     fn recover(&mut self) {
-        if self.backend() == "native"
-            && let Ok(inner) = Self::native(&self.info, self.trim, false)
-        {
-            self.inner = inner;
-        } else {
-            self.inner.decoder().flush();
+        // The WMA decoder drops its bit reservoir itself and keeps the overlap, as FFmpeg
+        // does; a fresh one would lose that overlap and skip two more frames of start delay.
+        if !matches!(self.inner, Inner::Wma(_)) {
+            if self.backend() == "native"
+                && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
+            {
+                self.inner = inner;
+            } else {
+                self.inner.decoder().flush();
+            }
         }
         self.head_skip = 0;
         self.packet_padding = None;
@@ -291,6 +321,8 @@ impl Decoder {
             Inner::Opus(decoder) if decoder.head().mapping_family == 255 => None,
             Inner::Opus(_) => common(),
             Inner::Vorbis(_) => common(),
+            // Mono or stereo only.
+            Inner::Wma(_) => common(),
             Inner::Native(_) => match self.info.codec {
                 Codec::Alac if channels == 4 => Some(0x107),
                 Codec::Alac | Codec::Flac | Codec::Vorbis | Codec::Mp2 | Codec::Mp3 => common(),
@@ -386,6 +418,11 @@ impl Decoder {
     pub fn finish(&mut self) -> Result<()> {
         let result = match &mut self.inner {
             Inner::Bridge(decoder) => decoder.finish(),
+            // The overlap tail of the last frame, as FFmpeg's drain.
+            Inner::Wma(decoder) => {
+                decoder.finish();
+                Ok(())
+            }
             _ => Ok(()),
         }
         .and_then(|()| self.collect());
@@ -592,66 +629,128 @@ mod tests {
     }
 
     #[test]
-    fn wave_block_audio_fallback_preserves_parameters_and_pcm_in_every_container() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        for name in ["container.asf", "wma.avi", "wma.mka"] {
+    fn wma_in_asf_avi_and_matroska_decodes_natively_within_tolerance_of_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for (name, codec) in [
+            ("container.asf", "wmav2"),
+            ("wma.avi", "wmav2"),
+            ("wma.mka", "wmav2"),
+            ("wma-lsp-reservoir.asf", "wmav2"),
+            ("wmav1-lsp-reservoir.asf", "wmav1"),
+        ] {
             let path = root.join(name);
-            let mut source = crate::playback_source::open(&path).unwrap();
-            let mut reference = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
-            let info = source
-                .demux
-                .streams()
-                .iter()
-                .find(|s| s.kind == StreamKind::Audio)
-                .unwrap()
-                .clone();
-            let expected = reference
-                .streams()
-                .iter()
-                .find(|s| s.kind == StreamKind::Audio)
-                .unwrap()
-                .clone();
+            // Every container carries the WAVEFORMATEX block alignment and bit rate.
+            let source = crate::playback_source::open(&path).unwrap();
+            let reference = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+            let audio = |streams: &[StreamInfo]| {
+                streams
+                    .iter()
+                    .find(|s| s.kind == StreamKind::Audio)
+                    .unwrap()
+                    .index
+            };
             assert_eq!(source.backend, "native");
-            assert_eq!(info.codec, Codec::Other("wmav2".into()));
-            let coding = source.demux.audio_coding(info.index);
+            let coding = source.demux.audio_coding(audio(source.demux.streams()));
             assert!(
                 coding.block_align > 0 && coding.bit_rate > 0,
                 "{name}: {coding:?}"
             );
-            assert_eq!(coding, reference.audio_coding(expected.index), "{name}");
+            assert_eq!(
+                coding,
+                reference.audio_coding(audio(reference.streams())),
+                "{name}"
+            );
             assert_eq!(source.demux.audio_coding(u32::MAX), AudioCoding::default());
             assert_eq!(reference.audio_coding(u32::MAX), AudioCoding::default());
-            let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
-            let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
-            assert_eq!(actual.backend(), "ffmpeg");
-            let mut outputs = Vec::new();
-            for (decoder, demux, index) in [
-                (&mut actual, source.demux.as_mut(), info.index),
-                (
-                    &mut oracle,
-                    &mut reference as &mut dyn Demuxer,
-                    expected.index,
-                ),
-            ] {
-                let mut pcm = Vec::new();
-                while let Some(packet) = demux.read_packet().unwrap() {
-                    if packet.stream == index {
-                        decoder.send(&packet, None).unwrap();
-                        while let Some(frame) = decoder.receive().unwrap() {
-                            pcm.extend(frame.samples);
-                        }
-                    }
-                }
-                decoder.finish().unwrap();
-                while let Some(frame) = decoder.receive().unwrap() {
-                    pcm.extend(frame.samples);
-                }
-                outputs.push(pcm);
-            }
-            assert!(!outputs[0].is_empty(), "{name}");
-            assert!(outputs[0].iter().all(|value| value.is_finite()), "{name}");
-            assert_eq!(outputs[0], outputs[1], "{name}");
+            let (native, bridge) = native_and_bridge_pcm(&path, codec);
+            assert!(native.len() > 10_000, "{name}");
+            assert!(native.iter().any(|sample| sample.abs() > 0.05), "{name}");
+            assert_eq!(native.len(), bridge.len(), "{name}");
+            // MDCT float decoding: a few ULPs from FFmpeg (see rpv-wma's oracle).
+            let peak = native
+                .iter()
+                .zip(&bridge)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(peak <= 2e-6, "{name}: peak {peak}");
         }
+    }
+
+    #[test]
+    fn a_corrupt_wma_packet_keeps_the_decoder_state_like_ffmpeg() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/wma-lsp-reservoir.asf");
+        let mut source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let coding = source.demux.audio_coding(info.index);
+        let mut packets = Vec::new();
+        while let Some(packet) = source.demux.read_packet().unwrap() {
+            if packet.stream == info.index {
+                packets.push(packet);
+            }
+        }
+        let corrupt = packets.len() / 2;
+        packets[corrupt].data.fill(0xff);
+        // rpv-wma continuing past the error is what FFmpeg outputs (rpv-wma's oracle).
+        let mut reference = rpv_wma::Decoder::new(&info, coding).unwrap();
+        let mut expected = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            match reference.decode_packet(&packet.data) {
+                Ok(samples) => expected.extend(samples),
+                Err(Error::Invalid(_)) => assert_eq!(index, corrupt),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        expected.extend(reference.drain());
+        let mut decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        let mut actual = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let result = decoder.send(packet, None);
+            assert_eq!(result.is_err(), index == corrupt, "packet {index}");
+            while let Some(frame) = decoder.receive().unwrap() {
+                actual.extend(frame.samples);
+            }
+        }
+        decoder.finish().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            actual.extend(frame.samples);
+        }
+        assert_eq!(decoder.backend(), "native");
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual == expected);
+    }
+
+    #[test]
+    fn wma_without_container_parameters_or_with_undefined_layouts_defers_to_the_bridge() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/container.asf");
+        let source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let coding = source.demux.audio_coding(info.index);
+        let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        assert_eq!(decoder.backend(), "native");
+        // Without block alignment the native decoder defers to the bridge, which FFmpeg
+        // rejects as well: the result is the bridge's error, as before the native decoder.
+        assert!(Decoder::bridge(&info, AudioCoding::default()).is_err());
+        assert!(Decoder::with_coding(&info, None, true, AudioCoding::default()).is_err());
+        // WMA v1 with variable blocks and VLC exponents: FFmpeg reads band tables it never
+        // fills, so the bridge keeps its behaviour.
+        let mut info = info;
+        info.codec = Codec::Other("wmav1".into());
+        info.extradata = vec![0, 0, 0x05, 0];
+        let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
     }
 
     #[test]
@@ -1106,6 +1205,11 @@ mod tests {
             "truehd-short-tail.mka",
             "center51.mka",
             "mono.mka",
+            "container.asf",
+            "wma.avi",
+            "wma.mka",
+            "wma-lsp-reservoir.asf",
+            "wmav1-lsp-reservoir.asf",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")
@@ -1121,6 +1225,10 @@ mod tests {
             let mut decoder = Decoder::from_demux(&stream, source.demux.as_ref(), true).unwrap();
             let mut samples = Vec::new();
             while let Some(packet) = source.demux.read_packet().unwrap() {
+                // `container.asf` also carries video.
+                if packet.stream != stream.index {
+                    continue;
+                }
                 decoder
                     .send(&packet, source.demux.packet_discard_padding())
                     .unwrap();
@@ -1223,6 +1331,136 @@ mod tests {
         }
     }
 
+    /// Decodes `path` with the player's decoder selection and with the FFmpeg bridge reading
+    /// the same file; returns `(native samples, bridge samples)` and checks both backends.
+    fn native_and_bridge_pcm(path: &Path, codec: &str) -> (Vec<f32>, Vec<f32>) {
+        let mut source = crate::playback_source::open(path).unwrap();
+        let mut reference = rpv_bridge::BridgeDemuxer::open(path).unwrap();
+        let audio = |streams: &[StreamInfo]| {
+            streams
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone()
+        };
+        let info = audio(source.demux.streams());
+        let expected = audio(reference.streams());
+        assert_eq!(info.codec, Codec::Other(codec.into()), "{path:?}");
+        assert_eq!(expected.codec, info.codec, "{path:?}");
+        let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+        assert_eq!(actual.backend(), "native", "{path:?}");
+        let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
+        oracle.inner = Inner::Bridge(
+            Decoder::bridge(&expected, reference.audio_coding(expected.index)).unwrap(),
+        );
+        assert_eq!(oracle.backend(), "ffmpeg");
+        let mut outputs = Vec::new();
+        for (decoder, demux, index) in [
+            (&mut actual, source.demux.as_mut(), info.index),
+            (
+                &mut oracle,
+                &mut reference as &mut dyn Demuxer,
+                expected.index,
+            ),
+        ] {
+            let mut pcm = Vec::new();
+            while let Some(packet) = demux.read_packet().unwrap() {
+                if packet.stream == index {
+                    decoder.send(&packet, None).unwrap();
+                    while let Some(frame) = decoder.receive().unwrap() {
+                        assert_eq!(frame.channels, 2);
+                        pcm.extend(frame.samples);
+                    }
+                }
+            }
+            decoder.finish().unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                pcm.extend(frame.samples);
+            }
+            outputs.push(pcm);
+        }
+        let reference = outputs.pop().unwrap();
+        (outputs.pop().unwrap(), reference)
+    }
+
+    #[test]
+    fn adpcm_in_wav_avi_matroska_and_asf_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for (name, codec) in [
+            ("adpcm-ima.wav", "adpcm_ima_wav"),
+            ("adpcm-ms.wav", "adpcm_ms"),
+            ("adpcm-ima.avi", "adpcm_ima_wav"),
+            ("adpcm-ms.avi", "adpcm_ms"),
+            ("adpcm-ima.mka", "adpcm_ima_wav"),
+            ("adpcm-ms.mka", "adpcm_ms"),
+            ("adpcm-ms.asf", "adpcm_ms"),
+        ] {
+            let (native, bridge) = native_and_bridge_pcm(&root.join(name), codec);
+            assert!(native.len() > 1000, "{name}");
+            assert!(native.iter().any(|sample| sample.abs() > 0.1), "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
+    fn adpcm_without_block_alignment_falls_back_to_the_bridge() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/adpcm-ms.avi");
+        let source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let decoder = Decoder::with_coding(&info, None, true, AudioCoding::default()).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+        let mut info = info;
+        info.channels = 6;
+        let coding = source.demux.audio_coding(info.index);
+        assert!(coding.block_align > 0);
+        let decoder = Decoder::with_coding(&info, None, true, coding).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+    }
+
+    #[test]
+    fn tta_decodes_natively_and_equals_the_bridge_except_for_surround() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in ["tta-mono8.tta", "tta-stereo16.tta", "tta-stereo24.tta"] {
+            let (native, bridge) = native_and_bridge_pcm(&root.join(name), "tta");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+        let path = root.join("tta-surround16.tta");
+        let source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        assert_eq!(info.channels, 6);
+        let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+        assert_eq!(decoder.backend(), "ffmpeg");
+    }
+
+    #[test]
+    fn mpeg_layer_one_decodes_natively_and_matches_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in ["mp1.mka", "mp1.mp1"] {
+            let (native, bridge) = native_and_bridge_pcm(&root.join(name), "mp1");
+            assert!(native.len() > 1000, "{name}");
+            assert_eq!(native.len(), bridge.len(), "{name}");
+            let peak = native
+                .iter()
+                .zip(&bridge)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(peak <= 1e-4, "{name}: peak {peak}");
+        }
+    }
+
     #[test]
     fn all_approved_audio_codecs_use_native_decoders() {
         for name in [
@@ -1240,6 +1478,8 @@ mod tests {
             "dts.mka",
             "truehd.mka",
             "truehd-short-tail.mka",
+            "container.asf",
+            "wma-lsp-reservoir.asf",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")
@@ -1255,6 +1495,10 @@ mod tests {
             assert_eq!(decoder.backend(), "native", "{name}");
             let mut samples = 0;
             while let Some(packet) = demux.read_packet().unwrap() {
+                // `container.asf` also carries video.
+                if packet.stream != stream.index {
+                    continue;
+                }
                 decoder
                     .send(&packet, demux.packet_discard_padding())
                     .unwrap();

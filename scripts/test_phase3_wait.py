@@ -59,4 +59,33 @@ class CancellationTests(unittest.TestCase):
     for pid in ids:
      if alive(pid): os.kill(pid,signal.SIGKILL)
 
+class ResumeTests(unittest.TestCase):
+ def test_only_matching_accepted_receipts_resume_and_interrupted_attempt_does_not(self):
+  from unittest.mock import patch
+  with tempfile.TemporaryDirectory() as temporary:
+   folder=Path(temporary);passed=folder/'passed';passed.mkdir()
+   result={'state':'PASSED','checker_exit':0,'candidate':{'sha256':'candidate'},'episode':{'name':'bokurano18'},'baseline':False,'folder':str(passed)}
+   (passed/'outcome.json').write_text(json.dumps(result))
+   row={'episode':'bokurano18','mode':'full','folder':str(passed)}
+   state={'candidate':'candidate','passed':[row],'last_interruption':{'episode':'bokurano18','mode':'full'}}
+   self.assertEqual(waiter.resume_passed(state,'candidate',[{'name':'bokurano18'}]),[row])
+   self.assertEqual(waiter.resume_passed(state,'other',[{'name':'bokurano18'}]),[])
+   with self.assertRaisesRegex(AssertionError,'accepted receipt'):
+    waiter.resume_passed(state,'candidate',[{'name':'bokurano18','subtitle':4}])
+   result['state']='INTERRUPTED';(passed/'outcome.json').write_text(json.dumps(result))
+   with self.assertRaisesRegex(AssertionError,'accepted receipt'):waiter.resume_passed(state,'candidate',[{'name':'bokurano18'}])
+
+class ResumeAdmissionTests(unittest.TestCase):
+ def test_direct_waiter_needs_explicit_resume_and_a_passing_guin_barrier(self):
+  with tempfile.TemporaryDirectory() as temporary:
+   path=Path(temporary)/'receipt.json'
+   previous={'candidate':'candidate','passed':[]}
+   self.assertEqual(waiter.resume_queue(previous,'candidate',{},[]),[])
+   with self.assertRaises(KeyError):waiter.resume_queue(previous,'candidate',{'RPV_PHASE3_RESUME':'1'},[])
+   receipt=dict(state='PASSED',checker_exit=0,candidate={'sha256':'candidate'},episode={'name':'guin14'},baseline=True,first_pts_us=0,last_pts_us=120_000_000,elapsed_seconds=123)
+   path.write_text(json.dumps(receipt));env={'RPV_PHASE3_RESUME':'1','RPV_PHASE3_RESUME_RECEIPT':str(path)}
+   self.assertEqual(waiter.resume_queue(previous,'candidate',env,[{'name':'guin14'}]),[])
+   receipt['state']='FAILED';path.write_text(json.dumps(receipt))
+   with self.assertRaisesRegex(AssertionError,'resume barrier'):waiter.resume_queue(previous,'candidate',env,[{'name':'guin14'}])
+
 if __name__=='__main__':unittest.main()

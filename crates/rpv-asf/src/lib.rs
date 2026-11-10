@@ -379,6 +379,9 @@ impl AsfDemuxer {
                 self.stream_properties(size)?;
             } else if guid == GUID_EXT_STREAM {
                 self.ext_stream_properties()?;
+                // An embedded Stream Properties object may follow; like FFmpeg, read it as
+                // the next object instead of skipping to the end of this one.
+                continue;
             } else if guid == GUID_LANGUAGE {
                 self.language_list()?;
             } else if guid == GUID_CODEC_COMMENT || guid == GUID_CODEC_COMMENT1 {
@@ -662,7 +665,7 @@ impl AsfDemuxer {
             let len = self.reader.u16()? as usize;
             self.reader.skip(len as u64)?;
         }
-        for _ in 0..payload_count.min(64) {
+        for _ in 0..payload_count {
             let guid = self.reader.guid()?;
             let size = self.reader.u16()?;
             let len = self.reader.u32()?;
@@ -1016,8 +1019,14 @@ impl AsfDemuxer {
                 self.packet_multi_size -= 1;
                 if self.packet_multi_size < self.tracks[asf_id].object_size as i64 {
                     self.packet_time_start = 0;
-                    let skip = self.packet_multi_size.max(0) as u64;
-                    let _ = self.reader.skip(skip);
+                    if self.packet_multi_size < 0 {
+                        // The byte just read belongs to the next payload header (FFmpeg's
+                        // avio_skip(pb, -1)); multi_size never drops below -1.
+                        let back = self.reader.position().saturating_sub(1);
+                        self.reader.seek(back);
+                    } else {
+                        let _ = self.reader.skip(self.packet_multi_size as u64);
+                    }
                     self.packet_size_left -= self.packet_multi_size;
                     continue;
                 }
@@ -1297,10 +1306,12 @@ fn wav_codec(tag: u16, bits: u16) -> Codec {
             32 => Codec::Other("pcm_s32le".into()),
             _ => Codec::Pcm,
         },
+        0x0002 => Codec::Other("adpcm_ms".into()),
         0x0003 => Codec::Other("pcm_f32le".into()),
         0x0006 => Codec::Other("pcm_alaw".into()),
         0x0007 => Codec::Other("pcm_mulaw".into()),
         0x000a => Codec::Other("wmavoice".into()),
+        0x0011 => Codec::Other("adpcm_ima_wav".into()),
         0x0050 => Codec::Mp2,
         0x0055 => Codec::Mp3,
         0x00ff | 0x1600 | 0x706d | 0x4143 => Codec::Aac,

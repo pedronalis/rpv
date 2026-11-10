@@ -63,15 +63,14 @@ def status(unit):
     return captures.audio.base.bounded_run('systemctl','--user','show',unit,'-p','ActiveState','-p','MainPID','-p','Result','-p','InvocationID').stdout
 
 
-def capture_snapshot(manifest,*,owns_isolate=False):
+def capture_snapshot(manifest,*,owns_isolate=False,verify_dependencies=True):
     try:
-        capture=json.loads(Path(manifest['capture_manifest']).read_text())
-        assert captures.sha(manifest['capture_manifest'])==manifest['capture_sha256']
-        assert capture['player']==manifest['binary'] and capture['player_sha256']==manifest['sha256']
-        captures.require_capture(capture,owns_isolate=owns_isolate)
         before=status('rpv-phase7-capture-wait.service')
         fields=dict(line.split('=',1) for line in before.splitlines() if '=' in line)
         assert all(fields.get(k)==v for k,v in dict(ActiveState='inactive',MainPID='0',Result='success').items())
+        capture=json.loads(Path(manifest['capture_manifest']).read_text())
+        assert captures.sha(manifest['capture_manifest'])==manifest['capture_sha256']
+        assert capture['player']==manifest['binary'] and capture['player_sha256']==manifest['sha256']
         path=captures.OUT/'state.json';state=json.loads(path.read_text())
         folder=Path(state['folder']).resolve()
         assert folder.parent==captures.OUT and folder.name.startswith('attempt-')
@@ -83,10 +82,17 @@ def capture_snapshot(manifest,*,owns_isolate=False):
                 name=row['id']+'-'+renderer
                 for file in (folder/'shots'/(name+'.png'),folder/(name+'.log')):
                     stat=file.stat();assert stat.st_size>0;files[str(file)]=[stat.st_size,stat.st_mtime_ns]
+        if verify_dependencies:
+            captures.require_capture(capture,owns_isolate=owns_isolate)
+        else:
+            # Readiness is cheap and fresh; full dependency verification remains
+            # mandatory after qualification and before starting any monitor/player.
+            episode.require_gpu_available(owns_isolate=owns_isolate)
+            captures.audio.base.require_no_probe()
         assert status('rpv-phase7-capture-wait.service')==before
         assert json.loads(path.read_text())==state and json.loads((folder/'result.json').read_text())==result
         return dict(state=state,result=result,files=files,service=before,visual_review_pending=True)
-    except (OSError,ValueError,TypeError,KeyError,AssertionError,subprocess.SubprocessError,captures.proof.GpuUnavailable) as error:
+    except (OSError,ValueError,TypeError,KeyError,AssertionError,subprocess.SubprocessError,captures.proof.GpuUnavailable,captures.audio.base.episode.GpuUnavailable) as error:
         raise episode.GpuUnavailable('waiting for completed captures and stopped capture service after subtitle/audio proofs') from error
 
 
@@ -172,6 +178,7 @@ def run_item(manifest,item,result_path):
         guard.proof=types.SimpleNamespace(require_gpu_available=require,GpuUnavailable=episode.GpuUnavailable)
         os.environ['RPV_PHASE7_TIMING_GUARDED']='1'
         return guard.run_guard([sys.executable,str(Path(__file__).resolve()),'--run',item['name'],'--result',str(result_path)])
+    episode.verify_candidate(manifest)
     before=require();source_probe=verify_source(item)
     episode.OUT=OUT
     assert episode.START_ISOLATE.count('HI_TTL=1800')==1
@@ -245,23 +252,64 @@ def run_attempt(item,result,external_cancelled=lambda:False):
             for sig,handler in handlers.items():signal.signal(sig,handler)
 
 
+class PinWatch:
+    """Identity surveillance only; SHA verification still certifies admission."""
+    def __init__(self,manifest):
+        paths=set(manifest.get('files',{}))
+        if manifest.get('binary'):paths.add(manifest['binary'])
+        paths.add(str(OUT/'candidate/manifest.json'))
+        self.before={path:self.fingerprint(path) for path in paths}
+
+    @staticmethod
+    def fingerprint(path):
+        stat=Path(path).stat()
+        return stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns
+
+    def check(self):
+        assert all(self.fingerprint(path)==value for path,value in self.before.items()),'pinned timing input changed while waiting'
+
+
+def verify_admission(manifest):
+    cpu=load('image_timing_cpu_admission','cpu-proof-guard.py')
+    code=cpu.run_unit(cpu.heavy_command([sys.executable,str(Path(__file__).resolve()),'--verify']))
+    if code == 75:
+        raise episode.GpuUnavailable('input verification yielded to timing or desktop playback')
+    assert code == 0, 'timing input verification failed'
+
+
 def wait_main(manifest,items):
     window=load('image_timing_window','wait-phase3-episodes.py').ReadyWindow()
     runner=load('image_timing_waiter','wait-native-audio-episodes.py')
     runner.run_attempt=run_attempt
     state=dict(state='WAITING',candidate=manifest['sha256'],passed=[])
+    watch=PinWatch(manifest)
+    previous_receipt=None
     for item in items:
         while True:
             for path in (ROOT/'target/GPU-XID-STOP',Path.home()/'.local/share/hypr-isolado/run/XID-ALERT'):assert not path.exists(),'Xid stop latch'
-            episode.verify_candidate(manifest)
+            watch.check()
             assert json.loads((OUT/'candidate/manifest.json').read_text())==manifest, 'timing manifest changed'
             reason=None
-            try:capture_snapshot(manifest)
+            receipt=None
+            try:receipt=capture_snapshot(manifest,verify_dependencies=False)
             except episode.GpuUnavailable as error:reason=str(error)
+            if receipt!=previous_receipt:
+                window=load('image_timing_identity_change','wait-phase3-episodes.py').ReadyWindow()
+            previous_receipt=receipt
             ready=window.update(reason is None,time.monotonic())
             state.update(state='WAITING',episode=item['name'],reason=reason,time=datetime.datetime.now().astimezone().isoformat())
             episode.save(OUT/'state.json',state)
             if not ready:time.sleep(5);continue
+            try:
+                verify_admission(manifest)
+                watch.check()
+                fresh=capture_snapshot(manifest)
+                if fresh!=receipt:raise episode.GpuUnavailable('capture identity changed during final verification')
+            except episode.GpuUnavailable as error:
+                state.update(reason=str(error));episode.save(OUT/'state.json',state)
+                window=load('image_timing_final_retry','wait-phase3-episodes.py').ReadyWindow()
+                time.sleep(5)
+                continue
             result=OUT/(item['name']+'-'+uuid.uuid4().hex[:12]+'.json')
             state.update(state='RUNNING');episode.save(OUT/'state.json',state)
             code=runner.monitored_attempt(item,result, result.with_suffix('.pmon.log'))
@@ -282,11 +330,14 @@ def wait_main(manifest,items):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
-    action.add_argument('--wait',action='store_true');action.add_argument('--run')
+    action.add_argument('--wait',action='store_true');action.add_argument('--run');action.add_argument('--verify',action='store_true')
     parser.add_argument('--result',type=Path)
     args=parser.parse_args()
     manifest=json.loads((OUT/'candidate/manifest.json').read_text())
-    episode.verify_candidate(manifest)
+    if args.verify:
+        cpu=load('image_timing_cpu_verify','cpu-proof-guard.py');cpu.current_group()
+        episode.verify_candidate(manifest)
+        return 0
     items=validate_catalog(json.loads((OUT/'media.json').read_text()))
     signal.signal(signal.SIGTERM,episode.stop);signal.signal(signal.SIGINT,episode.stop)
     if args.wait:

@@ -54,6 +54,7 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
 pub(crate) struct Session {
     gpu: VideoSession,
     pub params: Params,
+    bitstream: Option<Buffer>,
 }
 impl std::ops::Deref for Session {
     type Target = VideoSession;
@@ -70,7 +71,11 @@ impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
         let gpu = VideoSession::new(ctx, caps, extent(&params))?;
-        let mut s = Self { gpu, params };
+        let mut s = Self {
+            gpu,
+            params,
+            bitstream: None,
+        };
         s.set_params(s.params.clone())?;
         Ok(s)
     }
@@ -135,14 +140,23 @@ impl Session {
         let dst = image.resource();
         let size =
             (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
-        let buffer = profile(&self.caps, |pr| {
-            Buffer::new(
-                &self.ctx,
-                size,
-                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
-                Some(pr),
-            )
-        })?;
+        let buffer = crate::resource::reuse_sized(
+            &mut self.bitstream,
+            size,
+            |b| b.size,
+            || {
+                profile(&self.gpu.caps, |pr| {
+                    Buffer::new(
+                        &self.gpu.ctx,
+                        size.next_power_of_two()
+                            .max(256 * 1024)
+                            .next_multiple_of(self.gpu.caps.bitstream_size_alignment.max(1)),
+                        vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
+                        Some(pr),
+                    )
+                })
+            },
+        )?;
         buffer.write(&p.bitstream)?;
         let resources: Vec<_> = p
             .references
@@ -204,7 +218,8 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references)
             .push(&mut codec);
-        let success = self.gpu.submit(&info, &bound, &image, buffer)?;
+        let (success, buffer) = self.gpu.submit_reusing(&info, &bound, &image, buffer)?;
+        self.bitstream = Some(buffer);
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {

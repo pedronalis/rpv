@@ -131,6 +131,31 @@ pub fn stroke_signed(
     border_y: f64,
     sign: f64,
 ) -> Vec<Vec<Point>> {
+    stroke_contours(polylines, border_x, border_y, sign, None)
+}
+
+/// Font contours use one winding for the filled side, including counters.
+pub(crate) fn stroke_font_outline(
+    polylines: &[Vec<Point>],
+    border_x: f64,
+    border_y: f64,
+    sign: f64,
+) -> Vec<Vec<Point>> {
+    let orientation = polylines
+        .iter()
+        .map(|p| signed_area(p))
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0);
+    stroke_contours(polylines, border_x, border_y, sign, Some(orientation))
+}
+
+fn stroke_contours(
+    polylines: &[Vec<Point>],
+    border_x: f64,
+    border_y: f64,
+    sign: f64,
+    orientation: Option<f64>,
+) -> Vec<Vec<Point>> {
     if border_x <= 0.0 && border_y <= 0.0 {
         return polylines.to_vec();
     }
@@ -146,11 +171,13 @@ pub fn stroke_signed(
         if points.len() < 3 {
             continue;
         }
+        let area = orientation.unwrap_or_else(|| signed_area(points));
+        let direction = if area < 0.0 { -sign } else { sign };
         let normalized: Vec<Point> = points
             .iter()
             .map(|p| Point::new(p.x / x_scale, p.y / y_scale))
             .collect();
-        let offset = offset_closed(&normalized, sign, join_step.max(0.02));
+        let offset = offset_closed(&normalized, direction, join_step.max(0.02));
         if offset.len() < 3 {
             continue;
         }
@@ -174,19 +201,18 @@ fn right_normal(a: Point, b: Point) -> Point {
     }
 }
 
-fn offset_closed(points: &[Point], sign: f64, join_step: f64) -> Vec<Point> {
-    let n = points.len();
-    // Offsetting must grow the ink, and the winding direction says which side the ink is on:
-    // for a positive contour the interior is left, so the right normal shrinks the enclosed
-    // region; for a negative contour (which is how flipped TrueType outer contours usually
-    // come out) the interior is right, and the left normal expands it.
+fn signed_area(points: &[Point]) -> f64 {
     let mut area = 0.0;
-    for i in 0..n {
+    for i in 0..points.len() {
         let a = points[i];
-        let b = points[(i + 1) % n];
+        let b = points[(i + 1) % points.len()];
         area += a.x * b.y - b.x * a.y;
     }
-    let direction = if area < 0.0 { -sign } else { sign };
+    area
+}
+
+fn offset_closed(points: &[Point], direction: f64, join_step: f64) -> Vec<Point> {
+    let n = points.len();
     let mut normals = Vec::with_capacity(n);
     for i in 0..n {
         let normal = right_normal(points[i], points[(i + 1) % n]);
@@ -282,6 +308,44 @@ mod tests {
         let b = bounds(&stroked[0]);
         assert!(b.0 <= -1.99 && b.2 >= 11.99, "{b:?}");
         assert!(b.1 <= -1.99 && b.3 >= 11.99, "{b:?}");
+    }
+
+    #[test]
+    fn a_counter_shrinks_when_its_surrounding_ink_grows() {
+        for reverse in [false, true] {
+            let mut outer = square(30.0);
+            let mut hole: Vec<_> = square(10.0)
+                .into_iter()
+                .map(|p| Point::new(p.x + 10.0, p.y + 10.0))
+                .collect();
+            hole.reverse();
+            if reverse {
+                outer.reverse();
+                hole.reverse();
+            }
+            let stroked = stroke_font_outline(&[outer, hole], 2.0, 2.0, 1.0);
+            let mask = crate::raster::rasterize(&stroked, 0);
+            assert_eq!(
+                mask.pixel(11, 15),
+                255,
+                "the border enlarged a letter counter"
+            );
+            assert_eq!(mask.pixel(15, 15), 0, "the counter was filled entirely");
+        }
+    }
+
+    #[test]
+    fn disjoint_opposite_winding_components_both_grow() {
+        let outer = square(30.0);
+        let mut other: Vec<_> = square(10.0)
+            .into_iter()
+            .map(|p| Point::new(p.x + 40.0, p.y))
+            .collect();
+        other.reverse();
+        let stroked = stroke_signed(&[outer, other], 2.0, 2.0, 1.0);
+        let mask = crate::raster::rasterize(&stroked, 0);
+        assert_eq!(mask.pixel(38, 5), 255);
+        assert_eq!(mask.pixel(51, 5), 255);
     }
 
     #[test]

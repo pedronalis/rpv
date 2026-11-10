@@ -12,6 +12,11 @@ impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
 impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_av1sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+}
 impl Native for rpv_vc1::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -27,6 +32,109 @@ impl Native for rpv_mpeg4v::Decoder {
         self.drain()
     }
 }
+
+/// Feeds `rpv-hevcsw` several access units per call, so pictures that do not
+/// depend on each other are reconstructed in parallel. The batch never spans
+/// a keyframe (the facade's replay starts at the last one), is sized so its
+/// output fits the decoder's 64 MiB queue, and a failed batch is replayed
+/// packet by packet so earlier pictures survive exactly as with single sends.
+struct HevcBatch {
+    inner: rpv_hevcsw::Decoder,
+    pending: Vec<Packet>,
+    limit: usize,
+    draining: bool,
+}
+/// Most access units one batch holds.
+const HEVC_BATCH: usize = 24;
+/// Decoder output queue and per-batch reconstruction budget. Fewer, larger
+/// batches mean fewer barriers between frame-parallel decodes; 1080p 10-bit
+/// fits 24 pictures, 4K 10-bit six.
+const HEVC_BUDGET: usize = 160 << 20;
+/// Output bytes one batch may produce, below the budget.
+const HEVC_BATCH_BYTES: usize = 150 << 20;
+impl HevcBatch {
+    fn new(info: &StreamInfo) -> Result<Self> {
+        // Until a picture reveals the real format, assume 4:4:4 stored in
+        // 16-bit samples, the largest output per luma sample.
+        let worst = (info.width as usize)
+            .saturating_mul(info.height as usize)
+            .saturating_mul(6);
+        let mut inner = rpv_hevcsw::Decoder::with_threads(info, HEVC_THREADS)?;
+        inner.set_budget(HEVC_BUDGET);
+        Ok(Self {
+            inner,
+            pending: Vec::new(),
+            limit: Self::limit_for(worst),
+            draining: false,
+        })
+    }
+    fn limit_for(frame_bytes: usize) -> usize {
+        if frame_bytes == 0 {
+            return 1;
+        }
+        (HEVC_BATCH_BYTES / frame_bytes).clamp(1, HEVC_BATCH)
+    }
+    fn submit(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending);
+        match self.inner.send_batch(&batch) {
+            Err(Error::Invalid(_)) => {
+                // Commit the access units before the damaged one; its error
+                // reaches the facade, which waits for the next keyframe.
+                for packet in &batch {
+                    self.inner.send(packet)?;
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+impl VideoDecoder for HevcBatch {
+    fn send(&mut self, packet: &Packet) -> Result<()> {
+        if packet.keyframe {
+            self.submit()?;
+        }
+        self.draining = false;
+        self.pending.push(packet.clone());
+        if self.pending.len() >= self.limit {
+            self.submit()?;
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        let mut frame = self.inner.receive()?;
+        if frame.is_none() && self.draining {
+            // EOF drain runs only once the batch output was consumed, so the
+            // delayed pictures never share the output queue with it.
+            self.draining = false;
+            self.inner.drain()?;
+            frame = self.inner.receive()?;
+        }
+        if let Some(frame) = &frame {
+            let bytes = frame.planes.iter().map(|p| p.data.len()).sum();
+            self.limit = Self::limit_for(bytes);
+        }
+        Ok(frame)
+    }
+    fn flush(&mut self) {
+        self.pending.clear();
+        self.draining = false;
+        self.inner.flush();
+    }
+}
+impl Native for HevcBatch {
+    fn finish(&mut self) -> Result<()> {
+        self.submit()?;
+        self.draining = true;
+        Ok(())
+    }
+}
+
+/// Fixed like VP9: the player must not depend on `RPV_THREADS`.
+const HEVC_THREADS: usize = 4;
 
 enum Inner {
     Native(Box<dyn Native>),
@@ -64,6 +172,21 @@ impl Software {
                 decoder.set_threads(4);
                 Box::new(decoder)
             }
+            // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
+            // surface as Unsupported while decoding and replay into the bridge.
+            Codec::Hevc => match HevcBatch::new(info) {
+                Ok(d) => Box::new(d),
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(4);
+                    Box::new(d)
+                }
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
@@ -215,6 +338,19 @@ mod tests {
                     .map(|r| (&r.0, &r.1, &r.2, &r.3, &r.5))
                     .collect::<Vec<_>>()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection {
+    use super::super::oracle;
+    use super::*;
+    #[test]
+    fn hevc_prefers_the_own_decoder_over_the_bridge() {
+        for path in ["../test-data/hevc.mkv", "../test-data/ts-hevc-ac3.ts"] {
+            let (info, _) = oracle::inputs(path);
+            assert!(Software::new(&info).unwrap().is_native(), "{path}");
         }
     }
 }

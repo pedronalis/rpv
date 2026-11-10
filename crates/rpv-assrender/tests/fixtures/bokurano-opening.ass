@@ -1,0 +1,14 @@
+[Script Info]
+ScriptType: v4.00+
+WrapStyle: 0
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Opening - Jpn,Trebuchet MS,35,&H007E837E,&H00B1AFB0,&H00000000,&H64FFFFFF,0,0,0,0,100,150,0,0,1,2,0,8,5,5,25,0
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 2,0:00:21.29,0:00:29.84,Opening - Jpn,Opening,0,0,0,,{\blur1.5\kf14}{\kf33}Bo{\kf25}ku{\kf20}ra {\kf18}no {\kf62}so{\kf13}n{\kf32}za{\kf24}i{\kf24} wa {\kf29}ko{\kf19}n{\kf28}na {\kf26}ni {\kf23}mo {\kf44}ta{\kf21}n{\kf56}ju{\kf22}n{\kf17} {\2a&HFF}{\ko32}da{\ko28} to{\ko15} wa{\ko25}ra{\ko31}i{\ko28} ni{\ko19} ki{\ko29}ta{\ko26}n {\ko70}da
+Dialogue: 2,0:00:29.84,0:00:37.85,Opening - Jpn,Opening,0,0,0,,{\blur1.5\kf16}{\kf32}Mi{\kf26}mi {\kf24}wo {\kf17}fu{\kf34}sa{\kf23}i{\kf27}de{\kf21}mo {\kf25}{\kf15}ry{\kf16}o{\kf17}u{\kf16}te {\kf32}wo {\kf29}su{\kf22}ri{\kf24}nu{\kf28}ke{\kf15}ru {\kf33}shi{\kf24}n{\kf20}ji{\kf27}tsu {\kf22}ni {\kf27}ma{\kf27}do{\kf23}u {\kf79}yo

@@ -15,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('episode', ROOT / 'scripts/check-phase3-episode.py')
 episode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(episode)
+policy_spec=importlib.util.spec_from_file_location('integral_lineage',ROOT/'scripts/phase3-integral-lineage.py')
+policy=importlib.util.module_from_spec(policy_spec);policy_spec.loader.exec_module(policy)
+activity_spec=importlib.util.spec_from_file_location('wait_real_session_activity',ROOT/'scripts/real-session-activity.py')
+activity=importlib.util.module_from_spec(activity_spec);activity_spec.loader.exec_module(activity)
 
 class ReadyWindow:
     def __init__(self):
@@ -33,6 +37,8 @@ class ReadyWindow:
 
 
 def attempt_verdict(code, outcome):
+    if activity.interrupted(outcome):
+        return 'retry'
     # A guard interruption during cleanup cannot erase a recorded timing failure.
     if outcome.get('state') in ('FAILED', 'ERROR') or outcome.get('checker_exit', 0) != 0:
         return 'failed'
@@ -84,19 +90,64 @@ def run_attempt(command, result_path):
                 signal.signal(sig, handler)
 
 
+def resume_passed(previous, candidate, catalog, ledger=None):
+    if previous.get('candidate') != candidate:
+        if ledger is None:
+            return []
+        assert previous.get('candidate') == policy.ORIGINAL, 'unexpected prior candidate'
+        policy.validate_ledger(ledger, candidate)
+        assert previous.get('passed') == [{k: row[k] for k in ('episode','mode','folder')} for row in ledger['receipts']], 'prior passes differ from preserved ledger'
+    passed = previous.get('passed', [])
+    for row in passed:
+        expected = next((item for item in catalog if item['name'] == row['episode']), None)
+        assert expected is not None and row['mode'] in ('baseline', 'full'), 'invalid accepted episode/mode'
+        outcome = json.loads((Path(row['folder']) / 'outcome.json').read_text())
+        assert (attempt_verdict(0, outcome) == 'passed'
+                and outcome['episode'] == expected
+                and outcome['baseline'] == (row['mode'] == 'baseline')
+                and outcome['folder'] == row['folder']), 'invalid accepted receipt'
+        if ledger is None:
+            assert outcome['candidate']['sha256'] == candidate, 'candidate changed'
+        else:
+            policy.validate(row, outcome, candidate, ledger)
+    assert len({(row['episode'],row['mode']) for row in passed}) == len(passed), 'duplicate accepted receipt'
+    return passed
+
+
+def resume_queue(previous, candidate, environment, catalog, manifest=None):
+    if environment.get('RPV_PHASE3_RESUME') != '1':
+        return []
+    receipt = json.loads(Path(environment['RPV_PHASE3_RESUME_RECEIPT']).read_text())
+    assert (receipt['state'] == 'PASSED' and receipt['checker_exit'] == 0
+            and receipt['candidate']['sha256'] == candidate
+            and receipt['episode'] == next((item for item in catalog if item['name'] == 'guin14'), None)
+            and receipt['baseline'] is True
+            and 0 <= receipt['first_pts_us'] < 200_000 and receipt['last_pts_us'] >= 119_750_000
+            and receipt['elapsed_seconds'] >= 117), 'Guin14 resume barrier did not pass'
+    ledger=policy.load(manifest) if manifest is not None else None
+    return resume_passed(previous, candidate, catalog, ledger)
+
+
 def main():
     output = ROOT / 'target/phase3-8'
     manifest = json.loads((output / 'candidate/manifest.json').read_text())
-    episode.verify_candidate(manifest)
-    state = {'state': 'WAITING', 'candidate': manifest['sha256'], 'source': manifest['source'], 'passed': []}
+    spec = importlib.util.spec_from_file_location('wait_cpu_watch', ROOT/'scripts/cpu-proof-guard.py')
+    cpu = importlib.util.module_from_spec(spec); spec.loader.exec_module(cpu)
+    watch = cpu.FileWatch(manifest, output/'candidate/manifest.json')
+    prior_path = output / 'wait-state.json'
+    prior = json.loads(prior_path.read_text()) if prior_path.exists() else {}
     media = json.loads((output / 'media.json').read_text())
+    state = {'state': 'WAITING', 'candidate': manifest['sha256'], 'source': manifest['source'], 'passed': resume_queue(prior, manifest['sha256'], os.environ, media, manifest)}
     for item in media:
         for mode in ('baseline', 'full'):
+            if any(row['episode']==item['name'] and row['mode']==mode for row in state['passed']):
+                continue
             window = ReadyWindow()
             while True:
                 for alert in [ROOT/'target/GPU-XID-STOP',Path.home()/'.local/share/hypr-isolado/run/XID-ALERT']:
                     if alert.exists(): raise RuntimeError('Xid alert: stop all GPU work')
                 assert json.loads((output/'candidate/manifest.json').read_text()) == manifest, 'candidate changed while waiting'
+                watch.check()
                 snapshot = episode.availability_state()
                 busy = subprocess.run(['pgrep','-x','bb-probe'],stdout=subprocess.DEVNULL).returncode == 0
                 allowed = (episode.gpu_allowed(snapshot,datetime.datetime.now().astimezone())
@@ -106,7 +157,7 @@ def main():
                 episode.save(output/'wait-state.json',state)
                 if not ready:
                     time.sleep(5); continue
-                episode.verify_candidate(manifest)
+                watch.check()
                 stamp=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
                 result_path=output/f"{item['name']}-{mode}-{stamp}-result.json"
                 command=[sys.executable,str(ROOT/'scripts/check-phase3-episode.py'),item['name'],'--result',str(result_path)]

@@ -121,6 +121,12 @@ impl Kernel {
         )
     }
 
+    /// Address of the tabulated phases, to prove a reset reuses them.
+    #[cfg(test)]
+    pub(crate) fn table_address(&self) -> *const f32 {
+        self.table.as_ptr()
+    }
+
     pub(crate) fn taps(&self) -> usize {
         self.taps
     }

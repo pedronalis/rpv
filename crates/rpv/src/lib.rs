@@ -16,5 +16,8 @@ pub mod subtitle_vtt;
 pub mod timing;
 pub mod tracks;
 
+#[cfg(test)]
+mod test_allocation;
+
 #[cfg(unix)]
 pub mod hdr_wayland;

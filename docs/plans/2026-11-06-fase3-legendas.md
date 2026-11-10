@@ -406,3 +406,190 @@ Nenhuma integral 3.8 iniciada. Runner em preparação usa candidato próprio e g
 - A sequência permaneceu `WAITING_FUNCTIONAL`: às21h47m14 e22h04m45 o motivo registrado foi isolado ocupado/ilegível. A observação22h04m49 identificou a sessão externaNX2navi em `/tmp/hypr-isolado-0aWgWs`; a mesma sessão ainda estava presente22h12m30. O watchdogDPMS iniciou22h11m45; esse evento sozinho não prova o instante exato de apagamento. Fontes compactadas em `target/phase7/arbitration-20261108/source-outputs.jsonl`. Não foi encerrado nenhum processo externo.
 - A suíte offscreen só nasceu23h02m44. Houve outro bloqueio nosso, posterior: o adaptador de áudio ocupou `rpv-native-audio-wait.service` das23h09m25 às23h16m13, mesmo só esperando. O guard congelado da3.8 rejeita essa unidade ativa. Correção: esperaCPU em `rpv-native-audio-after-subtitles.service` (Type=simple); a unidade protegida só é criada porexec após os12recibos completos e a sequência parada, comBindsTo/KillMode para cancelamento. Serviço protegido confirmadoinactive/MainPID0; esperaCPU ativa desde23h19m39.
 - Regra: tela ligada dá prioridade à3.8 e depoisA.3. Offscreen só entra em janela escura com esperas quiescentes e revalida durante a execução; ao acender, limpa o próprio filho antes de soltar a trava.20testesCPU verdes (`/tmp/quiet-run-z8nruwue.log`), incluindo ambas as telas/quatro estados, limpeza antes deunlock e nenhuma criação de áudio enquanto3.8 está pendente. Controle negativo com nome antigo falha; o próprio guard congelado, exercitado semGPU, bloqueia o nome antigo e admite o novo (`target/phase7/arbitration-20261108/frozen-guard-cpu-regression.json`). Manifestos/candidatos3.8 intactos. Integrais e recursos semvalidation permanecem pendentes; guardas armadas.
+
+## Prioridade 09/11 — Guin14 e arbitragem CPU
+
+- Pedido do Pedro: antes de continuar H.264, investigar a reprovação Guin14 baseline `target/phase3-8/guin14-baseline-20261109-094809`, preservar Bokurano baseline/full aprovados e a primeira tentativa interrompida 090243 como incompleta. A reprovação original não pode ser convertida em contaminação por suposição.
+- [x] 3.8.G1 Cruzar seq12690/PTS76,326 s com relógio de parede, recursos, pmon e journal de builds próprios. Evidência inicial: apresentação às09:49:29,4; carga4,92 em20 CPUs, pressãoCPU some~4%/full0, memória0; último build próprio até09:49:19, Hi10p fuzz/integral só09:59. Pmon registra Zen21%SM na mesma amostra, sem atribuição causal demonstrada. Áudio/actual seguem incrementos~6ms; quadro anterior ficou10 atualizações e o seguinte4, indicando atraso na escolha/disponibilidade. Não alterar o player antes da prova limpa.
+- [x] 3.8.G2 Corrigir espera phase7: mede31,2%CPU em5s; rehash de977.354.100bytes por ciclo mesmo bloqueado. Prontidão/DPMS/serviços sempre frescos, espera comsleep; SHA completo antes de qualquer efeito e no pós-check, stat de identidade/ctime para alterações. Testes de muitas voltas bloqueadas semhash, mudança de pin/serviço e indisponibilidade durantepostverify. MedirCPU ocioso após correção.
+- [x] 3.8.G3 Guarda CPU com prioridade de timing em todos os disparos de build/prova próprios: sem corrida entreadmissões, não iniciarplayer enquanto háCPU pesado próprio; cancelamento limpa descendentes, trabalho parcial conservado. Testes reais CPU-only de exclusão/prioridade e cancelamento. Guardas gráficas continuam cobrindoDPMS/Xid/isolado.
+- [ ] 3.8.G4 Retomar a partir doGuin14: validar resultados aprovados e manter os doisBokurano; rodada diagnóstica limpa120s comgate original, depois integral. Se repetir, medir fila de mídia/decodificação/apresentação em vez de atribuirconcorrência. Parecer independente, planos/handoff/commitslocais; sempush. Só depois retornar aoH264.
+- H.264 pausado: unidade própria `run-p3367068-i36918135.service` parada após descongelamento controlado; motivo em `target/h264-software-20261109/mc-candidate/paused-for-timing-investigation.json`. A campanha de600s dessa candidata precisa reiniciar, pois tempo de pausa invalida duração; não contar como prova aceita. Fontes/bins congelados preservados.
+
+### Guin14: repetição limpa e limite de leitura — 09/11
+
+- A guarda interrompeu a unidade Hi10p com exit75 antes da repetição. Mesmo assim, `guin14-startup-check-20261109-111602` reprovou: 20.420 apresentações, 4 atualizações sem quadro novo, 0 relatórios ausentes, 5 cadências incorretas, desvio máximo 21,450 ms. O pico em 23,273 s foi explicado por jitter do compositor de 21,297 ms; o de 76,326 s repetiu o defeito do player (seq12676, total14,760ms, jitter−0,008ms, residual14,768ms). Sem reancoragem nesse instante. Não atribuir o problema à carga Hi10p.
+- Medição de pacotes: o FLAC selecionado é a faixa1, em laces de8 pacotes. Um lote posterior ao pacote de vídeo76,326s leva o áudio até77,226s antes dos pacotes futuros necessários à reordenação. O limite incondicional de1s retorna do pump sem imagem disponível. Reprodução CPU real, relógio fixo76,15s/faixaFLAC1: antes, para em vídeo76,159s/áudio77,226333s; depois, entrega76,326s. A primeira tentativa usava AAC2 e não reproduzia; foi corrigida para selecionar explicitamenteFLAC1.
+- Correção limitada: horizonte suave de áudio1s quando há vídeo decodificado até relógio+0,5s; sem essa reserva, permite ler até o horizonte rígido de2s. O limite de quadros permanece. Os horizontes são verificados entre pacotes e podem ser ultrapassados por um pacote limitado; cauda só de áudio permanece limitada e a busca responsiva. Testes separados cobrem reserva vazia, proibição de qualquer nova leitura no limite suave/rígido e cauda Ogg. Teste normal autocontido e reprodução externa falharam no código anterior.
+- Evidência em `target/phase3-8/guin14-investigation-20261109/audio-horizon/`. Revisão independente sem bloqueador de código. A confirmação gráfica de120s com validação e gate original ainda está pendente; nenhum passe antigo foi convertido em aprovação da candidata alterada. Instalação do Pedro permanece no release limpo `dfbeceb7`;1.12 aberta.
+
+### Arbitragem CPU e retomada — 09/11, verificação local
+
+- Correlação G1: o build próprio mais próximo terminou dez segundos antes da pior apresentação; as campanhas longas Hi10p começaram depois da reprovação. CPU concorrente não foi demonstrada como causa. A falha original continua **FAILED**, sem alteração do player. Na escolha houve retenção de10 atualizações seguida de4, com áudio/vblank regulares; se repetir sob a guarda, medir disponibilidade de quadros da mídia.
+- G2: a espera relia977.354.100bytes por volta. Identidade dev/ino/size/mtime/ctime agora cobre todos os pins sem rehash durante bloqueio; SHA completo roda em admissão CPU protegida e novamente no filho gráfico. Serviço reiniciado: **31,199%CPU em5s → 0,233% em60,002s**, medição por ticks do próprio PID; `phase7-wait-before.json`/`phase7-wait-after.json` no diretório da investigação. As outras esperas da cadeia também deixam SHA pesado para o filho admitido.
+- G3: `python3 scripts/cpu-proof-guard.py --heavy -- <comando>` é a entrada para todos os nossos builds/testes/oráculos/fuzz CPU (inclusive `/tmp/rpv-cpu`). Unidade privada nice19, quatro CPUs, quota300%,4GiB/sem swap; timing solicita intenção exclusiva, impede novos jobs, encerra somente descendentes próprios (incluindo setsid/subcgroups) e espera quiescência recursiva. Recibos persistem se o controlador morrer; pidfd protege contra reutilização dePID. Também cede ao `~/.local/bin/rpv` ou outro build na sessão real do Pedro, sem sinalizá-lo. GPU offscreen mantém seu guard dedicado e não deve ser aninhada no runnerCPU.
+- **96 testes Python verdes**, em11 módulos afetados, executados pela guarda CPU (`/tmp/quiet-run-2tfezs0k.log`). Incluem exclusão antes de spawn, cancelamento durante inscrição e depois de início real da unidade, filho com nova sessão, recibo persistente/subcgroup, player real, espera sem hash e alterações de identidade. Revisão independente de concorrência/retomada sem bloqueadores depois das correções de posse, recibos e vínculo completo da mídia. O teste de cancelamento da sequência usa unidade real; fora dela, skip com motivo explícito. A entrada direta de hash recusa scope antes de ler mídia.
+- G4 permanece aberta: sequência rearmada com opt-in e recibo obrigatório do recheckGuin120s antes de reaproveitar os passes. O recheck exige120s reais de fonte e gate original com validação; o runner antigo limitava baseline a93s mesmo com `--seconds120`, então o adaptador exige123s e recusa cobertura de90s. O waiter confere catálogo completo/candidato/modo de cada passe e só pula os dois Bokurano já aprovados. O interrompido090243 permanece incompleto. Isolado observado ocupado por sessão externaNX2navi; nenhuma janela/processo dela foi alterada.
+- Helpers congelados promovidos com backups explícitos em `target/phase3-8/guin14-investigation-20261109/helper-overlay/`. Cinco manifestos de candidatos atuais tiveram cada pin e byte do player conferidos; binários3.8 **a79f9ab1** e fase7 **8b5150f9** intactos. Capturas usam novo `manifest-v8.json`, preservando v7. `promotion.json` contém hashes e cópias anteriores; comandos dos serviços também estão no diretório da investigação. Sequência→áudio→capturas→timing armados em espera; não significam aceitação de fase.
+- Instalação do Pedro: release de clone limpo **dfbeceb7** em `~/.local` pelo Claude, com três CLIs e “Abrir com”; origem em `~/.local/share/rpv/build-info.txt`. A1.12 continua aberta. Nenhum push.
+
+### Confirmação gráfica do limite de leitura — 09/11, 11h43
+
+- Candidata isolada `bb7639a` sobre `57472a9`, somente a correção de leitura e seus testes; binário `bf8fa04fb3852c34fc889c035e410ed2b563103b4ec643d414e34954a98bf8fa`. Na main, correção em `b70d6aa`. Bibliotecas:137 testes verdes/6ignorados na main;107/4 na candidata. Clippy-Dwarnings/fmt verdes em ambas. Reprodução externa FLAC1 também verde na candidata.
+- `target/phase3-8/guin14-startup-check-20261109-114125`:20.424 apresentações/166,139Hz,0 atualizações sem quadro novo,0 relatórios ausentes,0 cadências incorretas, desvio máximo3,437ms, pior intervalo6,940ms,jitter>1/2/3ms0/0/0; validação ligada,gate original,checker0,zeroXid, cobertura completa120s. A leitura antes bloqueada em76,159s agora entrega76,326s com antecedência. A repetição limpa anterior permaneceFAILED, sem atribuição à CPU.
+- A espera curta que será rearmada também deixa o hash do binário para o filho já admitido: `scripts/wait-phase3-startup.py` usa FileWatch/ReadyWindow já testados e observações frescas. O controle negativo que restaura o rehash por volta falha;51 testes Python da fase3 verdes (`/tmp/quiet-run-dzavjw5q.log`). Não alterar o player instalado. Os passes antigos Bokurano ficam preservados com o SHA anterior; a candidata corrigida terá recibos próprios, incluindo nova curta ASS e as integrais, sem atribuir os passes antigos ao novo SHA.
+
+- Rearmada às11h51: curta ASS com candidata corrigida, depois funcional, novos controles/integrais/recursos. Novo executável de testes release `54230c86…` está pinado no manifesto; teste recusa caminho não incluído em files antes de executá-lo.53 testes Python da fase3 verdes após essa correção, revisão independente sem bloqueador. Promoção conferiu1.160 pins e guardou bytes anteriores; captura passa a `manifest-v9.json`. Comandos em `audio-horizon/armed-commands.json`. Os binários de áudio/fase7 não foram trocados.3.8.G4 permanece aberta até os recibos integrais; a reprodução limpa da falha e sua prova curta estão concluídas.
+
+### Estabilização do modo isolado — 09/11, 12h03
+
+- A curta115323 terminouERROR antes de iniciar o player: o helper congelado confirmou as dimensões logo após o comando assíncrono do monitor (assert na linha9). Cage/Hyprland já estavamRR1. Esse erro de preparação não é uma reprovação de timing; logs e recibo foram preservados.
+- `phase3-output-mode.py` espera a consulta do monitor solicitado confirmar2560×1440/160–170Hz, com prazo e histórico `mode-settle.json`; não troca nem modifica o helper congelado da fase2. A função root e a cópia startup usam o adaptador, cobrindo as chamadas de áudio/imagem que dependem delas. Controle negativo restaura consulta imediata e falha;56 testes Python verdes (`/tmp/quiet-run-uz07iijn.log`), revisão independente sem bloqueadores.1.163 pins conferidos; captura passa av10. Binário do player bf8fa04… inalterado.
+- Nova curtaASS `bokurano18-startup-check-20261109-120111`:modo2560×1440/165Hz confirmado antes do player,ambos compositoresRR1;20.424 apresentações/166,142Hz,0 perdas,0 cadências incorretas,0 relatórios ausentes,desvio máximo3,209ms,pior intervalo6,834ms,jitter>1ms0,zeroXid. Gate original/validação verdes. Sequência avançou paraWAITING_FUNCTIONAL.3.8 continua aberta até as integrais e os recursos.
+
+### Artefato funcional correto e retomada das integrais — 09/11, 12h16
+
+- A primeira funcional com o SHA corrigido foi recusada: o artefato vinha de `cargo test --lib`, e a seleção exata do testeGPU executou0 casos. O resultadoFAILED foi preservado. O artefato correto foi compilado de `bb7639a` com `cargo test --release -p rpv --bin rpv --no-run`; a listagem confirmou o teste exigido exatamente uma vez. Player bf8fa04… e recibos das duas curtas não mudaram.
+- A funcional agora verifica SHA/pin e a listagem do caso exigido antes de criar o isolado. Teste vermelho→verde recusa alvo vazio antes de qualquer isolado.57 testes Python verdes (`/tmp/quiet-run-jjxolpv3.log`) e revisão independente sem bloqueadores. Novo executável e prova da listagem pinados em `target/phase3-8/guin14-investigation-20261109/functional-artifact/`; promoção conferiu1.166 pins, mantendo executáveis grandes fora dos manifestos revalidados por polling. Captura passa av11.
+- Repetição real:1 testeGPU passou,8192 máscaras aceitas/0 descartadas; `startup-mask-final-visual/result.json` PASSED. Comparação2560×1440:ASS ePGS antigo→novo com0 pixels diferentes e erro máximo0. As cinco capturas foram inspecionadas pelo Codex, incluindo ASS/libass; isso prova não regressão do candidato, sem afirmar nova igualdade bit a bit com o libass. A funcional anterior está arquivada como parcialFAILED.
+- Sequência avançou paraVALIDATED_INTEGRALS. Recibos novos ainda pendentes; às12h19 a guarda aguardava sessão externaOpenBot no isolado. Não intervir nela.3.8 continua aberta. Instalação do Pedro permanece dfbeceb7 e1.12 aberta; sempush.
+
+### Continuação e isolamento de build — 09/11, 13h12
+
+- BaselineBokurano novo aprovado em `bokurano18-baseline-20261109-122228`. A integral `bokurano18-full-20261109-122610` foi interrompida pela guarda quando ambas as telas apagaram às12h48m37, com aproximadamente1.343s de fonte. Arquivada como **INTERRUPTED**, sem crédito de integral e sem reprovação de timing. O player terminou antes dos testesCPU seguintes: última apresentação às12h48m36,965; unidade terminou75 às12h48m38; primeiro testeCPU admitido às12h48m42. A sequência conserva os recibos completos do mesmoSHA;3.8.G4 permanece aberta.
+- Janela15–77s desta parcial, com validação: thread principal **10,414%** de um núcleo, contra73,773% da falha inicial; processo32,781%, janela61,072s. Diagnóstico em `downstream-read-ahead/bokurano-live-window.json`; não é medida de uso normal nem aprovação da integral. Os pares sem validação continuam obrigatórios.
+- Candidatos A.3/imagem também continham o gate antigo de áudio; patch mínimo confirmado por revisão, RED fresco e testes normais/reprodução realGuin verdes. Na primeira compilação, compartilhar target entre worktrees incorporou um shaderOSD incompatível com a fonteHDR; o artefato foi rejeitado **antes de qualquer execuçãoGPU**. Novos builds usam targets exclusivos; o coletor verifica o mesmo destino e os caminhos das dependências. O guard agora separa seu target padrão pelo checkout real, conservando subdiretórios/aliases e override explícito. Regressão vermelho→verde;120 testes Python afetados verdes, revisão independente sem bloqueadores.
+- Fontes privadas: áudio84a41ac/imageme09c6fa; testes100+1/126+1,Clippy/fmt/release verdes. Após recompilar isoladamente,47SPVs do player de imagem são byte-idênticos aos históricos e101fontesGPU iguais, preservando16relatórios do checker imutável. Capturas/timings seguintes usam novosSHAs, sem atribuir execução antiga ao player novo. Manifestos/bytes anteriores preservados;1.519pins conferidos em `downstream-read-ahead/isolated-build-v2/promotion.json`. Player3.8 e instalação do Pedro não mudaram. A.3/7.8 e a1.12 continuam abertas.
+
+## Recheck do ambiente — 09/11 14h14
+
+- Após promover somente o teto de nice dos jobsCPU e seus pins, player3.8SHA bf8… preservado. Guin120s `guin14-startup-check-20261109-141245` passou: **20.426apresentações, zero perdas/relatórios ausentes/cadências incorretas, desvio3,627ms,166,112Hz, pior intervalo6,580ms, jitter>1ms zero**, validação ligada. Recibo `startup-sequence/guin14-recheck-588cc0df.json`, checker0.
+- Sequência rearmada com captura-v13, comandos em `target/phase3-8/guin14-investigation-20261109/priority-ceiling/armed-commands.json`; curta+funcional ebaselineBokurano preservados por mesmo player. Nova integralBokurano iniciou14h16m55 (`bokurano18-full-20261109-141658`), aindaRUNNING neste registro, sem aceite antecipado. CPU pesada deH.264 recebeu75 antes deexecutar teste; nenhum decoder/player alterado para esta prova.
+
+### Nova atividade gráfica na sessão real — 09/11, prioridade sobre H.264
+
+- [x] 3.8.G5 Investigar o Guin baseline de14h42 e introduzir invalidação geral por novo cliente gráfico real, com replay do mesmo critério. H.264 permanece salvo em `/home/pedro/dev/worktrees/rpv-h264-chroma`; nenhuma campanha retomada durante esta investigação.
+- Bokurano18 com SHA bf8fa04…: baseline `bokurano18-baseline-20261109-122228`,15.439 apresentações, zero perdas/relatórios ausentes/cadências incorretas, desvio3,385ms; integral `bokurano18-full-20261109-141658`,231.729 apresentações, zero perdas/relatórios ausentes/cadências incorretas, desvio4,497ms. São dois recibos completos e permanecem aceitos para esse mesmo player.
+- O checker original de `guin14-baseline-20261109-144232` permanece **FAILED**,15.395 apresentações,5 atualizações sem quadro novo,4 cadências incorretas,0 relatórios ausentes, pior intervalo27,207ms, desvio18,210ms. Seq8121/PTS49,007s: total18,210092ms, jitter21,171095ms, residual−2,961003ms, explicado=true. O relógio de parede correto, calculado por actual_ns e âncora de resources.jsonl, é14h43m26,694; PTS não inclui os~5,7s de preroll.
+- Journal confirma lançamento às14h43m20,947 e appscope às14h43m23; cliente real do Hyprland é Openbot, Xwayland, PID1613207/start_ticks19404492, iniciado pelo kernel às14h43m19,92. Identidade foi conferida duas vezes, incluindo boot_id e endereço do cliente. **Correção da hipótese inicial:** o WebKit do pmon é PID4052379, já presente às14h42m27, iniciado às11h30 e pertencente ao cgroup do Ostler. Os únicos contextos novos no pmon foram cage/Hyprland/Xwayland/rpv da própria prova. Há correlação temporal com abertura de cliente real e atraso do compositor; não há prova isolada de causalidadeGPU do Openbot. Na amostra próxima, carga36,98/20CPUs e pressãoCPU some48,86%; não atribuir toda a concorrência a um processo.
+- **Decisão geral:** qualquer novo cliente top-level da sessão real durante a prova invalida o ambiente, independentemente de aplicativo, episódio ou resultado do checker. O socket de eventos real é lido antes de lançar o filho, durante a execução e após cleanup; o isolado usa outro socket. Aberturas/fechamentos entre polls também são registrados. Clientes existentes são baseline; abrir outra janela também é atividade nova. Nenhum título é gravado, nenhum cliente real é sinalizado. Protocolo: [IPC do Hyprland](https://wiki.hypr.land/ipc/).
+- Um recibo derivado vincula SHA do outcome, CSV e recursos; replay retrospectivo exige journal e snapshot da sessão real, com seus hashes, PID/start_ticks/boot_id e horário corroborado. Só eventos comprovadamente dentro da janela registrada podem sobrepor reprovação de timing. IPC informa horário de leitura, não de abertura: leitura posterior ao último actual não desculpa FAILED, mesmo com abertura anterior possível. Erro de cleanup, kernel, outro ERROR ou erro do próprio guard permanece terminal. Nenhum limiar do checker foi alterado.
+- Replay genérico em `scripts/real-session-activity.py` classificou o Guin como **INTERRUPTED** no recibo derivado `desktop-activity.json`, preservando todos os arquivos brutos; o mesmo replay nos dois Bokurano retornouUNCHANGED. Evidências em `target/phase3-8/guin14-investigation-20261109/real-session-activity/`. Teste inicialmente RED: guard antigo ignora o observador e não detecta cliente novo no último poll. Suíte atual:128 testesCPU em12 módulos verdes, incluindo fronteiras, sockets fragmentados, cliente breve, PID reaproveitado, integridade dos artefatos, cancelamento e erro de cleanup próprio; log `tests-128.log`. Prova de leitura do socket real:2,007s de parede/0,002690sCPU,10 clientes baseline, zero eventos, sem abrir janela.
+- Helpers em commit local fe8616a. A promoção preserva os três players bf8…/59d…/2948… e os recibos anteriores. O primeiro adaptador congelado faltava importar importlib: falhou no teste antes de armar qualquer serviço. Corrigido com import local; v14 permanece histórico sem execução, v15 é o manifesto de capturas atual. Teste dos cinco caminhos de retry e dos bytes restantes do checker verde;1.529 pins conferidos na reparação. Revisão independente de concorrência/cancelamento exigida antes do rearme. 3.8.G4 e a fase3.8 continuam abertas até as demais integrais/recursos/fidelidade; este item não aprova o Guin nem afrouxa seu gate.
+
+- Rearme concluído às15h10m31: quatro unidades próprias ativas, verificação admitida dos inputs verde em8,2s, sequência emWAITING_GUIN_RECHECK. Revisão independente sem bloqueadores nos fontes e adaptadores. Comandos atuais em `real-session-activity/armed-commands.json`; estados anterioresFAILED preservados em `states-before-rearm/`. Duas aceitaçõesBok mantidas. Consulta ao journal do kernel desde14h42 sem entradasNVRM:Xid e nenhum latch ativo.
+
+### Guin limpo reprovado — diagnóstico do player, 09/11
+
+- Prioridade do Pedro: parar H.264 e usar a reserva para esta falha real. `guin14-startup-check-20261109-151320` permaneceFAILED:13 atualizações sem quadro,44,432ms intervalo,4 cadências incorretas,41,169ms desvio. Seq536/6729/13450,fonte3,170/40,457/80,956s, jitter16,475/26,191/38,414ms; residual explicado. Sem cliente novo real; não reclassificar como ambiente. A rodada já usava --baseline, sem ASS/uploaddelegendazero.
+- [x] 3.8.G6 Medir por apresentação aquisição, fences, lock/submissão/present/feedback, workerHEVC, FLAC e legendas; cruzar os três instantes e controles do mesmo arquivo sem legenda e sem áudio. Candidato diagnóstico privado, binário instalado e checker intactos.
+- [ ] 3.8.G7 Corrigir apenas a causa medida, teste vermelho→verde, revisão independente, recheck120s com áudio+ASS pelo gate original; então rearmar doGuin. Mudança deSHA precisa explicitar a validade dos recibosBok anteriores, sem atribuir provas a binário não testado.
+
+### 3.8.V — Karaokê da abertura do Bokurano18 (09/11)
+
+- [ ] Reproduzir em CPU/offscreen os diálogos 53/54 em 2560×1440, de 29,9 a 37,8 s, contra o libass com a mesma fonte. Preservar imagens e métricas na união da tinta; conferir também `\ko` e `\k`.
+- [ ] Corrigir a causa da fronteira fragmentada de `\kf`, provar vermelho→verde e incluir o caso na guarda ASS de pixels exatos. O Guin continua prioritário; qualquer trabalho pesado cede à prova de timing. Sem push.
+
+### Diagnóstico G6: alocação concorrente de bitstream (09/11)
+
+- Rodada instrumentada160253 sem áudio/sem legenda:20.407 apresentações,16 perdas,6 cadências incorretas,zero relatórios ausentes,máximo39,029ms. Traces e perf em`target/phase3-8/guin14-startup-profile-20261109-160253/`. O controle151320 já era sem legenda; não atribuir a ASS.
+- No pior quadro1131, alocação55,750ms e apresentação56,229ms coincidiram; frame60,107ms/CPU0,596ms. Nos quadros6605 e4144, alocação42,625/31,850ms coincidiu com gravação41,135/29,261ms. Timeline máxima4,639ms; mutex de apresentação0,070ms. Buffer de vídeo era criado/liberado por quadro; hipótese testável: retirar essa alocação do regime estável.
+- Implementado reuso apenas HEVC após conclusão confirmada, preservando a retenção em erro incerto. RED de capacidade:5alocações quando só2 são necessárias; GREEN35testesCPU,14GPU opt-in,clippy-Dwarnings e fmt. Revisão independente sem bloqueadores. Novo candidato privado baseado44d119d, SHA1a9b6b59…, instrumentação fora da main. G7 permanece aberta até o controle120s com áudio+ASS e o oráculo. Os recibos anteriores do Bokurano continuam pertencendo ao bf8.
+
+- Contraprova instrumentada161600 com ASS+FLAC+validação:20.420 apresentações,zero perdas/cadências/relatórios ausentes,máximo3,105ms,zerojitter>1ms. Alocações de bitstream2969→2; máximo55,750→5,230ms. Gravação máxima41,135→2,076ms. O runner publicou DIAGNOSTIC por `--profile`; a asserção do controlador esperava PASSED/FAILED e terminou ERROR de esquema após checker0. Não promover esse recibo a aceitação. Produção sem instrumentação e oráculo ainda pendentes.
+
+### Defeito visual relatado pelo Pedro — abertura Bokurano, 09/11
+
+- [x] 3.8.V1 Reproduzir Dialogue54 (29,84–37,85s, Trebuchet MS/blur1.5/kf) em2560×1440 contra libass. Reprodução no instalado44d119d byte-idêntico emXvfb/lavapipe e também nas máscarasCPU. Os fragmentos claros eram fundo revelado por vazados alargados no contorno interno, não múltiplas fronteiras de cor. Orientação era invertida por contorno; agora fontes usam orientação compartilhada do outline. Desenhos ASS mantêm comportamento anterior; custo linear, sem teste de contenção quadrático. Revisão independente sem bloqueadores nesse recorte.
+- [x] 3.8.V2 Guarda exata da fixture literal53/54 e variantek:253instantes/zero diferenças contraSHA256 dos pixelsRGBA corrigidos (fonte também pinada). Código antigo reproduz falha dehash em21,3s; oráculo independente também o rejeita (8.144/77.649pixels de tinta fora12/255). Novo:167originais+86k, pior acordo na tinta comlibass98,1588%/98,5603% dentro12/255. Comparação na tinta, sem diluir pelo quadro inteiro. O raster não é bit-idêntico aolibass; o gateexato é a regressão doRPV. Conferidas dez comparações ampliadas, incluindo29,9/31,5/32,5/35,5/37,8s eko/k da53. Dados em`target/phase3-8/karaoke-boundary/`; comando em`docs/testing-external-corpora.md`. Suíte comum:80testes verdes, incluindo regressões geométricas; externo253verde. O primeiro teste deoverhang continua controle negativo, não é usado comoRED deste defeito.
+- [ ] 3.8.V3 Promover candidato/helper com`ass_pixel_test_binary` pinado; a entrada funcional executa a guardaCPU antes de adquirir aGPU e recusa sucesso sem253quadros. Confirmar captura no player deprodução e recheckGuin120s original antes de rearmar a partir doGuin; preservar os doisBokurano dobf8 com linhagem honesta. Instalado44d119d permanece intacto até a validação. Sempush.
+
+### Retomada após as duas correções — contrato de recibos
+
+O rearme usa um ledger imutável, declarado no manifesto novo e pinado porSHA,
+para exatamente os doisBokurano bf8 já aceitos (baseline/full). Cada recibo mantém
+oSHA real. Não existe exceção geral para versões antigas: Guin, OnePace, rechecks
+e as seis amostras de recursos semvalidação exigem oSHA novo. Waiter, sequência,
+resumo e admissão do áudio usam a mesma política. Recibo alterado, terceiro
+histórico, modo/pasta/SHA trocados ou checkerFAILED fecham o gate. Os artefatos
+anteriores não são reescritos. Revisão independente aprovou esse desenho.
+
+O fix intencional de contornos muda a referência estática ASS: preservar o delta
+antigo→novo e aprovar/pinar um golden corrigido da mesma fixture antes do rearme.
+PGS segue antigo→novo exato. A guarda253 da abertura é adicional; não substitui
+a referência estática nem os rechecksGuin120s com/semASS. G4/V3 continuam abertas
+até promoção e rearme verificados. Nada é aberto na tela real; comparações só em
+arquivo, por ordem doPedro em09/11.
+
+
+### Guin14 — diagnóstico preservado em 09/11, 17h24
+
+Produção `a90ea9b`/SHA `fa9f2683…`: controle semlegenda164826 passou
+20.363apresentações/zero perdas, cadências e ausentes/3,319ms. ComASS+FLAC165348
+reprovou:20.354/7perdas/1cadência/0ausentes/43,163ms, piorintervalo49,290ms;
+seq16446/PTS99,182s teve62,1ms na apresentação. Esse é o início da primeira
+legenda do arquivo, mas coincidência ainda não prova causa. Não invalidar nem
+relaxar o checker. Oráculos HEVC48+144hashes/PTS iguais, leases preservados,
+zeroVUID/Xid. Evidências em `guin14-investigation-20261109/production-recheck/`.
+
+Diagnóstico instrumentado170657 passou:20.375apresentações/zeros/3,179ms,
+piorintervalo7,656ms. No primeiroASS, piorframe8,758ms; maiorCPU1,963ms.
+Não é aceite do binário deprodução. Mais umASS e controlessemlegenda/semaudio
+estão armados em `current-profile/`; a guarda aguarda telasligadas e isoladolivre.
+215pins intactos, journal desde16h45 semXid. Nada aberto na tela real.
+
+Retomada em `resume-lineage/staging/`, ainda não aplicada:15testesCPU verdes.
+Três consumidores antigos reprovaram o contrato dos doisBok históricos. A revisão
+achou três lacunas adicionais, todas comRED→GREEN: taxa160–170Hz nos doisrechecks,
+atribuiçãoSHA/historical no resumo consumido pelo áudio, e atualização do estado
+curto para a guardaoffscreen. O estado novo será derivado do reciboGuin novo com
+backup exato do antigo; testes cobrem admissão/finalização, idempotência e recusa
+de substituir umshortRUNNING. Promoção/rearme seguem bloqueados pelo recheck de
+produção comASS; os dois passesBok continuam atribuídos ao bf8 original.
+
+A revisão final da preparação fechou também ownership do publisher: JSONSTOPPED
+não basta; unit curta inativa/MainPID0 e InvocationID estável são obrigatórios
+antes de qualquer escrita. DoisREDs (serviço vivo e reinício) agoraGREEN, com
+arquivo e diretório intactos na recusa. Revisão final somenteleitura sembloqueadores.
+Isso ainda não é implantação nem aceite doGuin.
+
+
+### Repetições de produção — checkpoint09/11,19h04
+
+Ordem nova: atétrêsGuin120s ASS+FLAC deprodução, parando naprimeira falha. Duas
+completas aprovadas atéagora, mesmoFA9 seminstrumentação/validaçãoligada/checker
+original:183029 com20.430apresentações e3,229ms;185137 com20.434 e3,166ms.
+Ambas zero perdas/cadências/ausentes. Quatroparciais foram interrompidas pela
+regra geral de cliente gráfico novo (Ghostty/Pagile/herdr-app); nenhumchecker
+concluído nessas parciais. A terceira seguearmada aguardandoisoladolivre.
+
+Depois dos3passes, `rpv-phase3-8-wait-v3-functional.service` fazguardaCPU253 e
+capturas estáticas em `resume-lineage/functional-bootstrap/`, sobaguarda original.
+SomenteCAPTURED_NOT_APPROVED; revisão dos pixels e promoção continuam manuais
+pelo agente, sóemarquivos. Helperprivado transmite hashes ao filho, confere
+trêsrecibos/pastasdistintos,rodadas1–3,candidatopinado e catálogoGuincompleto.
+Quatrotestes e mutaçõesRED confirmados; revisor somenteleitura sem bloqueadores.
+
+Retomada/promotor preparados, semimplantação:21testesCPU frescos verdes
+(15linhagem,4bootstrap,2promoção). Promotor exigeaprovação vinculada àcaptura/
+candidato/artefatosobrigatórios, validaledger/recheck antesdeescrever, verifica
+quiescência/InvocationID também dafilhaáudio e relêtodosospins nofim. REDs reais
+para cachevelho e aprovação deoutracaptura/candidato. V3/G4 continuam abertas.
+
+
+### V3 promovida e rearme pós-correção — 09/11, 19h25
+
+Terceira repetição de produção191542 aprovada: 20.425 apresentações, zero perdas,
+cadências e relatórios ausentes, desvio máximo 3,136 ms, jitter >1 ms zero.
+Total 3/3 com o mesmo FA9 (183029, 185137, 191542). Captura V3: guarda CPU
+253/253 quadros exatos, 8192 máscaras aceitas, validação limpa, zero Xid. PGS
+antigo→novo 0 pixels; ASS antigo→novo também 0, porque o contorno do fixture
+estático é preto sobre preto (a correção fica coberta pela guarda 253). ASS×libass
+inalterado: tinta 110.452 px, 94,0028% dentro de 12/255, MAE 1,7075. Golden ASS
+pinado é a `ass-new.png` da captura; aprovação vinculada em `pixel-approval.json`.
+
+Helpers commitados em `cf64e02`, promotor executado (1.638 pins, captura v16),
+DAG validado e quatro esperas rearmadas com `RPV_PHASE3_POST_FIX=1`. A sequência
+refaz a funcional pelo caminho canônico e segue para as integrais com os dois
+Bokurano bf8 preservados pelo ledger. V3/G4/G7 continuam abertas até essas
+integrais; nada é marcado como fechado.

@@ -248,7 +248,7 @@ impl App {
                 + if self.paused || self.preroll {
                     0.0
                 } else {
-                    target.saturating_sub(rpv_bridge::monotonic_ns()) as f64 / 1e9
+                    target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
                 };
             let selection_position = if self.paused || self.preroll {
                 self.selection_clock.reset();
@@ -516,7 +516,7 @@ impl App {
                                 .map_or(0, |r| {
                                     let queued = gpu.present_id.saturating_sub(r.seq);
                                     (r.actual_ns + queued * gpu.refresh_period_ns())
-                                        .saturating_sub(rpv_bridge::monotonic_ns())
+                                        .saturating_sub(rpv_core::clock::monotonic_ns())
                                 });
                             media.audio.resume_after(until as f64 / 1e9);
                         }

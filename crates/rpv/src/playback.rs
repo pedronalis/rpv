@@ -218,7 +218,12 @@ impl Decoder {
                 self.current = self.pending.pop_front();
             }
             if self.eof
+                // Audio and reordered video share demux order. An audio lace may
+                // cross the soft horizon before packets needed by the next video
+                // frame. Permit bounded extra audio until video has a reserve;
+                // the hard horizon also bounds audio-only tails and broken input.
                 || self.decoded_audio_end > time + 1.0
+                    && (self.decoded_end >= time + 0.5 || self.decoded_audio_end > time + 2.0)
                 || self.pending.len() >= limit
                 || present
                     && self
@@ -628,22 +633,14 @@ mod native_audio_tests {
             let index = media.audio_index.expect(extension);
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media.seek(0.1).unwrap();
             assert_eq!(media.audio_index, Some(index), "{extension}");
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media
@@ -662,11 +659,7 @@ mod native_audio_tests {
             );
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
         }
@@ -747,7 +740,7 @@ mod ogg_chain_tests {
         (
             seconds(frame.pts(), tb),
             frame.width(),
-            rpv_bridge::md5(&pixels),
+            rpv_core::md5::md5_hex(&pixels),
         )
     }
     #[test]
@@ -892,12 +885,117 @@ mod ogg_tail_tests {
         assert!(!media.eof, "one fill consumed the entire audio-only tail");
         assert!(media.decoded_audio_end > 0.5);
         assert!(
-            media.decoded_audio_end <= 1.1,
+            media.decoded_audio_end <= 2.1,
             "audio read-ahead grew to {}s",
             media.decoded_audio_end
         );
         media.seek(0.1).unwrap();
         assert!(media.audio.clock() >= 0.1);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod audio_ahead_tests {
+    use super::*;
+
+    struct NoPacketReads;
+    impl Demuxer for NoPacketReads {
+        fn attachments(&self) -> &[Attachment] {
+            &[]
+        }
+        fn streams(&self) -> &[StreamInfo] {
+            &[]
+        }
+        fn duration(&self) -> Option<Duration> {
+            None
+        }
+        fn seek(&mut self, _: Duration, _: SeekMode) -> Result<()> {
+            unreachable!()
+        }
+        fn read_packet(&mut self) -> Result<Option<Packet>> {
+            panic!("audio backpressure allowed another demux read");
+        }
+    }
+
+    #[test]
+    fn audio_ahead_does_not_starve_an_empty_video_reserve() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ogg/a.ogv");
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(true);
+        // A laced audio block can already cover more than the soft audio horizon
+        // while reordered video still needs the next packet from the same cluster.
+        media.decoded_audio_end = 1.3;
+        media.pump(0.0, false, 1).unwrap();
+        assert!(
+            !media.pending.is_empty(),
+            "audio backpressure starved video read-ahead"
+        );
+    }
+
+    #[test]
+    fn an_empty_video_reserve_still_has_a_hard_audio_limit() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ogg/a.ogv");
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(true);
+        media.decoded_audio_end = 2.3;
+        media.demux = Box::new(NoPacketReads);
+        media.pump(0.0, false, 1).unwrap();
+        assert!(
+            media.pending.is_empty(),
+            "audio-only tails must remain bounded"
+        );
+        assert!(
+            !media.eof,
+            "the hard horizon should stop before reading packets"
+        );
+    }
+
+    #[test]
+    fn a_healthy_video_reserve_preserves_the_soft_audio_limit() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ogg/a.ogv");
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(true);
+        media.decoded_audio_end = 1.3;
+        media.decoded_end = 0.6;
+        media.demux = Box::new(NoPacketReads);
+        media.pump(0.0, false, 1).unwrap();
+        assert!(
+            media.pending.is_empty(),
+            "healthy video needs no audio extension"
+        );
+        assert!(!media.eof);
+    }
+
+    #[test]
+    #[ignore = "external Guin14 reproduction; set RPV_GUIN14 to the real episode"]
+    fn real_guin14_audio_ahead_reproduction() {
+        let path = std::env::var_os("RPV_GUIN14").expect("RPV_GUIN14 required");
+        let mut media = Decoder::open(Path::new(&path)).unwrap();
+        media.audio.pause(true);
+        media.select_audio(1).unwrap();
+        assert_eq!(media.audio_index, Some(1));
+        media.seek(75.5).unwrap();
+        media.pending.clear();
+        let mut last = 0.0;
+        for _ in 0..200 {
+            media.pump(76.15, false, 1).unwrap();
+            if let Some(frame) = media.pending.pop_front() {
+                last = seconds(frame.pts(), media.time_base);
+                if last >= 76.326 {
+                    eprintln!(
+                        "video reserve ready: pts={last:.6}, audio_end={:.6}",
+                        media.decoded_audio_end
+                    );
+                    return;
+                }
+            } else {
+                panic!(
+                    "video reserve stalled: last={last:.6}, audio_end={:.6}, video_end={:.6}",
+                    media.decoded_audio_end, media.decoded_end
+                );
+            }
+        }
+        panic!("did not reach target video frame: {last}");
     }
 }
