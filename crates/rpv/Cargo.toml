@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 rpv-image = {path="../rpv-image"}
 rpv-image-vk = {path="../rpv-image-vk"}
+rpv-still = { path = "../rpv-still" }
 ash.workspace = true
 winit.workspace = true
 rpv-mp4 = { path = "../rpv-mp4" }

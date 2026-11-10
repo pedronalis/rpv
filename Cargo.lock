@@ -1542,6 +1542,7 @@ dependencies = [
  "rpv-ps",
  "rpv-resample",
  "rpv-speex",
+ "rpv-still",
  "rpv-text",
  "rpv-theora",
  "rpv-truehd",
@@ -1914,6 +1915,14 @@ dependencies = [
  "rpv-flv",
  "rpv-mkv",
  "rpv-ogg",
+]
+
+[[package]]
+name = "rpv-still"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "rpv-core",
 ]
 
 [[package]]
