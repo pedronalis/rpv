@@ -522,7 +522,10 @@ pub fn parse_pps(nal: &[u8], sps: &Sps) -> Result<Pps> {
                 } else {
                     0
                 },
-                Some(&sps.scaling),
+                // Clause 7.4.2.2: absent PPS lists fall back to the SPS
+                // lists (rule B) only when the SPS carries a matrix;
+                // otherwise rule A applies, with the default lists.
+                sps.scaling_present.then_some(&sps.scaling),
             )?;
         }
         p.second_chroma_qp = se(&mut r, -12, 12)? as i8;
@@ -680,6 +683,25 @@ mod tests {
         assert!(parse_slice(&[0x65, 0xb8, 0x4a, 0x80], &sps, &pps).is_ok());
         assert!(parse_slice(&[0x05, 0xb8, 0x6a], &sps, &pps).is_err());
         assert!(parse_slice(&[0x65, 0xb8, 0xca, 0x80], &sps, &pps).is_err());
+    }
+    #[test]
+    fn absent_pps_scaling_lists_use_defaults_without_an_sps_matrix() {
+        // Clause 7.4.2.2: pic_scaling_matrix_present_flag=1 with every
+        // list absent and no SPS matrix selects fall-back rule A (the
+        // default lists), as x264 --cqm jvt streams rely on.
+        let sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        assert!(!sps.scaling_present);
+        let pps = parse_pps(&[0x68, 0xce, 0x3c, 0xc0, 0x30], &sps).unwrap();
+        assert!(pps.scaling_present && pps.transform8);
+        assert_eq!(pps.scaling.ScalingList4x4[0], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[2], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[3], DEFAULT_4_INTER);
+        assert_eq!(pps.scaling.ScalingList8x8[0], DEFAULT_8_INTRA);
+        assert_eq!(pps.scaling.ScalingList8x8[1], DEFAULT_8_INTER);
     }
     #[test]
     fn baseline_sps_crops_coded_height_and_reads_vui() {
