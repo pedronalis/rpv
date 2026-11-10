@@ -742,6 +742,10 @@ mod mp4_corruption_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "playback_sample_tests.rs"]
+mod sample_tests;
+
 // A damaged compressed packet must not terminate subsequent audio/video playback.
 fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
