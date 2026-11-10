@@ -11,6 +11,7 @@ pub struct RefPic<'a> {
     pub stride: usize,
     pub width: usize,
     pub height: usize,
+    pub chroma_height: usize,
     /// Bit depth of the reference samples, for the clip to the
     /// representable range of equation 8-238.
     pub depth: u32,
@@ -301,18 +302,20 @@ pub fn chroma_block(
     out: &mut [u16],
 ) {
     let plane = pic.chroma_plane(comp);
-    let (cw, ch) = (pic.width / 2, pic.height / 2);
     let stride = pic.stride / 2;
+    let (cw, ch) = (pic.width / 2, pic.chroma_height);
+    let sub_y = (pic.height / ch) as i32;
+    let mv_y = mv[1] * (2 / sub_y);
     let at = |cx: i32, cy: i32| -> i32 {
         let (cx, cy) = (cx.clamp(0, cw as i32 - 1), cy.clamp(0, ch as i32 - 1));
         i32::from(plane[cy as usize * stride + cx as usize])
     };
-    let (x0, y0) = (x / 2, y / 2);
-    let (fx, fy) = (mv[0] & 7, mv[1] & 7);
+    let (x0, y0) = (x / 2, y / sub_y);
+    let (fx, fy) = (mv[0] & 7, mv_y & 7);
     for dy in 0..h as i32 {
         for dx in 0..w as i32 {
             let cx = x0 + (mv[0] >> 3) + dx;
-            let cy = y0 + (mv[1] >> 3) + dy;
+            let cy = y0 + (mv_y >> 3) + dy;
             let a = at(cx, cy);
             let b = at(cx + 1, cy);
             let c = at(cx, cy + 1);
@@ -350,6 +353,7 @@ mod tests {
                 stride: w,
                 width: w,
                 height: h,
+                chroma_height: h / 2,
                 depth,
             };
             for (bw, bh) in [(4, 4), (8, 4), (4, 8), (8, 8), (16, 8), (8, 16), (16, 16)] {
@@ -404,6 +408,7 @@ mod tests {
             stride: w,
             width: w,
             height: h,
+            chroma_height: h / 2,
             depth: 10,
         };
         let mut totals = [0u64; 2];
@@ -456,6 +461,7 @@ mod tests {
             stride: 16,
             width: w,
             height: h,
+            chroma_height: h / 2,
             depth: 8,
         }
     }
@@ -537,6 +543,27 @@ mod tests {
         // Clamping to the right edge: the last column sample 11*17 = 187.
         luma_block(&pic, 0, 0, [12 * 4, 0], 1, 1, &mut out);
         assert_eq!(out[0], 11 * 17);
+    }
+
+    #[test]
+    fn chroma422_vertical_quarters_use_full_height_and_replicate_bottom_edge() {
+        let mut buf = vec![0u16; 16 * 8];
+        for y in 0..8 {
+            for x in 0..4 {
+                buf[y * 8 + x] = (y * 32 + x) as u16;
+            }
+        }
+        let mut pic = refpic(&buf, 8, 8);
+        pic.chroma_height = 8;
+        let mut out = [0u16; 1];
+        for (mv, expected) in [(-4, 66), (-1, 90), (0, 98), (1, 106), (4, 130)] {
+            chroma_block(&pic, 0, 4, 3, [0, mv], 1, 1, &mut out);
+            assert_eq!(out[0], expected, "vertical MV {mv}");
+        }
+        chroma_block(&pic, 0, 4, 7, [0, 4], 1, 1, &mut out);
+        assert_eq!(out[0], 226);
+        chroma_block(&pic, 0, 4, 7, [0, -1], 1, 1, &mut out);
+        assert_eq!(out[0], 218);
     }
 
     #[test]

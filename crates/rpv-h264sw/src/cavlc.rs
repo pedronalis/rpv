@@ -60,9 +60,10 @@ impl Vlc {
 }
 
 struct Tables {
-    coeff_token: [Vlc; 5],
+    coeff_token: [Vlc; 6],
     total_zeros: [Vlc; 15],
     chroma_zeros: [Vlc; 3],
+    chroma422_zeros: [Vlc; 7],
     run_before: [Vlc; 7],
 }
 
@@ -74,6 +75,7 @@ impl Tables {
             Vlc::build_pairs(&tables::COEFF_TOKEN_N4),
             Vlc::build_pairs(&tables::COEFF_TOKEN_N8),
             Vlc::build_pairs(&tables::COEFF_TOKEN_CHROMA_DC),
+            Vlc::build_pairs(&tables::COEFF_TOKEN_CHROMA422_DC),
         ];
         let compact = |list: &[(u8, &str)]| {
             let entries: Vec<(u32, &str)> = list
@@ -85,11 +87,13 @@ impl Tables {
         };
         let total_zeros = tables::TOTAL_ZEROS.map(|list| compact(&list));
         let chroma_zeros = tables::CHROMA_DC_TOTAL_ZEROS.map(|list| compact(&list));
+        let chroma422_zeros = tables::CHROMA422_DC_TOTAL_ZEROS.map(|list| compact(&list));
         let run_before = tables::RUN_BEFORE.map(|list| compact(&list));
         Self {
             coeff_token,
             total_zeros,
             chroma_zeros,
+            chroma422_zeros,
             run_before,
         }
     }
@@ -245,7 +249,7 @@ pub fn residual_block(
 ) -> Result<Levels> {
     let t = tables();
     let class = if chroma_dc {
-        4
+        if max_coeff == 8 { 5 } else { 4 }
     } else {
         let nc = match (left, above) {
             (Some(a), Some(b)) => ((a + b + 1) >> 1) as i32,
@@ -321,6 +325,8 @@ pub fn residual_block(
     // Runs (9.2.3).
     let mut zeros_left = if tc as usize == max_coeff {
         0
+    } else if chroma_dc && max_coeff == 8 {
+        t.chroma422_zeros[tc as usize - 1].decode(r)? as usize
     } else if chroma_dc {
         t.chroma_zeros[tc as usize - 1].decode(r)? as usize
     } else {

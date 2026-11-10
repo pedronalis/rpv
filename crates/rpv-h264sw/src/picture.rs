@@ -35,7 +35,7 @@ pub struct MbState {
     pub pred4x4: [u8; 16],
     /// TotalCoeff per block: 16 luma, then 4 Cb, 4 Cr AC blocks. I_PCM
     /// macroblocks store 16 in every slot, like the reference decoder.
-    pub nnz: [u8; 24],
+    pub nnz: [u8; 32],
     /// mb_skip_flag: skipped macroblocks for the CABAC context of the
     /// next macroblock's flag.
     pub skip: bool,
@@ -104,6 +104,7 @@ impl Default for Motion {
 pub struct Picture {
     pub width_mbs: usize,
     pub height_mbs: usize,
+    pub chroma_mb_height: usize,
     pub stride: usize,
     /// Bit depth of luma samples (8..=14).
     pub depth: u32,
@@ -148,6 +149,7 @@ impl Picture {
         let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
         let stride = width_mbs * 16;
         let chroma_stride = width_mbs * 8;
+        let chroma_mb_height = if sps.chroma == 1 { 8 } else { 16 };
         let mb = (0..width_mbs * height_mbs)
             .map(|_| MbState {
                 qp: 0,
@@ -155,7 +157,7 @@ impl Picture {
                 intra: false,
                 intra4x4: false,
                 pred4x4: [2; 16],
-                nnz: [0; 24],
+                nnz: [0; 32],
                 skip: false,
                 cbp: 0,
                 cbf_dc: 0,
@@ -168,12 +170,13 @@ impl Picture {
         Self {
             width_mbs,
             height_mbs,
+            chroma_mb_height,
             stride,
             depth: sps.depth_luma as u32,
             depth_chroma: sps.depth_chroma as u32,
             luma: vec![0u16; stride * height_mbs * 16],
-            cb: vec![0u16; chroma_stride * height_mbs * 8],
-            cr: vec![0u16; chroma_stride * height_mbs * 8],
+            cb: vec![0u16; chroma_stride * height_mbs * chroma_mb_height],
+            cr: vec![0u16; chroma_stride * height_mbs * chroma_mb_height],
             mb,
             slices: Vec::new(),
             motion: vec![Motion::default(); width_mbs * height_mbs * 16],
@@ -227,7 +230,7 @@ impl Picture {
     /// In-macroblock neighbours come from `own`, the blocks decoded so far of
     /// the macroblock being parsed; cross-macroblock neighbours from the
     /// stored picture state.
-    fn luma_nnz(&self, mb: usize, blk: usize, own: &[u8; 24]) -> (Option<u8>, Option<u8>) {
+    fn luma_nnz(&self, mb: usize, blk: usize, own: &[u8; 32]) -> (Option<u8>, Option<u8>) {
         let mb_x = mb % self.width_mbs;
         let (x, y) = LUMA_BLOCK_POS[blk];
         let left = if x > 0 {
@@ -255,11 +258,11 @@ impl Picture {
         mb: usize,
         comp: usize,
         blk: usize,
-        own: &[u8; 24],
+        own: &[u8; 32],
     ) -> (Option<u8>, Option<u8>) {
         let mb_x = mb % self.width_mbs;
         let (x, y) = ((blk % 2) * 4, (blk / 2) * 4);
-        let base = 16 + comp * 4;
+        let base = 16 + comp * 8;
         let left = if x > 0 {
             Some(own[base + blk - 1])
         } else if mb_x > 0 && self.coeff_available(mb - 1, mb) {
@@ -270,7 +273,7 @@ impl Picture {
         let above = if y > 0 {
             Some(own[base + blk - 2])
         } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
-            Some(self.mb[mb - self.width_mbs].nnz[base + 2 + x / 4])
+            Some(self.mb[mb - self.width_mbs].nnz[base + self.chroma_mb_height / 2 - 2 + x / 4])
         } else {
             None
         };
@@ -750,7 +753,7 @@ fn write_inter(
     state.qp = qp;
     state.transform8 = transform8;
     if residual.is_none() {
-        state.nnz = [0; 24];
+        state.nnz = [0; 32];
     }
     if transform8 {
         // Luma: prediction plus the residual of each coded 8x8 block.
@@ -834,7 +837,7 @@ fn write_inter_chroma(
     let max = pic.sample_max();
     // Chroma: prediction plus DC and AC residuals.
     let stride = pic.stride / 2;
-    let (x0, y0) = (mb_x * 8, mb_y * 8);
+    let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
     for comp in 0..2usize {
         let scale = if comp == 0 {
             &scaling.cb[1]
@@ -850,8 +853,8 @@ fn write_inter_chroma(
             i32::from(qp) - pic.qp_bd_offset() + offset,
             pic.qp_bd_offset(),
         ) as u32;
-        let mut block = [[0u16; 8]; 8];
-        for (y, row) in block.iter_mut().enumerate() {
+        let mut block = [[0u16; 8]; 16];
+        for (y, row) in block.iter_mut().take(pic.chroma_mb_height).enumerate() {
             for (x, v) in row.iter_mut().enumerate() {
                 *v = mb.pred_chroma[comp][y * 8 + x];
             }
@@ -860,10 +863,8 @@ fn write_inter_chroma(
             let Some(residual) = residual else {
                 return Err(invalid("coded pattern without residual"));
             };
-            let mut chroma_dc_coeff = [0i32; 4];
-            chroma_dc_coeff.copy_from_slice(&residual.chroma_dc[comp].coeff[..4]);
-            let dc = transform::chroma_dc_2x2(&chroma_dc_coeff, qp_c, scale, pic.depth_chroma)?;
-            for (blk, &dc_blk) in dc.iter().enumerate() {
+            let dc = chroma_dc(pic, &residual.chroma_dc[comp].coeff, qp_c, scale)?;
+            for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
                 let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
                 let mut coeff = [0i32; 16];
                 coeff[0] = dc_blk;
@@ -883,7 +884,7 @@ fn write_inter_chroma(
             }
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        for (y, row) in block.iter().enumerate() {
+        for (y, row) in block.iter().take(pic.chroma_mb_height).enumerate() {
             let at = (y0 + y) * stride + x0;
             plane[at..at + 8].copy_from_slice(&row[..]);
         }
@@ -909,8 +910,8 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
     // packed consecutively after byte alignment, not padded to u16.
     // This stage requires equal component depths and 4:2:0.
     let depth = pic.depth as usize;
-    let mut samples = [0u8; 768];
-    front.pcm(&mut samples[..384 * depth / 8])?;
+    let mut samples = [0u8; 1024];
+    front.pcm(&mut samples[..(256 + 16 * pic.chroma_mb_height) * depth / 8])?;
     front.note_qp_absent();
     let sample = |i: usize| -> u16 {
         let mut value = 0;
@@ -928,12 +929,12 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
             pic.luma[at + x] = sample(y * 16 + x);
         }
     }
-    let (cx, cy) = (mb_x * 8, mb_y * 8);
+    let (cx, cy) = (mb_x * 8, mb_y * pic.chroma_mb_height);
     let stride = pic.stride / 2;
     for comp in 0..2 {
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        let base = 256 + comp * 64;
-        for y in 0..8 {
+        let base = 256 + comp * 8 * pic.chroma_mb_height;
+        for y in 0..pic.chroma_mb_height {
             let at = (cy + y) * stride + cx;
             for x in 0..8 {
                 plane[at + x] = sample(base + y * 8 + x);
@@ -946,7 +947,7 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
     state.qp = (6 * (pic.depth - 8)) as u8;
     state.intra = true;
     state.intra4x4 = false;
-    state.nnz = [16; 24];
+    state.nnz = [16; 32];
     // The reference decoder marks every luma quadrant and both chroma
     // patterns of an I_PCM macroblock coded, and both chroma DC blocks.
     state.cbp = 0x0f | (2 << 4);
@@ -956,6 +957,26 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
     Ok(())
 }
 
+fn chroma_dc(
+    pic: &Picture,
+    coeff: &[i32; 16],
+    qp: u32,
+    scale: &transform::LevelScale,
+) -> Result<[i32; 8]> {
+    if pic.chroma_mb_height == 16 {
+        transform::chroma_dc_2x4(coeff[..8].try_into().unwrap(), qp, scale, pic.depth_chroma)
+    } else {
+        let mut out = [0; 8];
+        out[..4].copy_from_slice(&transform::chroma_dc_2x2(
+            coeff[..4].try_into().unwrap(),
+            qp,
+            scale,
+            pic.depth_chroma,
+        )?);
+        Ok(out)
+    }
+}
+
 /// Residual levels of one macroblock: luma blocks plus chroma.
 struct Residual {
     luma: [cavlc::Levels; 16],
@@ -963,7 +984,7 @@ struct Residual {
     luma_dc: cavlc::Levels,
     /// The four luma 8x8 blocks of a transform_size_8x8 macroblock.
     luma8: [Levels64; 4],
-    chroma: [[cavlc::Levels; 4]; 2],
+    chroma: [[cavlc::Levels; 8]; 2],
     chroma_dc: [cavlc::Levels; 2],
 }
 
@@ -982,7 +1003,7 @@ fn parse_residual(
     cbp_chroma: u8,
     intra16x16: bool,
     transform8: Option<bool>,
-) -> Result<(Residual, [u8; 24], u8)> {
+) -> Result<(Residual, [u8; 32], u8)> {
     let mut out = Residual {
         luma: [cavlc::Levels::zero(); 16],
         luma_dc: cavlc::Levels::zero(),
@@ -991,14 +1012,14 @@ fn parse_residual(
             total: 0,
             seg_totals: [0; 4],
         }; 4],
-        chroma: [[cavlc::Levels::zero(); 4]; 2],
+        chroma: [[cavlc::Levels::zero(); 8]; 2],
         chroma_dc: [cavlc::Levels::zero(); 2],
     };
     // TotalCoeff of the blocks decoded so far of this macroblock (clauses
     // 9.2.1 step 6 and 9.3.3.1.2): the neighbourhood context of a block
     // also covers in-macroblock neighbours, which are not in the picture
     // state yet.
-    let mut own = [0u8; 24];
+    let mut own = [0u8; 32];
     let mut dc = 0u8;
     let cur_intra = pic.mb[mb_addr].intra;
     let block = |front: &mut Front,
@@ -1086,16 +1107,25 @@ fn parse_residual(
     if cbp_chroma > 0 {
         for comp in 0..2 {
             let (left, above) = pic.chroma_dc_nb(mb_addr, comp);
-            out.chroma_dc[comp] = block(front, ResKind::ChromaDc, left, above)?;
+            out.chroma_dc[comp] = block(
+                front,
+                if pic.chroma_mb_height == 16 {
+                    ResKind::ChromaDc422
+                } else {
+                    ResKind::ChromaDc
+                },
+                left,
+                above,
+            )?;
             dc |= u8::from(out.chroma_dc[comp].total > 0) << (1 + comp);
         }
     }
     if cbp_chroma == 2 {
         for comp in 0..2 {
-            for blk in 0..4 {
+            for blk in 0..pic.chroma_mb_height / 2 {
                 let (left, above) = pic.chroma_nnz(mb_addr, comp, blk, &own);
                 out.chroma[comp][blk] = block(front, ResKind::ChromaAc, left, above)?;
-                own[16 + comp * 4 + blk] = out.chroma[comp][blk].total;
+                own[16 + comp * 8 + blk] = out.chroma[comp][blk].total;
             }
         }
     }
@@ -1465,7 +1495,7 @@ fn reconstruct_chroma(
 ) -> Result<()> {
     let max = pic.sample_max();
     let stride = pic.stride / 2;
-    let (x0, y0) = (mb_x * 8, mb_y * 8);
+    let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
     for comp in 0..2usize {
         let scale = if comp == 0 {
             &scaling.cb[0]
@@ -1484,10 +1514,8 @@ fn reconstruct_chroma(
         let pred = intra::predict_chroma(pic, mb_x, mb_y, comp, chroma_mode);
         let mut block = pred;
         if cbp_chroma > 0 {
-            let mut chroma_dc_coeff = [0i32; 4];
-            chroma_dc_coeff.copy_from_slice(&residual.chroma_dc[comp].coeff[..4]);
-            let dc = transform::chroma_dc_2x2(&chroma_dc_coeff, qp_c, scale, pic.depth_chroma)?;
-            for (blk, &dc_blk) in dc.iter().enumerate() {
+            let dc = chroma_dc(pic, &residual.chroma_dc[comp].coeff, qp_c, scale)?;
+            for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
                 let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
                 let mut coeff = [0i32; 16];
                 coeff[0] = dc_blk;
@@ -1506,7 +1534,7 @@ fn reconstruct_chroma(
             }
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        for (y, row) in block.iter().enumerate() {
+        for (y, row) in block.iter().take(pic.chroma_mb_height).enumerate() {
             let at = (y0 + y) * stride + x0;
             plane[at..at + 8].copy_from_slice(&row[..]);
         }
@@ -1559,14 +1587,14 @@ mod high_depth_tests {
                 total: 0,
                 seg_totals: [0; 4],
             }; 4],
-            chroma: [[cavlc::Levels::zero(); 4]; 2],
+            chroma: [[cavlc::Levels::zero(); 8]; 2],
             chroma_dc: [cavlc::Levels::zero(); 2],
         };
         residual.chroma_dc[0].coeff[0] = 32767;
         let mb = crate::inter::InterMb {
             intra_type: None,
             pred_luma: [128; 256],
-            pred_chroma: [[128; 64]; 2],
+            pred_chroma: [[128; 128]; 2],
             all8x8: true,
         };
         let mut pic = Picture::new(&sps);

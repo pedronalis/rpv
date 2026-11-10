@@ -153,6 +153,7 @@ pub enum BlockCat {
     Luma4x4,
     /// Chroma DC of 4:2:0: 4 coefficients.
     ChromaDc,
+    ChromaDc422,
     /// Chroma AC: 15 coefficients.
     ChromaAc,
     /// Luma 8x8 transform block: 64 coefficients with their own
@@ -171,7 +172,7 @@ impl BlockCat {
             Self::LumaDc => 0,
             Self::LumaAc => 1,
             Self::Luma4x4 => 2,
-            Self::ChromaDc => 3,
+            Self::ChromaDc | Self::ChromaDc422 => 3,
             Self::ChromaAc => 4,
             Self::Luma8x8 => 5,
         }
@@ -180,6 +181,7 @@ impl BlockCat {
     fn max_coeff(self) -> usize {
         match self {
             Self::ChromaDc => 4,
+            Self::ChromaDc422 => 8,
             Self::LumaAc | Self::ChromaAc => 15,
             Self::Luma8x8 => 64,
             _ => 16,
@@ -782,6 +784,7 @@ impl Entropy for Cabac<'_> {
             ResKind::LumaAc => BlockCat::LumaAc,
             ResKind::Luma4x4 => BlockCat::Luma4x4,
             ResKind::ChromaDc => BlockCat::ChromaDc,
+            ResKind::ChromaDc422 => BlockCat::ChromaDc422,
             ResKind::ChromaAc => BlockCat::ChromaAc,
         };
         let index = cat.index();
@@ -801,10 +804,15 @@ impl Entropy for Cabac<'_> {
         let mut count = 0usize;
         let mut completed = true;
         for pos in 0..max - 1 {
-            if self.bin(sig + pos) {
+            let offset = if index == 3 {
+                (pos / (max / 4)).min(2)
+            } else {
+                pos
+            };
+            if self.bin(sig + offset) {
                 positions[count] = pos;
                 count += 1;
-                if self.bin(last + pos) {
+                if self.bin(last + offset) {
                     completed = false;
                     break;
                 }
@@ -825,7 +833,12 @@ impl Entropy for Cabac<'_> {
                 node = ABS_NEXT1[node];
                 1i32
             } else {
-                let ctx = abs + ABS_LEVELGT1[node];
+                let ctx = abs
+                    + if index == 3 {
+                        ABS_LEVELGT1[node].min(8)
+                    } else {
+                        ABS_LEVELGT1[node]
+                    };
                 node = ABS_NEXTGT1[node];
                 let mut value = 2i32;
                 while value < 15 && self.bin(ctx) {

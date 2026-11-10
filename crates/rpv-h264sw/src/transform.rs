@@ -274,6 +274,49 @@ pub fn chroma_dc_2x2(c: &[i32; 4], qp: u32, scale: &LevelScale, depth: u32) -> R
     Ok(dc)
 }
 
+/// ChromaArrayType 2: inverse scan (8-305), Hadamard (8-325),
+/// and scaling with qPDC = QP'C + 3 (8-327 through 8-329).
+/// Returns the eight 4x4-block DC terms in raster order.
+pub fn chroma_dc_2x4(c: &[i32; 8], qp: u32, scale: &LevelScale, depth: u32) -> Result<[i32; 8]> {
+    let limit = coefficient_limit(depth)?;
+    if c.iter().any(|&v| !(-limit..limit).contains(&i64::from(v))) {
+        return Err(invalid("chroma DC transform out of bit-depth range"));
+    }
+    let scan = [0, 2, 1, 5, 3, 6, 4, 7];
+    let h = [
+        [1i64, 1, 1, 1],
+        [1, 1, -1, -1],
+        [1, -1, -1, 1],
+        [1, -1, 1, -1],
+    ];
+    let qp_dc = qp + 3;
+    let weight = i64::from(scale.level((qp_dc % 6) as usize, 0, 0));
+    let mut out = [0; 8];
+    for y in 0..4 {
+        for x in 0..2 {
+            let mut f = 0i64;
+            for k in 0..4 {
+                f += h[y][k]
+                    * (i64::from(c[scan[k * 2]])
+                        + (if x == 0 { 1 } else { -1 }) * i64::from(c[scan[k * 2 + 1]]));
+            }
+            if !(-limit..limit).contains(&f) {
+                return Err(invalid("chroma DC Hadamard out of spec range"));
+            }
+            let value = if qp_dc >= 36 {
+                (f * weight) << (qp_dc / 6 - 6)
+            } else {
+                (f * weight + (1 << (5 - qp_dc / 6))) >> (6 - qp_dc / 6)
+            };
+            if !(-limit..limit).contains(&value) {
+                return Err(invalid("chroma DC out of spec range"));
+            }
+            out[y * 2 + x] = value as i32;
+        }
+    }
+    Ok(out)
+}
+
 /// Raster position `(i, j)` of each progressive 8x8 scan position, the
 /// standard zig-zag order of Table 8-17? (H.264 uses the same order as
 /// JPEG/MPEG-2 for the 8x8 transform).
@@ -486,6 +529,30 @@ mod tests {
     use super::*;
 
     const FLAT16: [u8; 16] = [16; 16];
+
+    #[test]
+    fn chroma422_dc_scan_and_scaling_cross_the_qpdc36_boundary() {
+        let scale = LevelScale::new(&FLAT16);
+        for depth in [8, 10] {
+            assert_eq!(
+                chroma_dc_2x4(&[1, 0, 0, 0, 0, 0, 0, 0], 32, &scale, depth).unwrap(),
+                [144; 8]
+            );
+            assert_eq!(
+                chroma_dc_2x4(&[1, 0, 0, 0, 0, 0, 0, 0], 33, &scale, depth).unwrap(),
+                [160; 8]
+            );
+            // Scan coefficient 1 is row 1/column 0; coefficient 2 is row 0/column 1.
+            assert_eq!(
+                chroma_dc_2x4(&[0, 1, 0, 0, 0, 0, 0, 0], 33, &scale, depth).unwrap(),
+                [160, 160, 160, 160, -160, -160, -160, -160]
+            );
+            assert_eq!(
+                chroma_dc_2x4(&[0, 0, 1, 0, 0, 0, 0, 0], 33, &scale, depth).unwrap(),
+                [160, -160, 160, -160, 160, -160, 160, -160]
+            );
+        }
+    }
 
     #[test]
     fn high10_dc_values_can_exceed_i16_without_overflow() {

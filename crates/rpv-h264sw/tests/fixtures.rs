@@ -142,3 +142,39 @@ fn hi10_weighted_fade_matches_pinned_oracle() {
         include_str!("data/hi10-weighted-fade.md5"),
     );
 }
+
+#[test]
+fn chroma422_cavlc_matches_pinned_oracle() {
+    verify("yuv422p-cavlc.h264", include_str!("data/yuv422p-cavlc.md5"));
+    verify(
+        "yuv422p10le-cavlc.h264",
+        include_str!("data/yuv422p10le-cavlc.md5"),
+    );
+}
+
+#[test]
+fn chroma422_cabac_matches_pinned_oracle() {
+    verify("yuv422p-cabac.h264", include_str!("data/yuv422p-cabac.md5"));
+    verify(
+        "yuv422p10le-cabac.h264",
+        include_str!("data/yuv422p10le-cabac.md5"),
+    );
+}
+
+#[test]
+fn chroma444_cavlc_matches_pinned_oracle() {
+    verify("yuv444p-cavlc.h264", include_str!("data/yuv444p-cavlc.md5"));
+    verify(
+        "yuv444p10le-cavlc.h264",
+        include_str!("data/yuv444p10le-cavlc.md5"),
+    );
+}
+
+#[test]
+fn chroma444_cabac_matches_pinned_oracle() {
+    verify("yuv444p-cabac.h264", include_str!("data/yuv444p-cabac.md5"));
+    verify(
+        "yuv444p10le-cabac.h264",
+        include_str!("data/yuv444p10le-cabac.md5"),
+    );
+}

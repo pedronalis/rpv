@@ -30,6 +30,8 @@ pub enum ResKind {
     Luma4x4,
     /// One chroma DC block.
     ChromaDc,
+    /// Eight-coefficient chroma DC of 4:2:2.
+    ChromaDc422,
     /// One chroma AC block.
     ChromaAc,
 }
@@ -315,6 +317,7 @@ impl Entropy for CavlcFront<'_> {
             ResKind::LumaAc => (15, false),
             ResKind::Luma4x4 => (16, false),
             ResKind::ChromaDc => (4, true),
+            ResKind::ChromaDc422 => (8, true),
             ResKind::ChromaAc => (15, false),
         };
         cavlc::residual_block(self.reader_mut(), max_coeff, nb.left, nb.above, chroma_dc)

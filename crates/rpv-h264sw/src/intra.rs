@@ -355,14 +355,15 @@ pub fn predict_chroma(
     mb_y: usize,
     comp: usize,
     mode: u8,
-) -> [[u16; 8]; 8] {
+) -> [[u16; 8]; 16] {
     let x0 = mb_x * 8;
-    let y0 = mb_y * 8;
+    let height = pic.chroma_mb_height;
+    let y0 = mb_y * height;
     let avail = pic.availability(mb_x, mb_y);
     let plane = if comp == 0 { &pic.cb } else { &pic.cr };
     let stride = pic.stride / 2;
     let sample = |x: isize, y: isize| -> Option<u16> {
-        if (0..8).contains(&x) && (0..8).contains(&y) {
+        if (0..8).contains(&x) && (0..height as isize).contains(&y) {
             return Some(plane[(y0 + y as usize) * stride + x0 + x as usize]);
         }
         if x < 0 && y < 0 {
@@ -379,11 +380,11 @@ pub fn predict_chroma(
     };
     let top_ok = avail.top;
     let left_ok = avail.left;
-    let mut out = [[0u16; 8]; 8];
+    let mut out = [[0u16; 8]; 16];
     match mode {
         // Horizontal, 8-142.
         1 if left_ok => {
-            for (y, row) in out.iter_mut().enumerate() {
+            for (y, row) in out.iter_mut().take(height).enumerate() {
                 for slot in row.iter_mut() {
                     *slot = sample(-1, y as isize).unwrap();
                 }
@@ -391,7 +392,7 @@ pub fn predict_chroma(
         }
         // Vertical, 8-143.
         2 if top_ok => {
-            for row in &mut out {
+            for row in out.iter_mut().take(height) {
                 for (x, slot) in row.iter_mut().enumerate() {
                     *slot = sample(x as isize, -1).unwrap();
                 }
@@ -399,7 +400,9 @@ pub fn predict_chroma(
         }
         // Plane, 8-144 to 8-149 (ChromaArrayType 1: xCF = yCF = 0).
         3 if top_ok && left_ok && sample(-1, -1).is_some() => {
-            let a = 16 * (sample(-1, 7).unwrap() as u32 + sample(7, -1).unwrap() as u32);
+            let half = height as i32 / 2;
+            let a = 16
+                * (sample(-1, height as isize - 1).unwrap() as u32 + sample(7, -1).unwrap() as u32);
             let h: i32 = (0..4)
                 .map(|i| {
                     (i + 1)
@@ -407,18 +410,19 @@ pub fn predict_chroma(
                             - sample((2 - i) as isize, -1).unwrap() as i32)
                 })
                 .sum();
-            let v: i32 = (0..4)
+            let v: i32 = (0..half)
                 .map(|i| {
                     (i + 1)
-                        * (sample(-1, (4 + i) as isize).unwrap() as i32
-                            - sample(-1, (2 - i) as isize).unwrap() as i32)
+                        * (sample(-1, (half + i) as isize).unwrap() as i32
+                            - sample(-1, (half - 2 - i) as isize).unwrap() as i32)
                 })
                 .sum();
             let b = (34 * h + 32) >> 6;
-            let c = (34 * v + 32) >> 6;
-            for y in 0..8isize {
+            let c = ((if height == 16 { 5 } else { 34 }) * v + 32) >> 6;
+            for y in 0..height as isize {
                 for x in 0..8isize {
-                    let value = (a as i32 + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5;
+                    let value =
+                        (a as i32 + b * (x as i32 - 3) + c * (y as i32 - half + 1) + 16) >> 5;
                     out[y as usize][x as usize] = value.clamp(0, pic.sample_max()) as u16;
                 }
             }
@@ -427,11 +431,8 @@ pub fn predict_chroma(
         // segments of the macroblock-external border: `p[x + xO, -1]` of the
         // row above and `p[-1, y + yO]` of the column to the left.
         _ => {
-            for blk in 0..4usize {
-                let (bx, by) = (
-                    if blk % 2 == 0 { 0 } else { 4 },
-                    if blk < 2 { 0 } else { 4 },
-                );
+            for blk in 0..height / 2 {
+                let (bx, by) = (if blk % 2 == 0 { 0 } else { 4 }, (blk / 2) * 4);
                 let top = |x: usize| sample(bx as isize + x as isize, -1);
                 let left = |y: usize| sample(-1, by as isize + y as isize);
                 let tops: Vec<u16> = (0..4).flat_map(top).collect();

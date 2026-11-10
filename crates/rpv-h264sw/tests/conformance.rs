@@ -1,8 +1,8 @@
 //! Native decoder against FFmpeg framemd5 on the pinned H.264 corpus.
 //! Each file reports exact equality, a separately classified scope exclusion,
-//! or a failure. The supported scope is progressive 4:2:0 at 8/10 bits with
+//! or a failure. The supported scope is progressive 4:2:0/4:2:2 at 8/10 bits with
 //! CAVLC/CABAC and 4x4/8x8 transforms. Every in-scope failure rejects the run;
-//! the complete sweep must retain at least 102 exact vectors.
+//! the complete sweep must retain at least 109 exact vectors.
 
 mod common;
 
@@ -29,7 +29,7 @@ fn md5(data: &[u8]) -> String {
 
 /// Packed planar bytes of one frame: Y, Cb, Cr, no padding, the exact
 /// byte sequence `framemd5` hashes. Above 8 bit each sample is two
-/// little-endian bytes (`yuv420p10le`).
+/// little-endian bytes in the source sampling format.
 fn packed(frame: &rpv_core::VideoFrame) -> Vec<u8> {
     let mut out = Vec::new();
     for plane in &frame.planes {
@@ -74,10 +74,15 @@ fn decode(path: &Path) -> Result<Vec<Vec<u8>>, Error> {
     Ok(frames)
 }
 
+/// Keep hash and diagnostic oracles on the same explicitly selected executable.
+fn ffmpeg_command() -> Command {
+    Command::new(std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()))
+}
+
 /// The FFmpeg oracle: `(size, md5)` of every output frame, decoded to
 /// the pixel format that matches the software decoder's output.
 fn framemd5(path: &Path, pix_fmt: &str) -> Vec<(u64, String)> {
-    let output = Command::new("/usr/bin/ffmpeg")
+    let output = ffmpeg_command()
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:v:0", "-f", "framemd5", "-pix_fmt"])
@@ -104,7 +109,7 @@ fn framemd5(path: &Path, pix_fmt: &str) -> Vec<(u64, String)> {
 /// PSNR (dB) of the software decode against the FFmpeg decode over the
 /// `first` output frames, comparing sample by sample in packed yuv420p.
 fn prefix_psnr(path: &Path, own: &[Vec<u8>], first: usize, pix: &str) -> f64 {
-    let output = Command::new("/usr/bin/ffmpeg")
+    let output = ffmpeg_command()
         .args(["-v", "error", "-threads", "2", "-i"])
         .arg(path)
         .args(["-map", "0:v:0", "-frames:v", &first.to_string()])
@@ -137,8 +142,7 @@ fn prefix_psnr(path: &Path, own: &[Vec<u8>], first: usize, pix: &str) -> f64 {
     }
 }
 
-/// The `framemd5` pixel format the oracle must decode to: `yuv420p10le`
-/// for the 9 to 10 bit vectors of the declared scope, `yuv420p` at 8.
+/// Preserve native sampling and depth; never resample 4:2:2 to make an oracle.
 fn oracle_pix_fmt(path: &Path) -> String {
     let Ok(data) = std::fs::read(path) else {
         return "yuv420p".into();
@@ -149,9 +153,19 @@ fn oracle_pix_fmt(path: &Path) -> String {
     for nal in nals {
         if nal.first().copied().unwrap_or(0) & 31 == 7
             && let Ok(sps) = rpv_h264::syntax::parse_sps(nal)
-            && sps.depth_luma > 8
         {
-            return "yuv420p10le".into();
+            let base = match sps.chroma {
+                0 => "gray",
+                1 => "yuv420p",
+                2 => "yuv422p",
+                3 => "yuv444p",
+                _ => unreachable!(),
+            };
+            return if sps.depth_luma == 8 {
+                base.into()
+            } else {
+                format!("{base}{}le", sps.depth_luma)
+            };
         }
     }
     "yuv420p".into()
@@ -211,8 +225,8 @@ fn profile(path: &Path) -> String {
 }
 
 /// Whether the task declares one Annex B elementary stream inside the
-/// supported scope: CAVLC or CABAC, progressive, 8 bit, 4:2:0, no 8x8
-/// transform, no FMO and no SP/SI slices. This is decided from the vector's own parameter
+/// supported scope: CAVLC or CABAC, progressive 4:2:0/4:2:2, 8/10 bit,
+/// 4x4/8x8 transforms, no FMO and no SP/SI slices. This is decided from the vector's own parameter
 /// sets and slice headers, independently of what the decoder accepts, so a
 /// parse failure in an unsupported stream cannot count against the proof.
 /// `None` when the scope cannot be determined (the sweep then stays strict
@@ -227,7 +241,7 @@ fn declared_supported(path: &Path) -> Option<bool> {
         match nal.first().copied().unwrap_or(0) & 31 {
             7 => {
                 let s = rpv_h264::syntax::parse_sps(nal).ok()?;
-                if s.chroma != 1
+                if !matches!(s.chroma, 1 | 2)
                     || s.separate_plane
                     || s.qp_bypass
                     || !matches!(s.depth_luma, 8 | 10)
@@ -262,6 +276,32 @@ fn declared_supported(path: &Path) -> Option<bool> {
         }
     }
     saw_slice.then_some(true)
+}
+
+#[test]
+fn declared_scope_covers_422_before_native_decode() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for name in [
+        "yuv422p-cavlc.h264",
+        "yuv422p-cabac.h264",
+        "yuv422p10le-cavlc.h264",
+        "yuv422p10le-cabac.h264",
+    ] {
+        assert_eq!(declared_supported(&data.join(name)), Some(true), "{name}");
+    }
+    for name in ["yuv444p-cavlc.h264", "yuv444p10le-cabac.h264"] {
+        assert_eq!(declared_supported(&data.join(name)), Some(false), "{name}");
+    }
+}
+
+#[test]
+fn oracle_preserves_422_sampling_and_depth() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    assert_eq!(oracle_pix_fmt(&data.join("yuv422p-cabac.h264")), "yuv422p");
+    assert_eq!(
+        oracle_pix_fmt(&data.join("yuv422p10le-cavlc.h264")),
+        "yuv422p10le"
+    );
 }
 
 /// Runs the verdict over `paths`, printing one table line per vector; the
@@ -340,7 +380,7 @@ fn sweep(paths: &[PathBuf], full: bool) {
     // pcm_alignment_zero_bits.
     // Only the full sweep proves the floor; a filtered run checks vectors.
     if full {
-        assert!(equal >= 102, "too few vectors equal to the oracle");
+        assert!(equal >= 109, "too few vectors equal to the oracle");
     }
 }
 

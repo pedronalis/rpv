@@ -49,12 +49,18 @@ const MAX_OUTPUT_FRAMES: usize = 64;
 const MAX_SLICES: usize = 4096;
 
 fn output_bytes(sps: &Sps) -> Result<usize> {
-    let pixels = u64::from(sps.width)
-        .checked_mul(u64::from(sps.height))
-        .and_then(|v| v.checked_mul(3 * u64::from(sps.depth_luma.div_ceil(8))))
-        .ok_or_else(|| unsupported("output size overflow"))?
-        / 2;
-    usize::try_from(pixels).map_err(|_| unsupported("output size overflow"))
+    let (w, h) = (u64::from(sps.width), u64::from(sps.height));
+    let sy = if sps.chroma == 1 { 2 } else { 1 };
+    let samples = w
+        .checked_mul(h)
+        .and_then(|l| {
+            w.div_ceil(2)
+                .checked_mul(h.div_ceil(sy))
+                .and_then(|c| l.checked_add(c * 2))
+        })
+        .and_then(|n| n.checked_mul(u64::from(sps.depth_luma.div_ceil(8))))
+        .ok_or_else(|| unsupported("output size overflow"))?;
+    usize::try_from(samples).map_err(|_| unsupported("output size overflow"))
 }
 
 fn picture_storage_budget(sps: &Sps, slices: usize) -> Result<usize> {
@@ -64,7 +70,7 @@ fn picture_storage_budget(sps: &Sps, slices: usize) -> Result<usize> {
     }
     // Includes temporary reconstruction, retained motion and lists, and
     // per-macroblock slice state. All products follow the bounded MB count.
-    let per_mb = 768
+    let per_mb = (if sps.chroma == 1 { 768 } else { 1024 })
         + 16 * std::mem::size_of::<picture::Motion>()
         + 16 * std::mem::size_of::<[[u8; 2]; 2]>()
         + std::mem::size_of::<picture::MbState>()
@@ -131,7 +137,7 @@ impl Decoded {
 /// 4:2:0 pictures of 8 or 10 bit depth, CAVLC or CABAC, 4x4 and 8x8
 /// transforms, no FMO.
 fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
-    if sps.chroma != 1 || sps.separate_plane {
+    if !matches!(sps.chroma, 1 | 2) || sps.separate_plane {
         return Err(unsupported("chroma format is not 4:2:0"));
     }
     picture_storage_budget(sps, pic.slices.len())?;
@@ -180,7 +186,7 @@ fn decode_one(
     }
     let stride = sps.width_mbs as usize * 16;
     let chroma_stride = stride / 2;
-    let chroma_rows = sps.height_map_units as usize * 8;
+    let chroma_rows = sps.height_map_units as usize * if sps.chroma == 1 { 8 } else { 16 };
     let coded = (stride, sps.height_map_units as usize * 16);
     if pic.missing {
         // Non-existing pictures of frame number gaps: gray fill, matching
@@ -226,8 +232,8 @@ fn decode_one(
             || decoded.stride != coded.0
             || decoded.chroma_stride != coded.0 / 2
             || decoded.luma.len() != coded.0 * coded.1
-            || decoded.cb.len() != coded.0 * coded.1 / 4
-            || decoded.cr.len() != coded.0 * coded.1 / 4
+            || decoded.cb.len() != chroma_stride * chroma_rows
+            || decoded.cr.len() != chroma_stride * chroma_rows
             || decoded.motion.len() != coded.0 * coded.1 / 16
             || decoded.mb_slice.len() != coded.0 * coded.1 / 256
         {
@@ -240,6 +246,7 @@ fn decode_one(
             stride: decoded.stride,
             width: coded.0,
             height: coded.1,
+            chroma_height: chroma_rows,
             depth: sps.depth_luma as u32,
         });
     }
@@ -394,11 +401,12 @@ fn metadata_of(sps: &Sps, hdr: rpv_core::hdr::HdrState) -> rpv_core::VideoMetada
 /// sequence `framemd5 -pix_fmt yuv420p10le` hashes.
 fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
     let (w, h) = (sps.width as usize, sps.height as usize);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let sy = if sps.chroma == 1 { 2 } else { 1 };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(sy));
     let bytes = (sps.depth_luma as usize).div_ceil(8);
     // frame_cropping offsets the output region on every side: the luma
     // offsets are twice the chroma ones for 4:2:0 frames (clause 6.2).
-    let (luma_x, luma_y) = (2 * sps.crop[0] as usize, 2 * sps.crop[2] as usize);
+    let (luma_x, luma_y) = (2 * sps.crop[0] as usize, sy * sps.crop[2] as usize);
     let (chroma_x, chroma_y) = (sps.crop[0] as usize, sps.crop[2] as usize);
     let mut planes = Vec::with_capacity(3);
     for (src, src_stride, width, height, off_x, off_y) in [
@@ -440,10 +448,11 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         pts,
         width: sps.width,
         height: sps.height,
-        format: if bytes == 1 {
-            PixelFormat::Yuv420p
-        } else {
-            PixelFormat::Yuv420p10
+        format: match (sps.chroma, bytes) {
+            (2, 1) => PixelFormat::Yuv422p,
+            (2, _) => PixelFormat::Yuv422p10,
+            (_, 1) => PixelFormat::Yuv420p,
+            _ => PixelFormat::Yuv420p10,
         },
         color: color_info(sps),
         planes,
@@ -1159,9 +1168,18 @@ mod tests {
         let mut field = sps.clone();
         field.frame_only = false;
         assert!(check_scope(&field, &pps, &pic).is_err());
-        // 4:2:2 is out of scope.
+        // 4:2:2 shares the 8/10-bit reconstruction paths.
         let mut c422 = sps.clone();
         c422.chroma = 2;
+        assert!(check_scope(&c422, &pps, &pic).is_ok());
+        c422.depth_luma = 10;
+        c422.depth_chroma = 10;
+        assert!(check_scope(&c422, &pps, &pic).is_ok());
+        c422.separate_plane = true;
+        assert!(check_scope(&c422, &pps, &pic).is_err());
+        c422.separate_plane = false;
+        // 4:4:4 remains unsupported until its reconstruction is qualified.
+        c422.chroma = 3;
         assert!(check_scope(&c422, &pps, &pic).is_err());
         // P and B slices are in scope since this task.
         let mut inter = pic.clone();
@@ -1173,6 +1191,65 @@ mod tests {
         // not trivial to support and stays a future task.
         inter.slices[0].kind = 3;
         assert!(check_scope(&sps, &pps, &inter).is_err());
+    }
+
+    #[test]
+    fn crop422_uses_single_line_vertical_units_in_both_depths() {
+        for depth in [8, 10] {
+            let mut s = test_sps();
+            s.chroma = 2;
+            s.depth_luma = depth;
+            s.depth_chroma = depth;
+            s.crop = [1, 1, 1, 1];
+            s.width = 28;
+            s.height = 30;
+            let base = if depth == 10 { 512 } else { 0 };
+            let luma: Vec<u16> = (0..1024)
+                .map(|i| (base + i % 32 + i / 32 * 5) as u16)
+                .collect();
+            let chroma: Vec<u16> = (0..512)
+                .map(|i| (base + i % 16 + i / 16 * 3) as u16)
+                .collect();
+            let decoded = Decoded {
+                metadata: metadata_of(&s, Default::default()),
+                stride: 32,
+                chroma_stride: 16,
+                luma: luma.clone(),
+                cb: chroma.clone(),
+                cr: chroma.clone(),
+                motion: Vec::new(),
+                mb_slice: Vec::new(),
+                lists: Vec::new(),
+            };
+            let frame = crop(&decoded, &s, 0);
+            let bytes = if depth == 8 { 1 } else { 2 };
+            assert_eq!((frame.width, frame.height), (28, 30));
+            for plane in 0..3 {
+                let width = if plane == 0 { 28 } else { 14 };
+                let (source, stride, x0) = if plane == 0 {
+                    (&luma, 32, 2)
+                } else {
+                    (&chroma, 16, 1)
+                };
+                assert_eq!(frame.planes[plane].data.len(), width * 30 * bytes);
+                for y in 0..30 {
+                    for x in 0..width {
+                        let at = (y * width + x) * bytes;
+                        let data = &frame.planes[plane].data;
+                        let actual = if bytes == 1 {
+                            u16::from(data[at])
+                        } else {
+                            u16::from_le_bytes([data[at], data[at + 1]])
+                        };
+                        assert_eq!(
+                            actual,
+                            source[(y + 1) * stride + x + x0],
+                            "depth {depth} plane {plane} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// `crop` must offset the output region by the frame cropping offsets:

@@ -437,9 +437,14 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
         // the middle, horizontal top, horizontal internal at the middle.
         // Each chroma edge has four groups of two samples, sharing the
         // boundary strengths of the co-located luma edge segments.
-        let (cx, cy) = (mb_x * 8, mb_y * 8);
+        let chroma_height = pic.chroma_mb_height;
+        let (cx, cy) = (mb_x * 8, mb_y * chroma_height);
         let bs_mid_v = edge_bs(pic, mb, true, 2);
-        let bs_mid_h = edge_bs(pic, mb, false, 2);
+        let bs_horizontal = [
+            edge_bs(pic, mb, false, 1),
+            edge_bs(pic, mb, false, 2),
+            edge_bs(pic, mb, false, 3),
+        ];
         for (comp, &offset) in chroma_offsets.iter().enumerate() {
             let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
             if filter_left {
@@ -450,7 +455,7 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
                     cx,
                     cy,
                     true,
-                    2,
+                    chroma_height / 4,
                     &bs_left,
                     avg,
                     alpha,
@@ -467,7 +472,7 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
                     cx + 4,
                     cy,
                     true,
-                    2,
+                    chroma_height / 4,
                     &bs_mid_v,
                     avg,
                     alpha,
@@ -495,20 +500,25 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
             }
             if internal {
                 let avg = chroma_qp(qp, offset, bd);
-                filter_edge(
-                    plane,
-                    chroma_stride,
-                    cy + 4,
-                    cx,
-                    false,
-                    2,
-                    &bs_mid_h,
-                    avg,
-                    alpha,
-                    beta,
-                    max,
-                    true,
-                );
+                for (edge, bs) in bs_horizontal.iter().enumerate() {
+                    if chroma_height == 8 && edge != 1 {
+                        continue;
+                    }
+                    filter_edge(
+                        plane,
+                        chroma_stride,
+                        cy + (edge + 1) * chroma_height / 4,
+                        cx,
+                        false,
+                        2,
+                        bs,
+                        avg,
+                        alpha,
+                        beta,
+                        max,
+                        true,
+                    );
+                }
             }
         }
     }
