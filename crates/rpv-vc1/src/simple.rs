@@ -996,6 +996,29 @@ fn picture_geometry(seq: &SimpleSequence, width: usize, height: usize) -> (usize
     (width.div_ceil(16), height.div_ceil(16))
 }
 
+/// The top-left `width` x `height` of planes decoded at the macroblock-tiled size.
+pub fn crop(planes: Planes, width: usize, height: usize) -> Planes {
+    if planes.width == width && planes.height == height {
+        return planes;
+    }
+    let cut = |plane: &[u8], stride: usize, w: usize, h: usize| {
+        plane
+            .chunks(stride)
+            .take(h)
+            .flat_map(|row| &row[..w])
+            .copied()
+            .collect()
+    };
+    let (uv_stride, uv_width, uv_height) = (planes.width / 2, width / 2, height / 2);
+    Planes {
+        width,
+        height,
+        y: cut(&planes.y, planes.width, width, height),
+        u: cut(&planes.u, uv_stride, uv_width, uv_height),
+        v: cut(&planes.v, uv_stride, uv_width, uv_height),
+    }
+}
+
 /// Decode one Simple/Main I picture.
 pub fn decode_i_frame(
     payload: &[u8],

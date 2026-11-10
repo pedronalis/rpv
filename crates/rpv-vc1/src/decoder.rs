@@ -224,23 +224,35 @@ impl Decoder {
         )?;
         header.update_rnd(self.rnd);
         let kind = header.picture_type;
+        // Macroblocks cover whole 16x16 tiles; decode into the tiled size and keep the
+        // picture size, so references extend from the last visible row as in FFmpeg.
+        let (coded_width, coded_height) = (width.next_multiple_of(16), height.next_multiple_of(16));
+        let crop = |planes| simple::crop(planes, width, height);
         let picture = match kind {
             PictureType::I => simple::PPicture {
-                planes: simple::decode_i_frame(&packet.data, &sequence, &header, width, height)?,
+                planes: crop(simple::decode_i_frame(
+                    &packet.data,
+                    &sequence,
+                    &header,
+                    coded_width,
+                    coded_height,
+                )?),
                 motion: vec![[0, 0]; width.div_ceil(16) * height.div_ceil(16)],
             },
             PictureType::P => {
                 let Some(Anchor::Simple(next)) = &self.next else {
                     return Err(Error::Invalid("VC-1 P without reference".into()));
                 };
-                simple::decode_p_frame(
+                let mut picture = simple::decode_p_frame(
                     &packet.data,
                     &sequence,
                     &header,
                     &next.planes,
-                    width,
-                    height,
-                )?
+                    coded_width,
+                    coded_height,
+                )?;
+                picture.planes = crop(picture.planes);
+                picture
             }
             PictureType::B => {
                 let (Some(Anchor::Simple(previous)), Some(Anchor::Simple(next))) =
@@ -254,9 +266,10 @@ impl Decoder {
                     &header,
                     previous,
                     next,
-                    width,
-                    height,
+                    coded_width,
+                    coded_height,
                 )?;
+                let planes = crop(planes);
                 self.rnd = header.rnd;
                 return Ok(Some((self.frame(&planes, packet.pts), kind, true)));
             }

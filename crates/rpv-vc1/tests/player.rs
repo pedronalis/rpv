@@ -293,3 +293,39 @@ fn a_bad_packet_preserves_a_previously_held_complete_picture() {
         .collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn a_picture_height_off_the_macroblock_grid_decodes_and_crops() {
+    let (full, packets) = simple();
+    assert_eq!(full.height % 16, 0);
+    let cut = StreamInfo {
+        height: full.height - 8,
+        ..full.clone()
+    };
+    let decode = |info: &StreamInfo| {
+        let mut decoder = Decoder::new(info).unwrap();
+        let mut frames = Vec::new();
+        for packet in &packets {
+            decoder.send(packet).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                frames.push(frame);
+            }
+        }
+        decoder.drain().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            frames.push(frame);
+        }
+        frames
+    };
+    let (whole, cropped) = (decode(&full), decode(&cut));
+    assert_eq!(whole.len(), cropped.len());
+    // The leading I picture is the full decode without its last 8 rows.
+    let (a, b) = (&whole[0], &cropped[0]);
+    assert_eq!((b.width, b.height), (full.width, cut.height));
+    let rows = |frame: &VideoFrame, plane: usize, count: usize| {
+        let p = &frame.planes[plane];
+        p.data[..p.stride * count].to_vec()
+    };
+    assert_eq!(rows(a, 0, cut.height as usize), b.planes[0].data);
+    assert_eq!(rows(a, 1, cut.height as usize / 2), b.planes[1].data);
+}
