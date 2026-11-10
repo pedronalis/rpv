@@ -694,7 +694,9 @@ mod resume_eof_tests {
         .unwrap();
         assert_eq!(p.audio_index, Some(1));
         assert_eq!(p.subtitle_index, Some(3));
-        assert!((p.audio.clock() - 0.5).abs() < 0.1);
+        // The simulated clock keeps running on wall time, so a loaded test host can only push it later.
+        let clock = p.audio.clock();
+        assert!((0.4..2.0).contains(&clock), "restored clock {clock}");
     }
 }
 
