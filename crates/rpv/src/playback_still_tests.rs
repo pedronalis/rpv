@@ -247,6 +247,8 @@ fn a_cover_is_one_still_frame_equal_to_the_decoded_picture() {
         path("tests/fixtures/audio-only/cover.m4a"),
         path("tests/fixtures/audio-only/cover.mka"),
         path("tests/fixtures/audio-only/cover.opus"),
+        path("tests/fixtures/loose-audio/flac-id3-apic.flac"),
+        path("tests/fixtures/loose-audio/flac-comment-picture.flac"),
         with_ape_cover("tests/fixtures/audio/ape-stereo16.ape"),
         with_ape_cover("tests/fixtures/audio/wavpack-stereo16.wv"),
         with_wm_picture("../rpv-wma/tests/data/v2-44k-stereo-48k.wma"),
@@ -377,7 +379,7 @@ fn bridge_marks_attached_pictures_and_native_demuxers_keep_covers_out_of_the_cat
             Some(cover_png().as_slice())
         );
     }
-    for file in ["cover.m4a", "cover.mka"] {
+    for file in ["cover.m4a", "cover.mka", "cover.flac"] {
         let source =
             crate::playback_source::open(&path("tests/fixtures/audio-only").join(file)).unwrap();
         assert_eq!(source.backend, "native", "{file}");

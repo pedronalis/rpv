@@ -1,5 +1,8 @@
 //! Audio backend selection shared by opening, seeking and track changes.
 #[cfg(test)]
+#[path = "playback_loose_audio_tests.rs"]
+mod loose_audio_tests;
+#[cfg(test)]
 #[path = "playback_audio_oracle.rs"]
 mod oracle;
 use rpv_bridge::BridgeAudioDecoder;

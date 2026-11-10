@@ -22,6 +22,24 @@ enum Kind {
     Amr,
     Dsf,
     Dff,
+    Flac,
+}
+
+/// The first 4 KiB after any ID3v2 tags at the start of the file.
+fn after_id3(path: &Path) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let (mut at, mut bytes) = (0, Vec::new());
+    for _ in 0..16 {
+        bytes.clear();
+        file.seek(SeekFrom::Start(at as u64))?;
+        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        match rpv_core::cover::id3v2_size(&bytes) {
+            Some(size) => at += size,
+            None => break,
+        }
+    }
+    Ok(bytes)
 }
 
 fn detect(path: &Path) -> Result<Option<Kind>> {
@@ -29,7 +47,10 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
     let mut header = [0; 512];
     let length = std::fs::File::open(path)?.read(&mut header)?;
     let header = &header[..length];
-    Ok(if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+    let audio = after_id3(path)?;
+    Ok(if audio.starts_with(b"fLaC") {
+        Some(Kind::Flac)
+    } else if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         Some(Kind::Mkv)
     } else if header.starts_with(b"OggS") {
         Some(Kind::Ogg)
@@ -85,6 +106,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
         Kind::Amr => Box::new(rpv_amr::AmrDemuxer::open(path)?),
         Kind::Dsf => Box::new(rpv_dsd::DsfDemuxer::open(path)?),
         Kind::Dff => Box::new(rpv_dsd::DffDemuxer::open(path)?),
+        Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
             if demux.has_unsupported_streams() {
