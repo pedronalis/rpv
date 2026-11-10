@@ -689,7 +689,7 @@ All commands used `/tmp/rpv-cpu`, a user systemd service invoking `quiet-run`, N
 
 ```sh
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv -p rpv-ogg
-/tmp/rpv-cpu cargo test --release -j4 -p rpv --bin rpv-pktcmp
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --features ffmpeg --bin rpv-pktcmp
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv --test oracle -- --ignored --nocapture
 RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-flv --test mutation mutation_campaign -- --ignored --exact --nocapture --test-threads=1

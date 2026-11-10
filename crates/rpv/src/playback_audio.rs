@@ -5,7 +5,7 @@ mod loose_audio_tests;
 #[cfg(test)]
 #[path = "playback_audio_oracle.rs"]
 mod oracle;
-use rpv_bridge::BridgeAudioDecoder;
+use crate::ffmpeg::BridgeAudioDecoder;
 use rpv_core::*;
 use std::collections::VecDeque;
 
@@ -22,6 +22,9 @@ enum Inner {
     WmaVoice(Box<rpv_wma::voice::Decoder>),
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
+    /// FFmpeg as the tests' reference, in builds with or without the `ffmpeg` feature.
+    #[cfg(test)]
+    Oracle(rpv_bridge::BridgeAudioDecoder),
 }
 impl Inner {
     fn decoder(&mut self) -> &mut dyn AudioDecoder {
@@ -38,6 +41,8 @@ impl Inner {
             Self::WmaVoice(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
+            #[cfg(test)]
+            Self::Oracle(d) => d,
         }
     }
 }
@@ -89,7 +94,10 @@ impl Decoder {
         }
         let inner = match Self::native(info, trim, at_start, coding) {
             Ok(inner) => inner,
-            Err(Error::Unsupported(_)) => Inner::Bridge(Self::bridge(info, coding)?),
+            Err(Error::Unsupported(reason)) => Inner::Bridge(
+                Self::bridge(info, coding)
+                    .map_err(|error| crate::ffmpeg::because(error, &reason))?,
+            ),
             Err(error) => return Err(error),
         };
         let head_skip = if at_start {
@@ -160,6 +168,15 @@ impl Decoder {
         self.info.time_base
     }
     fn bridge(info: &StreamInfo, coding: AudioCoding) -> Result<BridgeAudioDecoder> {
+        BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
+    }
+    /// The real FFmpeg decoder the tests compare with, set up as `bridge` would be.
+    #[cfg(test)]
+    fn oracle(info: &StreamInfo, coding: AudioCoding) -> Result<Inner> {
+        rpv_bridge::BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
+            .map(Inner::Oracle)
+    }
+    fn bridge_info(info: &StreamInfo) -> StreamInfo {
         let mut info = info.clone();
         // The wrapper carries the remaining pre-skip across a native fallback.
         // FFmpeg also reads it from OpusHead, so leave a single owner of the trim.
@@ -169,7 +186,14 @@ impl Decoder {
         {
             info.extradata[10..12].fill(0);
         }
-        BridgeAudioDecoder::with_coding(&info, coding)
+        info
+    }
+    fn is_bridge(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.inner, Inner::Oracle(_)) {
+            return true;
+        }
+        matches!(self.inner, Inner::Bridge(_))
     }
     fn native(
         info: &StreamInfo,
@@ -272,11 +296,7 @@ impl Decoder {
         })
     }
     pub fn backend(&self) -> &'static str {
-        if matches!(self.inner, Inner::Bridge(_)) {
-            "ffmpeg"
-        } else {
-            "native"
-        }
+        if self.is_bridge() { "ffmpeg" } else { "native" }
     }
     pub fn send(&mut self, packet: &Packet, padding: Option<u64>) -> Result<()> {
         // Bound single-packet allocations as well as retained decoded output.
@@ -321,7 +341,8 @@ impl Decoder {
         result
     }
     fn fallback(&mut self, packet: &Packet, head_skip: u64, reason: &str) -> Result<()> {
-        let mut bridge = Self::bridge(&self.info, self.coding)?;
+        let mut bridge = Self::bridge(&self.info, self.coding)
+            .map_err(|error| crate::ffmpeg::because(error, reason))?;
         bridge.send(packet)?;
         self.inner = Inner::Bridge(bridge);
         self.head_skip = head_skip;
@@ -395,6 +416,8 @@ impl Decoder {
                 _ => None,
             },
             Inner::Bridge(_) => Some(3),
+            #[cfg(test)]
+            Inner::Oracle(_) => Some(3),
         }
     }
     fn collect(&mut self) -> Result<()> {
@@ -483,6 +506,8 @@ impl Decoder {
     pub fn finish(&mut self) -> Result<()> {
         let result = match &mut self.inner {
             Inner::Bridge(decoder) => decoder.finish(),
+            #[cfg(test)]
+            Inner::Oracle(decoder) => decoder.finish(),
             // The overlap tail of the last frame, as FFmpeg's drain.
             Inner::Wma(decoder) => {
                 decoder.finish();
@@ -801,6 +826,7 @@ mod tests {
         assert!(actual == expected);
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn wma_without_container_parameters_or_with_undefined_layouts_defers_to_the_bridge() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/container.asf");
@@ -863,6 +889,7 @@ mod tests {
         assert_eq!(frame.samples.len(), 4);
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn finishing_the_bridge_applies_the_same_edit_end_to_delayed_output() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-tail.m4a");
@@ -1021,6 +1048,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn unsupported_opus_mapping_fallback_preserves_priming_padding_and_seek() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/opus.mka");
@@ -1107,7 +1135,7 @@ mod tests {
         let first = decoder.receive().unwrap().unwrap();
         let second = decoder.receive().unwrap().unwrap();
         assert!(first.samples.iter().any(|sample| sample.abs() > 0.01));
-        let mut bridge = BridgeAudioDecoder::new(&stream).unwrap();
+        let mut bridge = rpv_bridge::BridgeAudioDecoder::new(&stream).unwrap();
         bridge.send(&packet).unwrap();
         let reference_first = bridge.receive().unwrap().unwrap();
         let reference_second = bridge.receive().unwrap().unwrap();
@@ -1210,6 +1238,7 @@ mod tests {
         assert_eq!(frame.samples.len() / 2, 960);
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn unsupported_layout_fallback_does_not_lose_head_trim() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pcm.mka");
@@ -1443,9 +1472,7 @@ mod tests {
         let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
         assert_eq!(actual.backend(), backend, "{path:?}");
         let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
-        oracle.inner = Inner::Bridge(
-            Decoder::bridge(&expected, reference.audio_coding(expected.index)).unwrap(),
-        );
+        oracle.inner = Decoder::oracle(&expected, reference.audio_coding(expected.index)).unwrap();
         assert_eq!(oracle.backend(), "ffmpeg");
         let mut outputs = Vec::new();
         for (decoder, demux, index) in [
@@ -1495,6 +1522,31 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "ffmpeg"))]
+    #[test]
+    fn without_ffmpeg_an_audio_codec_without_a_native_path_is_named_in_the_error() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/adpcm-ms.avi");
+        let source = crate::playback_source::open(&path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        match Decoder::with_coding(&info, None, true, AudioCoding::default()) {
+            Err(Error::Unsupported(message)) => assert!(
+                message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG)
+                    && message.contains("adpcm_ms")
+                    && message.contains("block alignment"),
+                "{message}"
+            ),
+            Err(error) => panic!("{error}"),
+            Ok(decoder) => panic!("decoded through {}", decoder.backend()),
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn adpcm_without_block_alignment_falls_back_to_the_bridge() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/adpcm-ms.avi");
@@ -1516,6 +1568,7 @@ mod tests {
         assert_eq!(decoder.backend(), "ffmpeg");
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn tta_decodes_natively_and_equals_the_bridge_except_for_surround() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
@@ -1559,6 +1612,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn wavpack_surround_plays_through_the_bridge() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
@@ -1634,6 +1688,7 @@ mod tests {
         assert_eq!(native, bridge);
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn dst_and_surround_dsd_stay_with_the_bridge() {
         let source = crate::playback_source::open(&dsd_fixture("dst.dff")).unwrap();
@@ -1803,6 +1858,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn ape_versions_before_3_80_fall_back_to_the_bridge_with_their_bit_depth() {
         let path =

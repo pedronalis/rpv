@@ -84,7 +84,7 @@ impl Still {
         // decoder declines (arithmetic coding, 12-bit JPEG, ...).
         let decoded = picture.map(|data| {
             rpv_still::picture(data, Self::MAX_SIDE).or_else(|native| {
-                rpv_bridge::decode_picture(data, Self::MAX_SIDE)
+                crate::ffmpeg::decode_picture(data, Self::MAX_SIDE)
                     .map_err(|bridge| Error::Invalid(format!("{native}; bridge: {bridge}")))
             })
         });
@@ -956,7 +956,12 @@ mod native_audio_tests {
     fn native_container_audio_survives_seek_restore_and_eof() {
         let root =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"] {
+        // The FLV and ASF fixtures' videos are Sorenson H.263 and WMV2, which only FFmpeg
+        // decodes.
+        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"]
+            .into_iter()
+            .filter(|e| cfg!(feature = "ffmpeg") || !matches!(*e, "flv" | "asf"))
+        {
             let path = root.join(format!("container.{extension}"));
             let mut media = Decoder::open(&path).unwrap();
             let index = media.audio_index.expect(extension);

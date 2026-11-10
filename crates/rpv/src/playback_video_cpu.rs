@@ -1,5 +1,5 @@
 //! Approved software decoders; the bridge remains the last backend.
-use rpv_bridge::BridgeVideoDecoder;
+use crate::ffmpeg::BridgeVideoDecoder;
 use rpv_core::*;
 
 trait Native: VideoDecoder {
@@ -165,6 +165,9 @@ const H264_THREADS: usize = 4;
 enum Inner {
     Native(Box<dyn Native>),
     Bridge(BridgeVideoDecoder),
+    /// FFmpeg as the tests' reference, in builds with or without the `ffmpeg` feature.
+    #[cfg(test)]
+    Oracle(rpv_bridge::BridgeVideoDecoder),
 }
 pub(super) struct Software {
     inner: Inner,
@@ -179,17 +182,17 @@ impl Software {
             Codec::Mpeg4Asp => Box::new(rpv_mpeg4v::Decoder::new()),
             Codec::Theora => match rpv_theora::Decoder::new(&info.extradata) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Vc1 => match rpv_vc1::Decoder::new(info) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Other(name) if name == "wmv3" => match rpv_vc1::Decoder::new(info) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::ProRes => Box::new(rpv_prores::Decoder::new()),
@@ -206,14 +209,14 @@ impl Software {
                     d.set_threads(H264_THREADS)?;
                     Box::new(d)
                 }
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
             // surface as Unsupported while decoding and replay into the bridge.
             Codec::Hevc => match HevcBatch::new(info) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
@@ -221,7 +224,7 @@ impl Software {
                     d.set_threads(4);
                     Box::new(d)
                 }
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
@@ -233,7 +236,7 @@ impl Software {
                 let version = rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).unwrap();
                 match rpv_mpeg4v::msmpeg4::Decoder::new(version, info.width, info.height) {
                     Ok(d) => Box::new(d),
-                    Err(_) => return Self::bridge(info),
+                    Err(error) => return Self::refused(info, &error.to_string()),
                 }
             }
             _ => return Self::bridge(info),
@@ -254,9 +257,22 @@ impl Software {
             needs_initialization: true,
         })
     }
+    /// The bridge after the native decoder refused `info` for `reason`.
+    fn refused(info: &StreamInfo, reason: &str) -> Result<Self> {
+        Self::bridge(info).map_err(|error| crate::ffmpeg::because(error, reason))
+    }
     pub fn bridge(info: &StreamInfo) -> Result<Self> {
         Ok(Self {
             inner: Inner::Bridge(BridgeVideoDecoder::new(info)?),
+            initialization: None,
+            needs_initialization: false,
+        })
+    }
+    /// The real FFmpeg decoder the tests compare with.
+    #[cfg(test)]
+    pub fn oracle(info: &StreamInfo) -> Result<Self> {
+        Ok(Self {
+            inner: Inner::Oracle(rpv_bridge::BridgeVideoDecoder::new(info)?),
             initialization: None,
             needs_initialization: false,
         })
@@ -269,6 +285,8 @@ impl Software {
         match &self.inner {
             Inner::Native(d) => d.error_delay(),
             Inner::Bridge(_) => 0,
+            #[cfg(test)]
+            Inner::Oracle(_) => 0,
         }
     }
     pub fn send(&mut self, packet: &Packet) -> Result<()> {
@@ -283,24 +301,32 @@ impl Software {
                 d.send(packet)
             }
             Inner::Bridge(d) => d.send(packet),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.send(packet),
         }
     }
     pub fn receive(&mut self) -> Result<Option<VideoFrame>> {
         match &mut self.inner {
             Inner::Native(d) => d.receive(),
             Inner::Bridge(d) => d.receive(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.receive(),
         }
     }
     pub fn finish(&mut self) -> Result<()> {
         match &mut self.inner {
             Inner::Native(d) => d.finish(),
             Inner::Bridge(d) => d.finish(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.finish(),
         }
     }
     pub fn flush(&mut self) {
         match &mut self.inner {
             Inner::Native(d) => d.flush(),
             Inner::Bridge(d) => d.flush(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.flush(),
         }
         self.needs_initialization = self.is_native();
     }
@@ -310,17 +336,20 @@ impl Software {
 mod tests {
     use super::super::{Decoder as Backend, Video, oracle};
     use super::*;
+    #[cfg(feature = "ffmpeg")]
     enum Stage {
         Send,
         Receive,
         Finish,
     }
+    #[cfg(feature = "ffmpeg")]
     struct FormatChange {
         inner: rpv_vp8::Decoder,
         stage: Stage,
         packets: usize,
         signaled: bool,
     }
+    #[cfg(feature = "ffmpeg")]
     impl VideoDecoder for FormatChange {
         fn send(&mut self, packet: &Packet) -> Result<()> {
             self.packets += 1;
@@ -340,6 +369,7 @@ mod tests {
             self.inner.flush();
         }
     }
+    #[cfg(feature = "ffmpeg")]
     impl Native for FormatChange {
         fn finish(&mut self) -> Result<()> {
             if matches!(self.stage, Stage::Finish) {
@@ -433,6 +463,7 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn unsupported_send_receive_and_finish_replay_into_bridge_without_duplicates() {
         let (info, packets) = oracle::inputs(oracle::fixtures()[0]);

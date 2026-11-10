@@ -4,6 +4,16 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# FFmpeg as the last resort for formats without a native path, plus the rpv-pktcmp oracle.
+# Off by default: the player then links no libav*/libsw* and refuses those formats cleanly.
+ffmpeg = ["dep:rpv-bridge"]
+
+[[bin]]
+name = "rpv-pktcmp"
+path = "src/bin/rpv-pktcmp.rs"
+required-features = ["ffmpeg"]
+
 [dependencies]
 rpv-image = {path="../rpv-image"}
 rpv-image-vk = {path="../rpv-image-vk"}
@@ -31,7 +41,7 @@ rpv-av1sw = { path = "../rpv-av1sw" }
 rpv-h264sw = { path = "../rpv-h264sw" }
 rpv-vkvideo = { path = "../rpv-vkvideo" }
 rpv-core = { path = "../rpv-core" }
-rpv-bridge = { path = "../rpv-bridge" }
+rpv-bridge = { path = "../rpv-bridge", optional = true }
 rpv-aac = { path = "../rpv-aac" }
 rpv-ac3 = { path = "../rpv-ac3" }
 rpv-adpcm = { path = "../rpv-adpcm" }
@@ -76,3 +86,5 @@ wayland-protocols = { version = "0.32.13", features = ["server"] }
 
 [dev-dependencies]
 serde_json = "1"
+# Oracle for the tests, with or without the `ffmpeg` feature.
+rpv-bridge = { path = "../rpv-bridge" }

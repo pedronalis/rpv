@@ -166,11 +166,15 @@ impl Video {
         eprintln!("rpv: video backend={}", video.backend());
         Ok(video)
     }
-    fn fallback(&mut self) -> Result<()> {
+    /// Continues after the current decoder refused the stream for `reason`.
+    fn fallback(&mut self, reason: &str) -> Result<()> {
+        let bridge = |info: &StreamInfo, reason: &str| {
+            Software::bridge(info).map_err(|error| crate::ffmpeg::because(error, reason))
+        };
         let mut cpu = if matches!(self.inner, Decoder::Gpu(_)) {
             Software::new(&self.info)?
         } else {
-            Software::bridge(&self.info)?
+            bridge(&self.info, reason)?
         };
         let timed = !self.replay.is_empty() && self.replay_untimed == 0;
         let by_count = !timed && self.whole && !self.replay.is_empty();
@@ -196,8 +200,8 @@ impl Video {
                 },
             );
             match replayed.result {
-                Err(Error::Unsupported(_)) if cpu.is_native() => {
-                    cpu = Software::bridge(&self.info)?;
+                Err(Error::Unsupported(why)) if cpu.is_native() => {
+                    cpu = bridge(&self.info, &why)?;
                     continue;
                 }
                 Err(Error::Invalid(_)) => {
@@ -393,7 +397,7 @@ impl Video {
             Decoder::Gpu(d) => d.send(p),
         };
         match result {
-            Err(Error::Unsupported(_)) if self.can_fallback() => self.fallback(),
+            Err(Error::Unsupported(reason)) if self.can_fallback() => self.fallback(&reason),
             Err(e @ Error::Invalid(_)) => {
                 self.recover_native();
                 Err(e)
@@ -411,8 +415,8 @@ impl Video {
                     Decoder::Gpu(d) => d.receive().map(|f| f.map(Frame::Gpu)),
                 };
                 let f = match result {
-                    Err(Error::Unsupported(_)) if self.can_fallback() => {
-                        self.fallback()?;
+                    Err(Error::Unsupported(reason)) if self.can_fallback() => {
+                        self.fallback(&reason)?;
                         continue;
                     }
                     Err(e @ Error::Invalid(_)) => {
@@ -446,8 +450,8 @@ impl Video {
             Decoder::Gpu(d) => d.finish(),
         };
         match result {
-            Err(Error::Unsupported(_)) if self.can_fallback() => {
-                self.fallback()?;
+            Err(Error::Unsupported(reason)) if self.can_fallback() => {
+                self.fallback(&reason)?;
                 self.finish()
             }
             Err(e @ Error::Invalid(_)) => {
@@ -473,7 +477,8 @@ impl Video {
         }
     }
 }
-#[cfg(test)]
+// Both replay into the bridge.
+#[cfg(all(test, feature = "ffmpeg"))]
 mod tests {
     use super::*;
     #[test]
@@ -501,7 +506,7 @@ mod tests {
         let mut empty = packets[1].clone();
         empty.data.clear();
         video.remember(&empty);
-        video.fallback().unwrap();
+        video.fallback("test").unwrap();
         video.send(&packets[1]).unwrap();
         assert!(video.receive().unwrap().is_none());
         let mut count = 0;
@@ -543,7 +548,7 @@ mod tests {
         }
         let last = *already.last().unwrap();
         video.replay = packets.iter().cloned().collect();
-        video.fallback().unwrap();
+        video.fallback("test").unwrap();
         video.finish().unwrap();
         let mut recovered = Vec::new();
         while let Some(f) = video.receive().unwrap() {

@@ -123,6 +123,13 @@ fn all_frames(media: &mut Decoder) -> Vec<Frame> {
 
 /// Audio-only files of every container the player opens, with the end of their decoded
 /// audio (FFmpeg's too). A container may state a slightly shorter duration (WMA padding).
+/// `MUSIC` entries this build can open.
+fn music() -> impl Iterator<Item = &'static (&'static str, f64)> {
+    MUSIC
+        .iter()
+        .filter(|(file, _)| cfg!(feature = "ffmpeg") || !file.ends_with(".tta"))
+}
+
 const MUSIC: &[(&str, f64)] = &[
     ("../rpv-flac/tests/data/tiny.flac", 0.05),
     ("../rpv-mp3/tests/data/sine.mp3", 1.045),
@@ -135,6 +142,7 @@ const MUSIC: &[(&str, f64)] = &[
     ("tests/fixtures/audio/adpcm-ms.wav", 0.15),
     ("tests/fixtures/audio/ape-stereo16.ape", 0.4),
     ("tests/fixtures/audio/wavpack-stereo16.wv", 0.4),
+    // The TTA container has no native demuxer: without the `ffmpeg` feature it is skipped.
     ("tests/fixtures/audio/tta-stereo16.tta", 1.2),
     ("../rpv-dsd/tests/data/stereo-lsbf.dsf", 0.0697),
     ("../rpv-dsd/tests/data/stereo.dff", 0.05),
@@ -149,7 +157,7 @@ const MUSIC: &[(&str, f64)] = &[
 
 #[test]
 fn every_audio_only_container_decodes_its_whole_audio_under_one_still() {
-    for &(file, duration) in MUSIC {
+    for &(file, duration) in music() {
         let mut media = Decoder::open(&path(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(media.video.is_none(), "{file}");
         assert!(media.audio_index.is_some(), "{file}");
@@ -172,8 +180,7 @@ fn every_audio_only_container_decodes_its_whole_audio_under_one_still() {
 
 #[test]
 fn every_audio_only_container_plays_to_its_end_in_the_media_worker() {
-    let workers: Vec<_> = MUSIC
-        .iter()
+    let workers: Vec<_> = music()
         .map(|&(file, duration)| {
             thread::spawn(move || {
                 let mut media = Playback::open(&path(file)).unwrap();
@@ -312,6 +319,7 @@ fn a_dsf_id3_cover_is_shown_as_its_jpeg() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn a_format_without_a_native_decoder_falls_back_to_the_bridge() {
     // A 4x2 GIF of solid 0x3060c0: full-range BT.601 Y 93, Cb 184, Cr 96.

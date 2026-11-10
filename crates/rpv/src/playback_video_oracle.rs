@@ -8,16 +8,20 @@ pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
     inputs_path(&path)
 }
 fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
-    let mut source = crate::playback_source::open(path).unwrap();
-    let info = source
-        .demux
+    // Raw elementary video has no native demuxer; FFmpeg's only carries the packets here.
+    let mut demux = match crate::playback_source::open(path) {
+        Ok(source) => source.demux,
+        Err(Error::Unsupported(_)) => Box::new(rpv_bridge::BridgeDemuxer::open(path).unwrap()),
+        Err(error) => panic!("{}: {error}", path.display()),
+    };
+    let info = demux
         .streams()
         .iter()
         .find(|s| s.kind == StreamKind::Video)
         .unwrap()
         .clone();
     let mut packets = Vec::new();
-    while let Some(packet) = source.demux.read_packet().unwrap_or_else(|e| {
+    while let Some(packet) = demux.read_packet().unwrap_or_else(|e| {
         panic!(
             "{} after {} selected packets: {e}",
             path.display(),
@@ -279,6 +283,7 @@ fn corrupt_native_packet_waits_for_a_keyframe_without_permanent_fallback() {
     assert_eq!(got.5, want);
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn empty_packets_cannot_grow_the_replay_without_bound() {
     let (info, packets) = inputs(fixtures()[0]);
@@ -290,7 +295,7 @@ fn empty_packets_cannot_grow_the_replay_without_bound() {
         video.remember(&empty);
     }
     assert!(video.replay.is_empty());
-    video.fallback().unwrap();
+    video.fallback("test").unwrap();
     video.send(&packets[1]).unwrap();
     assert!(video.receive().unwrap().is_none());
     video.send(&packets[0]).unwrap();
@@ -472,6 +477,7 @@ fn approved_external_vectors_equal_direct_crates() {
     );
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
     for relative in fixtures() {
@@ -502,6 +508,7 @@ fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
     let (info, packets) = inputs(fixtures()[0]);
@@ -512,7 +519,7 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
         key.keyframe = i == 0;
         video.remember(&key);
     }
-    video.fallback().unwrap();
+    video.fallback("test").unwrap();
     assert!(video.buffered.is_empty());
     assert!(video.waiting_keyframe);
     let mut key = packets[0].clone();
@@ -558,6 +565,7 @@ fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn corrupt_vc1_packet_preserves_complete_output_before_reference_reset() {
     let (info, packets) = inputs("rpv-vc1/tests/data/SA00040.vc1");
@@ -575,7 +583,7 @@ fn corrupt_vc1_packet_preserves_complete_output_before_reference_reset() {
         bad.data.extend_from_slice(&[0, 0, 1, 0x0e]);
         assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
         if fallback {
-            video.fallback().unwrap();
+            video.fallback("test").unwrap();
         }
         video.finish().unwrap();
         let Some(Frame::Cpu(held)) = video.receive().unwrap() else {
@@ -629,6 +637,7 @@ fn facade_records(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
 /// HEVC the software decoder cannot hold (picture area, retained 4:4:4 bytes)
 /// starts on it, reports Unsupported and replays into the bridge without
 /// losing or repeating a picture.
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn hevc_capacity_limits_replay_into_the_bridge_with_its_complete_output() {
     for path in [
@@ -886,7 +895,7 @@ fn hevc_cpu_decode_speed_of_a_real_file() {
     for backend in ["native", "ffmpeg"] {
         let mut video = Video::new(&info, None).unwrap();
         if backend == "ffmpeg" {
-            video.inner = Decoder::Cpu(Software::bridge(&info).unwrap());
+            video.inner = Decoder::Cpu(Software::oracle(&info).unwrap());
         }
         let start = std::time::Instant::now();
         let mut frames = 0usize;
@@ -1149,6 +1158,37 @@ fn h264_untimed_corrupt_packet_keeps_the_pending_pictures() {
 /// output, whether it shows up on a send (whole stream) or only when the
 /// stream is finished (its first field alone, which the bridge holds
 /// without a picture: nothing may appear or fail).
+#[cfg(not(feature = "ffmpeg"))]
+#[test]
+fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
+    // Interlaced field pictures: the own H.264 decoder refuses them while decoding.
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    let mut video = Video::new(&info, None).unwrap();
+    assert_eq!(video.backend(), "native");
+    let mut error = None;
+    for packet in &packets {
+        let result = video.send(packet).and_then(|()| {
+            while video.receive()?.is_some() {}
+            Ok(())
+        });
+        if let Err(e) = result {
+            error = Some(e);
+            break;
+        }
+    }
+    let error = error.or_else(|| video.finish().err());
+    match error {
+        Some(Error::Unsupported(message)) => assert!(
+            message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG)
+                && message.contains("h264")
+                && message.contains("field pictures"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn h264_out_of_scope_pictures_replay_into_the_bridge_on_send_and_finish() {
     let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
@@ -1222,6 +1262,7 @@ fn tolerant_records(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
 /// which carry none. The bridge alone conceals FMO differently from run to
 /// run (86 to 91 of 305 frames differed between its own runs), so FM1_FT_E
 /// compares the sequence and leaves its pixels out.
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn h264_refused_after_shown_pictures_continues_like_the_bridge_alone() {
     for name in ["FM1_FT_E.264", "sp1_bt_a.h264", "sp2_bt_b.h264"] {
@@ -1259,6 +1300,7 @@ fn h264_refused_after_shown_pictures_continues_like_the_bridge_alone() {
 /// Transport streams time only the first access unit of each PES; a
 /// refusal on an untimed packet with nothing shown yet must replay the
 /// whole history (CAFI1 is refused on its first picture).
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn h264_mixed_timestamps_refused_before_anything_shown_play_like_the_bridge() {
     let (info, mut packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
@@ -1276,6 +1318,7 @@ fn h264_mixed_timestamps_refused_before_anything_shown_play_like_the_bridge() {
 /// An in-scope stream followed at an IDR by an out-of-scope one: rpv-h264sw
 /// refuses the IDR picture only on the next send, with pictures of the
 /// previous GOP still pending, so those must replay into the bridge too.
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn h264_refused_idr_keeps_the_previous_gop_tail() {
     let (info, a) = inputs("rpv-h264sw/tests/data/synth-high8-cabac.h264");
@@ -1535,6 +1578,7 @@ fn h264_restart_keeps_the_b_pictures_of_the_restarted_gop() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 fn with_pts(packet: &Packet, pts: i64) -> Packet {
     Packet {
         pts: Some(pts),
@@ -1546,7 +1590,7 @@ fn with_pts(packet: &Packet, pts: i64) -> Packet {
 /// skipping packets the bridge reports as corrupt like the media worker.
 fn bridge_player(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
     let mut video = Video::new(info, None).unwrap();
-    video.inner = super::Decoder::Cpu(super::Software::bridge(info).unwrap());
+    video.inner = super::Decoder::Cpu(super::Software::oracle(info).unwrap());
     tolerant_records(&mut video, packets)
 }
 
@@ -1697,6 +1741,7 @@ fn h264_vectors_through_the_media_worker_equal_the_crate_or_the_bridge() {
 /// Unsupported picture shows up while the following packet is sent. In an
 /// intra-only stream that packet is a keyframe as well: the replay must
 /// still hold the packet before it, or the bridge never sees that picture.
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn h264_unsupported_picture_reported_on_the_next_keyframe_is_replayed() {
     let (info, packets) = inputs("../test-data/conformance/h264/fate/CAMA1_Sony_C.jsv");
@@ -1781,7 +1826,7 @@ fn h264_seek_to_a_non_idr_keyframe_resumes_like_the_bridge() {
         let got = seek_records(&mut video, &packets, cut, from);
         assert_eq!(video.backend(), "native", "{name}");
         let mut bridge = Video::new(&info, None).unwrap();
-        bridge.inner = super::Decoder::Cpu(super::Software::bridge(&info).unwrap());
+        bridge.inner = super::Decoder::Cpu(super::Software::oracle(&info).unwrap());
         let want = seek_records(&mut bridge, &packets, cut, from);
         assert!(!want.is_empty(), "{name}");
         assert_eq!(got.len(), want.len(), "{name}: frames after the seek");

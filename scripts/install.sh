@@ -5,11 +5,23 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 prefix=${PREFIX:-"$HOME/.local"}
 stage=${DESTDIR:-}
 [[ $prefix = /* ]] || { echo 'PREFIX must be absolute' >&2; exit 2; }
-for binary in rpv rpv-timing-check rpv-pktcmp; do
+# rpv-pktcmp is FFmpeg's packet oracle (cargo build --release --features ffmpeg); opt-in.
+binaries=(rpv rpv-timing-check)
+[[ ${RPV_INSTALL_PKTCMP:-} = 1 ]] && binaries+=(rpv-pktcmp)
+for binary in "${binaries[@]}"; do
     [[ -x target/release/$binary ]] || { echo "Build target/release/$binary first" >&2; exit 1; }
 done
+# The installed player is the FFmpeg-free default build; a --features ffmpeg player needs
+# RPV_ALLOW_FFMPEG=1.
+command -v readelf >/dev/null || { echo 'readelf is needed to check the player' >&2; exit 1; }
+if readelf -d target/release/rpv | grep -qE 'NEEDED.*\[lib(av|sw)'; then
+    [[ ${RPV_ALLOW_FFMPEG:-} = 1 ]] || {
+        echo 'target/release/rpv links FFmpeg: build it without --features ffmpeg' >&2
+        exit 1
+    }
+fi
 install -d "$stage$prefix/bin" "$stage$prefix/share/applications" "$stage$prefix/share/rpv"
-for binary in rpv rpv-timing-check rpv-pktcmp; do
+for binary in "${binaries[@]}"; do
     install -m 755 "target/release/$binary" "$stage$prefix/bin/$binary"
 done
 # Desktop Exec arguments use their own quoting, independent of shell quoting.
@@ -34,7 +46,8 @@ DESKTOP
 {
     git rev-parse HEAD
     git branch --show-current
-    sha256sum target/release/rpv target/release/rpv-timing-check target/release/rpv-pktcmp
+    sha256sum "${binaries[@]/#/target/release/}"
+    readelf -d target/release/rpv | grep -E 'NEEDED.*\[lib(av|sw)' || echo 'ffmpeg: not linked'
     git status --porcelain --untracked-files=no
 } > "$stage$prefix/share/rpv/build-info.txt"
 if [[ -z $stage ]] && command -v update-desktop-database >/dev/null; then

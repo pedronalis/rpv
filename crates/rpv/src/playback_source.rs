@@ -133,6 +133,7 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
     })
 }
 pub(super) fn open(path: &Path) -> Result<Source> {
+    let mut refused = None;
     if let Some(kind) = detect(path)? {
         match native(kind, path) {
             Ok(demux) => {
@@ -142,12 +143,16 @@ pub(super) fn open(path: &Path) -> Result<Source> {
                     backend: "native",
                 });
             }
-            Err(Error::Unsupported(_)) => (),
+            Err(Error::Unsupported(reason)) => refused = Some(reason),
             Err(error) => return Err(error),
         }
     }
+    let demux = crate::ffmpeg::BridgeDemuxer::open(path).map_err(|error| match &refused {
+        Some(reason) => crate::ffmpeg::because(error, reason),
+        None => error,
+    })?;
     Ok(Source {
-        demux: Box::new(rpv_bridge::BridgeDemuxer::open(path)?),
+        demux: Box::new(demux),
         matroska: false,
         backend: "ffmpeg",
     })
@@ -160,6 +165,7 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn rate_adjusted_mp4_edits_delegate_without_dropping_the_track() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-tail.m4a");
@@ -243,6 +249,7 @@ mod tests {
         [page, rest.to_vec()].concat()
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn valid_ogg_with_an_unknown_codec_uses_bridge_without_hiding_tracks() {
         let tmp = std::env::temp_dir().join(format!("rpv-celt-{}.ogg", std::process::id()));
@@ -277,6 +284,7 @@ mod tests {
         path
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn unsupported_container_uses_the_bridge_but_known_bad_input_fails() {
         let path = au("fallback.au");
@@ -290,6 +298,7 @@ mod tests {
         assert!(matches!(result, Err(Error::Invalid(_))));
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn an_unsupported_container_renamed_mp4_still_uses_the_bridge() {
         let tmp = au("renamed-au.mp4");
@@ -299,6 +308,46 @@ mod tests {
         assert_eq!(source.backend, "ffmpeg");
         assert_eq!(source.demux.streams().len(), 1);
         assert_eq!(source.demux.streams()[0].kind, StreamKind::Audio);
+    }
+
+    /// The error a build without FFmpeg gives instead of the bridge.
+    #[cfg(not(feature = "ffmpeg"))]
+    fn refusal(result: Result<Source>) -> String {
+        match result {
+            Err(Error::Unsupported(message)) => {
+                assert!(
+                    message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG),
+                    "{message}"
+                );
+                message
+            }
+            Err(error) => panic!("{error}"),
+            Ok(source) => panic!("opened through {}", source.backend),
+        }
+    }
+
+    #[cfg(not(feature = "ffmpeg"))]
+    #[test]
+    fn without_ffmpeg_containers_without_a_native_path_are_named_in_the_error() {
+        let path = au("plain.au");
+        let result = open(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(refusal(result).contains("contêiner .au"));
+        let tmp = std::env::temp_dir().join(format!("rpv-celt-plain-{}.ogg", std::process::id()));
+        fs::write(&tmp, celt_ogg()).unwrap();
+        let result = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let message = refusal(result);
+        assert!(
+            message.contains(".ogg") && message.contains("Ogg"),
+            "{message}"
+        );
+        // Known bad input still reports the native demuxer's own error.
+        let tmp = std::env::temp_dir().join(format!("rpv-plain-bad-{}.flv", std::process::id()));
+        fs::write(&tmp, b"FLV").unwrap();
+        let result = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        assert!(matches!(result, Err(Error::Invalid(_))));
     }
 
     #[test]
