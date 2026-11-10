@@ -120,7 +120,7 @@ quiet-run nice -n 19 cargo test -j 4 -p rpv-pgs --test pgs_movies -- --ignored -
 quiet-run nice -n 19 cargo test -j 4 -p rpv-vobsub --test real_vobsub -- --ignored --nocapture
 quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test real_font_selection -- --ignored --nocapture
 quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test layout_libass real_anime_ink_boxes_match_libass -- --ignored --nocapture
-CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass real_episodes_match_libass -- --ignored --nocapture
+CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass -- --ignored --nocapture --exact real_episodes_match_libass
 ```
 
 Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC normal usa `mutation_fuzz` sem `--ignored`; HE-AAC usa campanha separada `he_aac_mutation_fuzz -- --ignored --nocapture` (mesmo `RPV_FUZZ_SECS`, semente `0x5250564141433032`, arquivo `target/fate/aac/al_sbr_ps_06_new.mp4` obrigatório); ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
