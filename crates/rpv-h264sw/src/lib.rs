@@ -379,6 +379,29 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
     Ok(())
 }
 
+/// Holds worker threads before they start decoding, so tests can choose
+/// when a picture completes relative to the caller's calls.
+#[cfg(test)]
+#[derive(Default)]
+struct Gate {
+    closed: Mutex<bool>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn set(&self, closed: bool) {
+        *self.closed.lock().unwrap() = closed;
+        self.changed.notify_all();
+    }
+    fn wait(&self) {
+        let mut closed = self.closed.lock().unwrap();
+        while *closed {
+            closed = self.changed.wait(closed).unwrap();
+        }
+    }
+}
+
 /// Marks the output picture failed unless the job published every row,
 /// so pictures waiting on it never block forever (errors, cancellation,
 /// a dropped job or a panic alike).
@@ -411,6 +434,8 @@ struct Job {
     use_weights: Vec<bool>,
     out: Completion,
     cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    gate: Option<Arc<Gate>>,
 }
 
 /// Validates one picture against the scope, the memory budget and its
@@ -541,6 +566,8 @@ fn prepare(
         use_weights,
         out: Completion(out.clone()),
         cancel: cancel.clone(),
+        #[cfg(test)]
+        gate: None,
     };
     Ok((out, Some(job)))
 }
@@ -549,6 +576,10 @@ impl Job {
     /// Reconstructs the picture, deblocking each macroblock row once the
     /// row below it is constructed and publishing each row once final.
     fn run(self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(gate) = &self.gate {
+            gate.wait();
+        }
         let Job {
             sps,
             pps,
@@ -561,6 +592,7 @@ impl Job {
             use_weights,
             out,
             cancel,
+            ..
         } = self;
         let (sps, pps, out) = (&*sps, &*pps, &*out.0);
         let chroma_rows = out.height_mbs * out.chroma_mb_height;
@@ -833,6 +865,9 @@ struct Batch {
     snapshot: Snapshot,
     input: Input,
     pictures: Vec<Arc<Decoded>>,
+    /// The caller drained the output queue after this call: one thread
+    /// would have handed out every frame queued until then.
+    drained: bool,
 }
 
 /// More unconfirmed batches than this block the caller until the oldest
@@ -858,6 +893,10 @@ pub struct Decoder {
     checkpoint: Vec<HeldPicture>,
     unoutput: HashSet<u8>,
     queued_bytes: usize,
+    /// The first `offered` queued frames (`offered_bytes` bytes) were held
+    /// back from a `receive` that one thread would have answered with them.
+    offered: usize,
+    offered_bytes: usize,
     recovering: bool,
     threads: usize,
     /// Batch sequence number of the current call.
@@ -871,6 +910,8 @@ pub struct Decoder {
     cancel: Arc<AtomicBool>,
     #[cfg(test)]
     decoded_attempts: usize,
+    #[cfg(test)]
+    gate: Arc<Gate>,
 }
 
 impl Decoder {
@@ -885,6 +926,8 @@ impl Decoder {
             checkpoint: Vec::new(),
             unoutput: HashSet::new(),
             queued_bytes: 0,
+            offered: 0,
+            offered_bytes: 0,
             recovering: false,
             threads: 1,
             seq: 0,
@@ -895,6 +938,8 @@ impl Decoder {
             cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             decoded_attempts: 0,
+            #[cfg(test)]
+            gate: Arc::default(),
         })
     }
 
@@ -993,8 +1038,9 @@ impl Decoder {
                 frame,
             });
         }
-        debug_assert!(self.frames.len() <= MAX_OUTPUT_FRAMES);
-        debug_assert!(self.queued_bytes <= MAX_OUTPUT_BYTES);
+        let (frames, bytes) = self.queue_usage();
+        debug_assert!(frames <= MAX_OUTPUT_FRAMES);
+        debug_assert!(bytes <= MAX_OUTPUT_BYTES);
     }
 
     fn reconstruction_bytes(&self) -> usize {
@@ -1020,23 +1066,30 @@ impl Decoder {
         self.unoutput.clear();
     }
 
-    /// Output queue entries and bytes that count against the budgets. In
-    /// the threaded mode the entries of earlier unconfirmed batches are
-    /// held back from `receive`; one thread would have handed them out
-    /// already, so they do not count.
+    /// Output queue entries and bytes that count against the budgets: the
+    /// ones one thread would still hold for this caller. Frames held back
+    /// from a `receive` that one thread would have answered with them
+    /// (`offered`) do not count; every other held frame does.
     fn queue_usage(&self) -> (usize, usize) {
-        let Some(oldest) = self.batches.front().map(|b| b.seq) else {
-            return (self.frames.len(), self.queued_bytes);
-        };
-        let held: Vec<_> = self
-            .frames
-            .iter()
-            .filter(|f| f.batch >= oldest && f.batch < self.seq)
-            .collect();
         (
-            self.frames.len() - held.len(),
-            self.queued_bytes - held.iter().map(|f| f.frame.bytes()).sum::<usize>(),
+            self.frames.len() - self.offered,
+            self.queued_bytes - self.offered_bytes,
         )
+    }
+
+    /// Whether the oldest queued frame waits for an unconfirmed batch.
+    fn front_held(&self) -> bool {
+        match (self.frames.front(), self.batches.front()) {
+            (Some(frame), Some(batch)) => frame.batch >= batch.seq,
+            _ => false,
+        }
+    }
+
+    /// Marks every queued frame as handed out, as one thread would have
+    /// after the caller drained the queue.
+    fn offer_all(&mut self) {
+        self.offered = self.frames.len();
+        self.offered_bytes = self.queued_bytes;
     }
 
     fn handle(&mut self, events: Vec<Event>) -> Result<()> {
@@ -1165,7 +1218,11 @@ impl Decoder {
 
     /// Starts a picture on a worker thread, first waiting for the oldest
     /// running picture when every thread is busy.
-    fn spawn(&mut self, job: Job) {
+    fn spawn(&mut self, #[allow(unused_mut)] mut job: Job) {
+        #[cfg(test)]
+        {
+            job.gate = Some(self.gate.clone());
+        }
         while self.running.len() >= self.threads {
             if let Some(handle) = self.running.pop_front() {
                 let _ = handle.join();
@@ -1207,6 +1264,7 @@ impl Decoder {
             },
             input,
             pictures: Vec::new(),
+            drained: false,
         });
     }
 
@@ -1284,19 +1342,30 @@ impl Decoder {
             self.recovering = recovering;
             self.frames.retain(|f| f.batch < first_seq);
             self.queued_bytes = self.frames.iter().map(|f| f.frame.bytes()).sum();
-            inputs.push(first.input);
-            inputs.extend(batches.map(|b| b.input));
+            self.offered = self.offered.min(self.frames.len());
+            self.offered_bytes = self
+                .frames
+                .iter()
+                .take(self.offered)
+                .map(|f| f.frame.bytes())
+                .sum();
+            inputs.push((first.input, first.drained));
+            inputs.extend(batches.map(|b| (b.input, b.drained)));
         }
-        inputs.extend(extra);
+        inputs.extend(extra.map(|input| (input, false)));
         self.replaying = true;
         let mut result = Ok(());
-        for input in inputs {
+        for (input, drained) in inputs {
             let step = match input {
                 Input::Packet(pkt) => self.send(&pkt),
                 Input::Finish => self.finish(),
             };
             if result.is_ok() {
                 result = step;
+            }
+            // The caller drained the queue after this call.
+            if drained {
+                self.offer_all();
             }
         }
         self.replaying = false;
@@ -1360,6 +1429,8 @@ impl Decoder {
 
     /// Cancels and joins every running picture.
     fn stop_workers(&mut self) {
+        #[cfg(test)]
+        self.gate.set(false);
         self.cancel.store(true, Ordering::Relaxed);
         for handle in self.running.drain(..) {
             let _ = handle.join();
@@ -1394,20 +1465,32 @@ impl VideoDecoder for Decoder {
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
-        if self.parallel() {
+        if !self.batches.is_empty() {
             self.reap();
+            // Frames held for this caller beyond the budgets: wait for
+            // their pictures instead of holding more, which bounds the
+            // queue at the budget plus one call's outputs.
+            if self.front_held()
+                && (self.frames.len() > MAX_OUTPUT_FRAMES || self.queued_bytes > MAX_OUTPUT_BYTES)
+            {
+                self.drain();
+            }
         }
         // Frames of unconfirmed batches wait: a failure there replays them.
-        let oldest = self.batches.front().map(|b| b.seq);
-        if self
-            .frames
-            .front()
-            .is_none_or(|f| oldest.is_some_and(|seq| f.batch >= seq))
-        {
+        if self.frames.is_empty() || self.front_held() {
+            self.offer_all();
+            if let Some(batch) = self.batches.back_mut() {
+                batch.drained |= batch.seq == self.seq;
+            }
             return Ok(None);
         }
         Ok(self.frames.pop_front().map(|queued| {
-            self.queued_bytes -= queued.frame.bytes();
+            let bytes = queued.frame.bytes();
+            self.queued_bytes -= bytes;
+            if self.offered > 0 {
+                self.offered -= 1;
+                self.offered_bytes -= bytes;
+            }
             queued.frame.materialize()
         }))
     }
@@ -1420,6 +1503,8 @@ impl VideoDecoder for Decoder {
         self.checkpoint.clear();
         self.unoutput.clear();
         self.queued_bytes = 0;
+        self.offered = 0;
+        self.offered_bytes = 0;
         self.recovering = true;
     }
 }
@@ -1540,6 +1625,81 @@ mod tests {
             missing: false,
             recovery: None,
         }
+    }
+
+    /// The packets of a fixture of `tests/data`, numbered as their pts.
+    fn fixture(name: &str) -> (rpv_core::StreamInfo, Vec<rpv_core::Packet>) {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data")
+            .join(name);
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == rpv_core::StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut packets = Vec::new();
+        while let Some(mut packet) = demux.read_packet().unwrap() {
+            if packet.stream == info.index {
+                packet.pts = Some(packets.len() as i64);
+                packets.push(packet);
+            }
+        }
+        (info, packets)
+    }
+
+    fn drain_pts(dec: &mut Decoder) -> Vec<i64> {
+        let mut pts = Vec::new();
+        while let Some(frame) = dec.receive().unwrap() {
+            pts.push(frame.pts);
+        }
+        pts
+    }
+
+    impl Decoder {
+        /// Waits for the running pictures without confirming batches, as
+        /// if they finished between two calls of the caller.
+        fn wait_workers(&mut self) {
+            self.gate.set(false);
+            for handle in self.running.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// A picture that completes after the caller's `receive` and before
+    /// its next `send` was held from that `receive`; one thread would have
+    /// handed it out, so it must not count against the output budgets
+    /// (a valid stream then failed only with threads).
+    #[test]
+    fn frames_held_from_a_draining_caller_count_like_one_thread() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let mut single = Decoder::new(&info).unwrap();
+        let mut threaded = Decoder::new(&info).unwrap();
+        threaded.set_threads(4).unwrap();
+        let (mut one, mut many) = (Vec::new(), Vec::new());
+        for packet in &packets {
+            threaded.gate.set(true);
+            single.send(packet).unwrap();
+            threaded.send(packet).unwrap();
+            assert_eq!(
+                threaded.queue_usage(),
+                single.queue_usage(),
+                "pts {:?}",
+                packet.pts
+            );
+            one.extend(drain_pts(&mut single));
+            many.extend(drain_pts(&mut threaded));
+            threaded.wait_workers();
+        }
+        single.finish().unwrap();
+        threaded.finish().unwrap();
+        one.extend(drain_pts(&mut single));
+        many.extend(drain_pts(&mut threaded));
+        assert_eq!(many, one);
+        assert!(one.len() == packets.len());
     }
 
     fn test_info() -> rpv_core::StreamInfo {

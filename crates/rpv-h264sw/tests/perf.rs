@@ -2,6 +2,8 @@
 //! RPV_PERF_FILE selects read-only media; RPV_PERF_VERIFY enables the oracle.
 //! RPV_PERF_FRAMES limits diagnostic prefixes; only EOF counts as a full proof.
 //! RPV_PERF_THREADS selects the decoder thread count (default 1).
+//! RPV_PERF_GAP_MS pauses after draining each packet's frames, like a
+//! player presenting them, so pictures finish between `receive` and `send`.
 //! RPV_PERF_NATIVE_MD5 writes `frame,md5` of every native frame (no oracle
 //! needed; compare offline against a complete FFmpeg framemd5 list).
 use rpv_bridge::BridgeDemuxer;
@@ -136,6 +138,9 @@ fn perf_decode() {
         .map(|v| v.parse::<usize>().unwrap());
     assert!(limit.is_none_or(|n| n > 0));
     let mut oracle = std::env::var_os("RPV_PERF_VERIFY").map(|_| Oracle::new(&path));
+    let gap = std::env::var("RPV_PERF_GAP_MS")
+        .ok()
+        .map(|v| std::time::Duration::from_millis(v.parse().unwrap()));
     let mut frames = 0;
     let start = Instant::now();
     let mut partial = false;
@@ -164,6 +169,9 @@ fn perf_decode() {
                 partial = true;
                 break 'packets;
             }
+        }
+        if let Some(gap) = gap {
+            std::thread::sleep(gap);
         }
     }
     if !partial {
