@@ -25,6 +25,8 @@ struct Entry {
     frame_num: u16,
     poc: [i32; 2],
     pts: i64,
+    /// The access unit carried a pts (else `pts` is its dts or 0).
+    timed: bool,
     reference: bool,
     long: Option<u32>,
     pending: bool,
@@ -38,11 +40,16 @@ struct Pending {
     slice: Slice,
     slices: Vec<Slice>,
     all_intra: bool,
+    /// The container flagged the packet that started this access unit
+    /// as a keyframe.
+    keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
     pts: i64,
+    timed: bool,
+    dts: Option<i64>,
 }
 /// Largest parameter set NAL kept for re-derivation (a 4096x4096 FMO
 /// slice group map fits); 256 ids of each kind bound the retained bytes.
@@ -67,6 +74,11 @@ pub struct Parser {
     generation: u64,
     pending: Option<Pending>,
     recovery: Option<crate::sei::RecoveryPoint>,
+    /// Output timestamps of pictures without pts.
+    best_effort: rpv_core::best_effort::BestEffort,
+    /// Most pictures seen waiting to be output ahead of a later-decoded one:
+    /// the reorder FFmpeg's has_b_frames grows to without a VUI hint.
+    seen_reorder: usize,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -88,6 +100,8 @@ impl Parser {
             generation: 0,
             pending: None,
             recovery: None,
+            best_effort: Default::default(),
+            seen_reorder: 0,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -127,7 +141,18 @@ impl Parser {
             .filter(|e| e.pending && e.fields == [true; 2])
             .collect();
         entries.sort_by_key(|e| e.poc[0].min(e.poc[1]));
-        entries.into_iter().map(|e| (e.slot, e.pts)).collect()
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let pts = if e.timed {
+                    e.pts
+                } else {
+                    self.best_effort.stamp(i)
+                };
+                (e.slot, pts)
+            })
+            .collect()
     }
 
     pub fn pending_random_access(&self) -> bool {
@@ -136,6 +161,20 @@ impl Parser {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.slice.idr || p.all_intra && p.recovery.is_some())
+    }
+    /// Pictures held for output reordering, as observed or signalled
+    /// (FFmpeg's has_b_frames); kept across resets like FFmpeg keeps it
+    /// across a flush.
+    pub fn reorder_depth(&self) -> usize {
+        self.best_effort.depth
+    }
+    /// The pending access unit is an all-intra picture of a packet the
+    /// container flags as a keyframe: where a seek resumes when it lands
+    /// on no IDR or recovery point.
+    pub fn pending_keyframe(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.all_intra && p.keyframe)
     }
     pub fn initial_params(&self) -> Option<Params> {
         let pps = self.pps.values().next()?.clone();
@@ -249,6 +288,7 @@ impl Parser {
                     let intra = matches!(slice.kind, 2 | 4);
                     let p = self.pending.get_or_insert_with(|| Pending {
                         all_intra: true,
+                        keyframe: pkt.keyframe,
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
                         slices: Vec::new(),
@@ -256,7 +296,11 @@ impl Parser {
                         params: Params { sps, pps },
                         bytes: Vec::new(),
                         offsets: Vec::new(),
-                        pts: pkt.pts.unwrap_or(0),
+                        // Best effort like FFmpeg: AVI and later access
+                        // units of a TS PES carry only a decode timestamp.
+                        pts: pkt.pts.or(pkt.dts).unwrap_or(0),
+                        timed: pkt.pts.is_some(),
+                        dts: pkt.dts,
                     });
                     p.slices.push(slice);
                     p.all_intra &= intra;
@@ -298,7 +342,10 @@ impl Parser {
             bytes: bitstream,
             offsets,
             pts,
+            timed,
+            dts,
             all_intra,
+            keyframe,
             recovery,
             hdr,
         } = pending;
@@ -313,6 +360,10 @@ impl Parser {
                     && !e.fields[usize::from(s.bottom)]
             })
             .map(|e| e.slot);
+        // A second field completes a frame already counted.
+        if complementary.is_none() {
+            self.best_effort.decoded(dts);
+        }
         if s.idr && complementary.is_none() {
             if !s.no_prior_output {
                 self.output_all(out);
@@ -351,6 +402,7 @@ impl Parser {
                         frame_num: frame as u16,
                         poc,
                         pts: 0,
+                        timed: true,
                         reference: true,
                         long: None,
                         pending: false,
@@ -369,6 +421,7 @@ impl Parser {
                         references: Vec::new(),
                         pts: 0,
                         missing: true,
+                        keyframe: false,
                         recovery: None,
                     }));
                     self.dpb.push(e);
@@ -403,6 +456,7 @@ impl Parser {
             references,
             pts,
             missing: false,
+            keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
@@ -425,6 +479,7 @@ impl Parser {
                 },
                 poc,
                 pts,
+                timed,
                 reference: s.reference,
                 long,
                 pending: true,
@@ -448,18 +503,26 @@ impl Parser {
                 s.frame_num
             });
         }
-        let reorder = if let Some(v) = &sps.vui {
-            if v.restriction {
-                v.reorder as usize
-            } else {
-                dpb_limit(sps)
-            }
+        let order = |e: &Entry| e.poc[0].min(e.poc[1]);
+        if let Some(current) = self.dpb.iter().find(|e| e.slot == slot).map(order) {
+            let ahead = self
+                .dpb
+                .iter()
+                .filter(|e| e.slot != slot && e.pending && order(e) > current)
+                .count();
+            self.seen_reorder = self.seen_reorder.max(ahead);
+        }
+        let hint = if let Some(v) = &sps.vui {
+            v.restriction.then_some(v.reorder as usize)
         } else if sps.constraints & 0x10 != 0 && [44, 86, 100, 110, 122, 244].contains(&sps.profile)
         {
-            0
+            Some(0)
         } else {
-            dpb_limit(sps)
+            None
         };
+        let reorder = hint.unwrap_or_else(|| dpb_limit(sps));
+        // Timestamps follow the reorder actually needed, not the DPB size.
+        self.best_effort.depth = hint.unwrap_or(0).max(self.seen_reorder);
         while self
             .dpb
             .iter()
@@ -621,8 +684,13 @@ impl Parser {
             e.pending = false;
             out.push(Event::Output {
                 slot: e.slot,
-                pts: e.pts,
+                pts: if e.timed {
+                    e.pts
+                } else {
+                    self.best_effort.stamp(0)
+                },
             });
+            self.best_effort.output();
             true
         } else {
             false
@@ -639,6 +707,7 @@ impl Parser {
             out.extend(final_events);
         }
         self.output_all(&mut out);
+        self.best_effort.reset();
         for e in self.dpb.drain(..) {
             out.push(Event::Free { slot: e.slot });
         }
@@ -655,13 +724,22 @@ impl Parser {
     /// AU already buffered after the failed AU can still be reconstructed.
     /// Parse errors must pass false because their partial AU is untrusted.
     pub fn recover_after_error(&mut self, retain_pending_random_access: bool) -> bool {
-        let keep = retain_pending_random_access && self.pending_random_access();
-        let pending = if keep { self.pending.take() } else { None };
+        if retain_pending_random_access && self.pending_random_access() {
+            self.restart_at_pending();
+        } else {
+            let hdr = self.hdr;
+            self.reset();
+            self.hdr = hdr;
+        }
+        self.pending.is_some()
+    }
+    /// Reset reference state and resume at the pending access unit.
+    pub fn restart_at_pending(&mut self) {
+        let pending = self.pending.take();
         let hdr = self.hdr;
         self.reset();
         self.hdr = hdr;
         self.pending = pending;
-        self.pending.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -672,6 +750,7 @@ impl Parser {
         self.poc = Poc::default();
         self.last_ref = None;
         self.active = None;
+        self.best_effort.reset();
     }
 }
 fn new_picture(a: &Slice, b: &Slice) -> bool {

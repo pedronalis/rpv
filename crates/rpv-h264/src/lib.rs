@@ -46,6 +46,8 @@ pub struct Picture {
     pub references: Vec<(u8, ash::vk::native::StdVideoDecodeH264ReferenceInfo)>,
     pub pts: i64,
     pub missing: bool,
+    /// An all-intra picture of a packet the container flags as a keyframe.
+    pub keyframe: bool,
     pub recovery: Option<sei::RecoveryPoint>,
 }
 #[derive(Clone, Debug)]

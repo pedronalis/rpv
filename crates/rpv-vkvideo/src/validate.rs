@@ -229,6 +229,7 @@ mod tests {
             references: Vec::new(),
             pts: 0,
             missing: false,
+            keyframe: false,
             recovery: None,
         }
     }
