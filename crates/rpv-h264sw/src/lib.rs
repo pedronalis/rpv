@@ -902,7 +902,8 @@ pub struct Decoder {
     /// Batch sequence number of the current call.
     seq: u64,
     batches: VecDeque<Batch>,
-    running: VecDeque<std::thread::JoinHandle<()>>,
+    /// Running pictures, with the scratch bytes each worker holds.
+    running: VecDeque<(std::thread::JoinHandle<()>, usize)>,
     /// Inputs are being replayed on the calling thread.
     replaying: bool,
     /// A worker failure was found where an error is being handled.
@@ -1060,6 +1061,70 @@ impl Decoder {
             .sum()
     }
 
+    /// Bytes that only the threaded mode keeps alive, beyond
+    /// `reconstruction_bytes`: the scratch picture of every running worker
+    /// and the decoded pictures retained only by unconfirmed batches
+    /// (their pictures and snapshots) or by outputs waiting for their
+    /// picture after it left the DPB.
+    fn threaded_bytes(&self) -> usize {
+        let mut seen: HashSet<*const Decoded> = self
+            .slots
+            .values()
+            .map(|(_, d)| Arc::as_ptr(d))
+            .chain(self.checkpoint.iter().map(|(_, d, _)| Arc::as_ptr(d)))
+            .chain(self.frames.iter().filter_map(|f| match &f.frame {
+                QueuedFrame::Held((_, d, _)) => Some(Arc::as_ptr(d)),
+                _ => None,
+            }))
+            .collect();
+        let pending = self.frames.iter().filter_map(|f| match &f.frame {
+            QueuedFrame::Pending((_, d, _)) => Some(d),
+            _ => None,
+        });
+        let batches = self.batches.iter().flat_map(|b| {
+            b.pictures
+                .iter()
+                .chain(b.snapshot.slots.values().map(|(_, d)| d))
+                .chain(b.snapshot.checkpoint.iter().map(|(_, d, _)| d))
+        });
+        let retained: usize = pending
+            .chain(batches)
+            .filter(|d| seen.insert(Arc::as_ptr(d)))
+            .map(|d| d.storage_bytes())
+            .sum();
+        retained
+            + self
+                .running
+                .iter()
+                .map(|(_, scratch)| scratch)
+                .sum::<usize>()
+    }
+
+    /// Releases what only the threaded mode keeps alive: waits for every
+    /// running picture, confirms the finished batches before the current
+    /// call's and crops the outputs whose picture is complete. What
+    /// remains is the current call's snapshot.
+    fn make_room(&mut self) {
+        for (handle, _) in self.running.drain(..) {
+            let _ = handle.join();
+        }
+        while self.batches.len() > 1
+            && self
+                .batches
+                .front()
+                .is_some_and(|b| b.pictures.iter().all(|d| d.complete()))
+        {
+            self.batches.pop_front();
+        }
+        for queued in &mut self.frames {
+            if let QueuedFrame::Pending((sps, decoded, pts)) = &queued.frame
+                && decoded.complete()
+            {
+                queued.frame = QueuedFrame::Ready(crop(decoded, sps, *pts));
+            }
+        }
+    }
+
     fn reset_references(&mut self, keep_random_access: bool) {
         self.recovering = !self.parser.recover_after_error(keep_random_access);
         self.slots.clear();
@@ -1145,6 +1210,15 @@ impl Decoder {
                     {
                         return Err(unsupported("recovery/DPB memory budget exceeded"));
                     }
+                    // Pictures only the threaded mode keeps alive must fit as well;
+                    // waiting for them keeps the result that of one thread.
+                    if self.parallel()
+                        && bytes
+                            > MAX_RECONSTRUCTION_BYTES
+                                .saturating_sub(self.reconstruction_bytes() + self.threaded_bytes())
+                    {
+                        self.make_room();
+                    }
                     if !pic.missing {
                         let pending_bytes: usize = self
                             .unoutput
@@ -1168,7 +1242,7 @@ impl Decoder {
                     let (decoded, job) = prepare(&self.slots, &sps, &pps, pic, &self.cancel)?;
                     if let Some(job) = job {
                         if self.parallel() {
-                            self.spawn(job);
+                            self.spawn(job, bytes);
                         } else {
                             job.run()?;
                         }
@@ -1218,13 +1292,13 @@ impl Decoder {
 
     /// Starts a picture on a worker thread, first waiting for the oldest
     /// running picture when every thread is busy.
-    fn spawn(&mut self, #[allow(unused_mut)] mut job: Job) {
+    fn spawn(&mut self, #[allow(unused_mut)] mut job: Job, scratch: usize) {
         #[cfg(test)]
         {
             job.gate = Some(self.gate.clone());
         }
         while self.running.len() >= self.threads {
-            if let Some(handle) = self.running.pop_front() {
+            if let Some((handle, _)) = self.running.pop_front() {
                 let _ = handle.join();
             }
         }
@@ -1242,7 +1316,7 @@ impl Decoder {
                 let _ = job.run();
             })
         {
-            self.running.push_back(handle);
+            self.running.push_back((handle, scratch));
         }
     }
 
@@ -1271,8 +1345,8 @@ impl Decoder {
     /// Joins finished workers and confirms the batches whose pictures, and
     /// every earlier batch's, are complete.
     fn reap(&mut self) {
-        while self.running.front().is_some_and(|h| h.is_finished()) {
-            if let Some(handle) = self.running.pop_front() {
+        while self.running.front().is_some_and(|(h, _)| h.is_finished()) {
+            if let Some((handle, _)) = self.running.pop_front() {
                 let _ = handle.join();
             }
         }
@@ -1287,7 +1361,7 @@ impl Decoder {
 
     /// Waits for every running picture.
     fn drain(&mut self) {
-        for handle in self.running.drain(..) {
+        for (handle, _) in self.running.drain(..) {
             let _ = handle.join();
         }
         self.reap();
@@ -1432,7 +1506,7 @@ impl Decoder {
         #[cfg(test)]
         self.gate.set(false);
         self.cancel.store(true, Ordering::Relaxed);
-        for handle in self.running.drain(..) {
+        for (handle, _) in self.running.drain(..) {
             let _ = handle.join();
         }
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1663,7 +1737,7 @@ mod tests {
         /// if they finished between two calls of the caller.
         fn wait_workers(&mut self) {
             self.gate.set(false);
-            for handle in self.running.drain(..) {
+            for (handle, _) in self.running.drain(..) {
                 let _ = handle.join();
             }
         }
@@ -1700,6 +1774,51 @@ mod tests {
         many.extend(drain_pts(&mut threaded));
         assert_eq!(many, one);
         assert!(one.len() == packets.len());
+    }
+
+    /// What the reconstruction budget compares against in the threaded mode.
+    fn budgeted(dec: &Decoder) -> usize {
+        dec.reconstruction_bytes() + dec.threaded_bytes()
+    }
+
+    /// Every picture a threaded decoder keeps alive, including the scratch
+    /// picture of each running worker, counts against the 384 MiB
+    /// reconstruction budget, not only the DPB and the retained outputs.
+    #[test]
+    fn threaded_reconstruction_budget_counts_every_live_picture() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(4).unwrap();
+        dec.gate.set(true);
+        for packet in &packets[..4] {
+            dec.send(packet).unwrap();
+        }
+        assert!(!dec.running.is_empty());
+        let sps = dec.sps.values().next().unwrap().clone();
+        let scratch = picture_storage_budget(&sps, 1).unwrap();
+        let mut seen = HashSet::new();
+        let live: usize = dec
+            .slots
+            .values()
+            .map(|(_, d)| d)
+            .chain(dec.checkpoint.iter().map(|(_, d, _)| d))
+            .chain(dec.frames.iter().filter_map(|f| match &f.frame {
+                QueuedFrame::Held((_, d, _)) | QueuedFrame::Pending((_, d, _)) => Some(d),
+                QueuedFrame::Ready(_) => None,
+            }))
+            .chain(dec.batches.iter().flat_map(|b| {
+                b.pictures
+                    .iter()
+                    .chain(b.snapshot.slots.values().map(|(_, d)| d))
+                    .chain(b.snapshot.checkpoint.iter().map(|(_, d, _)| d))
+            }))
+            .filter(|d| seen.insert(Arc::as_ptr(d)))
+            .map(|d| d.storage_bytes())
+            .sum::<usize>()
+            + dec.running.len() * scratch;
+        let accounted = budgeted(&dec);
+        dec.wait_workers();
+        assert!(accounted >= live, "accounted {accounted} < live {live}");
     }
 
     fn test_info() -> rpv_core::StreamInfo {
