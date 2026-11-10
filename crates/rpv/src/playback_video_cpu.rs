@@ -17,6 +17,12 @@ impl Native for rpv_av1sw::Decoder {
         self.drain()
     }
 }
+impl Native for rpv_h264sw::Decoder {
+    /// Reports every error still pending from the frame threads at once.
+    fn finish(&mut self) -> Result<()> {
+        rpv_h264sw::Decoder::finish(self)
+    }
+}
 impl Native for rpv_vc1::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -135,6 +141,9 @@ impl Native for HevcBatch {
 
 /// Fixed like VP9: the player must not depend on `RPV_THREADS`.
 const HEVC_THREADS: usize = 4;
+/// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
+/// a 1440x1080 episode) was measured with 4; the output equals one thread.
+const H264_THREADS: usize = 4;
 
 enum Inner {
     Native(Box<dyn Native>),
@@ -172,6 +181,17 @@ impl Software {
                 decoder.set_threads(4);
                 Box::new(decoder)
             }
+            // Progressive 4:2:0/4:2:2/4:4:4 8/10 bit; interlaced or other
+            // out-of-scope pictures and budget limits surface as Unsupported
+            // while decoding and replay into the bridge.
+            Codec::H264 => match rpv_h264sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(H264_THREADS)?;
+                    Box::new(d)
+                }
+                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(e) => return Err(e),
+            },
             // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
             // surface as Unsupported while decoding and replay into the bridge.
             Codec::Hevc => match HevcBatch::new(info) {
@@ -346,6 +366,16 @@ mod tests {
 mod selection {
     use super::super::oracle;
     use super::*;
+    #[test]
+    fn h264_prefers_the_own_decoder_over_the_bridge() {
+        for path in [
+            "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
+            "../test-data/h264.mkv",
+        ] {
+            let (info, _) = oracle::inputs(path);
+            assert!(Software::new(&info).unwrap().is_native(), "{path}");
+        }
+    }
     #[test]
     fn hevc_prefers_the_own_decoder_over_the_bridge() {
         for path in ["../test-data/hevc.mkv", "../test-data/ts-hevc-ac3.ts"] {

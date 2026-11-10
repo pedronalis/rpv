@@ -15,6 +15,10 @@ pub(super) struct Video {
     info: StreamInfo,
     replay: VecDeque<Packet>,
     replay_bytes: usize,
+    /// Packets at the front of `replay` from before its latest keyframe,
+    /// kept until that keyframe is sent: a decoder can report the previous
+    /// packet's picture while the next one is sent.
+    replay_previous: usize,
     last_pts: Option<i64>,
     discard_through: Option<i64>,
     buffered: VecDeque<Frame>,
@@ -46,6 +50,7 @@ impl Video {
             info: info.clone(),
             replay: VecDeque::new(),
             replay_bytes: 0,
+            replay_previous: 0,
             last_pts: None,
             discard_through: None,
             buffered: VecDeque::new(),
@@ -106,6 +111,7 @@ impl Video {
             self.inner = Decoder::Cpu(cpu);
             self.discard_through = self.last_pts;
             self.replay.clear();
+            self.replay_previous = 0;
             self.replay_bytes = 0;
             eprintln!("rpv: video backend={} (stream changed)", self.backend());
             return Ok(());
@@ -146,13 +152,19 @@ impl Video {
             d.flush();
             self.waiting_keyframe = true;
             self.replay.clear();
+            self.replay_previous = 0;
             self.replay_bytes = 0;
         }
     }
     fn remember(&mut self, p: &Packet) {
         if p.keyframe {
-            self.replay.clear();
-            self.replay_bytes = 0;
+            if self.replay_bytes == usize::MAX {
+                self.replay.clear();
+                self.replay_previous = 0;
+                self.replay_bytes = 0;
+            }
+            self.forget_previous();
+            self.replay_previous = self.replay.len();
         }
         if self.replay.len() < 16384
             && self
@@ -166,7 +178,15 @@ impl Video {
         } else {
             self.replay.clear();
             self.replay_bytes = usize::MAX;
+            self.replay_previous = 0;
         }
+    }
+    /// Drops the packets from before the latest keyframe once it was sent.
+    fn forget_previous(&mut self) {
+        for p in self.replay.drain(..self.replay_previous) {
+            self.replay_bytes -= p.data.len() + std::mem::size_of::<Packet>();
+        }
+        self.replay_previous = 0;
     }
     pub fn send(&mut self, p: &Packet) -> Result<()> {
         if self.waiting_keyframe {
@@ -182,6 +202,9 @@ impl Video {
             Decoder::Cpu(d) => d.send(p),
             Decoder::Gpu(d) => d.send(p),
         };
+        if result.is_ok() {
+            self.forget_previous();
+        }
         match result {
             Err(Error::Unsupported(_)) if self.can_fallback() => self.fallback(),
             Err(e @ Error::Invalid(_)) => {
@@ -241,6 +264,7 @@ impl Video {
     }
     pub fn flush(&mut self) {
         self.replay.clear();
+        self.replay_previous = 0;
         self.buffered.clear();
         self.waiting_keyframe = false;
         self.replay_bytes = 0;

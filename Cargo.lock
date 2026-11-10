@@ -1522,6 +1522,7 @@ dependencies = [
  "rpv-dvbsub",
  "rpv-flac",
  "rpv-flv",
+ "rpv-h264sw",
  "rpv-hevcsw",
  "rpv-image",
  "rpv-image-vk",
