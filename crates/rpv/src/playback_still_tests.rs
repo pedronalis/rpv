@@ -1,0 +1,445 @@
+//! Audio-only files: the audio clock leads and one still picture (the cover or black) shows.
+use super::*;
+use std::path::PathBuf;
+
+fn path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
+}
+
+fn cover_png() -> Vec<u8> {
+    std::fs::read(path("tests/fixtures/audio-only/cover.png")).unwrap()
+}
+
+fn temporary(name: &str, bytes: Vec<u8>) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let directory = path("../../target/audio-only-tests");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join(format!(
+        "{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&file, bytes).unwrap();
+    file
+}
+
+/// `source` with an APEv2 tag holding `cover.png` as its front cover appended.
+fn with_ape_cover(source: &str) -> PathBuf {
+    let mut item = Vec::new();
+    let value = [b"cover.png\0".as_slice(), &cover_png()].concat();
+    item.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    item.extend_from_slice(&2u32.to_le_bytes());
+    item.extend_from_slice(b"Cover Art (Front)\0");
+    item.extend_from_slice(&value);
+    let mut footer = b"APETAGEX".to_vec();
+    for n in [2000, item.len() as u32 + 32, 1, 0, 0, 0] {
+        footer.extend_from_slice(&n.to_le_bytes());
+    }
+    let bytes = [std::fs::read(path(source)).unwrap(), item, footer].concat();
+    let name = Path::new(source).file_name().unwrap().to_string_lossy();
+    temporary(&name, bytes)
+}
+
+/// `source` with an Extended Content Description object holding a `WM/Picture` front cover
+/// inserted as the first header object.
+fn with_wm_picture(source: &str) -> PathBuf {
+    let utf16 = |text: &str| -> Vec<u8> {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let png = cover_png();
+    let mut value = vec![3];
+    value.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    value.extend(utf16("image/png"));
+    value.extend(utf16(""));
+    value.extend_from_slice(&png);
+    let name = utf16("WM/Picture");
+    let mut body = 1u16.to_le_bytes().to_vec();
+    body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    body.extend(name);
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    body.extend(value);
+    let mut object = vec![
+        0x40, 0xa4, 0xd0, 0xd2, 0x07, 0xe3, 0xd2, 0x11, 0x97, 0xf0, 0x00, 0xa0, 0xc9, 0x5e, 0xa8,
+        0x50,
+    ];
+    object.extend_from_slice(&(body.len() as u64 + 24).to_le_bytes());
+    object.extend(body);
+    let mut bytes = std::fs::read(path(source)).unwrap();
+    let size = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) + object.len() as u64;
+    bytes[16..24].copy_from_slice(&size.to_le_bytes());
+    let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) + 1;
+    bytes[24..28].copy_from_slice(&count.to_le_bytes());
+    bytes.splice(30..30, object);
+    let name = Path::new(source).file_name().unwrap().to_string_lossy();
+    temporary(&name, bytes)
+}
+
+fn until(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "media worker did not make progress"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn planes(frame: &Frame) -> (u32, u32, Vec<Vec<u8>>) {
+    let Frame::Cpu(frame) = frame else {
+        panic!("a still picture is a CPU frame")
+    };
+    assert!(matches!(frame.format, PixelFormat::Yuv444p));
+    let planes = frame
+        .planes
+        .iter()
+        .map(|p| {
+            assert_eq!(p.stride, frame.width as usize);
+            p.data.clone()
+        })
+        .collect();
+    (frame.width, frame.height, planes)
+}
+
+/// Decodes the whole file in the decoder and returns every video frame it produced.
+fn all_frames(media: &mut Decoder) -> Vec<Frame> {
+    media.audio.pause(true);
+    let mut frames = Vec::new();
+    while !media.eof {
+        media.pump(f64::MAX / 4.0, false, 1).unwrap();
+        frames.extend(media.pending.drain(..));
+    }
+    frames
+}
+
+/// Audio-only files of every container the player opens, with the end of their decoded
+/// audio (FFmpeg's too). A container may state a slightly shorter duration (WMA padding).
+const MUSIC: &[(&str, f64)] = &[
+    ("../rpv-flac/tests/data/tiny.flac", 0.05),
+    ("../rpv-mp3/tests/data/sine.mp3", 1.045),
+    ("../rpv-opus/tests/data/trim.opus", 1.0115),
+    ("../rpv-vorbis/tests/data/six.ogg", 5.837),
+    ("../rpv-aac/tests/data/stereo.m4a", 0.128),
+    ("../rpv-aac/tests/data/mono.aac", 0.139),
+    ("tests/fixtures/audio/alac.m4a", 0.12),
+    ("tests/fixtures/audio/fallback.wav", 0.06),
+    ("tests/fixtures/audio/adpcm-ms.wav", 0.15),
+    ("tests/fixtures/audio/ape-stereo16.ape", 0.4),
+    ("tests/fixtures/audio/wavpack-stereo16.wv", 0.4),
+    ("tests/fixtures/audio/tta-stereo16.tta", 1.2),
+    ("../rpv-dsd/tests/data/stereo-lsbf.dsf", 0.0697),
+    ("../rpv-dsd/tests/data/stereo.dff", 0.05),
+    ("tests/fixtures/audio/amr-nb.amr", 6.0),
+    ("../rpv-wma/tests/data/v2-44k-stereo-48k.wma", 1.578),
+    ("tests/fixtures/audio/aac.mka", 0.141),
+    ("tests/fixtures/audio-only/cover.mka", 0.308),
+];
+
+#[test]
+fn every_audio_only_container_decodes_its_whole_audio_under_one_still() {
+    for &(file, duration) in MUSIC {
+        let mut media = Decoder::open(&path(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(media.video.is_none(), "{file}");
+        assert!(media.audio_index.is_some(), "{file}");
+        let frames = all_frames(&mut media);
+        assert_eq!(
+            frames.len(),
+            1,
+            "{file}: one still picture for the whole file"
+        );
+        assert_eq!(frames[0].pts(), 0, "{file}");
+        assert!(
+            (media.decoded_audio_end - duration).abs() < 0.03,
+            "{file}: audio ends at {} instead of {duration}",
+            media.decoded_audio_end
+        );
+        let total = media.duration().unwrap().as_secs_f64();
+        assert!((total - duration).abs() < 0.1, "{file}: duration {total}");
+    }
+}
+
+#[test]
+fn every_audio_only_container_plays_to_its_end_in_the_media_worker() {
+    let workers: Vec<_> = MUSIC
+        .iter()
+        .map(|&(file, duration)| {
+            thread::spawn(move || {
+                let mut media = Playback::open(&path(file)).unwrap();
+                media.audio.pause(true);
+                media.audio.reset(0.0);
+                media.advance(0.0).unwrap();
+                let still = media.current.as_ref().expect(file).identity();
+                media.start_buffering().unwrap();
+                // Long files start their last second, which also proves seeking.
+                let start = (duration - 1.0).max(0.0);
+                if start > 0.0 {
+                    media.seek(start).unwrap();
+                    assert!((media.audio.clock() - start).abs() < 1e-6, "{file}");
+                }
+                let shown = media.current.as_ref().unwrap().identity();
+                assert!(start > 0.0 || shown == still, "{file}");
+                media.audio.pause(false);
+                // The player's own end condition: demux done and the audio clock past the end.
+                until(|| {
+                    let clock = media.audio.clock();
+                    media.advance(clock).unwrap();
+                    assert_eq!(media.current.as_ref().unwrap().identity(), shown, "{file}");
+                    media.eof
+                        && media
+                            .duration()
+                            .is_some_and(|d| media.audio.clock() >= d.as_secs_f64())
+                });
+                let total = media.duration().unwrap().as_secs_f64();
+                assert!((total - duration).abs() < 0.1, "{file}: duration {total}");
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+/// Full-range BT.601 Y, Cb, Cr of the red, green, blue and white quadrants of `cover.png`.
+const QUADRANTS: [[u8; 3]; 4] = [
+    [76, 85, 255],
+    [150, 44, 21],
+    [29, 255, 107],
+    [255, 128, 128],
+];
+
+fn assert_cover(frame: &Frame, file: &str) {
+    let (width, height, planes) = planes(frame);
+    assert_eq!((width, height), (32, 32), "{file}");
+    let reference = rpv_bridge::decode_picture(&cover_png(), Still::MAX_SIDE).unwrap();
+    for (plane, expected) in planes.iter().zip(&reference.planes) {
+        assert_eq!(
+            plane, &expected.data,
+            "{file}: still differs from the decoded picture"
+        );
+    }
+    for (corner, (x, y)) in [(8, 8), (24, 8), (8, 24), (24, 24)].into_iter().enumerate() {
+        for (component, plane) in planes.iter().enumerate() {
+            let value = plane[y * 32 + x];
+            let expected = QUADRANTS[corner][component];
+            assert!(
+                value.abs_diff(expected) <= 2,
+                "{file}: quadrant {corner} component {component} is {value}, not {expected}"
+            );
+        }
+    }
+    let metadata = frame.metadata().resolve(8).metadata.color.value;
+    assert_eq!(metadata.range, rpv_image::Range::Full, "{file}");
+    assert_eq!(metadata.matrix, 6, "{file}");
+}
+
+#[test]
+fn a_cover_is_one_still_frame_equal_to_the_decoded_picture() {
+    let files = [
+        path("tests/fixtures/audio-only/cover.mp3"),
+        path("tests/fixtures/audio-only/cover.flac"),
+        path("tests/fixtures/audio-only/cover.m4a"),
+        path("tests/fixtures/audio-only/cover.mka"),
+        path("tests/fixtures/audio-only/cover.opus"),
+        with_ape_cover("tests/fixtures/audio/ape-stereo16.ape"),
+        with_ape_cover("tests/fixtures/audio/wavpack-stereo16.wv"),
+        with_wm_picture("../rpv-wma/tests/data/v2-44k-stereo-48k.wma"),
+    ];
+    for file in &files {
+        let name = file.display().to_string();
+        let mut media = Decoder::open(file).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            media.video.is_none(),
+            "{name}: the cover became the main video"
+        );
+        assert!(media.audio_index.is_some(), "{name}");
+        let frames = all_frames(&mut media);
+        assert_eq!(frames.len(), 1, "{name}");
+        assert_cover(&frames[0], &name);
+        assert!(media.decoded_audio_end > 0.1, "{name}: no audio");
+        // A seek shows the same picture again, decoded only once. (FFmpeg cannot seek inside
+        // a FLAC this short, so the seek returns to the start.)
+        media
+            .seek(0.0)
+            .unwrap_or_else(|e| panic!("{name}: seek: {e}"));
+        assert_cover(media.current.as_ref().unwrap(), &name);
+        if file.starts_with(path("../../target")) {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_dsf_id3_cover_is_shown_as_its_jpeg() {
+    let mut media = Decoder::open(&path("../rpv-dsd/tests/data/cover.dsf")).unwrap();
+    let frames = all_frames(&mut media);
+    assert_eq!(frames.len(), 1);
+    let (width, height, planes) = planes(&frames[0]);
+    assert_eq!((width, height), (16, 16));
+    // The JPEG is a solid 0x3060c0: full-range BT.601 Y 93, Cb 184, Cr 96, within JPEG loss.
+    for (plane, expected) in planes.iter().zip([93u8, 184, 96]) {
+        assert!(
+            plane.iter().all(|v| v.abs_diff(expected) <= 4),
+            "{expected}: {:?}",
+            &plane[..4]
+        );
+    }
+}
+
+#[test]
+fn without_a_cover_the_still_is_black() {
+    for file in [
+        "../rpv-flac/tests/data/tiny.flac",
+        "tests/fixtures/audio/ape-stereo16.ape",
+    ] {
+        let mut media = Decoder::open(&path(file)).unwrap();
+        let frames = all_frames(&mut media);
+        assert_eq!(frames.len(), 1, "{file}");
+        let (width, height, planes) = planes(&frames[0]);
+        assert_eq!((width, height), (320, 180), "{file}");
+        assert!(planes[0].iter().all(|&y| y == 16), "{file}");
+        assert!(planes[1..].iter().flatten().all(|&c| c == 128), "{file}");
+    }
+}
+
+#[test]
+fn an_undecodable_cover_falls_back_to_black() {
+    let mut bytes = std::fs::read(path("tests/fixtures/audio-only/cover.mka")).unwrap();
+    let png = cover_png();
+    let at = bytes.windows(png.len()).position(|w| w == png).unwrap();
+    // Keep the PNG signature so the picture is still offered, and break everything after it.
+    bytes[at + 8..at + png.len()].fill(0);
+    let file = temporary("broken-cover.mka", bytes);
+    let mut media = Decoder::open(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let frames = all_frames(&mut media);
+    assert_eq!(planes(&frames[0]).0, 320);
+}
+
+#[test]
+fn a_video_with_a_cover_still_plays_its_real_video() {
+    for (file, bridge) in [
+        ("tests/fixtures/audio-only/video-cover.mkv", false),
+        ("tests/fixtures/audio-only/video-cover.mp4", false),
+        ("tests/fixtures/audio-only/video-cover.mkv", true),
+        ("tests/fixtures/audio-only/video-cover.mp4", true),
+    ] {
+        let file = path(file);
+        let source = if bridge {
+            let demux = rpv_bridge::BridgeDemuxer::open(&file).unwrap();
+            let cover = demux
+                .streams()
+                .iter()
+                .find(|s| demux.attached_picture(s.index).is_some())
+                .expect("FFmpeg exposes the cover as an attached picture");
+            assert_eq!(cover.kind, StreamKind::Video);
+            assert_eq!(demux.attached_picture(cover.index).unwrap(), cover_png());
+            crate::playback_source::Source {
+                demux: Box::new(demux),
+                matroska: false,
+                backend: "ffmpeg",
+            }
+        } else {
+            crate::playback_source::open(&file).unwrap()
+        };
+        let mut media = Decoder::from_source(&file, source).unwrap();
+        let name = format!("{} bridge={bridge}", file.display());
+        assert!(media.still.is_none(), "{name}");
+        assert_eq!(media.video_index, 0, "{name}");
+        let frames = all_frames(&mut media);
+        assert_eq!(frames.len(), 5, "{name}");
+        assert!(
+            frames.iter().all(|f| (f.width(), f.height()) == (64, 48)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bridge_marks_attached_pictures_and_native_demuxers_keep_covers_out_of_the_catalog() {
+    for file in ["cover.mp3", "cover.flac"] {
+        let demux =
+            rpv_bridge::BridgeDemuxer::open(&path("tests/fixtures/audio-only").join(file)).unwrap();
+        let video: Vec<_> = demux
+            .streams()
+            .iter()
+            .filter(|s| s.kind == StreamKind::Video)
+            .collect();
+        assert_eq!(video.len(), 1, "{file}");
+        assert_eq!(
+            demux.attached_picture(video[0].index),
+            Some(cover_png().as_slice())
+        );
+    }
+    for file in ["cover.m4a", "cover.mka"] {
+        let source =
+            crate::playback_source::open(&path("tests/fixtures/audio-only").join(file)).unwrap();
+        assert_eq!(source.backend, "native", "{file}");
+        assert_eq!(source.demux.streams().len(), 1, "{file}");
+        let cover = rpv_core::cover::choose(source.demux.attachments()).expect(file);
+        assert_eq!(cover.data, cover_png(), "{file}");
+    }
+}
+
+#[test]
+fn audio_only_seek_pause_tracks_subtitles_restore_and_end_in_the_media_worker() {
+    let file = path("../rpv-vorbis/tests/data/six.ogg");
+    let mut media = Playback::open(&file).unwrap();
+    media.audio.pause(true);
+    media.audio.reset(0.0);
+    media.advance(0.0).unwrap();
+    let black = planes(media.current.as_ref().unwrap());
+    media.start_buffering().unwrap();
+
+    media.seek(3.0).unwrap();
+    assert!((media.audio.clock() - 3.0).abs() < 1e-6);
+    assert_eq!(planes(media.current.as_ref().unwrap()), black);
+    // Paused: the clock holds and the still stays while the worker reads ahead.
+    for _ in 0..20 {
+        media.advance(3.0).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!((media.audio.clock() - 3.0).abs() < 1e-6);
+    assert!(media.current.is_some());
+
+    let audio = media.audio_index;
+    media.cycle_audio().unwrap();
+    assert_eq!(media.audio_index, audio);
+    assert!(media.current.is_some());
+    media.cycle_subtitle().unwrap();
+    assert_eq!(media.subtitle_index, None);
+    assert!(media.subtitle_cues().is_empty());
+    assert!(media.current.is_some());
+    assert!((media.audio.clock() - 3.0).abs() < 1e-6);
+
+    media
+        .restore(&crate::controls::Position {
+            path: file.clone(),
+            seconds: 5.5,
+            audio_idx: audio.unwrap() as i32,
+            sub_idx: -1,
+        })
+        .unwrap();
+    assert!((media.audio.clock() - 5.5).abs() < 1e-6);
+    assert_eq!(planes(media.current.as_ref().unwrap()), black);
+    media.audio.pause(false);
+    until(|| {
+        let clock = media.audio.clock();
+        media.advance(clock).unwrap();
+        media.eof
+            && media
+                .duration()
+                .is_some_and(|d| media.audio.clock() >= d.as_secs_f64())
+    });
+    assert!(media.current.is_some());
+    // Seeking past the end clamps to it; the file ends again at once.
+    media.seek(100.0).unwrap();
+    until(|| {
+        media.advance(media.audio.clock()).unwrap();
+        media.eof
+    });
+    assert!((media.duration().unwrap().as_secs_f64() - 5.837).abs() < 0.03);
+}

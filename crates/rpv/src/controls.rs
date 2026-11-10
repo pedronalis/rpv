@@ -21,6 +21,28 @@ mod tests {
         );
     }
     #[test]
+    fn next_and_previous_step_through_music_files_too() {
+        let dir = std::env::temp_dir().join(format!("rpv-siblings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "02 b.FLAC",
+            "01 a.mp3",
+            "03 c.m4a",
+            "cover.jpg",
+            "notes.txt",
+            "04.mkv",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let names: Vec<_> = siblings(&dir.join("01 a.mp3"))
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["01 a.mp3", "02 b.FLAC", "03 c.m4a", "04.mkv"]);
+    }
+    #[test]
     fn atomic_resume_preserves_other_entries_and_removes_finished_video() {
         let dir = std::env::temp_dir().join(format!("rpv-position-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -109,6 +131,12 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
+/// Extensions that next and previous step through: video, then audio-only music files.
+const PLAYABLE: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogv",
+    "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "ape", "wv", "tta",
+    "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
+];
 pub fn siblings(path: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(
@@ -118,11 +146,7 @@ pub fn siblings(path: &Path) -> Result<Vec<PathBuf>> {
         let path = entry?.path();
         if path.is_file()
             && path.extension().is_some_and(|e| {
-                [
-                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mpg", "mpeg", "wmv",
-                    "flv", "ogv",
-                ]
-                .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+                PLAYABLE.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
             })
         {
             files.push(path);

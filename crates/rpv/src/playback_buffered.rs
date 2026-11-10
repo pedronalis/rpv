@@ -5,6 +5,9 @@ use std::{sync::mpsc, thread};
 #[cfg(test)]
 #[path = "playback_stall_tests.rs"]
 mod stall_tests;
+#[cfg(test)]
+#[path = "playback_still_tests.rs"]
+mod still_tests;
 
 const READY: usize = 4;
 

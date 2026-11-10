@@ -450,7 +450,7 @@ fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
         let (info, packets) = inputs_path(&path);
         let want = expected(&info, &packets);
         let mut media = crate::playback::Decoder::open(&path).unwrap();
-        assert_eq!(media.video.backend(), "native");
+        assert_eq!(media.video.as_ref().unwrap().backend(), "native");
         let mut got = Vec::new();
         let mut pumps = 0;
         loop {
@@ -998,7 +998,7 @@ fn av1_vectors_through_the_media_worker_equal_libdav1d() {
             pumps += 1;
             assert!(pumps < 100_000, "{name}: no EOF");
         };
-        let backend = media.video.backend();
+        let backend = media.video.as_ref().unwrap().backend();
         if name.contains("monochrome") {
             // rpv-core has no gray format: the native decoder hands the
             // stream to the bridge, which refuses it instead of showing a

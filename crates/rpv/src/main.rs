@@ -297,19 +297,17 @@ impl App {
                     }
                 });
                 let visible = self.osd.visible(self.epoch.elapsed());
-                let progress = if visible {
-                    Some(
-                        media
-                            .duration()
-                            .map_or(0.0, |d| position / d.as_secs_f64().max(0.001)),
+                let screen = gpu.extent();
+                let progress = visible.then(|| {
+                    bar_progress(
+                        position,
+                        media.duration().map(|d| d.as_secs_f64()),
+                        screen.width,
                     )
-                } else {
-                    None
-                };
+                });
                 if let Some(window) = &self.window {
                     window.set_cursor_visible(visible);
                 }
-                let screen = gpu.extent();
                 if media.rich_subtitles() && self.opts.text_test.is_none() {
                     let revision = (
                         media.subtitle_revision(),
@@ -545,6 +543,19 @@ impl App {
             el.exit();
         }
     }
+}
+
+/// Time-bar fill, in steps of at least one pixel and a quarter second. Each step is a new
+/// overlay request; on a short file (a song clip) per-pixel steps change faster than the
+/// overlay worker answers, and the bar would never appear.
+fn bar_progress(position: f64, duration: Option<f64>, width: u32) -> f64 {
+    let Some(duration) = duration.filter(|d| *d > 0.0) else {
+        return 0.0;
+    };
+    let steps = f64::from(width.max(1))
+        .min((duration * 4.0).ceil())
+        .max(1.0);
+    ((position / duration).clamp(0.0, 1.0) * steps).floor() / steps
 }
 
 fn frame_times(pts: i64, time_base: rpv_core::Rational, position: f64) -> (i64, i64) {
@@ -901,6 +912,18 @@ mod subtitle_clock_tests {
         assert_eq!(frame_times(1_001_000, time_base, 0.998), (1_001_000, 1001));
         assert_eq!(frame_times(41_708, time_base, 0.040), (41_708, 41));
         assert_eq!(frame_times(-1, time_base, -0.001), (-1, -1));
+    }
+    #[test]
+    fn the_time_bar_steps_at_most_four_times_a_second() {
+        // A 25 s song clip on a 1920 px screen: 100 steps, not 1920.
+        let steps: std::collections::BTreeSet<_> = (0..2500)
+            .map(|cs| (super::bar_progress(cs as f64 / 100.0, Some(25.0), 1920) * 1e6) as i64)
+            .collect();
+        assert_eq!(steps.len(), 100);
+        // A long episode keeps per-pixel steps.
+        assert_eq!(super::bar_progress(700.0, Some(1400.0), 1920), 0.5);
+        assert_eq!(super::bar_progress(1.0, None, 1920), 0.0);
+        assert_eq!(super::bar_progress(99.0, Some(10.0), 1920), 1.0);
     }
     #[test]
     fn subtitles_keep_audio_time_for_vfr_still_images_and_audio_after_video_eof() {
