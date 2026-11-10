@@ -32,7 +32,8 @@ before replacing a fixture. The common source is:
 Additional signals use the same FFmpeg invocation:
 
 - `fallback.wav`: sine duration 0.06, mono, `pcm_s16le`.
-- `unsupported.spx`: sine duration 0.12, sample rate 16000, mono, `libspeex`.
+- `speex-sine.spx`: sine duration 0.12, sample rate 16000, mono, `libspeex` (also the
+  source of the unknown-codec Ogg built by `playback_source` tests).
 - `center51.mka`: `aevalsrc=0|0|0.125|0|0|0:s=48000:d=0.04:c=5.1`, FLAC.
 - `center30.mka`: `aevalsrc=0|0|0.125:s=48000:d=0.032:c=3.0`, AC-3.
 - `lfe21.mka`: the same signal, layout `2.1`, AC-3. Joining its compressed frame

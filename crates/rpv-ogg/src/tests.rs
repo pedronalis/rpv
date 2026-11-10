@@ -631,3 +631,40 @@ fn video_keyframes_follow_payload_even_when_granules_disagree() {
         assert_eq!(keys, expected);
     }
 }
+
+/// Speex: the header packet becomes the stream's extradata, the comment packet is metadata,
+/// and timestamps and durations are FFmpeg's, also after seeking back to the start (where
+/// the header pages are read again and must not reach the decoder).
+#[test]
+fn speex_streams_match_ffmpeg_and_skip_their_headers_after_a_seek() {
+    use rpv_bridge::BridgeDemuxer;
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-speex/tests/data");
+    for name in ["nb-q5.spx", "wb-fpp3.spx", "uwb-stereo.spx", "nb-dtx.spx"] {
+        let path = data.join(name);
+        let mut own = OggDemuxer::open(&path).unwrap();
+        let info = own.streams()[0].clone();
+        assert_eq!(info.codec, Codec::Other("speex".into()), "{name}");
+        assert_eq!(info.extradata.len(), 80, "{name}");
+        assert!(info.extradata.starts_with(b"Speex   "));
+        let mut bridge = BridgeDemuxer::open(&path).unwrap();
+        let expected = bridge.streams()[0].clone();
+        assert_eq!(
+            (info.sample_rate, info.channels, info.time_base),
+            (expected.sample_rate, expected.channels, expected.time_base),
+            "{name}"
+        );
+        let key = |p: &Packet| (p.pts, p.duration, p.data.clone());
+        let read = |demux: &mut dyn Demuxer| {
+            let mut packets = Vec::new();
+            while let Some(packet) = demux.read_packet().unwrap() {
+                packets.push(key(&packet));
+            }
+            packets
+        };
+        let reference = read(&mut bridge);
+        let first = read(&mut own);
+        assert_eq!(first, reference, "{name}");
+        own.seek(Duration::ZERO, SeekMode::Keyframe).unwrap();
+        assert_eq!(read(&mut own), reference, "{name} after a seek");
+    }
+}

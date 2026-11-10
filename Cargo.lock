@@ -1540,6 +1540,7 @@ dependencies = [
  "rpv-prores",
  "rpv-ps",
  "rpv-resample",
+ "rpv-speex",
  "rpv-text",
  "rpv-theora",
  "rpv-truehd",
@@ -1899,6 +1900,17 @@ name = "rpv-resample"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+]
+
+[[package]]
+name = "rpv-speex"
+version = "0.1.0"
+dependencies = [
+ "rpv-avi",
+ "rpv-core",
+ "rpv-flv",
+ "rpv-mkv",
+ "rpv-ogg",
 ]
 
 [[package]]

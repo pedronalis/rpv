@@ -446,7 +446,12 @@ impl FlvDemuxer {
                 && let Some(header) = audio
                 && self.streams[stream].sample_rate == 0
             {
-                self.streams[stream].sample_rate = header.sample_rate;
+                // FLV Speex is wideband whatever the rate bits say, as FFmpeg reads it.
+                self.streams[stream].sample_rate = if codec == Codec::Other("speex".into()) {
+                    16000
+                } else {
+                    header.sample_rate
+                };
                 self.streams[stream].channels = header.channels;
             }
 

@@ -45,6 +45,7 @@ rpv-ape = { path = "../rpv-ape" }
 rpv-dsd = { path = "../rpv-dsd" }
 rpv-wma = { path = "../rpv-wma" }
 rpv-amr = { path = "../rpv-amr" }
+rpv-speex = { path = "../rpv-speex" }
 rpv-alac = { path = "../rpv-alac" }
 rpv-dts = { path = "../rpv-dts" }
 rpv-truehd = { path = "../rpv-truehd" }

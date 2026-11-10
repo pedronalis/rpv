@@ -268,10 +268,12 @@ fn incomplete_avc_nal_cannot_be_a_random_access_point() {
 
 #[test]
 fn the_last_tag_timestamp_stands_in_for_a_missing_duration_only() {
+    // Speex (codec 11) is wideband whatever the rate bits say.
     let tags: Vec<_> = (0..3u32)
         .map(|i| tag(TAG_AUDIO, 0x0001_2345 * i, &[0xb6, 0x1e, 0x00, 0x7f]))
         .collect();
     let mut demux = open(file(0x04, &tags));
+    assert_eq!(demux.streams()[0].sample_rate, 16000);
     let expected = Some(Duration::from_millis(2 * 0x0001_2345));
     assert_eq!(demux.duration(), expected);
     while demux.read_packet().unwrap().is_some() {}

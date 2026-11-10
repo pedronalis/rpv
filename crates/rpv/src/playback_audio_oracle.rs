@@ -41,6 +41,10 @@ fn whole_file_pcm_matches_ffmpeg() {
     if stream.codec == Codec::Opus {
         cmd.args(["-c:a", "opus"]);
     }
+    // FFmpeg's own Speex decoder, not libspeex.
+    if rpv_speex::is_speex(&stream.codec) {
+        cmd.args(["-c:a", "speex"]);
+    }
     cmd.arg("-i").arg(&path).args([
         "-map",
         &format!("0:a:{ordinal}"),
@@ -132,6 +136,8 @@ fn whole_file_pcm_matches_ffmpeg() {
         // AMR speech is bit exact with FFmpeg (rpv-amr oracle). Streams with SID frames
         // differ by design: FFmpeg drops them, the native decoder plays comfort noise.
         Codec::Other(ref name) if name == "amr_nb" || name == "amr_wb" => 1e-6,
+        // Speex is bit exact with FFmpeg (rpv-speex oracle).
+        Codec::Other(ref name) if name == "speex" => 1e-6,
         _ => 2e-6,
     };
     assert!(peak <= limit, "PCM peak {peak} exceeds {limit}");
