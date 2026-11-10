@@ -79,6 +79,8 @@ pub struct Parser {
     /// Most pictures seen waiting to be output ahead of a later-decoded one:
     /// the reorder FFmpeg's has_b_frames grows to without a VUI hint.
     seen_reorder: usize,
+    /// The x264 build the latest user-data SEI named, kept across resets.
+    x264_build: Option<u32>,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -102,6 +104,7 @@ impl Parser {
             recovery: None,
             best_effort: Default::default(),
             seen_reorder: 0,
+            x264_build: None,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -167,6 +170,13 @@ impl Parser {
     /// across a flush.
     pub fn reorder_depth(&self) -> usize {
         self.best_effort.depth
+    }
+    /// The x264 build named by the latest user data unregistered SEI seen
+    /// (`x264 - core N`), which software decoders use to reproduce known
+    /// encoder deviations as FFmpeg does; kept across resets like FFmpeg
+    /// keeps it across a flush.
+    pub fn x264_build(&self) -> Option<u32> {
+        self.x264_build
     }
     /// The pending access unit is an all-intra picture of a packet the
     /// container flags as a keyframe: where a seek resumes when it lands
@@ -318,6 +328,9 @@ impl Parser {
                     self.hdr.sei(&nal[1..]);
                     if let Some(point) = crate::sei::recovery_point(nal)? {
                         self.recovery = Some(point);
+                    }
+                    if let Some(build) = crate::sei::x264_build(nal) {
+                        self.x264_build = Some(build);
                     }
                 }
                 9..=11 => {
