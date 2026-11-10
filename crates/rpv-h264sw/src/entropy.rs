@@ -105,10 +105,13 @@ pub trait Entropy {
     /// CABAC state of the next `mb_qp_delta` context resets.
     fn note_qp_absent(&mut self);
     /// One residual block of kind `kind` with the neighbour states
-    /// `nb`; `cur_intra` is the current macroblock's intra flag.
+    /// `nb`; `cur_intra` is the current macroblock's intra flag. `plane`
+    /// selects the Cb/Cr categories of 4:4:4 for the luma kinds (0 for
+    /// luma and for the 4:2:0/4:2:2 chroma kinds).
     fn residual_block(
         &mut self,
         kind: ResKind,
+        plane: usize,
         nb: BlockNb,
         cur_intra: bool,
     ) -> Result<cavlc::Levels>;
@@ -126,8 +129,13 @@ pub trait Entropy {
     /// decodes four 16-coefficient segments, each with the live 4x4
     /// neighbourhood context `seg_ctx(i4)` (the segments decoded
     /// before it count).
+    /// `plane` selects the luma, Cb or Cr categories; `coded_flag` is
+    /// whether CABAC reads the block's coded_block_flag (4:4:4) instead of
+    /// inferring it (clause 7.3.5.3.3).
     fn residual_8x8(
         &mut self,
+        plane: usize,
+        coded_flag: bool,
         block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         cur_intra: bool,
@@ -291,8 +299,10 @@ impl Entropy for CavlcFront<'_> {
         Ok(self.reader.ue(3)? as u8)
     }
 
-    fn coded_block_pattern(&mut self, _pic: &Picture, _mb: usize, intra: bool) -> Result<(u8, u8)> {
-        let (luma, chroma) = if intra {
+    fn coded_block_pattern(&mut self, pic: &Picture, _mb: usize, intra: bool) -> Result<(u8, u8)> {
+        let (luma, chroma) = if pic.chroma444 {
+            cavlc::coded_block_pattern_luma_only(self.reader_mut(), intra)?
+        } else if intra {
             cavlc::coded_block_pattern(self.reader_mut())?
         } else {
             cavlc::coded_block_pattern_inter(self.reader_mut())?
@@ -309,6 +319,7 @@ impl Entropy for CavlcFront<'_> {
     fn residual_block(
         &mut self,
         kind: ResKind,
+        _plane: usize,
         nb: BlockNb,
         _cur_intra: bool,
     ) -> Result<cavlc::Levels> {
@@ -354,6 +365,8 @@ impl Entropy for CavlcFront<'_> {
 
     fn residual_8x8(
         &mut self,
+        _plane: usize,
+        _coded_flag: bool,
         _block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         _cur_intra: bool,
@@ -491,12 +504,13 @@ impl Entropy for Front<'_> {
     fn residual_block(
         &mut self,
         kind: ResKind,
+        plane: usize,
         nb: BlockNb,
         cur_intra: bool,
     ) -> Result<cavlc::Levels> {
         match self {
-            Self::Cavlc(f) => f.residual_block(kind, nb, cur_intra),
-            Self::Cabac(f) => f.residual_block(kind, nb, cur_intra),
+            Self::Cavlc(f) => f.residual_block(kind, plane, nb, cur_intra),
+            Self::Cabac(f) => f.residual_block(kind, plane, nb, cur_intra),
         }
     }
 
@@ -516,13 +530,15 @@ impl Entropy for Front<'_> {
 
     fn residual_8x8(
         &mut self,
+        plane: usize,
+        coded_flag: bool,
         block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         cur_intra: bool,
     ) -> Result<Levels64> {
         match self {
-            Self::Cavlc(f) => f.residual_8x8(block_nb, seg_ctx, cur_intra),
-            Self::Cabac(f) => f.residual_8x8(block_nb, seg_ctx, cur_intra),
+            Self::Cavlc(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra),
+            Self::Cabac(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra),
         }
     }
 }

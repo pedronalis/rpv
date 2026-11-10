@@ -389,6 +389,23 @@ pub fn coded_block_pattern_inter(r: &mut Reader) -> Result<(u8, u8)> {
     Ok(((cbp & 15) as u8, (cbp >> 4) as u8))
 }
 
+/// `coded_block_pattern` with ChromaArrayType 0 or 3, Table 9-4(b):
+/// the intra and inter columns, CodedBlockPatternLuma only.
+const CBP_LUMA_ONLY_INTRA: [u8; 16] = [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9];
+const CBP_LUMA_ONLY_INTER: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9];
+
+/// Parses `coded_block_pattern` of a 4:4:4 macroblock; the chroma
+/// pattern is always 0 (clause 7.4.5).
+pub fn coded_block_pattern_luma_only(r: &mut Reader, intra: bool) -> Result<(u8, u8)> {
+    let code = r.ue(15)? as usize;
+    let table = if intra {
+        &CBP_LUMA_ONLY_INTRA
+    } else {
+        &CBP_LUMA_ONLY_INTER
+    };
+    Ok((table[code], 0))
+}
+
 /// Parses `coded_block_pattern`; returns `(CodedBlockPatternLuma, CodedBlockPatternChroma)`.
 pub fn coded_block_pattern(r: &mut Reader) -> Result<(u8, u8)> {
     let code = r.ue(47)? as usize;

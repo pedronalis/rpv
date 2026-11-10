@@ -541,7 +541,7 @@ impl Partition {
         mb_x: i32,
         mb_y: i32,
         pred_luma: &mut [u16; 256],
-        pred_chroma: &mut [[u16; 128]; 2],
+        pred_chroma: &mut [[u16; 256]; 2],
     ) -> Result<()> {
         let full = [mb_x + self.x, mb_y + self.y];
         let idx = [self.refidx[0] as usize, self.refidx[1] as usize];
@@ -554,8 +554,16 @@ impl Partition {
             weighting(ctx, 2, self.pred, idx),
         ];
         let (w, h) = (self.w as usize, self.h as usize);
-        let sub_y = if ctx.sps.chroma == 1 { 2 } else { 1 };
-        let (cw, ch) = (w / 2, h / sub_y);
+        // 4:4:4 predicts Cb and Cr with the luma interpolation and the
+        // luma geometry (clause 8.4.2.2); 4:2:0/4:2:2 halve the width.
+        let chroma444 = ctx.sps.chroma == 3;
+        let (sub_x, sub_y) = match ctx.sps.chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let chroma_row = 16 / sub_x;
+        let (cw, ch) = (w / sub_x, h / sub_y);
         let mut buf0 = [0u16; 256];
         let mut buf1 = [0u16; 256];
         let mut out = [0u16; 256];
@@ -573,6 +581,21 @@ impl Partition {
                 if comp == 0 {
                     luma_block(
                         pic,
+                        full[0],
+                        full[1],
+                        self.mv[list],
+                        pw,
+                        ph,
+                        &mut out[..pw * ph],
+                    );
+                } else if chroma444 {
+                    let plane = if comp == 1 { pic.cb } else { pic.cr };
+                    let view = crate::mc::RefPic {
+                        luma: plane,
+                        ..*pic
+                    };
+                    luma_block(
+                        &view,
                         full[0],
                         full[1],
                         self.mv[list],
@@ -599,9 +622,8 @@ impl Partition {
                 if comp == 0 {
                     pred_luma[(self.y + dy) as usize * 16 + (self.x + dx) as usize] = v as u16;
                 } else {
-                    pred_chroma[comp - 1]
-                        [(self.y / sub_y as i32 + dy) as usize * 8 + (self.x / 2 + dx) as usize] =
-                        v as u16;
+                    pred_chroma[comp - 1][(self.y / sub_y as i32 + dy) as usize * chroma_row
+                        + (self.x / sub_x as i32 + dx) as usize] = v as u16;
                 }
             };
             for dy in 0..ph as i32 {
@@ -726,7 +748,7 @@ pub struct InterMb {
     /// slice, with the Table 7-13/7-14 offset already removed.
     pub intra_type: Option<u32>,
     pub pred_luma: [u16; 256],
-    pub pred_chroma: [[u16; 128]; 2],
+    pub pred_chroma: [[u16; 256]; 2],
     /// Whether all partitions are at least 8x8 and any direct partitions
     /// allow direct_8x8_inference, permitting transform_size_8x8_flag.
     pub all8x8: bool,
@@ -745,7 +767,7 @@ pub fn parse_mb(
     let kind = ctx.slice.kind % 5;
     let mb_type = front.mb_type(pic, mb)?;
     let mut pred_luma = [0u16; 256];
-    let mut pred_chroma = [[0u16; 128]; 2];
+    let mut pred_chroma = [[0u16; 256]; 2];
     // Intra macroblocks of P and B slices (Table 7-13/7-14 offsets).
     let intra_from = if kind == 0 { 5 } else { 23 };
     if let Some(intra_type) = mb_type.checked_sub(intra_from).filter(|&t| t <= 25) {
@@ -787,7 +809,7 @@ pub fn parse_mb(
 /// it (clauses 8.4.1.1 and 8.4.1.2 with the skip semantics of 7.4.5).
 pub fn parse_skip(ctx: &InterCtx, pic: &mut Picture, mb: usize) -> Result<InterMb> {
     let mut pred_luma = [0u16; 256];
-    let mut pred_chroma = [[0u16; 128]; 2];
+    let mut pred_chroma = [[0u16; 256]; 2];
     let mb_x = (mb % pic.width_mbs) as i32 * 16;
     let mb_y = (mb / pic.width_mbs) as i32 * 16;
     if ctx.slice.kind % 5 == 1 {

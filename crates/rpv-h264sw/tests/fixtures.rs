@@ -178,3 +178,54 @@ fn chroma444_cabac_matches_pinned_oracle() {
         include_str!("data/yuv444p10le-cabac.md5"),
     );
 }
+
+#[test]
+fn chroma444_tools_matches_pinned_oracle() {
+    // Three slices, JVT scaling matrices, Cb QP offset, explicit and
+    // implicit weights, temporal direct, deblocking offsets, odd crop.
+    for name in [
+        "yuv444p-cavlc-tools",
+        "yuv444p-cabac-tools",
+        "yuv444p10le-cavlc-tools",
+        "yuv444p10le-cabac-tools",
+    ] {
+        let hashes = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.md5")),
+        )
+        .unwrap();
+        verify(&format!("{name}.h264"), &hashes);
+    }
+}
+
+#[test]
+fn chroma444_intra4x4_matches_pinned_oracle() {
+    // 4x4 transforms only, constrained intra prediction, negative Cb QP offset.
+    for name in [
+        "yuv444p-cavlc-intra4x4",
+        "yuv444p-cabac-intra4x4",
+        "yuv444p10le-cavlc-intra4x4",
+        "yuv444p10le-cabac-intra4x4",
+    ] {
+        let hashes = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.md5")),
+        )
+        .unwrap();
+        verify(&format!("{name}.h264"), &hashes);
+    }
+}
+
+#[test]
+fn default_scaling_fallback_matches_pinned_oracle() {
+    // PPS matrix with every list absent and no SPS matrix: the default
+    // lists (fall-back rule A), in 4:2:0 and 4:4:4, 8 and 10 bit.
+    for pix in ["yuv420p", "yuv420p10le", "yuv444p", "yuv444p10le"] {
+        for entropy in ["cavlc", "cabac"] {
+            let name = format!("{pix}-{entropy}-cqm");
+            let hashes = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.md5")),
+            )
+            .unwrap();
+            verify(&format!("{name}.h264"), &hashes);
+        }
+    }
+}

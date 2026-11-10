@@ -48,13 +48,22 @@ const MAX_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT_FRAMES: usize = 64;
 const MAX_SLICES: usize = 4096;
 
+/// SubWidthC and SubHeightC of the supported chroma formats (Table 6-1).
+fn chroma_subsampling(sps: &Sps) -> (u64, u64) {
+    match sps.chroma {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    }
+}
+
 fn output_bytes(sps: &Sps) -> Result<usize> {
     let (w, h) = (u64::from(sps.width), u64::from(sps.height));
-    let sy = if sps.chroma == 1 { 2 } else { 1 };
+    let (sx, sy) = chroma_subsampling(sps);
     let samples = w
         .checked_mul(h)
         .and_then(|l| {
-            w.div_ceil(2)
+            w.div_ceil(sx)
                 .checked_mul(h.div_ceil(sy))
                 .and_then(|c| l.checked_add(c * 2))
         })
@@ -70,8 +79,11 @@ fn picture_storage_budget(sps: &Sps, slices: usize) -> Result<usize> {
     }
     // Includes temporary reconstruction, retained motion and lists, and
     // per-macroblock slice state. All products follow the bounded MB count.
-    let per_mb = (if sps.chroma == 1 { 768 } else { 1024 })
-        + 16 * std::mem::size_of::<picture::Motion>()
+    let per_mb = (match sps.chroma {
+        1 => 768,
+        2 => 1024,
+        _ => 1536,
+    }) + 16 * std::mem::size_of::<picture::Motion>()
         + 16 * std::mem::size_of::<[[u8; 2]; 2]>()
         + std::mem::size_of::<picture::MbState>()
         + std::mem::size_of::<u16>();
@@ -137,8 +149,10 @@ impl Decoded {
 /// 4:2:0 pictures of 8 or 10 bit depth, CAVLC or CABAC, 4x4 and 8x8
 /// transforms, no FMO.
 fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
-    if !matches!(sps.chroma, 1 | 2) || sps.separate_plane {
-        return Err(unsupported("chroma format is not 4:2:0"));
+    if !matches!(sps.chroma, 1..=3) || sps.separate_plane {
+        return Err(unsupported(
+            "chroma format is monochrome or separate colour planes",
+        ));
     }
     picture_storage_budget(sps, pic.slices.len())?;
     if sps.qp_bypass {
@@ -185,7 +199,7 @@ fn decode_one(
         ));
     }
     let stride = sps.width_mbs as usize * 16;
-    let chroma_stride = stride / 2;
+    let chroma_stride = if sps.chroma == 3 { stride } else { stride / 2 };
     let chroma_rows = sps.height_map_units as usize * if sps.chroma == 1 { 8 } else { 16 };
     let coded = (stride, sps.height_map_units as usize * 16);
     if pic.missing {
@@ -230,7 +244,7 @@ fn decode_one(
             || reference_sps.depth_chroma != sps.depth_chroma
             || reference_sps.chroma != sps.chroma
             || decoded.stride != coded.0
-            || decoded.chroma_stride != coded.0 / 2
+            || decoded.chroma_stride != chroma_stride
             || decoded.luma.len() != coded.0 * coded.1
             || decoded.cb.len() != chroma_stride * chroma_rows
             || decoded.cr.len() != chroma_stride * chroma_rows
@@ -401,12 +415,13 @@ fn metadata_of(sps: &Sps, hdr: rpv_core::hdr::HdrState) -> rpv_core::VideoMetada
 /// sequence `framemd5 -pix_fmt yuv420p10le` hashes.
 fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
     let (w, h) = (sps.width as usize, sps.height as usize);
-    let sy = if sps.chroma == 1 { 2 } else { 1 };
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(sy));
+    let (sx, sy) = chroma_subsampling(sps);
+    let (sx, sy) = (sx as usize, sy as usize);
+    let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
     let bytes = (sps.depth_luma as usize).div_ceil(8);
-    // frame_cropping offsets the output region on every side: the luma
-    // offsets are twice the chroma ones for 4:2:0 frames (clause 6.2).
-    let (luma_x, luma_y) = (2 * sps.crop[0] as usize, sy * sps.crop[2] as usize);
+    // frame_cropping offsets the output region on every side in units of
+    // CropUnitX/CropUnitY, the chroma subsampling of frames (clause 7.4.2.1.1).
+    let (luma_x, luma_y) = (sx * sps.crop[0] as usize, sy * sps.crop[2] as usize);
     let (chroma_x, chroma_y) = (sps.crop[0] as usize, sps.crop[2] as usize);
     let mut planes = Vec::with_capacity(3);
     for (src, src_stride, width, height, off_x, off_y) in [
@@ -451,6 +466,8 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         format: match (sps.chroma, bytes) {
             (2, 1) => PixelFormat::Yuv422p,
             (2, _) => PixelFormat::Yuv422p10,
+            (3, 1) => PixelFormat::Yuv444p,
+            (3, _) => PixelFormat::Yuv444p10,
             (_, 1) => PixelFormat::Yuv420p,
             _ => PixelFormat::Yuv420p10,
         },
@@ -1178,8 +1195,14 @@ mod tests {
         c422.separate_plane = true;
         assert!(check_scope(&c422, &pps, &pic).is_err());
         c422.separate_plane = false;
-        // 4:4:4 remains unsupported until its reconstruction is qualified.
+        // 4:4:4 codes Cb/Cr like luma; separate colour planes and
+        // monochrome stay out of scope.
         c422.chroma = 3;
+        assert!(check_scope(&c422, &pps, &pic).is_ok());
+        c422.separate_plane = true;
+        assert!(check_scope(&c422, &pps, &pic).is_err());
+        c422.separate_plane = false;
+        c422.chroma = 0;
         assert!(check_scope(&c422, &pps, &pic).is_err());
         // P and B slices are in scope since this task.
         let mut inter = pic.clone();

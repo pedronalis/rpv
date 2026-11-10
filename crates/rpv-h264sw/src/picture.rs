@@ -33,9 +33,11 @@ pub struct MbState {
     pub intra: bool,
     pub intra4x4: bool,
     pub pred4x4: [u8; 16],
-    /// TotalCoeff per block: 16 luma, then 4 Cb, 4 Cr AC blocks. I_PCM
-    /// macroblocks store 16 in every slot, like the reference decoder.
-    pub nnz: [u8; 32],
+    /// TotalCoeff per block: 16 luma blocks, then 16 slots per chroma
+    /// component (the 4 or 8 AC blocks of 4:2:0/4:2:2, the 16 luma-like
+    /// blocks of 4:4:4). I_PCM macroblocks store 16 in every slot, like
+    /// the reference decoder.
+    pub nnz: [u8; 48],
     /// mb_skip_flag: skipped macroblocks for the CABAC context of the
     /// next macroblock's flag.
     pub skip: bool,
@@ -53,6 +55,8 @@ pub struct MbState {
     pub direct16: bool,
     /// transform_size_8x8_flag of the macroblock.
     pub transform8: bool,
+    /// mb_type is I_PCM (the coded_block_flag context of 4:4:4 8x8 blocks).
+    pub pcm: bool,
     /// The luma coded pattern the deblocking shortcut reads: for 8x8
     /// transforms with CAVLC the per-8x8 "any coefficient" bits the
     /// oracle recomputes, with CABAC the parsed bits.
@@ -105,7 +109,12 @@ pub struct Picture {
     pub width_mbs: usize,
     pub height_mbs: usize,
     pub chroma_mb_height: usize,
+    /// MbWidthC: 8, or 16 for 4:4:4.
+    pub chroma_mb_width: usize,
+    /// ChromaArrayType is 3: Cb and Cr are coded like luma (clause 7.3.5.3).
+    pub chroma444: bool,
     pub stride: usize,
+    pub chroma_stride: usize,
     /// Bit depth of luma samples (8..=14).
     pub depth: u32,
     /// Bit depth of chroma samples (8..=14).
@@ -134,6 +143,24 @@ impl Picture {
     pub fn sample_max(&self) -> i32 {
         (1i32 << self.depth) - 1
     }
+
+    /// Sample plane `p` (0 luma, 1 Cb, 2 Cr). With 4:4:4 the chroma
+    /// planes share the luma geometry and stride.
+    pub fn plane(&self, p: usize) -> &[u16] {
+        match p {
+            0 => &self.luma,
+            1 => &self.cb,
+            _ => &self.cr,
+        }
+    }
+
+    pub fn plane_mut(&mut self, p: usize) -> &mut [u16] {
+        match p {
+            0 => &mut self.luma,
+            1 => &mut self.cb,
+            _ => &mut self.cr,
+        }
+    }
 }
 
 /// Macroblock availability per clause 6.4.8 for prediction contexts.
@@ -148,7 +175,9 @@ impl Picture {
     pub fn new(sps: &Sps) -> Self {
         let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
         let stride = width_mbs * 16;
-        let chroma_stride = width_mbs * 8;
+        let chroma444 = sps.chroma == 3;
+        let chroma_mb_width = if chroma444 { 16 } else { 8 };
+        let chroma_stride = width_mbs * chroma_mb_width;
         let chroma_mb_height = if sps.chroma == 1 { 8 } else { 16 };
         let mb = (0..width_mbs * height_mbs)
             .map(|_| MbState {
@@ -157,13 +186,14 @@ impl Picture {
                 intra: false,
                 intra4x4: false,
                 pred4x4: [2; 16],
-                nnz: [0; 32],
+                nnz: [0; 48],
                 skip: false,
                 cbp: 0,
                 cbf_dc: 0,
                 chroma_mode: 0,
                 direct16: false,
                 transform8: false,
+                pcm: false,
                 cbp8: 0,
             })
             .collect();
@@ -171,7 +201,10 @@ impl Picture {
             width_mbs,
             height_mbs,
             chroma_mb_height,
+            chroma_mb_width,
+            chroma444,
             stride,
+            chroma_stride,
             depth: sps.depth_luma as u32,
             depth_chroma: sps.depth_chroma as u32,
             luma: vec![0u16; stride * height_mbs * 16],
@@ -229,21 +262,69 @@ impl Picture {
     /// macroblock at `mb` (clause 9.2.1 step 4 with clause 6.4.11.4).
     /// In-macroblock neighbours come from `own`, the blocks decoded so far of
     /// the macroblock being parsed; cross-macroblock neighbours from the
-    /// stored picture state.
-    fn luma_nnz(&self, mb: usize, blk: usize, own: &[u8; 32]) -> (Option<u8>, Option<u8>) {
+    /// stored picture state. `plane` selects the Cb/Cr blocks of 4:4:4,
+    /// which follow the luma neighbourhood (clauses 6.4.11.6 and 9.2.1).
+    fn luma_nnz(
+        &self,
+        mb: usize,
+        blk: usize,
+        own: &[u8; 48],
+        plane: usize,
+    ) -> (Option<u8>, Option<u8>) {
         let mb_x = mb % self.width_mbs;
         let (x, y) = LUMA_BLOCK_POS[blk];
+        let base = 16 * plane;
         let left = if x > 0 {
-            Some(own[luma_block_idx(x - 4, y)])
+            Some(own[base + luma_block_idx(x - 4, y)])
         } else if mb_x > 0 && self.coeff_available(mb - 1, mb) {
-            Some(self.mb[mb - 1].nnz[luma_block_idx(12, y)])
+            Some(self.mb[mb - 1].nnz[base + luma_block_idx(12, y)])
         } else {
             None
         };
         let above = if y > 0 {
-            Some(own[luma_block_idx(x, y - 4)])
+            Some(own[base + luma_block_idx(x, y - 4)])
         } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
-            Some(self.mb[mb - self.width_mbs].nnz[luma_block_idx(x, 12)])
+            Some(self.mb[mb - self.width_mbs].nnz[base + luma_block_idx(x, 12)])
+        } else {
+            None
+        };
+        (left, above)
+    }
+
+    /// The coded_block_flag context of a 4:4:4 CABAC 8x8 block (clause
+    /// 9.3.3.1.1.9, ctxBlockCat 5, 9 and 13): inside the macroblock the
+    /// 8x8 blocks decoded before; across macroblocks only an 8x8-transform
+    /// neighbour supplies its block's flag, an I_PCM neighbour counts as
+    /// coded and any other available neighbour as not coded.
+    fn block8_cbf_nb(
+        &self,
+        mb: usize,
+        i8: usize,
+        own: &[u8; 48],
+        plane: usize,
+    ) -> (Option<u8>, Option<u8>) {
+        let base = 16 * plane;
+        let across = |n: usize, blk: usize| -> u8 {
+            let state = &self.mb[n];
+            if state.pcm {
+                1
+            } else if state.transform8 {
+                state.nnz[base + blk]
+            } else {
+                0
+            }
+        };
+        let left = if i8 & 1 == 1 {
+            Some(own[base + 4 * (i8 - 1)])
+        } else if !mb.is_multiple_of(self.width_mbs) && self.coeff_available(mb - 1, mb) {
+            Some(across(mb - 1, 4 * (i8 + 1)))
+        } else {
+            None
+        };
+        let above = if i8 >= 2 {
+            Some(own[base + 4 * (i8 - 2)])
+        } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
+            Some(across(mb - self.width_mbs, 4 * (i8 + 2)))
         } else {
             None
         };
@@ -258,11 +339,11 @@ impl Picture {
         mb: usize,
         comp: usize,
         blk: usize,
-        own: &[u8; 32],
+        own: &[u8; 48],
     ) -> (Option<u8>, Option<u8>) {
         let mb_x = mb % self.width_mbs;
         let (x, y) = ((blk % 2) * 4, (blk / 2) * 4);
-        let base = 16 + comp * 8;
+        let base = 16 + comp * 16;
         let left = if x > 0 {
             Some(own[base + blk - 1])
         } else if mb_x > 0 && self.coeff_available(mb - 1, mb) {
@@ -280,14 +361,15 @@ impl Picture {
         (left, above)
     }
 
-    /// Whether the luma DC block of an Intra_16x16 macroblock to the
-    /// left and above was coded (its coded_block_flag was 1), `None`
-    /// when the macroblock is unavailable (clause 9.3.3.1.2).
-    fn luma_dc_nb(&self, mb: usize) -> (Option<u8>, Option<u8>) {
+    /// Whether the luma DC block (the Cb/Cr DC block of 4:4:4 for
+    /// `plane` 1/2) of an Intra_16x16 macroblock to the left and above
+    /// was coded (its coded_block_flag was 1), `None` when the macroblock
+    /// is unavailable (clause 9.3.3.1.2).
+    fn luma_dc_nb(&self, mb: usize, plane: usize) -> (Option<u8>, Option<u8>) {
         let left = (!mb.is_multiple_of(self.width_mbs) && self.coeff_available(mb - 1, mb))
-            .then(|| self.mb[mb - 1].cbf_dc & 1);
+            .then(|| (self.mb[mb - 1].cbf_dc >> plane) & 1);
         let top = (mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb))
-            .then(|| self.mb[mb - self.width_mbs].cbf_dc & 1);
+            .then(|| (self.mb[mb - self.width_mbs].cbf_dc >> plane) & 1);
         (left, top)
     }
 
@@ -303,17 +385,30 @@ impl Picture {
         (left, top)
     }
 
-    fn write_4x4(&mut self, x0: usize, y0: usize, block: &[[u16; 4]; 4]) {
+    fn write_4x4(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 4]; 4]) {
+        let stride = self.stride;
+        let samples = self.plane_mut(plane);
         for (dy, row) in block.iter().enumerate() {
-            let at = (y0 + dy) * self.stride + x0;
-            self.luma[at..at + 4].copy_from_slice(&row[..]);
+            let at = (y0 + dy) * stride + x0;
+            samples[at..at + 4].copy_from_slice(&row[..]);
         }
     }
 
-    fn write_16x16(&mut self, x0: usize, y0: usize, block: &[[u16; 16]; 16]) {
+    fn write_8x8(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 8]; 8]) {
+        let stride = self.stride;
+        let samples = self.plane_mut(plane);
         for (dy, row) in block.iter().enumerate() {
-            let at = (y0 + dy) * self.stride + x0;
-            self.luma[at..at + 16].copy_from_slice(&row[..]);
+            let at = (y0 + dy) * stride + x0;
+            samples[at..at + 8].copy_from_slice(&row[..]);
+        }
+    }
+
+    fn write_16x16(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 16]; 16]) {
+        let stride = self.stride;
+        let samples = self.plane_mut(plane);
+        for (dy, row) in block.iter().enumerate() {
+            let at = (y0 + dy) * stride + x0;
+            samples[at..at + 16].copy_from_slice(&row[..]);
         }
     }
 }
@@ -380,14 +475,23 @@ pub struct Scaling {
     pub cb: [LevelScale; 2],
     /// 4x4 Cr lists 2 (intra) and 5 (inter).
     pub cr: [LevelScale; 2],
-    /// 8x8 luma lists 0 (intra) and 1 (inter) of the PPS. The Cb/Cr 8x8
-    /// lists exist only with 4:4:4 chroma, outside the current scope.
+    /// 8x8 luma lists 0 (intra) and 1 (inter) of the PPS.
     pub luma8: [LevelScale8; 2],
+    /// 8x8 Cb lists 2/3 and Cr lists 4/5, which exist only with 4:4:4
+    /// chroma (clause 8.5.9, ScalingList8x8[2 * iYCbCr + mbIsInterFlag]).
+    pub chroma8: Option<Box<[[LevelScale8; 2]; 2]>>,
 }
 
 impl Scaling {
-    pub fn new(pps: &Pps) -> Self {
+    pub fn new(pps: &Pps, chroma444: bool) -> Self {
+        let lists = &pps.scaling.ScalingList8x8;
         Self {
+            chroma8: chroma444.then(|| {
+                Box::new([
+                    [LevelScale8::new(&lists[2]), LevelScale8::new(&lists[3])],
+                    [LevelScale8::new(&lists[4]), LevelScale8::new(&lists[5])],
+                ])
+            }),
             luma: [
                 LevelScale::new(&pps.scaling.ScalingList4x4[0]),
                 LevelScale::new(&pps.scaling.ScalingList4x4[3]),
@@ -406,6 +510,50 @@ impl Scaling {
             ],
         }
     }
+
+    /// The 4x4 list of plane `plane` (0 Y, 1 Cb, 2 Cr), intra or inter.
+    fn list4(&self, plane: usize, inter: bool) -> &LevelScale {
+        let lists = match plane {
+            0 => &self.luma,
+            1 => &self.cb,
+            _ => &self.cr,
+        };
+        &lists[usize::from(inter)]
+    }
+
+    /// The 8x8 list of plane `plane`; Cb/Cr lists exist only for 4:4:4.
+    fn list8(&self, plane: usize, inter: bool) -> Result<&LevelScale8> {
+        if plane == 0 {
+            return Ok(&self.luma8[usize::from(inter)]);
+        }
+        self.chroma8
+            .as_ref()
+            .map(|lists| &lists[plane - 1][usize::from(inter)])
+            .ok_or_else(|| invalid("chroma 8x8 transform outside 4:4:4"))
+    }
+}
+
+/// QP'Y for plane 0, QP'C of the component for the Cb/Cr planes of
+/// 4:4:4, which dequantise like luma blocks (clauses 8.5.8 and 8.5.12).
+fn plane_qp(pic: &Picture, pps: &Pps, qp: u8, plane: usize) -> u32 {
+    if plane == 0 {
+        return u32::from(qp);
+    }
+    let offset = if plane == 1 {
+        pps.chroma_qp as i32
+    } else {
+        pps.second_chroma_qp as i32
+    };
+    transform::chroma_qp(
+        i32::from(qp) - pic.qp_bd_offset() + offset,
+        pic.qp_bd_offset(),
+    ) as u32
+}
+
+/// The planes coded with the luma residual syntax: luma alone, or all
+/// three components with 4:4:4 (clause 7.3.5.3).
+fn luma_planes(pic: &Picture) -> usize {
+    if pic.chroma444 { 3 } else { 1 }
 }
 
 #[cfg(test)]
@@ -505,7 +653,7 @@ fn decode_slice(
     bound: usize,
     inter: Option<&crate::inter::InterCtx<'_>>,
 ) -> Result<()> {
-    let scaling = Scaling::new(pps);
+    let scaling = Scaling::new(pps, pic.chroma444);
     let bd = pic.qp_bd_offset();
     let rbsp = rpv_core::bits::unescape(&nal[1..]);
     // Equations 7-32 and 7-40: the bitstream carries QPY in
@@ -667,6 +815,16 @@ fn decode_slice(
                         }
                         pic.mb[mb_addr].cbp8 = bits;
                     }
+                    if cabac && transform8 && pic.chroma444 {
+                        // 4:4:4 codes the luma 8x8 coded_block_flag, so a
+                        // coded quadrant may hold only Cb/Cr levels; the
+                        // deblocking test reads the luma block itself.
+                        let mut bits = 0u8;
+                        for i8 in 0..4 {
+                            bits |= u8::from(residual.y.luma8[i8].total > 0) << i8;
+                        }
+                        pic.mb[mb_addr].cbp8 = bits;
+                    }
                     if cabac {
                         pic.mb[mb_addr].cbf_dc |= dc;
                     }
@@ -744,8 +902,6 @@ fn write_inter(
     scaling: &Scaling,
     transform8: bool,
 ) -> Result<()> {
-    let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
-    let max = pic.sample_max();
     let state = &mut pic.mb[mb_addr];
     state.slice = slice_idx;
     state.intra = false;
@@ -753,16 +909,55 @@ fn write_inter(
     state.qp = qp;
     state.transform8 = transform8;
     if residual.is_none() {
-        state.nnz = [0; 32];
+        state.nnz = [0; 48];
     }
+    for plane in 0..luma_planes(pic) {
+        let pred = if plane == 0 {
+            &mb.pred_luma
+        } else {
+            &mb.pred_chroma[plane - 1]
+        };
+        let levels = residual.map(|r| r.plane(plane)).transpose()?;
+        let qp_p = plane_qp(pic, pps, qp, plane);
+        write_inter_plane(
+            pic, plane, mb_addr, pred, cbp_luma, levels, qp_p, scaling, transform8,
+        )?;
+    }
+    if pic.chroma444 {
+        return Ok(());
+    }
+    write_inter_chroma(pic, pps, mb_addr, mb, cbp_chroma, residual, qp, scaling)
+}
+
+/// One plane coded with the luma residual syntax (luma, or Cb/Cr of
+/// 4:4:4): the 16x16 prediction plus the residual of each coded 4x4 or
+/// 8x8 transform block.
+#[allow(clippy::too_many_arguments)]
+fn write_inter_plane(
+    pic: &mut Picture,
+    plane: usize,
+    mb_addr: usize,
+    pred: &[u16; 256],
+    cbp_luma: u16,
+    residual: Option<&LumaResidual>,
+    qp: u32,
+    scaling: &Scaling,
+    transform8: bool,
+) -> Result<()> {
+    let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
+    let max = pic.sample_max();
+    let depth = if plane == 0 {
+        pic.depth
+    } else {
+        pic.depth_chroma
+    };
     if transform8 {
-        // Luma: prediction plus the residual of each coded 8x8 block.
         for blk in 0..4usize {
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let mut out = [[0u16; 8]; 8];
             for (y, row) in out.iter_mut().enumerate() {
                 for (x, v) in row.iter_mut().enumerate() {
-                    *v = mb.pred_luma[(by + y) * 16 + bx + x];
+                    *v = pred[(by + y) * 16 + bx + x];
                 }
             }
             if cbp_luma & (1 << blk) != 0 {
@@ -771,9 +966,9 @@ fn write_inter(
                 };
                 let r = transform::reconstruct_8x8(
                     &residual.luma8[blk].coeff,
-                    u32::from(qp),
-                    &scaling.luma8[1],
-                    pic.depth,
+                    qp,
+                    scaling.list8(plane, true)?,
+                    depth,
                 )?;
                 for y in 0..8 {
                     for x in 0..8 {
@@ -781,21 +976,17 @@ fn write_inter(
                     }
                 }
             }
-            for (dy, row) in out.iter().enumerate() {
-                let at = (mb_y * 16 + by + dy) * pic.stride + mb_x * 16 + bx;
-                pic.luma[at..at + 8].copy_from_slice(row);
-            }
+            pic.write_8x8(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
         }
-        return write_inter_chroma(pic, pps, mb_addr, mb, cbp_chroma, residual, qp, scaling);
+        return Ok(());
     }
-    // Luma: prediction plus the residual of each coded 4x4 block.
     #[allow(clippy::needless_range_loop)]
     for blk in 0..16 {
         let (bx, by) = LUMA_BLOCK_POS[blk];
         let mut out = [[0u16; 4]; 4];
         for (y, row) in out.iter_mut().enumerate() {
             for (x, v) in row.iter_mut().enumerate() {
-                *v = mb.pred_luma[(by + y) * 16 + bx + x];
+                *v = pred[(by + y) * 16 + bx + x];
             }
         }
         if cbp_luma & (1 << (blk / 4)) != 0 {
@@ -804,10 +995,10 @@ fn write_inter(
             };
             let r = transform::reconstruct_4x4(
                 &residual.luma[blk].coeff,
-                u32::from(qp),
-                &scaling.luma[1],
+                qp,
+                scaling.list4(plane, true),
                 false,
-                pic.depth,
+                depth,
             )?;
             for i in 0..4 {
                 for j in 0..4 {
@@ -815,9 +1006,9 @@ fn write_inter(
                 }
             }
         }
-        pic.write_4x4(mb_x * 16 + bx, mb_y * 16 + by, &out);
+        pic.write_4x4(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
     }
-    write_inter_chroma(pic, pps, mb_addr, mb, cbp_chroma, residual, qp, scaling)
+    Ok(())
 }
 
 /// The chroma half of `write_inter`: prediction plus DC and AC
@@ -836,7 +1027,7 @@ fn write_inter_chroma(
     let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
     let max = pic.sample_max();
     // Chroma: prediction plus DC and AC residuals.
-    let stride = pic.stride / 2;
+    let stride = pic.chroma_stride;
     let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
     for comp in 0..2usize {
         let scale = if comp == 0 {
@@ -908,10 +1099,11 @@ fn clip_sample(max: i32, pred: u16, residual: i32) -> u16 {
 fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u32) -> Result<()> {
     // Clause 7.3.5.3: PCM samples use exactly BitDepthY/C bits,
     // packed consecutively after byte alignment, not padded to u16.
-    // This stage requires equal component depths and 4:2:0.
+    // The scope requires equal component depths.
     let depth = pic.depth as usize;
+    let (cw, ch) = (pic.chroma_mb_width, pic.chroma_mb_height);
     let mut samples = [0u8; 1024];
-    front.pcm(&mut samples[..(256 + 16 * pic.chroma_mb_height) * depth / 8])?;
+    front.pcm(&mut samples[..(256 + 2 * cw * ch) * depth / 8])?;
     front.note_qp_absent();
     let sample = |i: usize| -> u16 {
         let mut value = 0;
@@ -929,15 +1121,15 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
             pic.luma[at + x] = sample(y * 16 + x);
         }
     }
-    let (cx, cy) = (mb_x * 8, mb_y * pic.chroma_mb_height);
-    let stride = pic.stride / 2;
+    let (cx, cy) = (mb_x * cw, mb_y * ch);
+    let stride = pic.chroma_stride;
     for comp in 0..2 {
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        let base = 256 + comp * 8 * pic.chroma_mb_height;
-        for y in 0..pic.chroma_mb_height {
+        let base = 256 + comp * cw * ch;
+        for y in 0..ch {
             let at = (cy + y) * stride + cx;
-            for x in 0..8 {
-                plane[at + x] = sample(base + y * 8 + x);
+            for x in 0..cw {
+                plane[at + x] = sample(base + y * cw + x);
             }
         }
     }
@@ -947,7 +1139,8 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
     state.qp = (6 * (pic.depth - 8)) as u8;
     state.intra = true;
     state.intra4x4 = false;
-    state.nnz = [16; 32];
+    state.nnz = [16; 48];
+    state.pcm = true;
     // The reference decoder marks every luma quadrant and both chroma
     // patterns of an I_PCM macroblock coded, and both chroma DC blocks.
     state.cbp = 0x0f | (2 << 4);
@@ -977,70 +1170,94 @@ fn chroma_dc(
     }
 }
 
+/// Residual levels of one plane coded with the luma syntax (clause
+/// 7.3.5.3.1 residual_luma): luma, and Cb/Cr of 4:4:4.
+#[derive(Clone, Copy)]
+struct LumaResidual {
+    luma: [cavlc::Levels; 16],
+    /// Intra_16x16 DC block (clause 7.3.5.3.1); zero otherwise.
+    luma_dc: cavlc::Levels,
+    /// The four 8x8 blocks of a transform_size_8x8 macroblock.
+    luma8: [Levels64; 4],
+}
+
+impl LumaResidual {
+    fn zero() -> Self {
+        Self {
+            luma: [cavlc::Levels::zero(); 16],
+            luma_dc: cavlc::Levels::zero(),
+            luma8: [Levels64 {
+                coeff: [0; 64],
+                total: 0,
+                seg_totals: [0; 4],
+            }; 4],
+        }
+    }
+}
+
 /// Residual levels of one macroblock: luma blocks plus chroma.
 struct Residual {
-    luma: [cavlc::Levels; 16],
-    /// Intra_16x16 luma DC block (clause 7.3.5.3.1); zero otherwise.
-    luma_dc: cavlc::Levels,
-    /// The four luma 8x8 blocks of a transform_size_8x8 macroblock.
-    luma8: [Levels64; 4],
+    y: LumaResidual,
+    /// Cb and Cr of 4:4:4, coded like luma.
+    cbcr: Option<Box<[LumaResidual; 2]>>,
     chroma: [[cavlc::Levels; 8]; 2],
     chroma_dc: [cavlc::Levels; 2],
 }
 
-/// Parses the residual blocks of one macroblock in the clause 7.3.5.3
-/// order: the Intra_16x16 luma DC, luma, chroma DC, chroma AC. Returns
-/// the levels, the TotalCoeff per block for the neighbourhood contexts,
-/// and which DC blocks were coded (the CABAC context of later
-/// coded_block_flag reads).
+impl Residual {
+    fn plane(&self, plane: usize) -> Result<&LumaResidual> {
+        if plane == 0 {
+            return Ok(&self.y);
+        }
+        self.cbcr
+            .as_ref()
+            .map(|planes| &planes[plane - 1])
+            .ok_or_else(|| invalid("4:4:4 chroma residual missing"))
+    }
+}
+
+/// Parses the residual_luma() blocks of one plane (clause 7.3.5.3.1):
+/// the Intra_16x16 DC and AC blocks, the 4x4 blocks or the 8x8 blocks,
+/// with the neighbourhood contexts of the plane (4:4:4 Cb/Cr blocks use
+/// their own component's neighbours and CABAC categories).
 #[allow(clippy::too_many_arguments)]
-fn parse_residual(
+fn parse_luma_like(
     pic: &Picture,
     front: &mut Front,
     cabac: bool,
     mb_addr: usize,
+    plane: usize,
     cbp_luma: u16,
-    cbp_chroma: u8,
     intra16x16: bool,
-    transform8: Option<bool>,
-) -> Result<(Residual, [u8; 32], u8)> {
-    let mut out = Residual {
-        luma: [cavlc::Levels::zero(); 16],
-        luma_dc: cavlc::Levels::zero(),
-        luma8: [Levels64 {
-            coeff: [0; 64],
-            total: 0,
-            seg_totals: [0; 4],
-        }; 4],
-        chroma: [[cavlc::Levels::zero(); 8]; 2],
-        chroma_dc: [cavlc::Levels::zero(); 2],
-    };
-    // TotalCoeff of the blocks decoded so far of this macroblock (clauses
-    // 9.2.1 step 6 and 9.3.3.1.2): the neighbourhood context of a block
-    // also covers in-macroblock neighbours, which are not in the picture
-    // state yet.
-    let mut own = [0u8; 32];
-    let mut dc = 0u8;
+    transform8: bool,
+    own: &mut [u8; 48],
+    dc: &mut u8,
+    out: &mut LumaResidual,
+) -> Result<()> {
     let cur_intra = pic.mb[mb_addr].intra;
+    let base = 16 * plane;
     let block = |front: &mut Front,
                  kind: ResKind,
                  left: Option<u8>,
                  above: Option<u8>|
      -> Result<cavlc::Levels> {
-        front.residual_block(kind, BlockNb { left, above }, cur_intra)
+        front.residual_block(kind, plane, BlockNb { left, above }, cur_intra)
     };
-    if transform8 == Some(true) {
+    if transform8 {
         // One 8x8 block per coded 8x8 (clause 7.3.5.3.1): CAVLC reads
         // four 16-coefficient segments with the TotalCoeff context of
-        // the corresponding 4x4 blocks, CABAC one 64-position block
-        // with the coded_block_flag context of the 8x8's top-left 4x4.
+        // the corresponding 4x4 blocks, CABAC one 64-position block;
+        // its coded_block_flag is inferred unless the stream is 4:4:4.
         for i8 in 0..4usize {
             if cbp_luma & (1 << i8) == 0 {
                 continue;
             }
-            let base = luma_block_idx(8 * (i8 & 1), 8 * (i8 >> 1));
-            let block_nb = if cabac {
-                let (left, above) = pic.luma_nnz(mb_addr, base, &own);
+            let block_nb = if cabac && pic.chroma444 {
+                let (left, above) = pic.block8_cbf_nb(mb_addr, i8, own, plane);
+                BlockNb { left, above }
+            } else if cabac {
+                let first = luma_block_idx(8 * (i8 & 1), 8 * (i8 >> 1));
+                let (left, above) = pic.luma_nnz(mb_addr, first, own, plane);
                 BlockNb { left, above }
             } else {
                 BlockNb {
@@ -1052,46 +1269,43 @@ fn parse_residual(
             // decoded before this one update `own` per segment, so the
             // next segment's neighbourhood context sees them.
             let mut seg_ctx = |i4: usize, totals: [u8; 4]| -> BlockNb {
-                // Earlier CAVLC segments are decoded 4x4 neighbours of
-                // this segment; publish their TotalCoeff before nC.
-                own[4 * i8..4 * i8 + i4].copy_from_slice(&totals[..i4]);
-                let (left, above) = pic.luma_nnz(mb_addr, 4 * i8 + i4, &own);
+                own[base + 4 * i8..base + 4 * i8 + i4].copy_from_slice(&totals[..i4]);
+                let (left, above) = pic.luma_nnz(mb_addr, 4 * i8 + i4, own, plane);
                 BlockNb { left, above }
             };
-            out.luma8[i8] = front.residual_8x8(block_nb, &mut seg_ctx, cur_intra)?;
+            out.luma8[i8] =
+                front.residual_8x8(plane, pic.chroma444, block_nb, &mut seg_ctx, cur_intra)?;
             // The nnz slots the oracle writes back: the CAVLC segment
             // totals with the block sum in the top-left slot, the CABAC
-            // total in all four slots. The CAVLC segment totals are
-            // already recorded per segment inside `residual_8x8`, so the
-            // next segment's neighbourhood context sees them.
+            // total in all four slots.
             let totals = if cabac {
                 [out.luma8[i8].total; 4]
             } else {
                 out.luma8[i8].seg_totals
             };
-            own[4 * i8..4 * i8 + 4].copy_from_slice(&totals);
+            own[base + 4 * i8..base + 4 * i8 + 4].copy_from_slice(&totals);
             if !cabac {
                 // The oracle replaces the top-left slot with the sum.
-                own[4 * i8] = out.luma8[i8].total;
+                own[base + 4 * i8] = out.luma8[i8].total;
             }
         }
     } else if intra16x16 {
-        // Luma DC of Intra_16x16 comes first (clause 7.3.5.3.1): CAVLC
-        // reads it with the TotalCoeff context of luma4x4BlkIdx 0
-        // (clause 9.2.1 steps 1 and 4), CABAC with the coded state of
-        // the neighbouring DC blocks (clause 9.3.3.1.2).
+        // The Intra_16x16 DC comes first (clause 7.3.5.3.1): CAVLC reads
+        // it with the TotalCoeff context of block 0 (clause 9.2.1 steps
+        // 1 and 4), CABAC with the coded state of the neighbouring DC
+        // blocks of the same component (clause 9.3.3.1.1.9).
         let (left, above) = if cabac {
-            pic.luma_dc_nb(mb_addr)
+            pic.luma_dc_nb(mb_addr, plane)
         } else {
-            pic.luma_nnz(mb_addr, 0, &own)
+            pic.luma_nnz(mb_addr, 0, own, plane)
         };
         out.luma_dc = block(front, ResKind::LumaDc, left, above)?;
-        dc |= u8::from(out.luma_dc.total > 0);
+        *dc |= u8::from(out.luma_dc.total > 0) << plane;
         if cbp_luma != 0 {
             for blk in 0..16 {
-                let (left, above) = pic.luma_nnz(mb_addr, blk, &own);
+                let (left, above) = pic.luma_nnz(mb_addr, blk, own, plane);
                 out.luma[blk] = block(front, ResKind::LumaAc, left, above)?;
-                own[blk] = out.luma[blk].total;
+                own[base + blk] = out.luma[blk].total;
             }
         }
     } else {
@@ -1099,11 +1313,75 @@ fn parse_residual(
             if cbp_luma & (1 << (blk / 4)) == 0 {
                 continue;
             }
-            let (left, above) = pic.luma_nnz(mb_addr, blk, &own);
+            let (left, above) = pic.luma_nnz(mb_addr, blk, own, plane);
             out.luma[blk] = block(front, ResKind::Luma4x4, left, above)?;
-            own[blk] = out.luma[blk].total;
+            own[base + blk] = out.luma[blk].total;
         }
     }
+    Ok(())
+}
+
+/// Parses the residual blocks of one macroblock in the clause 7.3.5.3
+/// order: luma, then chroma DC and AC, or with 4:4:4 the Cb and Cr
+/// planes with the luma syntax. Returns the levels, the TotalCoeff per
+/// block for the neighbourhood contexts, and which DC blocks were coded
+/// (the CABAC context of later coded_block_flag reads).
+#[allow(clippy::too_many_arguments)]
+fn parse_residual(
+    pic: &Picture,
+    front: &mut Front,
+    cabac: bool,
+    mb_addr: usize,
+    cbp_luma: u16,
+    cbp_chroma: u8,
+    intra16x16: bool,
+    transform8: Option<bool>,
+) -> Result<(Residual, [u8; 48], u8)> {
+    let mut out = Residual {
+        y: LumaResidual::zero(),
+        cbcr: None,
+        chroma: [[cavlc::Levels::zero(); 8]; 2],
+        chroma_dc: [cavlc::Levels::zero(); 2],
+    };
+    // TotalCoeff of the blocks decoded so far of this macroblock (clauses
+    // 9.2.1 step 6 and 9.3.3.1.2): the neighbourhood context of a block
+    // also covers in-macroblock neighbours, which are not in the picture
+    // state yet.
+    let mut own = [0u8; 48];
+    let mut dc = 0u8;
+    let transform8 = transform8 == Some(true);
+    parse_luma_like(
+        pic, front, cabac, mb_addr, 0, cbp_luma, intra16x16, transform8, &mut own, &mut dc,
+        &mut out.y,
+    )?;
+    if pic.chroma444 {
+        let mut planes = Box::new([LumaResidual::zero(); 2]);
+        for (index, levels) in planes.iter_mut().enumerate() {
+            parse_luma_like(
+                pic,
+                front,
+                cabac,
+                mb_addr,
+                index + 1,
+                cbp_luma,
+                intra16x16,
+                transform8,
+                &mut own,
+                &mut dc,
+                levels,
+            )?;
+        }
+        out.cbcr = Some(planes);
+        return Ok((out, own, dc));
+    }
+    let cur_intra = pic.mb[mb_addr].intra;
+    let block = |front: &mut Front,
+                 kind: ResKind,
+                 left: Option<u8>,
+                 above: Option<u8>|
+     -> Result<cavlc::Levels> {
+        front.residual_block(kind, 0, BlockNb { left, above }, cur_intra)
+    };
     if cbp_chroma > 0 {
         for comp in 0..2 {
             let (left, above) = pic.chroma_dc_nb(mb_addr, comp);
@@ -1125,7 +1403,7 @@ fn parse_residual(
             for blk in 0..pic.chroma_mb_height / 2 {
                 let (left, above) = pic.chroma_nnz(mb_addr, comp, blk, &own);
                 out.chroma[comp][blk] = block(front, ResKind::ChromaAc, left, above)?;
-                own[16 + comp * 8 + blk] = out.chroma[comp][blk].total;
+                own[16 + comp * 16 + blk] = out.chroma[comp][blk].total;
             }
         }
     }
@@ -1230,7 +1508,12 @@ fn decode_intra4x4(
     front.intra4x4_modes(&mut modes)?;
     let modes = modes.modes;
     pic.mb[mb_addr].pred4x4 = modes;
-    let chroma_mode = front.chroma_mode(&*pic, mb_addr)?;
+    // intra_chroma_pred_mode is absent with 4:4:4 (clause 7.3.5.1).
+    let chroma_mode = if pic.chroma444 {
+        0
+    } else {
+        front.chroma_mode(&*pic, mb_addr)?
+    };
     pic.mb[mb_addr].chroma_mode = chroma_mode;
     let (cbp_luma, cbp_chroma) = front.coded_block_pattern(&*pic, mb_addr, true)?;
     pic.mb[mb_addr].cbp = cbp_luma | (cbp_chroma << 4);
@@ -1255,25 +1538,33 @@ fn decode_intra4x4(
     }
     pic.mb[mb_addr].nnz = nnz;
     // Luma reconstruction (clause 8.3.1): predict each block, add residual.
-    for blk in 0..16 {
-        let (bx, by) = LUMA_BLOCK_POS[blk];
-        let pred = intra::predict_4x4(pic, mb_x, mb_y, blk, modes[blk]);
-        let mut out = pred;
-        if cbp_luma & (1 << (blk / 4)) != 0 {
-            let r = transform::reconstruct_4x4(
-                &residual.luma[blk].coeff,
-                u32::from(*qp),
-                &scaling.luma[0],
-                false,
-                pic.depth,
-            )?;
-            for i in 0..4 {
-                for j in 0..4 {
-                    out[i][j] = clip_sample(max, pred[i][j], r[i][j]);
+    // 4:4:4 predicts Cb and Cr with the same modes (clause 8.3.4.5).
+    for plane in 0..luma_planes(pic) {
+        let levels = residual.plane(plane)?;
+        let qp_p = plane_qp(pic, pps, *qp, plane);
+        for blk in 0..16 {
+            let (bx, by) = LUMA_BLOCK_POS[blk];
+            let pred = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
+            let mut out = pred;
+            if cbp_luma & (1 << (blk / 4)) != 0 {
+                let r = transform::reconstruct_4x4(
+                    &levels.luma[blk].coeff,
+                    qp_p,
+                    scaling.list4(plane, false),
+                    false,
+                    pic.depth,
+                )?;
+                for i in 0..4 {
+                    for j in 0..4 {
+                        out[i][j] = clip_sample(max, pred[i][j], r[i][j]);
+                    }
                 }
             }
+            pic.write_4x4(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
         }
-        pic.write_4x4(mb_x * 16 + bx, mb_y * 16 + by, &out);
+    }
+    if pic.chroma444 {
+        return Ok(());
     }
     reconstruct_chroma(
         pic,
@@ -1330,7 +1621,12 @@ fn decode_intra8x8(
             pic.mb[mb_addr].pred4x4[4 * blk + i4] = modes[4 * blk];
         }
     }
-    let chroma_mode = front.chroma_mode(&*pic, mb_addr)?;
+    // intra_chroma_pred_mode is absent with 4:4:4 (clause 7.3.5.1).
+    let chroma_mode = if pic.chroma444 {
+        0
+    } else {
+        front.chroma_mode(&*pic, mb_addr)?
+    };
     pic.mb[mb_addr].chroma_mode = chroma_mode;
     let (cbp_luma, cbp_chroma) = front.coded_block_pattern(&*pic, mb_addr, true)?;
     pic.mb[mb_addr].cbp = cbp_luma | (cbp_chroma << 4);
@@ -1355,29 +1651,33 @@ fn decode_intra8x8(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
-    // Luma reconstruction: predict each 8x8 block, add the residual.
+    // Luma reconstruction: predict each 8x8 block, add the residual;
+    // 4:4:4 repeats it for Cb and Cr with the same modes.
     let max = pic.sample_max();
-    for blk in 0..4usize {
-        let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-        let mut out = intra::predict_8x8(pic, mb_x, mb_y, blk, modes[4 * blk]);
-        if cbp_luma & (1 << blk) != 0 {
-            let scale = &scaling.luma8[0];
-            let r = transform::reconstruct_8x8(
-                &residual.luma8[blk].coeff,
-                u32::from(*qp),
-                scale,
-                pic.depth,
-            )?;
-            for y in 0..8 {
-                for x in 0..8 {
-                    out[y][x] = clip_sample(max, out[y][x], r[y][x]);
+    for plane in 0..luma_planes(pic) {
+        let levels = residual.plane(plane)?;
+        let qp_p = plane_qp(pic, pps, *qp, plane);
+        for blk in 0..4usize {
+            let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
+            let mut out = intra::predict_8x8(pic, plane, mb_x, mb_y, blk, modes[4 * blk]);
+            if cbp_luma & (1 << blk) != 0 {
+                let r = transform::reconstruct_8x8(
+                    &levels.luma8[blk].coeff,
+                    qp_p,
+                    scaling.list8(plane, false)?,
+                    pic.depth,
+                )?;
+                for y in 0..8 {
+                    for x in 0..8 {
+                        out[y][x] = clip_sample(max, out[y][x], r[y][x]);
+                    }
                 }
             }
+            pic.write_8x8(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
         }
-        for (dy, row) in out.iter().enumerate() {
-            let at = (mb_y * 16 + by + dy) * pic.stride + mb_x * 16 + bx;
-            pic.luma[at..at + 8].copy_from_slice(row);
-        }
+    }
+    if pic.chroma444 {
+        return Ok(());
     }
     reconstruct_chroma(
         pic,
@@ -1412,6 +1712,10 @@ fn decode_intra16x16(
     let mode = ((mb_type - 1) % 4) as u8;
     let cbp_chroma = ((mb_type - 1) / 4 % 3) as u8;
     let cbp_luma = mb_type >= 13;
+    if pic.chroma444 && cbp_chroma != 0 {
+        // Clause 7.4.5: 4:4:4 streams never derive a chroma pattern.
+        return Err(invalid("Intra_16x16 chroma pattern with 4:4:4"));
+    }
     {
         let state = &mut pic.mb[mb_addr];
         state.slice = slice_idx;
@@ -1422,7 +1726,12 @@ fn decode_intra16x16(
         state.cbp = (u8::from(cbp_luma) * 15) | (cbp_chroma << 4);
     }
     inter::store_intra_motion(pic, mb_addr);
-    let chroma_mode = front.chroma_mode(&*pic, mb_addr)?;
+    // intra_chroma_pred_mode is absent with 4:4:4 (clause 7.3.5.1).
+    let chroma_mode = if pic.chroma444 {
+        0
+    } else {
+        front.chroma_mode(&*pic, mb_addr)?
+    };
     pic.mb[mb_addr].chroma_mode = chroma_mode;
     *qp = next_qp(*qp, front, bd)?;
     pic.mb[mb_addr].qp = *qp;
@@ -1440,33 +1749,36 @@ fn decode_intra16x16(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
-    let pred = intra::predict_16x16(pic, mb_x, mb_y, mode);
-    let dc = transform::luma_dc_16x16(
-        &residual.luma_dc.coeff,
-        u32::from(*qp),
-        &scaling.luma[0],
-        pic.depth,
-    )?;
-    let mut out = pred;
-    // The Intra_16x16 luma DC block is always coded (clause 7.3.5.3.1) and
-    // its dequantised value is always lumaList[0] of every 4x4 block
-    // (clause 8.5.2 step 2); CodedBlockPatternLuma only gates the AC levels.
-    for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
-        let (i, j) = (by / 4, bx / 4);
-        let mut coeff = [0i32; 16];
-        coeff[0] = dc[i * 4 + j];
-        if cbp_luma {
-            coeff[1..].copy_from_slice(&residual.luma[blk].coeff[..15]);
-        }
-        let r =
-            transform::reconstruct_4x4(&coeff, u32::from(*qp), &scaling.luma[0], true, pic.depth)?;
-        for y in 0..4 {
-            for x in 0..4 {
-                out[by + y][bx + x] = clip_sample(max, pred[by + y][bx + x], r[y][x]);
+    for plane in 0..luma_planes(pic) {
+        let levels = residual.plane(plane)?;
+        let qp_p = plane_qp(pic, pps, *qp, plane);
+        let scale = scaling.list4(plane, false);
+        let pred = intra::predict_16x16(pic, plane, mb_x, mb_y, mode);
+        let dc = transform::luma_dc_16x16(&levels.luma_dc.coeff, qp_p, scale, pic.depth)?;
+        let mut out = pred;
+        // The Intra_16x16 DC block is always coded (clause 7.3.5.3.1) and
+        // its dequantised value is always lumaList[0] of every 4x4 block
+        // (clause 8.5.2 step 2); CodedBlockPatternLuma only gates the AC
+        // levels. 4:4:4 Cb/Cr follow the same process (clause 8.5.12).
+        for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
+            let (i, j) = (by / 4, bx / 4);
+            let mut coeff = [0i32; 16];
+            coeff[0] = dc[i * 4 + j];
+            if cbp_luma {
+                coeff[1..].copy_from_slice(&levels.luma[blk].coeff[..15]);
+            }
+            let r = transform::reconstruct_4x4(&coeff, qp_p, scale, true, pic.depth)?;
+            for y in 0..4 {
+                for x in 0..4 {
+                    out[by + y][bx + x] = clip_sample(max, pred[by + y][bx + x], r[y][x]);
+                }
             }
         }
+        pic.write_16x16(plane, mb_x * 16, mb_y * 16, &out);
     }
-    pic.write_16x16(mb_x * 16, mb_y * 16, &out);
+    if pic.chroma444 {
+        return Ok(());
+    }
     reconstruct_chroma(
         pic,
         pps,
@@ -1494,7 +1806,7 @@ fn reconstruct_chroma(
     qp: u8,
 ) -> Result<()> {
     let max = pic.sample_max();
-    let stride = pic.stride / 2;
+    let stride = pic.chroma_stride;
     let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
     for comp in 0..2usize {
         let scale = if comp == 0 {
@@ -1578,15 +1890,10 @@ mod high_depth_tests {
     fn chroma_transform_errors_propagate_for_intra_and_inter() {
         let sps = crate::tests::test_sps();
         let pps = crate::tests::test_pps();
-        let scaling = Scaling::new(&pps);
+        let scaling = Scaling::new(&pps, false);
         let mut residual = Residual {
-            luma: [cavlc::Levels::zero(); 16],
-            luma_dc: cavlc::Levels::zero(),
-            luma8: [Levels64 {
-                coeff: [0; 64],
-                total: 0,
-                seg_totals: [0; 4],
-            }; 4],
+            y: LumaResidual::zero(),
+            cbcr: None,
             chroma: [[cavlc::Levels::zero(); 8]; 2],
             chroma_dc: [cavlc::Levels::zero(); 2],
         };
@@ -1594,7 +1901,7 @@ mod high_depth_tests {
         let mb = crate::inter::InterMb {
             intra_type: None,
             pred_luma: [128; 256],
-            pred_chroma: [[128; 128]; 2],
+            pred_chroma: [[128; 256]; 2],
             all8x8: true,
         };
         let mut pic = Picture::new(&sps);

@@ -34,7 +34,15 @@ pub fn luma_block_idx(x: usize, y: usize) -> usize {
 }
 
 /// The 4x4 luma prediction of one block; `mode` is `Intra4x4PredMode`.
-pub fn predict_4x4(pic: &Picture, mb_x: usize, mb_y: usize, blk: usize, mode: u8) -> [[u16; 4]; 4] {
+pub fn predict_4x4(
+    pic: &Picture,
+    plane: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+) -> [[u16; 4]; 4] {
+    let samples = pic.plane(plane);
     let (bx, by) = LUMA_BLOCK_POS[blk];
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
@@ -48,32 +56,32 @@ pub fn predict_4x4(pic: &Picture, mb_x: usize, mb_y: usize, blk: usize, mode: u8
         // CurrMbAddr.
         if (0..16).contains(&rx) && (0..16).contains(&ry) {
             let at = (y0 + ry as usize) * pic.stride + x0 + rx as usize;
-            return Some(pic.luma[at]);
+            return Some(samples[at]);
         }
         // mbAddrD, above-left.
         if rx < 0 && ry < 0 {
             return avail
                 .topleft
-                .then(|| pic.luma[(y0 - 1) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
         }
         // mbAddrA, left.
         if rx < 0 {
             return avail
                 .left
-                .then(|| pic.luma[(y0 + ry as usize) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 + ry as usize) * pic.stride + x0 - 1]);
         }
         // mbAddrB, above (macroblock columns 0..15).
         if ry < 0 && rx < 16 {
             return avail
                 .top
-                .then(|| pic.luma[(y0 - 1) * pic.stride + x0 + rx as usize]);
+                .then(|| samples[(y0 - 1) * pic.stride + x0 + rx as usize]);
         }
         // mbAddrC, above-right; only reachable for the top-right block.
         if ry < 0 {
             debug_assert!(idx == 5);
             return avail
                 .top_right
-                .then(|| pic.luma[(y0 - 1) * pic.stride + x0 + rx as usize]);
+                .then(|| samples[(y0 - 1) * pic.stride + x0 + rx as usize]);
         }
         // Right and below neighbours are never available (Table 6-3).
         None
@@ -246,27 +254,34 @@ pub fn predict_4x4(pic: &Picture, mb_x: usize, mb_y: usize, blk: usize, mode: u8
 }
 
 /// The 16x16 luma prediction of an Intra_16x16 macroblock.
-pub fn predict_16x16(pic: &Picture, mb_x: usize, mb_y: usize, mode: u8) -> [[u16; 16]; 16] {
+pub fn predict_16x16(
+    pic: &Picture,
+    plane: usize,
+    mb_x: usize,
+    mb_y: usize,
+    mode: u8,
+) -> [[u16; 16]; 16] {
+    let samples = pic.plane(plane);
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
     let avail = pic.availability(mb_x, mb_y);
     let sample = |x: isize, y: isize| -> Option<u16> {
         if (0..16).contains(&x) && (0..16).contains(&y) {
-            return Some(pic.luma[(y0 + y as usize) * pic.stride + x0 + x as usize]);
+            return Some(samples[(y0 + y as usize) * pic.stride + x0 + x as usize]);
         }
         if x < 0 && y < 0 {
             return avail
                 .topleft
-                .then(|| pic.luma[(y0 - 1) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
         }
         if x < 0 {
             return avail
                 .left
-                .then(|| pic.luma[(y0 + y as usize) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 + y as usize) * pic.stride + x0 - 1]);
         }
         avail
             .top
-            .then(|| pic.luma[(y0 - 1) * pic.stride + x0 + x as usize])
+            .then(|| samples[(y0 - 1) * pic.stride + x0 + x as usize])
     };
     let top_ok = avail.top;
     let left_ok = avail.left;
@@ -491,7 +506,15 @@ pub fn predict_chroma(
 /// every mode (DC included) predicts from the filtered samples, like
 /// the software oracle. Modes that would read unavailable samples fall
 /// back to the DC variant of what is available.
-pub fn predict_8x8(pic: &Picture, mb_x: usize, mb_y: usize, blk: usize, mode: u8) -> [[u16; 8]; 8] {
+pub fn predict_8x8(
+    pic: &Picture,
+    plane: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+) -> [[u16; 8]; 8] {
+    let samples = pic.plane(plane);
     let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
@@ -502,27 +525,27 @@ pub fn predict_8x8(pic: &Picture, mb_x: usize, mb_y: usize, blk: usize, mode: u8
     // (the 8x8 blocks decode in index order).
     let sample = |x: isize, y: isize| -> Option<u16> {
         if (0..16).contains(&x) && (0..16).contains(&y) {
-            return Some(pic.luma[(y0 + y as usize) * pic.stride + x0 + x as usize]);
+            return Some(samples[(y0 + y as usize) * pic.stride + x0 + x as usize]);
         }
         if y < 0 && x >= 16 {
             return avail.top_right.then(|| {
                 let at = (y0 - 1) * pic.stride + x0 + x as usize;
-                pic.luma[at]
+                samples[at]
             });
         }
         if y < 0 && x < 0 {
             return avail
                 .topleft
-                .then(|| pic.luma[(y0 - 1) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
         }
         if x < 0 {
             return avail
                 .left
-                .then(|| pic.luma[(y0 + y as usize) * pic.stride + x0 - 1]);
+                .then(|| samples[(y0 + y as usize) * pic.stride + x0 - 1]);
         }
         avail
             .top
-            .then(|| pic.luma[(y0 - 1) * pic.stride + x0 + x as usize])
+            .then(|| samples[(y0 - 1) * pic.stride + x0 + x as usize])
     };
     // Region availability of this block: the top row of the lower
     // blocks and the left column of the right blocks sit inside the
@@ -760,8 +783,8 @@ mod high_tests {
             pic.luma[(16 + k) * pic.stride + 15] = 20 * (k as u16 + 1);
             pic.luma[15 * pic.stride + 16 + k] = 20 * (k as u16 + 1);
         }
-        assert_eq!(predict_8x8(&pic, 1, 1, 0, 5)[5][1], 40);
-        assert_eq!(predict_8x8(&pic, 1, 1, 0, 6)[1][5], 40);
+        assert_eq!(predict_8x8(&pic, 0, 1, 1, 0, 5)[5][1], 40);
+        assert_eq!(predict_8x8(&pic, 0, 1, 1, 0, 6)[1][5], 40);
     }
 
     #[test]
@@ -770,20 +793,20 @@ mod high_tests {
         // The upper-left 8x8 uses x=8 of the same macroblock above;
         // the absence of an above-right macroblock must not hide it.
         pic.luma[15 * pic.stride + 40] = 200;
-        assert_eq!(predict_8x8(&pic, 2, 1, 0, 0)[0][7], 50);
+        assert_eq!(predict_8x8(&pic, 0, 2, 1, 0, 0)[0][7], 50);
     }
 
     #[test]
     fn intra8_lower_left_uses_the_already_decoded_upper_right_block() {
         let mut pic = picture();
         pic.luma[7 * pic.stride + 40] = 200;
-        assert_eq!(predict_8x8(&pic, 2, 0, 2, 0)[0][7], 50);
+        assert_eq!(predict_8x8(&pic, 0, 2, 0, 2, 0)[0][7], 50);
     }
 
     #[test]
     fn intra8_diagonal_uses_the_filtered_corner() {
         let mut pic = picture();
         pic.luma[15 * pic.stride + 15] = 100;
-        assert_eq!(predict_8x8(&pic, 1, 1, 0, 4)[0][0], 38);
+        assert_eq!(predict_8x8(&pic, 0, 1, 1, 0, 4)[0][0], 38);
     }
 }

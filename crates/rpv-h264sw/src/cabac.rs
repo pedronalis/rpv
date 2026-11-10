@@ -162,19 +162,33 @@ pub enum BlockCat {
 }
 
 impl BlockCat {
-    const SIG: [usize; 6] = [105, 120, 134, 149, 152, 402];
-    const LAST: [usize; 6] = [166, 181, 195, 210, 213, 417];
-    const ABS: [usize; 6] = [227, 237, 247, 257, 266, 426];
-    const CBF: [usize; 6] = [85, 89, 93, 97, 101, 1012];
+    /// ctxIdxOffset plus ctxIdxBlockCatOffset per ctxBlockCat 0..=13 for
+    /// frame coded blocks (Tables 9-34 and 9-40): 0..=5 luma and 4:2:0/
+    /// 4:2:2 chroma, 6..=9 Cb and 10..=13 Cr of 4:4:4.
+    const SIG: [usize; 14] = [
+        105, 120, 134, 149, 152, 402, 484, 499, 513, 660, 528, 543, 557, 718,
+    ];
+    const LAST: [usize; 14] = [
+        166, 181, 195, 210, 213, 417, 572, 587, 601, 690, 616, 631, 645, 748,
+    ];
+    const ABS: [usize; 14] = [
+        227, 237, 247, 257, 266, 426, 952, 962, 972, 708, 982, 992, 1002, 766,
+    ];
+    const CBF: [usize; 14] = [
+        85, 89, 93, 97, 101, 1012, 460, 464, 468, 1016, 472, 476, 480, 1020,
+    ];
 
-    fn index(self) -> usize {
+    /// ctxBlockCat of Table 9-42; `plane` 1/2 selects the Cb/Cr
+    /// categories of the luma kinds with 4:4:4.
+    fn index(self, plane: usize) -> usize {
+        let plane = plane.min(2);
         match self {
-            Self::LumaDc => 0,
-            Self::LumaAc => 1,
-            Self::Luma4x4 => 2,
+            Self::LumaDc => [0, 6, 10][plane],
+            Self::LumaAc => [1, 7, 11][plane],
+            Self::Luma4x4 => [2, 8, 12][plane],
             Self::ChromaDc | Self::ChromaDc422 => 3,
             Self::ChromaAc => 4,
-            Self::Luma8x8 => 5,
+            Self::Luma8x8 => [5, 9, 13][plane],
         }
     }
 
@@ -634,6 +648,10 @@ impl Entropy for Cabac<'_> {
             self,
             usize::from(cbp_luma & 0x04 == 0) + 2 * usize::from(cbp_luma & 0x02 == 0),
         ) << 3;
+        if pic.chroma444 {
+            // ChromaArrayType 3 has no suffix bins (clause 9.3.2.6).
+            return Ok((cbp_luma, 0));
+        }
         // Chroma: ctxIdx 77..80 for the first bin and 81..84 for the
         // second (the value 2 against 1).
         let (ca, cb) = ((a >> 4) & 3, (b >> 4) & 3);
@@ -703,14 +721,28 @@ impl Entropy for Cabac<'_> {
 
     fn residual_8x8(
         &mut self,
-        _block_nb: BlockNb,
+        plane: usize,
+        coded_flag: bool,
+        block_nb: BlockNb,
         _seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
-        _cur_intra: bool,
+        cur_intra: bool,
     ) -> Result<Levels64> {
-        let index = BlockCat::Luma8x8.index();
+        let index = BlockCat::Luma8x8.index(plane);
         // Clause 7.3.5.3.3: for 64 coefficients and ChromaArrayType != 3,
         // coded_block_flag is absent and inferred to be 1. Reading it
         // would consume the first significance bin and desynchronise CABAC.
+        // 4:4:4 reads it with the ctxBlockCat 5/9/13 contexts at 1012.
+        if coded_flag {
+            let coded = |nb: Option<u8>| nb.map_or(usize::from(cur_intra), |v| usize::from(v > 0));
+            let ctx = BlockCat::CBF[index] + coded(block_nb.left) + 2 * coded(block_nb.above);
+            if !self.bin(ctx) {
+                return Ok(Levels64 {
+                    coeff: [0; 64],
+                    total: 0,
+                    seg_totals: [0; 4],
+                });
+            }
+        }
         // Significance map over the 64 scan positions with the 8x8
         // context increments (clause 9.3.3.3.2, the 8x8 variant).
         let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
@@ -778,7 +810,13 @@ impl Entropy for Cabac<'_> {
         Ok(out)
     }
 
-    fn residual_block(&mut self, kind: ResKind, nb: BlockNb, cur_intra: bool) -> Result<Levels> {
+    fn residual_block(
+        &mut self,
+        kind: ResKind,
+        plane: usize,
+        nb: BlockNb,
+        cur_intra: bool,
+    ) -> Result<Levels> {
         let cat = match kind {
             ResKind::LumaDc => BlockCat::LumaDc,
             ResKind::LumaAc => BlockCat::LumaAc,
@@ -787,7 +825,7 @@ impl Entropy for Cabac<'_> {
             ResKind::ChromaDc422 => BlockCat::ChromaDc422,
             ResKind::ChromaAc => BlockCat::ChromaAc,
         };
-        let index = cat.index();
+        let index = cat.index(plane);
         // coded_block_flag: ctxIdxInc from the neighbours' coded blocks;
         // an unavailable neighbour contributes 1 for an intra macroblock
         // and 0 for an inter macroblock.
@@ -892,6 +930,8 @@ mod tests {
         let before_cbf = cabac.states[1012..1016].to_vec();
         let result = cabac
             .residual_8x8(
+                0,
+                false,
                 BlockNb {
                     left: None,
                     above: None,

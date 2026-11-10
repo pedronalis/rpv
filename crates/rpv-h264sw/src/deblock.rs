@@ -297,13 +297,87 @@ fn edge_bs(pic: &Picture, mb: usize, vertical: bool, edge: usize) -> [u8; 4] {
     out
 }
 
+/// The edges of one macroblock in luma geometry: the boundary
+/// strengths of the left/top macroblock edges (None when not filtered)
+/// and of the three internal edges per direction.
+struct MbEdges<'a> {
+    x0: usize,
+    y0: usize,
+    left: Option<&'a [u8; 4]>,
+    top: Option<&'a [u8; 4]>,
+    internal: bool,
+    transform8: bool,
+    vertical: &'a [[u8; 4]; 3],
+    horizontal: &'a [[u8; 4]; 3],
+    alpha: i8,
+    beta: i8,
+    max: i32,
+}
+
+/// Filters the luma edges of one macroblock in `plane` (clause 8.7 steps
+/// a to d): vertical edges left to right, then horizontal edges top to
+/// bottom. `qps` are the averaged QP of the left edge, the macroblock QP
+/// for internal edges and the averaged QP of the top edge. With the 8x8
+/// transform the internal edges exist at the 8x8 block boundaries only.
+fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3]) {
+    let internal: &[usize] = if !e.internal {
+        &[]
+    } else if e.transform8 {
+        &[1]
+    } else {
+        &[0, 1, 2]
+    };
+    if let Some(bs) = e.left {
+        filter_edge(
+            plane, stride, e.x0, e.y0, true, 4, bs, qps[0], e.alpha, e.beta, e.max, false,
+        );
+    }
+    for &i in internal {
+        filter_edge(
+            plane,
+            stride,
+            e.x0 + 4 * (i + 1),
+            e.y0,
+            true,
+            4,
+            &e.vertical[i],
+            qps[1],
+            e.alpha,
+            e.beta,
+            e.max,
+            false,
+        );
+    }
+    if let Some(bs) = e.top {
+        filter_edge(
+            plane, stride, e.y0, e.x0, false, 4, bs, qps[2], e.alpha, e.beta, e.max, false,
+        );
+    }
+    for &i in internal {
+        filter_edge(
+            plane,
+            stride,
+            e.y0 + 4 * (i + 1),
+            e.x0,
+            false,
+            4,
+            &e.horizontal[i],
+            qps[1],
+            e.alpha,
+            e.beta,
+            e.max,
+            false,
+        );
+    }
+}
+
 /// Applies the deblocking filter to a fully constructed picture.
 ///
 /// `chroma_offsets` are `chroma_qp_index_offset` and
 /// `second_chroma_qp_index_offset` of the active PPS.
 pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
     let stride = pic.stride;
-    let chroma_stride = stride / 2;
+    let chroma_stride = pic.chroma_stride;
     for mb in 0..pic.mb.len() {
         let (mb_x, mb_y) = (mb % pic.width_mbs, mb / pic.width_mbs);
         let slice_idx = pic.mb[mb].slice as usize;
@@ -342,96 +416,39 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
         if filter_top {
             bs_top = edge_bs(pic, mb, false, 0);
         }
-        // a, b: vertical luma edges, left to right. With the 8x8
-        // transform the macroblock's internal edges exist at the 8x8
-        // block boundaries only (clause 8.7.2.1): edges at 4 and 12
-        // fall inside 8x8 blocks and are never filtered.
-        if filter_left {
-            filter_edge(
-                &mut pic.luma,
-                stride,
-                x0,
-                y0,
-                true,
-                4,
-                &bs_left,
-                avg_l,
-                alpha,
-                beta,
-                max,
-                false,
-            );
-        }
-        if internal {
-            let offsets: [usize; 3] = if pic.mb[mb].transform8 {
-                [8, 8, 8]
-            } else {
-                [4, 8, 12]
-            };
-            for (i, x) in offsets.into_iter().enumerate() {
-                let bs = edge_bs(pic, mb, true, i + 1);
-                if pic.mb[mb].transform8 && i != 1 {
-                    continue;
-                }
-                filter_edge(
-                    &mut pic.luma,
-                    stride,
-                    x0 + x,
-                    y0,
-                    true,
-                    4,
-                    &bs,
-                    qp,
-                    alpha,
-                    beta,
-                    max,
-                    false,
-                );
+        let transform8 = pic.mb[mb].transform8;
+        let bs_v = [1, 2, 3].map(|edge| edge_bs(pic, mb, true, edge));
+        let bs_h = [1, 2, 3].map(|edge| edge_bs(pic, mb, false, edge));
+        let edges = MbEdges {
+            x0,
+            y0,
+            left: filter_left.then_some(&bs_left),
+            top: filter_top.then_some(&bs_top),
+            internal,
+            transform8,
+            vertical: &bs_v,
+            horizontal: &bs_h,
+            alpha,
+            beta,
+            max,
+        };
+        filter_luma_edges(&mut pic.luma, stride, &edges, [avg_l, qp, avg_t]);
+        if pic.chroma444 {
+            // 4:4:4 chroma edges follow the luma edges, transform size
+            // included, with the luma-style filter (equation 8-450) and
+            // the QPC of each component (clause 8.7.2.2).
+            let chroma = |q: i32, offset: i32| chroma_qp(q, offset, bd);
+            for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                let qp_c = chroma(qp, offset);
+                let qps = [
+                    (chroma(qp_left, offset) + qp_c + 1) >> 1,
+                    qp_c,
+                    (chroma(qp_top, offset) + qp_c + 1) >> 1,
+                ];
+                let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                filter_luma_edges(plane, stride, &edges, qps);
             }
-        }
-        // c, d: horizontal luma edges, top to bottom.
-        if filter_top {
-            filter_edge(
-                &mut pic.luma,
-                stride,
-                y0,
-                x0,
-                false,
-                4,
-                &bs_top,
-                avg_t,
-                alpha,
-                beta,
-                max,
-                false,
-            );
-        }
-        if internal {
-            let offsets: [usize; 3] = if pic.mb[mb].transform8 {
-                [8, 8, 8]
-            } else {
-                [4, 8, 12]
-            };
-            for (i, y) in offsets.into_iter().enumerate() {
-                let bs = edge_bs(pic, mb, false, i + 1);
-                if pic.mb[mb].transform8 && i != 1 {
-                    continue;
-                }
-                filter_edge(
-                    &mut pic.luma,
-                    stride,
-                    y0 + y,
-                    x0,
-                    false,
-                    4,
-                    &bs,
-                    qp,
-                    alpha,
-                    beta,
-                    max,
-                    false,
-                );
-            }
+            continue;
         }
         // e: chroma, per component: vertical left, vertical internal at
         // the middle, horizontal top, horizontal internal at the middle.
@@ -439,12 +456,8 @@ pub fn deblock_picture(pic: &mut Picture, chroma_offsets: [i32; 2]) {
         // boundary strengths of the co-located luma edge segments.
         let chroma_height = pic.chroma_mb_height;
         let (cx, cy) = (mb_x * 8, mb_y * chroma_height);
-        let bs_mid_v = edge_bs(pic, mb, true, 2);
-        let bs_horizontal = [
-            edge_bs(pic, mb, false, 1),
-            edge_bs(pic, mb, false, 2),
-            edge_bs(pic, mb, false, 3),
-        ];
+        let bs_mid_v = bs_v[1];
+        let bs_horizontal = bs_h;
         for (comp, &offset) in chroma_offsets.iter().enumerate() {
             let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
             if filter_left {

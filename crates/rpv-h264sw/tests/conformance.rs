@@ -241,7 +241,7 @@ fn declared_supported(path: &Path) -> Option<bool> {
         match nal.first().copied().unwrap_or(0) & 31 {
             7 => {
                 let s = rpv_h264::syntax::parse_sps(nal).ok()?;
-                if !matches!(s.chroma, 1 | 2)
+                if !matches!(s.chroma, 1..=3)
                     || s.separate_plane
                     || s.qp_bypass
                     || !matches!(s.depth_luma, 8 | 10)
@@ -279,18 +279,13 @@ fn declared_supported(path: &Path) -> Option<bool> {
 }
 
 #[test]
-fn declared_scope_covers_422_before_native_decode() {
+fn declared_scope_covers_422_and_444_before_native_decode() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    for name in [
-        "yuv422p-cavlc.h264",
-        "yuv422p-cabac.h264",
-        "yuv422p10le-cavlc.h264",
-        "yuv422p10le-cabac.h264",
-    ] {
-        assert_eq!(declared_supported(&data.join(name)), Some(true), "{name}");
-    }
-    for name in ["yuv444p-cavlc.h264", "yuv444p10le-cabac.h264"] {
-        assert_eq!(declared_supported(&data.join(name)), Some(false), "{name}");
+    for pix in ["yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"] {
+        for entropy in ["cavlc", "cabac"] {
+            let name = format!("{pix}-{entropy}.h264");
+            assert_eq!(declared_supported(&data.join(&name)), Some(true), "{name}");
+        }
     }
 }
 
