@@ -33,6 +33,10 @@
 //! The scale is clamped to [`MIN_RATE_SCALE`]..=[`MAX_RATE_SCALE`]; this is drift correction,
 //! not a general pitch shift.
 //!
+//! At the nominal scale the position is kept as exact rational arithmetic (`n * in / out`), so
+//! hours of continuous conversion never drift; [`Resampler::reset`] returns to a fresh stream
+//! without redesigning the filter table.
+//!
 //! Samples are interleaved `f32` frames. [`Resampler::process`] buffers its input, appends all
 //! complete output frames to the caller's vector, and returns how many frames it appended.
 //! [`Resampler::finish`] zero-pads the filter tail and emits the remaining frames; call it once
@@ -86,8 +90,12 @@ pub struct Resampler {
     history: Vec<Vec<f32>>,
     /// Absolute input frame index of `history[channel][0]`; negative for the initial silence.
     base: i64,
-    /// Absolute input frame position of the next output frame.
-    position: f64,
+    /// Whole input frame of the next output frame's position.
+    whole: i64,
+    /// Exact fractional position in units of `1 / out_rate`, while the scale is nominal.
+    numerator: u64,
+    /// Fractional position in `[0, 1)`, while a rate scale other than 1.0 is active.
+    fraction: f64,
     step: f64,
     scale: f64,
     emitted: u64,
@@ -125,7 +133,9 @@ impl Resampler {
             history: vec![vec![0.0; radius]; channels],
             base: -(radius as i64),
             kernel,
-            position: 0.0,
+            whole: 0,
+            numerator: 0,
+            fraction: 0.0,
             step: f64::from(in_rate) / f64::from(out_rate),
             scale: 1.0,
             emitted: 0,
@@ -177,7 +187,8 @@ impl Resampler {
         for buffer in &mut self.history {
             buffer.resize(buffer.len() + padding, 0.0);
         }
-        let capacity = ((total.max(0) as f64 - self.position).max(0.0) / self.step + 2.0) as usize;
+        let capacity =
+            ((total.max(0) as f64 - self.input_position()).max(0.0) / self.step + 2.0) as usize;
         output.reserve(capacity.saturating_mul(self.channels));
         let produced = self.pump(total, output);
         self.finished = true;
@@ -190,13 +201,47 @@ impl Resampler {
     /// The fractional position is left untouched, so the waveform stays continuous; only the
     /// step to the next output frame changes. Values outside [`MIN_RATE_SCALE`]..
     /// [`MAX_RATE_SCALE`] are clamped. Non-finite values are rejected.
+    ///
+    /// At the nominal scale the position is exact rational arithmetic and never drifts. Under
+    /// another scale it advances in `f64`; returning to 1.0 rounds the fraction to the nearest
+    /// `1 / out_rate` of an input frame, once.
     pub fn set_rate_scale(&mut self, scale: f64) -> Result<()> {
         if !scale.is_finite() {
             return Err(Error::Invalid("resampler rate scale is not finite".into()));
         }
+        let fraction = self.current_fraction();
         self.scale = scale.clamp(MIN_RATE_SCALE, MAX_RATE_SCALE);
         self.step = (f64::from(self.in_rate) / f64::from(self.out_rate)) / self.scale;
+        if self.nominal() {
+            let out_rate = u64::from(self.out_rate);
+            self.numerator = (fraction * out_rate as f64).round() as u64;
+            if self.numerator >= out_rate {
+                self.whole += 1;
+                self.numerator = 0;
+            }
+        } else {
+            self.fraction = fraction;
+        }
         Ok(())
+    }
+
+    /// Returns to the state [`Self::new`] creates, keeping the designed filter table: silent
+    /// history, position zero, nominal rate scale and no output yet. Valid after
+    /// [`Self::finish`] too, so one converter can serve a whole sequence of seeks.
+    pub fn reset(&mut self) {
+        let radius = self.kernel.radius();
+        for buffer in &mut self.history {
+            buffer.clear();
+            buffer.resize(radius, 0.0);
+        }
+        self.base = -(radius as i64);
+        self.whole = 0;
+        self.numerator = 0;
+        self.fraction = 0.0;
+        self.scale = 1.0;
+        self.step = self.nominal_step();
+        self.emitted = 0;
+        self.finished = false;
     }
 
     /// Input sample rate, in Hz.
@@ -268,7 +313,19 @@ impl Resampler {
     ///
     /// Useful for mapping audio timestamps; it advances by [`Self::step`] per output frame.
     pub fn input_position(&self) -> f64 {
-        self.position
+        self.whole as f64 + self.current_fraction()
+    }
+
+    fn nominal(&self) -> bool {
+        self.scale == 1.0
+    }
+
+    fn current_fraction(&self) -> f64 {
+        if self.nominal() {
+            self.numerator as f64 / f64::from(self.out_rate)
+        } else {
+            self.fraction
+        }
     }
 
     /// Output frames produced so far.
@@ -287,30 +344,46 @@ impl Resampler {
         let taps = self.kernel.taps();
         let first_tap = -(radius - 1);
         let mut produced = 0;
-        while self.position < limit as f64 {
-            let center = self.position.floor() as i64;
+        while self.whole < limit {
+            let center = self.whole;
             let last = self.base + self.history[0].len() as i64;
             if center + radius >= last {
                 break;
             }
             let first = center + first_tap;
             let offset = (first - self.base) as usize;
-            let fraction = self.position - center as f64;
+            let fraction = self.current_fraction();
             let (low, high, delta) = self.kernel.phase_taps(fraction);
             for channel in 0..self.channels {
                 let window = &self.history[channel][offset..offset + taps];
                 output.push(filter_channel(window, low, high, delta));
             }
-            self.position += self.step;
+            self.advance();
             self.emitted += 1;
             produced += 1;
         }
         produced
     }
 
+    /// Moves to the input position of the next output frame: exactly `in_rate / out_rate`
+    /// input frames at the nominal scale, `step` in `f64` otherwise.
+    fn advance(&mut self) {
+        if self.nominal() {
+            let out_rate = u64::from(self.out_rate);
+            self.numerator += u64::from(self.in_rate);
+            self.whole += (self.numerator / out_rate) as i64;
+            self.numerator %= out_rate;
+        } else {
+            let next = self.fraction + self.step;
+            let carry = next.floor();
+            self.whole += carry as i64;
+            self.fraction = next - carry;
+        }
+    }
+
     /// Drops history that no future output can reach.
     fn discard_history(&mut self) {
-        let keep = self.position.floor() as i64 - (self.kernel.radius() as i64 - 1);
+        let keep = self.whole - (self.kernel.radius() as i64 - 1);
         let drop = (keep - self.base).max(0) as usize;
         if drop == 0 {
             return;
@@ -381,6 +454,60 @@ mod tests {
         assert_eq!(resampler.rate_scale(), MIN_RATE_SCALE);
         resampler.set_rate_scale(1.0).unwrap();
         assert!((resampler.step() - 0.91875).abs() < 1e-15);
+    }
+
+    #[test]
+    fn nominal_position_stays_exact_over_hours() {
+        // One hour of 44.1 -> 48 kHz output: 172.8 M frames map to exactly 158.76 M input
+        // frames. Accumulating the step in f64 drifts by whole input frames over that span.
+        let mut resampler = Resampler::new(44_100, 48_000, 1).unwrap();
+        let frames: u64 = 48_000 * 3_600;
+        for _ in 0..frames {
+            resampler.advance();
+        }
+        assert_eq!(
+            resampler.input_position(),
+            (frames * 44_100 / 48_000) as f64,
+            "position drifted after one hour"
+        );
+        // A fractional mapping stays exact too: 7 output frames of 48 -> 44.1 kHz.
+        let mut resampler = Resampler::new(48_000, 44_100, 1).unwrap();
+        for _ in 0..(44_100 * 3_600 + 7) {
+            resampler.advance();
+        }
+        let exact = (48_000u64 * 3_600) as f64 + 7.0 * 48_000.0 / 44_100.0;
+        assert!((resampler.input_position() - exact).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reset_matches_a_fresh_converter_without_redesigning() {
+        let signal: Vec<f32> = (0..6_000)
+            .map(|n| ((n as f32) * 0.37).sin() * 0.5)
+            .collect();
+        let mut fresh = Resampler::new(44_100, 48_000, 2).unwrap();
+        let mut expected = Vec::new();
+        fresh.process(&signal, &mut expected).unwrap();
+        fresh.finish(&mut expected).unwrap();
+
+        let mut reused = Resampler::new(44_100, 48_000, 2).unwrap();
+        let mut scratch = Vec::new();
+        reused.process(&signal[..2_000], &mut scratch).unwrap();
+        reused.set_rate_scale(1.01).unwrap();
+        reused.process(&signal[2_000..3_000], &mut scratch).unwrap();
+        reused.finish(&mut scratch).unwrap();
+        let table = reused.kernel.table_address();
+        reused.reset();
+        let mut output = Vec::new();
+        reused.process(&signal, &mut output).unwrap();
+        reused.finish(&mut output).unwrap();
+        assert_eq!(
+            reused.kernel.table_address(),
+            table,
+            "reset redesigned the kernel"
+        );
+        assert_eq!(reused.rate_scale(), 1.0);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&output), bits(&expected));
     }
 
     #[test]

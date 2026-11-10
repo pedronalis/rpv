@@ -37,6 +37,7 @@ rpv-mp3 = { path = "../rpv-mp3" }
 rpv-vorbis = { path = "../rpv-vorbis" }
 rpv-opus = { path = "../rpv-opus" }
 rpv-pcm = { path = "../rpv-pcm" }
+rpv-resample = { path = "../rpv-resample" }
 rpv-alac = { path = "../rpv-alac" }
 rpv-dts = { path = "../rpv-dts" }
 rpv-truehd = { path = "../rpv-truehd" }
