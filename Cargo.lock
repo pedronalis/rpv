@@ -1535,6 +1535,7 @@ dependencies = [
  "rpv-pgs",
  "rpv-prores",
  "rpv-ps",
+ "rpv-resample",
  "rpv-text",
  "rpv-theora",
  "rpv-truehd",

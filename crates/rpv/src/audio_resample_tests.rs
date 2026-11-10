@@ -39,7 +39,12 @@ fn drain(audio: &Audio, frames: usize) -> Vec<f32> {
 }
 
 fn channel(interleaved: &[f32], channels: usize, index: usize) -> Vec<f32> {
-    interleaved.iter().skip(index).step_by(channels).copied().collect()
+    interleaved
+        .iter()
+        .skip(index)
+        .step_by(channels)
+        .copied()
+        .collect()
 }
 
 /// Deterministic noise in [-1, 1).
@@ -75,8 +80,10 @@ fn centroid(samples: &[f32], peak: usize, radius: usize) -> f64 {
     weighted / energy
 }
 
-/// Places one click at input frame `click` and returns (predicted, peak, centroid) device frames.
-fn click_position(in_rate: u32, out_rate: u32, start: f64, lead: f64, click: usize) -> [f64; 3] {
+/// Places one click at input frame `click` and returns, in device frames, where its pts maps
+/// exactly, where the clock's frame-rounded block start puts it, the loudest frame and the
+/// pulse's energy centroid.
+fn click_position(in_rate: u32, out_rate: u32, start: f64, lead: f64, click: usize) -> [f64; 4] {
     let mut audio = device(out_rate, 2);
     audio.reset(start);
     let frames = 8 * 1_000;
@@ -92,30 +99,39 @@ fn click_position(in_rate: u32, out_rate: u32, start: f64, lead: f64, click: usi
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .unwrap()
         .0;
-    let predicted = (lead + click as f64 / f64::from(in_rate)) * f64::from(out_rate);
-    [predicted, peak as f64, centroid(&output, peak, 96)]
+    let offset = click as f64 * f64::from(out_rate) / f64::from(in_rate);
+    let exact = lead * f64::from(out_rate) + offset;
+    // The clock places a block on whole device frames: round((pts - start) * rate).
+    let mapped = (lead * f64::from(out_rate)).round() + offset;
+    [exact, mapped, peak as f64, centroid(&output, peak, 96)]
 }
 
 #[test]
 fn a_click_plays_at_the_device_frame_its_pts_maps_to() {
     // Mid-block, the last frames of a block (emitted with the next block because of the filter
-    // lookahead) and the stream tail (emitted only by `finish`).
+    // lookahead) and the stream tail (its later half is emitted only by `finish`).
     for (in_rate, out_rate) in [(44_100, 48_000), (48_000, 44_100), (32_000, 48_000)] {
-        for click in [2_500, 2_997, 7_990] {
-            let [predicted, peak, centroid] = click_position(in_rate, out_rate, 3.0, 0.0123, click);
+        for click in [2_500, 2_997, 7_940] {
+            let [exact, mapped, peak, centroid] =
+                click_position(in_rate, out_rate, 3.0, 0.0123, click);
             println!(
-                "{in_rate} -> {out_rate} click at input {click}: predicted {predicted:.3}, \
-                 peak {peak}, centroid {centroid:.4} (offset {:+.4} frames)",
-                centroid - predicted
+                "{in_rate} -> {out_rate} click at input {click}: pts maps to {exact:.3}, \
+                 frame-rounded {mapped:.3}, peak {peak}, centroid {centroid:.4} \
+                 ({:+.4} vs rounded, {:+.4} vs exact)",
+                centroid - mapped,
+                centroid - exact
             );
             assert!(
-                (peak - predicted.round()).abs() <= 1.0,
-                "{in_rate} -> {out_rate}: click {click} at {peak}, pts maps to {predicted}"
+                (peak - exact).abs() <= 1.0,
+                "{in_rate} -> {out_rate}: click {click} at {peak}, pts maps to {exact}"
             );
+            // The converter adds no delay of its own: the pulse is centred where the clock's
+            // mapping puts it, to a small fraction of a frame.
             assert!(
-                (centroid - predicted).abs() < 0.05,
-                "{in_rate} -> {out_rate}: click {click} centroid {centroid}, pts {predicted}"
+                (centroid - mapped).abs() < 0.02,
+                "{in_rate} -> {out_rate}: click {click} centroid {centroid}, mapping {mapped}"
             );
+            assert!((centroid - exact).abs() <= 0.52);
         }
     }
 }
@@ -186,7 +202,14 @@ fn input_rate_change_flushes_the_old_converter() {
     let loud = sine(44_100, 997.0, 0.9, 4 * 1_024);
     feed(&mut audio, &loud, 44_100, 1, 0.0, 1_024);
     let boundary = 4_096.0 / 44_100.0;
-    feed(&mut audio, &vec![0f32; 3 * 1_000], 32_000, 1, boundary, 1_000);
+    feed(
+        &mut audio,
+        &vec![0f32; 3 * 1_000],
+        32_000,
+        1,
+        boundary,
+        1_000,
+    );
     audio.finish();
     let state = audio.state.lock().unwrap();
     // Every 44.1 kHz output frame before the boundary, including the filter tail: frames n with
@@ -198,8 +221,16 @@ fn input_rate_change_flushes_the_old_converter() {
         .map(|block| block.1)
         .sum();
     assert_eq!(old, 4_459);
-    let new_start = state.blocks.iter().find(|block| block.0 >= 4_459).unwrap().0;
-    assert_eq!(new_start, 4_459, "the 32 kHz segment must continue without a gap");
+    let new_start = state
+        .blocks
+        .iter()
+        .find(|block| block.0 >= 4_459)
+        .unwrap()
+        .0;
+    assert_eq!(
+        new_start, 4_459,
+        "the 32 kHz segment must continue without a gap"
+    );
     let new = state.samples.iter().skip(old * 2);
     assert!(new.len() > 0);
     assert!(new.copied().all(|x| x == 0.0), "44.1 kHz history leaked");
@@ -208,7 +239,12 @@ fn input_rate_change_flushes_the_old_converter() {
 /// RMS error of the queued 1 kHz tone against the analytic sine, in dB relative to the tone.
 fn sine_error_db(samples: &[f32]) -> f64 {
     let (mut error, mut power) = (0.0, 0.0);
-    for (n, &value) in samples.iter().enumerate().skip(4_800).take(samples.len() - 9_600) {
+    for (n, &value) in samples
+        .iter()
+        .enumerate()
+        .skip(4_800)
+        .take(samples.len() - 9_600)
+    {
         let reference = 0.5 * (TAU * 1_000.0 * n as f64 / 48_000.0).sin();
         error += (f64::from(value) - reference).powi(2);
         power += reference * reference;
@@ -220,7 +256,14 @@ fn sine_error_db(samples: &[f32]) -> f64 {
 fn a_1khz_tone_converted_to_48k_matches_the_analytic_sine() {
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
-    feed(&mut audio, &sine(44_100, 1_000.0, 0.5, 2 * 44_100), 44_100, 1, 0.0, 1_024);
+    feed(
+        &mut audio,
+        &sine(44_100, 1_000.0, 0.5, 2 * 44_100),
+        44_100,
+        1,
+        0.0,
+        1_024,
+    );
     audio.finish();
     let player = sine_error_db(&channel(&drain(&audio, 2 * 48_000), 2, 0));
     println!("1 kHz 44.1 -> 48 kHz error against the analytic sine: player {player:.1} dB");
@@ -231,7 +274,14 @@ fn a_1khz_tone_converted_to_48k_matches_the_analytic_sine() {
 fn the_output_callback_does_not_allocate() {
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
-    feed(&mut audio, &sine(44_100, 997.0, 0.5, 8 * 1_024), 44_100, 1, 0.0, 1_024);
+    feed(
+        &mut audio,
+        &sine(44_100, 997.0, 0.5, 8 * 1_024),
+        44_100,
+        1,
+        0.0,
+        1_024,
+    );
     let mut state = audio.state.lock().unwrap();
     let mut output = vec![0f32; 480 * 2];
     let ((), bytes) = crate::test_allocation::measure(|| {
@@ -241,4 +291,193 @@ fn the_output_callback_does_not_allocate() {
     });
     assert!(state.played >= 9_600);
     assert_eq!(bytes, 0, "the realtime callback allocated {bytes} bytes");
+}
+
+/// The previous player conversion, kept as the fallback for rates outside the sinc design.
+fn linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+    let mut segment = Segment {
+        generation: 0,
+        in_rate,
+        input_frames: 0,
+        kind: Kind::Linear { output_frames: 0 },
+    };
+    let mut output = Vec::new();
+    for chunk in input.chunks(1_024) {
+        segment.process(chunk, 1, out_rate, &mut output);
+    }
+    output
+}
+
+#[test]
+fn the_sinc_path_beats_the_previous_linear_interpolation() {
+    let input = sine(44_100, 1_000.0, 0.5, 2 * 44_100);
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(&mut audio, &input, 44_100, 1, 0.0, 1_024);
+    audio.finish();
+    let player = sine_error_db(&channel(&drain(&audio, 2 * 48_000), 2, 0));
+    let previous = sine_error_db(&linear(&input, 44_100, 48_000));
+    println!("1 kHz 44.1 -> 48 kHz error: previous linear {previous:.1} dB, sinc {player:.1} dB");
+    assert!(
+        player < previous - 50.0,
+        "sinc {player:.1} dB is not far below linear {previous:.1} dB"
+    );
+}
+
+#[test]
+fn rates_outside_the_sinc_design_keep_playing() {
+    // 7.35 kHz AAC is below the 8 kHz design floor: the linear fallback still converts it.
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(
+        &mut audio,
+        &sine(7_350, 440.0, 0.5, 7_350),
+        7_350,
+        1,
+        0.0,
+        735,
+    );
+    audio.finish();
+    let state = audio.state.lock().unwrap();
+    assert_eq!(state.samples.len(), 48_000 * 2);
+    assert!(state.samples.iter().any(|&x| x.abs() > 0.4));
+}
+
+fn ffmpeg() -> std::ffi::OsString {
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into())
+}
+
+/// Runs FFmpeg's `aresample` on mono f32 input through pipes; `None` when it cannot run.
+fn aresample(input: &[f32], in_rate: u32, filter: &str) -> Option<Vec<f32>> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(ffmpeg())
+        .args(["-nostdin", "-v", "error", "-f", "f32le", "-ar"])
+        .arg(in_rate.to_string())
+        .args(["-ac", "1", "-i", "pipe:0", "-af", filter])
+        .args(["-f", "f32le", "-ac", "1", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let bytes: Vec<u8> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let mut raw = Vec::new();
+    child.stdout.take()?.read_to_end(&mut raw).ok()?;
+    writer.join().ok()?.ok()?;
+    child.wait().ok()?.success().then_some(())?;
+    let (chunks, _) = raw.as_chunks::<4>();
+    Some(chunks.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+/// Difference of `ours` against `reference` at `lag`, in dB relative to the reference.
+fn difference_db(ours: &[f32], reference: &[f32], lag: i64, range: std::ops::Range<usize>) -> f64 {
+    let (mut difference, mut power) = (0.0, 0.0);
+    for n in range {
+        let b = f64::from(reference[(n as i64 + lag) as usize]);
+        difference += (f64::from(ours[n]) - b).powi(2);
+        power += b * b;
+    }
+    10.0 * (difference / power).log10()
+}
+
+#[test]
+#[ignore = "external oracle: runs /usr/bin/ffmpeg (or RPV_FFMPEG); use --ignored --nocapture"]
+fn the_player_conversion_matches_ffmpeg_aresample_in_time_and_level() {
+    let rate = 44_100;
+    let frames = 3 * rate as usize;
+    let tones = [
+        (440.0, 0.22),
+        (997.0, 0.18),
+        (3_100.0, 0.12),
+        (11_025.0, 0.08),
+        (19_000.0, 0.04),
+    ];
+    let input: Vec<f32> = (0..frames)
+        .map(|n| {
+            let t = n as f64 / f64::from(rate);
+            tones
+                .iter()
+                .map(|(f, a)| a * (TAU * f * t).sin())
+                .sum::<f64>() as f32
+        })
+        .collect();
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(&mut audio, &input, rate, 1, 0.0, 1_024);
+    audio.finish();
+    let ours = channel(&drain(&audio, 3 * 48_000), 2, 0);
+    let previous = linear(&input, rate, 48_000);
+    // Both references are linear-phase converters with their own kernels, so the residual is
+    // their pass-band ripple and band edge against ours, dominated by the 19 kHz tone. SoXR
+    // (default 20-bit precision) is the tighter reference: -80 dB is about 5 dB above the
+    // measured -85 dB, and matches the crate's standalone SoXR comparison. FFmpeg's default swr
+    // (32-tap Kaiser sinc, cutoff 0.97) rolls off near 19 kHz itself, so its limit is -55 dB.
+    // The previous linear conversion scores about -21 dB against either reference. A zero best
+    // lag proves the player places converted audio on the same timeline as FFmpeg.
+    for (name, filter, limit) in [
+        ("soxr", "aresample=48000:resampler=soxr", -80.0),
+        ("swr", "aresample=48000", -55.0),
+    ] {
+        let Some(reference) = aresample(&input, rate, filter) else {
+            println!("skipping {name}: {:?} could not run {filter}", ffmpeg());
+            continue;
+        };
+        let range = 4_800..reference.len().min(ours.len()) - 4_800;
+        let at = |lag| difference_db(&ours, &reference, lag, range.clone());
+        let lag = (-8..=8i64)
+            .min_by(|&a, &b| at(a).total_cmp(&at(b)))
+            .unwrap();
+        let ours_db = difference_db(&ours, &reference, 0, range.clone());
+        let previous_db = difference_db(&previous, &reference, 0, range.clone());
+        println!(
+            "{name}: best lag {lag} frames, player {ours_db:.1} dB, previous linear {previous_db:.1} dB"
+        );
+        assert_eq!(lag, 0, "player output is shifted against FFmpeg {name}");
+        assert!(
+            ours_db < limit,
+            "player differs from {name} by {ours_db:.1} dB"
+        );
+    }
+}
+
+#[test]
+fn a_timestamp_jump_restarts_the_converter_at_the_new_pts() {
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(
+        &mut audio,
+        &sine(44_100, 997.0, 0.5, 2 * 1_000),
+        44_100,
+        1,
+        0.0,
+        1_000,
+    );
+    // 50 ms of missing audio, then a click 300 frames into the next block.
+    let resume = 2_000.0 / 44_100.0 + 0.05;
+    let mut input = vec![0f32; 3 * 1_000];
+    input[300] = 1.0;
+    feed(&mut audio, &input, 44_100, 1, resume, 1_000);
+    audio.finish();
+    {
+        let state = audio.state.lock().unwrap();
+        // The first segment ends with its own filter tail: ceil(2000 * 48000 / 44100) frames.
+        assert_eq!(state.blocks.front().map(|block| block.0), Some(0));
+        let first: usize = state
+            .blocks
+            .iter()
+            .take_while(|block| block.0 < 2_200)
+            .map(|block| block.1)
+            .sum();
+        assert_eq!(first, 2_177);
+        let second = state.blocks.iter().find(|block| block.0 >= 2_200).unwrap();
+        assert_eq!(second.0, (resume * 48_000.0).round() as i64);
+    }
+    let output = channel(&drain(&audio, 8_000), 2, 0);
+    let mapped = (resume * 48_000.0).round() + 300.0 * 48_000.0 / 44_100.0;
+    let peak = (4_000..output.len())
+        .max_by(|&a, &b| output[a].abs().total_cmp(&output[b].abs()))
+        .unwrap();
+    assert!((centroid(&output, peak, 96) - mapped).abs() < 0.02);
 }
