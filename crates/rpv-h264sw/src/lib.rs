@@ -360,6 +360,14 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
             "transform bypass outside High 4:4:4 Predictive",
         ));
     }
+    if sps.qp_bypass && (pps.chroma_qp > 0 || pps.second_chroma_qp > 0) {
+        // A positive offset puts Cb/Cr above QP index 0, where FFmpeg
+        // scales the lossless chroma levels (only index 0 has a zero scale)
+        // while clause 8.5.12 bypasses them; stay on the bridge to match it.
+        return Err(unsupported(
+            "transform bypass with a positive chroma QP offset",
+        ));
+    }
     // The output pixel formats above 10 bit (yuv420p12le and friends)
     // are not wired into the frame contract yet, so depths above 10
     // stay out of the declared scope for now.
@@ -2508,6 +2516,18 @@ mod tests {
         ));
         bypass.profile = 244;
         assert!(check_scope(&bypass, &pps, &pic).is_ok());
+        // A positive chroma QP offset gives Cb/Cr a QP index above 0, which
+        // FFmpeg scales even in lossless macroblocks; that stays on the bridge.
+        for (first, second) in [(6, 6), (0, 1), (-3, -3)] {
+            let mut offset = pps.clone();
+            offset.chroma_qp = first;
+            offset.second_chroma_qp = second;
+            let refused = matches!(
+                check_scope(&bypass, &offset, &pic),
+                Err(Error::Unsupported(_))
+            );
+            assert_eq!(refused, first > 0 || second > 0, "{first}/{second}");
+        }
     }
 
     #[test]

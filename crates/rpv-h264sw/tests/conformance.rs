@@ -393,7 +393,8 @@ fn vector_nals(path: &Path) -> Option<Vec<Vec<u8>>> {
 
 /// Whether the task declares one elementary stream inside the supported
 /// scope: CAVLC or CABAC, progressive 4:2:0/4:2:2/4:4:4, 8/10 bit, 4x4/8x8
-/// transforms or High 4:4:4 Predictive transform bypass, no FMO and no
+/// transforms or High 4:4:4 Predictive transform bypass without a positive
+/// chroma QP offset, no FMO and no
 /// SP/SI slices. This is decided from the vector's own parameter
 /// sets and slice headers, independently of what the decoder accepts, so a
 /// parse failure in an unsupported stream cannot count against the proof.
@@ -423,8 +424,9 @@ fn declared_supported(path: &Path) -> Option<bool> {
             }
             8 => {
                 let (_, sid) = rpv_h264::syntax::pps_ids(nal).ok()?;
-                let p = rpv_h264::syntax::parse_pps(nal, sps.get(&sid)?).ok()?;
-                if p.groups > 1 {
+                let s = sps.get(&sid)?;
+                let p = rpv_h264::syntax::parse_pps(nal, s).ok()?;
+                if p.groups > 1 || s.qp_bypass && (p.chroma_qp > 0 || p.second_chroma_qp > 0) {
                     return Some(false);
                 }
                 pps.insert(p.id, p);
