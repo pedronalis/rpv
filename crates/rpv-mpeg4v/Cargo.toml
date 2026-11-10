@@ -10,3 +10,5 @@ rpv-core = { path = "../rpv-core" }
 [dev-dependencies]
 rpv-avi = { path = "../rpv-avi" }
 rpv-bridge = { path = "../rpv-bridge" }
+rpv-asf = { path = "../rpv-asf" }
+rpv-vc1 = { path = "../rpv-vc1" }

@@ -1827,9 +1827,11 @@ dependencies = [
 name = "rpv-mpeg4v"
 version = "0.1.0"
 dependencies = [
+ "rpv-asf",
  "rpv-avi",
  "rpv-bridge",
  "rpv-core",
+ "rpv-vc1",
 ]
 
 [[package]]
