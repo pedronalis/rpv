@@ -80,7 +80,15 @@ impl Still {
             .filter(|s| s.kind == StreamKind::Video)
             .find_map(|s| demux.attached_picture(s.index))
             .or_else(|| rpv_core::cover::choose(demux.attachments()).map(|a| a.data.as_slice()));
-        match picture.map(|data| rpv_bridge::decode_picture(data, Self::MAX_SIDE)) {
+        // Native JPEG/PNG first; the bridge only for other formats or what the native
+        // decoder declines (arithmetic coding, 12-bit JPEG, ...).
+        let decoded = picture.map(|data| {
+            rpv_still::picture(data, Self::MAX_SIDE).or_else(|native| {
+                rpv_bridge::decode_picture(data, Self::MAX_SIDE)
+                    .map_err(|bridge| Error::Invalid(format!("{native}; bridge: {bridge}")))
+            })
+        });
+        match decoded {
             Some(Ok(frame)) => {
                 eprintln!("rpv: cover {}x{}", frame.width, frame.height);
                 Self {

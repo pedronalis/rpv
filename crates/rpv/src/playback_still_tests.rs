@@ -25,8 +25,13 @@ fn temporary(name: &str, bytes: Vec<u8>) -> PathBuf {
 
 /// `source` with an APEv2 tag holding `cover.png` as its front cover appended.
 fn with_ape_cover(source: &str) -> PathBuf {
+    with_ape_picture(source, "cover.png", &cover_png())
+}
+
+/// `source` with an APEv2 tag holding `picture` (named `name`) as its front cover appended.
+fn with_ape_picture(source: &str, name: &str, picture: &[u8]) -> PathBuf {
     let mut item = Vec::new();
-    let value = [b"cover.png\0".as_slice(), &cover_png()].concat();
+    let value = [name.as_bytes(), b"\0", picture].concat();
     item.extend_from_slice(&(value.len() as u32).to_le_bytes());
     item.extend_from_slice(&2u32.to_le_bytes());
     item.extend_from_slice(b"Cover Art (Front)\0");
@@ -217,11 +222,24 @@ const QUADRANTS: [[u8; 3]; 4] = [
 fn assert_cover(frame: &Frame, file: &str) {
     let (width, height, planes) = planes(frame);
     assert_eq!((width, height), (32, 32), "{file}");
-    let reference = rpv_bridge::decode_picture(&cover_png(), Still::MAX_SIDE).unwrap();
+    let reference = rpv_still::picture(&cover_png(), Still::MAX_SIDE).unwrap();
     for (plane, expected) in planes.iter().zip(&reference.planes) {
         assert_eq!(
             plane, &expected.data,
             "{file}: still differs from the decoded picture"
+        );
+    }
+    // The FFmpeg bridge, which decoded covers before, gives the same picture within rounding.
+    let bridge = rpv_bridge::decode_picture(&cover_png(), Still::MAX_SIDE).unwrap();
+    for (plane, expected) in planes.iter().zip(&bridge.planes) {
+        let worst = plane
+            .iter()
+            .zip(&expected.data)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(
+            worst <= Some(1),
+            "{file}: {worst:?} from the bridge picture"
         );
     }
     for (corner, (x, y)) in [(8, 8), (24, 8), (8, 24), (24, 24)].into_iter().enumerate() {
@@ -289,6 +307,26 @@ fn a_dsf_id3_cover_is_shown_as_its_jpeg() {
             "{expected}: {:?}",
             &plane[..4]
         );
+    }
+}
+
+#[test]
+fn a_format_without_a_native_decoder_falls_back_to_the_bridge() {
+    // A 4x2 GIF of solid 0x3060c0: full-range BT.601 Y 93, Cb 184, Cr 96.
+    let gif = [
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x04, 0x00, 0x02, 0x00, 0xf0, 0x00, 0x00, 0x30, 0x60,
+        0xc0, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x02, 0x03, 0x84, 0x6f, 0x05, 0x00, 0x3b,
+    ];
+    assert!(rpv_still::picture(&gif, Still::MAX_SIDE).is_err());
+    let file = with_ape_picture("tests/fixtures/audio/ape-stereo16.ape", "cover.gif", &gif);
+    let mut media = Decoder::open(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let frames = all_frames(&mut media);
+    let (width, height, planes) = planes(&frames[0]);
+    assert_eq!((width, height), (4, 2));
+    for (plane, expected) in planes.iter().zip([93u8, 184, 96]) {
+        assert!(plane.iter().all(|v| v.abs_diff(expected) <= 2), "{plane:?}");
     }
 }
 

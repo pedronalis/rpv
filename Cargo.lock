@@ -1542,6 +1542,7 @@ dependencies = [
  "rpv-ps",
  "rpv-resample",
  "rpv-speex",
+ "rpv-still",
  "rpv-text",
  "rpv-theora",
  "rpv-truehd",
