@@ -201,3 +201,14 @@ D=../../../../rpv-wma/tests/data
 /usr/bin/ffmpeg -nostdin -v error -threads 1 -i $D/synth-v1-lsp-res-16k-mono.wav \
   -c:a copy -f asf -n wmav1-lsp-reservoir.asf
 ```
+
+`amr-nb.amr`, `amr-wb.awb`, `amr-nb.3gp` and `amr-wb.3gp` are copies of the AMR fixtures
+written by `crates/rpv-amr/tests/data/generate.sh` (the 3GPP reference encoders through
+ctypes): speech that switches through every mode, in the storage format and in 3GP with five
+frames per sample.
+
+```sh
+D=../../../../rpv-amr/tests/data
+cp $D/nb-switch.amr amr-nb.amr; cp $D/wb-switch.awb amr-wb.awb
+cp $D/nb-multi.3gp amr-nb.3gp; cp $D/wb-multi.3gp amr-wb.3gp
+```

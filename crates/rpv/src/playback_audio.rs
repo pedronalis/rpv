@@ -231,6 +231,10 @@ impl Decoder {
             Codec::Other(name) if name.starts_with("pcm_") => {
                 Inner::Native(Box::new(rpv_pcm::Decoder::new(info)?))
             }
+            // Mono AMR-NB/WB speech; multichannel storage reports Unsupported.
+            Codec::Other(name) if name == "amr_nb" || name == "amr_wb" => {
+                Inner::Native(Box::new(rpv_amr::Decoder::new(info)?))
+            }
             codec => return Err(Error::Unsupported(format!("native audio {codec:?}"))),
         })
     }
@@ -297,7 +301,12 @@ impl Decoder {
     fn recover(&mut self) {
         // The WMA decoder drops its bit reservoir itself and keeps the overlap, as FFmpeg
         // does; a fresh one would lose that overlap and skip two more frames of start delay.
-        if !matches!(self.inner, Inner::Wma(_)) {
+        // AMR keeps its predictors across a bad frame, as FFmpeg does, and still holds the
+        // frames decoded before it.
+        let keeps_state = matches!(self.inner, Inner::Wma(_))
+            || matches!(self.inner, Inner::Native(_))
+                && rpv_amr::Band::of(&self.info.codec).is_some();
+        if !keeps_state {
             if self.backend() == "native"
                 && let Ok(inner) = Self::native(&self.info, self.trim, false, self.coding)
             {
@@ -1219,6 +1228,8 @@ mod tests {
             "wma.mka",
             "wma-lsp-reservoir.asf",
             "wmav1-lsp-reservoir.asf",
+            "amr-nb.amr",
+            "amr-wb.3gp",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")
@@ -1517,6 +1528,26 @@ mod tests {
     }
 
     #[test]
+    fn amr_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for (name, codec) in [
+            ("amr-nb.amr", "amr_nb"),
+            ("amr-wb.awb", "amr_wb"),
+            ("amr-nb.3gp", "amr_nb"),
+            ("amr-wb.3gp", "amr_wb"),
+        ] {
+            let path = root.join(name);
+            assert_eq!(
+                crate::playback_source::open(&path).unwrap().backend,
+                "native"
+            );
+            let (native, bridge) = native_and_bridge_pcm(&path, codec);
+            assert!(native.len() > 40000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
+    }
+
+    #[test]
     fn ape_versions_before_3_99_fall_back_to_the_bridge_with_their_bit_depth() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/ape-stereo16.ape");
@@ -1565,6 +1596,8 @@ mod tests {
             "truehd-short-tail.mka",
             "container.asf",
             "wma-lsp-reservoir.asf",
+            "amr-nb.3gp",
+            "amr-wb.awb",
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/audio")
