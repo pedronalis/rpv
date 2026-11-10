@@ -1330,7 +1330,7 @@ fn h264_corrupt_picture_before_a_keyframe_keeps_the_next_gop() {
         };
         let want = gop(&clean);
         assert!(!want.is_empty());
-        for back in 1..=5usize {
+        for back in 1..=8usize {
             let mut bad = packets.clone();
             let data = &mut bad[k - back].data;
             let mut x = 0x1234_5678u32;
@@ -1351,8 +1351,69 @@ fn h264_corrupt_picture_before_a_keyframe_keeps_the_next_gop() {
                 got.windows(2).all(|w| w[0].0 < w[1].0),
                 "{path}: pictures repeated or out of order"
             );
+            assert!(
+                video.restart_packets <= 5,
+                "{path}: {}",
+                video.restart_packets
+            );
         }
     }
+}
+
+/// A corrupt packet in the middle of a GOP: recovery waits for the next
+/// keyframe without decoding the GOP again (the restart only helps a
+/// keyframe sent after the damage, within the decoder's error delay).
+#[test]
+fn corrupt_packet_mid_gop_is_not_decoded_again() {
+    for (path, corrupt) in [
+        ("../test-data/h264.mkv", 40),
+        ("../test-data/conformance/h264/fate/BA_MW_D.264", 45),
+        ("../test-data/conformance/h264/fate/MIDR_MW_D.264", 95),
+        ("../test-data/hevc.mkv", 36),
+        ("../test-data/av1.mkv", 36),
+    ] {
+        let (info, mut packets) = inputs(path);
+        if packets[0].pts.is_none() {
+            for (i, p) in packets.iter_mut().enumerate() {
+                p.pts = Some(i as i64);
+            }
+        }
+        let data = &mut packets[corrupt].data;
+        let mut x = 0x1234_5678u32;
+        let from = data.len() / 3;
+        for b in &mut data[from..] {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (x >> 24) as u8;
+        }
+        let mut video = Video::new(&info, None).unwrap();
+        let got = tolerant_records(&mut video, &packets);
+        assert_eq!(video.backend(), "native", "{path}");
+        assert_eq!(video.restart_packets, 0, "{path}");
+        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{path}");
+    }
+}
+
+/// AVI carries only decode timestamps and transport streams time only the
+/// first access unit of a PES: pictures take the packet's pts, else its
+/// dts, as the bridge's best-effort timestamp does.
+#[test]
+fn h264_pictures_without_pts_take_the_bridges_timestamps() {
+    let avi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/gen-h264-mp3vbr.avi");
+    let (result, backend, got) = media_worker_records(&avi);
+    result.unwrap();
+    assert_eq!(backend, "native");
+    let (info, packets) = inputs_path(&avi);
+    assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
+    assert_eq!(got, bridge_player(&info, &packets), "AVI");
+    let (info, mut packets) = inputs("../test-data/ts-h264-aac.ts");
+    for p in packets.iter_mut().skip(1).step_by(2) {
+        p.pts = None;
+        p.dts = None;
+    }
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "native");
+    assert_eq!(got, bridge_player(&info, &packets), "TS");
 }
 
 fn with_pts(packet: &Packet, pts: i64) -> Packet {

@@ -6,6 +6,11 @@ trait Native: VideoDecoder {
     fn finish(&mut self) -> Result<()> {
         Ok(())
     }
+    /// How many packets after a damaged one its error can still be
+    /// reported; 0 when it fails on its own send.
+    fn error_delay(&self) -> usize {
+        0
+    }
 }
 impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
@@ -21,6 +26,11 @@ impl Native for rpv_h264sw::Decoder {
     /// Reports every error still pending from the frame threads at once.
     fn finish(&mut self) -> Result<()> {
         rpv_h264sw::Decoder::finish(self)
+    }
+    /// A picture is reported when the next one starts, and a frame thread's
+    /// failure once the pictures in flight on the others were sent.
+    fn error_delay(&self) -> usize {
+        H264_THREADS + 1
     }
 }
 impl Native for rpv_vc1::Decoder {
@@ -238,6 +248,13 @@ impl Software {
     }
     pub fn is_native(&self) -> bool {
         matches!(self.inner, Inner::Native(_))
+    }
+    /// See `Native::error_delay`.
+    pub fn error_delay(&self) -> usize {
+        match &self.inner {
+            Inner::Native(d) => d.error_delay(),
+            Inner::Bridge(_) => 0,
+        }
     }
     pub fn send(&mut self, packet: &Packet) -> Result<()> {
         match &mut self.inner {

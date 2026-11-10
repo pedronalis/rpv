@@ -256,7 +256,9 @@ impl Parser {
                         params: Params { sps, pps },
                         bytes: Vec::new(),
                         offsets: Vec::new(),
-                        pts: pkt.pts.unwrap_or(0),
+                        // Best effort like FFmpeg: AVI and later access
+                        // units of a TS PES carry only a decode timestamp.
+                        pts: pkt.pts.or(pkt.dts).unwrap_or(0),
                     });
                     p.slices.push(slice);
                     p.all_intra &= intra;

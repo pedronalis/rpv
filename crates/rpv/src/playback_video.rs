@@ -36,6 +36,9 @@ pub(super) struct Video {
     discard_through: Option<i64>,
     buffered: VecDeque<Frame>,
     waiting_keyframe: bool,
+    /// Packets re-sent by recovery restarts.
+    #[cfg(test)]
+    restart_packets: usize,
 }
 fn frame_bytes(f: &Frame) -> usize {
     match f {
@@ -124,6 +127,8 @@ impl Video {
             produced: 0,
             untimed_seen: false,
             restarted: false,
+            #[cfg(test)]
+            restart_packets: 0,
             last_pts: None,
             discard_through: None,
             buffered: VecDeque::new(),
@@ -233,11 +238,19 @@ impl Video {
             self.buffered.push_back(frame);
         }
         d.flush();
-        // Timestamps tell which pictures of the restarted GOP were taken.
+        // Restart only at a keyframe sent after the damaged packet could have
+        // been: within the decoder's error delay (one restart per keyframe;
+        // timestamps tell which pictures of the restarted GOP were taken).
+        let window = self.replay.len().saturating_sub(d.error_delay());
         let key = (!self.restarted && !self.untimed_seen)
             .then(|| self.replay.iter().rposition(|p| p.keyframe))
-            .flatten();
+            .flatten()
+            .filter(|&key| key >= window);
         if let Some(key) = key {
+            #[cfg(test)]
+            {
+                self.restart_packets += self.replay.len() - key;
+            }
             for p in self.replay.drain(..key) {
                 self.replay_bytes -= p.data.len() + std::mem::size_of::<Packet>();
             }
