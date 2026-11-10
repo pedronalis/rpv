@@ -1,4 +1,6 @@
+pub mod clock;
 pub mod hdr;
+pub mod md5;
 pub mod video_metadata;
 pub use video_metadata::VideoMetadata;
 pub type Result<T> = std::result::Result<T, Error>;
