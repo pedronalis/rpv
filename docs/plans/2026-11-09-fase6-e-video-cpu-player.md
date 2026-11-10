@@ -97,7 +97,7 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 
 ## HEVC software próprio no caminho CPU — 09/11
 
-- Ordem: placa → `rpv-hevcsw` → ponte. `Software::new` cria o decoder HEVC com 4 workers fixos (como VP9, sem depender de `RPV_THREADS`); `finish` chama `drain()`. A queda da placa no meio do fluxo também passa pelo HEVC próprio antes da ponte. Unsupported na abertura, no envio, na saída ou no EOF reaproveita o replay limitado já existente; Invalid mantém o backend próprio e espera a próxima chave.
+- Ordem: placa → `rpv-hevcsw` → ponte (de novo em produção desde o aceite de tempo real abaixo). `Software::new` cria o decoder HEVC com 4 workers fixos (como VP9, sem depender de `RPV_THREADS`); `finish` chama `drain()`. A queda da placa no meio do fluxo também passa pelo HEVC próprio antes da ponte. Unsupported na abertura, no envio, na saída ou no EOF reaproveita o replay limitado já existente; Invalid mantém o backend próprio e espera a próxima chave.
 - Lacunas que continuam na ponte (Unsupported → replay): profundidade fora de 8/10/12 e luma≠croma (`TSUNEQBD_A`), 4:0:0 e planos de cor separados, NAL multicamada/profile space/SPS 3D, área acima de 16.777.216 amostras de luma (8K) e uma imagem sozinha acima de 64 MiB retidos ou na saída (4:4:4 de 10/12 bits acima de ~11,2 M amostras). As duas últimas eram Invalid no crate, o que deixaria o player sem vídeo esperando chave para sempre; agora são Unsupported, com regressões vermelho→verde no crate e fixtures reais de 2 quadros (`area-8192x2064.hevc`, `rext444-4096x2752.hevc`) que caem na ponte com saída idêntica a ela.
 - Fora do decoder: a ponte e o upload do renderizador só aceitam 8/10 bits, então HEVC de 12 bits continua sem reprodução CPU (antes Unsupported na ponte, agora Unsupported no upload). `EXT_A_ericsson_3` tem extensão de SPS que o parser recusa como Invalid na abertura; a FFmpeg 8.1.3 também não entrega nenhum quadro. Ambos sem oráculo, fora da contagem.
 - Vermelho→verde: com a ligação removida, 5 testes do player falharam por backend `ffmpeg` (seleção, framemd5/flush do player, worker de mídia, queda por capacidade, corrupção HEVC) e 3 do crate por Invalid; com ligação e correção, crate 15+6+1 e player 139 testes verdes (`target/phase4-hevcsw-player-20261109/{red,green}.log`).
@@ -115,5 +115,27 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 | **Total** | **191** | **9.734** | **0** |
 
 - 188 identidades SHA fixadas conferidas; 2 fora (acima), nenhum diferente. Backend `native` do início ao EOF em todos os 191. Resultado por quadro em `target/phase4-hevcsw-player-20261109/conformance-results.json` (sha256 `bac9c374…352b39f`), log `conformance.log`, 237,9 s.
-- Desempenho, mesma guarda CPU (4 CPUs, cota 300%, nice 19), release, Guin Saga E14 1080p Main 10, primeiros 120 s (2.875 quadros) pelo facade: **HEVC próprio 13,24 q/s (217,2 s)**, ponte 133,2 q/s (21,6 s). Tempo real exige 23,976 q/s: o próprio fica em **55% do tempo real**, 10× mais lento que a ponte. O player envia uma AU por vez, então o paralelismo por lote de imagens do crate não atua; os workers não aceleram este caminho. Com Vulkan disponível esse episódio continua na placa; a regressão atinge só o caminho CPU (sem Vulkan ou HEVC recusado pela placa). Log `perf.log`.
+- Desempenho da primeira ligação (uma AU por vez): Guin Saga E14 1080p Main 10, 120 s, **13,24 q/s** (55% do tempo real) contra 133,2 q/s da ponte. Por isso o orquestrador tirou o HEVC próprio da frente da ponte até ele passar de 36 q/s pelo player; ver a seção seguinte. Log `perf.log`.
 - Gate verde pela guarda: **279 testes** de `rpv-hevcsw` e `rpv` (0 falhas), Clippy workspace/all-targets/-D warnings, fmt e check/Clippy -D warnings `x86_64-pc-windows-gnu` (`gate.log`). Nenhuma GPU, janela, instalação ou prova de timing usada; scripts e provas congeladas da fase 3 intactos.
+
+## HEVC próprio em tempo real pelo player — 09/11
+
+- Perfil pela guarda (perf, release): MC e transformada inversa eram os maiores custos. No x86-64 base (SSE2) o produto i32 vira emulação `pmuludq`; com operandos i16 em forma de produto escalar o compilador gera `pmaddwd` (conferido no assembly). Restante depois das correções: MC ~21% (`luma/chroma_pred_q` + `put_*`), transformada ~10%, coeficientes ~9%, CABAC ~7%, deblock ~4%, conversão de saída ~4%.
+- Correções no crate, todas bit-exatas: filtros QPEL/EPEL e matrizes da transformada em i16 com somas em pares (`pmaddwd`), janela com borda só onde a referência sai da imagem, buffers de MC reaproveitados, transformada esparsa por linhas não nulas, escrita direta de uni/bi-predição, agendador de lote que prioriza o caminho crítico (maior altura de dependência, depois ordem) e conversão de saída paralela em ordem.
+- Lote no worker CPU do player: o adaptador `HevcBatch` junta até 24 AUs (limitado também a 150 MiB de saída estimada; 1080p 10 bits começa em 12 e sobe para 24 com o tamanho real do quadro) e chama `send_batch`, transacional. Chave fecha o lote anterior; EOF envia o resto e drena; flush/busca descarta o pendente; Invalid no lote repete as AUs uma a uma para preservar a recuperação na próxima chave. Orçamento do decoder no player 160 MiB (fila de saída e reconstrução do lote); uma imagem sozinha acima de 64 MiB continua Unsupported → ponte. Filas do player intactas (64 quadros/128 MiB).
+- Bancada do crate (480 quadros, CPUs concorridas, sem registro de carga): 12,9 → 16,5 q/s com MC nova; lote 10 35,1; lote 24 ~40–41; uma AU por vez 19,8.
+
+| Guin E14, 120 s (2.875 quadros), facade CPU release, guarda 4 CPUs/300% | HEVC próprio | Ponte | loadavg 1 min início→fim | Outras `rpv-cpu-heavy-*` ativas |
+|---|---:|---:|---|---|
+| Uma AU por vez (primeira ligação) | 13,24 | 133,2 | não registrado | não registrado |
+| Lote, orçamento 64 MiB | 33,45 | — | não registrado | concorrido, não registrado |
+| Lote, orçamento 160 MiB | 36,45 | — | não registrado | concorrido, não registrado |
+| Tentativa 21:36 | 37,09 | — | 4,85→6,28 | 62156 |
+| Tentativa 21:46 | 35,54 | 166,24 | 9,51→9,27 | 143582, 146458, 146722, 152076 |
+| Tentativa 21:52 | 35,38 | 143,61 | 5,10→9,83 | 173155, 174306, 175871, 178046, 178126, 178713 |
+| Tentativa 22:09 | 34,59 | 181,67 | 5,46→7,57 | 346753, 350929, 352370, 360480 |
+| Com `benchmark-hold`, 22:12 | 36,91 | 213,86 | 9,66→7,30 | 376787 (iniciada antes da trava) |
+| **Aceite, 22:15, `benchmark-hold`** | **37,92** | 204,05 | 5,94→9,01 | **nenhuma** (19 amostras de 5 s) |
+
+- Aceite: **37,92 q/s ≥ 36** (158% do tempo real de 23,976 q/s) numa janela sem outra unidade pesada, com a trava `target/cpu-proof-arbitration/benchmark-hold` criada às 22:12:04 e removida às 22:16:40; a guarda continuou cedendo às provas de timing (quatro tentativas anteriores saíram com 75 e não contam). Produção volta a preferir o HEVC próprio (placa → `rpv-hevcsw` → ponte); a chave de teste saiu e o teste de seleção agora exige backend próprio em produção. Logs `batched-perf-*.log`.
+- Conformância depois das mudanças: crate 186 iguais/0 diferentes/2 fora; player 191 arquivos/9.734 quadros iguais/0 diferentes/2 fora, `conformance-results.json` com o mesmo sha256 `bac9c374…352b39f` (`batched-*-conformance.log`). Gate pela guarda: **281 testes** de `rpv-hevcsw` e `rpv`, Clippy -D warnings, check e Clippy `x86_64-pc-windows-gnu`, fmt (`batched-gate.log`).

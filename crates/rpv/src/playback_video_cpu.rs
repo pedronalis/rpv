@@ -130,9 +130,6 @@ impl Native for HevcBatch {
 
 /// Fixed like VP9: the player must not depend on `RPV_THREADS`.
 const HEVC_THREADS: usize = 4;
-/// `rpv-hevcsw` is not yet real time through the player: production keeps
-/// HEVC on the bridge and only tests select the own decoder.
-const OWN_HEVC: bool = cfg!(test);
 
 enum Inner {
     Native(Box<dyn Native>),
@@ -145,9 +142,6 @@ pub(super) struct Software {
 }
 impl Software {
     pub fn new(info: &StreamInfo) -> Result<Self> {
-        Self::select(info, OWN_HEVC)
-    }
-    pub(super) fn select(info: &StreamInfo, own_hevc: bool) -> Result<Self> {
         let decoder: Box<dyn Native> = match &info.codec {
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
             Codec::Mpeg1 | Codec::Mpeg2 => Box::new(rpv_mpeg2v::Decoder::new()),
@@ -175,7 +169,7 @@ impl Software {
             }
             // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
             // surface as Unsupported while decoding and replay into the bridge.
-            Codec::Hevc if own_hevc => match HevcBatch::new(info) {
+            Codec::Hevc => match HevcBatch::new(info) {
                 Ok(d) => Box::new(d),
                 Err(Error::Unsupported(_)) => return Self::bridge(info),
                 Err(e) => return Err(e),
@@ -340,14 +334,10 @@ mod selection {
     use super::super::oracle;
     use super::*;
     #[test]
-    fn production_keeps_hevc_on_the_bridge_until_the_own_decoder_is_accepted() {
+    fn hevc_prefers_the_own_decoder_over_the_bridge() {
         for path in ["../test-data/hevc.mkv", "../test-data/ts-hevc-ac3.ts"] {
             let (info, _) = oracle::inputs(path);
-            assert!(
-                !Software::select(&info, false).unwrap().is_native(),
-                "{path}"
-            );
-            assert!(Software::select(&info, true).unwrap().is_native(), "{path}");
+            assert!(Software::new(&info).unwrap().is_native(), "{path}");
         }
     }
 }
