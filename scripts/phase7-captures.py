@@ -6,6 +6,7 @@ remain independent; HDR aesthetic differences are reported, never called equal.
 """
 import argparse
 import datetime
+import functools
 import hashlib
 import html
 import importlib.util
@@ -23,6 +24,20 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/phase7/captures-20261108'
+# A.3 80/20 (Pedro, 10/11): one full-episode AAC integral plus an offline whole-file
+# PCM oracle for every track of the matrix file replaces the 13 timing integrals.
+AUDIO_ROOT = ROOT / 'target/native-audio-integration'
+MATRIX = AUDIO_ROOT / 'bokurano18-matrix.mkv'
+ORACLE_TRACKS = 12
+AUDIO_UNITS = ('rpv-native-audio-wait.service','rpv-native-audio-after-subtitles.service')
+# New real-session windows are recorded, never abort (same decision). Pedro's
+# installed player, GPU availability, dark displays and Xid remain hard stops.
+ACTIVITY_POLICY = 'real-session-windows-advisory-v1'
+ACTIVITY_FILE = 'real-session-activity-advisory.json'
+POLICY = ('Capture only after 6 subtitle timing +6 resources, the single A.3 AAC full-episode integral PASSED for the pinned audio '
+          'candidate with its services stopped, all 12 offline whole-file PCM oracle tracks passing, 16 production oracles; '
+          'physical screen on 120s and free isolated GPU. New real-session windows are advisory (recorded); Pedro\'s player, '
+          'GPU loss, dark displays and Xid abort. Legacy PSNR>=45dB. Images always need inspection; no automatic phase acceptance.')
 
 
 def load(name,file):
@@ -89,7 +104,7 @@ def prepare(production_manifest):
     manifest=dict(player=production['player'],player_sha256=files[production['player']],
         production_manifest=str(production_path),production_state=str(production_path.parent/'proofs/state.json'),
         audio_manifest=str(audio_manifest),files=files,cases=rows,mpv_preset=preset(),
-        policy='Capture only after 6 subtitle timing +6 resources, 13 native-audio integrals, 16 production oracles; physical screen on120s and free isolated GPU. Legacy PSNR>=45dB. Images always need inspection; no automatic phase acceptance.',
+        policy=POLICY,
         coverage='Full-frame captures, no additional crop. Declared odd crop is covered separately by the native multiplanar production oracle, not these screenshots.',
         differences='RPV uses per-channel BT2390, measured99.8% PQ peak and PCG dither. mpv uses libplacebo perceptual tone mapping, fixed source peak and no dither. Report HDR differences; do not infer numerical equivalence.')
     path=OUT/'manifest.json';path.write_text(json.dumps(manifest,indent=2)+'\n');path.chmod(0o444)
@@ -103,14 +118,93 @@ def verify(manifest):
 
 
 def completed_audio(state,candidate,catalog,read):
-    assert state['state']=='PASSED' and state['candidate']==candidate and state.get('child_pid') is None
-    rows=state['passed']
-    assert len(rows)==len(catalog)==13 and {r['episode'] for r in rows}=={r['name'] for r in catalog}
-    for row in rows:
-        result=read(Path(row['folder'])/'outcome.json')
-        item=next(item for item in catalog if item['name']==row['episode'])
-        assert result['state']=='PASSED' and result['checker_exit']==0 and result['candidate']['sha256']==candidate
-        assert result['episode']==item and result['baseline'] is False and result['folder']==row['folder']
+    """The single AAC integral; the other tracks are covered by the offline oracle."""
+    assert state['candidate']==candidate and state.get('child_pid') is None
+    item=next(item for item in catalog if item['name']=='aac')
+    rows=[row for row in state['passed'] if row['episode']=='aac']
+    assert len(rows)==1,'exactly one AAC integral receipt'
+    row=rows[0]
+    result=read(Path(row['folder'])/'outcome.json')
+    assert result['state']=='PASSED' and result['checker_exit']==0 and result['candidate']['sha256']==candidate
+    assert result['episode']==item and result['baseline'] is False and result['folder']==row['folder']
+    return row
+
+
+ORACLE_PASS=re.compile(r'^test result: ok\. 1 passed; 0 failed;',re.M)
+ORACLE_LINE=re.compile(r'file=(\S+) ordinal=(\d+) codec=\S+ demux=(\S+) backend=(\S+)')
+QUIET_FULL=re.compile(r'completa em (/\S+\.log)')
+
+
+def oracle_log_passes(text,ordinal,media):
+    assert ORACLE_PASS.search(text),'oracle test did not pass'
+    assert 'test result: FAILED' not in text and 'panicked' not in text
+    # quiet-run may keep the PCM summary only in its full log.
+    for path in QUIET_FULL.findall(text):
+        try:text+=Path(path).read_text(errors='replace')
+        except OSError:pass
+    for match in ORACLE_LINE.finditer(text):
+        assert (match[1],int(match[2]),match[3],match[4])==(str(media),ordinal,'native','native'),match[0]
+
+
+def completed_oracle(root=AUDIO_ROOT,media=MATRIX):
+    for folder in sorted(Path(root).glob('offline-oracle-*'),reverse=True):
+        try:
+            for ordinal in range(ORACLE_TRACKS):
+                oracle_log_passes((folder/f'track-{ordinal}.log').read_text(errors='replace'),ordinal,media)
+        except (OSError,AssertionError):
+            continue
+        return folder
+    raise AssertionError('offline whole-file PCM oracle incomplete')
+
+
+class AdvisoryActivity:
+    """Guard watcher that records new real-session windows without aborting."""
+    def __init__(self,activity,output):
+        self.activity=activity;self.output=Path(output);self.watch=None;self.events=[];self.errors=[]
+        try:self.watch=activity.Watch(output=self.output)
+        except (OSError,ValueError,KeyError,AssertionError,subprocess.SubprocessError,activity.Unavailable) as error:
+            self.errors.append(repr(error))
+        self.publish('OBSERVING' if self.watch is not None else 'UNAVAILABLE')
+
+    def publish(self,state,**extra):
+        proof.save(self.output,dict(rule=self.activity.RULE,policy=ACTIVITY_POLICY,advisory=True,state=state,
+            events=self.events,errors=self.errors,**extra))
+
+    def check(self):
+        if self.watch is None:return
+        try:self.watch._drain()
+        except (OSError,self.activity.Unavailable) as error:
+            self.errors.append(repr(error));self.close();self.watch=None
+            self.publish('UNAVAILABLE');return
+        if len(self.watch.events)!=len(self.events):
+            self.events=list(self.watch.events);self.publish('OBSERVING')
+
+    def finish(self,command,*,guard_error=None):
+        self.check();self.publish('CLOSED',guard_error=guard_error)
+        return False
+
+    def close(self):
+        if self.watch is not None:self.watch.close()
+
+
+def advisory_guard(guard,output):
+    guard.new_activity_watch=functools.partial(AdvisoryActivity,guard.activity,output=Path(output))
+    return guard
+
+
+def record_activity(result_path,sidecar):
+    if not (Path(result_path).exists() and Path(sidecar).exists()):return
+    result=json.loads(Path(result_path).read_text());receipt=json.loads(Path(sidecar).read_text())
+    result['real_session_activity']=dict(policy=receipt['policy'],receipt=str(sidecar),windows=len(receipt['events']),
+        events=receipt['events'],errors=receipt['errors'])
+    proof.save(Path(result_path),result)
+
+
+def audio_services_stopped():
+    for unit in AUDIO_UNITS:
+        fields=dict(line.split('=',1) for line in audio.base.bounded_run('systemctl','--user','show',unit,
+            '-p','MainPID','-p','ActiveState').stdout.splitlines() if '=' in line)
+        assert fields.get('MainPID')=='0' and fields.get('ActiveState') in ('inactive','failed'),(unit,fields)
 
 
 def require_capture(manifest,*,owns_isolate=False):
@@ -120,9 +214,8 @@ def require_capture(manifest,*,owns_isolate=False):
         state=json.loads((audio.OUT/'wait-state.json').read_text())
         catalog=audio.base.validate_catalog(json.loads((audio.OUT/'media.json').read_text()))
         completed_audio(state,native['sha256'],catalog,lambda path:json.loads(path.read_text()))
-        fields=dict(line.split('=',1) for line in audio.base.bounded_run('systemctl','--user','show','rpv-native-audio-wait.service',
-            '-p','MainPID','-p','ActiveState','-p','Result').stdout.splitlines() if '=' in line)
-        assert all(fields.get(k)==v for k,v in dict(MainPID='0',ActiveState='inactive',Result='success').items())
+        audio_services_stopped()
+        completed_oracle()
         suite=load('image_capture_suite','phase7-production-suite.py')
         result=json.loads(Path(manifest['production_state']).read_text())
         frozen=json.loads(Path(manifest['production_manifest']).read_text())
@@ -319,8 +412,12 @@ def main():
     if os.environ.get('RPV_PHASE7_CAPTURE_GUARDED')!='1':
         guard=load('image_capture_guard','phase3-screen-guard.py')
         guard.proof=types.SimpleNamespace(require_gpu_available=require,GpuUnavailable=proof.GpuUnavailable)
+        sidecar=Path(folder)/ACTIVITY_FILE
+        advisory_guard(guard,sidecar)
         os.environ['RPV_PHASE7_CAPTURE_GUARDED']='1'
-        return guard.run_guard([sys.executable,str(Path(__file__).resolve()),*sys.argv[1:]])
+        code=guard.run_guard([sys.executable,str(Path(__file__).resolve()),*sys.argv[1:]])
+        record_activity(Path(folder)/'result.json',sidecar)
+        return code
     verify(manifest)
     try:run_capture(manifest,folder)
     except proof.GpuUnavailable:return 75

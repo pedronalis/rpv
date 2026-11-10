@@ -143,6 +143,41 @@ class ImageTimingTests(unittest.TestCase):
             self.assertEqual(timing.run_item(manifest,item,result),75)
             self.assertEqual(json.loads(result.read_text())['state'],'INTERRUPTED')
 
+    def test_timing_guard_records_real_session_windows_as_advisory(self):
+        import contextlib,json,os,tempfile,types
+        from unittest.mock import patch
+        calls={}
+        guard=types.SimpleNamespace(new_activity_watch=None,activity=types.SimpleNamespace())
+        def run_guard(command):
+            calls['factory']=guard.new_activity_watch;calls['command']=command;return 0
+        guard.run_guard=run_guard
+        with tempfile.TemporaryDirectory() as temporary,contextlib.ExitStack() as stack:
+            root=Path(temporary);media=root/'media';media.write_bytes(b'video');stat=media.stat()
+            item=dict(name='h264-sample',path=str(media),fingerprint=[stat.st_size,stat.st_mtime_ns],duration=1400,limit=60)
+            manifest=dict(files={});(root/'candidate').mkdir();(root/'candidate/manifest.json').write_text(json.dumps(manifest))
+            result=root/'h264-sample-abc.json'
+            stack.enter_context(patch.object(timing,'OUT',root))
+            original_read=Path.read_text
+            def read(path,*args,**kwargs):
+                if str(path)=='/proc/self/cgroup':return '0::/test/rpv-phase7-timing-attempt-123-'+('a'*12)+'.service\n'
+                return original_read(path,*args,**kwargs)
+            stack.enter_context(patch.object(Path,'read_text',new=read))
+            stack.enter_context(patch.dict(os.environ,{}))
+            os.environ.pop('RPV_PHASE7_TIMING_GUARDED',None)
+            stack.enter_context(patch.object(timing,'capture_snapshot',return_value={}))
+            stack.enter_context(patch.object(timing,'load',return_value=guard))
+            self.assertEqual(timing.run_item(manifest,item,result),0)
+        self.assertEqual(calls['factory'].func,timing.captures.AdvisoryActivity)
+        self.assertEqual(calls['factory'].keywords['output'],timing.activity_sidecar(result))
+
+    def test_passed_timing_entry_carries_the_advisory_window_record(self):
+        import json,tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            result=Path(temporary)/'h264-sample-abc.json';sidecar=timing.activity_sidecar(result)
+            self.assertEqual(timing.activity_summary(result),dict(real_session_activity=str(sidecar),real_session_windows=None))
+            sidecar.write_text(json.dumps(dict(policy=timing.captures.ACTIVITY_POLICY,events=[{},{}],errors=[])))
+            self.assertEqual(timing.activity_summary(result),dict(real_session_activity=str(sidecar),real_session_windows=2))
+
     def test_unit_stop_error_still_reaps_its_registration_process(self):
         import subprocess
         from unittest.mock import Mock,patch

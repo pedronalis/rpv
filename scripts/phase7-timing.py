@@ -59,6 +59,18 @@ def completed_captures(state,result,manifest,folder):
     return True
 
 
+def activity_sidecar(result_path):
+    return Path(result_path).with_name(Path(result_path).stem+'-'+captures.ACTIVITY_FILE)
+
+
+def activity_summary(result_path):
+    # New real-session windows are advisory evidence; the verdict is the measured timing.
+    sidecar=activity_sidecar(result_path)
+    try:windows=len(json.loads(sidecar.read_text())['events'])
+    except (OSError,ValueError,KeyError,TypeError):windows=None
+    return dict(real_session_activity=str(sidecar),real_session_windows=windows)
+
+
 def status(unit):
     return captures.audio.base.bounded_run('systemctl','--user','show',unit,'-p','ActiveState','-p','MainPID','-p','Result','-p','InvocationID').stdout
 
@@ -176,6 +188,7 @@ def run_item(manifest,item,result_path):
     if os.environ.get('RPV_PHASE7_TIMING_GUARDED')!='1':
         guard=load('image_timing_screen_guard','phase3-screen-guard.py')
         guard.proof=types.SimpleNamespace(require_gpu_available=require,GpuUnavailable=episode.GpuUnavailable)
+        captures.advisory_guard(guard,activity_sidecar(result_path))
         os.environ['RPV_PHASE7_TIMING_GUARDED']='1'
         return guard.run_guard([sys.executable,str(Path(__file__).resolve()),'--run',item['name'],'--result',str(result_path)])
     episode.verify_candidate(manifest)
@@ -318,7 +331,7 @@ def wait_main(manifest,items):
             if verdict=='passed':
                 assert outcome['candidate']['sha256']==manifest['sha256'] and outcome['episode']==item
                 assert outcome['image_quality'] and outcome['integral']==(item['limit'] is None)
-                state['passed'].append(dict(name=item['name'],result=str(result)));episode.save(OUT/'state.json',state);break
+                state['passed'].append(dict(name=item['name'],result=str(result),**activity_summary(result)));episode.save(OUT/'state.json',state);break
             if verdict=='failed':
                 state.update(state='FAILED',result=str(result),exit=code);episode.save(OUT/'state.json',state)
                 raise RuntimeError('original image timing gate failed: '+str(result))
