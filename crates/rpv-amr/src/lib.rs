@@ -30,7 +30,9 @@
 
 #[doc(hidden)]
 pub mod acelp_tables;
-mod celp;
+/// CELP filters and vector helpers, shared with the WMA Voice decoder in `rpv-wma`.
+#[doc(hidden)]
+pub mod celp;
 mod demux;
 mod nb;
 #[doc(hidden)]

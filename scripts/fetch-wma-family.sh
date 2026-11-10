@@ -5,7 +5,7 @@
 # samples.ffmpeg.org/A-codecs/WMA9.
 # Usage: scripts/fetch-wma-family.sh [--fixtures]
 #   --fixtures also rewrites the committed stream-copied cuts in crates/rpv-wma/tests/data
-#   (the FATE 5.1 and Voice files are committed whole).
+#   (the FATE 5.1 file is committed whole).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest=$root/test-data/wma-family
@@ -45,4 +45,5 @@ if [[ ${1:-} == --fixtures ]]; then
     cp fate-latin_192_mulitchannel_cut.wma "$data/pro-48k-5.1-latin.wma"
     cut fate-luckynight-partial.wma 0.4 lossless-44k-16bit.wma
     cp fate-Mega_Weird_Audio_Test_24bit.wma "$data/lossless-48k-24bit-mega-weird.wma"
+    cut fate-streaming_CBR-7K.wma 4 voice-8k-cbr-7k.wma
 fi

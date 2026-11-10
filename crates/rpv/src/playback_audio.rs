@@ -16,6 +16,7 @@ enum Inner {
     Wma(Box<rpv_wma::Decoder>),
     WmaPro(Box<rpv_wma::pro::Decoder>),
     WmaLossless(Box<rpv_wma::lossless::Decoder>),
+    WmaVoice(Box<rpv_wma::voice::Decoder>),
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
 }
@@ -31,6 +32,7 @@ impl Inner {
             Self::Wma(d) => d.as_mut(),
             Self::WmaPro(d) => d.as_mut(),
             Self::WmaLossless(d) => d.as_mut(),
+            Self::WmaVoice(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
         }
@@ -226,6 +228,10 @@ impl Decoder {
             Codec::Other(name) if name == "wmalossless" => {
                 Inner::WmaLossless(Box::new(rpv_wma::lossless::Decoder::new(info, coding)?))
             }
+            // Speech only: a stream with music superframes fails per packet, as in FFmpeg.
+            Codec::Other(name) if name == "wmavoice" => Inner::WmaVoice(Box::new(
+                rpv_wma::voice::Decoder::new(info, coding.block_align)?,
+            )),
             // The native path maps mono and stereo only; surround stays with the bridge.
             Codec::Other(name) if name == "tta" && info.channels <= 2 => {
                 Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
@@ -321,11 +327,11 @@ impl Decoder {
     fn recover(&mut self) {
         // The WMA decoders drop their bit reservoir themselves and keep the overlap, as
         // FFmpeg does; a fresh one would lose that overlap and skip more frames of start
-        // delay. AMR and Speex keep their predictors across a bad frame, as FFmpeg does, and
-        // still hold the frames decoded before it.
+        // delay. AMR, Speex and WMA Voice keep their predictors across a bad frame, as
+        // FFmpeg does, and still hold the frames decoded before it.
         let keeps_state = matches!(
             self.inner,
-            Inner::Wma(_) | Inner::WmaPro(_) | Inner::WmaLossless(_)
+            Inner::Wma(_) | Inner::WmaPro(_) | Inner::WmaLossless(_) | Inner::WmaVoice(_)
         ) || matches!(self.inner, Inner::Native(_))
             && (rpv_amr::Band::of(&self.info.codec).is_some()
                 || rpv_speex::is_speex(&self.info.codec));
@@ -362,8 +368,8 @@ impl Decoder {
             Inner::Opus(decoder) if decoder.head().mapping_family == 255 => None,
             Inner::Opus(_) => common(),
             Inner::Vorbis(_) => common(),
-            // Mono or stereo only.
-            Inner::Wma(_) => common(),
+            // Mono or stereo only; WMA Voice is mono.
+            Inner::Wma(_) | Inner::WmaVoice(_) => common(),
             // The extradata's speaker mask; streams without one use the common layouts.
             Inner::WmaPro(decoder) => match decoder.channel_mask() {
                 0 => common(),
@@ -475,6 +481,11 @@ impl Decoder {
             }
             // The frames still in the bit reservoir, as FFmpeg's drain.
             Inner::WmaLossless(decoder) => {
+                decoder.finish();
+                Ok(())
+            }
+            // The superframe still in the spillover cache, as FFmpeg's drain.
+            Inner::WmaVoice(decoder) => {
                 decoder.finish();
                 Ok(())
             }
@@ -1719,6 +1730,28 @@ mod tests {
             // Bit exact, including the frames drained from the reservoir at the end.
             assert!(native == bridge, "{name}");
         }
+    }
+
+    #[test]
+    fn wma_voice_decodes_natively_within_tolerance_of_the_bridge() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-wma/tests/data/voice-8k-cbr-7k.wma");
+        assert_eq!(
+            crate::playback_source::open(&path).unwrap().backend,
+            "native"
+        );
+        let (native, bridge) = native_and_bridge_pcm(&path, "wmavoice");
+        assert!(native.len() > 30_000);
+        assert!(native.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(native.len(), bridge.len());
+        // The postfilter's FFTs round differently from FFmpeg's (rpv-wma's voice oracle
+        // allows 5e-3; this file measures 1.7e-6).
+        let peak = native
+            .iter()
+            .zip(&bridge)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak <= 1e-4, "peak {peak}");
     }
 
     #[test]
