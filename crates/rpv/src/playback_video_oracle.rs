@@ -1558,7 +1558,11 @@ fn media_worker_records(path: &Path) -> (Result<()>, &'static str, Vec<Record>) 
         pumps += 1;
         assert!(pumps < 1_000_000, "{}: no EOF", path.display());
     };
-    (result, media.video.backend(), got)
+    (
+        result,
+        media.video.as_ref().expect("video stream").backend(),
+        got,
+    )
 }
 
 /// Every pinned H.264 conformance vector through the player's media worker:
