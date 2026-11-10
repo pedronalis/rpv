@@ -35,7 +35,7 @@ AUDIO_UNITS = ('rpv-native-audio-wait.service','rpv-native-audio-after-subtitles
 ACTIVITY_POLICY = 'real-session-windows-advisory-v1'
 ACTIVITY_FILE = 'real-session-activity-advisory.json'
 POLICY = ('Capture only after 6 subtitle timing +6 resources, the single A.3 AAC full-episode integral PASSED for the pinned audio '
-          'candidate with its services stopped, all 12 offline whole-file PCM oracle tracks passing, 16 production oracles; '
+          'candidate with its services stopped (cadence against the source PTS, as 3.8), all 12 offline whole-file PCM oracle tracks passing, 16 production oracles; '
           'physical screen on 120s and free isolated GPU. New real-session windows are advisory (recorded); Pedro\'s player, '
           'GPU loss, dark displays and Xid abort. Legacy PSNR>=45dB. Images always need inspection; no automatic phase acceptance.')
 
@@ -49,6 +49,7 @@ def load(name,file):
 ref=load('image_capture_reference','phase7-reference.py')
 audio=load('image_capture_audio','native-audio-after-startup.py')
 proof=load('image_capture_episode','check-phase3-episode.py')
+source_pts=load('image_capture_source_pts','a3-source-pts.py')
 
 
 def sha(path):
@@ -124,7 +125,11 @@ def completed_audio(state,candidate,catalog,read):
     rows=[row for row in state['passed'] if row['episode']=='aac']
     assert len(rows)==1,'exactly one AAC integral receipt'
     row=rows[0]
-    result=read(Path(row['folder'])/'outcome.json')
+    # A source-PTS rejudged run (as 3.8) carries its own receipt beside the raw outcome.
+    receipt=Path(row.get('receipt') or Path(row['folder'])/'outcome.json')
+    assert receipt.parent==Path(row['folder']),'receipt outside its run folder'
+    result=read(receipt)
+    if 'rejudged' in result:source_pts.verify_receipt(result)
     assert result['state']=='PASSED' and result['checker_exit']==0 and result['candidate']['sha256']==candidate
     assert result['episode']==item and result['baseline'] is False and result['folder']==row['folder']
     return row

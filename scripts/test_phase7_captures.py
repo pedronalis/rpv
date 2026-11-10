@@ -36,6 +36,19 @@ class CaptureTests(unittest.TestCase):
         bad=copy.deepcopy(original);bad[0]['passed'].append(dict(bad[0]['passed'][0]))
         with self.assertRaises(AssertionError):check(bad)
 
+    def test_captures_accept_a_source_pts_rejudged_receipt_only_with_intact_pins(self):
+        state,catalog,results=self.audio()
+        receipt=dict(results['/aac/outcome.json'],rejudged=dict(method='recomputed'))
+        state['passed'][0]['receipt']='/aac/outcome-source-pts.json'
+        read=lambda p:{'/aac/outcome-source-pts.json':receipt}[str(p)]
+        with patch.object(captures.source_pts,'verify_receipt') as verify:
+            self.assertEqual(captures.completed_audio(state,'audio',catalog,read)['episode'],'aac')
+            verify.assert_called_once_with(receipt)
+            verify.side_effect=AssertionError('rejudged input changed')
+            with self.assertRaises(AssertionError):captures.completed_audio(state,'audio',catalog,read)
+        bad=copy.deepcopy(state);bad['passed'][0]['receipt']='/elsewhere/outcome-source-pts.json'
+        with self.assertRaises(AssertionError):captures.completed_audio(bad,'audio',catalog,lambda p:receipt)
+
     def oracle_logs(self,root,media):
         folder=root/'offline-oracle-20261110';folder.mkdir()
         for ordinal in range(captures.ORACLE_TRACKS):
