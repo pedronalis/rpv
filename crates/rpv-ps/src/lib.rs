@@ -231,6 +231,8 @@ pub struct PsDemuxer {
     es_types: [u8; 256],
     queue: VecDeque<Packet>,
     duration: Option<Duration>,
+    /// Earliest first PTS of the audio and video tracks in the probe window (90 kHz).
+    start: Option<i64>,
     eof: bool,
 }
 
@@ -253,6 +255,7 @@ impl PsDemuxer {
             es_types: [0; 256],
             queue: VecDeque::new(),
             duration: None,
+            start: None,
             eof: false,
         };
         if !this.looks_like_program_stream()? {
@@ -280,6 +283,7 @@ impl PsDemuxer {
     fn scan(&mut self, limit: u64) -> Result<()> {
         let end = (self.pos + limit).min(self.reader.len());
         let mut probes: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut firsts: HashMap<usize, i64> = HashMap::new();
         let mut probe_bytes = 0usize;
         while self.pos + 4 <= end {
             let header = match self.read_header() {
@@ -288,6 +292,13 @@ impl PsDemuxer {
                 Err(error) => return Err(error),
             };
             let kind = self.tracks.get(header.stream).map(|track| track.kind);
+            if let Some(kind) = kind
+                && kind != StreamKind::Subtitle
+                && let Some(pts) = header.pts
+                && !firsts.contains_key(&header.stream)
+            {
+                firsts.insert(header.stream, pts);
+            }
             if let Some(kind) = kind
                 && kind != StreamKind::Subtitle
                 && probe_bytes < rpv_probe::TOTAL_LIMIT
@@ -306,6 +317,8 @@ impl PsDemuxer {
             self.pos = header.payload + header.length as u64;
         }
         self.apply_probes(probes);
+        // FFmpeg's `start_time`: the earliest first timestamp of an audio or video track.
+        self.start = firsts.into_values().min().filter(|&pts| pts > 0);
         Ok(())
     }
 
@@ -1040,6 +1053,11 @@ impl Demuxer for PsDemuxer {
 
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    fn start_time(&self) -> Option<Duration> {
+        self.start
+            .map(|pts| Duration::from_nanos((pts as u64).saturating_mul(100_000) / 9))
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {

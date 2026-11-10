@@ -98,6 +98,8 @@ pub struct MkvDemuxer {
     seek_stream: Option<u32>,
     scale: u64,
     duration: Option<Duration>,
+    /// First audio or video timestamp of the first cluster, in ticks, when above zero.
+    start: Option<i64>,
     /// Next top-level element to read once the current cluster is done.
     top: u64,
     cluster: Option<Cluster>,
@@ -284,6 +286,7 @@ impl MkvDemuxer {
             seek_stream: None,
             scale: 1_000_000,
             duration: None,
+            start: None,
             top: segment.end,
             cluster: None,
             cursor: 0,
@@ -364,7 +367,89 @@ impl MkvDemuxer {
         }
         this.cues.sort_unstable_by_key(|c| c.0);
         this.top = this.first_cluster;
+        this.start = this.first_ticks().filter(|&ticks| ticks > 0);
+        if let Some(start) = this.start_time() {
+            // Segment ticks count from zero; the presentation begins at the first block.
+            this.duration = this.duration.map(|d| d.saturating_sub(start));
+        }
         Ok(this)
+    }
+    /// FFmpeg's `start_time`: the earliest audio or video block of the first cluster. A
+    /// `CodecDelay` moves the packet earlier but its priming is never heard, so, as in FFmpeg,
+    /// the block time itself is where sound starts. Only block headers are read.
+    fn first_ticks(&mut self) -> Option<i64> {
+        let (cluster, _) = header(&mut self.input, self.first_cluster, self.segment_end).ok()?;
+        if cluster.id != CLUSTER {
+            return None;
+        }
+        let mut wanted: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.info.kind, StreamKind::Video | StreamKind::Audio))
+            .map(|t| t.number)
+            .collect();
+        let (mut time, mut first, mut at) = (0i64, None::<i64>, cluster.data);
+        for _ in 0..256 {
+            if wanted.is_empty() {
+                break;
+            }
+            let Ok((e, truncated)) = header(&mut self.input, at, cluster.end) else {
+                break;
+            };
+            if LEVEL1.contains(&e.id) || truncated || e.unknown || e.end <= at {
+                break;
+            }
+            at = e.end;
+            let block = match e.id {
+                TIMESTAMP => {
+                    time = uint(&self.input.read(e.data, e.end - e.data).ok()?).ok()? as i64;
+                    continue;
+                }
+                0xa3 => e,
+                0xa0 => {
+                    let mut child_at = e.data;
+                    let mut found = None;
+                    while child_at < e.end {
+                        let Ok((child, bad)) = header(&mut self.input, child_at, e.end) else {
+                            break;
+                        };
+                        if bad || child.unknown || child.end <= child_at {
+                            break;
+                        }
+                        child_at = child.end;
+                        if child.id == 0xa1 {
+                            found = Some(child);
+                            break;
+                        }
+                    }
+                    let Some(block) = found else {
+                        continue;
+                    };
+                    block
+                }
+                _ => continue,
+            };
+            let Ok(bytes) = self
+                .input
+                .read(block.data, (block.end - block.data).min(11))
+            else {
+                break;
+            };
+            let mut cursor = 0;
+            let Ok((number, _)) = vint(&bytes, &mut cursor, false) else {
+                continue;
+            };
+            let Some(rel) = bytes.get(cursor..cursor + 2) else {
+                continue;
+            };
+            let Some(position) = wanted.iter().position(|&n| n == number) else {
+                continue;
+            };
+            wanted.swap_remove(position);
+            let pts = time + i16::from_be_bytes([rel[0], rel[1]]) as i64;
+            first = Some(first.map_or(pts, |f| f.min(pts)));
+        }
+        first
     }
     /// Handles one metadata element; only Info and Tracks are essential, the rest degrade silently.
     fn top_level(&mut self, at: u64, e: Element, meta: &mut Meta) -> Result<()> {
@@ -737,6 +822,10 @@ impl Demuxer for MkvDemuxer {
     }
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    fn start_time(&self) -> Option<Duration> {
+        self.start
+            .map(|ticks| Duration::from_nanos((ticks as u64).saturating_mul(self.scale)))
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {

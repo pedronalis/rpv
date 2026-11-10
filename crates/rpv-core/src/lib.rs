@@ -131,9 +131,18 @@ pub struct AudioCoding {
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
+    /// Length of the presentation, counted from `start_time`.
     fn duration(&self) -> Option<std::time::Duration>;
     fn read_packet(&mut self) -> Result<Option<Packet>>;
+    /// `to` is on the packets' own clock, so it includes `start_time`, as in FFmpeg.
     fn seek(&mut self, to: std::time::Duration, mode: SeekMode) -> Result<()>;
+    /// Timestamp of the first audio or video sample when the container's clock does not
+    /// start at zero (FFmpeg's `start_time`): Blu-ray M2TS at 600 s, broadcast captures,
+    /// Matroska cut from a longer recording. Packets keep these timestamps; the player
+    /// subtracts this value once so its own clock starts at zero.
+    fn start_time(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Whether this file has sequential stream segments with independent codec state.
     fn has_stream_segments(&self) -> bool {
         false

@@ -261,6 +261,10 @@ impl Demuxer for BridgeDemuxer {
         let d = unsafe { (*self.ctx).duration };
         (d >= 0).then(|| Duration::from_micros(d as u64))
     }
+    fn start_time(&self) -> Option<Duration> {
+        let start = unsafe { (*self.ctx).start_time };
+        (start != av::AV_NOPTS_VALUE && start > 0).then(|| Duration::from_micros(start as u64))
+    }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         unsafe {
             let mut p = av::av_packet_alloc();

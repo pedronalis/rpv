@@ -477,6 +477,63 @@ fn seek_bisection_lands_on_the_previous_keyframe() {
     assert!(first.pts.unwrap() >= 405_000);
 }
 
+/// A Blu-ray clip: video from 600 s, its audio a little earlier.
+fn blu_ray_clock() -> Vec<u8> {
+    const START: i64 = 600 * 90_000;
+    let mut b = Builder::new(true);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(0, &[(0x1b, VIDEO_PID, vec![]), (0x0f, AUDIO_PID, vec![])]),
+    );
+    b.pes_packet(
+        AUDIO_PID,
+        0xc0,
+        &adts_frame(100),
+        Some(START - 480),
+        None,
+        true,
+    );
+    for i in 0..200i64 {
+        let pts = START + i * 3600;
+        let idr = i % 25 == 0;
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(idr), Some(pts), None, false),
+            Some(pts),
+            idr,
+        );
+    }
+    b.out
+}
+
+#[test]
+fn start_time_is_the_earliest_audio_or_video_timestamp() {
+    let d = TsDemuxer::from_bytes(blu_ray_clock()).unwrap();
+    assert_eq!(
+        d.start_time(),
+        Some(Duration::from_nanos((600 * 90_000 - 480) * 100_000 / 9))
+    );
+    let duration = d.duration().unwrap().as_secs_f64();
+    assert!(duration > 6.0 && duration < 9.0, "a span, not {duration}");
+}
+
+#[test]
+fn seek_targets_are_on_the_container_clock() {
+    let mut d = TsDemuxer::from_bytes(blu_ray_clock()).unwrap();
+    d.seek(Duration::from_millis(604_500), SeekMode::Keyframe)
+        .unwrap();
+    let first = loop {
+        let packet = d.read_packet().unwrap().unwrap();
+        if packet.stream == 0 {
+            break packet;
+        }
+    };
+    assert!(first.keyframe);
+    assert_eq!(first.pts, Some(600 * 90_000 + 360_000));
+}
+
 #[test]
 fn duration_is_estimated_from_the_probe() {
     let mut b = Builder::new(false);
