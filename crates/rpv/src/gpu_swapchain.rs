@@ -4,6 +4,8 @@ pub(super) struct Swapchain {
     device: ash::Device,
     loader: khr::swapchain::Device,
     pub format: vk::Format,
+    /// SRGB_NONLINEAR for SDR; an HDR or extended space otherwise.
+    pub color_space: vk::ColorSpaceKHR,
     pub handle: vk::SwapchainKHR,
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
@@ -16,6 +18,7 @@ impl Swapchain {
             device: device.clone(),
             loader: loader.clone(),
             format: vk::Format::UNDEFINED,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             handle: vk::SwapchainKHR::null(),
             extent: Default::default(),
             images: vec![],

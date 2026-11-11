@@ -587,6 +587,7 @@ impl Gpu {
             extent,
         )?;
         self.sc = next;
+        self.sc.color_space = format.color_space;
         if let Some(metadata) = self.surface_state.config.metadata {
             let fp = self
                 .hdr_metadata

@@ -7,7 +7,8 @@ fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
  }
  return linear;
 }
-struct Screen { width: f32, height: f32, radius: f32, shadow: f32, primaries:u32 }
+// `kinds`: bit k set draws the items of kind k (see the fragment shader); the others collapse.
+struct Screen { width: f32, height: f32, radius: f32, shadow: f32, primaries:u32, kinds:u32 }
 var<immediate> screen: Screen;
 @group(0) @binding(0) var<storage, read> words: array<u32>;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) local: vec2<f32>, @location(1) @interpolate(flat) quad: u32 }
@@ -20,6 +21,7 @@ fn vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance:
     let pixel = vec2(f32(bitcast<i32>(words[q])),f32(bitcast<i32>(words[q+1u])))+local;
     var out: Vertex;
     out.position = vec4(pixel.x/screen.width*2.0-1.0,1.0-pixel.y/screen.height*2.0,0.0,1.0);
+    if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u { out.position = vec4(-2.0,-2.0,0.0,1.0); }
     out.local = local; out.quad = q; return out;
 }
 fn coverage(q: u32, at: vec2<i32>) -> f32 {
