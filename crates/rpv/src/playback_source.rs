@@ -150,9 +150,19 @@ pub(crate) fn rebase(demux: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
     match demux.start_time().filter(|start| !start.is_zero()) {
         Some(start) => {
             eprintln!("rpv: start={:.6}", start.as_secs_f64());
+            let chapters = demux
+                .chapters()
+                .iter()
+                .map(|c| Chapter {
+                    start: c.start.saturating_sub(start),
+                    end: c.end.map(|e| e.saturating_sub(start)),
+                    name: c.name.clone(),
+                })
+                .collect();
             Box::new(Rebased {
                 inner: demux,
                 start,
+                chapters,
             })
         }
         None => demux,
@@ -162,6 +172,7 @@ pub(crate) fn rebase(demux: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
 struct Rebased {
     inner: Box<dyn Demuxer>,
     start: Duration,
+    chapters: Vec<Chapter>,
 }
 impl Rebased {
     fn offset(&self, stream: u32) -> Option<i64> {
@@ -179,6 +190,10 @@ impl Demuxer for Rebased {
     }
     fn attachments(&self) -> &[Attachment] {
         self.inner.attachments()
+    }
+    /// Rebased like the packets.
+    fn chapters(&self) -> &[Chapter] {
+        &self.chapters
     }
     fn duration(&self) -> Option<Duration> {
         self.inner.duration()

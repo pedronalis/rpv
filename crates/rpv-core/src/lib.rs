@@ -79,6 +79,14 @@ pub struct StreamInfo {
     pub channels: u16,
 }
 
+/// A named point on the presentation timeline, on the same clock as the packets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    pub start: std::time::Duration,
+    pub end: Option<std::time::Duration>,
+    pub name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Attachment {
     pub name: String,
@@ -131,6 +139,11 @@ pub struct AudioCoding {
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
+    /// Chapters in start order, on the packets' own clock (including `start_time`). Formats
+    /// without chapters return none.
+    fn chapters(&self) -> &[Chapter] {
+        &[]
+    }
     /// Length of the presentation, counted from `start_time`.
     fn duration(&self) -> Option<std::time::Duration>;
     fn read_packet(&mut self) -> Result<Option<Packet>>;

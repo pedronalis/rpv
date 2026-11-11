@@ -14,6 +14,7 @@ const READY: usize = 4;
 pub struct Metadata {
     attachments: Vec<Attachment>,
     streams: Vec<StreamInfo>,
+    chapters: Vec<Chapter>,
 }
 impl Metadata {
     pub fn streams(&self) -> &[StreamInfo] {
@@ -21,6 +22,9 @@ impl Metadata {
     }
     pub fn attachments(&self) -> &[Attachment] {
         &self.attachments
+    }
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
     }
 }
 
@@ -110,6 +114,7 @@ impl Playback {
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
+                chapters: media.demux.chapters().to_vec(),
             },
             audio: media.audio.control(),
             current: media.current.take(),

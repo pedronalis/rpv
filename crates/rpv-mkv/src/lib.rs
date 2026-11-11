@@ -87,6 +87,7 @@ pub struct MkvDemuxer {
     tracks: Vec<Track>,
     streams: Vec<StreamInfo>,
     attachments: Vec<Attachment>,
+    chapters: Vec<Chapter>,
     segment_start: u64,
     segment_end: u64,
     first_cluster: u64,
@@ -278,6 +279,7 @@ impl MkvDemuxer {
             tracks: vec![],
             streams: vec![],
             attachments: vec![],
+            chapters: vec![],
             segment_start: segment.data,
             segment_end: segment.end,
             first_cluster: segment.end,
@@ -489,7 +491,7 @@ impl MkvDemuxer {
                         }
                     }
                     if let (Some(target), Some(position)) = (target, position)
-                        && [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES].contains(&target)
+                        && [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES, CHAPTERS].contains(&target)
                     {
                         meta.seeks.push((target, position));
                     }
@@ -526,6 +528,13 @@ impl MkvDemuxer {
                 }
             }
             ATTACHMENTS => self.read_attachments(e),
+            CHAPTERS => {
+                if e.end - e.data <= MAX_ELEMENT
+                    && let Ok(data) = self.input.read(e.data, e.end - e.data)
+                {
+                    self.chapters = read_chapters(&data);
+                }
+            }
             CUES => {
                 if let Ok(data) = self.input.read(e.data, e.end - e.data) {
                     let _ = self.read_cues(&data);
@@ -830,6 +839,9 @@ impl Demuxer for MkvDemuxer {
     fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
+    fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
     fn duration(&self) -> Option<Duration> {
         self.duration
     }
@@ -985,6 +997,66 @@ impl Demuxer for MkvDemuxer {
     }
 }
 /// Reads an EBML signed integer (two's complement in its declared width).
+/// Chapters of the edition marked default, else the first edition: the top-level atoms that are
+/// neither hidden nor disabled, named by the first string of their first `ChapterDisplay`.
+/// Times are nanoseconds on the segment clock, whatever the `TimestampScale`.
+fn read_chapters(data: &[u8]) -> Vec<Chapter> {
+    let editions: Vec<&[u8]> = elements(data)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| *id == 0x45b9)
+        .map(|(_, body)| body)
+        .collect();
+    let flag = |body: &[u8], wanted: u64| {
+        elements(body)
+            .unwrap_or_default()
+            .iter()
+            .find(|(id, _)| *id == wanted)
+            .and_then(|(_, value)| uint(value).ok())
+    };
+    let Some(edition) = editions
+        .iter()
+        .find(|e| flag(e, 0x45db) == Some(1))
+        .or(editions.first())
+    else {
+        return vec![];
+    };
+    let mut chapters = Vec::new();
+    for (id, atom) in elements(edition).unwrap_or_default() {
+        if id != 0xb6 || chapters.len() >= 4096 {
+            continue;
+        }
+        let (mut start, mut end, mut name) = (None, None, None);
+        let (mut hidden, mut enabled) = (false, true);
+        for (id, value) in elements(atom).unwrap_or_default() {
+            match id {
+                0x91 => start = uint(value).ok(),
+                0x92 => end = uint(value).ok(),
+                0x98 => hidden = uint(value).is_ok_and(|v| v != 0),
+                0x4598 => enabled = uint(value).map_or(true, |v| v != 0),
+                0x80 if name.is_none() => {
+                    name = elements(value)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|(id, _)| *id == 0x85)
+                        .map(|(_, s)| text(s));
+                }
+                _ => (),
+            }
+        }
+        let Some(start) = start.filter(|_| !hidden && enabled) else {
+            continue;
+        };
+        chapters.push(Chapter {
+            start: Duration::from_nanos(start),
+            end: end.filter(|&e| e > start).map(Duration::from_nanos),
+            name: name.unwrap_or_default(),
+        });
+    }
+    chapters.sort_by_key(|c| c.start);
+    chapters
+}
+
 fn signed(data: &[u8]) -> Option<i64> {
     if data.is_empty() || data.len() > 8 {
         return None;

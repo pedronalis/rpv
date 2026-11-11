@@ -782,3 +782,57 @@ fn wavpack_frames_regain_their_block_headers() {
     assert!(wavpack_blocks(&long, &[0x10, 0x04]).is_none());
     assert!(wavpack_blocks(&single[..10], &[0x10, 0x04]).is_none());
 }
+
+#[test]
+fn chapters_come_from_the_default_edition_without_hidden_atoms() {
+    // scripts/generate-mkv-chapters.sh: mkvmerge with tests/data/chapters.xml.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/chapters.mkv");
+    let demux = MkvDemuxer::open(&path).unwrap();
+    let ms = |ms: u64| Duration::from_millis(ms);
+    let got: Vec<_> = demux
+        .chapters()
+        .iter()
+        .map(|c| (c.start, c.end, c.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (ms(0), None, "Abertura"),
+            (ms(400), Some(ms(800)), "Episódio"),
+            (ms(800), None, "Encerramento"),
+        ]
+    );
+}
+
+#[test]
+fn a_file_without_chapters_reports_none() {
+    let bytes = file(&[
+        info(),
+        el(TRACKS, &pcm(1, &[])),
+        cluster(0, &[block(1, 0, 0x80, &[0; 4])]),
+    ]);
+    assert!(MkvDemuxer::from_bytes(bytes).unwrap().chapters().is_empty());
+}
+
+/// Lists the chapters of a real file into `target/mkv-synthetic/chapters.txt`, to compare with
+/// `ffprobe -show_chapters`:
+/// `RPV_CHAPTERS_FILE=<file.mkv> cargo test -p rpv-mkv -- --ignored list_chapters`.
+#[test]
+#[ignore]
+fn list_chapters() {
+    let path = std::env::var_os("RPV_CHAPTERS_FILE").expect("RPV_CHAPTERS_FILE");
+    let list: String = MkvDemuxer::open(Path::new(&path))
+        .unwrap()
+        .chapters()
+        .iter()
+        .map(|c| {
+            format!(
+                "start={} end={:?} title={}\n",
+                c.start.as_nanos(),
+                c.end.map(|e| e.as_nanos()),
+                c.name
+            )
+        })
+        .collect();
+    save("chapters.txt", list.as_bytes());
+}
