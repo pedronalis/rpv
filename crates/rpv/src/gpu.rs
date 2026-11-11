@@ -822,6 +822,16 @@ impl Gpu {
             16_666_667
         }
     }
+    /// The output refresh period when the compositor or the presentation timing told it.
+    pub fn known_refresh_ns(&self) -> Option<u64> {
+        [self.refresh_ns, self.observed_refresh_ns]
+            .into_iter()
+            .find(|&ns| ns > 0)
+    }
+    /// The swapchain presents HDR10 (PQ) rather than sRGB.
+    pub fn output_hdr(&self) -> bool {
+        self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+    }
     pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
         self.metadata
             .insert(self.present_id + 1, (pts_us, target, audio_ns, paused));

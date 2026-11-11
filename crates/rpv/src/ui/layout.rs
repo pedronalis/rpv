@@ -1,16 +1,31 @@
-//! Controls and pause screens (mockups 1 and 2) as a draw list and the clickable areas.
+//! The interface as a draw list and the clickable areas: controls and pause (mockups 1 and
+//! 2), the quick notice (3), the tracks panel (4) and the information panel (5).
 //!
 //! Every measure is the mockup's CSS on its 2560 x 1440 page, scaled by the screen height:
 //! a 1080 or 2160 screen is the same picture at 0.75 or 1.5 times. Corners stay anchored to
 //! their edges, so a wider screen only spreads them apart.
 
-use super::data::{Panel, UiData, UiState, time_text};
+use super::data::{InfoRow, Notice, Panel, TrackItem, UiData, UiState, time_text};
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
 
-/// Text colors of style.css: `--dim`, `--soft`.
+/// Text colors of style.css: `--dim`, `--soft`, `--faint`.
 const DIM: f32 = 0.84;
 const SOFT: f32 = 0.72;
+const FAINT: f32 = 0.48;
+
+/// Newsreader's ascent and descent (hhea and typo metrics, 1470 and 530 of 2000 units), so
+/// CSS `line-height: normal` is one em.
+const ASCENT: f32 = 0.735;
+const DESCENT: f32 = 0.265;
+
+/// Baseline of `size` text in a line box of `line` pixels starting at `top`, as Chrome sets it
+/// in the mockups: whole-pixel ascent and descent, and the half leading rounded down. This
+/// matched every row of mockups 4 and 5 to the pixel; the exact CSS formula drifted by one.
+fn baseline_in(top: f32, line: f32, size: f32) -> f32 {
+    let (ascent, descent) = ((ASCENT * size).round(), (DESCENT * size).round());
+    top + ((line - ascent - descent) / 2.0).floor() + ascent
+}
 
 /// Distance of the corner blocks from the screen edges (`--edge`).
 const EDGE: f32 = 96.0;
@@ -45,6 +60,14 @@ pub enum DrawItem {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// Play this audio stream (tracks panel).
+    Audio(u32),
+    /// Show this subtitle stream, or none (tracks panel).
+    Subtitle(Option<u32>),
+    /// Anywhere outside an open panel and the controls: close the panel.
+    ClosePanel,
+    /// Inside an open panel, between its entries: nothing.
+    Inside,
     /// The progress line: seek to the clicked fraction of the width.
     Seek,
     Prev,
@@ -144,6 +167,17 @@ impl Page {
     /// An icon drawn in a `size` design-pixel square with its left edge at `x` and centered on
     /// `center`. `stroke` is in the icon's 48-unit box, like the SVG `stroke-width`.
     fn icon(&mut self, path: &'static str, x: f32, center: f32, size: f32, stroke: f32) -> Rect {
+        self.icon_colored(path, x, center, size, stroke, white(1.0))
+    }
+    fn icon_colored(
+        &mut self,
+        path: &'static str,
+        x: f32,
+        center: f32,
+        size: f32,
+        stroke: f32,
+        color: u32,
+    ) -> Rect {
         let side = self.v(size).round() as u32;
         let rect = Rect {
             x: x.round() as i32,
@@ -157,7 +191,7 @@ impl Page {
             y: rect.y,
             size: side,
             stroke: stroke * side as f32 / 48.0,
-            color: white(1.0),
+            color,
         });
         rect
     }
@@ -175,7 +209,19 @@ impl Page {
     }
     /// A CSS linear gradient under a linear-gradient mask, as in [`super::draw::vignette`].
     fn vignette(&mut self, rect: Rect, along: &[(f32, f32)], across: &[(f32, f32)]) {
-        let (length, breadth) = (rect.h, rect.w);
+        self.vignette_in(rect, GradientDir::Vertical, along, across);
+    }
+    fn vignette_in(
+        &mut self,
+        rect: Rect,
+        gradient_dir: GradientDir,
+        along: &[(f32, f32)],
+        across: &[(f32, f32)],
+    ) {
+        let (length, breadth) = match gradient_dir {
+            GradientDir::Vertical => (rect.h, rect.w),
+            GradientDir::Horizontal => (rect.w, rect.h),
+        };
         let at = |stops: &[(f32, f32)], i: usize, extent: u32| {
             (stops[i].0.clamp(0.0, 1.0) * extent as f32).round() as i32
         };
@@ -187,17 +233,26 @@ impl Page {
                 if a1 <= a0 || b1 <= b0 {
                     continue;
                 }
-                self.shape(Shape {
-                    rect: Rect {
+                let cell = match gradient_dir {
+                    GradientDir::Vertical => Rect {
                         x: rect.x + b0,
                         y: rect.y + a0,
                         w: (b1 - b0) as u32,
                         h: (a1 - a0) as u32,
                     },
+                    GradientDir::Horizontal => Rect {
+                        x: rect.x + a0,
+                        y: rect.y + b0,
+                        w: (a1 - a0) as u32,
+                        h: (b1 - b0) as u32,
+                    },
+                };
+                self.shape(Shape {
+                    rect: cell,
                     radius: 0.0,
                     color_a: black(along[i].1),
                     color_b: black(along[i + 1].1),
-                    gradient_dir: GradientDir::Vertical,
+                    gradient_dir,
                     mask: [byte(across[j].1), byte(across[j + 1].1)],
                 });
             }
@@ -205,8 +260,17 @@ impl Page {
     }
 }
 
+/// Whether `state` and `data` show the controls: while the mouse moved recently (the frame's
+/// state carries `visible_until` only then), while paused and while a panel is open. A notice
+/// alone shows without them.
+pub fn controls_shown(state: &UiState, data: &UiData) -> bool {
+    state.visible_until.is_some() || data.paused || state.panel != Panel::None
+}
+
 /// The interface over a `screen` of `(width, height)` pixels: what to draw, in painting
 /// order, and the areas a click acts on. `measure` gives text advances.
+///
+/// The notice in `state` is drawn as given: the player passes it only while it lasts.
 pub fn layout(
     state: &UiState,
     data: &UiData,
@@ -221,15 +285,38 @@ pub fn layout(
         hits: Vec::new(),
     };
     let (w, h) = (p.width, p.height);
-    if data.paused {
+    let shown = controls_shown(state, data);
+    // The settings panel is drawn in U4; until then its icon is only underlined.
+    let panel = matches!(state.panel, Panel::Tracks | Panel::Info);
+    if panel {
+        // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
+        p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
+        let all = p.rect(0.0, 0.0, w, h);
+        p.hits.push(HitRect {
+            rect: all,
+            action: Action::ClosePanel,
+        });
+    } else if data.paused {
         // `.dim`: the paused picture steps back.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
     }
-    corners(&mut p);
-    episode(&mut p, data, measure);
-    controls(&mut p, state, data, measure);
-    time(&mut p, data, measure);
-    progress(&mut p, state, data, screen, measure);
+    if shown {
+        corners(&mut p);
+        episode(&mut p, data, measure);
+    }
+    match state.panel {
+        Panel::Tracks => tracks_panel(&mut p, state, data, measure),
+        Panel::Info => info_panel(&mut p, &data.info, measure),
+        Panel::None | Panel::Settings => {}
+    }
+    if shown {
+        controls(&mut p, state, data, measure);
+        time(&mut p, data, !panel, measure);
+        progress(&mut p, state, data, screen, measure);
+    }
+    if let Some((notice, _)) = state.notice {
+        quick_notice(&mut p, notice, data, measure);
+    }
     (p.items, p.hits)
 }
 
@@ -436,8 +523,9 @@ fn controls(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure)
     }
 }
 
-/// `.time`: clock and end time, elapsed, duration; right-aligned on one baseline.
-fn time(p: &mut Page, data: &UiData, measure: &mut Measure) {
+/// `.time`: clock and end time (not under a panel, as in mockups 4 and 5), elapsed,
+/// duration; right-aligned on one baseline.
+fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) {
     let baseline = p.v(TIME_BASELINE);
     let clock_style = p.style(26.0, 400.0, white(SOFT));
     let elapsed_style = p.style(76.0, 380.0, white(1.0)).opsz(72.0);
@@ -458,6 +546,9 @@ fn time(p: &mut Page, data: &UiData, measure: &mut Measure) {
     }
     x -= measure(&elapsed_style, &elapsed, 0.0);
     p.text(elapsed_style, &elapsed, x, baseline, 0.0);
+    if !with_clock {
+        return;
+    }
     // 16 px gap plus the 22 px margin of `.clock`.
     x -= p.v(38.0) + measure(&clock_style, &clock, 0.0);
     p.text(clock_style, &clock, x, baseline, 0.0);
@@ -546,6 +637,363 @@ fn progress(
     }
 }
 
+/// `.vig.r` and `.notice` of mockup 3: the volume gauge with its number, or the same corner
+/// with the track now playing or the jump just made.
+fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
+    let w = p.width;
+    // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
+    let rect = p.rect(w - p.v(800.0), p.v(270.0), w, p.v(1170.0));
+    p.vignette_in(
+        rect,
+        GradientDir::Horizontal,
+        &reversed(&[(0.0, 0.62), (0.45, 0.30), (1.0, 0.0)]),
+        &[(0.0, 0.0), (0.3, 1.0), (0.7, 1.0), (1.0, 0.0)],
+    );
+    let right = w - p.v(EDGE);
+    match notice {
+        Notice::Volume => volume_notice(p, data, measure),
+        Notice::Seek(seconds) => {
+            let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
+            let text = Notice::seek_text(seconds);
+            let x = right - measure(&style, &text, 0.0);
+            // One 112 px line centered on the screen's middle.
+            p.text(style, &text, x, p.v(baseline_in(664.0, 112.0, 112.0)), 0.0);
+        }
+        Notice::Audio | Notice::Subtitle => {
+            let (label, items) = if notice == Notice::Audio {
+                ("Áudio", &data.audio)
+            } else {
+                ("Legenda", &data.subtitles)
+            };
+            let name = items
+                .iter()
+                .find(|t| t.active)
+                .map_or("Sem legenda", |t| t.name.as_str());
+            // The panel's column head over its entry name, centered on the middle: a 38 px
+            // line, 14 px, an 85.68 px line.
+            let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
+            let head = p.style(38.0, 400.0, white(DIM)).italic();
+            let x = right - measure(&head, label, 0.0);
+            p.text(head, label, x, p.v(baseline_in(top, 38.0, 38.0)), 0.0);
+            let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
+            let name = fit(name, &style, p.v(760.0), measure);
+            let x = right - measure(&style, &name, 0.0);
+            let baseline = baseline_in(top + 52.0, 85.68, 84.0);
+            p.text(style, &name, x, p.v(baseline), 0.0);
+        }
+    }
+}
+
+/// `.notice` of mockup 3: number over the speaker, and the 5 x 500 gauge with its tick.
+fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
+    let gauge_right = p.width - p.v(EDGE);
+    let gauge_left = gauge_right - p.v(5.0);
+    let (top, bottom) = (p.v(470.0), p.v(970.0));
+    let level = f32::from(data.volume.min(100)) / 100.0;
+    let filled = if data.muted { 0.0 } else { level };
+    p.fill(gauge_left, top, gauge_right, bottom, black(0.4));
+    p.fill(gauge_left, top, gauge_right, bottom, white(0.3));
+    p.fill(
+        gauge_left,
+        bottom - (bottom - top) * filled,
+        gauge_right,
+        bottom,
+        white(1.0),
+    );
+    // `.gauge b`: 23 x 3 from 9 px left of the gauge, its top at the level.
+    let tick = top + (bottom - top) * (1.0 - level);
+    p.fill(
+        gauge_left - p.v(9.0),
+        tick,
+        gauge_left - p.v(9.0) + p.v(23.0),
+        tick + p.v(3.0),
+        white(1.0),
+    );
+    // `.read`: 200 px wide, 36 px left of the gauge.
+    let read_right = gauge_left - p.v(36.0);
+    // `.val`: top at the level, lifted by 60 % of its 112 px line; kept over the speaker.
+    let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
+    let text = if data.muted {
+        "Mudo".to_owned()
+    } else {
+        data.volume.to_string()
+    };
+    let value_top = 470.0 + 500.0 * (1.0 - level) - 0.6 * 112.0;
+    let baseline = baseline_in(value_top, 112.0, 112.0).min(916.0);
+    let x = read_right - measure(&style, &text, 0.0);
+    p.text(style, &text, x, p.v(baseline), 0.0);
+    // `.ico`: 40 px, 2 px in from the right of `.read`, its bottom 6 px under the gauge.
+    let side = p.v(40.0);
+    let center = bottom + p.v(6.0) - side / 2.0;
+    let icon = if data.muted {
+        icons::VOL_MUTED
+    } else {
+        icons::VOL
+    };
+    p.icon_colored(
+        icon,
+        read_right - p.v(2.0) - side,
+        center,
+        40.0,
+        3.0,
+        white(DIM),
+    );
+}
+
+/// Column measures of `.sheet` (mockup 4), on the 1440 page.
+const SHEET_COLUMN: f32 = 760.0;
+const SHEET_GAP: f32 = 220.0;
+/// `.col h2`: a 38 px line and 46 px under it.
+const SHEET_HEAD: f32 = 38.0 + 46.0;
+/// `.it .n` is 84 px on a 1.02 line, `.it .d` 34 px on a 1.3 line 6 px under it, and each
+/// entry keeps 44 px below.
+const ENTRY_NAME: f32 = 84.0 * 1.02;
+const ENTRY_DETAIL: f32 = 6.0 + 34.0 * 1.3;
+const ENTRY_GAP: f32 = 44.0;
+/// Room the sheet keeps between the episode corner and the controls; a taller list shrinks.
+const SHEET_ROOM: f32 = 1040.0;
+
+fn entry_height(item: &TrackItem) -> f32 {
+    ENTRY_NAME
+        + if item.detail.is_some() {
+            ENTRY_DETAIL
+        } else {
+            0.0
+        }
+        + ENTRY_GAP
+}
+
+/// `.sheet` of mockup 4: audio and subtitle columns, the active entry white with a dot, the
+/// entry under the mouse brighter, each entry a click that selects it.
+fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
+    let mut columns: Vec<(&str, &[TrackItem], bool)> = Vec::new();
+    if !data.audio.is_empty() {
+        columns.push(("Áudio", &data.audio, true));
+    }
+    // Only "Sem legenda" means the file has no subtitles to choose.
+    if data.subtitles.iter().any(|t| t.id.is_some()) {
+        columns.push(("Legenda", &data.subtitles, false));
+    }
+    if columns.is_empty() {
+        return;
+    }
+    let natural = columns
+        .iter()
+        .map(|(_, items, _)| SHEET_HEAD + items.iter().map(entry_height).sum::<f32>())
+        .fold(0.0, f32::max);
+    // A list taller than the room is set smaller, all of it alike.
+    let k = (SHEET_ROOM / natural).min(1.0);
+    let unit = p.scale * k;
+    let d = |design: f32| design * unit;
+    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel.
+    let top = p.v((720.0 - 0.54 * natural * k).round());
+    let span = columns.len() as f32 * SHEET_COLUMN + (columns.len() - 1) as f32 * SHEET_GAP;
+    // A screen narrower than 16:9 narrows the columns and their gap, keeping the dots of the
+    // first column 70 px in from the edge.
+    let kx = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
+    let (column, gap) = (p.v(SHEET_COLUMN) * kx, p.v(SHEET_GAP) * kx);
+    let mut left = (p.width - p.v(span) * kx) / 2.0;
+    let sheet = p.rect(
+        left - p.v(60.0),
+        top,
+        left + p.v(span) * kx,
+        top + d(natural),
+    );
+    p.hits.push(HitRect {
+        rect: sheet,
+        action: Action::Inside,
+    });
+    let hover = state.hover;
+    for (head, items, audio) in columns {
+        let style = p.style(38.0 * k, 400.0, white(DIM)).italic();
+        // `padding-left: 2px`.
+        p.text(
+            style,
+            head,
+            left + p.v(2.0),
+            top + d(baseline_in(0.0, 38.0, 38.0)),
+            0.0,
+        );
+        let mut y = top + d(SHEET_HEAD);
+        for item in items {
+            let height = d(entry_height(item));
+            let action = if audio {
+                item.id.map(Action::Audio)
+            } else {
+                Some(Action::Subtitle(item.id))
+            };
+            let area = HitRect {
+                rect: p.rect(
+                    left - p.v(60.0),
+                    y - d(ENTRY_GAP / 2.0),
+                    left + column,
+                    y + height - d(ENTRY_GAP / 2.0),
+                ),
+                action: action.unwrap_or(Action::Inside),
+            };
+            let hovered = hover.is_some_and(|(x, y)| area.contains(x, y));
+            let (name_alpha, detail_alpha) = if item.active {
+                (1.0, DIM)
+            } else if hovered {
+                (DIM, SOFT)
+            } else {
+                (FAINT, FAINT)
+            };
+            if item.active {
+                // `.it.act::before`: an 18 px dot 50 px left of the entry, 38 px down.
+                let dot = p.rect(
+                    left - p.v(50.0),
+                    y + d(38.0),
+                    left - p.v(50.0) + d(18.0),
+                    y + d(38.0) + d(18.0),
+                );
+                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+            }
+            let name_style = p.style(84.0 * k, 350.0, white(name_alpha)).opsz(72.0);
+            let name = fit(&item.name, &name_style, column, measure);
+            p.text(
+                name_style,
+                &name,
+                left,
+                y + d(baseline_in(0.0, ENTRY_NAME, 84.0)),
+                0.0,
+            );
+            if let Some(detail) = &item.detail {
+                let style = p.style(34.0 * k, 400.0, white(detail_alpha));
+                let detail = fit(detail, &style, column, measure);
+                let baseline = ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0);
+                p.text(style, &detail, left, y + d(baseline), 0.0);
+            }
+            if action.is_some() {
+                p.hits.push(area);
+            }
+            y += height;
+        }
+        left += column + gap;
+    }
+}
+
+/// `.spec` of mockup 5: labels right-aligned in a 300 px column, values in a 1100 px column
+/// 64 px to the right, rows 26 px above and below with a faint rule on top of all but the first.
+fn info_panel(p: &mut Page, rows: &[InfoRow], measure: &mut Measure) {
+    if rows.is_empty() {
+        return;
+    }
+    const LABEL: f32 = 300.0;
+    const GAP: f32 = 64.0;
+    const VALUE: f32 = 1100.0;
+    const PAD: f32 = 26.0;
+    const LINE: f32 = 56.0;
+    // `small`: 4 px margin, then lines of a 34 px font on a 1.4 line.
+    const SMALL_GAP: f32 = 4.0;
+    const SMALL_LINE: f32 = 34.0 * 1.4;
+    let label_style = p.style(34.0, 400.0, white(DIM)).italic();
+    let value_style = p.style(46.0, 400.0, white(1.0));
+    let detail_style = p.style(34.0, 400.0, white(DIM));
+    // A detail wider than its column wraps, as the block `small` does, but between its parts.
+    let details: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.detail.as_deref().map_or(Vec::new(), |d| {
+                wrap_parts(d, " · ", &detail_style, p.v(VALUE), measure)
+            })
+        })
+        .collect();
+    let row_height = |i: usize, lines: usize| {
+        let rule = if i == 0 { 0.0 } else { 1.0 };
+        let small = if lines == 0 {
+            0.0
+        } else {
+            SMALL_GAP + SMALL_LINE * lines as f32
+        };
+        rule + PAD + LINE + small + PAD
+    };
+    let total: f32 = details
+        .iter()
+        .enumerate()
+        .map(|(i, d)| row_height(i, d.len()))
+        .sum();
+    // `left: 50%; top: 50%; transform: translate(-50%, -52%)`.
+    let left = (p.width - p.v(LABEL + GAP + VALUE)) / 2.0;
+    // Chrome lands the translated grid on a whole pixel.
+    let mut y = p.v((720.0 - 0.52 * total).round());
+    let grid = p.rect(left, y, left + p.v(LABEL + GAP + VALUE), y + p.v(total));
+    p.hits.push(HitRect {
+        rect: grid,
+        action: Action::Inside,
+    });
+    let label_right = left + p.v(LABEL);
+    let value_left = label_right + p.v(GAP);
+    for (i, (row, detail)) in rows.iter().zip(&details).enumerate() {
+        let mut line = y + p.v(PAD);
+        if i > 0 {
+            let rule = p.v(1.0).max(1.0);
+            p.fill(left, y, label_right, y + rule, white(0.16));
+            p.fill(
+                value_left,
+                y,
+                value_left + p.v(VALUE),
+                y + rule,
+                white(0.16),
+            );
+            line += p.v(1.0);
+        }
+        let label = fit(&row.label, &label_style, p.v(LABEL), measure);
+        let x = label_right - measure(&label_style, &label, 0.0);
+        p.text(
+            label_style,
+            &label,
+            x,
+            line + p.v(baseline_in(0.0, LINE, 34.0)),
+            0.0,
+        );
+        let value = fit(&row.value, &value_style, p.v(VALUE), measure);
+        p.text(
+            value_style,
+            &value,
+            value_left,
+            line + p.v(baseline_in(0.0, LINE, 46.0)),
+            0.0,
+        );
+        for (n, text) in detail.iter().enumerate() {
+            let top = LINE + SMALL_GAP + SMALL_LINE * n as f32;
+            let baseline = baseline_in(top, SMALL_LINE, 34.0);
+            p.text(detail_style, text, value_left, line + p.v(baseline), 0.0);
+        }
+        y += p.v(row_height(i, detail.len()));
+    }
+}
+
+/// `text` in lines no wider than `room`, broken between its `separator`-joined parts; a part
+/// wider than the room alone is cut with an ellipsis.
+fn wrap_parts(
+    text: &str,
+    separator: &str,
+    style: &TextStyle,
+    room: f32,
+    measure: &mut Measure,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for part in text.split(separator) {
+        let joined = if current.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{current}{separator}{part}")
+        };
+        if current.is_empty() || measure(style, &joined, 0.0) <= room {
+            current = joined;
+        } else {
+            lines.push(fit(&current, style, room, measure));
+            current = part.to_owned();
+        }
+    }
+    if !current.is_empty() {
+        lines.push(fit(&current, style, room, measure));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::data::{Chapter, ClockTime};
@@ -590,6 +1038,15 @@ mod tests {
                 minute: 32,
             },
             fullscreen: true,
+            ..Default::default()
+        }
+    }
+
+    /// The state of a frame while the mouse moved recently.
+    fn shown() -> UiState {
+        UiState {
+            visible_until: Some(std::time::Instant::now()),
+            ..Default::default()
         }
     }
 
@@ -600,7 +1057,7 @@ mod tests {
 
     #[test]
     fn every_button_and_the_line_answer_at_their_place_and_nothing_elsewhere() {
-        let (_, hits) = layout(&UiState::default(), &data(), (2560, 1440), &mut fixed);
+        let (_, hits) = layout(&shown(), &data(), (2560, 1440), &mut fixed);
         // The control row, left to right, centered on y = 1350.
         let order = [
             Action::Prev,
@@ -655,10 +1112,10 @@ mod tests {
 
     #[test]
     fn the_layout_scales_with_the_screen_height() {
-        let big = layout(&UiState::default(), &data(), (2560, 1440), &mut fixed).1;
+        let big = layout(&shown(), &data(), (2560, 1440), &mut fixed).1;
         for (width, height) in [(1920, 1080), (3840, 2160)] {
             let scale = height as f32 / 1440.0;
-            let small = layout(&UiState::default(), &data(), (width, height), &mut fixed).1;
+            let small = layout(&shown(), &data(), (width, height), &mut fixed).1;
             for action in [
                 Action::Prev,
                 Action::PlayPause,
@@ -679,7 +1136,7 @@ mod tests {
                 );
             }
             // Right-anchored text stays 96 px (scaled) from the right edge.
-            let (items, _) = layout(&UiState::default(), &data(), (width, height), &mut fixed);
+            let (items, _) = layout(&shown(), &data(), (width, height), &mut fixed);
             let duration = items
                 .iter()
                 .find_map(|i| match i {
@@ -705,7 +1162,7 @@ mod tests {
                 })
                 .collect()
         };
-        let mut state = UiState::default();
+        let mut state = shown();
         let plain = texts(&state);
         assert!(plain.contains(&"10:55".to_owned()));
         assert!(plain.contains(&"11:32 · termina 11:44".to_owned()));
@@ -724,14 +1181,14 @@ mod tests {
     fn pause_shows_the_play_icon_and_dims_the_picture() {
         let mut paused = data();
         paused.paused = true;
-        let (items, _) = layout(&UiState::default(), &paused, (2560, 1440), &mut fixed);
+        let (items, _) = layout(&shown(), &paused, (2560, 1440), &mut fixed);
         assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
         assert!(
             items
                 .iter()
                 .any(|i| matches!(i, DrawItem::Icon { path, .. } if *path == icons::PLAY))
         );
-        let (items, _) = layout(&UiState::default(), &data(), (2560, 1440), &mut fixed);
+        let (items, _) = layout(&shown(), &data(), (2560, 1440), &mut fixed);
         assert!(
             items
                 .iter()
@@ -750,7 +1207,7 @@ mod tests {
         raw.total = None;
         raw.chapters.clear();
         raw.duration = None;
-        let (items, _) = layout(&UiState::default(), &raw, (2560, 1440), &mut fixed);
+        let (items, _) = layout(&shown(), &raw, (2560, 1440), &mut fixed);
         let texts: Vec<_> = items
             .iter()
             .filter_map(|i| match i {
@@ -763,6 +1220,319 @@ mod tests {
             !texts
                 .iter()
                 .any(|(t, _)| t.starts_with("de ") || t.starts_with('/'))
+        );
+    }
+
+    fn texts(items: &[DrawItem]) -> Vec<(String, f32, i32, u32)> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Text {
+                    text,
+                    x,
+                    baseline,
+                    style,
+                    ..
+                } => Some((text.clone(), *x, *baseline, style.color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn with_tracks() -> UiData {
+        let (_, mut data, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
+        data.position = 312.0;
+        data
+    }
+
+    fn tracks_state(hover: Option<(f32, f32)>) -> UiState {
+        UiState {
+            panel: Panel::Tracks,
+            hover,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_tracks_panel_lists_each_entry_with_its_click_and_marks_the_active_one() {
+        let data = with_tracks();
+        let (items, hits) = layout(&tracks_state(None), &data, (2560, 1440), &mut fixed);
+        let entries = [
+            Action::Audio(1),
+            Action::Audio(2),
+            Action::Subtitle(Some(3)),
+            Action::Subtitle(Some(4)),
+            Action::Subtitle(None),
+        ];
+        // Every entry answers at its own center, audio on the left, subtitles on the right,
+        // each column top to bottom.
+        let mut seen = Vec::new();
+        for action in entries {
+            let (x, y) = center(&hits, action);
+            assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(action));
+            seen.push((x, y));
+        }
+        assert!(seen[0].0 < 1280.0 && seen[2].0 > 1280.0);
+        assert!(seen[0].1 < seen[1].1);
+        assert!(seen[2].1 < seen[3].1 && seen[3].1 < seen[4].1);
+        // Entry areas never overlap: each point answers one entry.
+        for (i, a) in entries.iter().enumerate() {
+            let ra = hits.iter().find(|h| h.action == *a).unwrap().rect;
+            for b in &entries[i + 1..] {
+                let rb = hits.iter().find(|h| h.action == *b).unwrap().rect;
+                let apart = ra.x + ra.w as i32 <= rb.x
+                    || rb.x + rb.w as i32 <= ra.x
+                    || ra.y + ra.h as i32 <= rb.y
+                    || rb.y + rb.h as i32 <= ra.y;
+                assert!(apart, "{a:?} {ra:?} overlaps {b:?} {rb:?}");
+            }
+        }
+        // Outside the sheet a click closes the panel; the controls still answer.
+        assert_eq!(
+            hit(&hits, 100.0, 700.0).map(|h| h.action),
+            Some(Action::ClosePanel)
+        );
+        assert_eq!(
+            hit(&hits, 1280.0, 300.0).map(|h| h.action),
+            Some(Action::ClosePanel)
+        );
+        let (x, y) = center(&hits, Action::Tracks);
+        assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(Action::Tracks));
+        // Names and details as in mockup 4; active names white, the others faint.
+        let t = texts(&items);
+        let color = |text: &str, nth: usize| {
+            t.iter()
+                .filter(|(s, ..)| s == text)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("{text} {nth}: {t:?}"))
+                .3
+        };
+        for head in ["Áudio", "Legenda", "Álamo AC3 2.0", "Dekinai · ASS"] {
+            assert!(t.iter().any(|(s, ..)| s == head), "{head}");
+        }
+        assert_eq!(color("Português", 0), white(1.0));
+        assert_eq!(color("Português", 1), white(1.0));
+        assert_eq!(color("Japonês", 0), white(FAINT));
+        assert_eq!(color("Sem legenda", 0), white(FAINT));
+        // The clock leaves the corner while a panel is open (mockups 4 and 5).
+        assert!(!t.iter().any(|(s, ..)| s.contains("termina")));
+        // One dot, beside the active audio and the active subtitle.
+        let dots: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Shape(s) if s.rect.w == 18 && s.rect.h == 18 => Some(s.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 2, "{dots:?}");
+        for (dot, action) in dots
+            .iter()
+            .zip([Action::Audio(1), Action::Subtitle(Some(3))])
+        {
+            let entry = hits.iter().find(|h| h.action == action).unwrap().rect;
+            assert!(dot.y > entry.y && dot.y + 18 < entry.y + entry.h as i32);
+        }
+    }
+
+    #[test]
+    fn the_entry_under_the_mouse_brightens_and_the_mark_follows_the_active_track() {
+        let mut data = with_tracks();
+        let hits = layout(&tracks_state(None), &data, (2560, 1440), &mut fixed).1;
+        let japanese = center(&hits, Action::Audio(2));
+        let (items, _) = layout(
+            &tracks_state(Some(japanese)),
+            &data,
+            (2560, 1440),
+            &mut fixed,
+        );
+        let t = texts(&items);
+        let japonês = t.iter().find(|(s, ..)| s == "Japonês").unwrap();
+        assert_eq!(japonês.3, white(DIM));
+        // The other faint entries stay faint.
+        let ingles = t.iter().find(|(s, ..)| s == "Inglês").unwrap();
+        assert_eq!(ingles.3, white(FAINT));
+        // After the click the player marks Japanese active.
+        data.audio[0].active = false;
+        data.audio[1].active = true;
+        let t = texts(&layout(&tracks_state(None), &data, (2560, 1440), &mut fixed).0);
+        assert_eq!(
+            t.iter().find(|(s, ..)| s == "Japonês").unwrap().3,
+            white(1.0)
+        );
+        assert_eq!(
+            t.iter().find(|(s, ..)| s == "Português").unwrap().3,
+            white(FAINT)
+        );
+    }
+
+    #[test]
+    fn a_long_list_shrinks_into_the_room_between_the_corners() {
+        let mut data = with_tracks();
+        data.subtitles = (0..12)
+            .map(|i| TrackItem {
+                id: Some(10 + i),
+                name: format!("Legenda {i}"),
+                detail: Some("ASS".into()),
+                active: i == 0,
+            })
+            .collect();
+        let (_, hits) = layout(&tracks_state(None), &data, (2560, 1440), &mut fixed);
+        let entries: Vec<_> = hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::Subtitle(_)))
+            .collect();
+        assert_eq!(entries.len(), 12);
+        let top = entries.iter().map(|h| h.rect.y).min().unwrap();
+        let bottom = entries
+            .iter()
+            .map(|h| h.rect.y + h.rect.h as i32)
+            .max()
+            .unwrap();
+        assert!(top >= 150 && bottom <= 1290, "{top}..{bottom}");
+    }
+
+    #[test]
+    fn the_information_panel_aligns_labels_right_and_values_left() {
+        let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        let find = |text: &str| t.iter().find(|(s, ..)| s == text).unwrap().clone();
+        let labels = ["Arquivo", "Vídeo", "Áudio", "Legenda", "Tela"];
+        let values = [
+            "Bokurano 18 - Realidade.mkv",
+            "H.264 High 10",
+            "AC-3 2.0",
+            "ASS",
+            "2560×1440",
+        ];
+        let mut last = 0;
+        for (label, value) in labels.into_iter().zip(values) {
+            let (l, v) = (find(label), find(value));
+            // Labels end on the 300 px column's right edge, 548 + 300.
+            let style = TextStyle::new(34.0, 400.0, 0);
+            assert!(
+                (l.1 + fixed(&style, label, 0.0) - 848.0).abs() < 0.5,
+                "{label}"
+            );
+            assert_eq!(v.1, 912.0, "{value}");
+            assert!(v.2 > last);
+            last = v.2;
+        }
+        assert!(find("524 MB · 23:17").2 > find("Bokurano 18 - Realidade.mkv").2);
+        // A faint rule over every row but the first, in both columns.
+        let rules = items
+            .iter()
+            .filter(
+                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
+            )
+            .count();
+        assert_eq!(rules, 2 * (labels.len() - 1));
+        assert_eq!(
+            hit(&hits, 1280.0, 720.0).map(|h| h.action),
+            Some(Action::Inside)
+        );
+        assert_eq!(
+            hit(&hits, 200.0, 720.0).map(|h| h.action),
+            Some(Action::ClosePanel)
+        );
+        let (x, y) = center(&hits, Action::Info);
+        assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(Action::Info));
+    }
+
+    #[test]
+    fn the_settings_panel_only_underlines_its_icon_until_it_is_drawn() {
+        let state = UiState {
+            panel: Panel::Settings,
+            ..Default::default()
+        };
+        let (items, hits) = layout(&state, &data(), (2560, 1440), &mut fixed);
+        assert!(!hits.iter().any(|h| h.action == Action::ClosePanel));
+        assert!(!matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
+        assert!(texts(&items).iter().any(|t| t.0.contains("termina")));
+    }
+
+    #[test]
+    fn a_detail_wider_than_its_column_wraps_between_its_parts() {
+        let (state, mut data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        let before = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
+        let tela = |t: &[(String, f32, i32, u32)]| t.iter().find(|r| r.0 == "Tela").unwrap().2;
+        data.info[1].detail = Some(
+            "1280×720 · 23,976 quadros/s · 10 bits · BT.709 · decodificado no processador".into(),
+        );
+        let after = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
+        let lines: Vec<_> = after
+            .iter()
+            .filter(|r| r.1 == 912.0 && r.2 > 540 && r.2 < 700)
+            .map(|r| (r.0.as_str(), r.2))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("1280×720 · 23,976 quadros/s · 10 bits · BT.709", 583),
+                ("decodificado no processador", 630),
+            ],
+            "{after:?}"
+        );
+        // The grid grows by one 47.6 px line, 52 % of it upward (`translate(-50%, -52%)`).
+        assert!((22..=23).contains(&(tela(&after) - tela(&before))));
+    }
+
+    #[test]
+    fn a_notice_stands_alone_at_the_right_edge() {
+        let mut state = UiState {
+            notice: Some((Notice::Volume, std::time::Instant::now())),
+            ..Default::default()
+        };
+        let mut d = with_tracks();
+        let (items, hits) = layout(&state, &d, (2560, 1440), &mut fixed);
+        assert!(hits.is_empty(), "{hits:?}");
+        let t = texts(&items);
+        assert_eq!(t.len(), 1, "{t:?}");
+        // "65" ends 36 px left of the gauge, its baseline at the 65 % tick (mockup 3).
+        let style = TextStyle::new(112.0, 360.0, 0);
+        assert!((t[0].1 + fixed(&style, "65", 0.0) - 2423.0).abs() < 0.5);
+        assert_eq!(t[0].2, 660);
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, DrawItem::Icon { path, .. } if *path == icons::VOL))
+        );
+        d.muted = true;
+        let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
+        assert_eq!(t[0].0, "Mudo");
+        for (notice, words) in [
+            (Notice::Audio, ["Áudio", "Português"]),
+            (Notice::Subtitle, ["Legenda", "Português"]),
+        ] {
+            state.notice = Some((notice, std::time::Instant::now()));
+            let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
+            let found: Vec<_> = t.iter().map(|(s, ..)| s.as_str()).collect();
+            assert_eq!(found, words);
+            // Right-aligned on the screen's edge less 96 px.
+            for (text, x, _, color) in &t {
+                let size = if *color == white(DIM) { 38.0 } else { 84.0 };
+                let style = TextStyle::new(size, 400.0, 0);
+                assert!(
+                    (x + fixed(&style, text, 0.0) - 2464.0).abs() < 0.5,
+                    "{text}"
+                );
+            }
+        }
+        d.subtitles
+            .iter_mut()
+            .for_each(|s| s.active = s.id.is_none());
+        let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
+        assert_eq!(t[1].0, "Sem legenda");
+        state.notice = Some((Notice::Seek(-60), std::time::Instant::now()));
+        let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, "\u{2212}1 min");
+        // With the controls showing too, the notice is drawn over them.
+        state.visible_until = Some(std::time::Instant::now());
+        let (items, hits) = layout(&state, &d, (2560, 1440), &mut fixed);
+        assert!(hits.iter().any(|h| h.action == Action::Seek));
+        assert!(
+            matches!(items.last(), Some(DrawItem::Text { text, .. }) if text == "\u{2212}1 min")
         );
     }
 }

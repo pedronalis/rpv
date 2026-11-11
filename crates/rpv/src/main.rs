@@ -139,6 +139,9 @@ struct App {
     ui_file: Option<UiFile>,
     /// Touchpad scrolling not yet worth a volume step.
     wheel_pixels: f64,
+    /// Frame rate of the pictures shown, for the information panel.
+    rate: rpv::ui::data::RateMeter,
+    last_picture: Option<u64>,
     error: Option<String>,
 }
 
@@ -150,6 +153,9 @@ struct UiFile {
     episode: rpv::ui::Episode,
     total: Option<u32>,
     chapters: Vec<rpv::ui::Chapter>,
+    file_name: String,
+    size: Option<u64>,
+    container: Option<&'static str>,
 }
 
 impl UiFile {
@@ -175,8 +181,60 @@ impl UiFile {
             episode,
             total,
             chapters,
+            size: path
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len()),
+            container: path.and_then(rpv::playback::container_name),
+            file_name: name,
         }
     }
+}
+
+/// A key the player answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyAction {
+    ClosePanel,
+    Quit,
+    Pause,
+    /// Jump by these seconds.
+    Seek(i32),
+    CycleAudio,
+    CycleSubtitle,
+    ToggleSubtitles,
+    Mute,
+    /// Volume up or down by this many steps of 5.
+    Volume(i32),
+    Next,
+    Prev,
+    Fullscreen,
+    Panel(rpv::ui::Panel),
+}
+
+/// mpv's keys for what the player does, plus `Tab` (tracks) and `i`/`I` (information). Esc
+/// closes an open panel before it closes the player.
+fn key_action(key: Key<&str>, panel_open: bool) -> Option<KeyAction> {
+    use KeyAction::*;
+    Some(match key {
+        Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
+        Key::Named(NamedKey::Escape) | Key::Character("q") => Quit,
+        Key::Named(NamedKey::Space) | Key::Character("p") => Pause,
+        Key::Named(NamedKey::ArrowLeft) => Seek(-5),
+        Key::Named(NamedKey::ArrowRight) => Seek(5),
+        Key::Named(NamedKey::ArrowDown) => Seek(-60),
+        Key::Named(NamedKey::ArrowUp) => Seek(60),
+        Key::Character("#") => CycleAudio,
+        Key::Character("j") => CycleSubtitle,
+        Key::Character("v") => ToggleSubtitles,
+        Key::Character("m") => Mute,
+        Key::Character("9") => Volume(-1),
+        Key::Character("0") => Volume(1),
+        Key::Character(">") => Next,
+        Key::Character("<") => Prev,
+        Key::Character("f") => Fullscreen,
+        Key::Named(NamedKey::Tab) => Panel(rpv::ui::Panel::Tracks),
+        Key::Character("i" | "I") => Panel(rpv::ui::Panel::Info),
+        _ => return None,
+    })
 }
 
 impl App {
@@ -265,19 +323,145 @@ impl App {
                 }
             }
             Action::Fullscreen => self.toggle_fullscreen(),
-            // The panels themselves are drawn in U3 and U4; the state already follows clicks.
-            Action::Tracks | Action::Info | Action::Settings => {
-                let panel = match hit.action {
-                    Action::Tracks => Panel::Tracks,
-                    Action::Info => Panel::Info,
-                    _ => Panel::Settings,
-                };
-                self.ui.panel = if self.ui.panel == panel {
-                    Panel::None
-                } else {
-                    panel
-                };
+            Action::Tracks => self.ui.toggle(Panel::Tracks),
+            Action::Info => self.ui.toggle(Panel::Info),
+            // The settings panel is drawn in U4; the state already follows the click.
+            Action::Settings => self.ui.toggle(Panel::Settings),
+            Action::Audio(index) => self.select_audio(el, index),
+            Action::Subtitle(index) => self.select_subtitle(el, index),
+            Action::ClosePanel => self.ui.panel = Panel::None,
+            Action::Inside => {}
+        }
+    }
+    /// Plays audio stream `index`, through the same media command as `#`.
+    fn select_audio(&mut self, el: &ActiveEventLoop, index: u32) {
+        let Some(p) = &mut self.playback else { return };
+        if p.audio_index == Some(index) {
+            return;
+        }
+        self.selection_clock.reset();
+        if let Err(e) = p.select_audio(index) {
+            return self.fail(el, e);
+        }
+        self.log_tracks();
+    }
+    /// Shows subtitle stream `index`, or none, through the same media command as `j`.
+    fn select_subtitle(&mut self, el: &ActiveEventLoop, index: Option<u32>) {
+        let Some(p) = &mut self.playback else { return };
+        if p.subtitle_index == index && (p.subtitles_visible || index.is_none()) {
+            return;
+        }
+        p.subtitles_visible = true;
+        if p.subtitle_index != index
+            && let Err(e) = p.select_subtitle(index)
+        {
+            return self.fail(el, e);
+        }
+        self.log_tracks();
+    }
+    /// The tracks now playing, for logs and proofs.
+    fn log_tracks(&self) {
+        if let Some(p) = &self.playback {
+            let name = |index: Option<u32>| {
+                index
+                    .and_then(|i| p.demux.streams().iter().find(|s| s.index == i))
+                    .map_or("nenhuma".to_owned(), |s| {
+                        format!(
+                            "{} ({})",
+                            s.index,
+                            [s.language.clone(), s.title.clone()]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+            };
+            let subtitle = p.subtitles_visible.then_some(p.subtitle_index).flatten();
+            eprintln!(
+                "rpv: faixas áudio={} legenda={}",
+                name(p.audio_index),
+                name(subtitle)
+            );
+        }
+    }
+    /// What a key does, and the quick notice it leaves on screen.
+    fn key(&mut self, el: &ActiveEventLoop, action: KeyAction) {
+        use rpv::ui::Notice;
+        let notice = match action {
+            KeyAction::ClosePanel => {
+                self.ui.panel = rpv::ui::Panel::None;
+                None
             }
+            KeyAction::Quit => {
+                el.exit();
+                None
+            }
+            KeyAction::Pause => {
+                self.toggle_pause();
+                None
+            }
+            KeyAction::Seek(seconds) => {
+                self.seek_by(el, f64::from(seconds));
+                Some(Notice::Seek(seconds))
+            }
+            KeyAction::CycleAudio => {
+                self.selection_clock.reset();
+                if let Some(p) = &mut self.playback
+                    && let Err(e) = p.cycle_audio()
+                {
+                    return self.fail(el, e);
+                }
+                self.log_tracks();
+                Some(Notice::Audio)
+            }
+            KeyAction::CycleSubtitle => {
+                if let Some(p) = &mut self.playback
+                    && let Err(e) = p.cycle_subtitle()
+                {
+                    return self.fail(el, e);
+                }
+                self.log_tracks();
+                Some(Notice::Subtitle)
+            }
+            KeyAction::ToggleSubtitles => {
+                if let Some(p) = &mut self.playback {
+                    p.subtitles_visible = !p.subtitles_visible;
+                }
+                self.log_tracks();
+                Some(Notice::Subtitle)
+            }
+            KeyAction::Mute => {
+                if let Some(p) = &mut self.playback {
+                    p.audio.mute();
+                }
+                Some(Notice::Volume)
+            }
+            KeyAction::Volume(steps) => {
+                if let Some(p) = &mut self.playback {
+                    p.audio.volume(0.05 * steps as f32);
+                }
+                Some(Notice::Volume)
+            }
+            KeyAction::Next => {
+                self.adjacent(el, 1);
+                None
+            }
+            KeyAction::Prev => {
+                self.adjacent(el, -1);
+                None
+            }
+            KeyAction::Fullscreen => {
+                self.toggle_fullscreen();
+                None
+            }
+            KeyAction::Panel(panel) => {
+                self.ui.toggle(panel);
+                None
+            }
+        };
+        if let Some(notice) = notice {
+            self.ui.notify(notice, Instant::now());
         }
     }
     fn adjacent(&mut self, el: &ActiveEventLoop, delta: isize) {
@@ -328,6 +512,8 @@ impl App {
                 self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
                 self.overlay_key.clear();
                 self.ui_file = None;
+                self.rate = Default::default();
+                self.last_picture = None;
                 if let Err(e) = p.start_buffering() {
                     return self.fail(el, e);
                 }
@@ -404,6 +590,11 @@ impl App {
                     (position * 1e9) as i64,
                     self.paused || self.preroll,
                 );
+                if self.last_picture != Some(frame.identity()) {
+                    self.last_picture = Some(frame.identity());
+                    self.rate
+                        .picture(rpv::playback::seconds(frame.pts(), media.time_base));
+                }
                 let fixture = self
                     .opts
                     .ui_test
@@ -424,17 +615,35 @@ impl App {
                     .is_some_and(|w| w.fullscreen().is_some());
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
-                } else if visible {
+                } else if visible || self.ui.notice_at(now).is_some() {
                     let file = self
                         .ui_file
                         .get_or_insert_with(|| UiFile::new(self.opts.file.as_deref(), media));
+                    let facts = (self.ui.panel == rpv::ui::Panel::Info).then(|| {
+                        media_facts(
+                            file,
+                            media,
+                            frame,
+                            self.rate.rate(),
+                            rpv::ui::data::ScreenFacts {
+                                width: screen.width,
+                                height: screen.height,
+                                refresh_hz: gpu
+                                    .known_refresh_ns()
+                                    .map(|ns| (1e11 / ns as f64).round() / 100.0),
+                                hdr: gpu.output_hdr(),
+                            },
+                        )
+                    });
                     Some(ui_frame(
                         &self.ui,
+                        &self.hits,
                         file,
                         media,
+                        facts.as_ref(),
                         position,
                         (screen.width, screen.height),
-                        self.paused,
+                        (now, self.paused),
                         fullscreen,
                     ))
                 } else {
@@ -497,9 +706,13 @@ impl App {
                     "{}x{}:{text}:{:?}",
                     screen.width,
                     screen.height,
-                    ui_frame
-                        .as_ref()
-                        .map(|f| (f.state.hover, f.state.panel, &f.data))
+                    ui_frame.as_ref().map(|f| (
+                        f.state.hover,
+                        f.state.panel,
+                        f.state.notice.map(|n| n.0),
+                        f.state.visible_until.is_some(),
+                        &f.data
+                    ))
                 );
                 let video_height = (frame.height() as f64
                     * (screen.width as f64 / frame.width() as f64)
@@ -591,20 +804,7 @@ impl App {
                             None
                         }
                     };
-                    let metadata =
-                        frame
-                            .metadata()
-                            .resolve(match frame {
-                                rpv::playback::Frame::Cpu(f) => f.format.bit_depth(),
-                                rpv::playback::Frame::Gpu(f) => if f.format
-                                    == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-                                {
-                                    10
-                                } else {
-                                    8
-                                },
-                            })
-                            .metadata;
+                    let metadata = frame.metadata().resolve(frame_bits(frame)).metadata;
                     let source = rpv::hdr_output::Source {
                         transfer: metadata.color.value.transfer,
                         max_cll: metadata.light.and_then(|l| l.value.max_cll).map(u32::from),
@@ -708,26 +908,96 @@ impl App {
     }
 }
 
-/// The interface over the playing file at `position`.
-fn ui_frame(
-    state: &rpv::ui::UiState,
+/// Bit depth of a decoded picture.
+fn frame_bits(frame: &rpv::playback::Frame) -> u8 {
+    match frame {
+        rpv::playback::Frame::Cpu(f) => f.format.bit_depth(),
+        rpv::playback::Frame::Gpu(f) => {
+            if f.format == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
+                10
+            } else {
+                8
+            }
+        }
+    }
+}
+
+/// What the information panel says about the file, the picture on screen and the output.
+fn media_facts(
     file: &UiFile,
     media: &rpv::playback::Playback,
-    position: f64,
-    screen: (u32, u32),
-    paused: bool,
-    fullscreen: bool,
-) -> rpv::overlay::UiFrame {
-    let duration = media.duration().map(|d| d.as_secs_f64());
-    let track = |index: Option<u32>| {
-        index
-            .and_then(|i| media.demux.streams().iter().find(|s| s.index == i))
-            .map(|s| (&s.language, &s.title))
-    };
+    frame: &rpv::playback::Frame,
+    frame_rate: Option<f64>,
+    screen: rpv::ui::data::ScreenFacts,
+) -> rpv::ui::data::MediaFacts {
+    use rpv::ui::data::{AudioFacts, MediaFacts, VideoFacts, codec_name, color_text, video_codec};
+    let streams = media.demux.streams();
+    let stream = |index: Option<u32>| index.and_then(|i| streams.iter().find(|s| s.index == i));
+    let video = stream(Some(media.video_index)).map(|s| {
+        let bits = frame_bits(frame);
+        let color = frame.metadata().resolve(bits).metadata.color.value;
+        VideoFacts {
+            codec: video_codec(s),
+            width: frame.width(),
+            height: frame.height(),
+            frame_rate,
+            bits: Some(bits),
+            color: color_text(color.primaries, color.transfer),
+            hardware: Some(matches!(frame, rpv::playback::Frame::Gpu(_))),
+        }
+    });
+    let audio = stream(media.audio_index).map(|s| AudioFacts {
+        codec: codec_name(&s.codec),
+        channels: s.channels,
+        sample_rate: s.sample_rate,
+    });
     let subtitle = media
         .subtitles_visible
-        .then(|| track(media.subtitle_index))
+        .then(|| stream(media.subtitle_index))
+        .flatten()
+        .map(|s| codec_name(&s.codec));
+    MediaFacts {
+        file_name: file.file_name.clone(),
+        container: file.container.map(str::to_owned),
+        size_bytes: file.size,
+        duration: media.duration().map(|d| d.as_secs_f64()),
+        video,
+        audio,
+        subtitle,
+        has_subtitles: streams
+            .iter()
+            .any(|s| s.kind == rpv_core::StreamKind::Subtitle),
+        screen: Some(screen),
+    }
+}
+
+/// The interface over the playing file at `position`. `hits` are the click areas on screen,
+/// which snap the cursor over a panel entry to that entry.
+#[allow(clippy::too_many_arguments)]
+fn ui_frame(
+    state: &rpv::ui::UiState,
+    hits: &[rpv::ui::HitRect],
+    file: &UiFile,
+    media: &rpv::playback::Playback,
+    facts: Option<&rpv::ui::data::MediaFacts>,
+    position: f64,
+    screen: (u32, u32),
+    (now, paused): (Instant, bool),
+    fullscreen: bool,
+) -> rpv::overlay::UiFrame {
+    use rpv::ui::Action;
+    let duration = media.duration().map(|d| d.as_secs_f64());
+    let streams = media.demux.streams();
+    let track = |index: Option<u32>| {
+        index
+            .and_then(|i| streams.iter().find(|s| s.index == i))
+            .map(|s| (&s.language, &s.title))
+    };
+    let shown_subtitle = media
+        .subtitles_visible
+        .then_some(media.subtitle_index)
         .flatten();
+    let subtitle = track(shown_subtitle);
     let (volume, muted) = media.audio.level();
     // The line moves in steps of a pixel and a quarter second, the clock in whole seconds:
     // the larger of the two never shows a second early nor moves the line between steps.
@@ -736,15 +1006,25 @@ fn ui_frame(
         Some(d) => (bar_progress(position, Some(d), screen.0) * d).max(seconds.min(d)),
         None => seconds,
     };
+    // Only the cursor over the line or over a panel entry changes the picture: keep the
+    // line's column, or the entry's center.
+    let hover = state.hover.and_then(|at| {
+        if rpv::ui::layout::over_progress(screen, at) {
+            return Some((at.0.floor() + 0.5, screen.1 as f32 - 1.0));
+        }
+        let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
+        matches!(hit.action, Action::Audio(_) | Action::Subtitle(_)).then(|| {
+            let r = hit.rect;
+            (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
+        })
+    });
     rpv::overlay::UiFrame {
         state: rpv::ui::UiState {
-            // Only the cursor over the line changes the picture: keep its column alone.
-            hover: state
-                .hover
-                .filter(|&at| rpv::ui::layout::over_progress(screen, at))
-                .map(|(x, _)| (x.floor() + 0.5, screen.1 as f32 - 1.0)),
+            visible_until: state.visible_until.filter(|t| now < *t),
+            hover,
             panel: state.panel,
-            ..Default::default()
+            notice: state.notice.filter(|(_, until)| now < *until),
+            next: None,
         },
         data: rpv::ui::UiData {
             episode: file.episode.clone(),
@@ -758,6 +1038,17 @@ fn ui_frame(
             paused,
             clock: rpv::ui::ClockTime::now(),
             fullscreen,
+            audio: rpv::ui::data::track_items(
+                streams,
+                rpv_core::StreamKind::Audio,
+                media.audio_index,
+            ),
+            subtitles: rpv::ui::data::track_items(
+                streams,
+                rpv_core::StreamKind::Subtitle,
+                shown_subtitle,
+            ),
+            info: facts.map_or(Vec::new(), rpv::ui::data::info_rows),
         },
     }
 }
@@ -940,56 +1231,11 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                match event.logical_key.as_ref() {
-                    // Esc closes an open panel before it closes the player.
-                    Key::Named(NamedKey::Escape) if self.ui.panel != rpv::ui::Panel::None => {
-                        self.ui.panel = rpv::ui::Panel::None;
-                    }
-                    Key::Named(NamedKey::Escape) | Key::Character("q") => el.exit(),
-                    Key::Named(NamedKey::Space) | Key::Character("p") => self.toggle_pause(),
-                    Key::Named(NamedKey::ArrowLeft) => self.seek_by(el, -5.0),
-                    Key::Named(NamedKey::ArrowRight) => self.seek_by(el, 5.0),
-                    Key::Named(NamedKey::ArrowDown) => self.seek_by(el, -60.0),
-                    Key::Named(NamedKey::ArrowUp) => self.seek_by(el, 60.0),
-                    Key::Character("#") => {
-                        self.selection_clock.reset();
-                        if let Some(p) = &mut self.playback
-                            && let Err(e) = p.cycle_audio()
-                        {
-                            self.fail(el, e);
-                        }
-                    }
-                    Key::Character("j") => {
-                        if let Some(p) = &mut self.playback
-                            && let Err(e) = p.cycle_subtitle()
-                        {
-                            self.fail(el, e);
-                        }
-                    }
-                    Key::Character("v") => {
-                        if let Some(p) = &mut self.playback {
-                            p.subtitles_visible = !p.subtitles_visible;
-                        }
-                    }
-                    Key::Character("m") => {
-                        if let Some(p) = &mut self.playback {
-                            p.audio.mute();
-                        }
-                    }
-                    Key::Character("9") => {
-                        if let Some(p) = &mut self.playback {
-                            p.audio.volume(-0.05);
-                        }
-                    }
-                    Key::Character("0") => {
-                        if let Some(p) = &mut self.playback {
-                            p.audio.volume(0.05);
-                        }
-                    }
-                    Key::Character(">") => self.adjacent(el, 1),
-                    Key::Character("<") => self.adjacent(el, -1),
-                    Key::Character("f") => self.toggle_fullscreen(),
-                    _ => {}
+                if let Some(action) = key_action(
+                    event.logical_key.as_ref(),
+                    self.ui.panel != rpv::ui::Panel::None,
+                ) {
+                    self.key(el, action);
                 }
             }
             WindowEvent::RedrawRequested => self.frame(el),
@@ -1061,6 +1307,8 @@ fn main() -> ExitCode {
         hits: Vec::new(),
         ui_file: None,
         wheel_pixels: 0.0,
+        rate: Default::default(),
+        last_picture: None,
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
@@ -1167,9 +1415,44 @@ mod subtitle_clock_tests {
         assert!(args(&["movie.mkv"]).unwrap().ui_test.is_none());
         let opts = args(&["--ui-test", "pausa", "movie.mkv"]).unwrap();
         assert_eq!(opts.ui_test, Some(rpv::ui::Screen::Pausa));
-        assert!(args(&["--ui-test", "faixas", "movie.mkv"]).is_err());
+        let opts = args(&["--ui-test", "faixas", "movie.mkv"]).unwrap();
+        assert_eq!(opts.ui_test, Some(rpv::ui::Screen::Faixas));
+        assert!(args(&["--ui-test", "config", "movie.mkv"]).is_err());
         assert!(args(&["--ui-test", "x", "movie.mkv"]).is_err());
         assert!(args(&["movie.mkv", "--ui-test"]).is_err());
+    }
+    #[test]
+    fn mpv_keys_keep_their_meaning_and_the_panels_get_tab_and_i() {
+        use KeyAction::*;
+        use rpv::ui::Panel as P;
+        let k = |key: Key<&str>| key_action(key, false);
+        let named = |n| Key::Named(n);
+        let ch = Key::Character;
+        // The mpv keys the player already had.
+        assert_eq!(k(named(NamedKey::Escape)), Some(Quit));
+        assert_eq!(k(ch("q")), Some(Quit));
+        assert_eq!(k(named(NamedKey::Space)), Some(Pause));
+        assert_eq!(k(ch("p")), Some(Pause));
+        assert_eq!(k(named(NamedKey::ArrowLeft)), Some(Seek(-5)));
+        assert_eq!(k(named(NamedKey::ArrowRight)), Some(Seek(5)));
+        assert_eq!(k(named(NamedKey::ArrowDown)), Some(Seek(-60)));
+        assert_eq!(k(named(NamedKey::ArrowUp)), Some(Seek(60)));
+        assert_eq!(k(ch("#")), Some(CycleAudio));
+        assert_eq!(k(ch("j")), Some(CycleSubtitle));
+        assert_eq!(k(ch("v")), Some(ToggleSubtitles));
+        assert_eq!(k(ch("m")), Some(Mute));
+        assert_eq!(k(ch("9")), Some(Volume(-1)));
+        assert_eq!(k(ch("0")), Some(Volume(1)));
+        assert_eq!(k(ch(">")), Some(Next));
+        assert_eq!(k(ch("<")), Some(Prev));
+        assert_eq!(k(ch("f")), Some(Fullscreen));
+        // The new ones, and Esc closing a panel before the player.
+        assert_eq!(k(named(NamedKey::Tab)), Some(Panel(P::Tracks)));
+        assert_eq!(k(ch("I")), Some(Panel(P::Info)));
+        assert_eq!(k(ch("i")), Some(Panel(P::Info)));
+        assert_eq!(key_action(named(NamedKey::Escape), true), Some(ClosePanel));
+        assert_eq!(key_action(ch("q"), true), Some(Quit));
+        assert_eq!(k(ch("x")), None);
     }
     #[test]
     fn subtitles_follow_the_selected_frame_across_the_half_refresh_cutoff() {

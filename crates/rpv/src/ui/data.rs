@@ -53,8 +53,28 @@ impl ClockTime {
     }
 }
 
-/// Everything the interface draws that comes from the player.
+/// One entry of the tracks panel.
 #[derive(Clone, Debug, PartialEq)]
+pub struct TrackItem {
+    /// The stream index; `None` is the "Sem legenda" entry.
+    pub id: Option<u32>,
+    /// Language, else track title: "Português".
+    pub name: String,
+    /// What tells tracks of one language apart: "Álamo AC3 2.0", "Dekinai · ASS".
+    pub detail: Option<String>,
+    pub active: bool,
+}
+
+/// One row of the information panel: "Vídeo", "H.264 High 10", "1280×720 · …".
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoRow {
+    pub label: String,
+    pub value: String,
+    pub detail: Option<String>,
+}
+
+/// Everything the interface draws that comes from the player.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiData {
     pub episode: Episode,
     /// Episodes of the series in the folder.
@@ -70,6 +90,12 @@ pub struct UiData {
     pub paused: bool,
     pub clock: ClockTime,
     pub fullscreen: bool,
+    /// Audio streams for the tracks panel and the audio notice.
+    pub audio: Vec<TrackItem>,
+    /// Subtitle streams and the closing "Sem legenda" entry.
+    pub subtitles: Vec<TrackItem>,
+    /// The information panel; filled only while it is open.
+    pub info: Vec<InfoRow>,
 }
 
 impl UiData {
@@ -173,13 +199,33 @@ pub enum Panel {
     Settings,
 }
 
-/// A quick notice at the right edge (U3).
+/// A quick notice at the right edge (mockup 3): what a key just changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Notice {
+    /// Volume level, or "Mudo" while muted (`9`, `0`, `m`).
     Volume,
+    /// The audio track now playing (`#`).
     Audio,
+    /// The subtitle now shown, or "Sem legenda" (`j`, `v`).
     Subtitle,
-    Seek,
+    /// A jump of this many seconds (the arrows).
+    Seek(i32),
+}
+
+/// How long a notice stays on screen.
+pub const NOTICE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+impl Notice {
+    /// "+5 s", "−1 min": the jump of a [`Notice::Seek`].
+    pub fn seek_text(seconds: i32) -> String {
+        let sign = if seconds < 0 { '\u{2212}' } else { '+' };
+        let magnitude = seconds.unsigned_abs();
+        if magnitude >= 60 && magnitude.is_multiple_of(60) {
+            format!("{sign}{} min", magnitude / 60)
+        } else {
+            format!("{sign}{magnitude} s")
+        }
+    }
 }
 
 /// Countdown to the next episode (U4).
@@ -208,6 +254,389 @@ impl UiState {
     /// Shown while the mouse moved recently, while paused and while a panel is open.
     pub fn visible(&self, now: Instant, paused: bool) -> bool {
         paused || self.panel != Panel::None || self.visible_until.is_some_and(|t| now < t)
+    }
+    /// Shows `notice` for [`NOTICE`] from `now`, replacing the one on screen.
+    pub fn notify(&mut self, notice: Notice, now: Instant) {
+        self.notice = Some((notice, now + NOTICE));
+    }
+    /// The notice still on screen at `now`.
+    pub fn notice_at(&self, now: Instant) -> Option<Notice> {
+        self.notice
+            .filter(|(_, until)| now < *until)
+            .map(|(n, _)| n)
+    }
+    /// Opens `panel`, or closes it when it is the open one.
+    pub fn toggle(&mut self, panel: Panel) {
+        self.panel = if self.panel == panel {
+            Panel::None
+        } else {
+            panel
+        };
+    }
+}
+
+/// Short codec names: "H.264", "AC-3", "ASS".
+pub fn codec_name(codec: &rpv_core::Codec) -> String {
+    use rpv_core::Codec::*;
+    match codec {
+        H264 => "H.264",
+        Hevc => "HEVC",
+        Av1 => "AV1",
+        Vp9 => "VP9",
+        Vp8 => "VP8",
+        Mpeg2 => "MPEG-2",
+        Mpeg1 => "MPEG-1",
+        Mpeg4Asp => "MPEG-4",
+        Vc1 => "VC-1",
+        Theora => "Theora",
+        ProRes => "ProRes",
+        Aac => "AAC",
+        Ac3 => "AC-3",
+        Eac3 => "E-AC-3",
+        Dts => "DTS",
+        TrueHd => "TrueHD",
+        Flac => "FLAC",
+        Opus => "Opus",
+        Vorbis => "Vorbis",
+        Mp2 => "MP2",
+        Mp3 => "MP3",
+        Alac => "ALAC",
+        Pcm => "PCM",
+        Ass => "ASS",
+        Srt => "SRT",
+        Pgs => "PGS",
+        VobSub => "VobSub",
+        WebVtt => "WebVTT",
+        DvbSub => "DVB",
+        Other(name) => return name.to_uppercase(),
+    }
+    .to_owned()
+}
+
+/// The video codec with the profile its configuration record names: "H.264 High 10".
+pub fn video_codec(stream: &rpv_core::StreamInfo) -> String {
+    use rpv_core::Codec;
+    let e = &stream.extradata;
+    let profile = match stream.codec {
+        // avcC: version 1, then profile_idc.
+        Codec::H264 if e.len() > 1 && e[0] == 1 => match e[1] {
+            66 => Some("Baseline"),
+            77 => Some("Main"),
+            88 => Some("Extended"),
+            100 => Some("High"),
+            110 => Some("High 10"),
+            122 => Some("High 4:2:2"),
+            244 => Some("High 4:4:4"),
+            _ => None,
+        },
+        // hvcC: version 1, then profile space, tier and profile_idc in the low five bits.
+        Codec::Hevc if e.len() > 1 && e[0] == 1 => match e[1] & 0x1f {
+            1 => Some("Main"),
+            2 => Some("Main 10"),
+            3 => Some("Main Still Picture"),
+            4 => Some("RExt"),
+            _ => None,
+        },
+        // av1C: marker and version 0x81, then seq_profile in the top three bits.
+        Codec::Av1 if e.len() > 1 && e[0] == 0x81 => match e[1] >> 5 {
+            0 => Some("Main"),
+            1 => Some("High"),
+            2 => Some("Professional"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let name = codec_name(&stream.codec);
+    match profile {
+        Some(profile) => format!("{name} {profile}"),
+        None => name,
+    }
+}
+
+/// Speaker layout of `channels`: "2.0", "5.1"; other counts as "3 canais".
+pub fn channels_text(channels: u16) -> Option<String> {
+    Some(match channels {
+        0 => return None,
+        1 => "1.0".to_owned(),
+        2 => "2.0".to_owned(),
+        6 => "5.1".to_owned(),
+        8 => "7.1".to_owned(),
+        n => format!("{n} canais"),
+    })
+}
+
+/// `value` with up to `places` decimals, a comma for the point and no trailing zeros:
+/// 23.976 as "23,976", 24.0 as "24".
+pub fn decimal(value: f64, places: usize) -> String {
+    let text = format!("{value:.places$}");
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    text.replace('.', ",")
+}
+
+/// The entries of the tracks panel for the streams of `kind`, with `active` marked. Subtitles
+/// end with "Sem legenda", active when no subtitle shows.
+pub fn track_items(
+    streams: &[rpv_core::StreamInfo],
+    kind: rpv_core::StreamKind,
+    active: Option<u32>,
+) -> Vec<TrackItem> {
+    let subtitle = kind == rpv_core::StreamKind::Subtitle;
+    let mut items: Vec<TrackItem> = streams
+        .iter()
+        .filter(|s| s.kind == kind)
+        .enumerate()
+        .map(|(n, s)| {
+            let language = s.language.as_deref().and_then(language_name);
+            let codec = codec_name(&s.codec);
+            let title = s.title.clone().filter(|t| !t.trim().is_empty());
+            let (name, title) = match (language, title) {
+                (Some(language), title) => (language, title),
+                (None, Some(title)) => (title, None),
+                (None, None) => (format!("Faixa {}", n + 1), None),
+            };
+            let detail = if subtitle {
+                Some(title.map_or(codec.clone(), |t| format!("{t} · {codec}")))
+            } else {
+                title.or_else(|| {
+                    Some(match channels_text(s.channels) {
+                        Some(layout) => format!("{codec} {layout}"),
+                        None => codec,
+                    })
+                })
+            };
+            TrackItem {
+                id: Some(s.index),
+                name,
+                detail,
+                active: active == Some(s.index),
+            }
+        })
+        .collect();
+    if subtitle {
+        items.push(TrackItem {
+            id: None,
+            name: "Sem legenda".to_owned(),
+            detail: None,
+            active: active.is_none(),
+        });
+    }
+    items
+}
+
+/// What the information panel says about the open file, the picture and the screen. Each
+/// field the player does not know stays `None` and its text is left out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaFacts {
+    pub file_name: String,
+    pub container: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub duration: Option<f64>,
+    pub video: Option<VideoFacts>,
+    pub audio: Option<AudioFacts>,
+    /// Codec of the subtitle on screen.
+    pub subtitle: Option<String>,
+    /// The file has subtitle streams (none showing reads "Sem legenda").
+    pub has_subtitles: bool,
+    pub screen: Option<ScreenFacts>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoFacts {
+    /// "H.264 High 10".
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: Option<f64>,
+    pub bits: Option<u8>,
+    /// "BT.709", "BT.2020 PQ".
+    pub color: Option<String>,
+    /// Decoded by the graphics card (`true`) or the processor.
+    pub hardware: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioFacts {
+    /// "AC-3".
+    pub codec: String,
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenFacts {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: Option<f64>,
+    pub hdr: bool,
+}
+
+/// File size in binary units labelled as people read them: "524 MB", "1,4 GB".
+pub fn size_text(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib >= 1024.0 {
+        format!("{} GB", decimal(mib / 1024.0, 1))
+    } else if mib >= 1.0 {
+        format!("{} MB", mib.round())
+    } else {
+        format!("{} KB", (bytes as f64 / 1024.0).ceil())
+    }
+}
+
+/// "BT.709", "BT.2020 PQ" from H.273 colour primaries and transfer codes.
+pub fn color_text(primaries: u16, transfer: u16) -> Option<String> {
+    let primaries = match primaries {
+        1 => "BT.709",
+        5 | 6 => "BT.601",
+        9 => "BT.2020",
+        11 | 12 => "P3",
+        _ => return None,
+    };
+    Some(match transfer {
+        16 => format!("{primaries} PQ"),
+        18 => format!("{primaries} HLG"),
+        _ => primaries.to_owned(),
+    })
+}
+
+/// The rows of the information panel (mockup 5).
+pub fn info_rows(facts: &MediaFacts) -> Vec<InfoRow> {
+    let join = |parts: Vec<Option<String>>| {
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    };
+    let mut rows = vec![InfoRow {
+        label: "Arquivo".into(),
+        value: facts.file_name.clone(),
+        detail: join(vec![
+            facts.container.clone(),
+            facts.size_bytes.map(size_text),
+            facts.duration.map(|d| time_text(d, Some(d))),
+        ]),
+    }];
+    if let Some(v) = &facts.video {
+        rows.push(InfoRow {
+            label: "Vídeo".into(),
+            value: v.codec.clone(),
+            detail: join(vec![
+                (v.width > 0 && v.height > 0).then(|| format!("{}×{}", v.width, v.height)),
+                v.frame_rate.map(|r| format!("{} quadros/s", decimal(r, 3))),
+                v.bits.map(|b| format!("{b} bits")),
+                v.color.clone(),
+                v.hardware.map(|gpu| {
+                    if gpu {
+                        "decodificado na placa de vídeo"
+                    } else {
+                        "decodificado no processador"
+                    }
+                    .to_owned()
+                }),
+            ]),
+        });
+    }
+    if let Some(a) = &facts.audio {
+        let value = match channels_text(a.channels) {
+            Some(layout) => format!("{} {layout}", a.codec),
+            None => a.codec.clone(),
+        };
+        rows.push(InfoRow {
+            label: "Áudio".into(),
+            value,
+            detail: (a.sample_rate > 0)
+                .then(|| format!("{} kHz", decimal(f64::from(a.sample_rate) / 1000.0, 1))),
+        });
+    }
+    match (&facts.subtitle, facts.has_subtitles) {
+        (Some(codec), _) => rows.push(InfoRow {
+            label: "Legenda".into(),
+            value: codec.clone(),
+            detail: None,
+        }),
+        (None, true) => rows.push(InfoRow {
+            label: "Legenda".into(),
+            value: "Sem legenda".into(),
+            detail: None,
+        }),
+        (None, false) => {}
+    }
+    if let Some(s) = &facts.screen {
+        rows.push(InfoRow {
+            label: "Tela".into(),
+            value: format!("{}×{}", s.width, s.height),
+            detail: join(vec![
+                s.refresh_hz.map(|hz| format!("{} Hz", decimal(hz, 2))),
+                Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
+            ]),
+        });
+    }
+    rows
+}
+
+/// Frame rate measured from the pictures on screen: the mean of the steps between them,
+/// leaving out steps where the player skipped a picture (over 1.5 times the shortest), snapped
+/// to the broadcast rate it is within 0.2 % of. Timestamps in whole milliseconds alternate
+/// 41 and 42 ms at 23.976, so a single step cannot tell the rate.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RateMeter {
+    last: Option<f64>,
+    steps: std::collections::VecDeque<f64>,
+}
+
+impl RateMeter {
+    /// Steps needed before the rate is told, and the most kept.
+    const ENOUGH: usize = 24;
+    const KEPT: usize = 240;
+
+    /// A new picture at `seconds`. A step back or a jump over a second (a seek) starts over.
+    pub fn picture(&mut self, seconds: f64) {
+        match self.last {
+            Some(last) if seconds > last && seconds - last <= 1.0 => {
+                if self.steps.len() == Self::KEPT {
+                    self.steps.pop_front();
+                }
+                self.steps.push_back(seconds - last);
+            }
+            Some(last) if seconds == last => return,
+            _ => self.steps.clear(),
+        }
+        self.last = Some(seconds);
+    }
+    pub fn rate(&self) -> Option<f64> {
+        let shortest = self.steps.iter().copied().fold(f64::INFINITY, f64::min);
+        let kept: Vec<f64> = self
+            .steps
+            .iter()
+            .copied()
+            .filter(|s| *s <= shortest * 1.5)
+            .collect();
+        if kept.len() < Self::ENOUGH {
+            return None;
+        }
+        let rate = kept.len() as f64 / kept.iter().sum::<f64>();
+        const STANDARD: [f64; 12] = [
+            24000.0 / 1001.0,
+            24.0,
+            25.0,
+            30000.0 / 1001.0,
+            30.0,
+            48.0,
+            50.0,
+            60000.0 / 1001.0,
+            60.0,
+            100.0,
+            120000.0 / 1001.0,
+            120.0,
+        ];
+        Some(
+            STANDARD
+                .into_iter()
+                .find(|s| (rate / s - 1.0).abs() < 0.002)
+                .unwrap_or(rate),
+        )
     }
 }
 
@@ -242,6 +671,7 @@ mod tests {
             paused: false,
             clock: ClockTime { hour, minute },
             fullscreen: true,
+            ..Default::default()
         };
         // The two mockups: 10:55 of 23:17 at 11:32, and 05:12 of 23:17 at 11:20.
         assert_eq!(data(655.0, 11, 32).ends_at().unwrap().text(), "11:44");
@@ -287,5 +717,229 @@ mod tests {
         assert!(!state.visible(start + IDLE, false));
         state.panel = Panel::Info;
         assert!(state.visible(start + IDLE * 3, false));
+    }
+
+    #[test]
+    fn a_notice_shows_for_its_time_and_the_next_one_replaces_it() {
+        let start = Instant::now();
+        let mut state = UiState::default();
+        assert_eq!(state.notice_at(start), None);
+        state.notify(Notice::Volume, start);
+        assert_eq!(state.notice_at(start), Some(Notice::Volume));
+        assert_eq!(state.notice_at(start + NOTICE / 2), Some(Notice::Volume));
+        assert_eq!(state.notice_at(start + NOTICE), None);
+        // A notice does not show the controls by itself.
+        assert!(!state.visible(start, false));
+        state.notify(Notice::Seek(5), start + NOTICE / 2);
+        assert_eq!(state.notice_at(start + NOTICE), Some(Notice::Seek(5)));
+        assert_eq!(state.notice_at(start + NOTICE / 2 + NOTICE), None);
+        assert_eq!(Notice::seek_text(5), "+5 s");
+        assert_eq!(Notice::seek_text(-5), "\u{2212}5 s");
+        assert_eq!(Notice::seek_text(60), "+1 min");
+        assert_eq!(Notice::seek_text(-60), "\u{2212}1 min");
+        state.toggle(Panel::Tracks);
+        assert_eq!(state.panel, Panel::Tracks);
+        state.toggle(Panel::Info);
+        assert_eq!(state.panel, Panel::Info);
+        state.toggle(Panel::Info);
+        assert_eq!(state.panel, Panel::None);
+    }
+
+    fn stream(
+        index: u32,
+        kind: rpv_core::StreamKind,
+        codec: rpv_core::Codec,
+        language: Option<&str>,
+        title: Option<&str>,
+    ) -> rpv_core::StreamInfo {
+        rpv_core::StreamInfo {
+            index,
+            kind,
+            codec,
+            time_base: rpv_core::Rational { num: 1, den: 1000 },
+            language: language.map(Into::into),
+            title: title.map(Into::into),
+            default: false,
+            forced: false,
+            extradata: Vec::new(),
+            width: 0,
+            height: 0,
+            sample_rate: 48000,
+            channels: 2,
+        }
+    }
+
+    /// Bokurano 18's streams as ffprobe lists them.
+    fn bokurano() -> Vec<rpv_core::StreamInfo> {
+        use rpv_core::{Codec, StreamKind};
+        let mut video = stream(0, StreamKind::Video, Codec::H264, None, Some("Yurasyk"));
+        // avcC: version 1, profile 110 (High 10), compatibility, level 5.1.
+        video.extradata = vec![1, 110, 0, 51, 0xff, 0xe1];
+        vec![
+            video,
+            stream(
+                1,
+                StreamKind::Audio,
+                Codec::Ac3,
+                Some("por"),
+                Some("Álamo AC3 2.0"),
+            ),
+            stream(
+                2,
+                StreamKind::Audio,
+                Codec::Ac3,
+                Some("jpn"),
+                Some("Japonês AC3 2.0"),
+            ),
+            stream(
+                3,
+                StreamKind::Subtitle,
+                Codec::Ass,
+                Some("por"),
+                Some("Joseph, Hakamatsu & markubex"),
+            ),
+            stream(
+                4,
+                StreamKind::Subtitle,
+                Codec::Ass,
+                Some("eng"),
+                Some("Dekinai"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn tracks_read_like_mockup_four() {
+        use rpv_core::StreamKind;
+        let streams = bokurano();
+        let (_, fixture, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
+        assert_eq!(
+            track_items(&streams, StreamKind::Audio, Some(1)),
+            fixture.audio
+        );
+        assert_eq!(
+            track_items(&streams, StreamKind::Subtitle, Some(3)),
+            fixture.subtitles
+        );
+        let off = track_items(&streams, StreamKind::Subtitle, None);
+        assert_eq!(
+            off.iter()
+                .filter(|t| t.active)
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [None]
+        );
+        // Without language or title: numbered, with the codec and layout.
+        let bare = vec![stream(
+            7,
+            StreamKind::Audio,
+            rpv_core::Codec::Opus,
+            None,
+            None,
+        )];
+        let items = track_items(&bare, StreamKind::Audio, None);
+        assert_eq!(items[0].name, "Faixa 1");
+        assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
+        assert!(!items[0].active);
+    }
+
+    #[test]
+    fn information_reads_like_mockup_five_with_what_the_player_knows() {
+        let streams = bokurano();
+        let facts = MediaFacts {
+            file_name: "Bokurano 18 - Realidade.mkv".into(),
+            container: None,
+            size_bytes: Some(548_928_626),
+            duration: Some(1397.984),
+            video: Some(VideoFacts {
+                codec: video_codec(&streams[0]),
+                width: 1280,
+                height: 720,
+                frame_rate: Some(24000.0 / 1001.0),
+                bits: None,
+                color: None,
+                hardware: Some(false),
+            }),
+            audio: Some(AudioFacts {
+                codec: codec_name(&streams[1].codec),
+                channels: 2,
+                sample_rate: 48000,
+            }),
+            subtitle: Some(codec_name(&streams[3].codec)),
+            has_subtitles: true,
+            screen: Some(ScreenFacts {
+                width: 2560,
+                height: 1440,
+                refresh_hz: Some(165.0),
+                hdr: false,
+            }),
+        };
+        // The mockup rounded the size up; the file has 548 928 626 bytes, 523.5 MiB.
+        let (_, fixture, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        let mut rows = info_rows(&facts);
+        assert_eq!(rows[0].detail.as_deref(), Some("523 MB · 23:17"));
+        rows[0].detail = Some("524 MB · 23:17".into());
+        assert_eq!(rows, fixture.info);
+        // What the mockup leaves out is added when known, and dropped when not.
+        let mut more = facts.clone();
+        more.container = Some("Matroska".into());
+        let video = more.video.as_mut().unwrap();
+        video.bits = Some(10);
+        video.color = color_text(1, 1);
+        video.hardware = Some(true);
+        let rows = info_rows(&more);
+        assert_eq!(rows[0].detail.as_deref(), Some("Matroska · 523 MB · 23:17"));
+        assert_eq!(
+            rows[1].detail.as_deref(),
+            Some("1280×720 · 23,976 quadros/s · 10 bits · BT.709 · decodificado na placa de vídeo")
+        );
+        let mut less = facts.clone();
+        less.video.as_mut().unwrap().frame_rate = None;
+        less.screen.as_mut().unwrap().refresh_hz = None;
+        less.subtitle = None;
+        less.size_bytes = None;
+        let rows = info_rows(&less);
+        assert_eq!(rows[0].detail.as_deref(), Some("23:17"));
+        assert_eq!(
+            rows[1].detail.as_deref(),
+            Some("1280×720 · decodificado no processador")
+        );
+        assert_eq!(rows[3].value, "Sem legenda");
+        assert_eq!(rows[4].detail.as_deref(), Some("SDR"));
+        less.has_subtitles = false;
+        assert!(info_rows(&less).iter().all(|r| r.label != "Legenda"));
+        assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));
+        assert_eq!(color_text(2, 2), None);
+        assert_eq!(size_text(1_500_000_000), "1,4 GB");
+        assert_eq!(decimal(44.1, 1), "44,1");
+        assert_eq!(decimal(59.94, 2), "59,94");
+    }
+
+    #[test]
+    fn the_frame_rate_is_the_mean_step_snapped_to_a_broadcast_rate() {
+        let mut meter = RateMeter::default();
+        // Matroska timestamps in whole milliseconds: 41 or 42 ms apart.
+        for n in 0..23 {
+            meter.picture((n as f64 * 1001.0 / 24.0).round() / 1000.0);
+        }
+        assert_eq!(meter.rate(), None);
+        for n in 23..120 {
+            meter.picture((n as f64 * 1001.0 / 24.0).round() / 1000.0);
+        }
+        assert_eq!(meter.rate(), Some(24000.0 / 1001.0));
+        // A seek starts over.
+        meter.picture(600.0);
+        assert_eq!(meter.rate(), None);
+        // Pictures the player skipped under load do not slow the rate down.
+        let mut busy = RateMeter::default();
+        for n in (0..200).filter(|n| n % 3 != 1) {
+            busy.picture((n as f64 * 1001.0 / 24.0).round() / 1000.0);
+        }
+        assert_eq!(busy.rate(), Some(24000.0 / 1001.0));
+        let mut odd = RateMeter::default();
+        for n in 0..50 {
+            odd.picture(n as f64 / 17.0);
+        }
+        assert!((odd.rate().unwrap() - 17.0).abs() < 1e-9);
     }
 }

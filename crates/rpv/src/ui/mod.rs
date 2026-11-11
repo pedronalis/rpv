@@ -8,7 +8,7 @@ pub mod episode;
 pub mod icons;
 pub mod layout;
 
-pub use data::{Chapter, ClockTime, Panel, UiData, UiState};
+pub use data::{Chapter, ClockTime, InfoRow, Notice, Panel, TrackItem, UiData, UiState};
 pub use draw::Fonts;
 pub use episode::Episode;
 pub use layout::{Action, DrawItem, HitRect, layout};
@@ -70,14 +70,14 @@ impl Screen {
         };
         if !screen.implemented() {
             return Err(format!(
-                "--ui-test: a tela \"{name}\" ainda não foi desenhada; por enquanto card, barra e pausa"
+                "--ui-test: a tela \"{name}\" ainda não foi desenhada; por enquanto card, barra, pausa, volume, faixas e info"
             ));
         }
         Ok(screen)
     }
 
     fn implemented(self) -> bool {
-        matches!(self, Screen::Card | Screen::Barra | Screen::Pausa)
+        !matches!(self, Screen::Proximo | Screen::Config)
     }
 
     /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
@@ -100,7 +100,20 @@ impl Screen {
                 },
                 true,
             ),
+            Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
+            Screen::Faixas => (312.0, ClockTime::default(), false),
             _ => return None,
+        };
+        let track = |id: u32, name: &str, detail: &str, active: bool| TrackItem {
+            id: Some(id),
+            name: name.into(),
+            detail: Some(detail.into()),
+            active,
+        };
+        let row = |label: &str, value: &str, detail: Option<&str>| InfoRow {
+            label: label.into(),
+            value: value.into(),
+            detail: detail.map(Into::into),
         };
         let data = UiData {
             episode: Episode {
@@ -128,8 +141,50 @@ impl Screen {
             paused,
             clock,
             fullscreen: true,
+            // Bokurano 18's streams, as `track_items` names them.
+            audio: vec![
+                track(1, "Português", "Álamo AC3 2.0", true),
+                track(2, "Japonês", "Japonês AC3 2.0", false),
+            ],
+            subtitles: vec![
+                track(3, "Português", "Joseph, Hakamatsu & markubex · ASS", true),
+                track(4, "Inglês", "Dekinai · ASS", false),
+                TrackItem {
+                    id: None,
+                    name: "Sem legenda".into(),
+                    detail: None,
+                    active: false,
+                },
+            ],
+            info: if self == Screen::Info {
+                vec![
+                    row(
+                        "Arquivo",
+                        "Bokurano 18 - Realidade.mkv",
+                        Some("524 MB · 23:17"),
+                    ),
+                    row(
+                        "Vídeo",
+                        "H.264 High 10",
+                        Some("1280×720 · 23,976 quadros/s · decodificado no processador"),
+                    ),
+                    row("Áudio", "AC-3 2.0", Some("48 kHz")),
+                    row("Legenda", "ASS", None),
+                    row("Tela", "2560×1440", Some("165 Hz · SDR")),
+                ]
+            } else {
+                Vec::new()
+            },
         };
         let mut state = UiState::default();
+        // The controls show on every screen but the notice, which stands alone.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
+        match self {
+            Screen::Volume => state.notice = Some((Notice::Volume, far)),
+            Screen::Faixas => state.panel = Panel::Tracks,
+            Screen::Info => state.panel = Panel::Info,
+            _ => state.visible_until = Some(far),
+        }
         if self == Screen::Barra {
             // The mockup's cursor over the line at 14:02 (842 s of 1397).
             let scale = screen.1 as f32 / 1440.0;
@@ -167,7 +222,10 @@ mod tests {
         assert_eq!(Screen::from_arg("card"), Ok(Screen::Card));
         assert_eq!(Screen::from_arg("barra"), Ok(Screen::Barra));
         assert_eq!(Screen::from_arg("pausa"), Ok(Screen::Pausa));
-        for name in ["volume", "faixas", "info", "proximo", "config"] {
+        assert_eq!(Screen::from_arg("volume"), Ok(Screen::Volume));
+        assert_eq!(Screen::from_arg("faixas"), Ok(Screen::Faixas));
+        assert_eq!(Screen::from_arg("info"), Ok(Screen::Info));
+        for name in ["proximo", "config"] {
             let error = Screen::from_arg(name).unwrap_err();
             assert!(error.contains("ainda não"), "{error}");
         }
@@ -180,16 +238,27 @@ mod tests {
 
     #[test]
     fn mockup_screens_pack_inside_the_screen_at_every_height() {
-        let mut fonts = Fonts::new(None);
-        for screen in [Screen::Barra, Screen::Pausa] {
-            for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
+        // One player session draws at one screen size, and its glyph caches keep every screen
+        // it has shown: each size starts from fresh fonts and goes through all the screens.
+        for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
+            let mut fonts = Fonts::new(None);
+            for screen in [
+                Screen::Barra,
+                Screen::Pausa,
+                Screen::Volume,
+                Screen::Faixas,
+                Screen::Info,
+            ] {
                 let words = render(screen, width, height, &mut fonts).unwrap();
                 let count = words[1] as usize;
                 let rows = (words.len() - 2 - 8 * count) / 1024;
                 // Each change of the picture uploads the atlases again: about 1100 rows
-                // (4.4 MB) at 1440 lines on 11 Nov; a jump here costs presentation time.
+                // (4.4 MB) for the controls at 1440 lines on 11 Nov, 1340 with the tracks
+                // panel's large names; a jump here costs presentation time. Glyphs grow with
+                // the square of the height, so a 2160-line screen gets a third more.
+                let budget = if height > 1440 { 2048 } else { 1536 };
                 assert!(
-                    rows <= 1536,
+                    rows <= budget,
                     "{screen:?} {width}x{height}: {rows} atlas rows"
                 );
                 for w in words[2..2 + 8 * count].as_chunks::<8>().0 {
