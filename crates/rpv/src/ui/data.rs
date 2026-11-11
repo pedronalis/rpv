@@ -96,6 +96,88 @@ pub struct UiData {
     pub subtitles: Vec<TrackItem>,
     /// The information panel; filled only while it is open.
     pub info: Vec<InfoRow>,
+    /// The settings panel; filled only while it is open.
+    pub settings: Option<SettingsView>,
+    /// The next episode while its countdown runs (mockup 6).
+    pub next: Option<NextUp>,
+}
+
+/// One language of the settings panel's preference lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LanguageChoice {
+    /// The code `rpv.conf` gets: "jpn".
+    pub code: String,
+    pub name: String,
+    /// In the preference list (numbered), or only among the open file's tracks.
+    pub ranked: bool,
+}
+
+/// What the settings panel shows (mockup 7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsView {
+    /// Preferred audio languages in order, then the file's other audio languages.
+    pub audio: Vec<LanguageChoice>,
+    pub subtitle: Vec<LanguageChoice>,
+    pub values: crate::settings::Settings,
+}
+
+/// The languages of `list`, then those of the file's `kind` streams that it lacks.
+fn language_choices(
+    list: &[String],
+    streams: &[rpv_core::StreamInfo],
+    kind: rpv_core::StreamKind,
+) -> Vec<LanguageChoice> {
+    let mut choices: Vec<LanguageChoice> = Vec::new();
+    for code in crate::settings::languages(list) {
+        // "pob" and "pt" are both Português: the first one stands for it.
+        if let Some(name) = language_name(&code)
+            && !choices.iter().any(|c| c.name == name)
+        {
+            choices.push(LanguageChoice {
+                code,
+                name,
+                ranked: true,
+            });
+        }
+    }
+    for stream in streams.iter().filter(|s| s.kind == kind) {
+        let Some(code) = stream.language.as_deref().map(str::to_lowercase) else {
+            continue;
+        };
+        let Some(name) = language_name(&code) else {
+            continue;
+        };
+        let language = crate::tracks::canonical(&code);
+        if !choices
+            .iter()
+            .any(|c| crate::tracks::canonical(&c.code) == language || c.name == name)
+        {
+            choices.push(LanguageChoice {
+                code,
+                name,
+                ranked: false,
+            });
+        }
+    }
+    choices
+}
+
+impl SettingsView {
+    pub fn new(values: &crate::settings::Settings, streams: &[rpv_core::StreamInfo]) -> Self {
+        use rpv_core::StreamKind;
+        Self {
+            audio: language_choices(&values.audio_lang, streams, StreamKind::Audio),
+            subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle),
+            values: values.clone(),
+        }
+    }
+}
+
+/// The episode a countdown opens, and the seconds left in quarter seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextUp {
+    pub episode: Episode,
+    pub remaining: f32,
 }
 
 impl UiData {
@@ -210,6 +292,8 @@ pub enum Notice {
     Subtitle,
     /// A jump of this many seconds (the arrows).
     Seek(i32),
+    /// A changed setting could not be written to `rpv.conf`.
+    NotSaved,
 }
 
 /// How long a notice stays on screen.
@@ -228,10 +312,31 @@ impl Notice {
     }
 }
 
-/// Countdown to the next episode (U4).
+/// How long the next episode waits at the end of one.
+pub const COUNTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Countdown to the next episode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Countdown {
     pub until: Instant,
+}
+
+impl Countdown {
+    /// A countdown of [`COUNTDOWN`] from `now`.
+    pub fn start(now: Instant) -> Self {
+        Self {
+            until: now + COUNTDOWN,
+        }
+    }
+    /// Seconds left at `now`, rounded up to a quarter second: the picture changes four times
+    /// a second, and 0 only once the time is up.
+    pub fn remaining(&self, now: Instant) -> f32 {
+        let left = self.until.saturating_duration_since(now).as_secs_f32();
+        (left * 4.0).ceil() / 4.0
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
 }
 
 /// Interface state owned by the player loop.
@@ -717,6 +822,45 @@ mod tests {
         assert!(!state.visible(start + IDLE, false));
         state.panel = Panel::Info;
         assert!(state.visible(start + IDLE * 3, false));
+    }
+
+    #[test]
+    fn the_countdown_starts_at_ten_steps_in_quarter_seconds_and_expires() {
+        let now = Instant::now();
+        let countdown = Countdown::start(now);
+        assert_eq!(countdown.remaining(now), 10.0);
+        assert!(!countdown.expired(now));
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(countdown.remaining(now + ms(1)), 10.0);
+        assert_eq!(countdown.remaining(now + ms(250)), 9.75);
+        assert_eq!(countdown.remaining(now + ms(2100)), 8.0);
+        assert_eq!(countdown.remaining(now + ms(9999)), 0.25);
+        assert_eq!(countdown.remaining(now + COUNTDOWN), 0.0);
+        assert!(countdown.expired(now + COUNTDOWN));
+        assert_eq!(countdown.remaining(now + ms(20_000)), 0.0);
+    }
+
+    #[test]
+    fn the_settings_view_lists_preferred_languages_then_the_files_others() {
+        let values = crate::settings::Settings {
+            audio_lang: crate::settings::language_list("por,pt,eng"),
+            sub_lang: crate::settings::language_list("pob,pt,eng,en"),
+            ..Default::default()
+        };
+        let view = SettingsView::new(&values, &bokurano());
+        fn names(list: &[LanguageChoice]) -> Vec<(&str, bool)> {
+            list.iter().map(|l| (l.name.as_str(), l.ranked)).collect()
+        }
+        assert_eq!(
+            names(&view.audio),
+            [("Português", true), ("Inglês", true), ("Japonês", false)]
+        );
+        // "pob" and "pt" both read Português: once.
+        assert_eq!(
+            names(&view.subtitle),
+            [("Português", true), ("Inglês", true)]
+        );
+        assert_eq!(view.audio[2].code, "jpn");
     }
 
     #[test]

@@ -8,7 +8,10 @@ pub mod episode;
 pub mod icons;
 pub mod layout;
 
-pub use data::{Chapter, ClockTime, InfoRow, Notice, Panel, TrackItem, UiData, UiState};
+pub use data::{
+    Chapter, ClockTime, Countdown, InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView,
+    TrackItem, UiData, UiState,
+};
 pub use draw::Fonts;
 pub use episode::Episode;
 pub use layout::{Action, DrawItem, HitRect, layout};
@@ -59,7 +62,7 @@ impl Screen {
         ("config", Screen::Config),
     ];
 
-    /// Parses a `--ui-test` argument, refusing screens that are not drawn yet.
+    /// Parses a `--ui-test` argument.
     pub fn from_arg(name: &str) -> Result<Screen, String> {
         let Some(&(_, screen)) = Self::NAMES.iter().find(|(n, _)| *n == name) else {
             let names: Vec<&str> = Self::NAMES.iter().map(|(n, _)| *n).collect();
@@ -68,21 +71,13 @@ impl Screen {
                 names.join(", ")
             ));
         };
-        if !screen.implemented() {
-            return Err(format!(
-                "--ui-test: a tela \"{name}\" ainda não foi desenhada; por enquanto card, barra, pausa, volume, faixas e info"
-            ));
-        }
         Ok(screen)
-    }
-
-    fn implemented(self) -> bool {
-        !matches!(self, Screen::Proximo | Screen::Config)
     }
 
     /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
     /// episode its background frame comes from.
     pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        // The countdown screen shows 23:05 over the picture at 16:44, as the mockup does.
         let (position, clock, paused) = match self {
             Screen::Barra => (
                 655.0,
@@ -101,8 +96,14 @@ impl Screen {
                 true,
             ),
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
-            Screen::Faixas => (312.0, ClockTime::default(), false),
-            _ => return None,
+            Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
+            Screen::Proximo => (1385.0, ClockTime::default(), false),
+            Screen::Card => return None,
+        };
+        let instant = if self == Screen::Proximo {
+            1004.0
+        } else {
+            position
         };
         let track = |id: u32, name: &str, detail: &str, active: bool| TrackItem {
             id: Some(id),
@@ -175,6 +176,45 @@ impl Screen {
             } else {
                 Vec::new()
             },
+            settings: (self == Screen::Config).then(|| {
+                // The mockup's choices: Japanese audio first, Portuguese subtitles, image
+                // quality and debanding on, medium subtitles at the bottom.
+                let language = |code: &str, name: &str| LanguageChoice {
+                    code: code.into(),
+                    name: name.into(),
+                    ranked: true,
+                };
+                let values = crate::settings::Settings {
+                    audio_lang: ["jpn", "ja", "por", "pt", "eng", "en"]
+                        .map(Into::into)
+                        .into(),
+                    sub_lang: ["por", "pt", "eng", "en"].map(Into::into).into(),
+                    image_quality: true,
+                    image_deband: true,
+                    hwdec: true,
+                    sub_size: crate::settings::SubSize::Medium,
+                    sub_position: crate::settings::SubPosition::Bottom,
+                    autoplay_next: true,
+                    resume: true,
+                };
+                SettingsView {
+                    audio: vec![
+                        language("jpn", "Japonês"),
+                        language("por", "Português"),
+                        language("eng", "Inglês"),
+                    ],
+                    subtitle: vec![language("por", "Português"), language("eng", "Inglês")],
+                    values,
+                }
+            }),
+            next: (self == Screen::Proximo).then(|| NextUp {
+                episode: Episode {
+                    serie: Some("Bokurano".into()),
+                    numero: Some(19),
+                    titulo: Some("Mãe".into()),
+                },
+                remaining: 8.0,
+            }),
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
@@ -183,6 +223,8 @@ impl Screen {
             Screen::Volume => state.notice = Some((Notice::Volume, far)),
             Screen::Faixas => state.panel = Panel::Tracks,
             Screen::Info => state.panel = Panel::Info,
+            Screen::Config => state.panel = Panel::Settings,
+            Screen::Proximo => state.next = Some(Countdown { until: far }),
             _ => state.visible_until = Some(far),
         }
         if self == Screen::Barra {
@@ -193,7 +235,7 @@ impl Screen {
                 screen.1 as f32 - 8.0 * scale,
             ));
         }
-        Some((state, data, position))
+        Some((state, data, instant))
     }
 }
 
@@ -218,17 +260,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ui_test_accepts_drawn_screens_and_refuses_future_and_unknown_ones() {
+    fn ui_test_accepts_the_seven_screens_and_the_card_and_refuses_unknown_ones() {
         assert_eq!(Screen::from_arg("card"), Ok(Screen::Card));
         assert_eq!(Screen::from_arg("barra"), Ok(Screen::Barra));
         assert_eq!(Screen::from_arg("pausa"), Ok(Screen::Pausa));
         assert_eq!(Screen::from_arg("volume"), Ok(Screen::Volume));
         assert_eq!(Screen::from_arg("faixas"), Ok(Screen::Faixas));
         assert_eq!(Screen::from_arg("info"), Ok(Screen::Info));
-        for name in ["proximo", "config"] {
-            let error = Screen::from_arg(name).unwrap_err();
-            assert!(error.contains("ainda não"), "{error}");
-        }
+        assert_eq!(Screen::from_arg("proximo"), Ok(Screen::Proximo));
+        assert_eq!(Screen::from_arg("config"), Ok(Screen::Config));
         let error = Screen::from_arg("menu").unwrap_err();
         assert!(
             error.contains("desconhecida") && error.contains("config"),
@@ -248,6 +288,8 @@ mod tests {
                 Screen::Volume,
                 Screen::Faixas,
                 Screen::Info,
+                Screen::Proximo,
+                Screen::Config,
             ] {
                 let words = render(screen, width, height, &mut fonts).unwrap();
                 let count = words[1] as usize;

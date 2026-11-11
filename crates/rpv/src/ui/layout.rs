@@ -1,13 +1,18 @@
 //! The interface as a draw list and the clickable areas: controls and pause (mockups 1 and
-//! 2), the quick notice (3), the tracks panel (4) and the information panel (5).
+//! 2), the quick notice (3), the tracks panel (4), the information panel (5), the next
+//! episode countdown (6) and the settings panel (7).
 //!
 //! Every measure is the mockup's CSS on its 2560 x 1440 page, scaled by the screen height:
 //! a 1080 or 2160 screen is the same picture at 0.75 or 1.5 times. Corners stay anchored to
 //! their edges, so a wider screen only spreads them apart.
 
-use super::data::{InfoRow, Notice, Panel, TrackItem, UiData, UiState, time_text};
+use super::data::{
+    InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView, TrackItem, UiData, UiState,
+    time_text,
+};
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
+use crate::settings::Key;
 
 /// Text colors of style.css: `--dim`, `--soft`, `--faint`.
 const DIM: f32 = 0.84;
@@ -80,6 +85,10 @@ pub enum Action {
     Info,
     Settings,
     Fullscreen,
+    /// A setting's choice in the settings panel; `None` (its name) moves to the next choice.
+    Setting(Key, Option<u8>),
+    /// The countdown screen: open the next episode now.
+    NextEpisode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,9 +294,22 @@ pub fn layout(
         hits: Vec::new(),
     };
     let (w, h) = (p.width, p.height);
+    if let Some(next) = &data.next {
+        // Mockup 6 alone: the countdown replaces the controls; a click anywhere opens the
+        // next episode, except on the line, which still seeks.
+        let all = p.rect(0.0, 0.0, w, h);
+        p.hits.push(HitRect {
+            rect: all,
+            action: Action::NextEpisode,
+        });
+        bottom_corners(&mut p);
+        next_up(&mut p, next, measure);
+        time(&mut p, data, false, measure);
+        progress(&mut p, state, data, screen, measure);
+        return (p.items, p.hits);
+    }
     let shown = controls_shown(state, data);
-    // The settings panel is drawn in U4; until then its icon is only underlined.
-    let panel = matches!(state.panel, Panel::Tracks | Panel::Info);
+    let panel = state.panel != Panel::None;
     if panel {
         // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
@@ -307,7 +329,12 @@ pub fn layout(
     match state.panel {
         Panel::Tracks => tracks_panel(&mut p, state, data, measure),
         Panel::Info => info_panel(&mut p, &data.info, measure),
-        Panel::None | Panel::Settings => {}
+        Panel::Settings => {
+            if let Some(view) = &data.settings {
+                settings_panel(&mut p, state, view, measure);
+            }
+        }
+        Panel::None => {}
     }
     if shown {
         controls(&mut p, state, data, measure);
@@ -322,6 +349,24 @@ pub fn layout(
 
 /// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`.
 fn corners(p: &mut Page) {
+    floor(p);
+    let tl = p.rect(0.0, 0.0, p.v(1200.0), p.v(420.0));
+    p.vignette(
+        tl,
+        &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
+        &[(0.0, 1.0), (0.4, 0.75), (1.0, 0.0)],
+    );
+    lower_corners(p);
+}
+
+/// `.vig.floor`, `.vig.bl`, `.vig.br`: the corners of mockup 6, without the top one.
+fn bottom_corners(p: &mut Page) {
+    floor(p);
+    lower_corners(p);
+}
+
+/// `.vig.floor`: a 140 px shade along the bottom edge.
+fn floor(p: &mut Page) {
     let (w, h) = (p.width, p.height);
     let floor = p.rect(0.0, h - p.v(140.0), w, h);
     p.shape(Shape {
@@ -332,12 +377,11 @@ fn corners(p: &mut Page) {
         gradient_dir: GradientDir::Vertical,
         mask: [255, 255],
     });
-    let tl = p.rect(0.0, 0.0, p.v(1200.0), p.v(420.0));
-    p.vignette(
-        tl,
-        &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
-        &[(0.0, 1.0), (0.4, 0.75), (1.0, 0.0)],
-    );
+}
+
+/// `.vig.bl`, `.vig.br`.
+fn lower_corners(p: &mut Page) {
+    let (w, h) = (p.width, p.height);
     let bl = p.rect(0.0, h - p.v(400.0), p.v(1900.0), h);
     p.vignette(
         bl,
@@ -641,6 +685,15 @@ fn progress(
 /// with the track now playing or the jump just made.
 fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
     let w = p.width;
+    if notice == Notice::NotSaved {
+        // It comes from the settings panel, whose veil already sets the picture back: one
+        // line at the right edge between the panel and the time, clear of both.
+        let style = p.style(34.0, 400.0, white(1.0)).italic();
+        let text = "Configurações não salvas";
+        let x = w - p.v(EDGE) - measure(&style, text, 0.0);
+        p.text(style, text, x, p.v(1250.0), 0.0);
+        return;
+    }
     // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
     let rect = p.rect(w - p.v(800.0), p.v(270.0), w, p.v(1170.0));
     p.vignette_in(
@@ -659,6 +712,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             // One 112 px line centered on the screen's middle.
             p.text(style, &text, x, p.v(baseline_in(664.0, 112.0, 112.0)), 0.0);
         }
+        Notice::NotSaved => {}
         Notice::Audio | Notice::Subtitle => {
             let (label, items) = if notice == Notice::Audio {
                 ("Áudio", &data.audio)
@@ -992,6 +1046,382 @@ fn wrap_parts(
         lines.push(fit(&current, style, room, measure));
     }
     lines
+}
+
+/// Measures of `.cfg` (mockup 7), on the 1440 page: two 1030 px columns 140 px apart; an
+/// `h2` is a 36 px line with 14 px under it and 64 px over all but the first; an `.op` row
+/// is a 1 px rule, 22 px, a 44 px name on a 1.1 line and 22 px.
+const CFG_COLUMN: f32 = 1030.0;
+const CFG_GAP: f32 = 140.0;
+const CFG_HEAD: f32 = 36.0 + 14.0;
+const CFG_SECTION: f32 = 64.0;
+const CFG_ROW: f32 = 1.0 + 22.0 + 44.0 * 1.1 + 22.0;
+/// `.op .v`: 34 px choices 34 px apart; the active one has a 12 px dot 14 px before it.
+const CFG_CHOICE_GAP: f32 = 34.0;
+const CFG_DOT: f32 = 12.0;
+const CFG_DOT_GAP: f32 = 14.0;
+
+/// One row of the settings panel: what it sets, its name and the small note after it.
+struct SettingRow {
+    key: Key,
+    name: &'static str,
+    note: Option<&'static str>,
+}
+
+const fn row(key: Key, name: &'static str) -> SettingRow {
+    SettingRow {
+        key,
+        name,
+        note: None,
+    }
+}
+
+/// The two columns of mockup 7: sections of rows.
+const CFG_COLUMNS: [[(&str, &[SettingRow]); 2]; 2] = [
+    [
+        (
+            "Idiomas",
+            &[
+                row(Key::AudioLang, "Áudio preferido"),
+                row(Key::SubLang, "Legenda preferida"),
+            ],
+        ),
+        (
+            "Imagem",
+            &[
+                row(Key::ImageQuality, "Qualidade de imagem"),
+                row(Key::ImageDeband, "Remover faixas de cor"),
+                row(Key::Hwdec, "Decodificar pela placa"),
+            ],
+        ),
+    ],
+    [
+        (
+            "Legenda",
+            &[
+                SettingRow {
+                    key: Key::SubSize,
+                    name: "Tamanho",
+                    note: Some("SRT"),
+                },
+                row(Key::SubPosition, "Posição"),
+            ],
+        ),
+        (
+            "Reprodução",
+            &[
+                row(Key::AutoplayNext, "Próximo episódio automático"),
+                row(Key::Resume, "Retomar de onde parou"),
+            ],
+        ),
+    ],
+];
+
+/// The words of `key`'s choices, in the order of [`crate::settings::Settings::active`].
+pub fn choice_names(key: Key) -> &'static [&'static str] {
+    match key {
+        Key::AudioLang | Key::SubLang => &[],
+        Key::ImageQuality => &["Ligada", "Desligada"],
+        Key::ImageDeband | Key::Resume => &["Ligado", "Desligado"],
+        Key::Hwdec => &["Automático", "Nunca"],
+        Key::SubSize => &["Pequeno", "Médio", "Grande"],
+        Key::SubPosition => &["Embaixo", "Em cima"],
+        Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
+    }
+}
+
+/// `.cfg` of mockup 7: the settings in two columns of sections, each row its name at the
+/// left and its choices at the right, the active one white with a dot; the language rows
+/// list the preferred languages in order. A click on a choice picks it, on the active one or
+/// on the row's name moves to the next; a click on a language puts it first.
+fn settings_panel(p: &mut Page, state: &UiState, view: &SettingsView, measure: &mut Measure) {
+    let height = |sections: &[(&str, &[SettingRow])]| {
+        sections
+            .iter()
+            .enumerate()
+            .map(|(i, (_, rows))| {
+                (if i > 0 { CFG_SECTION } else { 0.0 }) + CFG_HEAD + rows.len() as f32 * CFG_ROW
+            })
+            .sum::<f32>()
+    };
+    let natural = CFG_COLUMNS.iter().map(|c| height(c)).fold(0.0, f32::max);
+    let span = 2.0 * CFG_COLUMN + CFG_GAP;
+    // A screen narrower than 16:9 sets the whole panel smaller, keeping 70 px at the sides.
+    let k = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
+    let scale = p.scale;
+    let d = |design: f32| design * scale * k;
+    // `top: 50%; transform: translateY(-55%)`, which Chrome lands on a whole pixel.
+    let top = p.v((720.0 - 0.55 * natural * k).round());
+    let mut left = (p.width - d(span)) / 2.0;
+    let sheet = p.rect(left, top, left + d(span), top + d(natural));
+    p.hits.push(HitRect {
+        rect: sheet,
+        action: Action::Inside,
+    });
+    for sections in &CFG_COLUMNS {
+        let right = left + d(CFG_COLUMN);
+        let mut y = top;
+        for (i, (head, rows)) in sections.iter().enumerate() {
+            if i > 0 {
+                y += d(CFG_SECTION);
+            }
+            let style = p.style(36.0 * k, 400.0, white(DIM)).italic();
+            // `margin-left: 2px`.
+            p.text(
+                style,
+                head,
+                left + d(2.0),
+                y + d(baseline_in(0.0, 36.0, 36.0)),
+                0.0,
+            );
+            y += d(CFG_HEAD);
+            for row in rows.iter() {
+                setting_row(p, state, view, row, (left, right, y), k, measure);
+                y += d(CFG_ROW);
+            }
+        }
+        left = right + d(CFG_GAP);
+    }
+}
+
+/// One `.op` row whose top (its rule) is at `y`, between `left` and `right`.
+fn setting_row(
+    p: &mut Page,
+    state: &UiState,
+    view: &SettingsView,
+    row: &SettingRow,
+    (left, right, y): (f32, f32, f32),
+    k: f32,
+    measure: &mut Measure,
+) {
+    let scale = p.scale;
+    let d = |design: f32| design * scale * k;
+    let rule = d(1.0).max(1.0);
+    p.fill(left, y, right, y + rule, white(0.16));
+    let bottom = y + d(CFG_ROW);
+    // `.op` aligns the name and the choices on one baseline in the 1.1 line of the name.
+    let baseline = y + d(1.0 + 22.0 + baseline_in(0.0, 44.0 * 1.1, 44.0));
+    let name_style = p.style(44.0 * k, 400.0, white(1.0)).opsz(72.0);
+    p.text(name_style, row.name, left, baseline, 0.0);
+    let mut name_right = left + measure(&name_style, row.name, 0.0);
+    if let Some(note) = row.note {
+        // `.k small`: 26 px, 14 px after the name, tracked by 0.04 em; it inherits the
+        // name's `font-variation-settings`, so the optical size stays 72.
+        let style = p.style(26.0 * k, 400.0, white(SOFT)).opsz(72.0);
+        let tracking = d(0.04 * 26.0);
+        let x = name_right + d(14.0);
+        p.text(style, note, x, baseline, tracking);
+        name_right = x + measure(&style, note, tracking);
+    }
+    let hovered = |rect: Rect| {
+        state.hover.is_some_and(|(x, y)| {
+            HitRect {
+                rect,
+                action: Action::Inside,
+            }
+            .contains(x, y)
+        })
+    };
+    let gap = d(CFG_CHOICE_GAP);
+    let area = |p: &Page, x0: f32, x1: f32| p.rect(x0 - gap / 2.0, y, x1 + gap / 2.0, bottom);
+    match row.key {
+        Key::AudioLang | Key::SubLang => {
+            let languages = if row.key == Key::AudioLang {
+                &view.audio
+            } else {
+                &view.subtitle
+            };
+            language_choices(
+                p,
+                row.key,
+                languages,
+                (name_right, right, y, bottom),
+                k,
+                measure,
+            );
+        }
+        key => {
+            let names = choice_names(key);
+            let active = view.values.active(key);
+            let style = |p: &Page, alpha: f32| p.style(34.0 * k, 400.0, white(alpha));
+            let widths: Vec<f32> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mark = if i == active {
+                        d(CFG_DOT + CFG_DOT_GAP)
+                    } else {
+                        0.0
+                    };
+                    mark + measure(&style(p, 1.0), name, 0.0)
+                })
+                .collect();
+            let total = widths.iter().sum::<f32>() + gap * (names.len() - 1) as f32;
+            let mut x = right - total;
+            for (i, (name, width)) in names.iter().zip(&widths).enumerate() {
+                let rect = area(p, x, x + width);
+                if i == active {
+                    // `span.act::before`: the dot is the inline-flex box's first item, so the
+                    // box sits on the dot's bottom edge and the word 2 px lower; the dot is
+                    // then lifted 3 px.
+                    let dot = p.rect(
+                        x,
+                        baseline - d(15.0),
+                        x + d(CFG_DOT),
+                        baseline - d(15.0) + d(CFG_DOT),
+                    );
+                    p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+                    let at = x + d(CFG_DOT + CFG_DOT_GAP);
+                    p.text(style(p, 1.0), name, at, baseline + d(2.0), 0.0);
+                } else {
+                    let alpha = if hovered(rect) { SOFT } else { FAINT };
+                    p.text(style(p, alpha), name, x, baseline, 0.0);
+                }
+                p.hits.push(HitRect {
+                    rect,
+                    action: Action::Setting(key, Some(i as u8)),
+                });
+                x += width + gap;
+            }
+            let name_area = p.rect(left, y, name_right, bottom);
+            p.hits.push(HitRect {
+                rect: name_area,
+                action: Action::Setting(key, None),
+            });
+        }
+    }
+}
+
+/// `.v.ord`: the preferred languages numbered in order, the file's other languages after
+/// them, faint and unnumbered; set right-aligned after `name_right`, smaller if they would
+/// not fit.
+fn language_choices(
+    p: &mut Page,
+    key: Key,
+    languages: &[LanguageChoice],
+    (name_right, right, top, bottom): (f32, f32, f32, f32),
+    k: f32,
+    measure: &mut Measure,
+) {
+    if languages.is_empty() {
+        return;
+    }
+    let scale = p.scale;
+    let baseline = top + (1.0 + 22.0 + baseline_in(0.0, 44.0 * 1.1, 44.0)) * scale * k;
+    let widths = |p: &Page, k: f32, measure: &mut Measure| -> Vec<(f32, f32)> {
+        let name = p.style(34.0 * k, 400.0, white(1.0));
+        let sup = p.style(22.0 * k, 400.0, white(SOFT));
+        let mut rank = 0;
+        languages
+            .iter()
+            .map(|l| {
+                let mark = if l.ranked {
+                    rank += 1;
+                    measure(&sup, &rank.to_string(), 0.0) + 8.0 * scale * k
+                } else {
+                    0.0
+                };
+                (mark, measure(&name, &l.name, 0.0))
+            })
+            .collect()
+    };
+    let total = |w: &[(f32, f32)], k: f32| {
+        w.iter().map(|(a, b)| a + b).sum::<f32>()
+            + CFG_CHOICE_GAP * scale * k * (w.len() - 1) as f32
+    };
+    // Keep the 40 px `.op` gap from the name.
+    let room = right - name_right - 40.0 * scale * k;
+    let mut k = k;
+    let mut w = widths(p, k, measure);
+    let natural = total(&w, k);
+    if natural > room && room > 0.0 {
+        k *= room / natural;
+        w = widths(p, k, measure);
+    }
+    let d = |design: f32| design * scale * k;
+    let gap = d(CFG_CHOICE_GAP);
+    let mut x = right - total(&w, k);
+    let mut rank = 0;
+    for (i, (language, (mark, width))) in languages.iter().zip(&w).enumerate() {
+        if language.ranked {
+            rank += 1;
+            // `sup`: 22 px, 10 px over the baseline, 8 px before the name.
+            let style = p.style(22.0 * k, 400.0, white(SOFT));
+            p.text(style, &rank.to_string(), x, baseline - d(10.0), 0.0);
+        }
+        let alpha = if language.ranked { 1.0 } else { FAINT };
+        let style = p.style(34.0 * k, 400.0, white(alpha));
+        p.text(style, &language.name, x + mark, baseline, 0.0);
+        let rect = p.rect(x - gap / 2.0, top, x + mark + width + gap / 2.0, bottom);
+        p.hits.push(HitRect {
+            rect,
+            action: Action::Setting(key, Some(i as u8)),
+        });
+        x += mark + width + gap;
+    }
+}
+
+/// `.next` of mockup 6: the next episode's number, "Próximo" over its title, and the
+/// countdown line with the seconds left.
+fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
+    let left = p.v(EDGE);
+    let h = p.height;
+    // `bottom: calc(var(--base) + 4px)`: the countdown is a 30 px line, 28 px under the row.
+    let cd_top = h - p.v(64.0 + 30.0);
+    let center = cd_top + p.v(15.0);
+    let line_right = left + p.v(400.0);
+    let (top, bottom) = (center - p.v(2.0), center + p.v(2.0));
+    p.fill(left, top, line_right, bottom, black(0.4));
+    p.fill(left, top, line_right, bottom, white(0.3));
+    let fraction = (next.remaining / super::data::COUNTDOWN.as_secs_f32()).clamp(0.0, 1.0);
+    p.fill(left, top, left + p.v(400.0) * fraction, bottom, white(1.0));
+    let seconds = next.remaining.ceil().max(0.0) as u32;
+    let style = p.style(30.0, 450.0, white(1.0));
+    p.text(
+        style,
+        &seconds.to_string(),
+        line_right + p.v(18.0),
+        cd_top + p.v(baseline_in(0.0, 30.0, 30.0)),
+        0.0,
+    );
+    // `.row`, last baselines aligned: the number's 0.9 line hangs 20.4 px under its baseline,
+    // deeper than the title's, so the shared baseline is 20.4 px over the row's bottom.
+    let row_bottom = cd_top - p.v(28.0);
+    let number_below = 96.0 * 0.9 - baseline_in(0.0, 96.0 * 0.9, 96.0);
+    let title_baseline = 28.0 * 1.2 + 2.0 + baseline_in(0.0, 56.0, 56.0);
+    let title_below = 28.0 * 1.2 + 2.0 + 56.0 - title_baseline;
+    let below = if next.episode.numero.is_some() {
+        number_below.max(title_below)
+    } else {
+        title_below
+    };
+    let baseline = row_bottom - p.v(below);
+    let mut x = left;
+    if let Some(number) = next.episode.numero {
+        let style = p.style(96.0, 360.0, white(1.0)).opsz(72.0);
+        let tracking = p.v(-0.02 * 96.0);
+        let text = number.to_string();
+        p.text(style, &text, x, baseline, tracking);
+        x += measure(&style, &text, tracking) + p.v(30.0);
+    }
+    let stack_top = baseline - p.v(title_baseline);
+    let label = p.style(28.0, 500.0, white(1.0)).italic();
+    p.text(
+        label,
+        "Próximo",
+        x,
+        stack_top + p.v(baseline_in(0.0, 28.0 * 1.2, 28.0)),
+        0.0,
+    );
+    let e = &next.episode;
+    let title = e
+        .titulo
+        .as_deref()
+        .or(e.serie.as_deref())
+        .unwrap_or_default();
+    let style = p.style(56.0, 400.0, white(1.0)).opsz(72.0);
+    let title = fit(title, &style, p.width / 2.0 - x, measure);
+    p.text(style, &title, x, baseline, 0.0);
 }
 
 #[cfg(test)]
@@ -1440,15 +1870,202 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_panel_only_underlines_its_icon_until_it_is_drawn() {
-        let state = UiState {
-            panel: Panel::Settings,
-            ..Default::default()
+    fn the_settings_panel_puts_each_choice_under_its_click_with_the_mockup_rules() {
+        let (state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+        // Columns at 180 and 1350, rows 93.4 px apart from the first rule at 423.
+        assert_eq!(at("Idiomas").1, 182.0);
+        assert_eq!(at("Idiomas").2, 399);
+        assert_eq!(at("Legenda").1, 1352.0);
+        assert_eq!(at("Áudio preferido").2, 480);
+        assert_eq!(at("Qualidade de imagem").2, 781);
+        assert_eq!((at("Tamanho").1, at("Tamanho").2), (1350.0, 480));
+        let rules: Vec<i32> = items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Shape(s) if s.rect.h == 1 && s.rect.w == 1030 => Some(s.rect.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rules, [423, 516, 724, 817, 911, 423, 516, 724, 817]);
+        // The active choice is white, 2 px under the row's baseline, after a 12 px dot; the
+        // others are faint; the last choice ends at the column's right edge.
+        let ligada = at("Ligada");
+        assert_eq!((ligada.2, ligada.3), (783, white(1.0)));
+        let desligada = at("Desligada");
+        assert_eq!((desligada.2, desligada.3), (781, white(FAINT)));
+        let width = desligada.0.chars().count() as f32 * 17.0;
+        assert!((desligada.1 + width - 1210.0).abs() < 0.01);
+        assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
+            if s.rect.w == 12 && s.rect.h == 12 && s.rect.y == 766
+                && s.rect.x as f32 == ligada.1 - 26.0)));
+        // Languages: numbered, in order, all white.
+        let names: Vec<_> = t
+            .iter()
+            .filter(|r| r.2 == 480 && r.1 > 600.0 && r.1 < 1210.0)
+            .map(|r| r.0.as_str())
+            .collect();
+        assert_eq!(names, ["Japonês", "Português", "Inglês"]);
+        assert_eq!(at("1").2, 470);
+        // Every choice answers at its center, and between them the panel keeps the click.
+        let center = |action: Action| {
+            let r = hits.iter().rev().find(|h| h.action == action).unwrap().rect;
+            (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
         };
-        let (items, hits) = layout(&state, &data(), (2560, 1440), &mut fixed);
-        assert!(!hits.iter().any(|h| h.action == Action::ClosePanel));
-        assert!(!matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
-        assert!(texts(&items).iter().any(|t| t.0.contains("termina")));
+        for action in [
+            Action::Setting(Key::AudioLang, Some(1)),
+            Action::Setting(Key::SubLang, Some(0)),
+            Action::Setting(Key::ImageQuality, Some(1)),
+            Action::Setting(Key::ImageDeband, Some(0)),
+            Action::Setting(Key::Hwdec, Some(1)),
+            Action::Setting(Key::SubSize, Some(2)),
+            Action::Setting(Key::SubPosition, Some(1)),
+            Action::Setting(Key::AutoplayNext, Some(1)),
+            Action::Setting(Key::Resume, Some(0)),
+            Action::Setting(Key::Resume, None),
+            Action::Settings,
+        ] {
+            let (x, y) = center(action);
+            assert_eq!(
+                hit(&hits, x, y).map(|h| h.action),
+                Some(action),
+                "{action:?}"
+            );
+        }
+        assert_eq!(
+            hit(&hits, 1280.0, 600.0).map(|h| h.action),
+            Some(Action::Inside)
+        );
+        assert_eq!(
+            hit(&hits, 1280.0, 200.0).map(|h| h.action),
+            Some(Action::ClosePanel)
+        );
+        // The veil, the gear underlined, and the clock gone as under the other panels.
+        assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
+        assert!(!t.iter().any(|r| r.0.contains("termina")));
+    }
+
+    #[test]
+    fn the_choice_under_the_mouse_brightens_and_other_languages_follow_faint() {
+        let (mut state, mut data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
+        let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let r = hits
+            .iter()
+            .find(|h| h.action == Action::Setting(Key::Hwdec, Some(1)))
+            .unwrap()
+            .rect;
+        state.hover = Some((r.x as f32 + 5.0, r.y as f32 + 5.0));
+        let view = data.settings.as_mut().unwrap();
+        view.subtitle.push(LanguageChoice {
+            code: "spa".into(),
+            name: "Espanhol".into(),
+            ranked: false,
+        });
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        let color = |name: &str| t.iter().find(|r| r.0 == name).unwrap().3;
+        assert_eq!(color("Nunca"), white(SOFT));
+        assert_eq!(color("Desligada"), white(FAINT));
+        assert_eq!(color("Espanhol"), white(FAINT));
+        // Only ranked languages get a number: "1" and "2" twice (audio has three).
+        assert_eq!(t.iter().filter(|r| r.0 == "3").count(), 1);
+        assert!(
+            hits.iter()
+                .any(|h| h.action == Action::Setting(Key::SubLang, Some(2)))
+        );
+    }
+
+    #[test]
+    fn a_failed_save_says_so_in_one_line_clear_of_the_panel_and_the_time() {
+        let (mut state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        state.notice = Some((Notice::NotSaved, far));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        let line = t
+            .iter()
+            .find(|r| r.0 == "Configurações não salvas")
+            .unwrap();
+        assert_eq!(line.2, 1250);
+        assert!((line.1 + 24.0 * 17.0 - 2464.0).abs() < 0.01);
+        // Nothing of the panel or the time sits on that line.
+        assert!(!t.iter().any(|r| r.2 > 1150 && r.2 < 1300 && r.0 != line.0));
+    }
+
+    #[test]
+    fn the_settings_panel_fits_a_narrow_screen() {
+        let (state, data, _) = crate::ui::Screen::Config.fixture((1280, 1024)).unwrap();
+        let (items, hits) = layout(&state, &data, (1280, 1024), &mut fixed);
+        for item in &items {
+            if let DrawItem::Text { x, text, style, .. } = item {
+                let right = x + fixed(style, text, 0.0);
+                assert!(*x >= 0.0 && right <= 1280.5, "{text} {x} {right}");
+            }
+        }
+        assert!(
+            hits.iter()
+                .any(|h| h.action == Action::Setting(Key::Resume, Some(1)) && h.rect.x < 1280)
+        );
+    }
+
+    #[test]
+    fn the_countdown_screen_draws_mockup_six_and_a_click_opens_the_next_episode() {
+        let (state, data, _) = crate::ui::Screen::Proximo.fixture((2560, 1440)).unwrap();
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+        assert_eq!((at("19").1, at("19").2), (96.0, 1298));
+        assert_eq!(at("Mãe").2, 1298);
+        assert_eq!(at("Próximo").2, 1244);
+        assert_eq!(at("8").2, 1368);
+        assert_eq!(at("23:05").2, 1374);
+        // No episode corner, no controls and no clock: only the countdown and the time.
+        assert!(
+            !t.iter()
+                .any(|r| r.0 == "Realidade" || r.0.contains("termina"))
+        );
+        assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
+        // The line: 400 px, 80 % white, 4 px tall at 1359.
+        let fills: Vec<Rect> = items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Shape(s) if s.rect.h == 4 && s.rect.x == 96 => Some(s.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 3);
+        assert_eq!((fills[0].y, fills[0].w, fills[2].w), (1359, 400, 320));
+        assert_eq!(
+            hit(&hits, 1280.0, 600.0).map(|h| h.action),
+            Some(Action::NextEpisode)
+        );
+        assert_eq!(
+            hit(&hits, 1280.0, 1439.0).map(|h| h.action),
+            Some(Action::Seek)
+        );
+    }
+
+    #[test]
+    fn the_countdown_counts_whole_seconds_and_empties_its_line() {
+        let (state, mut data, _) = crate::ui::Screen::Proximo.fixture((2560, 1440)).unwrap();
+        let next = data.next.as_mut().unwrap();
+        next.remaining = 0.25;
+        next.episode.numero = None;
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        assert!(t.iter().any(|r| r.0 == "1" && r.2 == 1368));
+        // Without a number the title starts at the edge.
+        assert_eq!(t.iter().find(|r| r.0 == "Mãe").unwrap().1, 96.0);
+        let line = items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Shape(s) if s.rect.h == 4 && s.rect.x == 96 => Some(s.rect.w),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(line, [400, 400, 10]);
     }
 
     #[test]
