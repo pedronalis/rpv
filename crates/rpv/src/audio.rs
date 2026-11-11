@@ -156,6 +156,16 @@ impl Segment {
     }
 }
 
+/// Device frames within which a block's timestamp counts as continuing the queue: 5 ms.
+///
+/// Matroska stamps audio in whole milliseconds, and real WEB-DL episodes carry stamps up to
+/// 2.67 ms off their sample count (never above 5 ms in the eight tracks measured on 11/11).
+/// Honouring that jitter cut the queue, or restarted the converter, about every two seconds.
+/// Real discontinuities are larger; a drifting clock is corrected in steps of at most 5 ms.
+fn join_tolerance(rate: u32) -> u32 {
+    rate / 200
+}
+
 /// Queues device frames starting at device frame `start` of the timeline.
 fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
     let count = samples.len() / channels;
@@ -239,7 +249,7 @@ impl Audio {
     }
     /// Converts a decoded block to the device layout and rate and queues it at its timestamp.
     ///
-    /// Blocks whose timestamp continues the previous one within `rate / 500` frames join it
+    /// Blocks whose timestamp continues the previous one within [`join_tolerance`] join it
     /// seamlessly; a larger jump, an input-rate change or a reset starts a new converter segment
     /// at the block's own timestamp after the previous segment's filter tail. Input at the device
     /// rate is copied unchanged. The conversion runs without holding the callback's lock.
@@ -247,7 +257,7 @@ impl Audio {
         if frame.channels == 0 || frame.sample_rate == 0 {
             return;
         }
-        let tolerance = (self.rate / 500) as f64;
+        let tolerance = f64::from(join_tolerance(self.rate));
         let converter = &mut self.converter;
         let (generation, aligned, restarted, continues) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -339,7 +349,7 @@ impl Audio {
             Some(_) if restarted => desired,
             // No converter segment to compare with: the device-frame snap of the queue's end.
             end => end
-                .filter(|&end| desired.abs_diff(end) <= self.rate as u64 / 500)
+                .filter(|&end| desired.abs_diff(end) <= u64::from(join_tolerance(self.rate)))
                 .unwrap_or(desired),
         };
         if fresh {
@@ -460,6 +470,10 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 #[cfg(test)]
 #[path = "audio_resample_tests.rs"]
 mod resample_tests;
+
+#[cfg(test)]
+#[path = "audio_episode_oracle.rs"]
+mod episode_oracle;
 
 #[cfg(test)]
 mod tests {
