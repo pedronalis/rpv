@@ -28,6 +28,9 @@ pub struct Settings {
     pub target: Target,
     pub source_peak_nits: f64,
     pub filter: Filter,
+    /// Upscale the source signal (gamma 1/2.4 SDR, PQ HDR, source primaries)
+    /// as mpv instead of linear light; FP32, checked by the polar mode.
+    pub scale_signal: bool,
     pub tone: ToneMap,
     pub tone_domain: ToneDomain,
     pub antiring: f32,
@@ -193,7 +196,7 @@ impl Plan {
         // As the mpv reference (--sigmoid-upscaling=no): SDR upscales in its
         // gamma-encoded signal, HDR in PQ; downscaling stays linear.
         let upscale = (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
-        let scale_domain = if !upscale {
+        let scale_domain = if !upscale || !(polar || settings.scale_signal) {
             rpv_image::filter::Domain::Linear
         } else if matches!(settings.color.transfer, 16 | 18) {
             rpv_image::filter::Domain::Pq
@@ -346,6 +349,7 @@ pub(crate) mod tests {
             target: Target::sdr(203.0),
             source_peak_nits: 203.0,
             filter: Filter::CatmullRom,
+            scale_signal: false,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Channel,
             antiring: 1.0,
@@ -503,6 +507,17 @@ pub(crate) mod tests {
         assert_eq!(Plan::new(s, 0).unwrap().scale_domain, Domain::Pq);
         let p = Plan::new(polar([128, 96], [64, 48]), 0).unwrap();
         assert_eq!(p.scale_domain, Domain::Linear);
+        // Separable upscaling: linear light unless the player asks for mpv's signal domain.
+        let mut s = settings([64, 48], [128, 96]);
+        assert_eq!(
+            Plan::new(s.clone(), 0).unwrap().scale_domain,
+            Domain::Linear
+        );
+        s.scale_signal = true;
+        assert!(matches!(
+            Plan::new(s, 0).unwrap().scale_domain,
+            Domain::Gamma { .. }
+        ));
         let mut s = settings([64, 48], [128, 96]);
         assert!(Plan::new(s.clone(), 0).unwrap().ipt.is_none());
         s.tone_domain = ToneDomain::Ipt;

@@ -197,6 +197,7 @@ pub fn request_with(
             // stays linear), full antiringing, BT.2390 on IPT intensity with hull
             // desaturation, gamut clip.
             filter: Filter::CatmullRom,
+            scale_signal: true,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Ipt,
             antiring: 1.0,
@@ -236,6 +237,7 @@ mod tests {
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
         assert_eq!(a.settings.filter, Filter::CatmullRom);
+        assert!(a.settings.scale_signal);
         assert_eq!(a.settings.tone_domain, ToneDomain::Ipt);
         assert_eq!(a.settings.antiring, 1.0);
         let options = Options {
