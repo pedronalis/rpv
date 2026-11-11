@@ -126,16 +126,16 @@ pub enum Filter {
     Bilinear,
     CatmullRom,
     Lanczos3,
-    /// Polar (EWA) Lanczos, jinc-windowed jinc to the third zero. Not separable:
+    /// Polar Catmull-Rom (radial cubic, radius 2). Not separable:
     /// separable consumers use [`Filter::separable`].
-    EwaLanczos,
+    PolarCubic,
 }
 impl Filter {
     /// The separable kernel used wherever a polar filter cannot apply
     /// (one-axis scaling, 4:2:2/4:4:0 chroma).
     pub fn separable(self) -> Filter {
         match self {
-            Filter::EwaLanczos => Filter::CatmullRom,
+            Filter::PolarCubic => Filter::CatmullRom,
             other => other,
         }
     }

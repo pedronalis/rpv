@@ -77,7 +77,7 @@ pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) ->
             Filter::Bilinear => 1.0,
             Filter::CatmullRom => 2.0,
             Filter::Lanczos3 => 3.0,
-            Filter::EwaLanczos => return Err(Error::Invalid("polar filter is not separable")),
+            Filter::PolarCubic => return Err(Error::Invalid("polar filter is not separable")),
         };
     let work = (2.0 * radius).ceil() as usize + 2;
     if work
@@ -145,46 +145,28 @@ fn kernel(filter: Filter, x: f64) -> f64 {
                 (p.sin() / p) * ((p / 3.0).sin() / (p / 3.0))
             }
         }
-        Filter::EwaLanczos => unreachable!("rejected by weights"),
+        Filter::PolarCubic => unreachable!("rejected by weights"),
     }
 }
 
-/// Third zero of jinc: the EWA Lanczos support radius, in source samples.
-pub const EWA_RADIUS: f64 = 3.238_315_484_166_236;
-/// First zero of jinc; scales the jinc window onto the support radius. It is
-/// also the kernel's own first zero: taps inside it (the positive central
-/// lobe) bound the antiringing clamp, as libplacebo's polar antiring does.
-pub const JINC_FIRST_ZERO: f64 = 1.219_669_891_266_504_5;
+/// Support radius of the polar kernel, in source samples.
+pub const POLAR_RADIUS: f64 = 2.0;
+/// Taps within this distance bound the antiringing clamp: the positive lobe
+/// (radius 1) plus the nearest ring, so the clamp range does not jump as single
+/// samples cross a unit circle (that left hard arcs in fine texture).
+pub const ANTIRING_RADIUS: f64 = 1.5;
 /// Intervals of the radial table, sampled uniformly in squared radius.
-pub const EWA_INTERVALS: usize = 1024;
+pub const POLAR_INTERVALS: usize = 1024;
 
-/// Bessel J1 by its power series; exact to about 1e-13 for |x| < 12.
-fn bessel_j1(x: f64) -> f64 {
-    let q = -0.25 * x * x;
-    let mut term = 0.5 * x;
-    let mut sum = term;
-    for k in 1..60 {
-        term *= q / (k as f64 * (k + 1) as f64);
-        sum += term;
-        if term.abs() < 1e-18 * sum.abs() {
-            break;
-        }
-    }
-    sum
-}
-fn jinc(r: f64) -> f64 {
-    if r < 1e-9 {
-        return 1.0;
-    }
-    let x = std::f64::consts::PI * r;
-    2.0 * bessel_j1(x) / x
-}
-/// Jinc windowed by a jinc stretched so its first zero lands on the radius.
-pub fn ewa_lanczos(r: f64) -> f64 {
-    if r >= EWA_RADIUS {
-        0.0
+/// Catmull-Rom (B=0, C=1/2) applied to the radial distance: round like EWA,
+/// with the thin strokes of the separable Catmull-Rom instead of jinc's blur.
+pub fn polar_cubic(r: f64) -> f64 {
+    if r < 1.0 {
+        (1.5 * r - 2.5) * r * r + 1.0
+    } else if r < POLAR_RADIUS {
+        ((-0.5 * r + 2.5) * r - 4.0) * r + 2.0
     } else {
-        jinc(r) * jinc(r * JINC_FIRST_ZERO / EWA_RADIUS)
+        0.0
     }
 }
 
@@ -196,9 +178,9 @@ pub struct Polar {
 }
 impl Default for Polar {
     fn default() -> Self {
-        let r2 = EWA_RADIUS * EWA_RADIUS;
-        let knots = (0..=EWA_INTERVALS)
-            .map(|i| ewa_lanczos((i as f64 * r2 / EWA_INTERVALS as f64).sqrt()) as f32)
+        let r2 = POLAR_RADIUS * POLAR_RADIUS;
+        let knots = (0..=POLAR_INTERVALS)
+            .map(|i| polar_cubic((i as f64 * r2 / POLAR_INTERVALS as f64).sqrt()) as f32)
             .collect();
         Self { knots }
     }
@@ -209,12 +191,12 @@ impl Polar {
     }
     /// Weight for squared distance `s` (source samples squared).
     pub fn weight(&self, s: f64) -> f64 {
-        let r2 = EWA_RADIUS * EWA_RADIUS;
+        let r2 = POLAR_RADIUS * POLAR_RADIUS;
         if s.is_nan() || s >= r2 {
             return 0.0;
         }
-        let u = s.max(0.0) * EWA_INTERVALS as f64 / r2;
-        let i = (u.floor() as usize).min(EWA_INTERVALS - 1);
+        let u = s.max(0.0) * POLAR_INTERVALS as f64 / r2;
+        let i = (u.floor() as usize).min(POLAR_INTERVALS - 1);
         let t = u - i as f64;
         let a = f64::from(self.knots[i]);
         let b = f64::from(self.knots[i + 1]);
@@ -223,7 +205,7 @@ impl Polar {
     /// One output sample from a `width`x`height` plane (row-major), centered at
     /// `center` in source sample coordinates. Taps outside the plane clamp to
     /// its edge. Antiringing mixes toward the range of the taps inside the
-    /// central lobe (squared distance up to `JINC_FIRST_ZERO^2`): a disc, so
+    /// disc of squared distance up to `ANTIRING_RADIUS^2`, so
     /// an isolated sample stays round instead of taking a 2x2 square.
     pub fn sample(
         &self,
@@ -252,7 +234,7 @@ impl Polar {
         let reference = at(base[0], base[1]);
         let mut sum = 0.0;
         let mut total = 0.0;
-        let lobe = (JINC_FIRST_ZERO * JINC_FIRST_ZERO) as f32 as f64;
+        let lobe = (ANTIRING_RADIUS * ANTIRING_RADIUS) as f32 as f64;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for j in 0..8 {
@@ -281,8 +263,8 @@ impl Polar {
     }
 }
 /// Light domain the polar kernel runs in (libplacebo's choice per signal).
-/// Linear light rings hard next to black (the jinc's second lobe and clipped
-/// undershoot), so SDR is sigmoidized and HDR is scaled PQ-encoded.
+/// Linear light rings hard next to black (the negative lobe and clipped
+/// undershoot leave flat black blobs), so SDR is sigmoidized and HDR is PQ.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Domain {
     Linear,

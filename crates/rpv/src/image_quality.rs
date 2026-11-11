@@ -186,11 +186,11 @@ pub fn request_with(
             color,
             target: options.target,
             source_peak_nits,
-            // mpv/libplacebo look: polar EWA Lanczos upscaling (sigmoidized SDR,
-            // PQ-encoded HDR; downscaling stays separable Lanczos), full
-            // antiringing to the central lobe (an isolated dot stays round, no
-            // halo), BT.2390 on IPT intensity with hull desaturation, gamut clip.
-            filter: Filter::EwaLanczos,
+            // Polar Catmull-Rom upscaling (round dots, thin strokes; sigmoidized
+            // SDR, PQ-encoded HDR; downscaling stays separable), full antiringing
+            // over a 1.5-sample disc (no halo), BT.2390 on IPT intensity with
+            // hull desaturation, gamut clip.
+            filter: Filter::PolarCubic,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Ipt,
             antiring: 1.0,
@@ -227,7 +227,7 @@ mod tests {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
-        assert_eq!(a.settings.filter, Filter::EwaLanczos);
+        assert_eq!(a.settings.filter, Filter::PolarCubic);
         assert_eq!(a.settings.tone_domain, ToneDomain::Ipt);
         assert_eq!(a.settings.antiring, 1.0);
         let options = Options {

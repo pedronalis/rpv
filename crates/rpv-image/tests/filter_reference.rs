@@ -184,21 +184,23 @@ fn odd_chroma_uses_fixed_lattice_not_plane_dimension_ratio() {
     assert_eq!(full.sample(32, &r, 0.0).unwrap(), 32.0);
 }
 #[test]
-fn ewa_lanczos_kernel_zeros_and_table() {
-    assert_eq!(ewa_lanczos(0.0), 1.0);
-    // Window zero at the radius, inner jinc zero at its first root.
-    assert!(ewa_lanczos(1.219_669_891_266_504_5).abs() < 1e-12);
-    assert_eq!(ewa_lanczos(EWA_RADIUS), 0.0);
+fn polar_cubic_kernel_zeros_and_table() {
+    assert_eq!(polar_cubic(0.0), 1.0);
+    // Catmull-Rom: zero at 1 and at the radius, -1/16 at 1.5.
+    assert_eq!(polar_cubic(1.0), 0.0);
+    assert_eq!(polar_cubic(1.5), -0.0625);
+    assert_eq!(polar_cubic(POLAR_RADIUS), 0.0);
     let polar = Polar::default();
-    assert_eq!(polar.knots().len(), EWA_INTERVALS + 1);
+    assert_eq!(polar.knots().len(), POLAR_INTERVALS + 1);
     assert_eq!(polar.weight(0.0), 1.0);
-    assert_eq!(polar.weight(EWA_RADIUS * EWA_RADIUS), 0.0);
+    assert_eq!(polar.weight(POLAR_RADIUS * POLAR_RADIUS), 0.0);
     for i in 1..200 {
-        let r = i as f64 * EWA_RADIUS / 200.0;
-        assert!((polar.weight(r * r) - ewa_lanczos(r)).abs() < 2e-5, "{r}");
+        let r = i as f64 * POLAR_RADIUS / 200.0;
+        // The r^3 term is not smooth in r^2 near 0: the first knot interval errs most.
+        assert!((polar.weight(r * r) - polar_cubic(r)).abs() < 1e-4, "{r}");
     }
-    assert!(Filter::EwaLanczos.separable() == Filter::CatmullRom);
-    assert!(weights(Filter::EwaLanczos, 4, 8, 0.0).is_err());
+    assert!(Filter::PolarCubic.separable() == Filter::CatmullRom);
+    assert!(weights(Filter::PolarCubic, 4, 8, 0.0).is_err());
 }
 #[test]
 fn ewa_upscaled_impulse_is_round_and_flat_fields_stay_flat() {
@@ -227,10 +229,11 @@ fn ewa_upscaled_impulse_is_round_and_flat_fields_stay_flat() {
         let axis = polar.sample(&dot, [9, 9], [4.0 + r, 4.0], 0.0).unwrap();
         let d = r / 2f64.sqrt();
         let diagonal = polar.sample(&dot, [9, 9], [4.0 + d, 4.0 + d], 0.0).unwrap();
-        // Normalization varies slightly with the sub-sample phase; a separable
-        // product kernel differs by far more (its contours are squares).
+        // Normalization of the short cubic varies with the sub-sample phase (up
+        // to ~5%); a separable product kernel differs by far more past r = 1
+        // (its contours are squares).
         assert!(
-            (axis - diagonal).abs() < 0.03 * axis.abs() + 1e-3,
+            (axis - diagonal).abs() < 0.06 * axis.abs() + 1e-3,
             "{r} {axis} {diagonal}"
         );
     }
@@ -250,7 +253,10 @@ fn ewa_antiring_clamps_to_the_nearest_four_samples() {
         overshoot = overshoot.max(raw - 1.0).max(-raw);
         assert!((-1e-12..=1.0 + 1e-12).contains(&clamped));
     }
-    assert!(overshoot > 0.01, "lanczos rings without antiringing");
+    assert!(
+        overshoot > 0.01,
+        "the polar kernel rings without antiringing"
+    );
 }
 #[test]
 fn polar_domains_round_trip_and_pin_their_endpoints() {

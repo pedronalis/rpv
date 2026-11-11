@@ -83,7 +83,7 @@ fn player_settings(
     kind: u8,
 ) -> Settings {
     let mut s = settings(src, output, packing, depth, kind);
-    s.filter = Filter::EwaLanczos;
+    s.filter = Filter::PolarCubic;
     s.antiring = 1.0;
     s.tone_domain = ToneDomain::Ipt;
     s
@@ -91,7 +91,7 @@ fn player_settings(
 fn polar_scale(s: &Settings) -> bool {
     let [vw, vh] = s.source.visible;
     let [dw, dh] = s.output;
-    s.filter == Filter::EwaLanczos && [vw, vh] != [dw, dh] && dw >= vw && dh >= vh
+    s.filter == Filter::PolarCubic && [vw, vh] != [dw, dh] && dw >= vw && dh >= vh
 }
 fn target_cases() -> Vec<(Settings, bool)> {
     use rpv_image::OutputTransfer;
@@ -261,7 +261,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
     let [dw, dh] = s.output;
     let mut chroma = [Vec::new(), Vec::new()];
     let polar = rpv_image::filter::Polar::default();
-    if s.filter == Filter::EwaLanczos && src.subsampling == [1, 1] {
+    if s.filter == Filter::PolarCubic && src.subsampling == [1, 1] {
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
         let siting = s.color.chroma_location.unwrap().offset([1, 1]).unwrap();
@@ -759,7 +759,7 @@ fn checked_history(
     Ok(report)
 }
 /// Offscreen crop proof: one capture source through the player's settings
-/// (EWA, light domain, IPT tone) into the 2560x1440 canvas the player fits it
+/// (polar kernel, light domain, IPT tone) into the 2560x1440 canvas the player fits it
 /// into, reading back only the requested crops as 8-bit RGB (no dither).
 /// Spec JSON: yuv, width, height, depth, sampling ("420"|"444"), matrix,
 /// primaries, transfer (H.273 codes), full_range, chroma ("left"|"topleft"),

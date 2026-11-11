@@ -277,7 +277,7 @@ impl Pipeline {
             out.params[30 + index] = tables.len() as u32;
             tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
         }
-        // Polar (EWA) kernel knots, siting and tone-domain words; unused words stay zero.
+        // Polar kernel knots, siting and tone-domain words; unused words stay zero.
         let plan = &out.plan;
         out.params[16] = u32::from(plan.polar_scale);
         out.params[17] = u32::from(plan.polar_chroma);
@@ -291,9 +291,9 @@ impl Pipeline {
         out.params[18] = (siting[0] as f32).to_bits();
         out.params[19] = (siting[1] as f32).to_bits();
         out.params[34] =
-            ((rpv_image::filter::EWA_RADIUS * rpv_image::filter::EWA_RADIUS) as f32).to_bits();
+            ((rpv_image::filter::POLAR_RADIUS * rpv_image::filter::POLAR_RADIUS) as f32).to_bits();
         out.params[234] =
-            ((rpv_image::filter::JINC_FIRST_ZERO * rpv_image::filter::JINC_FIRST_ZERO) as f32)
+            ((rpv_image::filter::ANTIRING_RADIUS * rpv_image::filter::ANTIRING_RADIUS) as f32)
                 .to_bits();
         // Polar light domain (free tone-block words): 232 = 0 linear, 1 sigmoid
         // (233 = white nits), 2 signed PQ.
@@ -319,7 +319,7 @@ impl Pipeline {
             }
         }
         out.params[62] = tables.len() as u32;
-        out.params[63] = rpv_image::filter::EWA_INTERVALS as u32;
+        out.params[63] = rpv_image::filter::POLAR_INTERVALS as u32;
         tables.extend(
             rpv_image::filter::Polar::default()
                 .knots()

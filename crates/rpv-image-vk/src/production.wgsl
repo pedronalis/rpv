@@ -215,9 +215,9 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  }
  return converted;
 }
-// Polar (EWA) Lanczos: knots over squared radius in the tables buffer,
-// antiringing clamps to the taps inside the central lobe (word 234 = its
-// squared radius, rpv_image::filter::JINC_FIRST_ZERO^2),
+// Polar kernel: knots over squared radius in the tables buffer,
+// antiringing clamps to the taps inside a disc (word 234 = its
+// squared radius, rpv_image::filter::ANTIRING_RADIUS^2),
 // linearly interpolated exactly as rpv_image::filter::Polar::weight.
 struct PolarTable {r2:f32,n:u32,base:u32}
 fn polar_table()->PolarTable {return PolarTable(bitcast<f32>(params[34u]),params[63u],params[62u]);}

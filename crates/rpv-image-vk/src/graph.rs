@@ -46,7 +46,7 @@ pub struct Plan {
     pub(crate) chroma_y: rpv_image::filter::Weights,
     pub(crate) scale_x: rpv_image::filter::Weights,
     pub(crate) scale_y: rpv_image::filter::Weights,
-    /// One 2D EWA pass replaces both separable RGB passes (upscale on both axes).
+    /// One 2D polar pass replaces both separable RGB passes (upscale on both axes).
     pub(crate) polar_scale: bool,
     /// 4:2:0 chroma is reconstructed with the same polar kernel.
     pub(crate) polar_chroma: bool,
@@ -186,7 +186,7 @@ impl Plan {
         validate_chroma_tiles(&chroma_y)?;
         let horizontal = s.visible[0] != dst[0];
         let vertical = s.visible[1] != dst[1];
-        let polar = settings.filter == Filter::EwaLanczos;
+        let polar = settings.filter == Filter::PolarCubic;
         let polar_scale =
             polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
         let polar_chroma = polar && s.subsampling == [1, 1];
@@ -244,7 +244,7 @@ impl Plan {
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
             + crate::transfer_table::BYTES
             + crate::transfer_table::power_bytes(settings.color.transfer)
-            + (rpv_image::filter::EWA_INTERVALS + 1) * 4;
+            + (rpv_image::filter::POLAR_INTERVALS + 1) * 4;
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
@@ -471,7 +471,7 @@ pub(crate) mod tests {
     fn polar_upscale_is_one_pass_into_the_canvas_and_downscale_stays_separable() {
         let polar = |src, dst| {
             let mut s = settings(src, dst);
-            s.filter = Filter::EwaLanczos;
+            s.filter = Filter::PolarCubic;
             s
         };
         let p = Plan::new(polar([1920, 1080], [2560, 1440]), 0).unwrap();
