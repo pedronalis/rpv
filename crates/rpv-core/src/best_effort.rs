@@ -41,7 +41,7 @@ impl BestEffort {
         let beyond = (index + 1 - self.dts.len()) as i64;
         match self.recent {
             [Some(last), Some(before)] => {
-                last.saturating_add((last - before).saturating_mul(beyond))
+                last.saturating_add(last.saturating_sub(before).saturating_mul(beyond))
             }
             [Some(last), None] => last,
             _ => 0,

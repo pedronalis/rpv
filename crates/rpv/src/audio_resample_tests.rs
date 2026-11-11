@@ -645,3 +645,21 @@ fn millisecond_stamp_jitter_keeps_device_rate_audio_continuous() {
     assert_eq!(segments, 0, "device-rate input bypasses the converter");
     assert_eq!(joins, 0, "stamp jitter cut the queue");
 }
+
+#[test]
+fn stereo_on_a_surround_device_feeds_only_the_front_pair() {
+    let mut audio = device(48_000, 6);
+    audio.reset(0.0);
+    feed(&mut audio, &[0.5, -0.25].repeat(480), 48_000, 2, 0.0, 480);
+    let output = drain(&audio, 480);
+    for frame in output.chunks(6) {
+        assert_eq!(frame, [0.5, -0.25, 0.0, 0.0, 0.0, 0.0]);
+    }
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(&mut audio, &[0.5; 480], 48_000, 1, 0.0, 480);
+    assert!(
+        drain(&audio, 480).iter().all(|&x| x == 0.5),
+        "mono feeds both fronts"
+    );
+}

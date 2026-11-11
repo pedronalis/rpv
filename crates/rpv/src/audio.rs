@@ -174,7 +174,7 @@ fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
     }
     s.samples.extend(samples.iter().copied());
     s.blocks.push_back((start, count));
-    s.queued_end = Some(start + count as i64);
+    s.queued_end = Some(start.saturating_add(count as i64));
 }
 impl Audio {
     pub fn new(force_test: bool) -> Self {
@@ -311,10 +311,14 @@ impl Audio {
         } else {
             for index in 0..frames {
                 let input = &frame.samples[index * source_channels..][..source_channels];
+                // Device channels past the source's stay silent: stereo on a 5.1 device feeds
+                // the front pair only, never the centre or LFE. Mono feeds both fronts.
                 for channel in 0..channels {
-                    converter
-                        .mapped
-                        .push(input[channel.min(source_channels - 1)]);
+                    converter.mapped.push(match channel {
+                        c if c < source_channels => input[c],
+                        1 if source_channels == 1 => input[0],
+                        _ => 0.0,
+                    });
                 }
             }
         }
