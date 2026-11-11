@@ -14,10 +14,27 @@ pub struct UiFrame {
     pub data: crate::ui::UiData,
 }
 
+/// Size and side of plain-text subtitles (`sub-size`, `sub-position`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placement {
+    pub size: crate::settings::SubSize,
+    pub position: crate::settings::SubPosition,
+}
+
+impl Placement {
+    pub fn of(settings: &crate::settings::Settings) -> Self {
+        Self {
+            size: settings.sub_size,
+            position: settings.sub_position,
+        }
+    }
+}
+
 pub struct TextRenderer {
     catalog: rpv_text::catalog::Catalog,
     override_font: Option<std::path::PathBuf>,
     ui_fonts: Option<crate::ui::Fonts>,
+    pub placement: Placement,
 }
 impl TextRenderer {
     pub fn new(attachments: &[Attachment], override_font: Option<&std::path::Path>) -> Self {
@@ -29,6 +46,7 @@ impl TextRenderer {
             catalog: rpv_text::catalog::Catalog::discover(&attachments, override_font),
             override_font: override_font.map(Into::into),
             ui_fonts: None,
+            placement: Placement::default(),
         }
     }
     pub fn pack(
@@ -42,13 +60,25 @@ impl TextRenderer {
         let words = if text.is_empty() {
             None
         } else {
-            let size = (video_height as f32 / 24.0).max(12.0);
-            let baseline =
-                ((height + video_height) / 2) as i32 - (video_height / 12).max(16) as i32;
-            let (mut words, text_width) = self.catalog.pack(text, size, width, baseline)?;
+            let size = (video_height as f32 / 24.0).max(12.0) * self.placement.size.scale();
+            let margin = (video_height / 12).max(16) as i32;
+            let lines = text.lines().count().max(1);
+            // The baseline of the last line: a margin over the picture's bottom edge, or the
+            // first line a margin under its top edge.
+            let baseline = |size: f32| match self.placement.position {
+                crate::settings::SubPosition::Bottom => {
+                    ((height + video_height) / 2) as i32 - margin
+                }
+                crate::settings::SubPosition::Top => {
+                    (height.saturating_sub(video_height) / 2) as i32
+                        + margin
+                        + (size * 1.4 * (lines - 1) as f32).ceil() as i32
+                }
+            };
+            let (mut words, text_width) = self.catalog.pack(text, size, width, baseline(size))?;
             if text_width > width.saturating_sub(24) {
                 let size = (size * width.saturating_sub(24) as f32 / text_width as f32).max(1.0);
-                words = self.catalog.pack(text, size, width, baseline)?.0;
+                words = self.catalog.pack(text, size, width, baseline(size))?.0;
             }
             Some(words)
         };
@@ -82,6 +112,7 @@ struct Job {
     height: u32,
     video_height: u32,
     ui: Option<Box<UiFrame>>,
+    placement: Placement,
 }
 type Reply = (String, Result<Arc<Overlay>, String>);
 /// At most one queued job plus one running job; replies cannot be dropped.
@@ -93,6 +124,8 @@ pub struct OverlayThread {
     thread: Option<thread::JoinHandle<()>>,
     cache: BTreeMap<String, Result<Arc<Overlay>, String>>,
     in_flight: BTreeSet<String>,
+    /// Where the next requests set plain-text subtitles; the request key must name it.
+    pub placement: Placement,
 }
 impl OverlayThread {
     pub fn new(attachments: &[Attachment], font: Option<&std::path::Path>) -> Self {
@@ -101,6 +134,7 @@ impl OverlayThread {
         let (output, replies) = mpsc::channel();
         let thread = thread::spawn(move || {
             while let Ok(job) = input.recv() {
+                renderer.placement = job.placement;
                 let result = renderer
                     .pack(
                         &job.text,
@@ -121,6 +155,7 @@ impl OverlayThread {
             thread: Some(thread),
             cache: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            placement: Placement::default(),
         }
     }
     pub fn request(
@@ -153,6 +188,7 @@ impl OverlayThread {
                 height,
                 video_height,
                 ui: ui.map(|u| Box::new(u.clone())),
+                placement: self.placement,
             };
             if self.jobs.as_ref().unwrap().try_send(job).is_ok() {
                 self.in_flight.insert(key.into());
@@ -212,6 +248,64 @@ mod saturation_regression {
                 std::thread::yield_now();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::settings::{SubPosition, SubSize};
+
+    /// The vertical extent of the glyph quads and their total width.
+    fn extent(words: &[u32]) -> (i32, i32, u32) {
+        let count = words[1] as usize;
+        let quads = words[2..2 + 8 * count].as_chunks::<8>().0;
+        let top = quads.iter().map(|q| q[1] as i32).min().unwrap();
+        let bottom = quads.iter().map(|q| (q[1] + q[3]) as i32).max().unwrap();
+        let width = quads.iter().map(|q| q[0] + q[2]).max().unwrap()
+            - quads.iter().map(|q| q[0]).min().unwrap();
+        (top, bottom, width)
+    }
+
+    #[test]
+    fn plain_subtitles_grow_and_move_to_the_top_with_the_settings() {
+        let mut renderer = TextRenderer::new(&[], None);
+        let mut at = |size, position| {
+            renderer.placement = Placement { size, position };
+            extent(
+                &renderer
+                    .pack("Olá, mundo", 1280, 720, 720, None)
+                    .unwrap()
+                    .words,
+            )
+        };
+        let medium = at(SubSize::Medium, SubPosition::Bottom);
+        let small = at(SubSize::Small, SubPosition::Bottom);
+        let large = at(SubSize::Large, SubPosition::Bottom);
+        assert!(
+            small.2 < medium.2 && medium.2 < large.2,
+            "{small:?} {medium:?} {large:?}"
+        );
+        // The bottom line keeps its baseline 60 px over the picture's edge.
+        assert!(medium.1 > 640 && medium.1 < 680, "{medium:?}");
+        let top = at(SubSize::Medium, SubPosition::Top);
+        assert!(top.0 >= 0 && top.1 < 100, "{top:?}");
+        assert_eq!(top.2, medium.2);
+        // Two lines at the top keep the first one where one line was.
+        renderer.placement = Placement {
+            size: SubSize::Medium,
+            position: SubPosition::Top,
+        };
+        let two = extent(
+            &renderer
+                .pack("Olá, mundo\nOlá", 1280, 720, 720, None)
+                .unwrap()
+                .words,
+        );
+        assert!(
+            (two.0 - top.0).abs() <= 2 && two.1 > top.1 + 30,
+            "{two:?} {top:?}"
+        );
     }
 }
 
