@@ -648,3 +648,44 @@ fn wma_voice_plays_to_its_end_natively_in_the_media_worker() {
     let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
     assert_eq!(samples, 32_160, "FFmpeg decodes 4 s of WMA Voice");
 }
+
+/// Decoders added after the 08/11 audio integration that no other test plays through the
+/// media worker: each ends where FFmpeg's decode of the same file does, on the native decoder.
+#[test]
+fn later_decoders_play_to_their_end_natively_in_the_media_worker() {
+    for file in [
+        "../rpv-aac/tests/data/family/main-5.1.m4a",
+        "../rpv-aac/tests/data/family/er-ld-5.1.m4a",
+        "../rpv-wma/tests/data/v1-44k-stereo-64k.wma",
+        "tests/fixtures/audio/adpcm-ima.wav",
+        "tests/fixtures/audio/mp1.mp1",
+        "tests/fixtures/audio/amr-wb.awb",
+        "tests/fixtures/audio/wavpack-dsd.wv",
+    ] {
+        let file = path(file);
+        let placeholder = crate::playback_source::open(&file).unwrap().demux;
+        let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+        assert!(samples > 0, "{}: FFmpeg decodes nothing", file.display());
+    }
+}
+
+/// AAC SSR (ADTS profile 2), the AAC-LC fixture relabelled the way the crate's oracle does it:
+/// FFmpeg skips the gain control data, and the media worker plays it natively to the same end.
+#[test]
+fn aac_ssr_plays_to_its_end_natively_in_the_media_worker() {
+    let mut data = std::fs::read(path("../rpv-aac/tests/data/mono.aac")).unwrap();
+    let mut pos = 0;
+    while pos + 7 <= data.len() {
+        assert_eq!(data[pos], 0xff, "ADTS sync");
+        data[pos + 2] = (data[pos + 2] & 0x3f) | (2 << 6);
+        pos += (usize::from(data[pos + 3] & 3) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+    }
+    let file = std::env::temp_dir().join(format!("rpv-ssr-{}.aac", std::process::id()));
+    std::fs::write(&file, &data).unwrap();
+    let placeholder = crate::playback_source::open(&file).unwrap().demux;
+    let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
+    std::fs::remove_file(&file).unwrap();
+    assert!(samples > 0, "FFmpeg decodes nothing");
+}
