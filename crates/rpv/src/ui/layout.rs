@@ -161,8 +161,11 @@ impl Page {
         let rect = self.rect(left, top, right, bottom);
         self.shape(Shape::solid(rect, 0.0, color));
     }
+    /// `size` design pixels. The optical size stays the design's, as the mockup's CSS sets it
+    /// on its 1440 page: following the screen pixels would draw a wider, softer cut on a 2160
+    /// screen and a narrower one on 1080, and the rows would no longer scale together.
     fn style(&self, size: f32, weight: f32, color: u32) -> TextStyle {
-        TextStyle::new(self.v(size), weight, color)
+        TextStyle::new(self.v(size), weight, color).opsz(size)
     }
     fn text(&mut self, style: TextStyle, text: &str, x: f32, baseline: f32, tracking: f32) {
         self.items.push(DrawItem::Text {

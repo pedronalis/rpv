@@ -111,6 +111,42 @@ pub fn analyze(rows: &[Row]) -> Report {
     }
 }
 
+/// Refresh cycles that repeated the previous image while playing, counted as presentation
+/// reports arrive, by the rule of [`analyze`]: consecutive present ids `k` refreshes apart
+/// missed `k - 1`. It keeps two numbers and never allocates, for the presentation loop.
+///
+/// Reports out of order or after a gap in the ids are skipped, as the analysis does; so is an
+/// interval of a second or more, where the window was off screen rather than late.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissedRefreshes {
+    last: Option<(u64, u64)>,
+    count: u64,
+}
+
+impl MissedRefreshes {
+    /// Takes the report of present `seq`, shown at `actual_ns`; `playing` is false while paused
+    /// or starting, when a repeated image is not a loss.
+    pub fn observe(&mut self, seq: u64, actual_ns: u64, refresh_ns: u64, playing: bool) {
+        if actual_ns == 0 || self.last.is_some_and(|(last, _)| seq <= last) {
+            return;
+        }
+        if let Some((last, at)) = self.last
+            && playing
+            && seq == last + 1
+            && refresh_ns > 0
+        {
+            let interval = actual_ns.saturating_sub(at);
+            if interval < 1_000_000_000 {
+                self.count += ((interval + refresh_ns / 2) / refresh_ns).saturating_sub(1);
+            }
+        }
+        self.last = Some((seq, actual_ns));
+    }
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
 fn median(values: impl Iterator<Item = u64>) -> Option<u64> {
     let mut v: Vec<u64> = values.collect();
     v.sort_unstable();
@@ -168,6 +204,46 @@ mod tests {
         let r = analyze(&back);
         assert_eq!((r.unreported, r.missed, r.worst_interval_ns), (3, 0, 0));
         assert!(Row::parse("1,2,3").is_none());
+    }
+
+    #[test]
+    fn the_running_count_agrees_with_the_analysis() {
+        let count = |rows: &[Row], playing: &dyn Fn(u64) -> bool| {
+            let mut missed = MissedRefreshes::default();
+            for r in rows {
+                missed.observe(r.seq, r.actual_ns, r.refresh_ns, playing(r.seq));
+            }
+            missed.count()
+        };
+        let always = |_| true;
+        // Steady, jittered, one skipped refresh, three skipped at once.
+        for times in [
+            vec![1000, 2000, 3000, 4000],
+            vec![1000, 2010, 4005, 4990],
+            vec![1000, 2000, 6000, 7000, 7990],
+        ] {
+            let rows = rows(&times, 1000);
+            assert_eq!(count(&rows, &always), analyze(&rows).missed, "{times:?}");
+        }
+        // 165 Hz with a 31 ms stall: four refreshes repeated the image.
+        let period = 6_060_606;
+        let mut times: Vec<u64> = (1..=10).map(|i| i * period).collect();
+        times.extend((0..5).map(|i| 10 * period + 31_000_000 + i * period));
+        let rows = rows(&times, period);
+        assert_eq!(analyze(&rows).missed, 4);
+        assert_eq!(count(&rows, &always), 4);
+        // Paused or starting presents do not count; a gap in the ids or a report out of order
+        // is skipped; a second away (window off screen) is not a stall.
+        assert_eq!(count(&rows, &|seq| seq != 11), 0);
+        let mut gap = rows.clone();
+        gap.remove(10);
+        assert_eq!(count(&gap, &always), 0);
+        let mut late = rows.clone();
+        late.swap(9, 10);
+        assert_eq!(count(&late, &always), 0);
+        let away = self::rows(&[1000, 2_000_000_000, 2_000_001_000], 1000);
+        assert_eq!(count(&away, &always), 0);
+        assert_eq!(count(&self::rows(&[0, 3000], 1000), &always), 0);
     }
 }
 

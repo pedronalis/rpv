@@ -74,10 +74,16 @@ pub struct Gpu {
     subtitle_degraded_frames: u64,
     subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
+    /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
+    osd_changed: bool,
+    /// Overlay uploads, for `--log-timing`.
+    pub osd_uploads: osd::Uploads,
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     last_actual_seq: u64,
     observed_refresh_ns: u64,
+    /// Refreshes that repeated an image while playing, for the information panel.
+    pub missed: rpv::timing::MissedRefreshes,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -391,10 +397,13 @@ impl Gpu {
             subtitle_degraded_frames: 0,
             subtitle_dropped_images: 0,
             overlay_dirty: true,
+            osd_changed: true,
+            osd_uploads: Default::default(),
             video_pts: None,
             last_actual_ns: 0,
             last_actual_seq: 0,
             observed_refresh_ns: 0,
+            missed: Default::default(),
             metadata: Default::default(),
             _entry: entry,
             instance,
@@ -899,7 +908,13 @@ impl Gpu {
                 self.last_actual_seq = row.seq;
                 self.last_actual_ns = row.actual_ns;
             }
-            if let Some((pts, target, audio, paused)) = self.metadata.remove(&row.seq) {
+            let stamped = self.metadata.remove(&row.seq);
+            if !matches!(self.clock, Clock::Cpu) {
+                let playing = stamped.is_some_and(|(.., paused)| !paused);
+                self.missed
+                    .observe(row.seq, row.actual_ns, self.refresh_period_ns(), playing);
+            }
+            if let Some((pts, target, audio, paused)) = stamped {
                 row.source_pts_us = pts;
                 row.target_ns = target;
                 row.audio_clock_ns = audio

@@ -686,6 +686,7 @@ impl App {
         self.next_file = None;
         if let Some(g) = &mut self.gpu {
             g.video_pts = None;
+            g.missed = Default::default();
             self.preroll_start_id = g.present_id + 1;
         }
         Ok(())
@@ -995,6 +996,7 @@ impl App {
                                     .known_refresh_ns()
                                     .map(|ns| (1e11 / ns as f64).round() / 100.0),
                                 hdr: gpu.output_hdr(),
+                                missed: gpu.missed.count(),
                             },
                         )
                     });
@@ -1116,14 +1118,14 @@ impl App {
                             }
                         };
                         self.overlay_key = key;
-                        gpu.overlay_dirty = true;
+                        gpu.overlay_changed();
                     }
                 } else if key != self.overlay_key {
                     if text.is_empty() && ui_frame.is_none() {
                         self.overlay = None;
                         self.hits.clear();
                         self.overlay_key = key.clone();
-                        gpu.overlay_dirty = true;
+                        gpu.overlay_changed();
                     } else if let Some(result) = self.text_renderer.request(
                         &key,
                         &text,
@@ -1141,7 +1143,7 @@ impl App {
                         };
                         self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
                         self.overlay_key = key.clone();
-                        gpu.overlay_dirty = true;
+                        gpu.overlay_changed();
                     }
                 }
                 if ui_frame.is_none() && !media.rich_subtitles() {
@@ -1774,6 +1776,20 @@ fn main() -> ExitCode {
         if app.opts.log_timing.is_some() {
             let (frames, images) = gpu.subtitle_degradation();
             eprintln!("rpv: subtitle degraded_frames={frames} dropped_images={images}");
+        }
+        if app.opts.log_timing.is_some() {
+            let (packs, total, max) = app.text_renderer.times.read();
+            let u = gpu.osd_uploads;
+            let ms = |ns: f64| ns / 1e6;
+            eprintln!(
+                "rpv: overlay packs={packs} pack_ms_mean={:.3} pack_ms_max={:.3} uploads={} upload_bytes={} upload_ms_mean={:.3} upload_ms_max={:.3}",
+                ms(total as f64 / packs.max(1) as f64),
+                ms(max as f64),
+                u.count,
+                u.bytes,
+                ms(u.total.as_nanos() as f64 / u.count.max(1) as f64),
+                ms(u.max.as_nanos() as f64),
+            );
         }
         eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
         eprintln!(
