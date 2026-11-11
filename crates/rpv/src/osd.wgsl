@@ -29,14 +29,45 @@ fn coverage(q: u32, at: vec2<i32>) -> f32 {
     let ax = words[q+4u]+u32(at.x); let ay = words[q+5u]+u32(at.y);
     return f32(words[atlas+ay*words[0u]+ax])/255.0;
 }
+fn unpack(color: u32) -> vec4<f32> {
+    return vec4(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u),f32(color >> 24u))/255.0;
+}
+// Coverage of a rounded rectangle at a pixel center, from its signed distance, with a one-pixel
+// antialiased edge. `ui::draw::rounded_coverage` mirrors this for the unit tests.
+fn rounded(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
+    let r = min(radius,min(size.x,size.y)*0.5);
+    let d = abs(local-size*0.5)-(size*0.5-vec2(r));
+    let distance = length(max(d,vec2(0.0)))+min(max(d.x,d.y),0.0)-r;
+    return clamp(0.5-distance,0.0,1.0);
+}
+// Kind 2: rounded rectangle filled with a two-stop gradient (premultiplied, like CSS), times a
+// second alpha ramp across the gradient. Word 4 holds the second color; word 5 the radius in
+// 1/16 px and the direction (bit 16: horizontal); word 7 the two mask alphas.
+fn shape(q: u32, local: vec2<f32>) -> vec4<f32> {
+    let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
+    let a = unpack(words[q+6u]); let b = unpack(words[q+4u]);
+    let horizontal = (words[q+5u] & 65536u) != 0u;
+    let along = clamp(select(local.y/size.y,local.x/size.x,horizontal),0.0,1.0);
+    let across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
+    let premultiplied = mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),along);
+    let ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
+    let alpha = premultiplied.a*ramp*rounded(local,size,f32(words[q+5u] & 65535u)/16.0);
+    if premultiplied.a <= 0.0 { return vec4(0.0); }
+    return vec4(overlay_rgb(premultiplied.rgb/premultiplied.a)*alpha,alpha);
+}
 @fragment
 fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let q = input.quad; let color = words[q+6u];
     let ink = vec3(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u))/255.0;
     let opacity = f32(color >> 24u)/255.0;
-    if words[q+7u] != 0u { return vec4(overlay_rgb(ink)*opacity,opacity); }
+    // Word 7, low byte: 0 subtitle glyph (outline and shadow), 1 solid quad, 2 shape,
+    // 3 interface glyph or icon (coverage only).
+    let kind = words[q+7u] & 255u;
+    if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity); }
+    if kind == 2u { return shape(q,input.local); }
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
+    if kind == 3u { return vec4(overlay_rgb(ink)*alpha,alpha); }
     var outline = 0.0;
     let radius = i32(ceil(screen.radius));
     for (var y = -radius; y <= radius; y++) { for (var x = -radius; x <= radius; x++) {
