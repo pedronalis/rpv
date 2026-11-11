@@ -23,6 +23,7 @@ struct Opts {
     dump_frame: Option<std::path::PathBuf>,
     text_test: Option<String>,
     text_font: Option<std::path::PathBuf>,
+    ui_test: Option<rpv::ui::Screen>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -41,6 +42,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         dump_frame: None,
         text_test: None,
         text_font: None,
+        ui_test: None,
     };
     let mut test_pattern = false;
     let mut args = args;
@@ -66,6 +68,11 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             }
             "--text-test" => opts.text_test = Some(args.next().ok_or("missing text")?),
             "--text-font" => opts.text_font = Some(args.next().ok_or("missing font")?.into()),
+            "--ui-test" => {
+                opts.ui_test = Some(rpv::ui::Screen::from_arg(
+                    &args.next().ok_or("--ui-test precisa do nome da tela")?,
+                )?)
+            }
             "--test-pattern" => test_pattern = true,
             "--dump-frame" => {
                 opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into())
@@ -124,6 +131,7 @@ struct App {
     subtitle_ready: bool,
     overlay: Option<std::sync::Arc<[u32]>>,
     overlay_key: String,
+    ui_fonts: Option<rpv::ui::Fonts>,
     osd: rpv::osd::Visibility,
     epoch: Instant,
     error: Option<String>,
@@ -366,7 +374,25 @@ impl App {
                     * (screen.width as f64 / frame.width() as f64)
                         .min(screen.height as f64 / frame.height() as f64))
                 .round() as u32;
-                if key != self.overlay_key {
+                if let Some(ui) = self.opts.ui_test {
+                    // A fixed interface screen replaces the subtitle and the bar, for captures.
+                    let key = format!("ui:{}x{}:{ui:?}", screen.width, screen.height);
+                    if key != self.overlay_key {
+                        let fonts = self.ui_fonts.get_or_insert_with(|| {
+                            rpv::ui::Fonts::new(self.opts.text_font.as_deref())
+                        });
+                        self.overlay = match rpv::ui::render(ui, screen.width, screen.height, fonts)
+                        {
+                            Ok(words) => Some(words.into()),
+                            Err(e) => {
+                                eprintln!("rpv: interface: {e}");
+                                None
+                            }
+                        };
+                        self.overlay_key = key;
+                        gpu.overlay_dirty = true;
+                    }
+                } else if key != self.overlay_key {
                     if text.is_empty() && progress.is_none() {
                         self.overlay = None;
                         self.overlay_key = key.clone();
@@ -805,6 +831,7 @@ fn main() -> ExitCode {
         subtitle_ready: false,
         overlay: None,
         overlay_key: String::new(),
+        ui_fonts: None,
         osd: Default::default(),
         epoch: Instant::now(),
         paused: false,
@@ -902,6 +929,16 @@ mod subtitle_clock_tests {
         )
         .unwrap();
         assert!(opts.image_quality && !opts.image_deband);
+    }
+    #[test]
+    fn ui_test_takes_a_drawn_screen_and_refuses_the_rest_at_startup() {
+        let args = |list: &[&str]| parse_args_from(list.iter().map(|s| s.to_string()));
+        let opts = args(&["--ui-test", "card", "movie.mkv"]).unwrap();
+        assert_eq!(opts.ui_test, Some(rpv::ui::Screen::Card));
+        assert!(args(&["movie.mkv"]).unwrap().ui_test.is_none());
+        assert!(args(&["--ui-test", "barra", "movie.mkv"]).is_err());
+        assert!(args(&["--ui-test", "x", "movie.mkv"]).is_err());
+        assert!(args(&["movie.mkv", "--ui-test"]).is_err());
     }
     #[test]
     fn subtitles_follow_the_selected_frame_across_the_half_refresh_cutoff() {

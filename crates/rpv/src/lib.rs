@@ -16,6 +16,7 @@ pub mod subtitle_decode;
 pub mod subtitle_vtt;
 pub mod timing;
 pub mod tracks;
+pub mod ui;
 
 #[cfg(test)]
 mod test_allocation;
