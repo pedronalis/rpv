@@ -304,8 +304,8 @@ pub fn layout(
         });
         bottom_corners(&mut p);
         next_up(&mut p, next, measure);
-        time(&mut p, data, false, measure);
-        progress(&mut p, state, data, screen, measure);
+        let time_left = time(&mut p, data, false, measure);
+        progress(&mut p, state, data, screen, time_left, measure);
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
@@ -338,8 +338,8 @@ pub fn layout(
     }
     if shown {
         controls(&mut p, state, data, measure);
-        time(&mut p, data, !panel, measure);
-        progress(&mut p, state, data, screen, measure);
+        let time_left = time(&mut p, data, !panel, measure);
+        progress(&mut p, state, data, screen, time_left, measure);
     }
     if let Some((notice, _)) = state.notice {
         quick_notice(&mut p, notice, data, measure);
@@ -569,7 +569,7 @@ fn controls(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure)
 
 /// `.time`: clock and end time (not under a panel, as in mockups 4 and 5), elapsed,
 /// duration; right-aligned on one baseline.
-fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) {
+fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) -> f32 {
     let baseline = p.v(TIME_BASELINE);
     let clock_style = p.style(26.0, 400.0, white(SOFT));
     let elapsed_style = p.style(76.0, 380.0, white(1.0)).opsz(72.0);
@@ -591,20 +591,23 @@ fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) {
     x -= measure(&elapsed_style, &elapsed, 0.0);
     p.text(elapsed_style, &elapsed, x, baseline, 0.0);
     if !with_clock {
-        return;
+        return x;
     }
     // 16 px gap plus the 22 px margin of `.clock`.
     x -= p.v(38.0) + measure(&clock_style, &clock, 0.0);
     p.text(clock_style, &clock, x, baseline, 0.0);
+    x
 }
 
 /// `.prog`: the line along the bottom edge with chapter cuts and the position dot; under the
 /// cursor it thickens and `.hov` names the time and chapter there.
+/// `time_left` is where the time drawn over the line begins: the label stops short of it.
 fn progress(
     p: &mut Page,
     state: &UiState,
     data: &UiData,
     screen: (u32, u32),
+    time_left: f32,
     measure: &mut Measure,
 ) {
     let (w, h) = (p.width, p.height);
@@ -668,9 +671,10 @@ fn progress(
     let box_width = p.v(32.0) + time_width + chapter_width;
     let box_bottom = tick_top - p.v(12.0);
     let box_top = box_bottom - p.v(54.0);
+    // Toward the ends it slides in, never over the time at the right; the tick stays.
     let left = (x - box_width / 2.0)
         .floor()
-        .clamp(0.0, (w - box_width).max(0.0));
+        .clamp(0.0, (time_left - p.v(16.0) - box_width).max(0.0));
     let rect = p.rect(left, box_top, left + box_width, box_bottom);
     p.shape(Shape::solid(rect, p.v(6.0), black(0.74)));
     let baseline = box_top + p.v(34.0);
@@ -685,11 +689,15 @@ fn progress(
 /// with the track now playing or the jump just made.
 fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
     let w = p.width;
-    if notice == Notice::NotSaved {
+    let setting = match notice {
+        Notice::NotSaved => Some("Configurações não salvas"),
+        Notice::NotApplied => Some("Configuração não aplicada"),
+        _ => None,
+    };
+    if let Some(text) = setting {
         // It comes from the settings panel, whose veil already sets the picture back: one
         // line at the right edge between the panel and the time, clear of both.
         let style = p.style(34.0, 400.0, white(1.0)).italic();
-        let text = "Configurações não salvas";
         let x = w - p.v(EDGE) - measure(&style, text, 0.0);
         p.text(style, text, x, p.v(1250.0), 0.0);
         return;
@@ -712,7 +720,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             // One 112 px line centered on the screen's middle.
             p.text(style, &text, x, p.v(baseline_in(664.0, 112.0, 112.0)), 0.0);
         }
-        Notice::NotSaved => {}
+        Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle => {
             let (label, items) = if notice == Notice::Audio {
                 ("Áudio", &data.audio)
@@ -1605,6 +1613,57 @@ mod tests {
         // Above the band, no label.
         state.hover = Some((1543.0, 1300.0));
         assert_eq!(texts(&state), plain);
+    }
+
+    #[test]
+    fn the_hover_label_at_the_end_of_the_line_stays_clear_of_the_time() {
+        let shown_texts = |hover: Option<(f32, f32)>| {
+            let mut state = shown();
+            state.hover = hover;
+            let (items, _) = layout(&state, &data(), (2560, 1440), &mut fixed);
+            items
+                .into_iter()
+                .filter_map(|i| match i {
+                    DrawItem::Text { text, x, style, .. } => {
+                        Some((text.clone(), x, x + fixed(&style, &text, 0.0)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = shown_texts(None);
+        let time_left = plain
+            .iter()
+            .filter(|t| t.0 == "10:55" || t.0.starts_with("/ ") || t.0.contains("termina"))
+            .map(|t| t.1)
+            .fold(f32::MAX, f32::min);
+        for x in [2559.0, 2400.0, 2000.0] {
+            let label: Vec<_> = shown_texts(Some((x, 1430.0)))
+                .into_iter()
+                .filter(|t| !plain.contains(t))
+                .collect();
+            assert!(!label.is_empty());
+            // The text, its 16 px padding and 16 px of air end before the time begins.
+            for (text, _, right) in &label {
+                assert!(
+                    right + 32.0 <= time_left + 0.01,
+                    "{text} {right} {time_left}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_that_did_not_take_says_so_on_the_line_of_the_failed_save() {
+        let (mut state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        state.notice = Some((Notice::NotApplied, far));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let line = texts(&items)
+            .into_iter()
+            .find(|r| r.0 == "Configuração não aplicada")
+            .unwrap();
+        assert_eq!(line.2, 1250);
     }
 
     #[test]

@@ -288,6 +288,8 @@ pub enum Notice {
     Seek(i32),
     /// A changed setting could not be written to `rpv.conf`.
     NotSaved,
+    /// A changed setting could not be put to work; the previous one is back.
+    NotApplied,
 }
 
 /// How long a notice stays on screen.
@@ -313,6 +315,8 @@ pub const COUNTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Countdown {
     pub until: Instant,
+    /// Time left while the player is paused: the countdown waits with it.
+    pub held: Option<std::time::Duration>,
 }
 
 impl Countdown {
@@ -320,16 +324,31 @@ impl Countdown {
     pub fn start(now: Instant) -> Self {
         Self {
             until: now + COUNTDOWN,
+            held: None,
+        }
+    }
+    /// Stops the countdown while `paused`, and runs it on from where it stopped after.
+    pub fn hold(&mut self, now: Instant, paused: bool) {
+        match (paused, self.held) {
+            (true, None) => self.held = Some(self.until.saturating_duration_since(now)),
+            (false, Some(left)) => {
+                self.until = now + left;
+                self.held = None;
+            }
+            _ => {}
         }
     }
     /// Seconds left at `now`, rounded up to a quarter second: the picture changes four times
     /// a second, and 0 only once the time is up.
     pub fn remaining(&self, now: Instant) -> f32 {
-        let left = self.until.saturating_duration_since(now).as_secs_f32();
+        let left = self
+            .held
+            .unwrap_or_else(|| self.until.saturating_duration_since(now))
+            .as_secs_f32();
         (left * 4.0).ceil() / 4.0
     }
     pub fn expired(&self, now: Instant) -> bool {
-        now >= self.until
+        self.held.is_none() && now >= self.until
     }
 }
 
@@ -832,6 +851,22 @@ mod tests {
         assert_eq!(countdown.remaining(now + COUNTDOWN), 0.0);
         assert!(countdown.expired(now + COUNTDOWN));
         assert_eq!(countdown.remaining(now + ms(20_000)), 0.0);
+    }
+
+    #[test]
+    fn the_countdown_waits_while_the_player_is_paused() {
+        let now = Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut countdown = Countdown::start(now);
+        countdown.hold(now + s(3), true);
+        // Paused for a minute: still 7 s left, and never over.
+        assert_eq!(countdown.remaining(now + s(63)), 7.0);
+        assert!(!countdown.expired(now + s(63)));
+        countdown.hold(now + s(63), true);
+        countdown.hold(now + s(63), false);
+        assert_eq!(countdown.remaining(now + s(64)), 6.0);
+        assert!(!countdown.expired(now + s(69)));
+        assert!(countdown.expired(now + s(70)));
     }
 
     #[test]

@@ -455,14 +455,17 @@ impl Gpu {
         }
         Ok(())
     }
+    /// Waits until the device has finished every submitted picture, decoded ones included.
+    pub fn wait_idle(&self) -> Res<()> {
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        unsafe { self.device.device_wait_idle()? };
+        Ok(())
+    }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
-        {
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            unsafe { self.device.device_wait_idle()? };
-        }
+        self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
         let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();

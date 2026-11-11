@@ -224,7 +224,12 @@ impl Screen {
             Screen::Faixas => state.panel = Panel::Tracks,
             Screen::Info => state.panel = Panel::Info,
             Screen::Config => state.panel = Panel::Settings,
-            Screen::Proximo => state.next = Some(Countdown { until: far }),
+            Screen::Proximo => {
+                state.next = Some(Countdown {
+                    until: far,
+                    held: None,
+                })
+            }
             _ => state.visible_until = Some(far),
         }
         if self == Screen::Barra {

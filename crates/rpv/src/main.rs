@@ -26,6 +26,43 @@ struct Opts {
     text_test: Option<String>,
     text_font: Option<std::path::PathBuf>,
     ui_test: Option<rpv::ui::Screen>,
+    test_pattern: bool,
+}
+
+impl Opts {
+    /// A run a script drives (timing, captures, dumps, test screens): `rpv.conf` does not
+    /// steer its picture, decoding or end, and it closes at the end as it always did.
+    fn automated(&self) -> bool {
+        self.log_timing.is_some()
+            || self.duration.is_some()
+            || self.dump_frame.is_some()
+            || self.ui_test.is_some()
+            || self.text_test.is_some()
+            || self.test_pattern
+    }
+}
+
+/// The settings a run uses: `rpv.conf` under the command line's switches. A scripted run
+/// keeps only the file's track languages, which it always followed. The image switches set
+/// deband as well, so `--image-quality` or `--hdr` never turn it on from the file.
+fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Settings {
+    let mut settings = if opts.automated() {
+        rpv::settings::Settings {
+            audio_lang: file.audio_lang,
+            sub_lang: file.sub_lang,
+            ..Default::default()
+        }
+    } else {
+        file
+    };
+    if let Some(on) = opts.hwdec {
+        settings.hwdec = on;
+    }
+    if let Some(on) = opts.image_quality {
+        settings.image_quality = on;
+        settings.image_deband = opts.image_deband.unwrap_or(false);
+    }
+    settings
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -45,8 +82,8 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         text_test: None,
         text_font: None,
         ui_test: None,
+        test_pattern: false,
     };
-    let mut test_pattern = false;
     let mut args = args;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -75,7 +112,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     &args.next().ok_or("--ui-test precisa do nome da tela")?,
                 )?)
             }
-            "--test-pattern" => test_pattern = true,
+            "--test-pattern" => opts.test_pattern = true,
             "--dump-frame" => {
                 opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into())
             }
@@ -103,7 +140,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             _ => return Err("only one input file is accepted".into()),
         }
     }
-    if !test_pattern && opts.file.is_none() {
+    if !opts.test_pattern && opts.file.is_none() {
         return Err("uso: rpv --test-pattern [--monitor <saída>] [--log-timing <csv>] [--duration <segundos>]".into());
     }
     Ok(opts)
@@ -150,13 +187,17 @@ struct App {
     settings_path: std::path::PathBuf,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
-    /// The countdown was cancelled: the player stays on the last picture.
+    /// The countdown was cancelled: the player stays on the last picture until another
+    /// file opens.
     stopped_at_end: bool,
+    /// Volume and mute of the last file closed, for the next one to open with.
+    level: Option<(f32, bool)>,
     error: Option<String>,
 }
 
-/// How a file opens: where it was left (if `resume` is on), or at a given place in a given
-/// state, when the same file opens again.
+/// How a file opens: where it was left (if `resume` is on), at a given place in a given
+/// state when the same file opens again, or still at a mockup's instant (`--ui-test`).
+#[derive(Clone)]
 enum Start {
     Saved,
     At {
@@ -164,6 +205,7 @@ enum Start {
         paused: bool,
         subtitles: bool,
     },
+    Still(f64),
 }
 
 /// Touchpad pixels that count as one wheel notch.
@@ -267,21 +309,37 @@ impl App {
         el.exit();
     }
 
+    /// Where the open file is: its time and tracks.
+    fn position(&self) -> Option<rpv::controls::Position> {
+        let (path, p) = (self.opts.file.as_ref()?, self.playback.as_ref()?);
+        Some(rpv::controls::Position {
+            path: path.clone(),
+            seconds: p.audio.clock().max(0.0),
+            audio_idx: p.audio_index.map_or(-1, |i| i as i32),
+            sub_idx: p.subtitle_index.map_or(-1, |i| i as i32),
+        })
+    }
+    /// The open file, and how to open it again just as it is now.
+    fn here(&self) -> Option<(std::path::PathBuf, Start)> {
+        let position = self.position()?;
+        Some((
+            position.path.clone(),
+            Start::At {
+                paused: self.paused,
+                subtitles: self.playback.as_ref()?.subtitles_visible,
+                position,
+            },
+        ))
+    }
     fn save_position(&self) {
-        if let (Some(path), Some(p)) = (&self.opts.file, &self.playback) {
-            let position = rpv::controls::Position {
-                path: path.clone(),
-                seconds: p.audio.clock().max(0.0),
-                audio_idx: p.audio_index.map_or(-1, |i| i as i32),
-                sub_idx: p.subtitle_index.map_or(-1, |i| i as i32),
-            };
-            if let Err(e) = rpv::controls::save_position(
+        if let (Some(position), Some(p)) = (self.position(), &self.playback)
+            && let Err(e) = rpv::controls::save_position(
                 &rpv::controls::state_path(),
                 &position,
                 p.duration().map(|d| d.as_secs_f64()),
-            ) {
-                eprintln!("rpv: salvando posição: {e}");
-            }
+            )
+        {
+            eprintln!("rpv: salvando posição: {e}");
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
@@ -352,37 +410,47 @@ impl App {
             Action::Info => self.ui.toggle(Panel::Info),
             Action::Settings => self.ui.toggle(Panel::Settings),
             Action::Setting(key, choice) => self.change_setting(el, key, choice),
-            Action::Audio(index) => self.select_audio(el, index),
-            Action::Subtitle(index) => self.select_subtitle(el, index),
+            Action::Audio(index) => {
+                if let Err(e) = self.select_audio(index) {
+                    self.fail(el, e);
+                }
+            }
+            Action::Subtitle(index) => {
+                if let Err(e) = self.select_subtitle(index) {
+                    self.fail(el, e);
+                }
+            }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Inside => {}
         }
     }
     /// Plays audio stream `index`, through the same media command as `#`.
-    fn select_audio(&mut self, el: &ActiveEventLoop, index: u32) {
-        let Some(p) = &mut self.playback else { return };
+    fn select_audio(&mut self, index: u32) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
         if p.audio_index == Some(index) {
-            return;
+            return Ok(());
         }
         self.selection_clock.reset();
-        if let Err(e) = p.select_audio(index) {
-            return self.fail(el, e);
-        }
+        p.select_audio(index)?;
         self.log_tracks();
+        Ok(())
     }
     /// Shows subtitle stream `index`, or none, through the same media command as `j`.
-    fn select_subtitle(&mut self, el: &ActiveEventLoop, index: Option<u32>) {
-        let Some(p) = &mut self.playback else { return };
+    fn select_subtitle(&mut self, index: Option<u32>) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
         if p.subtitle_index == index && (p.subtitles_visible || index.is_none()) {
-            return;
+            return Ok(());
         }
         p.subtitles_visible = true;
-        if p.subtitle_index != index
-            && let Err(e) = p.select_subtitle(index)
-        {
-            return self.fail(el, e);
+        if p.subtitle_index != index {
+            p.select_subtitle(index)?;
         }
         self.log_tracks();
+        Ok(())
     }
     /// The tracks now playing, for logs and proofs.
     fn log_tracks(&self) {
@@ -485,14 +553,7 @@ impl App {
                 None
             }
             KeyAction::CancelNext => {
-                self.ui.next = None;
-                self.next_file = None;
-                self.stopped_at_end = true;
-                self.paused = true;
-                if let Some(p) = &mut self.playback {
-                    p.audio.pause(true);
-                }
-                eprintln!("rpv: próximo cancelado; parado no fim");
+                self.stop_at_end();
                 None
             }
         };
@@ -517,49 +578,88 @@ impl App {
         match self.sibling(delta) {
             Ok(Some(next)) => {
                 self.save_position();
-                self.open(el, next, Start::Saved);
+                if let Err(e) = self.open(next, Start::Saved) {
+                    self.fail(el, e);
+                }
             }
             Ok(None) => {}
             Err(e) => self.fail(el, e),
         }
     }
-    /// Opens `path` in place of the playing file, the way next and previous do.
-    fn open(&mut self, el: &ActiveEventLoop, path: std::path::PathBuf, start: Start) {
-        let mut p = match rpv::playback::Playback::open(&path) {
-            Ok(p) => p,
-            Err(e) => return self.fail(el, e),
+    /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
+    /// its volume and mute stay for the next file.
+    fn close_media(&mut self) {
+        let Some(p) = self.playback.take() else {
+            return;
         };
+        self.level = Some(p.audio.level());
+        if let Some(gpu) = &self.gpu
+            && let Err(e) = gpu.wait_idle()
+        {
+            eprintln!("rpv: esperando a GPU: {e}");
+        }
+        drop(p);
+    }
+    /// Opens `path` in place of the playing file: next, previous, the countdown and a
+    /// setting that needs the file opened again.
+    fn open(&mut self, path: std::path::PathBuf, start: Start) -> Result<(), String> {
+        self.close_media();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.update_hdr(false, false, None, Default::default())
+                .map_err(|e| e.to_string())?;
+        }
+        let p = rpv::playback::Playback::open_with(&path, &self.settings.preferences())
+            .map_err(|e| e.to_string())?;
+        self.start(p, path, start)
+    }
+    /// Starts playing `p`, opened from `path`: the one way a file starts, the first one
+    /// included.
+    fn start(
+        &mut self,
+        mut p: rpv::playback::Playback,
+        path: std::path::PathBuf,
+        start: Start,
+    ) -> Result<(), String> {
+        let e = |e: rpv_core::Error| e.to_string();
         if self.settings.hwdec
             && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
-            && let Err(e) = p.use_device(ctx)
         {
-            return self.fail(el, e);
+            p.use_device(ctx).map_err(e)?;
         }
         p.audio.pause(true);
         p.audio.reset(0.0);
-        if let Err(e) = p.advance(0.0) {
-            return self.fail(el, e);
+        if let Some((volume, muted)) = self.level {
+            p.audio.set_volume(volume);
+            if p.audio.level().1 != muted {
+                p.audio.mute();
+            }
+            eprintln!("rpv: volume={volume:.2} mudo={muted}");
         }
+        p.advance(0.0).map_err(e)?;
         let (position, paused, subtitles) = match start {
-            Start::Saved => (
-                self.settings
-                    .resume
-                    .then(|| rpv::controls::load_position(&rpv::controls::state_path(), &path))
-                    .and_then(Result::ok)
-                    .flatten(),
-                false,
-                true,
-            ),
+            Start::Saved if self.settings.resume => {
+                match rpv::controls::load_position(&rpv::controls::state_path(), &path) {
+                    Ok(saved) => (saved, false, true),
+                    Err(e) => {
+                        eprintln!("rpv: posição anterior indisponível: {e}");
+                        (None, false, true)
+                    }
+                }
+            }
+            Start::Saved => (None, false, true),
             Start::At {
                 position,
                 paused,
                 subtitles,
             } => (Some(position), paused, subtitles),
+            Start::Still(instant) => {
+                // A mockup screen: its background frame, still, without subtitles.
+                p.seek(instant).map_err(e)?;
+                (None, true, false)
+            }
         };
         if let Some(saved) = position {
-            if let Err(e) = p.restore(&saved) {
-                return self.fail(el, e);
-            }
+            p.restore(&saved).map_err(e)?;
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
         p.subtitles_visible = subtitles;
@@ -573,83 +673,109 @@ impl App {
         self.ui_file = None;
         self.rate = Default::default();
         self.last_picture = None;
-        if let Err(e) = p.start_buffering() {
-            return self.fail(el, e);
-        }
-        if let Some(gpu) = &mut self.gpu
-            && let Err(e) = gpu.update_hdr(false, false, None, Default::default())
-        {
-            return self.fail(el, e);
-        }
+        p.start_buffering().map_err(e)?;
         self.playback = Some(p);
         self.selection_clock.reset();
         eprintln!("rpv: aberto {}", path.display());
         self.log_tracks();
+        self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
         self.ui.next = None;
         self.next_file = None;
-        self.stopped_at_end = false;
         if let Some(g) = &mut self.gpu {
             g.video_pts = None;
             self.preroll_start_id = g.present_id + 1;
         }
+        Ok(())
     }
-    /// Opens the playing file again at the same place, tracks and pause, after a change of
-    /// decoding (`hwdec`) or, with `new_gpu`, of the image pipeline, which needs a new device.
-    fn reopen(&mut self, el: &ActiveEventLoop, new_gpu: bool) {
-        let start = match (&self.opts.file, &self.playback) {
-            (Some(path), Some(p)) => Some((
-                path.clone(),
-                Start::At {
-                    position: rpv::controls::Position {
-                        path: path.clone(),
-                        seconds: p.audio.clock().max(0.0),
-                        audio_idx: p.audio_index.map_or(-1, |i| i as i32),
-                        sub_idx: p.subtitle_index.map_or(-1, |i| i as i32),
-                    },
-                    paused: self.paused,
-                    subtitles: p.subtitles_visible,
-                },
-            )),
-            _ => None,
-        };
-        // The decoder may hold the old device; it goes first.
-        self.playback = None;
+    /// Opens the file at `at` again, after a change of decoding (`hwdec`) or, with `new_gpu`,
+    /// of the image pipeline, which needs a new device.
+    fn reopen(&mut self, new_gpu: bool, at: (std::path::PathBuf, Start)) -> Result<(), String> {
         if new_gpu {
-            if let Some(gpu) = &mut self.gpu
-                && let Err(e) = gpu.update_hdr(false, false, None, Default::default())
-            {
-                return self.fail(el, e);
+            // The decoder holds the old device; it goes first.
+            self.close_media();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.update_hdr(false, false, None, Default::default())
+                    .map_err(|e| e.to_string())?;
             }
             self.gpu = None;
-            let Some(window) = &self.window else { return };
-            match gpu::Gpu::new(
-                window,
-                self.opts.log_timing.is_some(),
-                self.settings.image_quality,
-                self.settings.image_deband,
-            ) {
-                Ok(g) => self.gpu = Some(g),
-                Err(e) => return self.fail(el, e),
-            }
+            let Some(window) = &self.window else {
+                return Err("sem janela".into());
+            };
+            self.gpu = Some(
+                gpu::Gpu::new(
+                    window,
+                    self.opts.log_timing.is_some(),
+                    self.settings.image_quality,
+                    self.settings.image_deband,
+                )
+                .map_err(|e| e.to_string())?,
+            );
         }
-        if let Some((path, start)) = start {
-            if let Start::At { position, .. } = &start {
-                eprintln!(
-                    "rpv: reabrindo em {:.3} (hwdec={} image-quality={} image-deband={})",
-                    position.seconds,
-                    self.settings.value(rpv::settings::Key::Hwdec),
-                    self.settings.value(rpv::settings::Key::ImageQuality),
-                    self.settings.value(rpv::settings::Key::ImageDeband),
-                );
+        let (path, start) = at;
+        if let Start::At { position, .. } = &start {
+            eprintln!(
+                "rpv: reabrindo em {:.3} (hwdec={} image-quality={} image-deband={})",
+                position.seconds,
+                self.settings.value(rpv::settings::Key::Hwdec),
+                self.settings.value(rpv::settings::Key::ImageQuality),
+                self.settings.value(rpv::settings::Key::ImageDeband),
+            );
+        }
+        if simulated_failure() {
+            self.close_media();
+            return Err("falha simulada (RPV_TEST_FAIL_APPLY)".into());
+        }
+        self.open(path, start)
+    }
+    /// Puts `key`'s value in `self.settings` to work on what is playing; `at` is where the
+    /// file reopens if the setting needs it.
+    fn apply_setting(
+        &mut self,
+        key: rpv::settings::Key,
+        at: Option<(std::path::PathBuf, Start)>,
+    ) -> Result<(), String> {
+        use rpv::settings::Key;
+        let reopen = match key {
+            Key::AudioLang | Key::SubLang => {
+                let Some(p) = &self.playback else {
+                    return Ok(());
+                };
+                let audio = key == Key::AudioLang;
+                let (kind, list) = if audio {
+                    (rpv_core::StreamKind::Audio, &self.settings.audio_lang)
+                } else {
+                    (rpv_core::StreamKind::Subtitle, &self.settings.sub_lang)
+                };
+                let Some(index) = rpv::tracks::choose(p.demux.streams(), kind, list) else {
+                    return Ok(());
+                };
+                let result = if audio {
+                    self.select_audio(index)
+                } else if p.subtitles_visible {
+                    self.select_subtitle(Some(index))
+                } else {
+                    Ok(())
+                };
+                return result.map_err(|e| e.to_string());
             }
-            self.open(el, path, start);
+            Key::ImageQuality => Some(true),
+            Key::ImageDeband if self.settings.image_quality => Some(true),
+            Key::Hwdec => Some(false),
+            // Read where they act: the subtitle placement every frame, the countdown at the
+            // end, the saved position when a file opens.
+            _ => None,
+        };
+        match (reopen, at) {
+            (Some(new_gpu), Some(at)) => self.reopen(new_gpu, at),
+            _ => Ok(()),
         }
     }
-    /// A click on a setting of the panel: picks choice `choice` (the next one for `None` or
-    /// the active one), or puts a language first; writes it to `rpv.conf` and applies it.
+    /// A click on a setting of the panel: picks choice `choice` (the next one for `None`), or
+    /// puts a language first. It is put to work first and written to `rpv.conf` once it
+    /// works; if it does not, the previous value comes back and the file stays as it was.
     fn change_setting(
         &mut self,
         el: &ActiveEventLoop,
@@ -675,10 +801,12 @@ impl App {
                 self.settings.prefer(key, &language.code);
             }
             _ => {
-                let active = self.settings.active(key);
-                let index = match choice {
-                    Some(i) if usize::from(i) != active => usize::from(i),
-                    _ => (active + 1) % Settings::choices(key),
+                let Some(index) = picked(
+                    self.settings.active(key),
+                    choice.map(usize::from),
+                    Settings::choices(key),
+                ) else {
+                    return;
                 };
                 self.settings.choose(key, index);
             }
@@ -687,6 +815,20 @@ impl App {
             return;
         }
         let value = self.settings.value(key);
+        let here = self.here();
+        if let Err(e) = self.apply_setting(key, here.clone()) {
+            eprintln!(
+                "rpv: configuração {}={value} não aplicada: {e}; volta {}",
+                key.name(),
+                before.value(key)
+            );
+            self.settings = before;
+            if let Err(e) = self.apply_setting(key, here) {
+                return self.fail(el, e);
+            }
+            self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+            return;
+        }
         match rpv::settings::save(&self.settings_path, &[(key, value.clone())]) {
             Ok(()) => eprintln!("rpv: configuração {}={value}", key.name()),
             Err(e) => {
@@ -699,43 +841,34 @@ impl App {
                 self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
             }
         }
-        match key {
-            Key::AudioLang | Key::SubLang => {
-                let Some(p) = &self.playback else { return };
-                let audio = key == Key::AudioLang;
-                let (kind, list) = if audio {
-                    (rpv_core::StreamKind::Audio, &self.settings.audio_lang)
-                } else {
-                    (rpv_core::StreamKind::Subtitle, &self.settings.sub_lang)
-                };
-                let Some(index) = rpv::tracks::choose(p.demux.streams(), kind, list) else {
-                    return;
-                };
-                if audio {
-                    self.select_audio(el, index);
-                } else if p.subtitles_visible {
-                    self.select_subtitle(el, Some(index));
-                }
-            }
-            Key::ImageQuality => self.reopen(el, true),
-            Key::ImageDeband if self.settings.image_quality => self.reopen(el, true),
-            Key::Hwdec => self.reopen(el, false),
-            // Read where they act: the subtitle placement every frame, the countdown at the
-            // end, the saved position when a file opens.
-            _ => {}
+    }
+    /// Esc on the countdown, or autoplay turned off during it: no next file; the player
+    /// stays on the last picture, paused, until another file opens.
+    fn stop_at_end(&mut self) {
+        self.ui.next = None;
+        self.next_file = None;
+        self.stopped_at_end = true;
+        self.paused = true;
+        if let Some(p) = &mut self.playback {
+            p.audio.pause(true);
         }
+        eprintln!("rpv: próximo cancelado; parado no fim");
     }
     /// At the end of the file: count down to the next one, or close as before.
     fn at_end(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
+        if let Some(countdown) = &mut self.ui.next {
+            countdown.hold(now, self.paused);
+        }
         let mut next = None;
-        let autoplay = self.settings.autoplay_next && self.opts.ui_test.is_none();
+        let autoplay = self.settings.autoplay_next && !self.opts.automated();
         let step = end_step(self.ui.next, self.stopped_at_end, autoplay, now, || {
             next = self.sibling(1).ok().flatten();
             next.is_some()
         });
         match step {
             EndStep::Wait | EndStep::Stay => {}
+            EndStep::Stop => self.stop_at_end(),
             EndStep::OpenNext => {
                 eprintln!("rpv: próximo automático");
                 self.play_next(el);
@@ -760,7 +893,9 @@ impl App {
         self.ui.next = None;
         if let Some(next) = self.next_file.take() {
             self.save_position();
-            self.open(el, next, Start::Saved);
+            if let Err(e) = self.open(next, Start::Saved) {
+                self.fail(el, e);
+            }
         }
     }
     fn frame(&mut self, el: &ActiveEventLoop) {
@@ -1144,11 +1279,11 @@ impl App {
                     .is_some_and(|d| p.audio.clock() >= d.as_secs_f64())
         }) {
             self.at_end(el);
-        } else if self.ui.next.is_some() || self.stopped_at_end {
-            // A seek back leaves the end: the countdown or the stop ends with it.
+        } else if self.ui.next.is_some() {
+            // A seek back leaves the end: the countdown ends with it. Esc's stop holds until
+            // another file opens.
             self.ui.next = None;
             self.next_file = None;
-            self.stopped_at_end = false;
         }
         let started = *self.started.get_or_insert_with(Instant::now);
         if self.opts.duration.is_some_and(|d| started.elapsed() >= d) {
@@ -1166,6 +1301,8 @@ enum EndStep {
     OpenNext,
     /// Esc stopped the countdown: stay on the last picture.
     Stay,
+    /// Autoplay was turned off while counting down: stop the countdown as Esc does.
+    Stop,
     /// Start counting down to the next file.
     Start,
     /// No next file, or the option is off: close, as before the countdown existed.
@@ -1182,12 +1319,36 @@ fn end_step(
     has_next: impl FnOnce() -> bool,
 ) -> EndStep {
     match countdown {
+        Some(_) if !autoplay => EndStep::Stop,
         Some(c) if c.expired(now) => EndStep::OpenNext,
         Some(_) => EndStep::Wait,
         None if stopped => EndStep::Stay,
         None if autoplay && has_next() => EndStep::Start,
         None => EndStep::Close,
     }
+}
+
+/// The choice a click on a setting picks: choice `clicked`, or the one after `active` for a
+/// click on the setting's name; `None` for the choice already active.
+fn picked(active: usize, clicked: Option<usize>, count: usize) -> Option<usize> {
+    match clicked {
+        Some(i) if i == active => None,
+        Some(i) => Some(i),
+        None => Some((active + 1) % count),
+    }
+}
+
+/// Whether Esc's stop at the end survives opening `path`: only when it is the same file.
+fn keeps_stop(stopped: bool, open: Option<&std::path::Path>, path: &std::path::Path) -> bool {
+    stopped && open == Some(path)
+}
+
+/// With `RPV_TEST_FAIL_APPLY` set, the first setting that reopens the file fails once after
+/// closing it, so a proof can watch the player put the previous value back.
+fn simulated_failure() -> bool {
+    static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    std::env::var_os("RPV_TEST_FAIL_APPLY").is_some()
+        && !USED.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Bit depth of a decoded picture.
@@ -1414,50 +1575,15 @@ impl ApplicationHandler for App {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);
-                if let Some(media) = &mut self.playback {
-                    if self.settings.hwdec
-                        && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
-                        && let Err(e) = media.use_device(ctx)
-                    {
-                        return self.fail(el, e);
-                    }
-                    media.audio.pause(true);
-                    media.audio.reset(0.0);
-                    if let Err(e) = media.advance(0.0) {
-                        return self.fail(el, e);
-                    }
-                    let fixture = self.opts.ui_test.and_then(|ui| ui.fixture((1, 1)));
-                    let resume = self
-                        .opts
-                        .file
-                        .as_deref()
-                        .filter(|_| fixture.is_none() && self.settings.resume)
-                        .map(|path| {
-                            rpv::controls::load_position(&rpv::controls::state_path(), path)
-                        })
-                        .transpose();
-                    if let Some((_, _, instant)) = fixture {
-                        // A mockup screen: its background frame, still, without subtitles.
-                        if let Err(e) = media.seek(instant) {
-                            return self.fail(el, e);
-                        }
-                        media.subtitles_visible = false;
-                        self.paused = true;
-                    }
-                    match resume {
-                        Ok(Some(Some(position))) => {
-                            if let Err(e) = media.restore(&position) {
-                                return self.fail(el, e);
-                            }
-                            eprintln!("rpv: retomada={:.3}", position.seconds);
-                        }
-                        Err(e) => eprintln!("rpv: posição anterior indisponível: {e}"),
-                        _ => (),
-                    }
-                    if let Err(e) = media.start_buffering() {
-                        return self.fail(el, e);
-                    }
+                if let (Some(media), Some(path)) = (self.playback.take(), self.opts.file.clone()) {
+                    let start = match self.opts.ui_test.and_then(|ui| ui.fixture((1, 1))) {
+                        Some((_, _, instant)) => Start::Still(instant),
+                        None => Start::Saved,
+                    };
                     // Start the media clock only after presentation has actually begun.
+                    if let Err(e) = self.start(media, path, start) {
+                        return self.fail(el, e);
+                    }
                 }
             }
             Err(e) => return self.fail(el, e),
@@ -1557,20 +1683,13 @@ fn main() -> ExitCode {
         }
     }
     let settings_path = rpv::settings::path();
-    let mut settings = rpv::settings::Settings::load(&settings_path).unwrap_or_else(|e| {
-        eprintln!("rpv: {}: {e}", settings_path.display());
-        Default::default()
-    });
-    // A switch on the command line wins over the file for this run.
-    if let Some(on) = opts.hwdec {
-        settings.hwdec = on;
-    }
-    if let Some(on) = opts.image_quality {
-        settings.image_quality = on;
-    }
-    if let Some(on) = opts.image_deband {
-        settings.image_deband = on;
-    }
+    let settings = run_settings(
+        rpv::settings::Settings::load(&settings_path).unwrap_or_else(|e| {
+            eprintln!("rpv: {}: {e}", settings_path.display());
+            Default::default()
+        }),
+        &opts,
+    );
     let log = match opts.log_timing.as_deref().map(File::create).transpose() {
         Ok(f) => f.map(BufWriter::new),
         Err(e) => {
@@ -1581,7 +1700,7 @@ fn main() -> ExitCode {
     let playback = match opts
         .file
         .as_deref()
-        .map(rpv::playback::Playback::open)
+        .map(|path| rpv::playback::Playback::open_with(path, &settings.preferences()))
         .transpose()
     {
         Ok(p) => p,
@@ -1617,6 +1736,7 @@ fn main() -> ExitCode {
         settings_path,
         next_file: None,
         stopped_at_end: false,
+        level: None,
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
@@ -1724,6 +1844,75 @@ mod subtitle_clock_tests {
         )
         .unwrap();
         assert_eq!(opts.hwdec, Some(false));
+    }
+    #[test]
+    fn scripted_runs_ignore_the_files_picture_decoding_and_end_and_switches_still_count() {
+        let args = |list: &[&str]| parse_args_from(list.iter().map(|s| s.to_string())).unwrap();
+        let mine = rpv::settings::Settings::parse(
+            "image-quality=yes\nimage-deband=yes\nhwdec=no\nautoplay-next=yes\n\
+             sub-size=large\nsub-position=top\nresume=no\naudio-lang=jpn\nsub-lang=por",
+        );
+        let builtin = rpv::settings::Settings::default();
+        for flags in [
+            &["--log-timing", "t.csv"][..],
+            &["--duration", "8"],
+            &["--dump-frame", "f.raw"],
+            &["--ui-test", "config"],
+            &["--text-test", "abc"],
+            &["--test-pattern"],
+        ] {
+            let opts = args(&[flags, &["movie.mkv"]].concat());
+            assert!(opts.automated(), "{flags:?}");
+            let s = run_settings(mine.clone(), &opts);
+            assert_eq!(
+                (s.image_quality, s.image_deband, s.hwdec, s.autoplay_next),
+                (false, false, true, true),
+                "{flags:?}"
+            );
+            assert_eq!(
+                (s.sub_size, s.sub_position, s.resume),
+                (builtin.sub_size, builtin.sub_position, true)
+            );
+            assert_eq!(
+                (s.audio_lang, s.sub_lang),
+                (mine.audio_lang.clone(), mine.sub_lang.clone())
+            );
+        }
+        // The command line still counts in a scripted run.
+        let s = run_settings(
+            mine.clone(),
+            &args(&["--duration", "8", "--hwdec=no", "--image-deband", "m.mkv"]),
+        );
+        assert!(!s.hwdec && s.image_quality && s.image_deband);
+        // `--image-quality` and `--hdr` never bring deband in, not even from the file.
+        for flag in ["--image-quality", "--hdr"] {
+            let opts = args(&[flag, "movie.mkv"]);
+            assert!(!opts.automated());
+            let s = run_settings(mine.clone(), &opts);
+            assert!(s.image_quality && !s.image_deband, "{flag}");
+        }
+        // A plain run follows the file.
+        let opts = args(&["movie.mkv"]);
+        assert!(!opts.automated());
+        assert_eq!(run_settings(mine.clone(), &opts), mine);
+    }
+    #[test]
+    fn a_click_on_the_active_choice_does_nothing_and_the_name_cycles() {
+        assert_eq!(picked(1, Some(1), 3), None);
+        assert_eq!(picked(1, Some(2), 3), Some(2));
+        assert_eq!(picked(2, None, 3), Some(0));
+        assert_eq!(picked(0, None, 2), Some(1));
+    }
+    #[test]
+    fn esc_at_the_end_holds_until_another_file_opens() {
+        let here = std::path::Path::new("/a/18.mkv");
+        assert!(keeps_stop(true, Some(here), here));
+        assert!(!keeps_stop(
+            true,
+            Some(here),
+            std::path::Path::new("/a/19.mkv")
+        ));
+        assert!(!keeps_stop(false, Some(here), here));
     }
     #[test]
     fn ui_test_takes_each_screen_and_refuses_unknown_ones_at_startup() {
@@ -1837,6 +2026,18 @@ mod subtitle_clock_tests {
             EndStep::Close
         );
         assert_eq!(looked.get(), 1);
+        // Autoplay turned off during the countdown stops it, as Esc does.
+        assert_eq!(
+            end_step(countdown, false, false, now, next(true)),
+            EndStep::Stop
+        );
+        // Paused, the countdown never runs out.
+        let mut held = Countdown::start(now);
+        held.hold(now, true);
+        assert_eq!(
+            end_step(Some(held), false, true, later, next(true)),
+            EndStep::Wait
+        );
     }
     #[test]
     fn subtitles_follow_the_selected_frame_across_the_half_refresh_cutoff() {
