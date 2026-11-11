@@ -433,15 +433,20 @@ impl Gpu {
         self.decode_context.as_ref()
     }
 
+    /// Format every overlay pass (subtitles, OSD) renders into. With the image
+    /// path enabled overlays target the float intermediate, never the swapchain.
+    pub(super) fn overlay_format(&self) -> vk::Format {
+        output::overlay_format(self.quality_enabled, self.sc.format)
+    }
+
     /// Unchanged window configurations must not destroy pending presentation reports.
     pub fn resize(&mut self, width: u32, height: u32, log_timing: bool) -> Res<()> {
         let old = self.sc.handle;
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
-            if self.subtitles.as_ref().is_some_and(|s| {
-                s.format != output::overlay_format(self.quality_enabled, self.sc.format)
-            }) {
+            let overlay = self.overlay_format();
+            if self.subtitles.as_ref().is_some_and(|s| s.format != overlay) {
                 self.subtitles = None;
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
