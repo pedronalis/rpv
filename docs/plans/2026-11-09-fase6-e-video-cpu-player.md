@@ -139,3 +139,42 @@ Autorização: Pedro/Claude em 09/11; execução CPU enquanto as provas gráfica
 
 - Aceite: **37,92 q/s ≥ 36** (158% do tempo real de 23,976 q/s) numa janela sem outra unidade pesada, com a trava `target/cpu-proof-arbitration/benchmark-hold` criada às 22:12:04 e removida às 22:16:40; a guarda continuou cedendo às provas de timing (quatro tentativas anteriores saíram com 75 e não contam). Produção volta a preferir o HEVC próprio (placa → `rpv-hevcsw` → ponte); a chave de teste saiu e o teste de seleção agora exige backend próprio em produção. Logs `batched-perf-*.log`.
 - Conformância depois das mudanças: crate 186 iguais/0 diferentes/2 fora; player 191 arquivos/9.734 quadros iguais/0 diferentes/2 fora, `conformance-results.json` com o mesmo sha256 `bac9c374…352b39f` (`batched-*-conformance.log`). Gate pela guarda: **281 testes** de `rpv-hevcsw` e `rpv`, Clippy -D warnings, check e Clippy `x86_64-pc-windows-gnu`, fmt (`batched-gate.log`).
+
+## Velocidade 1080p e 4K dos decodificadores próprios — 10/11 (só medição, nada otimizado)
+
+- Método: clipes de 30 s (719 quadros a 23,976 q/s) cortados de um episódio real 4K (X-Men 97 S01E01, lido só para leitura de `/media/SSD`) e recodificados com `/usr/bin/ffmpeg` sob `nice -n 19` + `taskset -c 0-3` (taxas: MPEG-1 8M, MPEG-2 15M/40M, MPEG-4 ASP 5M/15M, VP8 6M/15M, VP9 5M/15M, Theora q7, ProRes 422 perfil 2, DNxHR HQ, H.264 8M/25M, HEVC 10 bits 5M/15M, AV1 4M/12M; 1080p/4K). Bitrate real de cada clipe fica entre 2 e 25 Mbit/s (anime: abaixo do alvo em MPEG-1/2/4 e VP8). Clipes em `target/bench-sw/clips` (ignorado); script `scripts/bench-sw-video.py` (`encode`, `measure`).
+- Medida: teste `hevc_cpu_decode_speed_of_a_real_file` (facade CPU do player, release, só decodificar, sem placa) por `cpu-proof-guard.py --heavy`, ou seja 4 CPUs a nice 19: **números conservadores**, abaixo do que o player normal faz. A ponte (`/usr/bin/ffmpeg` 8.1.3 pela mesma facade, 4 threads) roda nos mesmos pacotes logo em seguida. Resultados brutos em `target/bench-sw/results.jsonl`.
+- Carga: loadavg de 1 min entre 3,2 e 6,6 durante as rodadas (inclui o próprio job de 4 CPUs); nenhuma outra `rpv-cpu-heavy-*` ativa, só os dois `rpv-phase7-*-wait` parados. Janela não foi a silenciosa do aceite HEVC (37,92 q/s em Guin E14 10 bits, com `benchmark-hold`); aqui o HEVC 1080p deu 30,6 q/s num clipe diferente e com carga, então não contradiz o aceite.
+- Threads do decodificador próprio: MPEG-1/2, MPEG-4 ASP, VC-1, VP8, Theora = 1; ProRes e DNxHD = faixas por `available_parallelism` (4 sob a guarda); VP9, H.264, HEVC, AV1 = 4. Ponte = 4.
+- MPEG-1 só em 1080p (formato não faz 4K). MPEG-2 e MPEG-4 ASP em 4K estão fora da norma (nível/perfil) mas o FFmpeg codifica e as duas pontas decodificam. VC-1: o FFmpeg não codifica; só existe amostra pública SD (FATE SA20021, Advanced progressivo 704x480, 60 quadros repetidos 12x por `-stream_loop`), então 1080p/4K são **estimativas por área de pixels**, não medida.
+
+| Codec | Resolução | Quadros/s próprio | Tempo real (÷ 23,976) | Ponte q/s | Threads próprio | loadavg início→fim |
+|---|---|---:|---|---:|---:|---|
+| MPEG-1 | 1080p | 148.0 | 6.17x ok | 1683 | 1 | 5.38→5.11 |
+| MPEG-2 | 1080p | 135.9 | 5.67x ok | 1726 | 1 | 5.11→5.02 |
+| MPEG-2 | 4K | 30.9 | 1.29x ok | 383 | 1 | 5.02→4.07 |
+| MPEG-4 ASP | 1080p | 151.6 | 6.32x ok | 1890 | 1 | 4.07→3.9 |
+| MPEG-4 ASP | 4K | 36.0 | 1.50x ok | 377 | 1 | 3.9→3.56 |
+| VC-1 | 704x480 (SD) | 132.8 | 5.31x ok | 1177 | 1 | 4.52→4.4 |
+| VC-1 | 1080p estimado (por área) | 21.6 | 0.90x **ABAIXO** | — | 1 | — |
+| VC-1 | 4K estimado (por área) | 5.4 | 0.23x **ABAIXO** | — | 1 | — |
+| VP8 | 1080p | 32.6 | 1.36x ok | 1081 | 1 | 3.56→3.44 |
+| VP8 | 4K | 8.1 | 0.34x **ABAIXO** | 275 | 1 | 3.44→3.23 |
+| Theora | 1080p | 317.1 | 13.23x ok | 1768 | 1 | 4.61→4.61 |
+| Theora | 4K | 70.1 | 2.93x ok | 371 | 1 | 4.61→4.18 |
+| ProRes 422 (perfil 2) | 1080p | 88.5 | 3.69x ok | 361 | 4 | 4.18→4.38 |
+| ProRes 422 (perfil 2) | 4K | 21.6 | 0.90x **ABAIXO** | 85 | 4 | 4.38→5.75 |
+| DNxHR HQ | 1080p | 122.3 | 5.10x ok | 650 | 4 | 5.75→6.01 |
+| DNxHR HQ | 4K | 39.7 | 1.66x ok | 190 | 4 | 6.01→6.07 |
+| VP9 | 1080p | 72.2 | 3.01x ok | 416 | 4 | 3.23→3.73 |
+| VP9 | 4K | 22.2 | 0.92x **ABAIXO** | 132 | 4 | 3.73→4.61 |
+| H.264 High 8 bits | 1080p | 82.1 | 3.42x ok | 437 | 4 | 6.07→6.45 |
+| H.264 High 8 bits | 4K | 18.6 | 0.77x **ABAIXO** | 111 | 4 | 6.45→6.6 |
+| HEVC 10 bits | 1080p | 30.6 | 1.28x ok | 249 | 4 | 6.6→5.96 |
+| HEVC 10 bits | 4K | 8.4 | 0.35x **ABAIXO** | 78 | 4 | 5.96→4.67 |
+| AV1 | 1080p | 69.5 | 2.90x ok | 622 | 4 | 4.67→5.26 |
+| AV1 | 4K | 17.8 | 0.74x **ABAIXO** | 169 | 4 | 5.26→6.29 |
+
+- **Abaixo do tempo real em 1080p:** nenhum medido; VC-1 estimado em 0,90x (a confirmar com amostra real). Mais apertados: HEVC 1,28x e VP8 1,36x.
+- **Abaixo do tempo real em 4K:** VP8 0,34x, HEVC 0,35x, AV1 0,74x, H.264 0,77x, ProRes 0,90x, VP9 0,92x (e VC-1 estimado 0,23x). Passam em 4K: MPEG-2 1,29x, MPEG-4 ASP 1,50x, DNxHR 1,66x, Theora 2,93x. Em todos os casos a ponte fica 4 a 34 vezes acima do próprio.
+- Achado fora do escopo (não corrigido): o WMV3 Main real `Ghost in the Shell ... Fan Disc Interval.wmv` (704x376) falha no decodificador VC-1 próprio com `Invalid("vc1: bitstream ended")` nos primeiros 5 s; por isso não entrou na tabela.
