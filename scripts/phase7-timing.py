@@ -125,9 +125,24 @@ def validate_catalog(items):
     return items
 
 
-def validate_log(text,item,threads):
+# Bit depths each native Vulkan decoder takes for 4:2:0 (rpv-vkvideo: H.264
+# 8-bit only; HEVC Main/Main10, AV1 Main 8/10, VP9 profiles 0/2).
+VULKAN_DEPTHS={'h264':(8,),'hevc':(8,10),'av1':(8,10),'vp9':(8,10)}
+
+
+def expected_decoder(video):
+    """The decoder the player is supposed to pick for the probed video stream."""
+    match=re.fullmatch(r'(?:yuv(420)p(?:(10|12)le)?|(nv12)|(p010)le)',video.get('pix_fmt',''))
+    if not match:return 'software'
+    depth=10 if match.group(4) else int(match.group(2) or 8)
+    return 'Vulkan' if depth in VULKAN_DEPTHS.get(video.get('codec_name'),()) else 'software'
+
+
+def validate_log(text,item,threads,decoder):
     assert 'image-quality=linear-float' in text and 'image-quality unsupported' not in text
-    assert 'decoder=Vulkan' in text and 'subtitles disabled' not in text
+    assert 'subtitles disabled' not in text
+    decoders=re.findall(r'rpv: video decoder=(Vulkan|software)\b',text)
+    assert decoders and set(decoders)=={decoder}, f'expected decoder={decoder}, player logged {decoders}'
     assert not any(token in text for token in ('VUID-','Validation Error','Vulkan validation error'))
     counts=re.findall(r'subtitle degraded_frames=(\d+) dropped_images=(\d+)',text)
     assert counts and all(int(a)==int(b)==0 for a,b in counts)
@@ -201,7 +216,8 @@ def run_item(manifest,item,result_path):
     def dispatch(*args):return original(*quality_command(args,manifest,item))
     episode.run=dispatch
     episode.validate_subtitles_original=episode.validate_subtitles
-    episode.validate_subtitles=lambda log,baseline,threads:validate_log(log,item,threads)
+    decoder=expected_decoder(source_probe['video'])
+    episode.validate_subtitles=lambda log,baseline,threads:validate_log(log,item,threads,decoder)
     original_coverage=episode.validate_coverage
     episode.validate_coverage=lambda pts,baseline,duration,elapsed:original_coverage(pts,False,item['limit'] or duration,elapsed)
     old_argv=sys.argv

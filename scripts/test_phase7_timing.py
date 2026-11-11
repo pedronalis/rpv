@@ -14,6 +14,19 @@ class ImageTimingTests(unittest.TestCase):
         result=dict(state='CAPTURED_REVIEW_REQUIRED',candidate='candidate',cases=[dict(id=str(i)) for i in range(24)],compatibility=[dict(name=name,psnr_db=49,identical=False) for name in ('legacy-h264-auto','legacy-h264-no','legacy-hevc-auto','legacy-av1-auto')])
         return state,result,manifest,folder
 
+    def test_expected_decoder_follows_codec_depth_and_chroma(self):
+        cases=[('h264','yuv420p','Vulkan'),('h264','yuv420p10le','software'),('h264','yuv444p','software'),
+               ('hevc','yuv420p','Vulkan'),('hevc','yuv420p10le','Vulkan'),('hevc','yuv420p12le','software'),
+               ('hevc','yuv422p10le','software'),('av1','yuv420p10le','Vulkan'),('vp9','yuv420p','Vulkan'),
+               ('ffv1','yuv420p','software'),('h264','nv12','Vulkan'),('hevc','p010le','Vulkan')]
+        for codec,pix,expected in cases:
+            with self.subTest(codec=codec,pix=pix):
+                self.assertEqual(timing.expected_decoder(dict(codec_name=codec,pix_fmt=pix)),expected)
+        log='rpv: image-quality=linear-float\nrpv: video decoder=software (H.264 hardware supports only 8-bit 4:2:0)\n'
+        with self.assertRaises(AssertionError):timing.validate_log(log,dict(subtitle_kind='subrip'),None,'Vulkan')
+        mixed=log+'rpv: video decoder=Vulkan\n'
+        with self.assertRaises(AssertionError):timing.validate_log(mixed,dict(subtitle_kind='subrip'),None,'software')
+
     def test_waiting_failed_incomplete_or_wrong_candidate_captures_never_admit_timing(self):
         original=self.fixture()
         for target,key,value in [(0,'state','WAITING'),(0,'child_pid',10),(0,'candidate','old'),(1,'state','FAILED'),(1,'candidate','old'),(1,'cases',[]),(1,'compatibility',[])]:
@@ -132,7 +145,7 @@ class ImageTimingTests(unittest.TestCase):
             stack.enter_context(patch.object(Path,'read_text',new=read))
             stack.enter_context(patch.dict(os.environ,RPV_PHASE7_TIMING_GUARDED='1'))
             stack.enter_context(patch.object(timing,'capture_snapshot',side_effect=[{}, {},timing.episode.GpuUnavailable('display dark')]))
-            stack.enter_context(patch.object(timing,'verify_source'))
+            stack.enter_context(patch.object(timing,'verify_source',return_value=dict(video=dict(codec_name='h264',pix_fmt='yuv420p'))))
             stack.enter_context(patch.object(timing,'gpu_summary',return_value={}))
             for name in ('OUT','START_ISOLATE','run','require_gpu_available','validate_subtitles','validate_coverage'):
                 stack.enter_context(patch.object(timing.episode,name,getattr(timing.episode,name)))
