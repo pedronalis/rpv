@@ -77,6 +77,7 @@ pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) ->
             Filter::Bilinear => 1.0,
             Filter::CatmullRom => 2.0,
             Filter::Lanczos3 => 3.0,
+            Filter::EwaLanczos => return Err(Error::Invalid("polar filter is not separable")),
         };
     let work = (2.0 * radius).ceil() as usize + 2;
     if work
@@ -144,7 +145,143 @@ fn kernel(filter: Filter, x: f64) -> f64 {
                 (p.sin() / p) * ((p / 3.0).sin() / (p / 3.0))
             }
         }
+        Filter::EwaLanczos => unreachable!("rejected by weights"),
     }
+}
+
+/// Third zero of jinc: the EWA Lanczos support radius, in source samples.
+pub const EWA_RADIUS: f64 = 3.238_315_484_166_236;
+/// First zero of jinc; scales the jinc window onto the support radius.
+const JINC_FIRST_ZERO: f64 = 1.219_669_891_266_504_5;
+/// Intervals of the radial table, sampled uniformly in squared radius.
+pub const EWA_INTERVALS: usize = 1024;
+
+/// Bessel J1 by its power series; exact to about 1e-13 for |x| < 12.
+fn bessel_j1(x: f64) -> f64 {
+    let q = -0.25 * x * x;
+    let mut term = 0.5 * x;
+    let mut sum = term;
+    for k in 1..60 {
+        term *= q / (k as f64 * (k + 1) as f64);
+        sum += term;
+        if term.abs() < 1e-18 * sum.abs() {
+            break;
+        }
+    }
+    sum
+}
+fn jinc(r: f64) -> f64 {
+    if r < 1e-9 {
+        return 1.0;
+    }
+    let x = std::f64::consts::PI * r;
+    2.0 * bessel_j1(x) / x
+}
+/// Jinc windowed by a jinc stretched so its first zero lands on the radius.
+pub fn ewa_lanczos(r: f64) -> f64 {
+    if r >= EWA_RADIUS {
+        0.0
+    } else {
+        jinc(r) * jinc(r * JINC_FIRST_ZERO / EWA_RADIUS)
+    }
+}
+
+/// The polar kernel as it is evaluated everywhere: a table of FP32 knots over
+/// squared radius, interpolated linearly. The GPU reads the same knots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Polar {
+    knots: Vec<f32>,
+}
+impl Default for Polar {
+    fn default() -> Self {
+        let r2 = EWA_RADIUS * EWA_RADIUS;
+        let knots = (0..=EWA_INTERVALS)
+            .map(|i| ewa_lanczos((i as f64 * r2 / EWA_INTERVALS as f64).sqrt()) as f32)
+            .collect();
+        Self { knots }
+    }
+}
+impl Polar {
+    pub fn knots(&self) -> &[f32] {
+        &self.knots
+    }
+    /// Weight for squared distance `s` (source samples squared).
+    pub fn weight(&self, s: f64) -> f64 {
+        let r2 = EWA_RADIUS * EWA_RADIUS;
+        if s.is_nan() || s >= r2 {
+            return 0.0;
+        }
+        let u = s.max(0.0) * EWA_INTERVALS as f64 / r2;
+        let i = (u.floor() as usize).min(EWA_INTERVALS - 1);
+        let t = u - i as f64;
+        let a = f64::from(self.knots[i]);
+        let b = f64::from(self.knots[i + 1]);
+        a + t * (b - a)
+    }
+    /// One output sample from a `width`x`height` plane (row-major), centered at
+    /// `center` in source sample coordinates. Taps outside the plane clamp to
+    /// its edge. Antiringing mixes toward the range of the 2x2 nearest samples.
+    pub fn sample(
+        &self,
+        source: &[f64],
+        size: [u32; 2],
+        center: [f64; 2],
+        antiring: f64,
+    ) -> Result<f64> {
+        let [w, h] = size;
+        if w == 0
+            || h == 0
+            || source.len() != w as usize * h as usize
+            || !center.iter().all(|c| c.is_finite())
+            || !antiring.is_finite()
+            || !(0.0..=1.0).contains(&antiring)
+        {
+            return Err(Error::Invalid("polar sample"));
+        }
+        let at = |x: i64, y: i64| {
+            let x = x.clamp(0, i64::from(w) - 1) as usize;
+            let y = y.clamp(0, i64::from(h) - 1) as usize;
+            source[y * w as usize + x]
+        };
+        let base = center.map(|c| c.floor() as i64);
+        let frac = [center[0] - base[0] as f64, center[1] - base[1] as f64];
+        let reference = at(base[0], base[1]);
+        let mut sum = 0.0;
+        let mut total = 0.0;
+        for j in 0..8 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 0..8 {
+                let dx = (i - 3) as f64 - frac[0];
+                let weight = self.weight(dx * dx + dy * dy);
+                if weight == 0.0 {
+                    continue;
+                }
+                sum += weight * (at(base[0] + i - 3, base[1] + j - 3) - reference);
+                total += weight;
+            }
+        }
+        if total.is_nan() || total.abs() <= 1e-12 {
+            return Err(Error::Invalid("polar normalization"));
+        }
+        let result = reference + sum / total;
+        let far = [
+            base[0] + i64::from(frac[0] > 0.0),
+            base[1] + i64::from(frac[1] > 0.0),
+        ];
+        let near = [
+            reference,
+            at(far[0], base[1]),
+            at(base[0], far[1]),
+            at(far[0], far[1]),
+        ];
+        let lo = near.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = near.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Ok(result * (1.0 - antiring) + result.clamp(lo, hi) * antiring)
+    }
+}
+/// Center of output sample `out` in source coordinates for a `source`->`target` resize.
+pub fn polar_center(out: u32, source: u32, target: u32) -> f64 {
+    (f64::from(out) + 0.5) * f64::from(source) / f64::from(target) - 0.5
 }
 impl Weights {
     /// Whether the CPU-approved policy permits antiringing for this table.

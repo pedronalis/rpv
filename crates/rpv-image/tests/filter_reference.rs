@@ -183,3 +183,72 @@ fn odd_chroma_uses_fixed_lattice_not_plane_dimension_ratio() {
     let r: Vec<_> = (0..65).map(f64::from).collect();
     assert_eq!(full.sample(32, &r, 0.0).unwrap(), 32.0);
 }
+#[test]
+fn ewa_lanczos_kernel_zeros_and_table() {
+    assert_eq!(ewa_lanczos(0.0), 1.0);
+    // Window zero at the radius, inner jinc zero at its first root.
+    assert!(ewa_lanczos(1.219_669_891_266_504_5).abs() < 1e-12);
+    assert_eq!(ewa_lanczos(EWA_RADIUS), 0.0);
+    let polar = Polar::default();
+    assert_eq!(polar.knots().len(), EWA_INTERVALS + 1);
+    assert_eq!(polar.weight(0.0), 1.0);
+    assert_eq!(polar.weight(EWA_RADIUS * EWA_RADIUS), 0.0);
+    for i in 1..200 {
+        let r = i as f64 * EWA_RADIUS / 200.0;
+        assert!((polar.weight(r * r) - ewa_lanczos(r)).abs() < 2e-5, "{r}");
+    }
+    assert!(Filter::EwaLanczos.separable() == Filter::CatmullRom);
+    assert!(weights(Filter::EwaLanczos, 4, 8, 0.0).is_err());
+}
+#[test]
+fn ewa_upscaled_impulse_is_round_and_flat_fields_stay_flat() {
+    let polar = Polar::default();
+    let mut dot = vec![0.0; 81];
+    dot[40] = 1.0;
+    let flat = vec![0.25; 81];
+    let n = 9 * 8;
+    let mut image = vec![0.0; n * n];
+    for y in 0..n as u32 {
+        for x in 0..n as u32 {
+            let c = [polar_center(x, 9, n as u32), polar_center(y, 9, n as u32)];
+            image[y as usize * n + x as usize] = polar.sample(&dot, [9, 9], c, 0.8).unwrap();
+            let f = polar.sample(&flat, [9, 9], c, 0.8).unwrap();
+            assert!((f - 0.25).abs() < 1e-12);
+        }
+    }
+    // Transposition symmetry and equal response at equal radius along the
+    // axis and the diagonal: a separable product kernel fails the latter.
+    for y in 0..n {
+        for x in 0..n {
+            assert!((image[y * n + x] - image[x * n + y]).abs() < 1e-12);
+        }
+    }
+    for r in [0.3, 0.6, 0.9, 1.2, 1.6] {
+        let axis = polar.sample(&dot, [9, 9], [4.0 + r, 4.0], 0.0).unwrap();
+        let d = r / 2f64.sqrt();
+        let diagonal = polar.sample(&dot, [9, 9], [4.0 + d, 4.0 + d], 0.0).unwrap();
+        // Normalization varies slightly with the sub-sample phase; a separable
+        // product kernel differs by far more (its contours are squares).
+        assert!(
+            (axis - diagonal).abs() < 0.03 * axis.abs() + 1e-3,
+            "{r} {axis} {diagonal}"
+        );
+    }
+}
+#[test]
+fn ewa_antiring_clamps_to_the_nearest_four_samples() {
+    let polar = Polar::default();
+    let mut edge = vec![0.0; 64];
+    for (i, v) in edge.iter_mut().enumerate() {
+        *v = if i % 8 >= 4 { 1.0 } else { 0.0 };
+    }
+    let mut overshoot = 0f64;
+    for x in 0..64 {
+        let c = [polar_center(x, 8, 64), 3.5];
+        let raw = polar.sample(&edge, [8, 8], c, 0.0).unwrap();
+        let clamped = polar.sample(&edge, [8, 8], c, 1.0).unwrap();
+        overshoot = overshoot.max(raw - 1.0).max(-raw);
+        assert!((-1e-12..=1.0 + 1e-12).contains(&clamped));
+    }
+    assert!(overshoot > 0.01, "lanczos rings without antiringing");
+}

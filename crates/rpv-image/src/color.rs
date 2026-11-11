@@ -105,6 +105,16 @@ impl Transform {
     pub fn luma_coefficients(&self) -> ([f64; 3], [f64; 3]) {
         (self.source_luma, self.target_luma)
     }
+    /// Largest relative saturation (see [`crate::tone::saturation`]) any source
+    /// primary reaches in target RGB: 1 when the target contains the source gamut.
+    pub fn gamut_limit(&self) -> f64 {
+        (0..3)
+            .map(|j| {
+                let column = [self.gamut[0][j], self.gamut[1][j], self.gamut[2][j]];
+                crate::tone::saturation(column, self.target_luma).unwrap_or(1.0)
+            })
+            .fold(1.0, f64::max)
+    }
     /// Decode nonlinear source RGB to absolute linear RGB in target primaries.
     /// Values outside the signal domain are clipped at transfer boundaries only.
     pub fn decode_rgb(&self, rgb: [f64; 3]) -> [f64; 3] {

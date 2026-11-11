@@ -1,5 +1,5 @@
 use rpv_image::{
-    ChromaLocation, Filter, Range, Target, ToneMap,
+    ChromaLocation, Filter, GamutMapping, Range, Target, ToneDomain, ToneMap,
     color::Transform,
     filter::{self, Axis},
     tone::Curve,
@@ -67,11 +67,33 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         source_peak_nits: if kind >= 2 { 1000.0 } else { 203.0 },
         filter: Filter::CatmullRom,
         tone: ToneMap::Bt2390,
+        tone_domain: ToneDomain::Channel,
+        gamut: GamutMapping::Clip,
         antiring: 1.0,
         dither: false,
         deband: Default::default(),
         measure_peak: false,
     }
+}
+/// The player's image path: polar upscaling, luminance tone and perceptual gamut.
+fn player_settings(
+    src: [u32; 2],
+    output: [u32; 2],
+    packing: Packing,
+    depth: u8,
+    kind: u8,
+) -> Settings {
+    let mut s = settings(src, output, packing, depth, kind);
+    s.filter = Filter::EwaLanczos;
+    s.antiring = 0.8;
+    s.tone_domain = ToneDomain::Luminance;
+    s.gamut = GamutMapping::Perceptual;
+    s
+}
+fn polar_scale(s: &Settings) -> bool {
+    let [vw, vh] = s.source.visible;
+    let [dw, dh] = s.output;
+    s.filter == Filter::EwaLanczos && [vw, vh] != [dw, dh] && dw >= vw && dh >= vh
 }
 fn target_cases() -> Vec<(Settings, bool)> {
     use rpv_image::OutputTransfer;
@@ -209,10 +231,23 @@ fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
         s.source_peak_nits
     };
     let curve = Curve::new(s.tone, source, s.target).unwrap();
+    let t = Transform::new(s.color, s.target).unwrap();
+    let (_, luma) = t.luma_coefficients();
+    let perceptual = if s.gamut == GamutMapping::Perceptual {
+        rpv_image::tone::Perceptual::new(t.gamut_limit())
+    } else {
+        None
+    };
     Oracle {
         linear: linear
             .into_iter()
-            .map(|rgb| rgb.map(|v| curve.map_nits(v)))
+            .map(|rgb| {
+                if s.tone_domain == ToneDomain::Luminance {
+                    curve.map_luminance(rgb, luma, perceptual)
+                } else {
+                    rgb.map(|v| curve.map_nits(v))
+                }
+            })
             .collect(),
         histogram,
         peak,
@@ -233,11 +268,31 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
     let [vw, vh] = src.visible;
     let [dw, dh] = s.output;
     let mut chroma = [Vec::new(), Vec::new()];
-    if src.packing != Packing::Gbr {
+    let polar = rpv_image::filter::Polar::default();
+    if s.filter == Filter::EwaLanczos && src.subsampling == [1, 1] {
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let siting = s.color.chroma_location.unwrap().offset([1, 1]).unwrap();
+        for c in 0..2 {
+            for y in 0..h {
+                for x in 0..w {
+                    let center = [
+                        (f64::from(x) - siting[0]) * 0.5,
+                        (f64::from(y) - siting[1]) * 0.5,
+                    ];
+                    chroma[c].push(
+                        polar
+                            .sample(&codes[c + 1], [cw, ch], center, antiring)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    } else if src.packing != Packing::Gbr {
         let cw = w.div_ceil(1 << src.subsampling[0]);
         let ch = h.div_ceil(1 << src.subsampling[1]);
         let wx = filter::chroma_weights(
-            s.filter,
+            s.filter.separable(),
             w,
             src.subsampling[0],
             s.color.chroma_location.unwrap(),
@@ -245,7 +300,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
         )
         .unwrap();
         let wy = filter::chroma_weights(
-            s.filter,
+            s.filter.separable(),
             h,
             src.subsampling[1],
             s.color.chroma_location.unwrap(),
@@ -281,15 +336,41 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
             linear.push(t.decode_rgb(t.ycbcr_to_rgb(code)));
         }
     }
+    if polar_scale(s) {
+        let planes: [Vec<f64>; 3] = std::array::from_fn(|c| linear.iter().map(|v| v[c]).collect());
+        let mut out = vec![];
+        for y in 0..dh {
+            for x in 0..dw {
+                let center = [
+                    filter::polar_center(x, vw, dw),
+                    filter::polar_center(y, vh, dh),
+                ];
+                out.push(std::array::from_fn(|c| {
+                    polar
+                        .sample(&planes[c], [vw, vh], center, antiring)
+                        .unwrap()
+                }));
+            }
+        }
+        return finish_reference(s, out, false);
+    }
     let wx = filter::weights(
-        if dw < vw { Filter::Lanczos3 } else { s.filter },
+        if dw < vw {
+            Filter::Lanczos3
+        } else {
+            s.filter.separable()
+        },
         vw,
         dw,
         0.0,
     )
     .unwrap();
     let wy = filter::weights(
-        if dh < vh { Filter::Lanczos3 } else { s.filter },
+        if dh < vh {
+            Filter::Lanczos3
+        } else {
+            s.filter.separable()
+        },
         vh,
         dh,
         0.0,
@@ -881,6 +962,50 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         }
         "targets" => cases.extend(target_cases()),
+        "polar" => {
+            // Accuracy: polar chroma and RGB upscaling, luminance tone and perceptual gamut.
+            for (src, dst, packing, depth, kind) in [
+                ([33, 25], [65, 49], Packing::Planar, 8, 0),
+                ([31, 23], [100, 75], Packing::Nv12, 8, 1),
+                ([33, 25], [65, 49], Packing::P010, 10, 2),
+                ([33, 25], [65, 49], Packing::Planar, 12, 3),
+                ([33, 25], [33, 25], Packing::P010, 10, 2),
+                ([65, 49], [33, 25], Packing::Planar, 10, 2),
+                ([33, 25], [65, 49], Packing::Gbr, 12, 0),
+            ] {
+                let mut s = player_settings(src, dst, packing, depth, kind);
+                if kind >= 2 {
+                    s.target.bit_depth = 10;
+                }
+                cases.push((s, false));
+            }
+            let mut s = player_settings([33, 25], [65, 49], Packing::Planar, 10, 2);
+            s.measure_peak = true;
+            cases.push((s, false));
+            let mut s = player_settings([33, 25], [65, 49], Packing::Planar, 10, 0);
+            s.source.subsampling = [1, 0];
+            cases.push((s, false));
+            let mut s = player_settings([33, 25], [53, 37], Packing::Planar, 8, 0);
+            s.canvas = [65, 49];
+            s.origin = [6, 6];
+            cases.push((s, false));
+            let mut s = player_settings([66, 50], [129, 95], Packing::Planar, 10, 2);
+            s.source.crop = [1, 1];
+            s.source.visible = [63, 47];
+            s.color.chroma_location = Some(ChromaLocation::TopLeft);
+            cases.push((s, false));
+            // Cost: the polar pass against the separable one at player sizes, twice each.
+            for (src, packing) in [([1920, 1080], Packing::Nv12), ([854, 480], Packing::Planar)] {
+                for polar in [true, false, true, false] {
+                    let s = if polar {
+                        player_settings(src, [2560, 1440], packing, 8, 0)
+                    } else {
+                        settings(src, [2560, 1440], packing, 8, 0)
+                    };
+                    cases.push((s, true));
+                }
+            }
+        }
         "4k" => {
             for (src, dst) in [
                 ([3840, 2160], [2560, 1440]),
@@ -1036,11 +1161,15 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 if e[c].abs() > 0.01 {
                     max_relative = max_relative.max(error / e[c].abs());
                 }
-                let limit = if e[c].abs() <= 0.01 {
+                let mut limit = if e[c].abs() <= 0.01 {
                     1e-6
                 } else {
                     1e-4 * e[c].abs()
                 };
+                if mode == "polar" {
+                    // FP32 polar accumulation: 1e-5 of full scale (0.01 LSB at 10 bits).
+                    limit = limit.max(1e-5 * s.target.peak_nits);
+                }
                 if a.is_finite() && error <= limit {
                     equal += 1;
                 } else {
@@ -1073,7 +1202,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        reports.push(serde_json::json!({"case":index,"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"buffer_memory_types":actual.buffer_memory_types,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
+        reports.push(serde_json::json!({"case":index,"filter":format!("{:?}",s.filter),"tone_domain":format!("{:?}",s.tone_domain),"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"buffer_memory_types":actual.buffer_memory_types,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
     }
     let report = serde_json::to_string_pretty(
         &serde_json::json!({"mode":mode,"shader_fma":{"enabled":ctx.shader_fma_enabled()},"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),

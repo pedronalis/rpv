@@ -77,7 +77,7 @@ fn wide_uv_horizontal(plane:u32,x:u32,y:u32)->vec2<f32>{
 // Plan construction proves that all vertical taps/antiring centers fit16rows.
 fn wide_preload_uv(gid:vec2<u32>,local:u32) {
  let table=params[31u];let first=(gid.y/8u)*8u+params[3u];let last=min(first+7u,params[3u]+params[5u]-1u);
- if local==0u {
+ if local==0u&&params[17u]==0u {
   var low=0xffffffffu;var high=0u;
   for(var y=first;y<=last;y++) {
    let row=table+8u+4u*y;let start=table+tables[row];
@@ -88,7 +88,7 @@ fn wide_preload_uv(gid:vec2<u32>,local:u32) {
  }
  workgroupBarrier();
  let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
- if params[9u]!=3u {
+ if params[9u]!=3u&&params[17u]==0u {
   for(var i=local;i<8u*(high-low+1u);i+=64u) {
    let x=min((gid.x/8u)*8u+i%8u+params[2u],params[2u]+params[4u]-1u);let y=low+i/8u;
    tile_u[i]=wide_uv_horizontal(1u,x,y);tile_v[i]=wide_uv_horizontal(2u,x,y);
@@ -214,6 +214,82 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  }
  return converted;
 }
+// Polar (EWA) Lanczos: knots over squared radius in the tables buffer,
+// linearly interpolated exactly as rpv_image::filter::Polar::weight.
+fn polar_weight(s:f32)->f32 {
+ let r2=bitcast<f32>(params[34u]);if s>=r2 {return 0.0;}
+ let n=params[63u];let u=max(s,0.0)*f32(n)/r2;let i=min(u32(u),n-1u);let t=u-f32(i);
+ let a=bitcast<f32>(tables[params[62u]+i]);let b=bitcast<f32>(tables[params[62u]+i+1u]);
+ return a+t*(b-a);
+}
+// Floor of the exact rational center (out+.5)*source/target-.5 and its fraction.
+fn polar_axis(o:u32,source:u32,goal:u32)->vec2<f32> {
+ let num=i32((2u*o+1u)*source)-i32(goal);let den=i32(2u*goal);
+ var base=num/den;if num<0&&base*den!=num {base-=1;}
+ return vec2(f32(base),f32(num-base*den)/f32(den));
+}
+fn polar_rgb_at(x:i32,y:i32)->vec3<f32> {
+ let at=vec2<i32>(clamp(x,0,i32(params[4u])-1),clamp(y,0,i32(params[5u])-1));
+ return textureLoad(rgb_input,at,0).rgb;
+}
+fn polar_rgb(at:vec2<u32>)->vec3<f32> {
+ let cx=polar_axis(at.x,params[4u],params[6u]);let cy=polar_axis(at.y,params[5u],params[7u]);
+ let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(bx,by);
+ var sum=vec3<f32>(0.0);var total=0.0;
+ for(var j=0;j<8;j++) {
+  let dy=f32(j-3)-cy.y;
+  for(var i=0;i<8;i++) {
+   let dx=f32(i-3)-cx.y;let w=polar_weight(dx*dx+dy*dy);
+   if w!=0.0 {sum+=w*(polar_rgb_at(bx+i-3,by+j-3)-reference);total+=w;}
+  }
+ }
+ let result=reference+sum/total;
+ let fx=bx+select(0,1,cx.y>0.0);let fy=by+select(0,1,cy.y>0.0);
+ let a=polar_rgb_at(fx,by);let b=polar_rgb_at(bx,fy);let c=polar_rgb_at(fx,fy);
+ let lo=min(min(reference,a),min(b,c));let hi=max(max(reference,a),max(b,c));
+ return mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u]));
+}
+fn polar_uv_at(x:i32,y:i32)->vec2<f32> {
+ let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
+ let cx=u32(clamp(x,0,w-1));let cy=u32(clamp(y,0,h-1));
+ return vec2(sample_code(1u,cx,cy),sample_code(2u,cx,cy));
+}
+fn polar_uv(pos:vec2<u32>)->vec2<f32> {
+ let cx=(f32(pos.x)-bitcast<f32>(params[18u]))*0.5;let cy=(f32(pos.y)-bitcast<f32>(params[19u]))*0.5;
+ let fx=floor(cx);let fy=floor(cy);let tx=cx-fx;let ty=cy-fy;let bx=i32(fx);let by=i32(fy);
+ let reference=polar_uv_at(bx,by);
+ var sum=vec2<f32>(0.0);var total=0.0;
+ for(var j=0;j<8;j++) {
+  let dy=f32(j-3)-ty;
+  for(var i=0;i<8;i++) {
+   let dx=f32(i-3)-tx;let w=polar_weight(dx*dx+dy*dy);
+   if w!=0.0 {sum+=w*(polar_uv_at(bx+i-3,by+j-3)-reference);total+=w;}
+  }
+ }
+ let result=reference+sum/total;
+ let ex=bx+select(0,1,tx>0.0);let ey=by+select(0,1,ty>0.0);
+ let a=polar_uv_at(ex,by);let b=polar_uv_at(bx,ey);let c=polar_uv_at(ex,ey);
+ let lo=min(min(reference,a),min(b,c));let hi=max(max(reference,a),max(b,c));
+ return mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u]));
+}
+// Tone-map luminance and keep channel ratios above black, after an optional
+// hue-preserving soft gamut compression (rpv_image::tone::Curve::map_luminance).
+fn tone_luminance(input:vec3<f32>)->vec3<f32> {
+ let luma=vec3(bitcast<f32>(params[47u]),bitcast<f32>(params[48u]),bitcast<f32>(params[49u]));
+ let black=pf(4u);let white=pf(5u);var rgb=input;var y=dot(rgb,luma);
+ if !(y>0.0) {return vec3(black);}
+ if params[241u]!=0u {
+  let low=min(rgb.x,min(rgb.y,rgb.z));let s=(y-low)/y;let threshold=bitcast<f32>(params[242u]);
+  if s>threshold {
+   let scale=bitcast<f32>(params[243u]);let d=(s-threshold)/scale;
+   let c=threshold+scale*d/pow(1.0+pow(d,bitcast<f32>(params[244u])),bitcast<f32>(params[245u]));
+   rgb=vec3(y)+(rgb-vec3(y))*(c/s);y=dot(rgb,luma);
+   if !(y>0.0) {return vec3(black);}
+  }
+ }
+ current=vec3(y);let k=(tone_sample(0u)-black)/y;
+ return clamp(vec3(black)+rgb*k,vec3(black),vec3(white));
+}
 fn endpoint(h0:f32,h1:f32,d0:f32,d1:f32)->f32 {return clamp(((2.0*h0+h1)*d0-h0*d1)/(h0+h1),0.0,3.0*d0);}
 fn update_peak() {
  if peak_state[0u]!=0u&&peak_state[1u]==params[11u]&&peak_state[2u]==params[12u]&&params[51u]==0u {return;}
@@ -270,18 +346,26 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
- if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&!vertical)||dispatch.mode==2u||dispatch.mode==3u {destination_at+=origin;}
+ if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u {destination_at+=origin;}
  switch dispatch.mode {
   case 0u:{
    let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
    if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
+   else if params[17u]!=0u {let uv=polar_uv(pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
-  case 1u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;}
+  case 1u:{
+   if params[16u]!=0u {let rgb=polar_rgb(at);textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;}
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;
+  }
   case 2u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,true)));return;}
-  case 3u:{current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+  case 3u:{
+   current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
+   if params[240u]!=0u {result=tone_luminance(current);}
+   else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+  }
   case 4u:{
    result=deband_rgb(at);
    let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,params[11u],params[12u]));}

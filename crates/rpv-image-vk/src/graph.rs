@@ -1,6 +1,6 @@
 //! Validated production geometry and bounded texture allocation plan (no Vulkan calls).
 use crate::{Error, Result};
-use rpv_image::{ColorSpec, Filter, Target, ToneMap};
+use rpv_image::{ColorSpec, Filter, GamutMapping, Target, ToneDomain, ToneMap};
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packing {
@@ -29,6 +29,8 @@ pub struct Settings {
     pub source_peak_nits: f64,
     pub filter: Filter,
     pub tone: ToneMap,
+    pub tone_domain: ToneDomain,
+    pub gamut: GamutMapping,
     pub antiring: f32,
     pub dither: bool,
     pub deband: rpv_image::noise::Deband,
@@ -45,6 +47,11 @@ pub struct Plan {
     pub(crate) chroma_y: rpv_image::filter::Weights,
     pub(crate) scale_x: rpv_image::filter::Weights,
     pub(crate) scale_y: rpv_image::filter::Weights,
+    /// One 2D EWA pass replaces both separable RGB passes (upscale on both axes).
+    pub(crate) polar_scale: bool,
+    /// 4:2:0 chroma is reconstructed with the same polar kernel.
+    pub(crate) polar_chroma: bool,
+    pub(crate) perceptual: Option<rpv_image::tone::Perceptual>,
 }
 impl Plan {
     pub fn settings(&self) -> &Settings {
@@ -55,6 +62,15 @@ impl Plan {
     }
     pub fn nominal_bytes(&self) -> u64 {
         self.nominal_bytes
+    }
+    pub fn polar_scale(&self) -> bool {
+        self.polar_scale
+    }
+    pub fn polar_chroma(&self) -> bool {
+        self.polar_chroma
+    }
+    pub fn perceptual(&self) -> Option<rpv_image::tone::Perceptual> {
+        self.perceptual
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
@@ -100,6 +116,8 @@ impl Plan {
             || settings.color.bit_depth != s.depth
             || !settings.antiring.is_finite()
             || !(0.0..=1.0).contains(&settings.antiring)
+            || settings.gamut == GamutMapping::Perceptual
+                && settings.tone_domain != ToneDomain::Luminance
         {
             return Err(Error::Invalid("production source geometry/depth"));
         }
@@ -137,7 +155,7 @@ impl Plan {
             if dst < src {
                 Filter::Lanczos3
             } else {
-                settings.filter
+                settings.filter.separable()
             }
         };
         let scale_x = weights(filter(s.visible[0], dst[0]), s.visible[0], dst[0], 0.0)?;
@@ -147,7 +165,7 @@ impl Plan {
             .chroma_location
             .ok_or(Error::Invalid("explicit chroma location required"))?;
         let chroma_x = rpv_image::filter::chroma_weights(
-            settings.filter,
+            settings.filter.separable(),
             s.extent[0],
             s.subsampling[0],
             location,
@@ -155,7 +173,7 @@ impl Plan {
         )
         .map_err(|_| Error::Invalid("production chroma"))?;
         let chroma_y = rpv_image::filter::chroma_weights(
-            settings.filter,
+            settings.filter.separable(),
             s.extent[1],
             s.subsampling[1],
             location,
@@ -165,12 +183,26 @@ impl Plan {
         validate_chroma_tiles(&chroma_y)?;
         let horizontal = s.visible[0] != dst[0];
         let vertical = s.visible[1] != dst[1];
-        let mut float_extents = vec![if horizontal && vertical {
+        let polar = settings.filter == Filter::EwaLanczos;
+        let polar_scale =
+            polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
+        let polar_chroma = polar && s.subsampling == [1, 1];
+        let perceptual = if settings.gamut == GamutMapping::Perceptual {
+            rpv_image::tone::Perceptual::new(transform.gamut_limit())
+        } else {
+            None
+        };
+        let mut float_extents = vec![if polar_scale {
+            s.visible
+        } else if horizontal && vertical {
             [s.visible[0].max(dst[0]), s.visible[1].max(dst[1])]
         } else {
             s.visible
         }];
-        let linear_index = if horizontal {
+        let linear_index = if polar_scale {
+            float_extents.push(dst);
+            1
+        } else if horizontal {
             float_extents.push([dst[0], s.visible[1]]);
             if vertical { 0 } else { 1 }
         } else if vertical {
@@ -196,7 +228,8 @@ impl Plan {
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
             + crate::transfer_table::BYTES
-            + crate::transfer_table::power_bytes(settings.color.transfer);
+            + crate::transfer_table::power_bytes(settings.color.transfer)
+            + (rpv_image::filter::EWA_INTERVALS + 1) * 4;
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
@@ -215,6 +248,9 @@ impl Plan {
             chroma_y,
             scale_x,
             scale_y,
+            polar_scale,
+            polar_chroma,
+            perceptual,
         })
     }
 }
@@ -293,6 +329,8 @@ pub(crate) mod tests {
             source_peak_nits: 203.0,
             filter: Filter::CatmullRom,
             tone: ToneMap::Bt2390,
+            tone_domain: ToneDomain::Channel,
+            gamut: GamutMapping::Clip,
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
@@ -413,6 +451,39 @@ pub(crate) mod tests {
             }
             assert_eq!(p.bindings(4), (p.linear_index, p.float_extents.len()));
         }
+    }
+    #[test]
+    fn polar_upscale_is_one_pass_into_the_canvas_and_downscale_stays_separable() {
+        let polar = |src, dst| {
+            let mut s = settings(src, dst);
+            s.filter = Filter::EwaLanczos;
+            s
+        };
+        let p = Plan::new(polar([1920, 1080], [2560, 1440]), 0).unwrap();
+        assert!(p.polar_scale && p.polar_chroma);
+        assert_eq!(p.float_extents, vec![[1920, 1080], [2560, 1440]]);
+        assert_eq!(p.linear_index, 1);
+        assert_eq!(p.bindings(1), (0, 1));
+        for (src, dst) in [
+            ([2560, 1440], [1920, 1080]),
+            ([64, 64], [64, 64]),
+            ([64, 64], [128, 32]),
+        ] {
+            let p = Plan::new(polar(src, dst), 0).unwrap();
+            assert!(!p.polar_scale, "{src:?}->{dst:?}");
+        }
+        let mut s = polar([64, 48], [128, 96]);
+        s.source.subsampling = [1, 0];
+        s.source.packing = Packing::Planar;
+        assert!(!Plan::new(s, 0).unwrap().polar_chroma);
+        let mut s = settings([64, 48], [128, 96]);
+        s.gamut = GamutMapping::Perceptual;
+        assert!(Plan::new(s.clone(), 0).is_err());
+        s.tone_domain = ToneDomain::Luminance;
+        // Same primaries: nothing to compress.
+        assert!(Plan::new(s.clone(), 0).unwrap().perceptual.is_none());
+        s.color.primaries = 9;
+        assert!(Plan::new(s, 0).unwrap().perceptual.is_some());
     }
     #[test]
     fn full_resolution_overlay_canvas_and_letterbox_are_budgeted() {

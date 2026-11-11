@@ -1,7 +1,7 @@
 //! Opt-in image graph parameters and source upload validation, independent of WSI.
 use crate::playback::Frame;
 use rpv_core::{PixelFormat, VideoFrame, VideoMetadata};
-use rpv_image::{Filter, Target, ToneMap};
+use rpv_image::{Filter, GamutMapping, Target, ToneDomain, ToneMap};
 use rpv_image_vk::{
     Error, Result,
     graph::{Packing, Settings, Source},
@@ -186,9 +186,14 @@ pub fn request_with(
             color,
             target: options.target,
             source_peak_nits,
-            filter: Filter::CatmullRom,
+            // Round polar upscaling (Lanczos downscaling stays separable), light
+            // antiringing, highlights tone-mapped on luminance with soft gamut
+            // compression: hues roll off instead of snapping into clipped primaries.
+            filter: Filter::EwaLanczos,
             tone: ToneMap::Bt2390,
-            antiring: 1.0,
+            tone_domain: ToneDomain::Luminance,
+            gamut: GamutMapping::Perceptual,
+            antiring: 0.8,
             dither: true,
             deband: rpv_image::noise::Deband {
                 enabled: options.deband,
@@ -222,6 +227,10 @@ mod tests {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
+        assert_eq!(a.settings.filter, Filter::EwaLanczos);
+        assert_eq!(a.settings.tone_domain, ToneDomain::Luminance);
+        assert_eq!(a.settings.gamut, GamutMapping::Perceptual);
+        assert_eq!(a.settings.antiring, 0.8);
         let options = Options {
             deband: true,
             ..Default::default()

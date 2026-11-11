@@ -277,6 +277,37 @@ impl Pipeline {
             out.params[30 + index] = tables.len() as u32;
             tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
         }
+        // Polar (EWA) kernel knots, siting and tone-domain words; unused words stay zero.
+        let plan = &out.plan;
+        out.params[16] = u32::from(plan.polar_scale);
+        out.params[17] = u32::from(plan.polar_chroma);
+        let siting = plan
+            .settings
+            .color
+            .chroma_location
+            .ok_or(Error::Invalid("explicit chroma location required"))?
+            .offset([1, 1])
+            .map_err(|_| Error::Invalid("production chroma"))?;
+        out.params[18] = (siting[0] as f32).to_bits();
+        out.params[19] = (siting[1] as f32).to_bits();
+        out.params[34] =
+            ((rpv_image::filter::EWA_RADIUS * rpv_image::filter::EWA_RADIUS) as f32).to_bits();
+        out.params[240] = u32::from(plan.settings.tone_domain == rpv_image::ToneDomain::Luminance);
+        if let Some(g) = plan.perceptual {
+            out.params[241] = 1;
+            out.params[242] = (g.threshold as f32).to_bits();
+            out.params[243] = (g.scale as f32).to_bits();
+            out.params[244] = (g.power as f32).to_bits();
+            out.params[245] = ((1.0 / g.power) as f32).to_bits();
+        }
+        out.params[62] = tables.len() as u32;
+        out.params[63] = rpv_image::filter::EWA_INTERVALS as u32;
+        tables.extend(
+            rpv_image::filter::Polar::default()
+                .knots()
+                .iter()
+                .map(|v| v.to_bits()),
+        );
         out.params[58] = tables.len() as u32;
         out.params[59] = crate::transfer_table::INTERVALS as u32;
         tables.extend(crate::transfer_table::pq_table());
@@ -764,14 +795,18 @@ impl Pipeline {
             }
             self.stage(cb, 0, s.visible);
             self.stamp(cb, queries, 1);
-            if s.visible[0] != dst[0] {
+            if self.plan.polar_scale {
+                // One 2D pass; the vertical slot stays empty in the timestamps.
+                self.clear_canvas(cb);
+                self.stage(cb, 1, dst);
+            } else if s.visible[0] != dst[0] {
                 if s.visible[1] == dst[1] {
                     self.clear_canvas(cb);
                 }
                 self.stage(cb, 1, [dst[0], s.visible[1]]);
             }
             self.stamp(cb, queries, 2);
-            if s.visible[1] != dst[1] {
+            if s.visible[1] != dst[1] && !self.plan.polar_scale {
                 self.clear_canvas(cb);
                 self.stage(cb, 2, dst);
             }

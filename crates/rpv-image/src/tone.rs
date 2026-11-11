@@ -118,6 +118,86 @@ impl Curve {
         result.clamp(self.target.black_nits, white)
     }
 }
+/// Distance from the neutral axis relative to the gamut boundary at constant
+/// luminance: 0 is gray, 1 puts the lowest channel exactly at zero, above 1
+/// is outside the target gamut. None for non-positive luminance.
+pub fn saturation(rgb: [f64; 3], luma: [f64; 3]) -> Option<f64> {
+    let y = rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+    if y.is_nan() || y <= 0.0 {
+        return None;
+    }
+    let low = rgb[0].min(rgb[1]).min(rgb[2]);
+    Some((y - low) / y)
+}
+/// Soft, hue-preserving gamut compression (the parametric curve of the ACES
+/// reference gamut compression, applied to one saturation measure instead of
+/// per-channel distances). Colors are moved toward gray of equal luminance;
+/// saturation below the threshold is untouched and `limit` lands on the boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Perceptual {
+    pub threshold: f64,
+    pub limit: f64,
+    pub power: f64,
+    pub scale: f64,
+}
+impl Perceptual {
+    pub const POWER: f64 = 1.2;
+    /// None when the source gamut already fits (nothing to compress).
+    pub fn new(limit: f64) -> Option<Self> {
+        if !limit.is_finite() || limit < 1.0005 {
+            return None;
+        }
+        // Protect 80% of the gamut; a nearly contained source protects more.
+        let threshold = (2.0 - limit).clamp(0.8, 0.999);
+        let power = Self::POWER;
+        let scale = (limit - threshold)
+            / (((limit - threshold) / (1.0 - threshold)).powf(power) - 1.0).powf(1.0 / power);
+        Some(Self {
+            threshold,
+            limit,
+            power,
+            scale,
+        })
+    }
+    pub fn compress_saturation(&self, s: f64) -> f64 {
+        if s <= self.threshold {
+            return s;
+        }
+        let d = (s - self.threshold) / self.scale;
+        self.threshold + self.scale * d / (1.0 + d.powf(self.power)).powf(1.0 / self.power)
+    }
+    pub fn apply(&self, rgb: [f64; 3], luma: [f64; 3]) -> [f64; 3] {
+        let Some(s) = saturation(rgb, luma) else {
+            return rgb;
+        };
+        if s <= self.threshold {
+            return rgb;
+        }
+        let y = rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+        let k = self.compress_saturation(s) / s;
+        rgb.map(|c| y + (c - y) * k)
+    }
+}
+impl Curve {
+    /// Tone-map luminance and keep channel ratios above target black, after an
+    /// optional perceptual gamut compression. Result is clamped to [black, white].
+    pub fn map_luminance(
+        &self,
+        rgb: [f64; 3],
+        luma: [f64; 3],
+        gamut: Option<Perceptual>,
+    ) -> [f64; 3] {
+        let black = self.target.black_nits;
+        let white = self.source.min(self.target.peak_nits);
+        let rgb = gamut.map_or(rgb, |g| g.apply(rgb, luma));
+        let y = rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+        if y.is_nan() || y <= 0.0 || rgb.iter().any(|v| !v.is_finite()) {
+            return [black; 3];
+        }
+        let k = (self.map_nits(y) - black) / y;
+        rgb.map(|c| (black + c * k).clamp(black, white))
+    }
+}
 fn endpoint(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
     let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
     m.clamp(0.0, 3.0 * d0)
