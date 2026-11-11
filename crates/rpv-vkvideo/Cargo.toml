@@ -6,13 +6,14 @@ publish.workspace = true
 
 [features]
 # Validation binaries that compare against the FFmpeg bridge; off by default so the library does not link libav.
-tools = ["dep:rpv-bridge"]
+tools = ["dep:rpv-bridge", "dep:rpv-ts"]
 
 [dependencies]
 ash.workspace = true
 rpv-core = { path = "../rpv-core" }
 rpv-h264 = { path = "../rpv-h264" }
 rpv-bridge = { path = "../rpv-bridge", optional = true }
+rpv-ts = { path = "../rpv-ts", optional = true }
 rpv-mkv = { path = "../rpv-mkv" }
 rpv-mp4 = { path = "../rpv-mp4" }
 rpv-hevc = { path = "../rpv-hevc" }
