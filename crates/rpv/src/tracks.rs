@@ -56,7 +56,6 @@ mod tests {
 }
 
 use rpv_core::{StreamInfo, StreamKind};
-use std::path::PathBuf;
 #[derive(Debug)]
 pub struct Preferences {
     pub audio: Vec<String>,
@@ -103,28 +102,15 @@ impl Preferences {
         prefs
     }
     pub fn load() -> rpv_core::Result<Self> {
-        #[cfg(windows)]
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        #[cfg(not(windows))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-            });
-        match std::fs::read_to_string(base.join("rpv/rpv.conf")) {
+        match std::fs::read_to_string(crate::settings::path()) {
             Ok(text) => Ok(Self::parse(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
     }
 }
-fn language(lang: &str) -> &str {
+/// One code per language, so `ja` and `jpn` compare equal.
+pub fn canonical(lang: &str) -> &str {
     match lang {
         "ja" | "jpn" => "jpn",
         "pt" | "por" => "por",
@@ -142,7 +128,11 @@ pub fn choose(streams: &[StreamInfo], kind: StreamKind, preferences: &[String]) 
             let rank = s
                 .language
                 .as_deref()
-                .and_then(|l| preferences.iter().position(|p| language(l) == language(p)))
+                .and_then(|l| {
+                    preferences
+                        .iter()
+                        .position(|p| canonical(l) == canonical(p))
+                })
                 .unwrap_or(usize::MAX);
             (
                 rank,

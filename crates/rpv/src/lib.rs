@@ -10,6 +10,7 @@ mod playback_audio;
 mod playback_source;
 pub mod rich_subtitle;
 pub mod selection;
+pub mod settings;
 pub mod subtitle;
 pub mod subtitle_decode;
 pub mod subtitle_vtt;
