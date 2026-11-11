@@ -188,7 +188,7 @@ pub fn request_with(
             source_peak_nits,
             // Polar Catmull-Rom upscaling (round dots, thin strokes; sigmoidized
             // SDR, PQ-encoded HDR; downscaling stays separable), full antiringing
-            // over a 1.5-sample disc (no halo), BT.2390 on IPT intensity with
+            // faded smoothly over 1..1.5 samples (no halo, no seams), BT.2390 on IPT intensity with
             // hull desaturation, gamut clip.
             filter: Filter::PolarCubic,
             tone: ToneMap::Bt2390,

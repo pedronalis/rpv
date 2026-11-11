@@ -151,10 +151,20 @@ fn kernel(filter: Filter, x: f64) -> f64 {
 
 /// Support radius of the polar kernel, in source samples.
 pub const POLAR_RADIUS: f64 = 2.0;
-/// Taps within this distance bound the antiringing clamp: the positive lobe
-/// (radius 1) plus the nearest ring, so the clamp range does not jump as single
-/// samples cross a unit circle (that left hard arcs in fine texture).
+/// Antiringing bounds come from the taps around the positive-lobe mean, each
+/// faded by a smoothstep from full inside `ANTIRING_FULL` to nothing at
+/// `ANTIRING_RADIUS`. Every term is continuous in the output position, so the
+/// clamp range never jumps as a tap crosses a circle (a hard disc drew
+/// straight seams in fine texture and wavy colour edges at large upscales).
+pub const ANTIRING_FULL: f64 = 1.0;
+/// Outer edge of the antiringing fade; taps past it never bound the clamp.
 pub const ANTIRING_RADIUS: f64 = 1.5;
+/// Fade of a tap at squared distance `s` into the antiringing bounds.
+pub fn antiring_fade(s: f64) -> f64 {
+    let t =
+        ((ANTIRING_RADIUS - s.max(0.0).sqrt()) / (ANTIRING_RADIUS - ANTIRING_FULL)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 /// Intervals of the radial table, sampled uniformly in squared radius.
 pub const POLAR_INTERVALS: usize = 1024;
 
@@ -204,9 +214,10 @@ impl Polar {
     }
     /// One output sample from a `width`x`height` plane (row-major), centered at
     /// `center` in source sample coordinates. Taps outside the plane clamp to
-    /// its edge. Antiringing mixes toward the range of the taps inside the
-    /// disc of squared distance up to `ANTIRING_RADIUS^2`, so
-    /// an isolated sample stays round instead of taking a 2x2 square.
+    /// its edge. Antiringing mixes toward a range around the mean of the
+    /// positive-lobe taps, widened by each nearby tap's deviation times its
+    /// `antiring_fade`, so an isolated sample stays round instead of taking a
+    /// 2x2 square and the range moves continuously with `center`.
     pub fn sample(
         &self,
         source: &[f64],
@@ -234,9 +245,8 @@ impl Polar {
         let reference = at(base[0], base[1]);
         let mut sum = 0.0;
         let mut total = 0.0;
-        let lobe = (ANTIRING_RADIUS * ANTIRING_RADIUS) as f32 as f64;
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
+        let mut lobe_sum = 0.0;
+        let mut lobe_total = 0.0;
         for j in 0..8 {
             let dy = (j - 3) as f64 - frac[1];
             for i in 0..8 {
@@ -247,19 +257,32 @@ impl Polar {
                     continue;
                 }
                 let v = at(base[0] + i - 3, base[1] + j - 3);
-                if s <= lobe {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
+                if weight > 0.0 {
+                    lobe_sum += weight * (v - reference);
+                    lobe_total += weight;
                 }
                 sum += weight * (v - reference);
                 total += weight;
             }
         }
-        if total.is_nan() || total.abs() <= 1e-12 {
+        if total.is_nan() || total.abs() <= 1e-12 || lobe_total.is_nan() || lobe_total <= 1e-12 {
             return Err(Error::Invalid("polar normalization"));
         }
         let result = reference + sum / total;
-        Ok(result * (1.0 - antiring) + result.clamp(lo, hi) * antiring)
+        // Within ANTIRING_RADIUS (< 2) of the center only offsets -1..=2 lie.
+        let mean = reference + lobe_sum / lobe_total;
+        let (mut below, mut above) = (0f64, 0f64);
+        for j in 2..6 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 2..6 {
+                let dx = (i - 3) as f64 - frac[0];
+                let fade = antiring_fade(dx * dx + dy * dy);
+                let d = at(base[0] + i - 3, base[1] + j - 3) - mean;
+                below = below.max(-d * fade);
+                above = above.max(d * fade);
+            }
+        }
+        Ok(result * (1.0 - antiring) + result.clamp(mean - below, mean + above) * antiring)
     }
 }
 /// Light domain the polar kernel runs in (libplacebo's choice per signal).

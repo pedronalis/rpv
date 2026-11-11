@@ -292,9 +292,8 @@ impl Pipeline {
         out.params[19] = (siting[1] as f32).to_bits();
         out.params[34] =
             ((rpv_image::filter::POLAR_RADIUS * rpv_image::filter::POLAR_RADIUS) as f32).to_bits();
-        out.params[234] =
-            ((rpv_image::filter::ANTIRING_RADIUS * rpv_image::filter::ANTIRING_RADIUS) as f32)
-                .to_bits();
+        out.params[234] = (rpv_image::filter::ANTIRING_RADIUS as f32).to_bits();
+        out.params[235] = (rpv_image::filter::ANTIRING_FULL as f32).to_bits();
         // Polar light domain (free tone-block words): 232 = 0 linear, 1 sigmoid
         // (233 = white nits), 2 signed PQ.
         out.params[232] = match plan.scale_domain {

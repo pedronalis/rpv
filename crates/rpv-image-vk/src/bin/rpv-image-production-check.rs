@@ -772,10 +772,10 @@ fn render_crops(spec: &str) -> std::result::Result<(), Box<dyn std::error::Error
     let scale = (f64::from(canvas[0]) / f64::from(w)).min(f64::from(canvas[1]) / f64::from(h));
     let output = [w, h].map(|n| (f64::from(n) * scale).round() as u32);
     let mut s = player_settings([w, h], output, Packing::Planar, depth, 0);
-    s.source.subsampling = if j["sampling"] == "444" {
-        [0, 0]
-    } else {
-        [1, 1]
+    s.source.subsampling = match j["sampling"].as_str() {
+        Some("444") => [0, 0],
+        Some("422") => [1, 0],
+        _ => [1, 1],
     };
     s.canvas = canvas;
     s.origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];

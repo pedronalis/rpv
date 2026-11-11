@@ -216,9 +216,10 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  return converted;
 }
 // Polar kernel: knots over squared radius in the tables buffer,
-// antiringing clamps to the taps inside a disc (word 234 = its
-// squared radius, rpv_image::filter::ANTIRING_RADIUS^2),
 // linearly interpolated exactly as rpv_image::filter::Polar::weight.
+// Antiringing clamps around the positive-lobe mean, widened by each nearby
+// tap's deviation times rpv_image::filter::antiring_fade (word 234 = the
+// fade's outer radius ANTIRING_RADIUS, 235 = its inner ANTIRING_FULL).
 struct PolarTable {r2:f32,n:u32,base:u32}
 fn polar_table()->PolarTable {return PolarTable(bitcast<f32>(params[34u]),params[63u],params[62u]);}
 fn polar_weight(k:PolarTable,s:f32)->f32 {
@@ -226,6 +227,11 @@ fn polar_weight(k:PolarTable,s:f32)->f32 {
  let u=max(s,0.0)*f32(k.n)/k.r2;let i=min(u32(u),k.n-1u);let t=u-f32(i);
  let a=bitcast<f32>(tables[k.base+i]);let b=bitcast<f32>(tables[k.base+i+1u]);
  return a+t*(b-a);
+}
+fn antiring_fade(s:f32)->f32 {
+ let outer=bitcast<f32>(params[234u]);let inner=bitcast<f32>(params[235u]);
+ let t=clamp((outer-sqrt(max(s,0.0)))/(outer-inner),0.0,1.0);
+ return t*t*(3.0-2.0*t);
 }
 // Floor of the exact rational center (out+.5)*source/target-.5 and its fraction.
 fn polar_axis(o:u32,source:u32,goal:u32)->vec2<f32> {
@@ -287,20 +293,30 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let k=polar_table();let origin=polar_rgb_origin(gid);
  let cx=polar_axis(gid.x,params[4u],params[6u]);let cy=polar_axis(gid.y,params[5u],params[7u]);
  let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
- var sum=vec3<f32>(0.0);var total=0.0;var lo=vec3<f32>(3.4e38);var hi=vec3<f32>(-3.4e38);
+ var sum=vec3<f32>(0.0);var total=0.0;var lobe_sum=vec3<f32>(0.0);var lobe_total=0.0;
  for(var j=0;j<8;j++) {
   let dy=f32(j-3)-cy.y;if dy*dy>=k.r2 {continue;}
   for(var i=0;i<8;i++) {
    let dx=f32(i-3)-cx.y;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
    if w!=0.0 {
     let v=polar_rgb_at(origin,bx+i-3,by+j-3);
-    if s<=bitcast<f32>(params[234u]) {lo=min(lo,v);hi=max(hi,v);}
+    if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
     sum+=w*(v-reference);total+=w;
    }
   }
  }
  let result=reference+sum/total;
- return domain_inverse(mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u])));
+ // Only offsets -1..=2 lie within the fade's outer radius (< 2).
+ let mean=reference+lobe_sum/lobe_total;var below=vec3<f32>(0.0);var above=vec3<f32>(0.0);
+ for(var j=2;j<6;j++) {
+  let dy=f32(j-3)-cy.y;
+  for(var i=2;i<6;i++) {
+   let dx=f32(i-3)-cx.y;let fade=antiring_fade(dx*dx+dy*dy);
+   let d=polar_rgb_at(origin,bx+i-3,by+j-3)-mean;
+   below=max(below,-d*fade);above=max(above,d*fade);
+  }
+ }
+ return domain_inverse(mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u])));
 }
 // 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
 // after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.
@@ -321,20 +337,29 @@ fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let cx=(f32(pos.x)-bitcast<f32>(params[18u]))*0.5;let cy=(f32(pos.y)-bitcast<f32>(params[19u]))*0.5;
  let fx=floor(cx);let fy=floor(cy);let tx=cx-fx;let ty=cy-fy;let bx=i32(fx);let by=i32(fy);
  let reference=polar_uv_at(origin,bx,by);
- var sum=vec2<f32>(0.0);var total=0.0;var lo=vec2<f32>(3.4e38);var hi=vec2<f32>(-3.4e38);
+ var sum=vec2<f32>(0.0);var total=0.0;var lobe_sum=vec2<f32>(0.0);var lobe_total=0.0;
  for(var j=0;j<8;j++) {
   let dy=f32(j-3)-ty;if dy*dy>=k.r2 {continue;}
   for(var i=0;i<8;i++) {
    let dx=f32(i-3)-tx;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
    if w!=0.0 {
     let v=polar_uv_at(origin,bx+i-3,by+j-3);
-    if s<=bitcast<f32>(params[234u]) {lo=min(lo,v);hi=max(hi,v);}
+    if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
     sum+=w*(v-reference);total+=w;
    }
   }
  }
  let result=reference+sum/total;
- return mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u]));
+ let mean=reference+lobe_sum/lobe_total;var below=vec2<f32>(0.0);var above=vec2<f32>(0.0);
+ for(var j=2;j<6;j++) {
+  let dy=f32(j-3)-ty;
+  for(var i=2;i<6;i++) {
+   let dx=f32(i-3)-tx;let fade=antiring_fade(dx*dx+dy*dy);
+   let d=polar_uv_at(origin,bx+i-3,by+j-3)-mean;
+   below=max(below,-d*fade);above=max(above,d*fade);
+  }
+ }
+ return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
 }
 // IPT intensity tone mapping with libplacebo's chroma hull gain
 // (rpv_image::tone::Curve::map_ipt). Words 214.. hold RGB<->LMS row-major.

@@ -239,6 +239,34 @@ fn ewa_upscaled_impulse_is_round_and_flat_fields_stay_flat() {
     }
 }
 #[test]
+fn polar_antiring_is_continuous_in_the_output_position() {
+    // A tap entering or leaving a hard disc made the clamp range jump, which
+    // drew straight seams in fine texture and wavy colour edges at large
+    // upscales. Refining the sampling step must shrink every output step.
+    let polar = Polar::default();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let texture: Vec<f64> = (0..256)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        })
+        .collect();
+    let mut worst = 0f64;
+    for row in 0..40 {
+        let y = 5.0 + row as f64 * 0.137;
+        let mut previous = polar.sample(&texture, [16, 16], [4.0, y], 1.0).unwrap();
+        for step in 1..=80_000 {
+            let x = 4.0 + step as f64 * 1e-4;
+            let v = polar.sample(&texture, [16, 16], [x, y], 1.0).unwrap();
+            worst = worst.max((v - previous).abs());
+            previous = v;
+        }
+    }
+    assert!(worst < 2e-3, "antiringing jumps by {worst}");
+}
+#[test]
 fn ewa_antiring_clamps_to_the_nearest_four_samples() {
     let polar = Polar::default();
     let mut edge = vec![0.0; 64];
