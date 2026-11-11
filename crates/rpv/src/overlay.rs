@@ -1,7 +1,23 @@
 //! Subtitle layout with cmap-based fallback and readable variable-font weight.
 use rpv_core::Attachment;
+/// One overlay: subtitle text under the interface, and where the interface answers clicks.
+#[derive(Debug, Default)]
+pub struct Overlay {
+    pub words: Vec<u32>,
+    pub hits: Vec<crate::ui::HitRect>,
+}
+
+/// The interface of one overlay request.
+#[derive(Clone, Debug)]
+pub struct UiFrame {
+    pub state: crate::ui::UiState,
+    pub data: crate::ui::UiData,
+}
+
 pub struct TextRenderer {
     catalog: rpv_text::catalog::Catalog,
+    override_font: Option<std::path::PathBuf>,
+    ui_fonts: Option<crate::ui::Fonts>,
 }
 impl TextRenderer {
     pub fn new(attachments: &[Attachment], override_font: Option<&std::path::Path>) -> Self {
@@ -11,6 +27,8 @@ impl TextRenderer {
             .collect();
         Self {
             catalog: rpv_text::catalog::Catalog::discover(&attachments, override_font),
+            override_font: override_font.map(Into::into),
+            ui_fonts: None,
         }
     }
     pub fn pack(
@@ -19,46 +37,36 @@ impl TextRenderer {
         width: u32,
         height: u32,
         video_height: u32,
-        progress: Option<f64>,
-    ) -> Result<Vec<u32>, String> {
-        let size = (video_height as f32 / 24.0).max(12.0);
-        let baseline = ((height + video_height) / 2) as i32 - (video_height / 12).max(16) as i32;
-        let (mut words, text_width) = self.catalog.pack(text, size, width, baseline)?;
-        if text_width > width.saturating_sub(24) {
-            let size = (size * width.saturating_sub(24) as f32 / text_width as f32).max(1.0);
-            words = self.catalog.pack(text, size, width, baseline)?.0;
-        }
-        if let Some(progress) = progress {
-            let x = width / 16;
-            let w = width - width / 8;
-            let y = height - (height / 24).max(8);
-            let h = (height / 180).max(2);
-            let count = words[1];
-            let at = 2 + 8 * count as usize;
-            words.splice(
-                at..at,
-                [
-                    x,
-                    y,
-                    w,
-                    h,
-                    0,
-                    0,
-                    0xcc555555,
-                    1,
-                    x,
-                    y,
-                    (w as f64 * progress.clamp(0.0, 1.0)) as u32,
-                    h,
-                    0,
-                    0,
-                    0xffeeeeee,
-                    1,
-                ],
-            );
-            words[1] += 2;
-        }
-        Ok(words)
+        ui: Option<&UiFrame>,
+    ) -> Result<Overlay, String> {
+        let words = if text.is_empty() {
+            None
+        } else {
+            let size = (video_height as f32 / 24.0).max(12.0);
+            let baseline =
+                ((height + video_height) / 2) as i32 - (video_height / 12).max(16) as i32;
+            let (mut words, text_width) = self.catalog.pack(text, size, width, baseline)?;
+            if text_width > width.saturating_sub(24) {
+                let size = (size * width.saturating_sub(24) as f32 / text_width as f32).max(1.0);
+                words = self.catalog.pack(text, size, width, baseline)?.0;
+            }
+            Some(words)
+        };
+        let Some(ui) = ui else {
+            return Ok(Overlay {
+                words: words.unwrap_or_else(|| vec![1024, 0]),
+                hits: Vec::new(),
+            });
+        };
+        let fonts = self
+            .ui_fonts
+            .get_or_insert_with(|| crate::ui::Fonts::new(self.override_font.as_deref()));
+        let (interface, hits) = crate::ui::draw(&ui.state, &ui.data, (width, height), fonts)?;
+        let words = match words {
+            Some(below) => crate::ui::draw::merge(&below, &interface)?,
+            None => interface,
+        };
+        Ok(Overlay { words, hits })
     }
 }
 
@@ -73,9 +81,9 @@ struct Job {
     width: u32,
     height: u32,
     video_height: u32,
-    progress: Option<f64>,
+    ui: Option<Box<UiFrame>>,
 }
-type Reply = (String, Result<Arc<[u32]>, String>);
+type Reply = (String, Result<Arc<Overlay>, String>);
 /// At most one queued job plus one running job; replies cannot be dropped.
 /// The producer drains replies before every submission, bounding outstanding results.
 /// Bounded work queue: font rasterization never blocks the presentation thread.
@@ -83,7 +91,7 @@ pub struct OverlayThread {
     jobs: Option<mpsc::SyncSender<Job>>,
     replies: mpsc::Receiver<Reply>,
     thread: Option<thread::JoinHandle<()>>,
-    cache: BTreeMap<String, Result<Arc<[u32]>, String>>,
+    cache: BTreeMap<String, Result<Arc<Overlay>, String>>,
     in_flight: BTreeSet<String>,
 }
 impl OverlayThread {
@@ -99,7 +107,7 @@ impl OverlayThread {
                         job.width,
                         job.height,
                         job.video_height,
-                        job.progress,
+                        job.ui.as_deref(),
                     )
                     .map(Arc::from);
                 if output.send((job.key, result)).is_err() {
@@ -122,8 +130,8 @@ impl OverlayThread {
         width: u32,
         height: u32,
         video_height: u32,
-        progress: Option<f64>,
-    ) -> Option<Result<Arc<[u32]>, String>> {
+        ui: Option<&UiFrame>,
+    ) -> Option<Result<Arc<Overlay>, String>> {
         while let Ok((key, result)) = self.replies.try_recv() {
             self.in_flight.remove(&key);
             self.cache.insert(key.clone(), result);
@@ -144,7 +152,7 @@ impl OverlayThread {
                 width,
                 height,
                 video_height,
-                progress,
+                ui: ui.map(|u| Box::new(u.clone())),
             };
             if self.jobs.as_ref().unwrap().try_send(job).is_ok() {
                 self.in_flight.insert(key.into());
@@ -173,7 +181,7 @@ mod worker_tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
         loop {
             if let Some(result) = worker.request("one", "字幕 مرحبا", 640, 360, 360, None) {
-                assert!(result.unwrap()[1] > 3);
+                assert!(result.unwrap().words[1] > 3);
                 break;
             }
             assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -197,12 +205,35 @@ mod saturation_regression {
         for key in ["final", "caption-0", "final"] {
             loop {
                 if let Some(result) = worker.request(key, "字幕", 640, 360, 360, None) {
-                    assert!(result.unwrap()[1] > 0);
+                    assert!(result.unwrap().words[1] > 0);
                     break;
                 }
                 assert!(started.elapsed() < std::time::Duration::from_secs(10));
                 std::thread::yield_now();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+    #[test]
+    fn the_interface_comes_back_over_the_caption_with_its_click_areas() {
+        let (state, data, _) = crate::ui::Screen::Pausa.fixture((1280, 720)).unwrap();
+        let ui = UiFrame { state, data };
+        let mut renderer = TextRenderer::new(&[], None);
+        let alone = renderer.pack("", 1280, 720, 720, Some(&ui)).unwrap();
+        let both = renderer.pack("Ação", 1280, 720, 720, Some(&ui)).unwrap();
+        let caption = renderer.pack("Ação", 1280, 720, 720, None).unwrap();
+        assert!(caption.hits.is_empty());
+        assert_eq!(both.hits, alone.hits);
+        assert!(
+            alone
+                .hits
+                .iter()
+                .any(|h| h.action == crate::ui::Action::Seek)
+        );
+        assert_eq!(both.words[1], alone.words[1] + caption.words[1]);
     }
 }

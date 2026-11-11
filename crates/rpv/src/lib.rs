@@ -3,7 +3,6 @@ pub mod controls;
 mod ffmpeg;
 pub mod hdr_output;
 pub mod image_quality;
-pub mod osd;
 pub mod overlay;
 pub mod planar;
 pub mod playback;
