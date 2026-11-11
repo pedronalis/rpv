@@ -156,6 +156,35 @@ class ImageTimingTests(unittest.TestCase):
             self.assertEqual(timing.run_item(manifest,item,result),75)
             self.assertEqual(json.loads(result.read_text())['state'],'INTERRUPTED')
 
+    def test_playback_readiness_never_runs_the_full_capture_snapshot(self):
+        import contextlib,json,os,tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary,contextlib.ExitStack() as stack:
+            root=Path(temporary);media=root/'media';media.write_bytes(b'video');stat=media.stat()
+            item=dict(name='h264-sample',path=str(media),fingerprint=[stat.st_size,stat.st_mtime_ns],duration=1400,limit=60)
+            manifest=dict(files={});(root/'candidate').mkdir();(root/'candidate/manifest.json').write_text(json.dumps(manifest))
+            stack.enter_context(patch.object(timing,'OUT',root))
+            original_read=Path.read_text
+            def read(path,*args,**kwargs):
+                if str(path)=='/proc/self/cgroup':return '0::/test/rpv-phase7-timing-attempt-123-'+('a'*12)+'.service\n'
+                return original_read(path,*args,**kwargs)
+            stack.enter_context(patch.object(Path,'read_text',new=read))
+            stack.enter_context(patch.dict(os.environ,RPV_PHASE7_TIMING_GUARDED='1'))
+            snapshot=stack.enter_context(patch.object(timing,'capture_snapshot',return_value={}))
+            stack.enter_context(patch.object(timing,'verify_source',return_value=dict(video=dict(codec_name='h264',pix_fmt='yuv420p'))))
+            for name in ('OUT','START_ISOLATE','run','validate_subtitles','validate_coverage'):
+                stack.enter_context(patch.object(timing.episode,name,getattr(timing.episode,name)))
+            ready=stack.enter_context(patch.object(timing.episode,'require_gpu_available'))
+            stack.enter_context(patch.object(timing.episode,'validate_subtitles_original',create=True))
+            stack.enter_context(patch.object(timing.episode,'verify_candidate'))
+            def playback():
+                for _ in range(5):timing.episode.require_gpu_available(owns_isolate=True)
+                raise timing.episode.GpuUnavailable('stop after sampling')
+            stack.enter_context(patch.object(timing.episode,'main',side_effect=playback))
+            self.assertEqual(timing.run_item(manifest,item,root/'result.json'),75)
+            self.assertEqual(snapshot.call_count,2)
+            self.assertEqual(ready.call_count,5)
+
     def test_timing_guard_records_real_session_windows_as_advisory(self):
         import contextlib,json,os,tempfile,types
         from unittest.mock import patch

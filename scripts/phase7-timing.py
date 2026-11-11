@@ -192,6 +192,7 @@ def verify_source(item):
 
 
 def run_item(manifest,item,result_path):
+    original_ready=episode.require_gpu_available
     group=Path('/proc/self/cgroup').read_text().strip().split('::')[-1]
     assert re.fullmatch(r'rpv-phase7-timing-attempt-[0-9]+-[0-9a-f]{12}\.service',group.rsplit('/',1)[-1]), 'image timing requires its private systemd attempt service'
     fingerprints={p:[Path(p).stat().st_size,Path(p).stat().st_mtime_ns] for p in manifest['files']}
@@ -201,11 +202,19 @@ def run_item(manifest,item,result_path):
         assert [Path(item['path']).stat().st_size,Path(item['path']).stat().st_mtime_ns]==item['fingerprint']
         assert all([Path(p).stat().st_size,Path(p).stat().st_mtime_ns]==v for p,v in fingerprints.items()), 'pinned proof input changed'
         return receipt
+    manifest_identity=PinWatch.fingerprint(OUT/'candidate/manifest.json')
+    def ready(*,owns_isolate=False):
+        # During playback only cheap readiness: the full snapshot (~250 ms of CPU, subprocesses
+        # and 2.5k stats per call) made the isolated compositor's present block and repeat
+        # refreshes. Inputs are fully verified before and after, and must be identical.
+        original_ready(owns_isolate=owns_isolate)
+        assert PinWatch.fingerprint(OUT/'candidate/manifest.json')==manifest_identity, 'timing manifest changed'
+        assert [Path(item['path']).stat().st_size,Path(item['path']).stat().st_mtime_ns]==item['fingerprint']
     try:require()
     except episode.GpuUnavailable:return 75
     if os.environ.get('RPV_PHASE7_TIMING_GUARDED')!='1':
         guard=load('image_timing_screen_guard','phase3-screen-guard.py')
-        guard.proof=types.SimpleNamespace(require_gpu_available=require,GpuUnavailable=episode.GpuUnavailable)
+        guard.proof=types.SimpleNamespace(require_gpu_available=ready,GpuUnavailable=episode.GpuUnavailable)
         captures.advisory_guard(guard,activity_sidecar(result_path))
         os.environ['RPV_PHASE7_TIMING_GUARDED']='1'
         return guard.run_guard([sys.executable,str(Path(__file__).resolve()),'--run',item['name'],'--result',str(result_path)])
@@ -214,7 +223,7 @@ def run_item(manifest,item,result_path):
     episode.OUT=OUT
     assert episode.START_ISOLATE.count('HI_TTL=1800')==1
     episode.START_ISOLATE=episode.START_ISOLATE.replace('HI_TTL=1800',f'HI_TTL={math.ceil((item["limit"] or item["duration"])+600)}')
-    episode.require_gpu_available=require
+    episode.require_gpu_available=ready
     original=episode.run
     def dispatch(*args):return original(*quality_command(args,manifest,item))
     episode.run=dispatch
