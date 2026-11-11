@@ -203,6 +203,8 @@ pub struct Layout {
     pub quads: Vec<Quad>,
     pub width: u32,
     pub height: u32,
+    /// Exact pen advance in pixels; `width` is its rounded-up magnitude.
+    pub advance: f32,
 }
 pub struct Atlas {
     pub width: u32,
@@ -308,6 +310,7 @@ impl Font {
         }
         Ok(Layout {
             quads,
+            advance: x,
             width: x.abs().ceil() as u32,
             height: (size * 1.3).ceil() as u32,
         })

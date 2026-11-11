@@ -1,10 +1,37 @@
-//! Player interface: drawing primitives, icons and the fixed screens of `--ui-test`.
+//! Player interface: drawing primitives, icons, the controls layout and the fixed screens of
+//! `--ui-test`.
 
 mod card;
+pub mod data;
 pub mod draw;
+pub mod episode;
 pub mod icons;
+pub mod layout;
 
+pub use data::{Chapter, ClockTime, Panel, UiData, UiState};
 pub use draw::Fonts;
+pub use episode::Episode;
+pub use layout::{Action, DrawItem, HitRect, layout};
+
+/// The interface drawn over one screen: OSD words and the areas a click acts on.
+pub fn draw(
+    state: &UiState,
+    data: &UiData,
+    screen: (u32, u32),
+    fonts: &mut Fonts,
+) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    let mut error = None;
+    let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
+        fonts.advance(style, text, tracking).unwrap_or_else(|e| {
+            error.get_or_insert(e);
+            0.0
+        })
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok((draw::paint(screen.0, screen.1, &items, fonts)?, hits))
+}
 
 /// A screen `--ui-test` can force, for captures with `--dump-frame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +70,75 @@ impl Screen {
         };
         if !screen.implemented() {
             return Err(format!(
-                "--ui-test: a tela \"{name}\" ainda não foi desenhada; por enquanto só card"
+                "--ui-test: a tela \"{name}\" ainda não foi desenhada; por enquanto card, barra e pausa"
             ));
         }
         Ok(screen)
     }
 
     fn implemented(self) -> bool {
-        matches!(self, Screen::Card)
+        matches!(self, Screen::Card | Screen::Barra | Screen::Pausa)
+    }
+
+    /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
+    /// episode its background frame comes from.
+    pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        let (position, clock, paused) = match self {
+            Screen::Barra => (
+                655.0,
+                ClockTime {
+                    hour: 11,
+                    minute: 32,
+                },
+                false,
+            ),
+            Screen::Pausa => (
+                312.0,
+                ClockTime {
+                    hour: 11,
+                    minute: 20,
+                },
+                true,
+            ),
+            _ => return None,
+        };
+        let data = UiData {
+            episode: Episode {
+                serie: Some("Bokurano".into()),
+                numero: Some(18),
+                titulo: Some("Realidade".into()),
+            },
+            total: Some(24),
+            position,
+            duration: Some(1397.0),
+            chapters: [
+                (0.0, "Abertura"),
+                (90.0, "Episódio"),
+                (1307.0, "Encerramento"),
+            ]
+            .into_iter()
+            .map(|(start, name)| Chapter {
+                start,
+                name: name.into(),
+            })
+            .collect(),
+            tracks: "Português · Português".into(),
+            volume: 65,
+            muted: false,
+            paused,
+            clock,
+            fullscreen: true,
+        };
+        let mut state = UiState::default();
+        if self == Screen::Barra {
+            // The mockup's cursor over the line at 14:02 (842 s of 1397).
+            let scale = screen.1 as f32 / 1440.0;
+            state.hover = Some((
+                (842.0 / 1397.0 * screen.0 as f64) as f32,
+                screen.1 as f32 - 8.0 * scale,
+            ));
+        }
+        Some((state, data, position))
     }
 }
 
@@ -63,7 +151,10 @@ pub fn render(
 ) -> Result<Vec<u32>, String> {
     match screen {
         Screen::Card => card::render(width, height, fonts),
-        other => Err(format!("--ui-test: {other:?} ainda não foi desenhada")),
+        other => match other.fixture((width, height)) {
+            Some((state, data, _)) => Ok(draw(&state, &data, (width, height), fonts)?.0),
+            None => Err(format!("--ui-test: {other:?} ainda não foi desenhada")),
+        },
     }
 }
 
@@ -72,11 +163,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ui_test_accepts_card_and_refuses_future_and_unknown_screens() {
+    fn ui_test_accepts_drawn_screens_and_refuses_future_and_unknown_ones() {
         assert_eq!(Screen::from_arg("card"), Ok(Screen::Card));
-        for name in [
-            "barra", "pausa", "volume", "faixas", "info", "proximo", "config",
-        ] {
+        assert_eq!(Screen::from_arg("barra"), Ok(Screen::Barra));
+        assert_eq!(Screen::from_arg("pausa"), Ok(Screen::Pausa));
+        for name in ["volume", "faixas", "info", "proximo", "config"] {
             let error = Screen::from_arg(name).unwrap_err();
             assert!(error.contains("ainda não"), "{error}");
         }
@@ -85,5 +176,67 @@ mod tests {
             error.contains("desconhecida") && error.contains("config"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn mockup_screens_pack_inside_the_screen_at_every_height() {
+        let mut fonts = Fonts::new(None);
+        for screen in [Screen::Barra, Screen::Pausa] {
+            for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
+                let words = render(screen, width, height, &mut fonts).unwrap();
+                let count = words[1] as usize;
+                let rows = (words.len() - 2 - 8 * count) / 1024;
+                // Each change of the picture uploads the atlases again: about 1100 rows
+                // (4.4 MB) at 1440 lines on 11 Nov; a jump here costs presentation time.
+                assert!(
+                    rows <= 1536,
+                    "{screen:?} {width}x{height}: {rows} atlas rows"
+                );
+                for w in words[2..2 + 8 * count].as_chunks::<8>().0 {
+                    let (x, y) = (w[0] as i32, w[1] as i32);
+                    assert!(x >= 0 && y >= 0, "{screen:?} {w:?}");
+                    // Text and icons sit inside; a corner vignette wider than a 5:4 screen
+                    // runs past its edge, as in CSS, and the viewport clips it.
+                    if w[7] & 255 == 3 {
+                        assert!(
+                            x + w[2] as i32 <= width as i32 && y + w[3] as i32 <= height as i32,
+                            "{screen:?} {w:?}"
+                        );
+                        assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= rows);
+                    } else {
+                        assert!(y + w[3] as i32 <= height as i32, "{screen:?} {w:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interface_words_merge_over_subtitle_words() {
+        let mut fonts = Fonts::new(None);
+        let mut subtitle = draw::Canvas::new(640, 360);
+        subtitle
+            .text(
+                &mut fonts,
+                &draw::TextStyle::new(20.0, 400.0, draw::white(1.0)),
+                "Olá",
+                10,
+                300,
+            )
+            .unwrap();
+        let below = subtitle.pack(&fonts).unwrap();
+        let above = render(Screen::Pausa, 640, 360, &mut fonts).unwrap();
+        let merged = draw::merge(&below, &above).unwrap();
+        let rows_below = ((below.len() - 2 - 8 * below[1] as usize) / 1024) as u32;
+        assert_eq!(merged[1], below[1] + above[1]);
+        assert_eq!(merged.len(), below.len() + above.len() - 2);
+        let item =
+            |w: &[u32], i: usize| -> [u32; 8] { w[2 + 8 * i..10 + 8 * i].try_into().unwrap() };
+        for i in 0..above[1] as usize {
+            let (a, m) = (item(&above, i), item(&merged, below[1] as usize + i));
+            let shift = if a[7] & 255 == 3 { rows_below } else { 0 };
+            assert_eq!(m[5], a[5] + shift);
+            assert_eq!((m[0], m[4], m[6], m[7]), (a[0], a[4], a[6], a[7]));
+        }
     }
 }

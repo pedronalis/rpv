@@ -31,6 +31,13 @@ pub const GEAR: &str = "m 20.51 10.96 l 21.34 6.2 l 26.66 6.2 l 27.49 10.96 l 30
 pub const EXITFS: &str = "m 18 8 l 18 18 l 8 18 m 30 8 l 30 18 l 40 18 \
      m 18 40 l 18 30 l 8 30 m 30 40 l 30 30 l 40 30";
 
+/// The speaker of [`VOL`] with a cross instead of the waves.
+pub const VOL_MUTED: &str = "m 7 19 l 14 19 l 24 11 l 24 37 l 14 29 l 7 29 l 7 19 \
+     m 31 19 l 41 29 m 41 19 l 31 29";
+/// [`EXITFS`] turned outward: the corners point away from the center.
+pub const ENTERFS: &str = "m 8 18 l 8 8 l 18 8 m 30 8 l 40 8 l 40 18 \
+     m 8 30 l 8 40 l 18 40 m 40 30 l 40 40 l 30 40";
+
 /// Every icon, in the order of the control row.
 pub const ALL: [(&str, &str); 9] = [
     ("prev", PREV),
@@ -50,7 +57,10 @@ mod tests {
 
     #[test]
     fn every_icon_rasterizes_inside_its_square() {
-        for (name, path) in ALL {
+        for (name, path) in ALL
+            .into_iter()
+            .chain([("vol-muted", VOL_MUTED), ("enterfs", ENTERFS)])
+        {
             let mask = rpv_assrender::icon::rasterize(path, 3.2, 44);
             assert_eq!((mask.w, mask.h), (44, 44), "{name}");
             let ink = mask.data.iter().filter(|&&a| a > 0).count();

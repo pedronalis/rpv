@@ -202,6 +202,13 @@ impl Fonts {
         let face = self.face(style)?;
         Ok(self.faces[face].1.layout(text, style.size)?.width as i32)
     }
+    /// Exact advance of `text` with `tracking` pixels added after every character, like CSS
+    /// `letter-spacing`.
+    pub fn advance(&mut self, style: &TextStyle, text: &str, tracking: f32) -> Result<f32, String> {
+        let face = self.face(style)?;
+        let advance = self.faces[face].1.layout(text, style.size)?.advance;
+        Ok(advance + tracking * text.chars().count() as f32)
+    }
 }
 
 enum Item {
@@ -266,6 +273,33 @@ impl Canvas {
             });
         }
         Ok(layout.width as i32)
+    }
+    /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`).
+    pub fn tracked_text(
+        &mut self,
+        fonts: &mut Fonts,
+        style: &TextStyle,
+        text: &str,
+        x: f32,
+        baseline: i32,
+        tracking: f32,
+    ) -> Result<f32, String> {
+        if tracking == 0.0 {
+            let face = fonts.face(style)?;
+            let advance = fonts.faces[face].1.layout(text, style.size)?.advance;
+            self.text(fonts, style, text, x.round() as i32, baseline)?;
+            return Ok(advance);
+        }
+        let mut pen = x;
+        let mut buffer = [0u8; 4];
+        for c in text.chars() {
+            let c = c.encode_utf8(&mut buffer);
+            let face = fonts.face(style)?;
+            let advance = fonts.faces[face].1.layout(c, style.size)?.advance;
+            self.text(fonts, style, c, pen.round() as i32, baseline)?;
+            pen += advance + tracking;
+        }
+        Ok(pen - x)
     }
     /// Strokes an icon path (see [`super::icons`]) into a `size` square at `(x, y)`.
     pub fn icon(
@@ -358,6 +392,76 @@ impl Canvas {
         }
         Ok(words)
     }
+}
+
+/// Paints `items`, in order, into the OSD words.
+pub fn paint(
+    width: u32,
+    height: u32,
+    items: &[super::layout::DrawItem],
+    fonts: &mut Fonts,
+) -> Result<Vec<u32>, String> {
+    use super::layout::DrawItem;
+    let mut canvas = Canvas::new(width, height);
+    for item in items {
+        match item {
+            DrawItem::Shape(shape) => canvas.shape(*shape),
+            DrawItem::Text {
+                style,
+                text,
+                x,
+                baseline,
+                tracking,
+            } => {
+                canvas.tracked_text(fonts, style, text, *x, *baseline, *tracking)?;
+            }
+            DrawItem::Icon {
+                path,
+                x,
+                y,
+                size,
+                stroke,
+                color,
+            } => canvas.icon(path, *x, *y, *size, *stroke, *color)?,
+        }
+    }
+    canvas.pack(fonts)
+}
+
+/// One OSD word list drawing `above` over `below`: items in order, atlases stacked.
+pub fn merge(below: &[u32], above: &[u32]) -> Result<Vec<u32>, String> {
+    let parts = |w: &[u32]| -> Result<(usize, usize), String> {
+        if w.len() < 2 || w[0] != ATLAS_WIDTH {
+            return Err("OSD words of another atlas width".into());
+        }
+        let end = 2 + 8 * w[1] as usize;
+        if end > w.len() || !(w.len() - end).is_multiple_of(ATLAS_WIDTH as usize) {
+            return Err("malformed OSD words".into());
+        }
+        Ok((w[1] as usize, end))
+    };
+    let (count_below, items_below) = parts(below)?;
+    let (count_above, items_above) = parts(above)?;
+    let rows_below = ((below.len() - items_below) / ATLAS_WIDTH as usize) as u32;
+    if rows_below as usize + (above.len() - items_above) / ATLAS_WIDTH as usize
+        > ATLAS_ROWS as usize
+    {
+        return Err("interface atlas exceeds 4096 rows".into());
+    }
+    let mut words = Vec::with_capacity(below.len() + above.len());
+    words.extend([ATLAS_WIDTH, (count_below + count_above) as u32]);
+    words.extend_from_slice(&below[2..items_below]);
+    for item in above[2..items_above].as_chunks::<8>().0 {
+        let mut item = *item;
+        // Glyph kinds read the atlas at word 5; shapes keep their radius there.
+        if matches!(item[7] & 255, 0 | 3) {
+            item[5] += rows_below;
+        }
+        words.extend(item);
+    }
+    words.extend_from_slice(&below[items_below..]);
+    words.extend_from_slice(&above[items_above..]);
+    Ok(words)
 }
 
 /// Fills `rect` with black whose alpha follows `along` (stops `(position, alpha)` from the top

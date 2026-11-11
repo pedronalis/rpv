@@ -399,6 +399,14 @@ impl Audio {
     pub fn mute(&mut self) {
         self.control().mute();
     }
+    /// Sets the volume, from 0 to 1.
+    pub fn set_volume(&mut self, level: f32) {
+        self.control().set_volume(level);
+    }
+    /// Volume from 0 to 1, and whether the output is muted.
+    pub fn level(&self) -> (f32, bool) {
+        self.control().level()
+    }
 }
 fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     data: &mut [T],
@@ -464,6 +472,20 @@ mod resample_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volume_and_mute_read_back_as_set() {
+        let mut a = Audio::new(true);
+        assert_eq!(a.level(), (1.0, false));
+        a.volume(-0.35);
+        a.mute();
+        let (volume, muted) = a.level();
+        assert!((volume - 0.65).abs() < 1e-6 && muted);
+        a.set_volume(1.7);
+        a.mute();
+        assert_eq!(a.level(), (1.0, false));
+        a.set_volume(f32::NAN);
+        assert_eq!(a.level().0, 1.0);
+    }
     #[test]
     fn device_clock_counts_samples_and_subtracts_latency() {
         let mut a = Audio::new(true);
@@ -659,6 +681,16 @@ impl AudioControl {
     pub fn mute(&mut self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.muted = !s.muted;
+    }
+    pub fn set_volume(&mut self, level: f32) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if level.is_finite() {
+            s.volume = level.clamp(0.0, 1.0);
+        }
+    }
+    pub fn level(&self) -> (f32, bool) {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.volume, s.muted)
     }
     pub fn reset(&mut self, time: f64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
