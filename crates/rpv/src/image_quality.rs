@@ -166,7 +166,13 @@ pub fn request_with(
                     .filter(|&v| v > 0)
                     .map(|v| f64::from(v) / 10000.0)
             })
-            .unwrap_or(1000.0)
+            // libplacebo's fallback without metadata: PQ's nominal 10000
+            // nits, HLG's 1000 (as the mpv reference).
+            .unwrap_or(if color.transfer == 16 {
+                10000.0
+            } else {
+                1000.0
+            })
     } else {
         203.0
     };
@@ -186,11 +192,11 @@ pub fn request_with(
             color,
             target: options.target,
             source_peak_nits,
-            // Polar Catmull-Rom upscaling (round dots, thin strokes; sigmoidized
-            // SDR, PQ-encoded HDR; downscaling stays separable), full antiringing
-            // faded smoothly over 1..1.5 samples (no halo, no seams), BT.2390 on IPT intensity with
-            // hull desaturation, gamut clip.
-            filter: Filter::PolarCubic,
+            // As mpv --scale=catmull_rom: separable Catmull-Rom upscaling of the
+            // source-primary signal (gamma-encoded SDR, PQ-encoded HDR; downscaling
+            // stays linear), full antiringing, BT.2390 on IPT intensity with hull
+            // desaturation, gamut clip.
+            filter: Filter::CatmullRom,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Ipt,
             antiring: 1.0,
@@ -199,7 +205,9 @@ pub fn request_with(
                 enabled: options.deband,
                 ..Default::default()
             },
-            measure_peak: matches!(color.transfer, 16 | 18),
+            // As the mpv reference (--hdr-compute-peak=no): the static
+            // metadata, or the nominal fallback, sets the source peak.
+            measure_peak: false,
         },
     })
 }
@@ -227,7 +235,7 @@ mod tests {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
-        assert_eq!(a.settings.filter, Filter::PolarCubic);
+        assert_eq!(a.settings.filter, Filter::CatmullRom);
         assert_eq!(a.settings.tone_domain, ToneDomain::Ipt);
         assert_eq!(a.settings.antiring, 1.0);
         let options = Options {

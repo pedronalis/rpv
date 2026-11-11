@@ -190,13 +190,15 @@ impl Plan {
         let polar_scale =
             polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
         let polar_chroma = polar && s.subsampling == [1, 1];
-        // libplacebo: sigmoidize SDR upscaling; never scale HDR in linear light.
-        let scale_domain = if !polar_scale {
+        // As the mpv reference (--sigmoid-upscaling=no): SDR upscales in its
+        // gamma-encoded signal, HDR in PQ; downscaling stays linear.
+        let upscale = (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
+        let scale_domain = if !upscale {
             rpv_image::filter::Domain::Linear
         } else if matches!(settings.color.transfer, 16 | 18) {
             rpv_image::filter::Domain::Pq
         } else {
-            rpv_image::filter::Domain::Sigmoid {
+            rpv_image::filter::Domain::Gamma {
                 white: transform.reference().sdr_white_nits,
             }
         };
@@ -492,9 +494,9 @@ pub(crate) mod tests {
         s.source.packing = Packing::Planar;
         assert!(!Plan::new(s, 0).unwrap().polar_chroma);
         use rpv_image::filter::Domain;
-        // SDR polar scaling is sigmoidized, HDR is PQ-encoded, separable stays linear.
+        // SDR upscaling is gamma-encoded, HDR is PQ-encoded, downscaling stays linear.
         let p = Plan::new(polar([64, 48], [128, 96]), 0).unwrap();
-        assert!(matches!(p.scale_domain, Domain::Sigmoid { white } if white > 0.0));
+        assert!(matches!(p.scale_domain, Domain::Gamma { white } if white > 0.0));
         let mut s = polar([64, 48], [128, 96]);
         s.color.transfer = 16;
         s.source_peak_nits = 1000.0;

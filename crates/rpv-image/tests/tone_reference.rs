@@ -224,6 +224,9 @@ fn ipt_domain_matches_an_independent_libplacebo_model() {
         ),
         ([5.0, 40.0, 300.0], 1000.0, [5.0, 40.0, 203.0]),
         ([80.0, 80.0, 80.0], 4000.0, [73.279_97; 3]),
+        // Super-white blue: cones above 10000 nits keep the hue; clamping
+        // them turned it pure cyan [0, 203, 203].
+        ([0.0, 3000.0, 60000.0], 10000.0, [0.0, 109.314_37, 203.0]),
     ] {
         let c = Curve::new(ToneMap::Bt2390, peak, Target::sdr(203.0)).unwrap();
         let out = c.map_ipt(rgb, &ipt);

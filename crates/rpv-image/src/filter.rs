@@ -285,9 +285,10 @@ impl Polar {
         Ok(result * (1.0 - antiring) + result.clamp(mean - below, mean + above) * antiring)
     }
 }
-/// Light domain the polar kernel runs in (libplacebo's choice per signal).
-/// Linear light rings hard next to black (the negative lobe and clipped
-/// undershoot leave flat black blobs), so SDR is sigmoidized and HDR is PQ.
+/// Light domain upscaling runs in. Linear light rings hard next to black
+/// (the negative lobe and clipped undershoot leave flat black blobs); the
+/// player encodes SDR with gamma 1/2.4 and HDR with PQ, as mpv scales the
+/// source signal with --sigmoid-upscaling=no.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Domain {
     Linear,
@@ -298,6 +299,12 @@ pub enum Domain {
     },
     /// Sign-preserving PQ of absolute nits (keeps out-of-gamut negatives).
     Pq,
+    /// Sign-preserving BT.1886 gamma (1/2.4) of linear light normalized to
+    /// `white`, unclamped: mpv's `--sigmoid-upscaling=no` scales the decoded
+    /// signal, so super-whites and out-of-gamut colours keep their hue.
+    Gamma {
+        white: f64,
+    },
 }
 pub const SIGMOID_CENTER: f64 = 0.75;
 pub const SIGMOID_SLOPE: f64 = 6.5;
@@ -316,7 +323,8 @@ impl Domain {
                 let x = (v / white).clamp(0.0, 1.0);
                 SIGMOID_CENTER - (1.0 / (x * scale + offset) - 1.0).ln() / SIGMOID_SLOPE
             }
-            Domain::Pq => crate::color::pq_encode(v.abs()).copysign(v),
+            Domain::Pq => crate::color::pq_encode_signal(v.abs()).copysign(v),
+            Domain::Gamma { white } => (v / white).abs().powf(1.0 / 2.4).copysign(v),
         }
     }
     pub fn inverse(self, v: f64) -> f64 {
@@ -328,7 +336,8 @@ impl Domain {
                 white * (1.0 / (1.0 + (SIGMOID_SLOPE * (SIGMOID_CENTER - y)).exp()) - offset)
                     / scale
             }
-            Domain::Pq => crate::color::pq_decode(v.abs()).copysign(v),
+            Domain::Pq => crate::color::pq_decode_signal(v.abs()).copysign(v),
+            Domain::Gamma { white } => white * v.abs().powf(2.4).copysign(v),
         }
     }
 }

@@ -83,7 +83,7 @@ fn player_settings(
     kind: u8,
 ) -> Settings {
     let mut s = settings(src, output, packing, depth, kind);
-    s.filter = Filter::PolarCubic;
+    s.filter = Filter::CatmullRom;
     s.antiring = 1.0;
     s.tone_domain = ToneDomain::Ipt;
     s
@@ -328,17 +328,27 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
             linear.push(t.decode_rgb(t.ycbcr_to_rgb(code)));
         }
     }
-    if polar_scale(s) {
-        // SDR is sigmoidized, HDR scaled PQ-encoded (libplacebo's domains).
-        let domain = if matches!(s.color.transfer, 16 | 18) {
-            filter::Domain::Pq
+    // The production plan's scaling domain, encoding source primaries as mpv.
+    let domain = Plan::new(s.clone(), 0).unwrap().scale_domain();
+    let gamut = t.gamut_matrix();
+    let to_source = rpv_image::color::inverse(gamut);
+    let linear: Vec<[f64; 3]> = if domain == filter::Domain::Linear {
+        linear
+    } else {
+        linear
+            .iter()
+            .map(|&v| rpv_image::color::apply(to_source, v).map(|c| domain.forward(c)))
+            .collect()
+    };
+    let back = |v: [f64; 3]| {
+        if domain == filter::Domain::Linear {
+            v
         } else {
-            filter::Domain::Sigmoid {
-                white: t.reference().sdr_white_nits,
-            }
-        };
-        let planes: [Vec<f64>; 3] =
-            std::array::from_fn(|c| linear.iter().map(|v| domain.forward(v[c])).collect());
+            rpv_image::color::apply(gamut, v.map(|c| domain.inverse(c)))
+        }
+    };
+    if polar_scale(s) {
+        let planes: [Vec<f64>; 3] = std::array::from_fn(|c| linear.iter().map(|v| v[c]).collect());
         let mut out = vec![];
         for y in 0..dh {
             for x in 0..dw {
@@ -346,13 +356,11 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                     filter::polar_center(x, vw, dw),
                     filter::polar_center(y, vh, dh),
                 ];
-                out.push(std::array::from_fn(|c| {
-                    domain.inverse(
-                        polar
-                            .sample(&planes[c], [vw, vh], center, antiring)
-                            .unwrap(),
-                    )
-                }));
+                out.push(back(std::array::from_fn(|c| {
+                    polar
+                        .sample(&planes[c], [vw, vh], center, antiring)
+                        .unwrap()
+                })));
             }
         }
         return finish_reference(s, out, false);
@@ -395,7 +403,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
     let mut out = vec![];
     for y in 0..dh {
         for x in 0..dw {
-            out.push(std::array::from_fn(|c| {
+            out.push(back(std::array::from_fn(|c| {
                 wy.sample(
                     y as usize,
                     &(0..vh)
@@ -404,7 +412,7 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                     antiring,
                 )
                 .unwrap()
-            }));
+            })));
         }
     }
     finish_reference(s, out, false)
@@ -794,9 +802,14 @@ fn render_crops(spec: &str) -> std::result::Result<(), Box<dyn std::error::Error
     });
     s.target.bit_depth = 8;
     s.dither = false;
-    let hdr = matches!(s.color.transfer, 16 | 18);
-    s.source_peak_nits = if hdr { 1000.0 } else { 203.0 };
-    s.measure_peak = hdr;
+    // Player defaults (crates/rpv image_quality): no metadata in these clips.
+    let fallback = match s.color.transfer {
+        16 => 10000.0,
+        18 => 1000.0,
+        _ => 203.0,
+    };
+    s.source_peak_nits = j["peak"].as_f64().unwrap_or(fallback);
+    s.measure_peak = j["measure"].as_bool().unwrap_or(false);
     let bytes = std::fs::read(j["yuv"].as_str().ok_or("spec yuv")?)?;
     let ctx = context()?;
     let mut out = vec![];

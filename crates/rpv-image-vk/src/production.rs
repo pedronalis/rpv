@@ -295,7 +295,7 @@ impl Pipeline {
         out.params[234] = (rpv_image::filter::ANTIRING_RADIUS as f32).to_bits();
         out.params[235] = (rpv_image::filter::ANTIRING_FULL as f32).to_bits();
         // Polar light domain (free tone-block words): 232 = 0 linear, 1 sigmoid
-        // (233 = white nits), 2 signed PQ.
+        // (233 = white nits), 2 signed PQ, 3 signed gamma 1/2.4 (233 = white).
         out.params[232] = match plan.scale_domain {
             rpv_image::filter::Domain::Linear => 0,
             rpv_image::filter::Domain::Sigmoid { white } => {
@@ -303,7 +303,22 @@ impl Pipeline {
                 1
             }
             rpv_image::filter::Domain::Pq => 2,
+            rpv_image::filter::Domain::Gamma { white } => {
+                out.params[233] = (white as f32).to_bits();
+                3
+            }
         };
+        // Non-linear polar domains encode source primaries: 241..250 = the
+        // inverse gamut matrix (row-major); the shader returns through 134...
+        if plan.scale_domain != rpv_image::filter::Domain::Linear {
+            let gamut = rpv_image::color::Transform::new(plan.settings.color, plan.settings.target)
+                .map_err(|_| Error::Invalid("production color"))?
+                .gamut_matrix();
+            let gamut = rpv_image::color::inverse(gamut);
+            for (i, v) in gamut.iter().flatten().enumerate() {
+                out.params[241 + i] = (*v as f32).to_bits();
+            }
+        }
         // IPT tone: words 214..223 RGB->LMS, 223..232 LMS->RGB (row-major), 240 enables.
         if let Some(ipt) = plan.ipt {
             out.params[240] = 1;

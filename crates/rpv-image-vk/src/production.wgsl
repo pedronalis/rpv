@@ -107,19 +107,32 @@ fn wide_uv(plane:u32,x:u32,y:u32)->vec2<f32>{
  if bitcast<f32>(tables[table+6u])==0.0{return sum;}
  return wide_antiring(sum,wide_cached_uv(plane,x,tables[row+2u]),wide_cached_uv(plane,x,tables[row+3u]),bitcast<f32>(tables[table+6u]));
 }
+// Separable taps; the first scaling pass encodes them into the light domain
+// (word 232, see domain_forward), so the intermediate holds encoded values.
+fn scaled_load(xy:vec2<u32>,encode:bool)->mat3x2<f32>{
+ let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));
+ if !encode {return pixel;}
+ let v=domain_forward(vec3(pixel[0].x+pixel[0].y,pixel[1].x+pixel[1].y,pixel[2].x+pixel[2].y));
+ return mat3x2(wide(v.x),wide(v.y),wide(v.z));
+}
 fn wide_scaled(at:vec2<u32>,vertical:bool)->mat3x2<f32>{
+ let domain=params[232u]!=0u;let first=!vertical||params[4u]==params[6u];let last=vertical||params[5u]==params[7u];
+ let encode=domain&&first;
  let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=mat3x2<f32>();
  for(var k=0u;k<tables[row+1u];k++) {
   let t=start+2u*k;let xy=select(vec2(tables[t],at.y),vec2(at.x,tables[t]),vertical);
-  let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));let weight=wide_weight(table,t);
+  let pixel=scaled_load(xy,encode);let weight=wide_weight(table,t);
   for(var c=0u;c<3u;c++){sum[c]=wide_add(sum[c],wide_mul(pixel[c],weight));}
  }
- if bitcast<f32>(tables[table+6u])==0.0{return sum;}
- let ia=tables[row+2u];let ib=tables[row+3u];
- let a=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ia,at.y),vec2(at.x,ia),vertical)),0));
- let b=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ib,at.y),vec2(at.x,ib),vertical)),0));
- for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
- return sum;
+ if bitcast<f32>(tables[table+6u])!=0.0{
+  let ia=tables[row+2u];let ib=tables[row+3u];
+  let a=scaled_load(select(vec2(ia,at.y),vec2(at.x,ia),vertical),encode);
+  let b=scaled_load(select(vec2(ib,at.y),vec2(at.x,ib),vertical),encode);
+  for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
+ }
+ if !(domain&&last) {return sum;}
+ let v=domain_inverse(vec3(sum[0].x+sum[0].y,sum[1].x+sum[1].y,sum[2].x+sum[2].y));
+ return mat3x2(wide(v.x),wide(v.y),wide(v.z));
 }
 fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
  let shift=f32(1u<<(params[68u]-8u));let full=params[67u]!=0u;let offset=wide(select(-16.0*shift,0.0,full));
@@ -173,6 +186,8 @@ fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{
 }
 fn wide_transfer(value:vec2<f32>)->vec2<f32>{
  let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
+ // Power curves and linear keep super-whites (libplacebo clamps only at 0).
+ if code==1u||code==4u||code==5u||code==6u||code==8u||code==14u||code==15u {v=wide_max(value,wide(0.0));}
  var result=v;
  switch code {
   // BT.1886 with zero black, as the CPU reference.
@@ -193,10 +208,16 @@ fn wide_transfer(value:vec2<f32>)->vec2<f32>{
 fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  var linear=mat3x2<f32>();
  if params[130u]==16u {
-  for(var c=0u;c<3u;c++){linear[c]=wide_pq_lut(rgb[c]);}
+  // Super-whites extend the curve (rpv_image::color::pq_decode_signal).
+  for(var c=0u;c<3u;c++){
+   if rgb[c].x>1.0 {
+    let p=pow(min(rgb[c].x,1.9),32.0/2523.0);
+    linear[c]=wide(10000.0*pow((p-3424.0/4096.0)/(2413.0/128.0-(2392.0/128.0)*p),16384.0/2610.0));
+   }else{linear[c]=wide_pq_lut(rgb[c]);}
+  }
  }else if params[130u]==18u {
   for(var c=0u;c<3u;c++){
-   let v=wide_min(wide_max(rgb[c],wide(0.0)),wide(1.0));
+   let v=wide_max(rgb[c],wide(0.0));
    if !wide_less(wide(0.5),v){linear[c]=wide_div(wide_mul(v,v),wide(3.0));}
    else{linear[c]=wide_div(wide_add(wide_exp(wide_div(wide_add(v,-vec2<f32>(0.55991071462631226,1.537368776727277e-08)),vec2<f32>(0.1788327693939209,6.0607910357113326e-10))),vec2<f32>(0.28466892242431641,-2.424316414284533e-09)),wide(12.0));}
   }
@@ -259,23 +280,47 @@ fn pq_encode_fine(n:f32)->f32 {
  if !(slope>0.0) {return v;}
  return v+((n-d.x)-d.y)/slope;
 }
+// PQ without the 10000-nit ceiling (rpv_image::color::pq_*_signal):
+// super-white channels keep their share of the hue through scaling and IPT.
+fn pq_encode_wide(n:f32)->f32 {
+ if n<=10000.0 {return pq_encode_fine(n);}
+ let p=pow(n/10000.0,2610.0/16384.0);
+ return pow((3424.0/4096.0+(2413.0/128.0)*p)/(1.0+(2392.0/128.0)*p),2523.0/32.0);
+}
+fn pq_decode_wide(s:f32)->f32 {
+ if s<=1.0 {return pq_decode(s);}
+ let p=pow(min(s,1.9),32.0/2523.0);
+ return 10000.0*pow((p-3424.0/4096.0)/(2413.0/128.0-(2392.0/128.0)*p),16384.0/2610.0);
+}
 // Light domain of the polar RGB pass (rpv_image::filter::Domain): 0 linear,
-// 1 sigmoid of linear/white clamped to [0,1], 2 sign-preserving PQ.
-fn domain_forward(v:vec3<f32>)->vec3<f32> {
+// 1 sigmoid of linear/white clamped to [0,1], 2 sign-preserving PQ,
+// 3 sign-preserving gamma 1/2.4 of linear/white (unclamped). Non-linear
+// domains encode the source primaries (words 241.. = inverse gamut matrix),
+// as mpv scales R'G'B' before converting: target-gamut negatives of a wide
+// source would otherwise bend through the signed curve.
+fn domain_forward(rgb:vec3<f32>)->vec3<f32> {
+ if params[232u]==0u {return rgb;}
+ let v=ipt_matrix(241u)*rgb;
  if params[232u]==1u {
   let x=clamp(v/bitcast<f32>(params[233u]),vec3(0.0),vec3(1.0));
   return vec3(0.75)-log(vec3(1.0)/(x*0.8279062958355761+vec3(0.007577241267860811))-vec3(1.0))/6.5;
  }
- if params[232u]==2u {return sign(v)*vec3(pq_encode_fine(abs(v.x)),pq_encode_fine(abs(v.y)),pq_encode_fine(abs(v.z)));}
+ if params[232u]==2u {return sign(v)*vec3(pq_encode_wide(abs(v.x)),pq_encode_wide(abs(v.y)),pq_encode_wide(abs(v.z)));}
+ if params[232u]==3u {return sign(v)*pow(abs(v)/bitcast<f32>(params[233u]),vec3(1.0/2.4));}
  return v;
 }
-fn domain_inverse(v:vec3<f32>)->vec3<f32> {
+fn domain_decode(v:vec3<f32>)->vec3<f32> {
  if params[232u]==1u {
   let y=clamp(v,vec3(0.0),vec3(1.0));
   return bitcast<f32>(params[233u])*(vec3(1.0)/(vec3(1.0)+exp(6.5*(vec3(0.75)-y)))-vec3(0.007577241267860811))/0.8279062958355761;
  }
- if params[232u]==2u {return sign(v)*vec3(pq_decode(abs(v.x)),pq_decode(abs(v.y)),pq_decode(abs(v.z)));}
- return v;
+ if params[232u]==2u {return sign(v)*vec3(pq_decode_wide(abs(v.x)),pq_decode_wide(abs(v.y)),pq_decode_wide(abs(v.z)));}
+ return sign(v)*bitcast<f32>(params[233u])*pow(abs(v),vec3(2.4));
+}
+// Back to target primaries through the gamut matrix (words 134.., high limbs).
+fn domain_inverse(v:vec3<f32>)->vec3<f32> {
+ if params[232u]==0u {return v;}
+ return ipt_matrix(134u)*domain_decode(v);
 }
 // Every invocation reaches the barrier; only polar groups load.
 fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
@@ -377,14 +422,14 @@ fn tone_ipt(input:vec3<f32>)->vec3<f32> {
  let black=pf(4u);let white=pf(5u);
  if black==0.0&&white==pf(3u) {return clamp(input,vec3(black),vec3(white));}
  let l=ipt_matrix(214u)*input;
- let lms=vec3(pq_encode_fine(l.x),pq_encode_fine(l.y),pq_encode_fine(l.z));
+ let lms=vec3(pq_encode_wide(l.x),pq_encode_wide(l.y),pq_encode_wide(l.z));
  let i0=dot(vec3(0.4,0.4,0.2),lms);let p=dot(vec3(4.455,-4.851,0.396),lms);let t=dot(vec3(0.8056,0.3572,-1.1628),lms);
  if !(i0>0.0) {return vec3(black);}
  current=vec3(pq_decode(i0));let i1=pq_encode_fine(tone_sample(0u));
  if !(i1>0.0) {return vec3(black);}
  let k=min(i0/i1,hull(i1)/hull(i0));
  let q=IPT_TO_LMS*vec3(i1,p*k,t*k);
- let out=ipt_matrix(223u)*vec3(pq_decode(q.x),pq_decode(q.y),pq_decode(q.z));
+ let out=ipt_matrix(223u)*vec3(pq_decode_wide(q.x),pq_decode_wide(q.y),pq_decode_wide(q.z));
  return clamp(out,vec3(black),vec3(white));
 }
 fn endpoint(h0:f32,h1:f32,d0:f32,d1:f32)->f32 {return clamp(((2.0*h0+h1)*d0-h0*d1)/(h0+h1),0.0,3.0*d0);}

@@ -181,7 +181,8 @@ impl Curve {
         if self.is_identity() {
             return rgb.map(|v| v.clamp(black, white));
         }
-        let lms = crate::color::apply(ipt.rgb_to_lms, rgb).map(pq_encode);
+        // Super-white cones stay above 10000 nits, as libplacebo's IPT.
+        let lms = crate::color::apply(ipt.rgb_to_lms, rgb).map(crate::color::pq_encode_signal);
         let [i0, p, t] = crate::color::apply(LMS_TO_IPT, lms);
         if i0 <= 0.0 {
             return [black; 3];
@@ -191,7 +192,8 @@ impl Curve {
             return [black; 3];
         }
         let k = hull_gain(i0, i1);
-        let lms = crate::color::apply(Ipt::ipt_to_lms(), [i1, p * k, t * k]).map(pq_decode);
+        let lms = crate::color::apply(Ipt::ipt_to_lms(), [i1, p * k, t * k])
+            .map(crate::color::pq_decode_signal);
         crate::color::apply(ipt.lms_to_rgb, lms).map(|v| v.clamp(black, white))
     }
 }
