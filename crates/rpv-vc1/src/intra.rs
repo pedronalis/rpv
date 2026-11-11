@@ -781,8 +781,9 @@ pub(crate) fn get_mquant(
                 };
             }
         }
-        1 => edges = 1 << header.dqsbedge,
-        2 => edges = (3u32 << header.dqsbedge) % 15,
+        // DQPROFILE: 0 four edges, 1 double edges, 2 single edge, 3 all.
+        1 => edges = (3u32 << header.dqsbedge) % 15,
+        2 => edges = 1 << header.dqsbedge,
         0 => edges = 15,
         _ => {}
     }
@@ -795,7 +796,8 @@ pub(crate) fn get_mquant(
         mquant = -(header.altpq as i32);
     }
     if mquant == 0 || !(-31..=31).contains(&mquant) {
-        mquant = if entry.dquant == 3 { pq } else { 1 };
+        // The reference overrides an invalid quantizer with 1.
+        mquant = 1;
     }
     Ok(mquant)
 }
@@ -1272,7 +1274,7 @@ fn store_pair_chroma(grids: &mut Grids, plane: Plane, mbx: usize, mby: usize, bl
     }
 }
 
-fn h_overlap(left: &mut [i16; 64], right: &mut [i16; 64]) {
+pub(crate) fn h_overlap(left: &mut [i16; 64], right: &mut [i16; 64]) {
     let mut rnd1 = 4i32;
     let mut rnd2 = 3i32;
     for row in 0..8 {
@@ -1291,7 +1293,7 @@ fn h_overlap(left: &mut [i16; 64], right: &mut [i16; 64]) {
     }
 }
 
-fn v_overlap(top: &mut [i16; 64], bottom: &mut [i16; 64]) {
+pub(crate) fn v_overlap(top: &mut [i16; 64], bottom: &mut [i16; 64]) {
     let mut rnd1 = 4i32;
     let mut rnd2 = 3i32;
     for col in 0..8 {

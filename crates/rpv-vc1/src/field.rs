@@ -1642,9 +1642,6 @@ pub fn decode_field_picture(
             } else if header.picture_type == PictureType::I
                 || header.picture_type == PictureType::Bi
             {
-                mquant = apply_dquant(&mut br, header, entry, mquant, mbx, mby, field_mbh);
-                intra_state.set_qscale(mbx, mby, mquant as i16);
-                grid.qscale[mb] = mquant as i16;
                 let mut cbp = vlc::decode(&mut br, &tables::MB_I_TABLE)? as u32;
                 if cbp >= 64 {
                     return Err(invalid("invalid intra CBP symbol"));
@@ -1654,6 +1651,10 @@ pub fn decode_field_picture(
                     Some(plane) => plane.get(mbx, mby, mbw),
                     None => false,
                 };
+                // MQUANT follows CBPCY and ACPRED (vc1_decode_i_blocks_adv).
+                mquant = apply_dquant(&mut br, header, entry, mquant, mbx, mby, field_mbh);
+                intra_state.set_qscale(mbx, mby, mquant as i16);
+                grid.qscale[mb] = mquant as i16;
                 intra_state.set_ac_pred(ac_pred);
                 for k in 0..6usize {
                     let mut val = (cbp >> (5 - k)) & 1;

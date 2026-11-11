@@ -708,7 +708,7 @@ Normal tests use twelve small versioned inputs (80 pictures), repeat the exact p
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-vp8 -p rpv-mpeg2v -p rpv-mpeg4v -p rpv-theora -p rpv-prores -p rpv-dnxhd -p rpv-vc1 -p rpv-vp9sw -p rpv-avi -p rpv-asf
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::approved_external_vectors_equal_direct_crates -- --ignored --exact --nocapture
-/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::interlaced_vc1_falls_back_with_the_complete_bridge_output -- --ignored --exact --nocapture
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::interlaced_vc1_decodes_natively_equal_to_the_bridge -- --ignored --exact --nocapture
 RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-vc1 --test player streaming_mutation_campaign -- --ignored --exact --nocapture
 ```
 
@@ -753,3 +753,29 @@ de adquirir o isolado. O manifesto novo precisa trazer `ass_pixel_test_binary`
 incluído em `files`. Retorno 75 preserva a tentativa e cede ao timing/player real;
 zero testes ou ausência de recibo não autorizam capturas. Manifestos históricos
 continuam associados aos binários com os quais foram medidos.
+
+## VC-1 interlaced and Advanced B natively in the player, 2026-11-10
+
+The FFmpeg-free build now decodes interlaced field and frame pictures and
+Advanced B pictures (including half-pel bilinear) in `rpv-vc1`'s streaming
+decoder; `Unsupported` remains only for interlaced overlap smoothing, Main
+DQUANT/RANGEREDFRM/X8/multires and field-picture slices. The oracle test
+`interlaced_vc1_decodes_natively_equal_to_the_bridge` asserts the native
+backend, and the FATE sweep no longer excludes `SA10143`/`ilaced_twomv`.
+
+Public samples are pinned by `scripts/fetch-vc1-family.sh` and
+`scripts/vc1-family.sha256` (downloaded to `test-data/vc1-family`, read only).
+Compare one file against `/usr/bin/ffmpeg -fps_mode passthrough` framemd5:
+
+```sh
+RPV_VC1_FILE=<file> cargo test --release -j4 -p rpv-vc1 --test external -- --ignored --nocapture
+```
+
+Result: 15 complete samples equal on every picture (7,068 pictures, including
+the 1080i field and frame interlaced, EVO, M2TS, WMV and AVI wrappers); the four
+truncated samples are equal up to their cut last packet. A real WMV3 Main
+704x376 file is equal on all 20,459 pictures; its "bitstream ended" came from
+P intra luma reading the sequence AC table instead of the picture one, followed
+by the missing Main loop filter/intensity compensation, references cropped to
+the display height and a per-block 1MV clamp. Small regressions for each live in
+`crates/rpv-vc1/tests/data` (see its README).

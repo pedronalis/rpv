@@ -532,6 +532,31 @@ fn dsd64_plays_to_the_end_through_the_media_worker() {
 }
 
 #[test]
+fn interlaced_vc1_plays_to_the_end_through_the_media_worker() {
+    // WVC1 field pictures (480i, 8 frames at 30000/1001 fps, MKV millisecond
+    // clock): the FFmpeg-free build decodes them natively to the last frame.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-vc1/tests/data/field-480i.mkv");
+    let media = Decoder::open(&path).unwrap();
+    assert_eq!(media.video.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    // Hang guard only: 16 unoptimized 720x480 fields take ~4 s alone in a
+    // debug build, more beside the parallel suite, so `until`'s 5 s is too tight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !media.eof {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "media worker did not make progress"
+        );
+        media.advance(10.0).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let last = media.current.as_ref().expect("a presented picture").pts();
+    let at = seconds(last, media.time_base);
+    assert!((at - 0.233).abs() < 1e-6, "last picture at {at}");
+}
+
+#[test]
 fn divx3_avi_plays_to_the_end_through_the_media_worker() {
     // DivX ;-) 3.11 fourcc (MS-MPEG-4 v3) with MP3 audio: 30 pictures at 25 fps,
     // the muxer skipped timestamp 1, so the last one is at 30/25 s.

@@ -35,7 +35,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 23] {
+pub(super) fn fixtures() -> [&'static str; 25] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -49,6 +49,9 @@ pub(super) fn fixtures() -> [&'static str; 23] {
         "rpv-vc1/tests/data/main-b.rcv",
         "rpv-vc1/tests/data/SA00040.vc1",
         "rpv-vc1/tests/data/SA00050.vc1",
+        // VC-1 Advanced: bilinear B pictures; interlaced field pictures in MKV.
+        "rpv-vc1/tests/data/advanced-bilinear-b.vc1",
+        "rpv-vc1/tests/data/field-480i.mkv",
         // HEVC: Annex-B with B reordering (8 bit), TS (8 bit), MKV hvcC (10 bit).
         "rpv-hevcsw/tests/data/tiny.hevc",
         "../test-data/ts-hevc-ac3.ts",
@@ -363,8 +366,6 @@ fn approved_external_vectors_equal_direct_crates() {
                 )
             } else if name == "vp31.avi" {
                 Some("VP3 is not in the authorized player codec list")
-            } else if name == "SA10143.vc1" || name == "ilaced_twomv.vc1" {
-                Some("interlaced VC1 is tested separately through bridge fallback")
             } else {
                 None
             };
@@ -544,8 +545,8 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
 }
 
 #[test]
-#[ignore = "external: pinned interlaced VC-1 must fall back to the bridge without picture loss"]
-fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
+#[ignore = "external: pinned interlaced VC-1 decodes natively, equal to the bridge"]
+fn interlaced_vc1_decodes_natively_equal_to_the_bridge() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fate/vc1");
     corpus::verify_corpus(
         &root,
@@ -573,9 +574,27 @@ fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
         while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
             got.push(record(frame));
         }
-        assert_eq!(video.backend(), "ffmpeg");
-        assert_eq!(got, want, "{name}");
-        println!("{name}: {} bridge-identical fallback frames", got.len());
+        assert_eq!(video.backend(), "native", "{name}");
+        // Pictures, format and color are exact. The bridge stamps SA10143's drained
+        // last picture 0 (a backward jump); native keeps the clock, so a pts may
+        // differ only where the bridge's goes backward.
+        let picture = |r: &Record| (r.1, r.2, r.3.clone(), r.4, r.5.clone());
+        assert_eq!(
+            got.iter().map(picture).collect::<Vec<_>>(),
+            want.iter().map(picture).collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert!(
+            got.windows(2).all(|w| w[0].0 < w[1].0),
+            "{name}: native pts"
+        );
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                a.0 == b.0 || (i > 0 && b.0 < want[i - 1].0),
+                "{name} pts {i}"
+            );
+        }
+        println!("{name}: {} bridge-identical native frames", got.len());
     }
 }
 

@@ -10,6 +10,7 @@ pub use decoder::Decoder;
 
 pub mod acdata;
 pub mod advanced;
+pub mod bframe;
 mod bitplane;
 mod bits;
 pub mod dsp;

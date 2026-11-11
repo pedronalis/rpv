@@ -540,8 +540,11 @@ fn mc_luma(
     rnd: bool,
     w: usize,
     h: usize,
+    one_mv: bool,
 ) {
-    mc_luma_at(r, dst, dst_stride, 0, 0, x, y, mx, my, mspel, rnd, w, h);
+    mc_luma_at(
+        r, dst, dst_stride, 0, 0, x, y, mx, my, mspel, rnd, w, h, one_mv,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,9 +562,13 @@ fn mc_luma_at(
     rnd: bool,
     w: usize,
     h: usize,
+    one_mv: bool,
 ) {
-    let src_x = (x as i32 + (mx >> 2)).clamp(-16, r.width as i32);
-    let src_y = (y as i32 + (my >> 2)).clamp(-16, r.height as i32);
+    // One-vector macroblocks clamp the macroblock origin and keep the block
+    // offset (vc1_mc_1mv); 4MV blocks clamp each block (vc1_mc_4mv_luma).
+    let (ox, oy) = if one_mv { (x & !15, y & !15) } else { (x, y) };
+    let src_x = (ox as i32 + (mx >> 2)).clamp(-16, r.width as i32) + (x - ox) as i32;
+    let src_y = (oy as i32 + (my >> 2)).clamp(-16, r.height as i32) + (y - oy) as i32;
     let sx = (src_x + PAD as i32) as usize;
     let sy = (src_y + PAD as i32) as usize;
     if mspel {
@@ -645,6 +652,48 @@ fn mc_chroma_at(
             dst[(dst_y + row) * dst_stride + dst_x + col] = value.clamp(0, 255) as u8;
         }
     }
+}
+
+/// Luma/chroma lookup tables of intensity compensation (SMPTE 421M 8.3.8).
+pub(crate) fn intensity_luts(lumscale: i32, lumshift: i32) -> ([u8; 256], [u8; 256]) {
+    let (scale, shift) = if lumscale == 0 {
+        let mut shift = (255 - lumshift * 2) * 64;
+        if lumshift > 31 {
+            shift += 128 << 6;
+        }
+        (-64, shift)
+    } else if lumshift > 31 {
+        (lumscale + 32, (lumshift - 64) * 64)
+    } else {
+        (lumscale + 32, lumshift << 6)
+    };
+    let mut luty = [0u8; 256];
+    let mut lutuv = [0u8; 256];
+    for i in 0..256i32 {
+        luty[i as usize] = ((scale * i + shift + 32) >> 6).clamp(0, 255) as u8;
+        lutuv[i as usize] = ((scale * (i - 128) + 128 * 64 + 32) >> 6).clamp(0, 255) as u8;
+    }
+    (luty, lutuv)
+}
+
+/// The reference as an intensity-compensated P picture (and the B pictures
+/// that follow it) predicts from it.
+pub fn intensity_compensate(reference: &Planes, lumscale: i32, lumshift: i32) -> Planes {
+    let (luty, lutuv) = intensity_luts(lumscale, lumshift);
+    Planes {
+        width: reference.width,
+        height: reference.height,
+        y: reference.y.iter().map(|&p| luty[p as usize]).collect(),
+        u: reference.u.iter().map(|&p| lutuv[p as usize]).collect(),
+        v: reference.v.iter().map(|&p| lutuv[p as usize]).collect(),
+    }
+}
+
+/// Chroma vector the loop filter compares: the reference records it before
+/// the FASTUVMC rounding.
+fn loop_filter_cmv(mx: i32, my: i32) -> [i16; 2] {
+    let (x, y) = chroma_mv(mx, my, false);
+    [x as i16, y as i16]
 }
 
 fn chroma_mv(mx: i32, my: i32, fastuvmc: bool) -> (i32, i32) {
@@ -1035,7 +1084,9 @@ pub fn decode_i_frame(
     state.esc3_level_length = 0;
     state.esc3_run_length = 0;
     let mut br = BitReader::new_at(payload, frame.bits)?;
-    let y_codingset = crate::intra::ac_codingset(false, frame.c_ac_table_index, frame.pqindex);
+    // I pictures select the luma intra set with TRANSACFRM2 and the chroma
+    // set with TRANSACFRM (SMPTE 421M 7.1.1.15/16).
+    let y_codingset = crate::intra::ac_codingset(false, frame.y_ac_table_index, frame.pqindex);
     let c_codingset = crate::intra::ac_codingset(true, frame.c_ac_table_index, frame.pqindex);
     let mut blocks = vec![[[0i16; 64]; 6]; mbw * mbh];
 
@@ -1100,6 +1151,16 @@ pub fn decode_i_frame(
                 mby * 8,
             );
         }
+    }
+    if seq.loop_filter {
+        crate::intra::loop_filter_frame(
+            &mut planes.y,
+            &mut planes.u,
+            &mut planes.v,
+            width,
+            height,
+            frame.pq,
+        );
     }
     Ok(planes)
 }
@@ -1200,13 +1261,21 @@ pub fn decode_p_frame(
     let (mbw, mbh) = picture_geometry(seq, width, height);
     let uv_width = width / 2;
     let uv_height = height / 2;
+    let compensated;
+    let reference = if frame.mv_mode == MvMode::IntensityComp {
+        compensated = intensity_compensate(reference, frame.lumscale.into(), frame.lumshift.into());
+        &compensated
+    } else {
+        reference
+    };
     let padded = Padded::new(reference);
     let entry = synthetic_entry(width, height);
     let header = synthetic_header(frame);
     let mut intra_state = crate::intra::State::new(&header, &entry, width, height);
     intra_state.esc3_level_length = 0;
     intra_state.esc3_run_length = 0;
-    let y_codingset = crate::intra::ac_codingset(false, frame.y_ac_table_index, frame.pqindex);
+    // A P picture has no TRANSACFRM2: intra luma blocks use TRANSACFRM too.
+    let y_codingset = crate::intra::ac_codingset(false, frame.c_ac_table_index, frame.pqindex);
     let c_codingset = crate::intra::ac_codingset(true, frame.c_ac_table_index, frame.pqindex);
     let mut state = MvGrid::new(mbw, mbh);
     let mut output = Planes {
@@ -1309,10 +1378,11 @@ pub fn decode_p_frame(
                                 frame.rnd,
                                 8,
                                 8,
+                                true,
                             );
                         }
                         let (uvmx, uvmy) = chroma_mv(mv[0] as i32, mv[1] as i32, seq.fastuvmc);
-                        cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                        cmv_rec[mb_pos] = loop_filter_cmv(mv[0] as i32, mv[1] as i32);
                         mc_chroma(
                             &padded.u,
                             padded.uv_stride,
@@ -1439,10 +1509,11 @@ pub fn decode_p_frame(
                             frame.rnd,
                             8,
                             8,
+                            true,
                         );
                     }
                     let (uvmx, uvmy) = chroma_mv(mv[0] as i32, mv[1] as i32, seq.fastuvmc);
-                    cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                    cmv_rec[mb_pos] = loop_filter_cmv(mv[0] as i32, mv[1] as i32);
                     mc_chroma(
                         &padded.u,
                         padded.uv_stride,
@@ -1515,6 +1586,7 @@ pub fn decode_p_frame(
                                     frame.rnd,
                                     8,
                                     8,
+                                    false,
                                 );
                             }
                             intra_count += usize::from(is_intra_block);
@@ -1529,7 +1601,7 @@ pub fn decode_p_frame(
                             && let Some((tx, ty)) = chroma_mv_from_grid(&state, mbx, mby)
                         {
                             let (uvmx, uvmy) = chroma_mv(tx, ty, seq.fastuvmc);
-                            cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                            cmv_rec[mb_pos] = loop_filter_cmv(tx, ty);
                             luma_cmv_rec[mb_pos] = [tx as i16, ty as i16];
                             mc_chroma(
                                 &padded.u,
@@ -1676,12 +1748,13 @@ pub fn decode_p_frame(
                             frame.rnd,
                             8,
                             8,
+                            false,
                         );
                         *slot = mv;
                     }
                     if let Some((tx, ty)) = chroma_mv_from_grid(&state, mbx, mby) {
                         let (uvmx, uvmy) = chroma_mv(tx, ty, seq.fastuvmc);
-                        cmv_rec[mb_pos] = [uvmx as i16, uvmy as i16];
+                        cmv_rec[mb_pos] = loop_filter_cmv(tx, ty);
                         luma_cmv_rec[mb_pos] = [tx as i16, ty as i16];
                         mc_chroma(
                             &padded.u,
@@ -1735,7 +1808,26 @@ pub fn decode_p_frame(
             }
         }
     }
-    let _ = (&cbp_rec, &tt_rec, &mv_rec, &cmv_rec);
+    if seq.loop_filter {
+        crate::inter::p_loop_filter_frame(
+            &mut output.y,
+            &mut output.u,
+            &mut output.v,
+            width,
+            uv_width,
+            mbw,
+            mbh,
+            frame.pq,
+            &cbp_rec,
+            &intra_rec,
+            &tt_rec,
+            &mv_rec,
+            &cmv_rec,
+            None,
+            None,
+            None,
+        );
+    }
     let mut vectors = vec![[0i16; 2]; mbw * mbh];
     for mby in 0..mbh {
         for mbx in 0..mbw {
@@ -1977,6 +2069,7 @@ fn mc_1mv(
                 frame.rnd,
                 8,
                 8,
+                true,
             );
             for row in 0..8 {
                 for col in 0..8 {
@@ -2000,6 +2093,7 @@ fn mc_1mv(
                 frame.rnd,
                 8,
                 8,
+                true,
             );
         }
     }
