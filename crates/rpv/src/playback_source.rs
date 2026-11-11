@@ -245,6 +245,30 @@ impl Demuxer for Rebased {
     }
 }
 
+/// The container format of `path` by its leading bytes, as the player names it; `None` when
+/// only the ffmpeg bridge recognizes it.
+pub(super) fn container(path: &Path) -> Option<&'static str> {
+    Some(match detect(path).ok()?? {
+        Kind::Mkv => "Matroska",
+        Kind::Mp4 => "MP4",
+        Kind::Ts => "MPEG-TS",
+        Kind::Ps => "MPEG-PS",
+        Kind::Avi => "AVI",
+        Kind::Flv => "FLV",
+        Kind::Asf => "ASF",
+        Kind::Ogg => "Ogg",
+        Kind::WavPack => "WavPack",
+        Kind::Ape => "Monkey's Audio",
+        Kind::Amr => "AMR",
+        Kind::Dsf => "DSF",
+        Kind::Dff => "DSDIFF",
+        Kind::Flac => "FLAC",
+        Kind::Mpa => "MPEG áudio",
+        Kind::Wav => "WAV",
+        Kind::Raw => return None,
+    })
+}
+
 pub(super) fn open(path: &Path) -> Result<Source> {
     let mut refused = None;
     if let Some(kind) = detect(path)? {

@@ -10,6 +10,11 @@ use video::Video;
 mod buffered;
 pub use buffered::Playback;
 
+/// The container format of `path` (for example "Matroska"), when the player recognizes it.
+pub fn container_name(path: &Path) -> Option<&'static str> {
+    crate::playback_source::container(path)
+}
+
 pub enum Frame {
     Cpu(VideoFrame),
     Gpu(GpuFrame),
@@ -628,7 +633,20 @@ impl Decoder {
             .iter()
             .position(|i| *i == self.subtitle_index)
             .map_or(0, |i| (i + 1) % indices.len());
-        self.subtitle_index = indices[next];
+        self.select_subtitle(indices[next])
+    }
+    /// Shows the subtitle stream `index`, or none.
+    pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        if let Some(index) = index
+            && !self
+                .demux
+                .streams()
+                .iter()
+                .any(|s| s.index == index && s.kind == StreamKind::Subtitle)
+        {
+            return Err(Error::Invalid("subtitle stream index".into()));
+        }
+        self.subtitle_index = index;
         self.seek(self.audio.clock())
     }
 }
@@ -709,6 +727,20 @@ mod resume_eof_tests {
         // The simulated clock keeps running on wall time, so a loaded test host can only push it later.
         let clock = p.audio.clock();
         assert!((0.4..2.0).contains(&clock), "restored clock {clock}");
+    }
+    #[test]
+    fn a_chosen_track_is_selected_directly_and_a_wrong_kind_is_refused() {
+        let mut p = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
+        p.select_subtitle(Some(3)).unwrap();
+        assert_eq!(p.subtitle_index, Some(3));
+        p.select_subtitle(None).unwrap();
+        assert_eq!(p.subtitle_index, None);
+        p.select_audio(1).unwrap();
+        assert_eq!(p.audio_index, Some(1));
+        // The video stream is neither audio nor subtitle.
+        assert!(p.select_subtitle(Some(0)).is_err());
+        assert!(p.select_audio(0).is_err());
+        assert_eq!((p.audio_index, p.subtitle_index), (Some(1), None));
     }
 }
 
