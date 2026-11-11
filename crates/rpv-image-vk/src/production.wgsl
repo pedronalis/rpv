@@ -210,10 +210,7 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  if params[130u]==16u {
   // Super-whites extend the curve (rpv_image::color::pq_decode_signal).
   for(var c=0u;c<3u;c++){
-   if rgb[c].x>1.0 {
-    let p=pow(min(rgb[c].x,1.9),32.0/2523.0);
-    linear[c]=wide(10000.0*pow((p-3424.0/4096.0)/(2413.0/128.0-(2392.0/128.0)*p),16384.0/2610.0));
-   }else{linear[c]=wide_pq_lut(rgb[c]);}
+   if rgb[c].x>1.0 {linear[c]=wide_pq_signal(rgb[c]);}else{linear[c]=wide_pq_lut(rgb[c]);}
   }
  }else if params[130u]==18u {
   for(var c=0u;c<3u;c++){
@@ -280,17 +277,30 @@ fn pq_encode_fine(n:f32)->f32 {
  if !(slope>0.0) {return v;}
  return v+((n-d.x)-d.y)/slope;
 }
+// Two-limb PQ EOTF past signal 1 (capped at 1.9, below the pole), as
+// rpv_image::color::pq_decode_signal: FP32 pow loses ~1e-4 of 10000+ nits.
+fn wide_pq_signal(signal:vec2<f32>)->vec2<f32>{
+ let s=select(signal,wide(1.9),signal.x>1.9);
+ let power=wide_exp(wide_mul(wide_log(s),vec2(0.012683313339948654,1.7570731154770147e-10)));
+ let ratio=wide_div(wide_add(power,wide(-3424.0/4096.0)),wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power)));
+ return wide_mul(wide(10000.0),wide_exp(wide_mul(wide_log(ratio),vec2(6.277394771575928,-1.355606018549338e-7))));
+}
 // PQ without the 10000-nit ceiling (rpv_image::color::pq_*_signal):
 // super-white channels keep their share of the hue through scaling and IPT.
 fn pq_encode_wide(n:f32)->f32 {
  if n<=10000.0 {return pq_encode_fine(n);}
  let p=pow(n/10000.0,2610.0/16384.0);
- return pow((3424.0/4096.0+(2413.0/128.0)*p)/(1.0+(2392.0/128.0)*p),2523.0/32.0);
+ let v=pow((3424.0/4096.0+(2413.0/128.0)*p)/(1.0+(2392.0/128.0)*p),2523.0/32.0);
+ // One Newton step against the two-limb decode, as pq_encode_fine.
+ let d=wide_pq_signal(wide(v));let q=pow(v,32.0/2523.0);
+ let dlog=(16384.0/2610.0)*(1.0/(q-3424.0/4096.0)+(2392.0/128.0)/(2413.0/128.0-(2392.0/128.0)*q))*q/((2523.0/32.0)*v);
+ let slope=d.x*dlog;
+ if !(slope>0.0) {return v;}
+ return v+((n-d.x)-d.y)/slope;
 }
 fn pq_decode_wide(s:f32)->f32 {
  if s<=1.0 {return pq_decode(s);}
- let p=pow(min(s,1.9),32.0/2523.0);
- return 10000.0*pow((p-3424.0/4096.0)/(2413.0/128.0-(2392.0/128.0)*p),16384.0/2610.0);
+ return wide_pq_signal(wide(s)).x;
 }
 // Light domain of the polar RGB pass (rpv_image::filter::Domain): 0 linear,
 // 1 sigmoid of linear/white clamped to [0,1], 2 sign-preserving PQ,
