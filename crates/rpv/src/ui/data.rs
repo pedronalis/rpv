@@ -127,12 +127,10 @@ fn language_choices(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
 ) -> Vec<LanguageChoice> {
+    use crate::settings::group;
     let mut choices: Vec<LanguageChoice> = Vec::new();
     for code in crate::settings::languages(list) {
-        // "pob" and "pt" are both Português: the first one stands for it.
-        if let Some(name) = language_name(&code)
-            && !choices.iter().any(|c| c.name == name)
-        {
+        if let Some(name) = language_name(&code) {
             choices.push(LanguageChoice {
                 code,
                 name,
@@ -147,11 +145,7 @@ fn language_choices(
         let Some(name) = language_name(&code) else {
             continue;
         };
-        let language = crate::tracks::canonical(&code);
-        if !choices
-            .iter()
-            .any(|c| crate::tracks::canonical(&c.code) == language || c.name == name)
-        {
+        if !choices.iter().any(|c| group(&c.code) == group(&code)) {
             choices.push(LanguageChoice {
                 code,
                 name,

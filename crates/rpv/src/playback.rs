@@ -191,10 +191,19 @@ pub(super) struct Decoder {
     pub audio_time_base: Rational,
 }
 impl Decoder {
+    /// Opens `path` with the default track languages.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_source(path, crate::playback_source::open(path)?)
+        Self::open_with(path, &Default::default())
     }
-    pub(super) fn from_source(path: &Path, source: crate::playback_source::Source) -> Result<Self> {
+    /// Opens `path` with the tracks `prefs` prefers (the player passes `rpv.conf`'s).
+    pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
+        Self::from_source(path, crate::playback_source::open(path)?, prefs)
+    }
+    pub(super) fn from_source(
+        path: &Path,
+        source: crate::playback_source::Source,
+        prefs: &crate::tracks::Preferences,
+    ) -> Result<Self> {
         eprintln!("rpv: demux={}", source.backend);
         let subtitle_source = source.matroska.then(|| path.to_owned());
         let demux = crate::playback_source::rebase(source.demux);
@@ -209,7 +218,6 @@ impl Decoder {
             .map(|info| Video::new(info, None))
             .transpose()?;
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
-        let prefs = crate::tracks::Preferences::load()?;
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
         let subtitle_index =
             crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
@@ -741,6 +749,26 @@ mod resume_eof_tests {
         assert!(p.select_subtitle(Some(0)).is_err());
         assert!(p.select_audio(0).is_err());
         assert_eq!((p.audio_index, p.subtitle_index), (Some(1), None));
+    }
+    #[test]
+    fn a_file_opens_with_the_languages_it_is_given() {
+        let prefer = |subtitle: &str| crate::tracks::Preferences {
+            audio: vec!["jpn".into()],
+            subtitle: vec![subtitle.into()],
+        };
+        let path = fixture("matrix-h264-aac.mkv");
+        assert_eq!(
+            Playback::open_with(&path, &prefer("ara"))
+                .unwrap()
+                .subtitle_index,
+            Some(3)
+        );
+        assert_eq!(
+            Playback::open_with(&path, &prefer("pt"))
+                .unwrap()
+                .subtitle_index,
+            Some(2)
+        );
     }
 }
 

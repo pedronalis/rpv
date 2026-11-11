@@ -272,6 +272,13 @@ impl Settings {
 
     /// Puts language `code` first in the audio or subtitle list, with every code that names
     /// the same language, keeping the rest in order.
+    /// The track languages a file opens with.
+    pub fn preferences(&self) -> crate::tracks::Preferences {
+        crate::tracks::Preferences {
+            audio: self.audio_lang.clone(),
+            subtitle: self.sub_lang.clone(),
+        }
+    }
     pub fn prefer(&mut self, key: Key, code: &str) {
         let list = match key {
             Key::AudioLang => &mut self.audio_lang,
@@ -282,14 +289,20 @@ impl Settings {
     }
 }
 
+/// What a language code stands for, the one grouping of the panel and the saved order: its
+/// name (`pob`, `pt` and `por` are all Português), or the code when the player has no name.
+pub fn group(code: &str) -> String {
+    let code = code.trim().to_lowercase();
+    crate::ui::data::language_name(&code)
+        .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
+}
+
 /// `list` with the codes of `code`'s language moved to the front, in their order; a language
 /// not in the list goes in first.
 pub fn promote(list: &[String], code: &str) -> Vec<String> {
-    let language = crate::tracks::canonical(code);
-    let (mut first, rest): (Vec<String>, Vec<String>) = list
-        .iter()
-        .cloned()
-        .partition(|c| crate::tracks::canonical(c) == language);
+    let language = group(code);
+    let (mut first, rest): (Vec<String>, Vec<String>) =
+        list.iter().cloned().partition(|c| group(c) == language);
     if first.is_empty() {
         first.push(code.to_lowercase());
     }
@@ -299,10 +312,10 @@ pub fn promote(list: &[String], code: &str) -> Vec<String> {
 
 /// The languages of a preference list in order, once each, by their first code.
 pub fn languages(list: &[String]) -> Vec<String> {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen = Vec::new();
     let mut out = Vec::new();
     for code in list {
-        let language = crate::tracks::canonical(code);
+        let language = group(code);
         if !seen.contains(&language) {
             seen.push(language);
             out.push(code.clone());
@@ -382,20 +395,41 @@ fn replace_value(line: &str, value: &str) -> String {
 /// is replaced atomically (a temporary file in the same folder, synced, then renamed over
 /// it); on any failure the file on disk is left exactly as it was.
 pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
-    save_with(path, changes, |from, to| fs::rename(from, to))
+    save_with(
+        path,
+        changes,
+        |from, to| fs::rename(from, to),
+        |dir| File::open(dir)?.sync_all(),
+    )
+}
+
+/// Where a write to `path` lands: the end of its chain of links, even one that points at a
+/// file not made yet, so a link (a dotfiles checkout) keeps pointing where it points.
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(dir) => dir.join(to),
+                    None => to,
+                };
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(path),
+        }
+    }
+    Err(io::Error::other("too many levels of links"))
 }
 
 fn save_with(
     path: &Path,
     changes: &[(Key, String)],
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    // A link (a dotfiles checkout) keeps pointing at the file it points at.
-    let path = match fs::canonicalize(path) {
-        Ok(real) => real,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(e),
-    };
+    let path = link_target(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -435,15 +469,24 @@ fn save_with(
         }
         file.sync_all()?;
         drop(file);
-        rename(&temp, &path)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        rename(&temp, &path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
+        return result;
     }
-    result
+    // The new file is in place and whole; the folder's flush only makes the rename survive
+    // a power cut, and the settings already hold.
+    #[cfg(unix)]
+    if let Err(e) = sync_dir(parent) {
+        eprintln!(
+            "rpv: {}: rpv.conf salvo sem confirmar a pasta no disco: {e}",
+            parent.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = sync_dir;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -578,9 +621,12 @@ mod tests {
         let dir = folder("rename");
         let path = dir.join("rpv.conf");
         fs::write(&path, FILE).unwrap();
-        let error = save_with(&path, &[(Key::Resume, "no".into())], |_, _| {
-            Err(io::Error::other("disk full"))
-        })
+        let error = save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |_, _| Err(io::Error::other("disk full")),
+            |_| Ok(()),
+        )
         .unwrap_err();
         assert_eq!(error.to_string(), "disk full");
         assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
@@ -638,5 +684,58 @@ mod tests {
             let written = Settings::parse(&format!("{}={}", key.name(), s.value(key)));
             assert_eq!(written.value(key), s.value(key), "{key:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_not_made_yet_stays_a_link_and_makes_the_file() {
+        let dir = folder("dangling");
+        let link = dir.join("rpv.conf");
+        std::os::unix::fs::symlink("dotfiles/rpv.conf", &link).unwrap();
+        fs::create_dir(dir.join("dotfiles")).unwrap();
+        save(&link, &[(Key::Resume, "no".into())]).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("dotfiles/rpv.conf")).unwrap(),
+            "resume=no\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_will_not_flush_after_the_rename_still_counts_as_saved() {
+        let dir = folder("dirsync");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, "# mine\n").unwrap();
+        save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |from, to| fs::rename(from, to),
+            |_| Err(io::Error::other("EIO")),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\nresume=no\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_moves_first_with_every_code_the_panel_shows_under_its_name() {
+        let list = language_list("eng,en,spa,es,pob,pt");
+        assert_eq!(
+            promote(&list, "es"),
+            ["spa", "es", "eng", "en", "pob", "pt"]
+        );
+        assert_eq!(
+            promote(&list, "pt"),
+            ["pob", "pt", "eng", "en", "spa", "es"]
+        );
+        assert_eq!(languages(&list), ["eng", "spa", "pob"]);
+        // A code without a name groups by itself.
+        assert_eq!(promote(&language_list("eng,tlh"), "tlh"), ["tlh", "eng"]);
     }
 }

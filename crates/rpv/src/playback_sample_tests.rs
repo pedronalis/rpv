@@ -31,7 +31,7 @@ struct Played {
 fn play(path: &Path) -> Result<Played> {
     let source = crate::playback_source::open(path)?;
     let demux = source.backend;
-    let mut media = Decoder::from_source(path, source)?;
+    let mut media = Decoder::from_source(path, source, &Default::default())?;
     media.audio.pause(true);
     let played = played();
     let target = media

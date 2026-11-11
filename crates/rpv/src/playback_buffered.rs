@@ -113,6 +113,10 @@ impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self::from_decoder(Decoder::open(path)?))
     }
+    /// Opens `path` with the tracks `prefs` prefers.
+    pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
+        Ok(Self::from_decoder(Decoder::open_with(path, prefs)?))
+    }
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             demux: Metadata {

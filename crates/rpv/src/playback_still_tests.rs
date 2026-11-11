@@ -396,7 +396,7 @@ fn a_video_with_a_cover_still_plays_its_real_video() {
         } else {
             crate::playback_source::open(&file).unwrap()
         };
-        let mut media = Decoder::from_source(&file, source).unwrap();
+        let mut media = Decoder::from_source(&file, source, &Default::default()).unwrap();
         let name = format!("{} bridge={bridge}", file.display());
         assert!(media.still.is_none(), "{name}");
         assert_eq!(media.video_index, 0, "{name}");
