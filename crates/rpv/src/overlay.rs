@@ -72,7 +72,11 @@ impl TextRenderer {
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 struct Job {
@@ -84,6 +88,31 @@ struct Job {
     ui: Option<Box<UiFrame>>,
 }
 type Reply = (String, Result<Arc<Overlay>, String>);
+
+/// Overlay packs done by the worker: how many and the time they took, for `--log-timing`.
+#[derive(Default)]
+pub struct PackTimes {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl PackTimes {
+    fn add(&self, took: std::time::Duration) {
+        let ns = took.as_nanos() as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+    /// Packs, their total time and the longest, in nanoseconds.
+    pub fn read(&self) -> (u64, u64, u64) {
+        (
+            self.count.load(Ordering::Relaxed),
+            self.total_ns.load(Ordering::Relaxed),
+            self.max_ns.load(Ordering::Relaxed),
+        )
+    }
+}
 /// At most one queued job plus one running job; replies cannot be dropped.
 /// The producer drains replies before every submission, bounding outstanding results.
 /// Bounded work queue: font rasterization never blocks the presentation thread.
@@ -93,14 +122,18 @@ pub struct OverlayThread {
     thread: Option<thread::JoinHandle<()>>,
     cache: BTreeMap<String, Result<Arc<Overlay>, String>>,
     in_flight: BTreeSet<String>,
+    pub times: Arc<PackTimes>,
 }
 impl OverlayThread {
     pub fn new(attachments: &[Attachment], font: Option<&std::path::Path>) -> Self {
         let mut renderer = TextRenderer::new(attachments, font);
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, replies) = mpsc::channel();
+        let times = Arc::new(PackTimes::default());
+        let worker_times = times.clone();
         let thread = thread::spawn(move || {
             while let Ok(job) = input.recv() {
+                let started = std::time::Instant::now();
                 let result = renderer
                     .pack(
                         &job.text,
@@ -110,6 +143,7 @@ impl OverlayThread {
                         job.ui.as_deref(),
                     )
                     .map(Arc::from);
+                worker_times.add(started.elapsed());
                 if output.send((job.key, result)).is_err() {
                     break;
                 }
@@ -121,6 +155,7 @@ impl OverlayThread {
             thread: Some(thread),
             cache: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            times,
         }
     }
     pub fn request(

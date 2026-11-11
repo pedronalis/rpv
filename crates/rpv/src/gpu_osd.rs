@@ -12,6 +12,17 @@ pub(super) struct OsdGpu {
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
     interface: Option<(vk::Format, vk::Pipeline)>,
     count: u32,
+    /// The buffer holds the current words; a new buffer starts empty.
+    loaded: bool,
+}
+
+/// Overlay uploads: how many, their bytes and the time spent copying them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Uploads {
+    pub count: u64,
+    pub bytes: u64,
+    pub total: std::time::Duration,
+    pub max: std::time::Duration,
 }
 
 /// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes and glyphs.
@@ -124,6 +135,7 @@ impl OsdGpu {
             pipeline: vk::Pipeline::null(),
             interface: None,
             count: 0,
+            loaded: false,
         };
         unsafe {
             let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -218,7 +230,6 @@ impl Gpu {
         };
         if self.osd.is_none() {
             self.osd = Some(self.create_osd()?);
-            self.overlay_dirty = true;
         }
         // Checked every frame: an HDR round trip can bring the SDR swapchain back in another
         // format while the overlay itself is unchanged.
@@ -236,13 +247,17 @@ impl Gpu {
                 osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
             }
         }
-        if !self.overlay_dirty {
+        // Only new words are copied: a subtitle or HDR change recomposes the picture
+        // (`overlay_dirty`) over the same interface, and copying its 4 to 7 MB on every
+        // changing subtitle frame took half a millisecond of the loop each time.
+        let osd = self.osd.as_mut().unwrap();
+        if !self.osd_changed && osd.loaded {
             return Ok(());
         }
-        let osd = self.osd.as_mut().unwrap();
         if words.len() < 2 || words.len() as u64 * 4 > osd.buffer.size || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());
         }
+        let started = std::time::Instant::now();
         unsafe {
             let mapped = self.device.map_memory(
                 osd.buffer.memory,
@@ -254,8 +269,20 @@ impl Gpu {
             self.device.unmap_memory(osd.buffer.memory);
         }
         osd.count = words[1];
-        self.overlay_dirty = false;
+        osd.loaded = true;
+        self.osd_changed = false;
+        let took = started.elapsed();
+        let u = &mut self.osd_uploads;
+        u.count += 1;
+        u.bytes += words.len() as u64 * 4;
+        u.total += took;
+        u.max = u.max.max(took);
         Ok(())
+    }
+    /// New overlay words: they are copied before the next frame, which is recomposed.
+    pub fn overlay_changed(&mut self) {
+        self.overlay_dirty = true;
+        self.osd_changed = true;
     }
     /// Whether the interface items are drawn after encoding (see [`OsdGpu::interface`]). On an
     /// HDR swapchain they stay on the linear canvas, converted like subtitles.
