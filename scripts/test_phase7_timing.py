@@ -39,7 +39,7 @@ class ImageTimingTests(unittest.TestCase):
         manifest=dict(binary='candidate-player')
         result=timing.quality_command(command,manifest,dict(limit=60))
         self.assertIn('--image-quality',result)
-        self.assertEqual(result[-2:],['--duration','60'])
+        self.assertEqual(result[-2:],['--duration',str(60+timing.STARTUP_ALLOWANCE)])
         self.assertIn('RPV_GPU_PROFILE=/proof/gpu.csv',result)
         self.assertEqual(command[-1],Path('/proof/timing.csv'))
         other=['hypr-isolado','logs','phase3']

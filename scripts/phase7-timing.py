@@ -40,7 +40,9 @@ def quality_command(args,manifest,item):
     csv_path=Path(command[command.index('--log-timing')+1])
     command.insert(command.index('env')+1,'RPV_GPU_PROFILE='+str(csv_path.with_name('gpu.csv')))
     command.append('--image-quality')
-    if item['limit'] is not None:command+=['--duration',str(item['limit'])]
+    # The player's --duration is wall time from launch, so startup (up to ~8 s on a
+    # cold shader cache) would eat into the window the coverage gate requires.
+    if item['limit'] is not None:command+=['--duration',str(item['limit']+STARTUP_ALLOWANCE)]
     return command
 
 
@@ -127,6 +129,7 @@ def validate_catalog(items):
 
 # Bit depths each native Vulkan decoder takes for 4:2:0 (rpv-vkvideo: H.264
 # 8-bit only; HEVC Main/Main10, AV1 Main 8/10, VP9 profiles 0/2).
+STARTUP_ALLOWANCE=20
 VULKAN_DEPTHS={'h264':(8,),'hevc':(8,10),'av1':(8,10),'vp9':(8,10)}
 
 
