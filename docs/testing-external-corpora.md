@@ -360,6 +360,17 @@ It does not open Vulkan, a window or an audio device, and does not prove timing.
 RPV_AUDIO_FILE=/absolute/episode.mkv RPV_AUDIO_ORDINAL=0 PATH=/usr/bin:$PATH CARGO_TARGET_DIR=target/fase3-build quiet-run python3 -c 'import os; os.setpriority(os.PRIO_PROCESS,0,19); os.sched_setaffinity(0,{0,1,2,3}); os.execvp("cargo",["cargo","test","--release","-j","4","-p","rpv","--lib","playback_audio::oracle::whole_file_pcm_matches_ffmpeg","--","--ignored","--exact","--nocapture"])'
 ```
 
+The whole-episode output oracle takes the same variables and a track that is not
+at 48 kHz. It runs the native decoder's PCM through the player's rate conversion
+and output callback, pulled in 1024-frame periods as a 48 kHz device would, and
+compares every 10 s window with FFmpeg's SoXR conversion: zero lag in every
+window, one converter segment, no underrun, the same length and at most -80 dB.
+The isolated timing runs cannot reach this path: they use the silent test clock.
+
+```sh
+RPV_AUDIO_FILE=/absolute/episode.mkv python3 scripts/cpu-proof-guard.py --heavy -- cargo test -j 4 --release -p rpv --lib audio::episode_oracle -- --ignored --nocapture
+```
+
 Native Opus is compared with FFmpeg's `opus` decoder, as in its crate oracle.
 All other codecs use the system default decoder. Non-unit MP4 edit-list fixture
 has an explicit sample-cut reference described in its README; the generic

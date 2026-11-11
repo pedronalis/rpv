@@ -262,7 +262,9 @@ impl WavDemuxer {
         if codec == "adpcm_ms" && channels > 2 {
             block_align = block_align.saturating_mul(u32::from(channels));
         }
-        let layout = if format.mask != 0 {
+        // A mask naming another number of speakers than the channels is ignored, as FFmpeg
+        // does (its layout becomes unspecified): the channels play in the default layout.
+        let layout = if format.mask != 0 && format.mask.count_ones() == u32::from(channels) {
             format.mask
         } else {
             default_layout(channels)
@@ -570,6 +572,16 @@ mod tests {
         ));
         let quad = WavDemuxer::from_bytes(wav(&pcm16(4, 8000), &[0; 64], 64)).unwrap();
         assert_eq!(quad.audio_channel_mask(0), Some(0x107));
+        // WAVE_FORMAT_EXTENSIBLE stereo stating a 5.1 mask: FFmpeg plays it as plain stereo.
+        let mut stereo = pcm16(2, 8000);
+        stereo[0..2].copy_from_slice(&0xfffeu16.to_le_bytes());
+        stereo.extend_from_slice(&22u16.to_le_bytes());
+        stereo.extend_from_slice(&16u16.to_le_bytes());
+        stereo.extend_from_slice(&0x3fu32.to_le_bytes());
+        stereo.extend_from_slice(&1u16.to_le_bytes());
+        stereo.extend_from_slice(&[0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+        let mismatched = WavDemuxer::from_bytes(wav(&stereo, &[0; 64], 64)).unwrap();
+        assert_eq!(mismatched.audio_channel_mask(0), Some(3));
         let mut burst = vec![0u8; 64];
         burst[8..12].copy_from_slice(&[0x72, 0xf8, 0x1f, 0x4e]);
         assert!(matches!(

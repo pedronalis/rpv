@@ -521,17 +521,18 @@ fn jumped_tone(jump: f64) -> (u64, usize, Vec<f32>) {
 
 #[test]
 fn timestamp_jumps_near_the_tolerance_cut_the_stream_at_most_once() {
-    let tolerance = 48_000.0 / 500.0;
+    let tolerance = f64::from(join_tolerance(48_000));
     let natural = 0.5 * 2.0 * (std::f64::consts::PI * 1_000.0 / 48_000.0).sin();
     for tenth in (-20..=30).step_by(2) {
         let jump = tolerance + f64::from(tenth) / 10.0;
         let (segments, joins, output) = jumped_tone(jump);
         // Sample-to-sample steps beyond the tone's own slope mark a cut in the waveform. The
-        // stream's own start (from silence) and end are not joins.
+        // stream's own start (from silence) and end are not joins; a joined jump ends the
+        // stream `jump` frames earlier, so its end stays outside the inspected span too.
         let loud: Vec<usize> = output
             .windows(2)
             .enumerate()
-            .take(output.len() - 400)
+            .take(output.len() - 400 - jump as usize)
             .skip(200)
             .filter(|(_, pair)| f64::from((pair[1] - pair[0]).abs()) > natural * 1.01)
             .map(|(index, _)| index)
@@ -593,4 +594,72 @@ fn seeks_and_timestamp_jumps_reuse_the_filter_table() {
     audio.reset(100.0);
     feed(&mut audio, &block, 44_100, 1, 100.0, 1_024);
     assert_eq!(audio.converter.designs, 1, "the filter table was rebuilt");
+}
+
+/// Feeds 400 blocks of 1024 frames at `rate` with millisecond timestamps as real WEB-DL
+/// Matroska files carry them: the true time rounded to the millisecond, and every eighth block
+/// stamped `late_ms` early (measured up to 2.67 ms in real episodes, never above 5 ms). Returns
+/// the converter segments and the gaps or overlaps between queued blocks.
+fn jittered_stamps(rate: u32, late_ms: f64) -> (u64, usize) {
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    for index in 0..400 {
+        let exact = (index * 1_024) as f64 / f64::from(rate);
+        let mut stamp = (exact * 1_000.0).round();
+        if index % 8 == 7 {
+            stamp -= late_ms;
+        }
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: rate,
+                channels: 2,
+                samples: vec![0.25; 2 * 1_024],
+            },
+            stamp / 1_000.0,
+        );
+    }
+    audio.finish();
+    let state = audio.state.lock().unwrap();
+    let joins = state
+        .blocks
+        .iter()
+        .zip(state.blocks.iter().skip(1))
+        .filter(|(a, b)| a.0 + a.1 as i64 != b.0)
+        .count();
+    (audio.converter.segments, joins)
+}
+
+#[test]
+fn millisecond_stamp_jitter_keeps_converted_audio_continuous() {
+    // Boogiepop Phantom E01 (44.1 kHz AAC in Matroska): 674 restarts in one episode before.
+    let (segments, joins) = jittered_stamps(44_100, 2.5);
+    assert_eq!(segments, 1, "stamp jitter restarted the converter");
+    assert_eq!(joins, 0, "stamp jitter cut the queue");
+}
+
+#[test]
+fn millisecond_stamp_jitter_keeps_device_rate_audio_continuous() {
+    // One Pace (48 kHz AAC in Matroska): stamps up to 2.67 ms off the sample count.
+    let (segments, joins) = jittered_stamps(48_000, 2.67);
+    assert_eq!(segments, 0, "device-rate input bypasses the converter");
+    assert_eq!(joins, 0, "stamp jitter cut the queue");
+}
+
+#[test]
+fn stereo_on_a_surround_device_feeds_only_the_front_pair() {
+    let mut audio = device(48_000, 6);
+    audio.reset(0.0);
+    feed(&mut audio, &[0.5, -0.25].repeat(480), 48_000, 2, 0.0, 480);
+    let output = drain(&audio, 480);
+    for frame in output.chunks(6) {
+        assert_eq!(frame, [0.5, -0.25, 0.0, 0.0, 0.0, 0.0]);
+    }
+    let mut audio = device(48_000, 2);
+    audio.reset(0.0);
+    feed(&mut audio, &[0.5; 480], 48_000, 1, 0.0, 480);
+    assert!(
+        drain(&audio, 480).iter().all(|&x| x == 0.5),
+        "mono feeds both fronts"
+    );
 }
