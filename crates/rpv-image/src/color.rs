@@ -105,16 +105,6 @@ impl Transform {
     pub fn luma_coefficients(&self) -> ([f64; 3], [f64; 3]) {
         (self.source_luma, self.target_luma)
     }
-    /// Largest relative saturation (see [`crate::tone::saturation`]) any source
-    /// primary reaches in target RGB: 1 when the target contains the source gamut.
-    pub fn gamut_limit(&self) -> f64 {
-        (0..3)
-            .map(|j| {
-                let column = [self.gamut[0][j], self.gamut[1][j], self.gamut[2][j]];
-                crate::tone::saturation(column, self.target_luma).unwrap_or(1.0)
-            })
-            .fold(1.0, f64::max)
-    }
     /// Decode nonlinear source RGB to absolute linear RGB in target primaries.
     /// Values outside the signal domain are clipped at transfer boundaries only.
     pub fn decode_rgb(&self, rgb: [f64; 3]) -> [f64; 3] {
@@ -288,13 +278,13 @@ fn hlg_encode(rgb: [f64; 3], peak: f64, luma: [f64; 3]) -> [f64; 3] {
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(x, y)| x * y).sum()
 }
-fn apply(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn apply(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     m.map(|r| dot(r, v))
 }
-fn multiply(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn multiply(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     a.map(|r| std::array::from_fn(|j| (0..3).map(|k| r[k] * b[k][j]).sum()))
 }
-fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut a = [[0.0; 6]; 3];
     for i in 0..3 {
         a[i][..3].copy_from_slice(&m[i]);
@@ -321,7 +311,7 @@ fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     }
     a.map(|r| [r[3], r[4], r[5]])
 }
-fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
+pub(crate) fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
     let xy = match code {
         1 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],
         5 => [[0.640, 0.330], [0.290, 0.600], [0.150, 0.060]],

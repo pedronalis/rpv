@@ -150,14 +150,7 @@ pub enum ToneMap {
 pub enum ToneDomain {
     /// Each linear channel independently (shifts hue and saturation of highlights).
     Channel,
-    /// Linear luminance; channels keep their ratios above target black.
-    Luminance,
-}
-/// How colors outside the target gamut are brought inside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GamutMapping {
-    /// Negative/overrange channels are clipped at encoding.
-    Clip,
-    /// Soft, hue-preserving compression toward the neutral axis at constant luminance.
-    Perceptual,
+    /// Intensity of IPT (PQ-encoded LMS), as libplacebo: hue is kept and
+    /// chroma follows the intensity hull; out-of-gamut colors clip at encoding.
+    Ipt,
 }

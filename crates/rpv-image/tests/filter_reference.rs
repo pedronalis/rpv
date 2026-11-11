@@ -252,3 +252,29 @@ fn ewa_antiring_clamps_to_the_nearest_four_samples() {
     }
     assert!(overshoot > 0.01, "lanczos rings without antiringing");
 }
+#[test]
+fn polar_domains_round_trip_and_pin_their_endpoints() {
+    use rpv_image::filter::Domain;
+    let sigmoid = Domain::Sigmoid { white: 203.0 };
+    assert!(sigmoid.forward(0.0).abs() < 1e-12);
+    assert!((sigmoid.forward(203.0) - 1.0).abs() < 1e-12);
+    assert_eq!(sigmoid.forward(-5.0), sigmoid.forward(0.0));
+    assert_eq!(sigmoid.forward(400.0), sigmoid.forward(203.0));
+    for v in [0.0, 0.01, 1.0, 20.0, 101.5, 180.0, 203.0] {
+        assert!(
+            (sigmoid.inverse(sigmoid.forward(v)) - v).abs() < 1e-9,
+            "{v}"
+        );
+    }
+    // Dark tones get room, as in gamma light: 2% of white sits near 0.18.
+    assert!((0.15..0.2).contains(&sigmoid.forward(4.06)));
+    for v in [-300.0, -0.5, 0.0, 0.5, 100.0, 1000.0, 9999.0] {
+        let y = Domain::Pq.forward(v);
+        assert!(y.abs() <= 1.0 && (y >= 0.0) == (v >= 0.0));
+        assert!(
+            (Domain::Pq.inverse(y) - v).abs() < 1e-6 * v.abs().max(1.0),
+            "{v}"
+        );
+    }
+    assert_eq!(Domain::Linear.forward(-3.0), -3.0);
+}

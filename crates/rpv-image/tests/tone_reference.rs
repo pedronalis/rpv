@@ -212,67 +212,60 @@ fn black_adaptation_is_continuous_through_dark_source_boundary() {
     }
 }
 #[test]
-fn luminance_domain_keeps_neutral_equal_to_the_channel_curve_and_preserves_ratios() {
-    let luma = [0.2126, 0.7152, 0.0722];
-    for map in [ToneMap::Bt2390, ToneMap::Spline] {
-        for black in [0.0, 0.05] {
-            let target = Target {
-                black_nits: black,
-                ..Target::sdr(203.0)
-            };
-            let c = Curve::new(map, 1000.0, target).unwrap();
-            for n in [0.5, 20.0, 150.0, 400.0, 999.0, 2000.0] {
-                let out = c.map_luminance([n; 3], luma, None);
-                for v in out {
-                    assert!((v - c.map_nits(n)).abs() < 1e-9 * n.max(1.0), "{n} {v}");
-                }
-            }
-            let rgb = [150.0, 60.0, 20.0];
-            let out = c.map_luminance(rgb, luma, None);
-            let above = out.map(|v| v - black);
-            assert!((above[0] / above[1] - 2.5).abs() < 1e-9);
-            assert!((above[1] / above[2] - 3.0).abs() < 1e-9);
+fn ipt_domain_matches_an_independent_libplacebo_model() {
+    // Expected values from a separate numpy port of libplacebo v7's
+    // pl_shader_color_map (IPT, BT.2390 on I, hull gain), clipped to [0, 203].
+    let ipt = Ipt::new(1).unwrap();
+    for (rgb, peak, expected) in [
+        (
+            [1000.0, 200.0, 50.0],
+            10000.0,
+            [203.0, 92.675_69, 24.253_04],
+        ),
+        ([5.0, 40.0, 300.0], 1000.0, [5.0, 40.0, 203.0]),
+        ([80.0, 80.0, 80.0], 4000.0, [73.279_97; 3]),
+    ] {
+        let c = Curve::new(ToneMap::Bt2390, peak, Target::sdr(203.0)).unwrap();
+        let out = c.map_ipt(rgb, &ipt);
+        for (a, b) in out.iter().zip(expected) {
+            assert!(
+                (a - b).abs() <= 2e-3 * b.max(1.0),
+                "{rgb:?} {out:?} {expected:?}"
+            );
         }
     }
 }
 #[test]
-fn perceptual_gamut_compression_is_soft_hue_preserving_and_contains_the_source_gamut() {
-    let luma = [0.2126, 0.7152, 0.0722];
-    let to709 = [
-        [1.6605, -0.5876, -0.0728],
-        [-0.1246, 1.1329, -0.0083],
-        [-0.0182, -0.1006, 1.1187],
-    ];
-    let limit = (0..3)
-        .map(|j| saturation([to709[0][j], to709[1][j], to709[2][j]], luma).unwrap())
-        .fold(1.0, f64::max);
-    assert!(limit > 2.0);
-    let g = Perceptual::new(limit).unwrap();
-    assert!(Perceptual::new(1.0).is_none());
-    assert!((g.compress_saturation(limit) - 1.0).abs() < 1e-12);
-    assert_eq!(g.compress_saturation(0.5), 0.5);
-    // Monotonic and continuous across the threshold.
-    let mut last = 0.0;
-    for i in 0..4000 {
-        let s = i as f64 * limit / 3999.0;
-        let v = g.compress_saturation(s);
-        assert!(v >= last - 1e-15 && v - last < 2.0 * limit / 3999.0);
-        last = v;
-    }
-    let primaries: [[f64; 3]; 3] = std::array::from_fn(|j| std::array::from_fn(|i| to709[i][j]));
-    for primary in primaries {
-        let out = g.apply(primary, luma);
-        let y = |c: [f64; 3]| c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
-        assert!((y(out) - y(primary)).abs() < 1e-12);
-        assert!(out.iter().all(|&v| v > -1e-12), "{out:?}");
-        // Same direction from gray: hue (dominant wavelength) is kept.
-        let a = primary.map(|v| v - y(primary));
-        let b = out.map(|v| v - y(out));
-        let ratio = b[0] / a[0];
+fn ipt_domain_is_identity_without_compression_and_bounded_and_monotonic_on_gray() {
+    let ipt = Ipt::new(1).unwrap();
+    let c = Curve::new(ToneMap::Bt2390, 203.0, Target::sdr(203.0)).unwrap();
+    assert!(c.is_identity());
+    assert_eq!(c.map_ipt([10.0, -1.0, 250.0], &ipt), [10.0, 0.0, 203.0]);
+    for black in [0.0, 0.05] {
+        let target = Target {
+            black_nits: black,
+            ..Target::sdr(203.0)
+        };
+        let c = Curve::new(ToneMap::Bt2390, 1000.0, target).unwrap();
+        assert!(!c.is_identity());
+        let mut last = 0.0;
+        for i in 0..=2000 {
+            let out = c.map_ipt([i as f64 * 0.6; 3], &ipt);
+            assert!(out.iter().all(|&v| (black..=203.0).contains(&v)), "{out:?}");
+            assert!(out[1] + 1e-9 >= last, "{i} {out:?}");
+            last = out[1];
+        }
         assert!(
-            ratio > 0.0
-                && (b[1] - a[1] * ratio).abs() < 1e-12
-                && (b[2] - a[2] * ratio).abs() < 1e-12
+            c.map_ipt([0.0; 3], &ipt)
+                .iter()
+                .all(|v| (v - black).abs() < 1e-5)
         );
+        assert_eq!(c.map_ipt([f64::NAN, 1.0, 1.0], &ipt), [black; 3]);
     }
+    // The hull gain never raises chroma when intensity drops.
+    for (from, to) in [(0.9, 0.6), (0.5, 0.49), (0.3, 0.1)] {
+        let g = hull_gain(from, to);
+        assert!(g > 0.0 && g <= 1.0, "{from} {to} {g}");
+    }
+    assert!((hull_gain(0.5, 0.5) - 1.0).abs() < 1e-15);
 }

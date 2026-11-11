@@ -151,8 +151,10 @@ fn kernel(filter: Filter, x: f64) -> f64 {
 
 /// Third zero of jinc: the EWA Lanczos support radius, in source samples.
 pub const EWA_RADIUS: f64 = 3.238_315_484_166_236;
-/// First zero of jinc; scales the jinc window onto the support radius.
-const JINC_FIRST_ZERO: f64 = 1.219_669_891_266_504_5;
+/// First zero of jinc; scales the jinc window onto the support radius. It is
+/// also the kernel's own first zero: taps inside it (the positive central
+/// lobe) bound the antiringing clamp, as libplacebo's polar antiring does.
+pub const JINC_FIRST_ZERO: f64 = 1.219_669_891_266_504_5;
 /// Intervals of the radial table, sampled uniformly in squared radius.
 pub const EWA_INTERVALS: usize = 1024;
 
@@ -220,7 +222,9 @@ impl Polar {
     }
     /// One output sample from a `width`x`height` plane (row-major), centered at
     /// `center` in source sample coordinates. Taps outside the plane clamp to
-    /// its edge. Antiringing mixes toward the range of the 2x2 nearest samples.
+    /// its edge. Antiringing mixes toward the range of the taps inside the
+    /// central lobe (squared distance up to `JINC_FIRST_ZERO^2`): a disc, so
+    /// an isolated sample stays round instead of taking a 2x2 square.
     pub fn sample(
         &self,
         source: &[f64],
@@ -248,15 +252,24 @@ impl Polar {
         let reference = at(base[0], base[1]);
         let mut sum = 0.0;
         let mut total = 0.0;
+        let lobe = (JINC_FIRST_ZERO * JINC_FIRST_ZERO) as f32 as f64;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
         for j in 0..8 {
             let dy = (j - 3) as f64 - frac[1];
             for i in 0..8 {
                 let dx = (i - 3) as f64 - frac[0];
-                let weight = self.weight(dx * dx + dy * dy);
+                let s = dx * dx + dy * dy;
+                let weight = self.weight(s);
                 if weight == 0.0 {
                     continue;
                 }
-                sum += weight * (at(base[0] + i - 3, base[1] + j - 3) - reference);
+                let v = at(base[0] + i - 3, base[1] + j - 3);
+                if s <= lobe {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                sum += weight * (v - reference);
                 total += weight;
             }
         }
@@ -264,19 +277,54 @@ impl Polar {
             return Err(Error::Invalid("polar normalization"));
         }
         let result = reference + sum / total;
-        let far = [
-            base[0] + i64::from(frac[0] > 0.0),
-            base[1] + i64::from(frac[1] > 0.0),
-        ];
-        let near = [
-            reference,
-            at(far[0], base[1]),
-            at(base[0], far[1]),
-            at(far[0], far[1]),
-        ];
-        let lo = near.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = near.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         Ok(result * (1.0 - antiring) + result.clamp(lo, hi) * antiring)
+    }
+}
+/// Light domain the polar kernel runs in (libplacebo's choice per signal).
+/// Linear light rings hard next to black (the jinc's second lobe and clipped
+/// undershoot), so SDR is sigmoidized and HDR is scaled PQ-encoded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Domain {
+    Linear,
+    /// Linear light normalized to `white`, clamped to [0, 1] and sigmoidized
+    /// (center 0.75, slope 6.5: libplacebo's and mpv's defaults).
+    Sigmoid {
+        white: f64,
+    },
+    /// Sign-preserving PQ of absolute nits (keeps out-of-gamut negatives).
+    Pq,
+}
+pub const SIGMOID_CENTER: f64 = 0.75;
+pub const SIGMOID_SLOPE: f64 = 6.5;
+/// `(offset, scale)` that make the logistic pass through (0,0) and (1,1).
+pub fn sigmoid_constants() -> (f64, f64) {
+    let offset = 1.0 / (1.0 + (SIGMOID_SLOPE * SIGMOID_CENTER).exp());
+    let scale = 1.0 / (1.0 + (SIGMOID_SLOPE * (SIGMOID_CENTER - 1.0)).exp()) - offset;
+    (offset, scale)
+}
+impl Domain {
+    pub fn forward(self, v: f64) -> f64 {
+        match self {
+            Domain::Linear => v,
+            Domain::Sigmoid { white } => {
+                let (offset, scale) = sigmoid_constants();
+                let x = (v / white).clamp(0.0, 1.0);
+                SIGMOID_CENTER - (1.0 / (x * scale + offset) - 1.0).ln() / SIGMOID_SLOPE
+            }
+            Domain::Pq => crate::color::pq_encode(v.abs()).copysign(v),
+        }
+    }
+    pub fn inverse(self, v: f64) -> f64 {
+        match self {
+            Domain::Linear => v,
+            Domain::Sigmoid { white } => {
+                let (offset, scale) = sigmoid_constants();
+                let y = v.clamp(0.0, 1.0);
+                white * (1.0 / (1.0 + (SIGMOID_SLOPE * (SIGMOID_CENTER - y)).exp()) - offset)
+                    / scale
+            }
+            Domain::Pq => crate::color::pq_decode(v.abs()).copysign(v),
+        }
     }
 }
 /// Center of output sample `out` in source coordinates for a `source`->`target` resize.

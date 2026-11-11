@@ -1,6 +1,6 @@
 //! Validated production geometry and bounded texture allocation plan (no Vulkan calls).
 use crate::{Error, Result};
-use rpv_image::{ColorSpec, Filter, GamutMapping, Target, ToneDomain, ToneMap};
+use rpv_image::{ColorSpec, Filter, Target, ToneDomain, ToneMap};
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packing {
@@ -30,7 +30,6 @@ pub struct Settings {
     pub filter: Filter,
     pub tone: ToneMap,
     pub tone_domain: ToneDomain,
-    pub gamut: GamutMapping,
     pub antiring: f32,
     pub dither: bool,
     pub deband: rpv_image::noise::Deband,
@@ -51,7 +50,10 @@ pub struct Plan {
     pub(crate) polar_scale: bool,
     /// 4:2:0 chroma is reconstructed with the same polar kernel.
     pub(crate) polar_chroma: bool,
-    pub(crate) perceptual: Option<rpv_image::tone::Perceptual>,
+    /// Light domain of the polar RGB pass (linear when there is none).
+    pub(crate) scale_domain: rpv_image::filter::Domain,
+    /// IPT matrices of the tone stage (ToneDomain::Ipt only).
+    pub(crate) ipt: Option<rpv_image::tone::Ipt>,
 }
 impl Plan {
     pub fn settings(&self) -> &Settings {
@@ -69,8 +71,11 @@ impl Plan {
     pub fn polar_chroma(&self) -> bool {
         self.polar_chroma
     }
-    pub fn perceptual(&self) -> Option<rpv_image::tone::Perceptual> {
-        self.perceptual
+    pub fn scale_domain(&self) -> rpv_image::filter::Domain {
+        self.scale_domain
+    }
+    pub fn ipt(&self) -> Option<rpv_image::tone::Ipt> {
+        self.ipt
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
@@ -116,8 +121,6 @@ impl Plan {
             || settings.color.bit_depth != s.depth
             || !settings.antiring.is_finite()
             || !(0.0..=1.0).contains(&settings.antiring)
-            || settings.gamut == GamutMapping::Perceptual
-                && settings.tone_domain != ToneDomain::Luminance
         {
             return Err(Error::Invalid("production source geometry/depth"));
         }
@@ -187,10 +190,22 @@ impl Plan {
         let polar_scale =
             polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
         let polar_chroma = polar && s.subsampling == [1, 1];
-        let perceptual = if settings.gamut == GamutMapping::Perceptual {
-            rpv_image::tone::Perceptual::new(transform.gamut_limit())
+        // libplacebo: sigmoidize SDR upscaling; never scale HDR in linear light.
+        let scale_domain = if !polar_scale {
+            rpv_image::filter::Domain::Linear
+        } else if matches!(settings.color.transfer, 16 | 18) {
+            rpv_image::filter::Domain::Pq
         } else {
-            None
+            rpv_image::filter::Domain::Sigmoid {
+                white: transform.reference().sdr_white_nits,
+            }
+        };
+        let ipt = match settings.tone_domain {
+            ToneDomain::Channel => None,
+            ToneDomain::Ipt => Some(
+                rpv_image::tone::Ipt::new(settings.target.primaries)
+                    .map_err(|_| Error::Invalid("production tone"))?,
+            ),
         };
         let mut float_extents = vec![if polar_scale {
             s.visible
@@ -250,7 +265,8 @@ impl Plan {
             scale_y,
             polar_scale,
             polar_chroma,
-            perceptual,
+            scale_domain,
+            ipt,
         })
     }
 }
@@ -330,7 +346,6 @@ pub(crate) mod tests {
             filter: Filter::CatmullRom,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Channel,
-            gamut: GamutMapping::Clip,
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
@@ -476,14 +491,20 @@ pub(crate) mod tests {
         s.source.subsampling = [1, 0];
         s.source.packing = Packing::Planar;
         assert!(!Plan::new(s, 0).unwrap().polar_chroma);
+        use rpv_image::filter::Domain;
+        // SDR polar scaling is sigmoidized, HDR is PQ-encoded, separable stays linear.
+        let p = Plan::new(polar([64, 48], [128, 96]), 0).unwrap();
+        assert!(matches!(p.scale_domain, Domain::Sigmoid { white } if white > 0.0));
+        let mut s = polar([64, 48], [128, 96]);
+        s.color.transfer = 16;
+        s.source_peak_nits = 1000.0;
+        assert_eq!(Plan::new(s, 0).unwrap().scale_domain, Domain::Pq);
+        let p = Plan::new(polar([128, 96], [64, 48]), 0).unwrap();
+        assert_eq!(p.scale_domain, Domain::Linear);
         let mut s = settings([64, 48], [128, 96]);
-        s.gamut = GamutMapping::Perceptual;
-        assert!(Plan::new(s.clone(), 0).is_err());
-        s.tone_domain = ToneDomain::Luminance;
-        // Same primaries: nothing to compress.
-        assert!(Plan::new(s.clone(), 0).unwrap().perceptual.is_none());
-        s.color.primaries = 9;
-        assert!(Plan::new(s, 0).unwrap().perceptual.is_some());
+        assert!(Plan::new(s.clone(), 0).unwrap().ipt.is_none());
+        s.tone_domain = ToneDomain::Ipt;
+        assert!(Plan::new(s, 0).unwrap().ipt.is_some());
     }
     #[test]
     fn full_resolution_overlay_canvas_and_letterbox_are_budgeted() {

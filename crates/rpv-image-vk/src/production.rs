@@ -292,13 +292,31 @@ impl Pipeline {
         out.params[19] = (siting[1] as f32).to_bits();
         out.params[34] =
             ((rpv_image::filter::EWA_RADIUS * rpv_image::filter::EWA_RADIUS) as f32).to_bits();
-        out.params[240] = u32::from(plan.settings.tone_domain == rpv_image::ToneDomain::Luminance);
-        if let Some(g) = plan.perceptual {
-            out.params[241] = 1;
-            out.params[242] = (g.threshold as f32).to_bits();
-            out.params[243] = (g.scale as f32).to_bits();
-            out.params[244] = (g.power as f32).to_bits();
-            out.params[245] = ((1.0 / g.power) as f32).to_bits();
+        out.params[234] =
+            ((rpv_image::filter::JINC_FIRST_ZERO * rpv_image::filter::JINC_FIRST_ZERO) as f32)
+                .to_bits();
+        // Polar light domain (free tone-block words): 232 = 0 linear, 1 sigmoid
+        // (233 = white nits), 2 signed PQ.
+        out.params[232] = match plan.scale_domain {
+            rpv_image::filter::Domain::Linear => 0,
+            rpv_image::filter::Domain::Sigmoid { white } => {
+                out.params[233] = (white as f32).to_bits();
+                1
+            }
+            rpv_image::filter::Domain::Pq => 2,
+        };
+        // IPT tone: words 214..223 RGB->LMS, 223..232 LMS->RGB (row-major), 240 enables.
+        if let Some(ipt) = plan.ipt {
+            out.params[240] = 1;
+            for (i, v) in ipt
+                .rgb_to_lms
+                .iter()
+                .chain(ipt.lms_to_rgb.iter())
+                .flatten()
+                .enumerate()
+            {
+                out.params[214 + i] = (*v as f32).to_bits();
+            }
         }
         out.params[62] = tables.len() as u32;
         out.params[63] = rpv_image::filter::EWA_INTERVALS as u32;

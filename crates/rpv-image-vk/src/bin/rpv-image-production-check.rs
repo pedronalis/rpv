@@ -1,5 +1,5 @@
 use rpv_image::{
-    ChromaLocation, Filter, GamutMapping, Range, Target, ToneDomain, ToneMap,
+    ChromaLocation, Filter, Range, Target, ToneDomain, ToneMap,
     color::Transform,
     filter::{self, Axis},
     tone::Curve,
@@ -68,14 +68,13 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         filter: Filter::CatmullRom,
         tone: ToneMap::Bt2390,
         tone_domain: ToneDomain::Channel,
-        gamut: GamutMapping::Clip,
         antiring: 1.0,
         dither: false,
         deband: Default::default(),
         measure_peak: false,
     }
 }
-/// The player's image path: polar upscaling, luminance tone and perceptual gamut.
+/// The player's image path: polar upscaling (sigmoid/PQ domain) and IPT tone.
 fn player_settings(
     src: [u32; 2],
     output: [u32; 2],
@@ -85,9 +84,8 @@ fn player_settings(
 ) -> Settings {
     let mut s = settings(src, output, packing, depth, kind);
     s.filter = Filter::EwaLanczos;
-    s.antiring = 0.8;
-    s.tone_domain = ToneDomain::Luminance;
-    s.gamut = GamutMapping::Perceptual;
+    s.antiring = 1.0;
+    s.tone_domain = ToneDomain::Ipt;
     s
 }
 fn polar_scale(s: &Settings) -> bool {
@@ -231,19 +229,13 @@ fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
         s.source_peak_nits
     };
     let curve = Curve::new(s.tone, source, s.target).unwrap();
-    let t = Transform::new(s.color, s.target).unwrap();
-    let (_, luma) = t.luma_coefficients();
-    let perceptual = if s.gamut == GamutMapping::Perceptual {
-        rpv_image::tone::Perceptual::new(t.gamut_limit())
-    } else {
-        None
-    };
+    let ipt = rpv_image::tone::Ipt::new(s.target.primaries).unwrap();
     Oracle {
         linear: linear
             .into_iter()
             .map(|rgb| {
-                if s.tone_domain == ToneDomain::Luminance {
-                    curve.map_luminance(rgb, luma, perceptual)
+                if s.tone_domain == ToneDomain::Ipt {
+                    curve.map_ipt(rgb, &ipt)
                 } else {
                     rgb.map(|v| curve.map_nits(v))
                 }
@@ -337,7 +329,16 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
         }
     }
     if polar_scale(s) {
-        let planes: [Vec<f64>; 3] = std::array::from_fn(|c| linear.iter().map(|v| v[c]).collect());
+        // SDR is sigmoidized, HDR scaled PQ-encoded (libplacebo's domains).
+        let domain = if matches!(s.color.transfer, 16 | 18) {
+            filter::Domain::Pq
+        } else {
+            filter::Domain::Sigmoid {
+                white: t.reference().sdr_white_nits,
+            }
+        };
+        let planes: [Vec<f64>; 3] =
+            std::array::from_fn(|c| linear.iter().map(|v| domain.forward(v[c])).collect());
         let mut out = vec![];
         for y in 0..dh {
             for x in 0..dw {
@@ -346,9 +347,11 @@ fn reference(s: &Settings, codes: &[Vec<f64>; 3], flat: bool) -> Oracle {
                     filter::polar_center(y, vh, dh),
                 ];
                 out.push(std::array::from_fn(|c| {
-                    polar
-                        .sample(&planes[c], [vw, vh], center, antiring)
-                        .unwrap()
+                    domain.inverse(
+                        polar
+                            .sample(&planes[c], [vw, vh], center, antiring)
+                            .unwrap(),
+                    )
                 }));
             }
         }
@@ -755,6 +758,68 @@ fn checked_history(
     final_check()?;
     Ok(report)
 }
+/// Offscreen crop proof: one capture source through the player's settings
+/// (EWA, light domain, IPT tone) into the 2560x1440 canvas the player fits it
+/// into, reading back only the requested crops as 8-bit RGB (no dither).
+/// Spec JSON: yuv, width, height, depth, sampling ("420"|"444"), matrix,
+/// primaries, transfer (H.273 codes), full_range, chroma ("left"|"topleft"),
+/// crops [[x0,y0,x1,y1],...] and out (raw RGB, crops concatenated).
+fn render_crops(spec: &str) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(spec)?)?;
+    let u = |k: &str| j[k].as_u64().ok_or(format!("spec {k}"));
+    let (w, h, depth) = (u("width")? as u32, u("height")? as u32, u("depth")? as u8);
+    let canvas = [2560u32, 1440];
+    let scale = (f64::from(canvas[0]) / f64::from(w)).min(f64::from(canvas[1]) / f64::from(h));
+    let output = [w, h].map(|n| (f64::from(n) * scale).round() as u32);
+    let mut s = player_settings([w, h], output, Packing::Planar, depth, 0);
+    s.source.subsampling = if j["sampling"] == "444" {
+        [0, 0]
+    } else {
+        [1, 1]
+    };
+    s.canvas = canvas;
+    s.origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
+    s.color.matrix = u("matrix")? as u16;
+    s.color.primaries = u("primaries")? as u16;
+    s.color.transfer = u("transfer")? as u16;
+    s.color.range = if j["full_range"] == true {
+        Range::Full
+    } else {
+        Range::Limited
+    };
+    s.color.chroma_location = Some(if j["chroma"] == "topleft" {
+        ChromaLocation::TopLeft
+    } else {
+        ChromaLocation::Left
+    });
+    s.target.bit_depth = 8;
+    s.dither = false;
+    let hdr = matches!(s.color.transfer, 16 | 18);
+    s.source_peak_nits = if hdr { 1000.0 } else { 203.0 };
+    s.measure_peak = hdr;
+    let bytes = std::fs::read(j["yuv"].as_str().ok_or("spec yuv")?)?;
+    let ctx = context()?;
+    let mut out = vec![];
+    for crop in j["crops"].as_array().ok_or("spec crops")? {
+        let c: Vec<u32> = crop
+            .as_array()
+            .ok_or("crop")?
+            .iter()
+            .map(|v| v.as_u64().unwrap_or(0) as u32)
+            .collect();
+        let positions: Vec<[u32; 2]> = (c[1]..c[3])
+            .flat_map(|y| (c[0]..c[2]).map(move |x| [x, y]))
+            .collect();
+        let plan = Plan::new(s.clone(), bytes.len() as u64)?;
+        let actual = production_proof::run(ctx.clone(), plan, &bytes, ID, &positions)?;
+        for px in &actual.encoded {
+            out.extend(px[..3].iter().map(|&v| v as u8));
+        }
+    }
+    std::fs::write(j["out"].as_str().ok_or("spec out")?, out)?;
+    ctx.check()?;
+    Ok(())
+}
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "tiny".into());
 
@@ -763,6 +828,9 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(path) = mode.strip_prefix("warm-native:") {
         return publish(&warm_check(path, true)?);
+    }
+    if let Some(path) = mode.strip_prefix("render:") {
+        return render_crops(path);
     }
     if mode == "history" {
         let ctx = context()?;
@@ -963,7 +1031,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         "targets" => cases.extend(target_cases()),
         "polar" => {
-            // Accuracy: polar chroma and RGB upscaling, luminance tone and perceptual gamut.
+            // Accuracy: polar chroma and RGB upscaling (sigmoid SDR, PQ HDR) and IPT tone.
             for (src, dst, packing, depth, kind) in [
                 ([33, 25], [65, 49], Packing::Planar, 8, 0),
                 ([31, 23], [100, 75], Packing::Nv12, 8, 1),
@@ -1026,6 +1094,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut max_abs = 0f64;
     let mut max_relative = 0f64;
     let mut max_lsb = 0f64;
+    let mut quant_reach = 0u64;
     let mut reports = vec![];
     for (index, (s, flat)) in cases.into_iter().enumerate() {
         let (mut codes, mut bytes) = fixture_pattern(&s, flat, mode == "fixed");
@@ -1194,7 +1263,25 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let a = (f64::from(actual.encoded[i][c]) / storage * levels).round();
                 let error = (a - q).abs();
                 max_lsb = max_lsb.max(error);
-                if error <= 1.0 {
+                // Polar mode: the code may also lie anywhere the linear tolerance
+                // reaches through the encoder (+-1 LSB). Near black the BT.1886
+                // slope turns ~1e-4 nit of FP32 LMS->RGB cancellation into a few
+                // LSB of an invisible level; the linear check above stays strict.
+                let reach = mode == "polar" && error > 1.0 && {
+                    let code = |delta: f64| {
+                        let mut rgb = e;
+                        rgb[c] += delta;
+                        (t.encode_rgb(rgb)[c].clamp(0.0, 1.0) * levels + noise + 0.5)
+                            .floor()
+                            .clamp(0.0, levels)
+                    };
+                    let (low, high) = (code(-limit), code(limit));
+                    a >= low.min(high) - 1.0 && a <= low.max(high) + 1.0
+                };
+                if reach {
+                    quant_reach += 1;
+                }
+                if error <= 1.0 || reach {
                     equal += 1;
                 } else {
                     different += 1;
@@ -1207,7 +1294,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         reports.push(serde_json::json!({"case":index,"filter":format!("{:?}",s.filter),"tone_domain":format!("{:?}",s.tone_domain),"packing":format!("{:?}",s.source.packing),"source":s.source.visible,"output":s.output,"transfer":s.color.transfer,"depth":s.source.depth,"different":different-before,"production_bytes":actual.production_bytes,"buffer_memory_types":actual.buffer_memory_types,"oracle_bytes":actual.oracle_bytes,"stage_ns":actual.stage_ns}));
     }
     let report = serde_json::to_string_pretty(
-        &serde_json::json!({"mode":mode,"shader_fma":{"enabled":ctx.shader_fma_enabled()},"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
+        &serde_json::json!({"mode":mode,"shader_fma":{"enabled":ctx.shader_fma_enabled()},"equal":equal,"different":different,"max_abs_nits":max_abs,"max_relative":max_relative,"max_lsb":max_lsb,"quant_within_linear_reach":quant_reach,"stages":["conversion","horizontal","vertical","tone","overlay","encode","readback"],"cases":reports}),
     )?;
     if let Some(path) = std::env::args().nth(2) {
         write_report(path, &report)?;
