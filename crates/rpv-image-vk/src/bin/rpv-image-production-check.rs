@@ -1167,8 +1167,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     1e-4 * e[c].abs()
                 };
                 if mode == "polar" {
-                    // FP32 polar accumulation: 1e-5 of full scale (0.01 LSB at 10 bits).
-                    limit = limit.max(1e-5 * s.target.peak_nits);
+                    // FP32 polar accumulation: 1e-5 of the full scale it sums in.
+                    // RGB sums run in source light (up to the source peak, before
+                    // tone mapping); 1e-5 of either scale is far below 1 LSB.
+                    limit = limit.max(1e-5 * s.target.peak_nits.max(s.source_peak_nits));
                 }
                 if a.is_finite() && error <= limit {
                     equal += 1;

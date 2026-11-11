@@ -566,7 +566,8 @@ mod tests {
         let normalized = workgroup_layout(&raw);
         assert_eq!(
             strides(&raw).len(),
-            4,
+            // Two storage arrays plus three workgroup arrays (chroma tiles, polar tile).
+            5,
             "negative control no longer reproduces Naga workgroup decoration"
         );
         assert_eq!(

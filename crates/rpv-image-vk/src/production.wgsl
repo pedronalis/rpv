@@ -88,6 +88,7 @@ fn wide_preload_uv(gid:vec2<u32>,local:u32) {
  }
  workgroupBarrier();
  let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
+ if params[17u]!=0u {polar_preload_uv(gid,local);}
  if params[9u]!=3u&&params[17u]==0u {
   for(var i=local;i<8u*(high-low+1u);i+=64u) {
    let x=min((gid.x/8u)*8u+i%8u+params[2u],params[2u]+params[4u]-1u);let y=low+i/8u;
@@ -216,10 +217,12 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
 }
 // Polar (EWA) Lanczos: knots over squared radius in the tables buffer,
 // linearly interpolated exactly as rpv_image::filter::Polar::weight.
-fn polar_weight(s:f32)->f32 {
- let r2=bitcast<f32>(params[34u]);if s>=r2 {return 0.0;}
- let n=params[63u];let u=max(s,0.0)*f32(n)/r2;let i=min(u32(u),n-1u);let t=u-f32(i);
- let a=bitcast<f32>(tables[params[62u]+i]);let b=bitcast<f32>(tables[params[62u]+i+1u]);
+struct PolarTable {r2:f32,n:u32,base:u32}
+fn polar_table()->PolarTable {return PolarTable(bitcast<f32>(params[34u]),params[63u],params[62u]);}
+fn polar_weight(k:PolarTable,s:f32)->f32 {
+ if s>=k.r2 {return 0.0;}
+ let u=max(s,0.0)*f32(k.n)/k.r2;let i=min(u32(u),k.n-1u);let t=u-f32(i);
+ let a=bitcast<f32>(tables[k.base+i]);let b=bitcast<f32>(tables[k.base+i+1u]);
  return a+t*(b-a);
 }
 // Floor of the exact rational center (out+.5)*source/target-.5 and its fraction.
@@ -228,47 +231,73 @@ fn polar_axis(o:u32,source:u32,goal:u32)->vec2<f32> {
  var base=num/den;if num<0&&base*den!=num {base-=1;}
  return vec2(f32(base),f32(num-base*den)/f32(den));
 }
-fn polar_rgb_at(x:i32,y:i32)->vec3<f32> {
- let at=vec2<i32>(clamp(x,0,i32(params[4u])-1),clamp(y,0,i32(params[5u])-1));
- return textureLoad(rgb_input,at,0).rgb;
+// Upscaling on both axes keeps an 8x8 output group within 16x16 input samples
+// (taps -3..+4 around bases that advance at most 7). Edge-clamped once here.
+var<workgroup> polar_tile:array<vec4<f32>,256>;
+fn polar_rgb_origin(gid:vec2<u32>)->vec2<i32> {
+ let x=polar_axis((gid.x/8u)*8u,params[4u],params[6u]);let y=polar_axis((gid.y/8u)*8u,params[5u],params[7u]);
+ return vec2(i32(x.x)-3,i32(y.x)-3);
 }
-fn polar_rgb(at:vec2<u32>)->vec3<f32> {
- let cx=polar_axis(at.x,params[4u],params[6u]);let cy=polar_axis(at.y,params[5u],params[7u]);
- let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(bx,by);
+// Every invocation reaches the barrier; only polar groups load.
+fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
+ if params[16u]!=0u {
+  let origin=polar_rgb_origin(gid);
+  for(var i=local;i<256u;i+=64u) {
+   let at=vec2<i32>(clamp(origin.x+i32(i%16u),0,i32(params[4u])-1),clamp(origin.y+i32(i/16u),0,i32(params[5u])-1));
+   polar_tile[i]=vec4(textureLoad(rgb_input,at,0).rgb,0.0);
+  }
+ }
+ workgroupBarrier();
+}
+fn polar_rgb_at(origin:vec2<i32>,x:i32,y:i32)->vec3<f32> {return polar_tile[(y-origin.y)*16+(x-origin.x)].rgb;}
+fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
+ let k=polar_table();let origin=polar_rgb_origin(gid);
+ let cx=polar_axis(gid.x,params[4u],params[6u]);let cy=polar_axis(gid.y,params[5u],params[7u]);
+ let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
  var sum=vec3<f32>(0.0);var total=0.0;
  for(var j=0;j<8;j++) {
-  let dy=f32(j-3)-cy.y;
+  let dy=f32(j-3)-cy.y;if dy*dy>=k.r2 {continue;}
   for(var i=0;i<8;i++) {
-   let dx=f32(i-3)-cx.y;let w=polar_weight(dx*dx+dy*dy);
-   if w!=0.0 {sum+=w*(polar_rgb_at(bx+i-3,by+j-3)-reference);total+=w;}
+   let dx=f32(i-3)-cx.y;let w=polar_weight(k,dx*dx+dy*dy);
+   if w!=0.0 {sum+=w*(polar_rgb_at(origin,bx+i-3,by+j-3)-reference);total+=w;}
   }
  }
  let result=reference+sum/total;
  let fx=bx+select(0,1,cx.y>0.0);let fy=by+select(0,1,cy.y>0.0);
- let a=polar_rgb_at(fx,by);let b=polar_rgb_at(bx,fy);let c=polar_rgb_at(fx,fy);
+ let a=polar_rgb_at(origin,fx,by);let b=polar_rgb_at(origin,bx,fy);let c=polar_rgb_at(origin,fx,fy);
  let lo=min(min(reference,a),min(b,c));let hi=max(max(reference,a),max(b,c));
  return mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u]));
 }
-fn polar_uv_at(x:i32,y:i32)->vec2<f32> {
- let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
- let cx=u32(clamp(x,0,w-1));let cy=u32(clamp(y,0,h-1));
- return vec2(sample_code(1u,cx,cy),sample_code(2u,cx,cy));
+// 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
+// after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.
+fn polar_uv_origin(gid:vec2<u32>)->vec2<i32> {
+ let x=(gid.x/8u)*8u+params[2u];let y=(gid.y/8u)*8u+params[3u];
+ return vec2(i32(floor((f32(x)-bitcast<f32>(params[18u]))*0.5))-3,i32(floor((f32(y)-bitcast<f32>(params[19u]))*0.5))-3);
 }
-fn polar_uv(pos:vec2<u32>)->vec2<f32> {
+fn polar_preload_uv(gid:vec2<u32>,local:u32) {
+ let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
+ for(var i=local;i<256u;i+=64u) {
+  let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
+  tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
+ }
+}
+fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {return tile_u[(y-origin.y)*16+(x-origin.x)];}
+fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
+ let k=polar_table();let origin=polar_uv_origin(gid);
  let cx=(f32(pos.x)-bitcast<f32>(params[18u]))*0.5;let cy=(f32(pos.y)-bitcast<f32>(params[19u]))*0.5;
  let fx=floor(cx);let fy=floor(cy);let tx=cx-fx;let ty=cy-fy;let bx=i32(fx);let by=i32(fy);
- let reference=polar_uv_at(bx,by);
+ let reference=polar_uv_at(origin,bx,by);
  var sum=vec2<f32>(0.0);var total=0.0;
  for(var j=0;j<8;j++) {
-  let dy=f32(j-3)-ty;
+  let dy=f32(j-3)-ty;if dy*dy>=k.r2 {continue;}
   for(var i=0;i<8;i++) {
-   let dx=f32(i-3)-tx;let w=polar_weight(dx*dx+dy*dy);
-   if w!=0.0 {sum+=w*(polar_uv_at(bx+i-3,by+j-3)-reference);total+=w;}
+   let dx=f32(i-3)-tx;let w=polar_weight(k,dx*dx+dy*dy);
+   if w!=0.0 {sum+=w*(polar_uv_at(origin,bx+i-3,by+j-3)-reference);total+=w;}
   }
  }
  let result=reference+sum/total;
  let ex=bx+select(0,1,tx>0.0);let ey=by+select(0,1,ty>0.0);
- let a=polar_uv_at(ex,by);let b=polar_uv_at(bx,ey);let c=polar_uv_at(ex,ey);
+ let a=polar_uv_at(origin,ex,by);let b=polar_uv_at(origin,bx,ey);let c=polar_uv_at(origin,ex,ey);
  let lo=min(min(reference,a),min(b,c));let hi=max(max(reference,a),max(b,c));
  return mix(result,clamp(result,lo,hi),bitcast<f32>(params[13u]));
 }
@@ -342,6 +371,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   workgroupBarrier();for(var bin=local;bin<256u;bin+=64u){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}return;
  }
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
+ if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
@@ -351,7 +381,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   case 0u:{
    let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
    if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
-   else if params[17u]!=0u {let uv=polar_uv(pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
+   else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
