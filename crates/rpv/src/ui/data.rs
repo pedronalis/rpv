@@ -472,6 +472,26 @@ pub struct ScreenFacts {
     pub height: u32,
     pub refresh_hz: Option<f64>,
     pub hdr: bool,
+    /// Refreshes that repeated an image while playing this file (see
+    /// [`crate::timing::MissedRefreshes`]); told only when there are some.
+    pub missed: u64,
+}
+
+/// "1 quadro perdido", "1.204 quadros perdidos".
+pub fn missed_text(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push('.');
+        }
+        grouped.push(digit);
+    }
+    if count == 1 {
+        format!("{grouped} quadro perdido")
+    } else {
+        format!("{grouped} quadros perdidos")
+    }
 }
 
 /// File size in binary units labelled as people read them: "524 MB", "1,4 GB".
@@ -570,6 +590,7 @@ pub fn info_rows(facts: &MediaFacts) -> Vec<InfoRow> {
             detail: join(vec![
                 s.refresh_hz.map(|hz| format!("{} Hz", decimal(hz, 2))),
                 Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
+                (s.missed > 0).then(|| missed_text(s.missed)),
             ]),
         });
     }
@@ -872,6 +893,7 @@ mod tests {
                 height: 1440,
                 refresh_hz: Some(165.0),
                 hdr: false,
+                missed: 0,
             }),
         };
         // The mockup rounded the size up; the file has 548 928 626 bytes, 523.5 MiB.
@@ -906,6 +928,19 @@ mod tests {
         );
         assert_eq!(rows[3].value, "Sem legenda");
         assert_eq!(rows[4].detail.as_deref(), Some("SDR"));
+        // Frames that missed their refresh are told after the screen, only when there are some.
+        less.screen.as_mut().unwrap().missed = 3;
+        assert_eq!(
+            info_rows(&less)[4].detail.as_deref(),
+            Some("SDR · 3 quadros perdidos")
+        );
+        more.screen.as_mut().unwrap().missed = 1;
+        assert_eq!(
+            info_rows(&more)[4].detail.as_deref(),
+            Some("165 Hz · SDR · 1 quadro perdido")
+        );
+        assert_eq!(missed_text(1204), "1.204 quadros perdidos");
+        assert_eq!(missed_text(1_000_000), "1.000.000 quadros perdidos");
         less.has_subtitles = false;
         assert!(info_rows(&less).iter().all(|r| r.label != "Legenda"));
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));

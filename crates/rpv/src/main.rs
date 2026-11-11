@@ -529,6 +529,7 @@ impl App {
                 self.preroll = true;
                 if let Some(g) = &mut self.gpu {
                     g.video_pts = None;
+                    g.missed = Default::default();
                     self.preroll_start_id = g.present_id + 1;
                 }
             }
@@ -632,6 +633,7 @@ impl App {
                                     .known_refresh_ns()
                                     .map(|ns| (1e11 / ns as f64).round() / 100.0),
                                 hdr: gpu.output_hdr(),
+                                missed: gpu.missed.count(),
                             },
                         )
                     });
