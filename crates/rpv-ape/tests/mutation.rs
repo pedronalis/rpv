@@ -104,7 +104,10 @@ fn campaign(duration: Duration) {
     let start = Instant::now();
     let (mut runs, mut accepted, mut rejected, mut mutations, mut files) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
-    while start.elapsed() < duration {
+    // A loaded host can finish the time box before both outcomes appear; extend it, bounded.
+    while start.elapsed() < duration
+        || ((accepted == 0 || rejected == 0) && start.elapsed() < duration * 10)
+    {
         let (ape, file) = &corpus[next(&mut state) as usize % corpus.len()];
         let whole_file = next(&mut state).is_multiple_of(16);
         let mut data = if whole_file {
