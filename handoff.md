@@ -11,7 +11,8 @@
 - O Vicinae registrou o Pedro abrindo o rpv às 10h15, antes da instalação da H1 (aquela versão ainda fechava sem arquivo).
 - **H4 fechada; tela inicial PRONTA (H1–H4 `[x]`).** Larguras 1080/2160 conferidas; `main` = d86caf5 (avanço direto de `feat/tela-inicial`); Vicinae no isolado mostra o ícone e abre a tela inicial. Capturas: https://claude.ai/artifact/SuEbFrxDA5SkHsvNrzkBo4
 - **Instalado 12/11 ~11h20 a partir de `main` d86caf5** (mesmo binário de 98fbb61: só testes mudaram), SHA rpv `5601a588…`, timing-check `c2a527a9…`, sem FFmpeg.
-- Estacionamento: a legenda da tela entra na miniatura; soltar a pasta raiz de uma série com "Extras" abre o Extras se ele vier antes de "Season 1" no nome; aceitar arrasto "mover" foi recusado (risco de o gerenciador apagar o original).
+- **Correção 12/11 ~11h40 (pedido do Pedro: "não tá aparecendo a thumb dos outros ali"):** recente sem miniatura guardada ganha uma decodificada em software na posição onde parou, em segundo plano e com prioridade baixa, e passa a ficar guardada. No isolado, com a lista real e o cache vazio, Black Clover 03 e Bokurano 18 apareceram em menos de 3 s. **Instalado a partir de `main` dfe4e0d**, SHA rpv `a3402b41…` (anterior `5601a588…`).
+- Estacionamento: a legenda da tela entra na miniatura guardada ao sair (a decodificada não tem legenda); soltar a pasta raiz de uma série com "Extras" abre o Extras se ele vier antes de "Season 1" no nome; aceitar arrasto "mover" foi recusado (risco de o gerenciador apagar o original).
 
 ## Interface — 11/11
 
