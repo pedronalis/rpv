@@ -43,6 +43,42 @@ mod tests {
         assert_eq!(names, ["01 a.mp3", "02 b.FLAC", "03 c.m4a", "04.mkv"]);
     }
     #[test]
+    fn a_drop_plays_the_first_file_or_the_first_episode_of_the_folder() {
+        let dir = std::env::temp_dir().join(format!("rpv-dropped-{}", std::process::id()));
+        let show = dir.join("Show");
+        let seasons = dir.join("Seasons");
+        for d in [&show, &seasons.join("Season 2"), &seasons.join("Season 1")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for file in [
+            show.join("10.mkv"),
+            show.join("2.mkv"),
+            show.join("._2.mkv"),
+            show.join("cover.jpg"),
+            seasons.join("Season 1/01.mkv"),
+            seasons.join("Season 2/01.mkv"),
+            dir.join("notes.txt"),
+        ] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let got = [
+            dropped(&[dir.join("notes.txt"), show.join("10.mkv")]),
+            dropped(std::slice::from_ref(&show)),
+            dropped(std::slice::from_ref(&seasons)),
+            dropped(&[dir.join("notes.txt"), dir.join("missing.mkv")]),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            got,
+            [
+                Some(show.join("10.mkv")),
+                Some(show.join("2.mkv")),
+                Some(seasons.join("Season 1/01.mkv")),
+                None,
+            ]
+        );
+    }
+    #[test]
     fn recent_files_come_newest_first_without_missing_files() {
         let dir = std::env::temp_dir().join(format!("rpv-recent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -186,28 +222,62 @@ const PLAYABLE: &[&str] = &[
     "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "ape", "wv", "tta",
     "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
 ];
-pub fn siblings(path: &Path) -> Result<Vec<PathBuf>> {
+/// A media file by its extension; hidden names are not (`._01.mkv` is the Mac's resource
+/// fork beside `01.mkv` on a drive it once wrote).
+fn playable(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
+        && path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| PLAYABLE.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+fn by_name(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        natural_cmp(
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    });
+}
+/// The playable files of `dir`, in episode order.
+fn playable_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(
-        path.parent()
-            .ok_or_else(|| Error::Invalid("no parent".into()))?,
-    )? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_file()
-            && path.extension().is_some_and(|e| {
-                PLAYABLE.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
-            })
-        {
+        if playable(&path) {
             files.push(path);
         }
     }
-    files.sort_by(|a, b| {
-        natural_cmp(
-            &a.file_name().unwrap().to_string_lossy(),
-            &b.file_name().unwrap().to_string_lossy(),
-        )
-    });
+    by_name(&mut files);
     Ok(files)
+}
+pub fn siblings(path: &Path) -> Result<Vec<PathBuf>> {
+    playable_in(
+        path.parent()
+            .ok_or_else(|| Error::Invalid("no parent".into()))?,
+    )
+}
+/// What files dropped on the player play: the first playable file, or the first episode of
+/// the first folder, looking one level into its subfolders ("Season 1") when it has none.
+pub fn dropped(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find_map(|path| {
+        if !path.is_dir() {
+            return playable(path).then(|| path.clone());
+        }
+        if let Some(first) = playable_in(path).ok()?.into_iter().next() {
+            return Some(first);
+        }
+        let mut folders: Vec<_> = fs::read_dir(path)
+            .ok()?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        by_name(&mut folders);
+        folders
+            .iter()
+            .find_map(|f| playable_in(f).ok()?.into_iter().next())
+    })
 }
 #[derive(Clone, Debug)]
 pub struct Position {

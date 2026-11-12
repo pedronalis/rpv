@@ -196,6 +196,15 @@ struct App {
     /// The file picker's answer while it is open, and whether the player was in full screen
     /// when it opened: Hyprland takes the full screen away for the picker's window.
     picker: Option<(std::sync::mpsc::Receiver<Option<std::path::PathBuf>>, bool)>,
+    /// Files dropped on the window on Wayland; winit takes them on X11 and Windows.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    drops: Option<rpv::dnd::Drops>,
+    /// Files are being dragged over the window, with the episode a drop would open once the
+    /// source has said which files they are.
+    dragging: Option<Option<rpv::ui::Episode>>,
+    /// The files winit has said are over the window (X11, Windows): it names them one event
+    /// each, and drops them one event each.
+    hovered: Option<Vec<std::path::PathBuf>>,
     error: Option<String>,
 }
 
@@ -618,7 +627,26 @@ impl App {
             w.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         self.picker = None;
-        let Some(path) = path.and_then(|p| p.canonicalize().ok()) else {
+        if let Some(path) = path {
+            self.play_chosen(path);
+        }
+    }
+    /// Files dragged over the window: the drop screen names the episode a drop would open,
+    /// once known.
+    fn drag_over(&mut self, file: Option<&std::path::Path>) {
+        self.dragging = Some(file.map(rpv::ui::episode::of_path));
+    }
+    /// Files let go over the window: `file` (the first playable one, or the first episode of
+    /// a folder) opens in place of the start screen or of the playing file.
+    fn drop_file(&mut self, file: Option<std::path::PathBuf>) {
+        self.dragging = None;
+        if let Some(path) = file {
+            self.play_chosen(path);
+        }
+    }
+    /// Opens a file the user chose with the picker or a drop.
+    fn play_chosen(&mut self, path: std::path::PathBuf) {
+        let Ok(path) = path.canonicalize() else {
             return;
         };
         if self.home.is_some() {
@@ -1194,7 +1222,15 @@ impl App {
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
-                    Some(home_frame(home))
+                    Some(home_frame(home, self.dragging.as_ref()))
+                } else if let Some(file) = &self.dragging {
+                    Some(rpv::overlay::UiFrame {
+                        state: Default::default(),
+                        data: rpv::ui::UiData {
+                            dragging: Some(file.clone()),
+                            ..Default::default()
+                        },
+                    })
                 } else if visible || self.ui.notice_at(now).is_some() || self.ui.next.is_some() {
                     let file = self
                         .ui_file
@@ -1435,7 +1471,7 @@ impl App {
         } else if let Some(home) = &self.home {
             // Nothing open behind the start screen: it draws over a black picture.
             let screen = gpu.extent();
-            let interface = home_frame(home);
+            let interface = home_frame(home, self.dragging.as_ref());
             let key = format!(
                 "inicio:{}x{}:{:?}",
                 screen.width, screen.height, interface.data
@@ -1753,11 +1789,12 @@ fn ui_frame(
 }
 
 /// The start screen as the interface draws it.
-fn home_frame(home: &Home) -> rpv::overlay::UiFrame {
+fn home_frame(home: &Home, dragging: Option<&Option<rpv::ui::Episode>>) -> rpv::overlay::UiFrame {
     rpv::overlay::UiFrame {
         state: Default::default(),
         data: rpv::ui::UiData {
             home: Some(home.view()),
+            dragging: dragging.cloned(),
             ..Default::default()
         },
     }
@@ -1827,6 +1864,14 @@ impl ApplicationHandler for App {
             Err(e) => return self.fail(el, e),
         };
         window.set_cursor_visible(false);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(&window)
+            && let winit::raw_window_handle::RawDisplayHandle::Wayland(wayland) = display.as_raw()
+        {
+            // SAFETY: winit's display lives until the event loop ends; `exiting` drops the
+            // listener first.
+            self.drops = Some(unsafe { rpv::dnd::Drops::new(wayland.display.as_ptr()) });
+        }
         match gpu::Gpu::new(
             &window,
             self.opts.log_timing.is_some(),
@@ -1938,14 +1983,52 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => self.frame(el),
+            WindowEvent::HoveredFile(path) => {
+                let hovered = self.hovered.get_or_insert_default();
+                hovered.push(path);
+                match rpv::controls::dropped(hovered) {
+                    Some(file) => self.drag_over(Some(&file)),
+                    None => self.dragging = None,
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered = None;
+                self.dragging = None;
+            }
+            // The first drop takes the files named over the window; the drops after it are the
+            // same files.
+            WindowEvent::DroppedFile(path) => {
+                if let Some(mut files) = self.hovered.take() {
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                    self.drop_file(rpv::controls::dropped(&files));
+                }
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
         self.picked_file();
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        for drag in self.drops.as_mut().map_or(Vec::new(), |d| d.poll()) {
+            match drag {
+                rpv::dnd::Drag::Over(file) => self.drag_over(file.as_deref()),
+                rpv::dnd::Drag::Left => self.dragging = None,
+                rpv::dnd::Drag::Dropped(file) => self.drop_file(file),
+            }
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // The listener shares winit's display, which closes with the event loop.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.drops = None;
         }
     }
 }
@@ -2042,6 +2125,10 @@ fn main() -> ExitCode {
         home,
         black: None,
         picker: None,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        drops: None,
+        dragging: None,
+        hovered: None,
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,

@@ -316,6 +316,11 @@ pub fn layout(
         items: Vec::new(),
         hits: Vec::new(),
     };
+    // The start and drop screens keep the mockup's proportions on a window narrower than
+    // 16:9: Hyprland tiles the player beside the file manager a file is dragged from.
+    if data.home.is_some() || data.dragging.is_some() {
+        p.scale = p.scale.min(p.width / 2560.0);
+    }
     let (w, h) = (p.width, p.height);
     if let Some(file) = &data.dragging {
         // Over the start screen's first page, the drop screen keeps its black.

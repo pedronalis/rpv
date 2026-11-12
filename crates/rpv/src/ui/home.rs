@@ -5,7 +5,9 @@
 //! file; while a file is dragged over the window, the drop screen.
 //!
 //! Measures are the mockup's on its 2560 x 1440 page, scaled by the screen height like the
-//! controls. Baselines follow [`super::layout`]'s rule for Chrome's line boxes.
+//! controls, or by the width on a narrower window (the player tiled beside the file manager
+//! a file is dragged from), where the newest file and the row keep to the bottom. Baselines
+//! follow [`super::layout`]'s rule for Chrome's line boxes.
 
 use super::data::{HomeView, Recent, time_text};
 use super::draw::{GradientDir, Shape, rgba, white};
@@ -23,6 +25,12 @@ const ROW_BASELINE: f32 = 1356.0;
 const CARD: f32 = 288.0;
 const CARD_GAP: f32 = 36.0;
 const EDGE: f32 = 96.0;
+
+/// Screen row of the mockup's row `design`, counted from the screen's bottom: the same as
+/// `p.v(design)` on a 16:9 screen.
+fn y(p: &Page, design: f32) -> f32 {
+    p.height - p.v(1440.0 - design)
+}
 
 /// The start screen over the picture of the newest unfinished file, or the first one.
 pub(super) fn layout(p: &mut Page, home: &HomeView, measure: &mut Measure) {
@@ -69,7 +77,7 @@ fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure
     let mut x = row_left;
     for (i, recent) in others.iter().enumerate() {
         recent_card(p, x, recent, measure);
-        let rect = p.rect(x, p.v(1149.0), x + p.v(CARD), p.v(1365.0));
+        let rect = p.rect(x, y(p, 1149.0), x + p.v(CARD), y(p, 1365.0));
         p.hit(rect, 0.0, Action::OpenRecent(i + 1));
         x += p.v(CARD + CARD_GAP);
     }
@@ -79,7 +87,7 @@ fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure
 /// `.hero`: number, "de N", series over the title, then play, the line and the time. Text
 /// stops at `right`, where the row of recent files begins.
 fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
-    let baseline = p.v(HERO_BASELINE);
+    let baseline = y(p, HERO_BASELINE);
     let mut x = p.v(EDGE);
     let e = &recent.episode;
     if let Some(n) = e.numero {
@@ -108,18 +116,18 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
     if let Some(series) = series {
         let style = p.style(46.0, 500.0, white(1.0)).italic();
         let series = fit(series, &style, room, measure);
-        p.text(style, &series, x, p.v(1091.0), 0.0);
+        p.text(style, &series, x, y(p, 1091.0), 0.0);
     }
     let style = p.style(124.0, 370.0, white(1.0)).opsz(72.0);
     let title = fit(title, &style, room, measure);
     p.text(style, &title, x, baseline, p.v(-0.012 * 124.0));
 
     // `.go`: play, the 600 px line with its dot, "01:04 / 23:17".
-    let center = p.v(1342.0);
+    let center = y(p, 1342.0);
     p.icon(icons::PLAY, p.v(86.0), center, 76.0, 3.0);
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
         let (left, line) = (p.v(192.0), p.v(600.0));
-        let (top, bottom) = (p.v(1339.5), p.v(1344.5));
+        let (top, bottom) = (y(p, 1339.5), y(p, 1344.5));
         // White at 30 % over black at 40 %.
         p.fill(left, top, left + line, bottom, rgba(132, 132, 132, 0.58));
         let at = left + line * (recent.position / duration).clamp(0.0, 1.0) as f32;
@@ -135,29 +143,29 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
         let elapsed = time_text(recent.position, Some(duration));
         let x = p.v(828.0);
         let advance = measure(&style, &elapsed, 0.0);
-        p.text(style, &elapsed, x, p.v(ROW_BASELINE), 0.0);
+        p.text(style, &elapsed, x, y(p, ROW_BASELINE), 0.0);
         let style = p.style(32.0, 450.0, white(DIM));
         let total = format!("/ {}", time_text(duration, Some(duration)));
         p.text(
             style,
             &total,
             x + advance + p.v(12.0),
-            p.v(ROW_BASELINE),
+            y(p, ROW_BASELINE),
             0.0,
         );
     }
-    let rect = p.rect(p.v(86.0), p.v(1040.0), right, p.v(1384.0));
+    let rect = p.rect(p.v(86.0), y(p, 1040.0), right, y(p, 1384.0));
     p.hit(rect, 0.0, Action::Continue);
 }
 
 /// `.card`: a dark picture with the line of where the file was left, and "01 Ao Ashi".
 fn recent_card(p: &mut Page, x: f32, recent: &Recent, measure: &mut Measure) {
-    let (top, bottom) = (p.v(1149.0), p.v(1311.0));
+    let (top, bottom) = (y(p, 1149.0), y(p, 1311.0));
     let picture = p.rect(x, top, x + p.v(CARD), bottom);
     p.shape(Shape::solid(picture, p.v(4.0), white(0.07)));
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
         // `.rail`: white at 34 % over black at 55 %, along the picture's bottom.
-        let top = p.v(1306.0);
+        let top = y(p, 1306.0);
         p.fill(x, top, x + p.v(CARD), bottom, rgba(123, 123, 123, 0.703));
         let at = x + p.v(CARD) * (recent.position / duration).clamp(0.0, 1.0) as f32;
         p.fill(x, top, at, bottom, white(1.0));
@@ -168,7 +176,7 @@ fn recent_card(p: &mut Page, x: f32, recent: &Recent, measure: &mut Measure) {
 /// `.cap`: the number in 34 px and the series in italic 28 px; a file without a number shows
 /// its title.
 fn caption(p: &mut Page, e: &Episode, x: f32, measure: &mut Measure) {
-    let baseline = p.v(ROW_BASELINE);
+    let baseline = y(p, ROW_BASELINE);
     let room = p.v(CARD);
     let rest = e.serie.as_deref().or(e.titulo.as_deref()).unwrap_or("");
     let style = p.style(34.0, 400.0, white(1.0));
@@ -188,21 +196,21 @@ fn caption(p: &mut Page, e: &Episode, x: f32, measure: &mut Measure) {
 
 /// `.card.open`: the folder and "Abrir O".
 fn open_card(p: &mut Page, x: f32, measure: &mut Measure) {
-    let picture = p.rect(x, p.v(1148.0), x + p.v(CARD), p.v(1310.0));
+    let picture = p.rect(x, y(p, 1148.0), x + p.v(CARD), y(p, 1310.0));
     p.shape(Shape::solid(picture, p.v(4.0), white(0.07)));
     p.icon_colored(
         icons::FOLDER,
         x + p.v(114.0),
-        p.v(1229.0),
+        y(p, 1229.0),
         60.0,
         3.0,
         white(DIM),
     );
     let style = p.style(28.0, 400.0, white(DIM));
     let advance = measure(&style, "Abrir", 0.0);
-    p.text(style, "Abrir", x, p.v(ROW_BASELINE), 0.0);
-    key(p, x + advance + p.v(14.0), p.v(1326.0), measure);
-    let rect = p.rect(x, p.v(1148.0), x + p.v(CARD), p.v(1366.0));
+    p.text(style, "Abrir", x, y(p, ROW_BASELINE), 0.0);
+    key(p, x + advance + p.v(14.0), y(p, 1326.0), measure);
+    let rect = p.rect(x, y(p, 1148.0), x + p.v(CARD), y(p, 1366.0));
     p.hit(rect, 0.0, Action::OpenPicker);
 }
 
@@ -354,32 +362,49 @@ mod tests {
     #[test]
     fn the_start_screen_continues_opens_recent_files_and_the_picker() {
         let data = home(crate::ui::Screen::Inicio);
-        for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
+        // The last one: the player tiled beside the file manager on a 2560 x 1440 screen.
+        for (width, height) in [
+            (2560, 1440),
+            (1920, 1080),
+            (3840, 2160),
+            (1280, 1024),
+            (1253, 1398),
+        ] {
             let (items, hits) = layout(&Default::default(), &data, (width, height), &mut fixed);
-            let s = height as f32 / 1440.0;
-            let at = |x: f32, y: f32| hit(&hits, x, y).map(|h| h.action);
+            let s = (height as f32 / 1440.0).min(width as f32 / 2560.0);
+            let row = |design: f32| height as f32 - (1440.0 - design) * s;
+            let at = |x: f32, y: f32| hit(&hits, x, row(y)).map(|h| h.action);
             // Play, the number and the title continue the newest file.
-            assert_eq!(at(124.0 * s, 1342.0 * s), Some(Action::Continue));
-            assert_eq!(at(200.0 * s, 1150.0 * s), Some(Action::Continue));
+            assert_eq!(at(124.0 * s, 1342.0), Some(Action::Continue));
+            assert_eq!(at(200.0 * s, 1150.0), Some(Action::Continue));
             // The cards, anchored to the right edge: Ao Ashi, Black Clover, "Abrir".
             let right = width as f32 - 96.0 * s;
             let card = |n: f32| right - (288.0 * (3.0 - n) + 36.0 * (2.0 - n) - 144.0) * s;
-            assert_eq!(at(card(0.0), 1230.0 * s), Some(Action::OpenRecent(1)));
-            assert_eq!(at(card(1.0), 1230.0 * s), Some(Action::OpenRecent(2)));
-            assert_eq!(at(card(2.0), 1230.0 * s), Some(Action::OpenPicker));
-            assert_eq!(at(width as f32 / 2.0, 300.0 * s), None);
+            assert_eq!(at(card(0.0), 1230.0), Some(Action::OpenRecent(1)));
+            assert_eq!(at(card(1.0), 1230.0), Some(Action::OpenRecent(2)));
+            assert_eq!(at(card(2.0), 1230.0), Some(Action::OpenPicker));
+            assert_eq!(hit(&hits, width as f32 / 2.0, 300.0 * s), None);
+            // The newest file's area ends before the first card on every shape of screen.
+            let continue_right = hits
+                .iter()
+                .find(|h| h.action == Action::Continue)
+                .map(|h| h.rect.x + h.rect.w as i32)
+                .unwrap();
+            assert!((continue_right as f32) < card(0.0) - 144.0 * s);
             let words = texts(&items);
-            for word in ["r", "p", "v", "18", "de 24", "Bokurano", "01:04", "/ 23:17"] {
+            for word in ["r", "p", "v", "18", "de 24", "Bokurano", "Realidade"] {
                 assert!(words.contains(&word), "{word} in {words:?}");
             }
-            // A 5:4 screen leaves the title little room before the cards: it is cut.
-            let title = if width * 9 == height * 16 {
-                "Realidade"
-            } else {
-                "Re…"
-            };
-            assert!(words.contains(&title), "{title} in {words:?}");
-            for word in ["01", "Ao Ashi", "03", "Black Clover", "Abrir", "O"] {
+            for word in [
+                "01:04",
+                "/ 23:17",
+                "01",
+                "Ao Ashi",
+                "03",
+                "Black Clover",
+                "Abrir",
+                "O",
+            ] {
                 assert!(words.contains(&word), "{word} in {words:?}");
             }
         }

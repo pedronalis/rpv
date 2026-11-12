@@ -76,7 +76,8 @@ cpal = "0.17"
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
 
 [target.'cfg(unix)'.dependencies]
-wayland-client = "0.31.15"
+# `system`: the drop listener shares winit's connection (see dnd.rs).
+wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 libc = "0.2"
 
