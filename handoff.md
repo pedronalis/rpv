@@ -4,7 +4,9 @@
 - **H1 fechada na branch `feat/tela-inicial`** (69c396e, de `main` 323ad6a): rpv sem arquivo abre a tela inicial sobre o recente mais novo pausado; Enter/espaço continuam, `o` abre o zenity, cliques nos cartões e no "Abrir". Gate: 279+39+… testes, Clippy `-D warnings`, fmt. Isolado: Ao Ashi 01 em 02:00 / 24:30 com Black Clover 03 e Bokurano 18 ao lado; Enter continuou com legenda (`retomada=120.782`); seletor abre e a tela cheia volta ao cancelar. Fidelidade: primeira 0,02 %, arraste 0,03 %, início com todos os blocos a ≤1 px (o fundo é de outro quadro e as miniaturas são da H3). Revisor independente: só a bolinha do logo do canto mais clara (corrigida na mesma branch).
 - **Instalado 12/11 ~10h40 a partir de `feat/tela-inicial` 63ccbd3** (base `main` 323ad6a, a instalada antes), SHA rpv `8a17a49b…`, timing-check `10ee434e…`, sem FFmpeg. Anterior: `main` 323ad6a (`579d4222…`).
 - A recaptura com a correção do logo esperou a placa de vídeo liberar memória (estava com 11,7 de 12 GB por outros projetos: sussurro, jarvis/omnivoice, 14 filmcraft-cli); refeita às 10h39 com a bolinha no tom do ícone. Com a placa cheia daquele jeito, o rpv pode não abrir.
-- Falta: H2 (arrastar e soltar), H3 (miniaturas), H4 (larguras, Vicinae com ícone). Ícone no Vicinae: serviço reiniciado de manhã, ainda não conferido.
+- **H2 fechada (368cc97):** arrastar do Quack para o rpv abre o arquivo ou o primeiro episódio da pasta, na tela inicial e durante a reprodução; testado de verdade no isolado. Tela inicial agora escala pela largura quando o rpv fica em meia tela ao lado do Quack. /code-review high: 6 de 8 corrigidos (recusados: aceitar "mover", preferir "Season 1" a "Extras").
+- **Instalado 12/11 ~11h05 a partir de `feat/tela-inicial` 368cc97** (base: a instalada antes, 63ccbd3 da mesma branch), SHA rpv `7e07baea…`, timing-check `385bcf03…`, sem FFmpeg.
+- Falta: H3 (miniaturas), H4 (larguras, Vicinae com ícone). Ícone no Vicinae: ainda não conferido.
 
 ## Interface — 11/11
 

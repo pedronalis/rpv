@@ -35,9 +35,13 @@ Objetivo: `rpv` aberto sem arquivo (pelo Vicinae) passa a mostrar a tela inicial
   - Feito 12/11: 279 testes da biblioteca e os do binário verdes; no isolado, `rpv` sem arquivo mostrou o Ao Ashi 01 em 02:00 / 24:30 com os outros dois recentes, e o Enter continuou com legenda (`retomada=120.782`). O "Abrir" abriu o seletor; o Hyprland tira a tela cheia do rpv enquanto ele está aberto, e o rpv volta à tela cheia quando o seletor fecha. A primeira tela real saiu igual à captura de teste, pixel a pixel.
   - Recente sem miniatura aparece como bloco escuro, sem número (o número já está na legenda embaixo).
   - O teto de tamanho de letra do `rpv-text` subiu de 256 para 1024 px: o número do episódio tem 354 px numa tela de 2160 linhas.
-- [ ] H2. 🔍 Arrastar e soltar (motor novo no Wayland): `rpv::dnd`, estado `arraste` e troca de vídeo ao soltar.
+- [x] H2. 🔍 Arrastar e soltar (motor novo no Wayland): `rpv::dnd`, estado `arraste` e troca de vídeo ao soltar.
   - Prova: teste do parser de `text/uri-list` (`file://`, percent-encoding, pasta); captura `arraste`; teste real no isolado arrastando um arquivo de um gerenciador de arquivos com o mouse virtual. Se não der para arrastar no isolado, o Pedro testa uma vez na máquina dele.
   - Custo: ~10 min de CPU e ~3 min de isolado.
+  - Feito 12/11 (368cc97): no isolado, arrastando do Quack com o mouse virtual, a tela "Solte para assistir" mostrou "02 Ao Ashi"; sair sem soltar a tirou; soltar abriu o Ao Ashi 02 da tela inicial; durante a reprodução, soltar trocou para o 04; soltar a pasta S2 abriu "01 Ao Ashi Season 2". A posição do episódio anterior foi gravada (na cópia do isolado).
+  - A lista de arquivos é lida e resolvida numa thread; fonte que não responde em 5 s é largada. Arquivo oculto (`._01.mkv` do Mac) não conta, nem no próximo/anterior. No X11 e no Windows, os arquivos do winit viram um lote só.
+  - Achado no teste real: com o Quack aberto, o Hyprland põe o rpv em meia tela (1253×1398) e a tela inicial se sobrepunha. Agora a tela inicial e a de soltar escalam pela largura em janela mais estreita que 16:9, com o recente e a fileira presos embaixo.
+  - /code-review high: 8 achados, 6 corrigidos. Recusados: aceitar "mover" (um gerenciador pode apagar o original depois de um "mover"); preferir "Season 1" a "Extras" ao soltar a pasta raiz (as pastas do Pedro são S1/S2).
 - [ ] H3. Miniaturas dos recentes: leitura do quadro ao gravar a posição, cache e desenho na tela inicial.
   - Prova: teste de ida e volta do arquivo `.rgb`; abrir e fechar um episódio no isolado e conferir a miniatura na captura `inicio`.
   - Custo: ~10 min de CPU e ~3 min de isolado.
