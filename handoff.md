@@ -9,7 +9,9 @@
 - **H3 fechada (98fbb61):** os cartões da tela inicial mostram o último quadro visto de cada recente (cache em `~/.cache/rpv/quadros`). Só aparece para o que for visto a partir desta versão. Limite: a legenda da tela entra na miniatura.
 - **Instalado 12/11 ~11h15 a partir de `feat/tela-inicial` 98fbb61** (base 368cc97, a instalada antes), SHA rpv `5601a588…`, timing-check `c2a527a9…`, sem FFmpeg.
 - O Vicinae registrou o Pedro abrindo o rpv às 10h15, antes da instalação da H1 (aquela versão ainda fechava sem arquivo).
-- Falta: H4 (larguras, merge em `main`, Vicinae com ícone).
+- **H4 fechada; tela inicial PRONTA (H1–H4 `[x]`).** Larguras 1080/2160 conferidas; `main` = d86caf5 (avanço direto de `feat/tela-inicial`); Vicinae no isolado mostra o ícone e abre a tela inicial. Capturas: https://claude.ai/artifact/SuEbFrxDA5SkHsvNrzkBo4
+- **Instalado 12/11 ~11h20 a partir de `main` d86caf5** (mesmo binário de 98fbb61: só testes mudaram), SHA rpv `5601a588…`, timing-check `c2a527a9…`, sem FFmpeg.
+- Estacionamento: a legenda da tela entra na miniatura; soltar a pasta raiz de uma série com "Extras" abre o Extras se ele vier antes de "Season 1" no nome; aceitar arrasto "mover" foi recusado (risco de o gerenciador apagar o original).
 
 ## Interface — 11/11
 

@@ -48,7 +48,11 @@ Objetivo: `rpv` aberto sem arquivo (pelo Vicinae) passa a mostrar a tela inicial
   - Feito 12/11 (98fbb61): no isolado, com o `rpv.conf` do Pedro (qualidade de imagem ligada), Ao Ashi 01, Black Clover 03 e Bokurano 18 vistos por 6 s cada; a tela inicial seguinte mostrou o quadro de cada um nos cartões, com o fio de progresso por cima, como na versão 3.
   - O quadro entra na interface por um tipo novo de item (imagem colorida com cantos arredondados). Sem a qualidade de imagem, ou com o arquivo terminado, nada é guardado e o cartão fica escuro.
   - Limite anotado: a legenda que estava na tela entra na miniatura (o quadro guardado é o que foi para a tela).
-- [ ] H4. Fechamento: capturas nas larguras do projeto, instalação no `~/.local` a partir de `main`, origem no handoff e conferir no Vicinae que o rpv abre e mostra o ícone.
+- [x] H4. Fechamento: capturas nas larguras do projeto, instalação no `~/.local` a partir de `main`, origem no handoff e conferir no Vicinae que o rpv abre e mostra o ícone.
+  - Feito 12/11: as três telas em 1920×1080 e 3840×2160 saíram iguais às de 2560×1440 reduzidas ou ampliadas (diferença de 0,1 % a 0,4 %; 0,6 % só na borda fina da tela de soltar em 1080). O teste de escala passou a cobrir as três telas novas.
+  - `main` avançou para `feat/tela-inicial` (d86caf5, sem conflito) e o `~/.local` foi instalado a partir dela.
+  - Vicinae num Hyprland isolado, com o tema de ícones do Pedro (Papirus-Dark): "rpv" aparece com o ícone novo, e o Enter abre o rpv em tela cheia na tela inicial.
+  - Página com as capturas: https://claude.ai/artifact/SuEbFrxDA5SkHsvNrzkBo4
 
 ## Riscos
 
