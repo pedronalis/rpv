@@ -232,17 +232,42 @@ impl Home {
             recents.clone(),
             positions.iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
         );
+        let seconds: Vec<f64> = positions.iter().map(|p| p.seconds).collect();
         // A file on a sleeping external disk can take seconds to read.
         std::thread::spawn(move || {
+            let picture = |w, h, rgb: Vec<u8>| rpv::ui::draw::Picture::from_rgb(w, h, &rgb);
             for (i, path) in paths.iter().enumerate() {
                 let total = series_total(path, &rpv::ui::episode::of_path(path));
                 let duration = rpv::playback::duration_of(path);
-                let picture = rpv::controls::load_picture(path)
-                    .and_then(|(w, h, rgb)| rpv::ui::draw::Picture::from_rgb(w, h, &rgb));
+                let kept =
+                    rpv::controls::load_picture(path).and_then(|(w, h, rgb)| picture(w, h, rgb));
                 if let Ok(mut recents) = shared.lock() {
                     recents[i].total = total;
                     recents[i].duration = duration;
-                    recents[i].picture = picture;
+                    recents[i].picture = kept;
+                }
+            }
+            // Files watched before the player kept their frame: decode it where they were
+            // left, once, at low priority. The newest one is the picture behind the screen.
+            #[cfg(target_os = "linux")]
+            // SAFETY: setpriority on this thread's own id; the decoders' threads inherit it.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+            }
+            for (i, path) in paths.iter().enumerate().skip(1) {
+                let missing = shared.lock().is_ok_and(|r| r[i].picture.is_none());
+                let Some(rgb) = missing
+                    .then(|| rpv::playback::picture_at(path, seconds[i]))
+                    .flatten()
+                else {
+                    continue;
+                };
+                if let Err(e) = rpv::controls::save_picture(path, &rgb) {
+                    eprintln!("rpv: quadro para a tela inicial: {e}");
+                }
+                let (w, h) = rpv::controls::PICTURE;
+                if let Ok(mut recents) = shared.lock() {
+                    recents[i].picture = picture(w, h, rgb);
                 }
             }
         });

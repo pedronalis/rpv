@@ -445,6 +445,15 @@ pub fn picture_path(video: &Path) -> PathBuf {
 /// The middle of a `width` x `height` RGBA8 frame, cut to 16:9 and averaged down to
 /// [`PICTURE`], as RGB.
 pub fn picture_of(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    picture_from(width, height, |x, y| {
+        let at = ((y as usize * width as usize) + x as usize) * 4;
+        [0, 1, 2].map(|c| rgba.get(at + c).copied().unwrap_or(0))
+    })
+}
+
+/// The middle of a `width` x `height` picture whose pixel `(x, y)` is `rgb(x, y)`, cut to
+/// 16:9 and averaged down to [`PICTURE`], as RGB.
+pub fn picture_from(width: u32, height: u32, rgb: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
     let (pw, ph) = (PICTURE.0 as u64, PICTURE.1 as u64);
     let (w, h) = (u64::from(width), u64::from(height));
     let (cw, ch) = if w * ph > h * pw {
@@ -453,7 +462,7 @@ pub fn picture_of(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
         (w, w * ph / pw)
     };
     let (left, top) = ((w - cw) / 2, (h - ch) / 2);
-    let mut rgb = Vec::with_capacity((pw * ph * 3) as usize);
+    let mut out = Vec::with_capacity((pw * ph * 3) as usize);
     for y in 0..ph {
         let (y0, y1) = (
             top + y * ch / ph,
@@ -467,17 +476,17 @@ pub fn picture_of(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
             let mut sum = [0u64; 3];
             for sy in y0..y1.min(h) {
                 for sx in x0..x1.min(w) {
-                    let at = ((sy * w + sx) * 4) as usize;
-                    for (c, total) in sum.iter_mut().enumerate() {
-                        *total += u64::from(rgba.get(at + c).copied().unwrap_or(0));
+                    let color = rgb(sx as u32, sy as u32);
+                    for (total, c) in sum.iter_mut().zip(color) {
+                        *total += u64::from(c);
                     }
                 }
             }
             let count = ((y1.min(h) - y0) * (x1.min(w) - x0)).max(1);
-            rgb.extend(sum.map(|s| ((s + count / 2) / count) as u8));
+            out.extend(sum.map(|s| ((s + count / 2) / count) as u8));
         }
     }
-    rgb
+    out
 }
 
 /// Keeps `rgb` ([`PICTURE`], 3 bytes a pixel) as the last frame seen of `video`: an 8-byte

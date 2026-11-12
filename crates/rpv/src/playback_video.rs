@@ -6,6 +6,48 @@ use cpu::Software;
 #[cfg(test)]
 use rpv_bridge::BridgeVideoDecoder;
 const REPLAY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The picture of the video stream at `at` seconds, or the last one before the file ends,
+/// decoded in software from the keyframe before it. `None` when there is no video the
+/// software decoders take.
+pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
+    let source = crate::playback_source::open(path).ok()?;
+    let mut demux = crate::playback_source::rebase(source.demux);
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())?
+        .clone();
+    let mut decoder = Software::new(&info).ok()?;
+    demux
+        .seek(Duration::from_secs_f64(at.max(0.0)), SeekMode::Keyframe)
+        .ok()?;
+    let mut last = None;
+    // A GOP of ten seconds at 60 fps, with room for the other streams' packets.
+    for _ in 0..20_000 {
+        let packet = match demux.read_packet() {
+            Ok(Some(p)) => p,
+            _ => {
+                let _ = decoder.finish();
+                while let Ok(Some(f)) = decoder.receive() {
+                    last = Some(f);
+                }
+                return last;
+            }
+        };
+        if packet.stream != info.index || decoder.send(&packet).is_err() {
+            continue;
+        }
+        while let Ok(Some(f)) = decoder.receive() {
+            let reached = seconds(f.pts, info.time_base) >= at;
+            last = Some(f);
+            if reached {
+                return last;
+            }
+        }
+    }
+    last
+}
 enum Decoder {
     Cpu(Software),
     Gpu(Box<VkDecoder>),

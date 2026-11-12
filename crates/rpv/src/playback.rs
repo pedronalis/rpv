@@ -68,6 +68,97 @@ pub fn duration_of(path: &Path) -> Option<f64> {
         .duration()
         .map(|d| d.as_secs_f64())
 }
+/// The start screen's picture of `path` where it was left, at `at` seconds, for a file
+/// watched before the player kept one: [`crate::controls::PICTURE`] RGB rows.
+pub fn picture_at(path: &Path, at: f64) -> Option<Vec<u8>> {
+    let frame = video::picture_at(path, at)?;
+    let sample = sampler(&frame)?;
+    Some(crate::controls::picture_from(
+        frame.width,
+        frame.height,
+        sample,
+    ))
+}
+
+/// Reads the RGB color of a decoded picture's pixel: the picture's matrix and range, its
+/// transfer as is (an HDR picture comes out dim, which a card's thumbnail tolerates).
+fn sampler(frame: &VideoFrame) -> Option<impl Fn(u32, u32) -> [u8; 3] + '_> {
+    use PixelFormat::*;
+    // Bits, chroma subsampling (x, y shifts) and whether chroma is interleaved (NV12, P010).
+    let (bits, shift, interleaved) = match frame.format {
+        Yuv420p => (8, (1, 1), false),
+        Yuv422p => (8, (1, 0), false),
+        Yuv440p => (8, (0, 1), false),
+        Yuv444p => (8, (0, 0), false),
+        Yuv420p10 => (10, (1, 1), false),
+        Yuv422p10 => (10, (1, 0), false),
+        Yuv440p10 => (10, (0, 1), false),
+        Yuv444p10 | Gbrp10 => (10, (0, 0), false),
+        Yuv420p12 => (12, (1, 1), false),
+        Yuv422p12 => (12, (1, 0), false),
+        Yuv440p12 => (12, (0, 1), false),
+        Yuv444p12 | Gbrp12 => (12, (0, 0), false),
+        Nv12 => (8, (1, 1), true),
+        P010 => (16, (1, 1), true),
+    };
+    let planes = &frame.planes;
+    if planes.len() < if interleaved { 2 } else { 3 } {
+        return None;
+    }
+    let wide = bits > 8;
+    let read = move |plane: usize, x: usize, y: usize| -> f32 {
+        let p = &planes[plane];
+        let at = y * p.stride + if wide { x * 2 } else { x };
+        let v = if wide {
+            u16::from_le_bytes([
+                p.data.get(at).copied().unwrap_or(0),
+                p.data.get(at + 1).copied().unwrap_or(0),
+            ])
+        } else {
+            u16::from(p.data.get(at).copied().unwrap_or(0))
+        };
+        v as f32 / ((1u32 << bits) - 1) as f32
+    };
+    let gbr = matches!(frame.format, Gbrp10 | Gbrp12);
+    let full = frame.color.full_range;
+    // Kr and Kb of the picture's matrix; unspecified follows the picture's height.
+    let (kr, kb) = match frame.color.matrix {
+        1 => (0.2126, 0.0722),
+        5 | 6 => (0.299, 0.114),
+        9 | 10 => (0.2627, 0.0593),
+        _ if frame.height >= 720 => (0.2126, 0.0722),
+        _ => (0.299, 0.114),
+    };
+    Some(move |x: u32, y: u32| -> [u8; 3] {
+        let (x, y) = (x as usize, y as usize);
+        let (cx, cy) = (x >> shift.0, y >> shift.1);
+        let rgb = if gbr {
+            [read(2, x, y), read(0, x, y), read(1, x, y)]
+        } else {
+            let luma = read(0, x, y);
+            let (cb, cr) = if interleaved {
+                (read(1, cx * 2, cy), read(1, cx * 2 + 1, cy))
+            } else {
+                (read(1, cx, cy), read(2, cx, cy))
+            };
+            let (luma, cb, cr) = if full {
+                (luma, cb - 0.5, cr - 0.5)
+            } else {
+                (
+                    (luma - 16.0 / 255.0) * 255.0 / 219.0,
+                    (cb - 128.0 / 255.0) * 255.0 / 224.0,
+                    (cr - 128.0 / 255.0) * 255.0 / 224.0,
+                )
+            };
+            let r = luma + 2.0 * (1.0 - kr) * cr;
+            let b = luma + 2.0 * (1.0 - kb) * cb;
+            let g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
+            [r, g, b]
+        };
+        rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+    })
+}
+
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
