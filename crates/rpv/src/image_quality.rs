@@ -192,12 +192,11 @@ pub fn request_with(
             color,
             target: options.target,
             source_peak_nits,
-            // As mpv --scale=catmull_rom: separable Catmull-Rom upscaling of the
-            // source-primary signal (gamma-encoded SDR, PQ-encoded HDR; downscaling
-            // stays linear), full antiringing, BT.2390 on IPT intensity with hull
-            // desaturation, gamut clip.
-            filter: Filter::CatmullRom,
-            scale_signal: true,
+            // Polar Catmull-Rom upscaling of the source-primary signal (gamma SDR,
+            // PQ HDR, as mpv --sigmoid-upscaling=no; downscaling stays separable):
+            // v27's texture contrast, round dots; continuous full antiringing;
+            // BT.2390 on IPT intensity with hull desaturation, gamut clip.
+            filter: Filter::PolarCubic,
             tone: ToneMap::Bt2390,
             tone_domain: ToneDomain::Ipt,
             antiring: 1.0,
@@ -236,8 +235,7 @@ mod tests {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
-        assert_eq!(a.settings.filter, Filter::CatmullRom);
-        assert!(a.settings.scale_signal);
+        assert_eq!(a.settings.filter, Filter::PolarCubic);
         assert_eq!(a.settings.tone_domain, ToneDomain::Ipt);
         assert_eq!(a.settings.antiring, 1.0);
         let options = Options {

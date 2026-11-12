@@ -66,7 +66,6 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         target: Target::sdr(203.0),
         source_peak_nits: if kind >= 2 { 1000.0 } else { 203.0 },
         filter: Filter::CatmullRom,
-        scale_signal: false,
         tone: ToneMap::Bt2390,
         tone_domain: ToneDomain::Channel,
         antiring: 1.0,
@@ -84,8 +83,7 @@ fn player_settings(
     kind: u8,
 ) -> Settings {
     let mut s = settings(src, output, packing, depth, kind);
-    s.filter = Filter::CatmullRom;
-    s.scale_signal = true;
+    s.filter = Filter::PolarCubic;
     s.antiring = 1.0;
     s.tone_domain = ToneDomain::Ipt;
     s

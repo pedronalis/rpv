@@ -107,32 +107,19 @@ fn wide_uv(plane:u32,x:u32,y:u32)->vec2<f32>{
  if bitcast<f32>(tables[table+6u])==0.0{return sum;}
  return wide_antiring(sum,wide_cached_uv(plane,x,tables[row+2u]),wide_cached_uv(plane,x,tables[row+3u]),bitcast<f32>(tables[table+6u]));
 }
-// Separable taps; the first scaling pass encodes them into the light domain
-// (word 232, see domain_forward), so the intermediate holds encoded values.
-fn scaled_load(xy:vec2<u32>,encode:bool)->mat3x2<f32>{
- let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));
- if !encode {return pixel;}
- let v=domain_forward(vec3(pixel[0].x+pixel[0].y,pixel[1].x+pixel[1].y,pixel[2].x+pixel[2].y));
- return mat3x2(wide(v.x),wide(v.y),wide(v.z));
-}
 fn wide_scaled(at:vec2<u32>,vertical:bool)->mat3x2<f32>{
- let domain=params[232u]!=0u;let first=!vertical||params[4u]==params[6u];let last=vertical||params[5u]==params[7u];
- let encode=domain&&first;
  let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=mat3x2<f32>();
  for(var k=0u;k<tables[row+1u];k++) {
   let t=start+2u*k;let xy=select(vec2(tables[t],at.y),vec2(at.x,tables[t]),vertical);
-  let pixel=scaled_load(xy,encode);let weight=wide_weight(table,t);
+  let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));let weight=wide_weight(table,t);
   for(var c=0u;c<3u;c++){sum[c]=wide_add(sum[c],wide_mul(pixel[c],weight));}
  }
- if bitcast<f32>(tables[table+6u])!=0.0{
-  let ia=tables[row+2u];let ib=tables[row+3u];
-  let a=scaled_load(select(vec2(ia,at.y),vec2(at.x,ia),vertical),encode);
-  let b=scaled_load(select(vec2(ib,at.y),vec2(at.x,ib),vertical),encode);
-  for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
- }
- if !(domain&&last) {return sum;}
- let v=domain_inverse(vec3(sum[0].x+sum[0].y,sum[1].x+sum[1].y,sum[2].x+sum[2].y));
- return mat3x2(wide(v.x),wide(v.y),wide(v.z));
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ let ia=tables[row+2u];let ib=tables[row+3u];
+ let a=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ia,at.y),vec2(at.x,ia),vertical)),0));
+ let b=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ib,at.y),vec2(at.x,ib),vertical)),0));
+ for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
+ return sum;
 }
 fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
  let shift=f32(1u<<(params[68u]-8u));let full=params[67u]!=0u;let offset=wide(select(-16.0*shift,0.0,full));
@@ -210,7 +197,7 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  if params[130u]==16u {
   // Super-whites extend the curve (rpv_image::color::pq_decode_signal).
   for(var c=0u;c<3u;c++){
-   if rgb[c].x>1.0 {linear[c]=wide_pq_signal(rgb[c]);}else{linear[c]=wide_pq_lut(rgb[c]);}
+   if rgb[c].x>1.0 {linear[c]=wide(pq_signal_nits(rgb[c].x+rgb[c].y));}else{linear[c]=wide_pq_lut(rgb[c]);}
   }
  }else if params[130u]==18u {
   for(var c=0u;c<3u;c++){
@@ -277,30 +264,32 @@ fn pq_encode_fine(n:f32)->f32 {
  if !(slope>0.0) {return v;}
  return v+((n-d.x)-d.y)/slope;
 }
-// Two-limb PQ EOTF past signal 1 (capped at 1.9, below the pole), as
-// rpv_image::color::pq_decode_signal: FP32 pow loses ~1e-4 of 10000+ nits.
-fn wide_pq_signal(signal:vec2<f32>)->vec2<f32>{
- let s=select(signal,wide(1.9),signal.x>1.9);
- let power=wide_exp(wide_mul(wide_log(s),vec2(0.012683313339948654,1.7570731154770147e-10)));
- let ratio=wide_div(wide_add(power,wide(-3424.0/4096.0)),wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power)));
- return wide_mul(wide(10000.0),wide_exp(wide_mul(wide_log(ratio),vec2(6.277394771575928,-1.355606018549338e-7))));
+// PQ past signal 1 / 10000 nits (rpv_image::color::pq_*_signal) in FP32,
+// kept accurate by carrying p-1 (expm1/log1p series) instead of p: the
+// curve's c2-c3*p cancels near the pole. No two-limb exp/log here: inlined
+// at every scaling and tone call site, those loops multiplied shader
+// compile time (first frame past the 20 s capture window).
+fn pq_signal_nits(signal:f32)->f32 {
+ let x=log(min(signal,1.9))*(32.0/2523.0);
+ let pm1=x*(1.0+x*(0.5+x*(1.0/6.0)));
+ return 10000.0*pow((0.1640625+pm1)/(0.1640625-18.6875*pm1),16384.0/2610.0);
+}
+fn pq_nits_signal(nits:f32)->f32 {
+ let x=log(nits/10000.0)*(2610.0/16384.0);
+ let pm1=select(x*(1.0+x*(0.5+x*(1.0/6.0+x*(1.0/24.0)))),exp(x)-1.0,x>0.1);
+ let r=0.1640625*pm1/(19.6875+18.6875*pm1);
+ return exp((2523.0/32.0)*r*(1.0-r*(0.5-r*(1.0/3.0-r*0.25))));
 }
 // PQ without the 10000-nit ceiling (rpv_image::color::pq_*_signal):
 // super-white channels keep their share of the hue through scaling and IPT.
 fn pq_encode_wide(n:f32)->f32 {
  if n<=10000.0 {return pq_encode_fine(n);}
- let p=pow(n/10000.0,2610.0/16384.0);
- let v=pow((3424.0/4096.0+(2413.0/128.0)*p)/(1.0+(2392.0/128.0)*p),2523.0/32.0);
- // One Newton step against the two-limb decode, as pq_encode_fine.
- let d=wide_pq_signal(wide(v));let q=pow(v,32.0/2523.0);
- let dlog=(16384.0/2610.0)*(1.0/(q-3424.0/4096.0)+(2392.0/128.0)/(2413.0/128.0-(2392.0/128.0)*q))*q/((2523.0/32.0)*v);
- let slope=d.x*dlog;
- if !(slope>0.0) {return v;}
- return v+((n-d.x)-d.y)/slope;
+ return pq_nits_signal(n);
 }
 fn pq_decode_wide(s:f32)->f32 {
- if s<=1.0 {return pq_decode(s);}
- return wide_pq_signal(wide(s)).x;
+ // The two-limb table, not pq_decode's exp/log loops (compile time).
+ if s<=1.0 {return wide_pq_lut(wide(s)).x;}
+ return pq_signal_nits(s);
 }
 // Light domain of the polar RGB pass (rpv_image::filter::Domain): 0 linear,
 // 1 sigmoid of linear/white clamped to [0,1], 2 sign-preserving PQ,
