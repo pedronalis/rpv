@@ -41,7 +41,7 @@ impl PairStats {
         let still = self.global[0].hypot(self.global[1]) < 0.3;
         if still && self.diff_mean < 0.5 && self.diff_max < 4.0 {
             PairVerdict::Duplicate
-        } else if self.consistent < 0.5 {
+        } else if self.consistent < 0.1 || (self.consistent < 0.25 && self.diff_mean > 8.0) {
             PairVerdict::Cut
         } else {
             PairVerdict::Motion
@@ -157,6 +157,9 @@ impl Drop for Plane {
 pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
+    evidence: Buffer,
+    /// The pair whose camera classification the evidence holds (set by the first synthesis).
+    classified: std::sync::atomic::AtomicU64,
 }
 pub struct Pair {
     pub a: u64,
@@ -185,13 +188,14 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 3],
+    pipelines: [vk::Pipeline; 4],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
     _flow_commands: CommandPool,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
     stats: Buffer,
+    pending: Option<(u64, u64, Arc<PairFlow>, u64)>,
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     slots: Vec<Slot>,
@@ -217,6 +221,7 @@ struct Params {
     glob_x: f32,
     glob_y: f32,
     grid: u32,
+    local: u32,
 }
 impl Params {
     fn bytes(&self) -> &[u8] {
@@ -336,13 +341,14 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 3],
+            pipelines: [vk::Pipeline::null(); 4],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
             compute,
             _flow_commands: flow_commands,
             stats,
+            pending: None,
             lumas: Vec::new(),
             flows: Vec::new(),
             slots: Vec::new(),
@@ -381,6 +387,7 @@ impl Motion {
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
         ];
@@ -426,7 +433,7 @@ impl Motion {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 2 * sets,
+                    descriptor_count: 3 * sets,
                 },
             ];
             self.descriptors = ctx
@@ -450,6 +457,10 @@ impl Motion {
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv")).as_slice(),
                     c"synth",
+                ),
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv")).as_slice(),
+                    c"classify",
                 ),
             ]
             .iter()
@@ -613,7 +624,7 @@ impl Motion {
         self.value = next;
         Ok(next)
     }
-    fn begin(&self, cmd: vk::CommandBuffer) -> Result<()> {
+    fn record(&self, cmd: vk::CommandBuffer) -> Result<()> {
         unsafe {
             self.ctx
                 .device
@@ -644,26 +655,67 @@ impl Motion {
         Ok(())
     }
 
-    /// Measures the pair a → b. Waits for the accelerator (a few milliseconds at 1080p).
+    /// Measures the pair a → b, waiting for the accelerator (a few milliseconds at 1080p).
     pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
+        self.begin(a, b)?;
+        let (_, _, _, done) = self.pending.as_ref().unwrap();
+        self.timeline
+            .wait(*done)
+            .inspect_err(|_| self.uncertain = true)?;
+        Ok(self.poll()?.unwrap())
+    }
+    /// Whether an analysis is in flight; one at a time, since the session's bindings are shared.
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    /// The analysis begun last, once the device finished it; never waits.
+    pub fn poll(&mut self) -> Result<Option<Pair>> {
+        let Some((_, _, _, done)) = &self.pending else {
+            return Ok(None);
+        };
+        let reached = unsafe {
+            self.ctx
+                .device
+                .get_semaphore_counter_value(self.timeline.handle)
+        }
+        .map_err(vk_error)?;
+        if reached < *done {
+            return Ok(None);
+        }
+        let (a, b, flow, _) = self.pending.take().unwrap();
+        Ok(Some(self.finish(a, b, flow)?))
+    }
+    /// Starts measuring the pair a → b without waiting; `poll` returns it.
+    pub fn begin(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
         self.check(a)?;
         self.check(b)?;
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
-        // Lumas: keep the two most recent, so a chain of pairs converts each picture once.
-        self.lumas.retain(|(id, _)| *id == a.identity() || *id == b.identity());
+        if self.pending.is_some() {
+            return Err(Error::Invalid("motion analysis already in flight".into()));
+        }
+        // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
+        // device finished with the others (no analysis in flight).
+        let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
+            .into_iter()
+            .partition(|(id, _)| *id == a.identity() || *id == b.identity());
+        self.lumas = keep;
+        let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
         let mut fresh = Vec::new();
         for f in [a, b] {
             if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
-                let p = Plane::new(
-                    &self.ctx,
-                    self.flow_extent,
-                    vk::Format::R8_UNORM,
-                    vk::Format::R8_UNORM,
-                    vk::OpticalFlowUsageFlagsNV::INPUT,
-                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
-                )?;
+                let p = match spare.pop() {
+                    Some(p) => p,
+                    None => Plane::new(
+                        &self.ctx,
+                        self.flow_extent,
+                        vk::Format::R8_UNORM,
+                        vk::Format::R8_UNORM,
+                        vk::OpticalFlowUsageFlagsNV::INPUT,
+                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                    )?,
+                };
                 fresh.push((f, p.image, p.native));
                 self.lumas.push((f.identity(), p));
             }
@@ -679,6 +731,12 @@ impl Motion {
                 let f = Arc::new(PairFlow {
                     fwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
                     bwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
+                    evidence: Buffer::device_local(
+                        &self.ctx,
+                        self.vectors().width as u64 * self.vectors().height as u64 * 4,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                    classified: std::sync::atomic::AtomicU64::new(0),
                 });
                 self.flows.push(f.clone());
                 f
@@ -690,7 +748,7 @@ impl Motion {
         let p = self.params(a);
         // 1. Lumas on the compute queue.
         let cmd = self.analysis[0];
-        self.begin(cmd)?;
+        self.record(cmd)?;
         unsafe {
             barrier_general(
                 &d,
@@ -751,7 +809,7 @@ impl Motion {
         bind(B::FLOW_VECTOR, flow.fwd.native)?;
         bind(B::BACKWARD_FLOW_VECTOR, flow.bwd.native)?;
         let cmd = self.analysis[1];
-        self.begin(cmd)?;
+        self.record(cmd)?;
         unsafe {
             (fp.cmd_optical_flow_execute_nv)(
                 cmd,
@@ -774,9 +832,9 @@ impl Motion {
                 (5, flow.fwd.shader),
                 (6, flow.bwd.shader),
             ],
-            &[(8, &self.stats)],
+            &[(8, &self.stats), (10, &flow.evidence)],
         );
-        self.begin(cmd)?;
+        self.record(cmd)?;
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
@@ -802,7 +860,11 @@ impl Motion {
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let done = self.submit(compute_family, cmd, &[(self.timeline.handle, flowed)])?;
-        self.timeline.wait(done).inspect_err(|_| self.uncertain = true)?;
+        flow.classified.store(0, Ordering::Release);
+        self.pending = Some((a.identity(), b.identity(), flow, done));
+        Ok(())
+    }
+    fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
         let raw = self.stats.read()?;
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         let textured = word(2).max(1) as f32;
@@ -820,12 +882,7 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
-        Ok(Pair {
-            a: a.identity(),
-            b: b.identity(),
-            stats,
-            flow,
-        })
+        Ok(Pair { a, b, stats, flow })
     }
     /// Test aid: the raw forward (0), backward (1) or global (2) flow words of a pair.
     #[doc(hidden)]
@@ -838,7 +895,7 @@ impl Motion {
         let size = extent.width as u64 * extent.height as u64 * 4;
         let buffer = Buffer::new(&self.ctx, size, vk::BufferUsageFlags::TRANSFER_DST, None)?;
         let cmd = self.analysis[0];
-        self.begin(cmd)?;
+        self.record(cmd)?;
         unsafe {
             compute_barrier(&self.ctx.device, cmd);
             self.ctx.device.cmd_copy_image_to_buffer(
@@ -883,6 +940,8 @@ impl Motion {
     }
 
     /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
+    /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
+    /// holds it, so a new pose replaces the old one at once instead of morphing.
     pub fn synth(
         &mut self,
         pair: &Pair,
@@ -890,6 +949,7 @@ impl Motion {
         b: &GpuFrame,
         alpha: f32,
         shift: [f32; 2],
+        local: bool,
     ) -> Result<GpuFrame> {
         if pair.a != a.identity() || pair.b != b.identity() {
             return Err(Error::Invalid("motion pair does not match its pictures".into()));
@@ -901,6 +961,7 @@ impl Motion {
         p.alpha = alpha.clamp(0.0, 1.0);
         p.glob_x = pair.stats.global[0] / self.scale as f32;
         p.glob_y = pair.stats.global[1] / self.scale as f32;
+        p.local = local.into();
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         let i = self.next_slot;
@@ -934,12 +995,35 @@ impl Motion {
                 (5, pair.flow.fwd.shader),
                 (6, pair.flow.bwd.shader),
             ],
-            &[(9, output)],
+            &[(9, output), (10, &pair.flow.evidence)],
         );
         let d = self.ctx.device.clone();
         let output = output.handle;
-        self.begin(cmd)?;
+        self.record(cmd)?;
+        // The camera classification needs the pair's camera motion: once, before its first picture.
+        let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         unsafe {
+            if classify {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                let v = self.vectors();
+                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+            }
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
             d.cmd_bind_descriptor_sets(
                 cmd,
@@ -1170,7 +1254,8 @@ mod tests {
         panning.global = [0.0, 1.0];
         assert_eq!(panning.verdict(), PairVerdict::Motion);
         assert_eq!(stats(0.2, 9.0, 1.0).verdict(), PairVerdict::Motion);
-        assert_eq!(stats(20.0, 60.0, 0.3).verdict(), PairVerdict::Cut);
+        assert_eq!(stats(20.0, 60.0, 0.2).verdict(), PairVerdict::Cut);
+        assert_eq!(stats(6.0, 40.0, 0.2).verdict(), PairVerdict::Motion); // fast blurred pan
         assert_eq!(stats(3.0, 12.0, 0.9).verdict(), PairVerdict::Motion);
     }
 }

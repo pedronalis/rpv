@@ -9,6 +9,7 @@ struct Params {
  shift_x: f32, shift_y: f32, // camera correction in source pixels
  glob_x: f32, glob_y: f32,   // camera motion a -> b in flow pixels
  grid: u32,                  // flow pixels per flow vector
+ local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -20,8 +21,10 @@ var<immediate> pc: Params;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
+// One word per flow vector: 1 where frame a has texture, the only places whose flow is evidence.
+@group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
 
-const THRESHOLD: f32 = 1.0; // forward-backward agreement, flow pixels
+const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
 
 fn flow_size() -> vec2<i32> { return vec2<i32>(textureDimensions(fwd)); }
 fn vector(t: u32, q: vec2<i32>) -> vec2<f32> {
@@ -30,8 +33,17 @@ fn vector(t: u32, q: vec2<i32>) -> vec2<f32> {
  if (t == 0u) { v = textureLoad(fwd, c, 0); } else { v = textureLoad(bwd, c, 0); }
  return vec2<f32>(v.xy) / 32.0;
 }
-// Flow (0 forward, 1 backward) at point p in flow pixels; bilinear between vectors on a coarse grid.
+// Flow where there is texture; elsewhere the camera's (flat areas report zero motion, which would
+// tear them away from the textured parts of a pan).
 fn load_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
+ let i = clamp(vec2<i32>(floor(p / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
+ if ((evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)] & 1u) == 0u) {
+  return select(-1.0, 1.0, t == 0u) * global_flow();
+ }
+ return raw_flow(t, p);
+}
+// Flow (0 forward, 1 backward) at point p in flow pixels; bilinear between vectors on a coarse grid.
+fn raw_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
  if (pc.grid == 1u) { return vector(t, vec2<i32>(floor(p))); }
  let u = p / f32(pc.grid) - 0.5;
  let i = vec2<i32>(floor(u));
@@ -71,6 +83,13 @@ fn bin(v: f32) -> u32 { return u32(clamp(round(v * 8.0) + f32(BINS / 2u), 0.0, f
 fn luma_at(c: vec2<i32>) -> f32 {
  return textureLoad(a_y, clamp(c, vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1)), 0).x;
 }
+fn block_mean(c: vec2<i32>, size: i32) -> f32 {
+ var sum = 0.0;
+ for (var j = 0; j < size; j++) {
+  for (var i = 0; i < size; i++) { sum += luma_at(c + vec2<i32>(i - size / 2, j - size / 2)); }
+ }
+ return sum / f32(size * size);
+}
 @compute @workgroup_size(8, 8)
 fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
@@ -81,14 +100,17 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  if (id.x < size.x && id.y < size.y) {
   let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
   let s = vec2<i32>(min(vec2<u32>(p * f32(pc.scale)), vec2<u32>(pc.w - 1u, pc.h - 1u)));
-  let step = i32(pc.scale * pc.grid / 2u);
-  let gx = abs(luma_at(s + vec2<i32>(step, 0)) - luma_at(s - vec2<i32>(step, 0)));
-  let gy = abs(luma_at(s + vec2<i32>(0, step)) - luma_at(s - vec2<i32>(0, step)));
+  // Texture between neighbouring blocks: grain averages away, edges stay.
+  let g = i32(pc.scale * pc.grid);
+  let gx = abs(block_mean(s + vec2<i32>(g, 0), g) - block_mean(s - vec2<i32>(g, 0), g));
+  let gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
   atomicAdd(&counted, 1u);
-  if (max(gx, gy) > TEXTURE) {
+  let has = max(gx, gy) > TEXTURE;
+  evidence[id.y * size.x + id.x] = select(0u, 1u, has);
+  if (has) {
    atomicAdd(&textured, 1u);
-   let f = load_flow(0u, p);
-   let b = load_flow(1u, p + f);
+   let f = raw_flow(0u, p);
+   let b = raw_flow(1u, p + f);
    if (length(f + b) <= THRESHOLD) {
     atomicAdd(&agree, 1u);
     atomicAdd(&stats[8u + bin(f.x)], 1u);
@@ -146,7 +168,13 @@ fn sample(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
   }
   acc += wy[j] * row;
  }
- return acc / (sx * sy);
+ // Anti-ringing: stay within the four nearest samples, so line art gets no halo that pulses with
+ // the fraction (the flicker of the first preview).
+ let c0 = clamp(vec2<i32>(base), vec2<i32>(0), size - 1);
+ let c1 = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0), size - 1);
+ let n0 = fetch(frame, plane, c0); let n1 = fetch(frame, plane, vec2<i32>(c1.x, c0.y));
+ let n2 = fetch(frame, plane, vec2<i32>(c0.x, c1.y)); let n3 = fetch(frame, plane, c1);
+ return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 fn fetch(frame: u32, plane: u32, c: vec2<i32>) -> vec2<f32> {
  if (frame == 0u) {
@@ -166,34 +194,84 @@ fn to_frame(frame: u32, p: vec2<f32>) -> vec2<f32> {
  if (frame == 0u) { return -(1.0 - t) * t * f01 + t * t * f10; }
  return (1.0 - t) * (1.0 - t) * f01 - t * (1.0 - t) * f10;
 }
-// Whether the point q of frame a (0) or b (1) is seen in the other frame, and whether it moves with the camera.
-fn visible(frame: u32, q: vec2<f32>) -> vec2<bool> {
+// Whether the neighbourhood of flow point qf in frame a (0) or b (1) moves on its own: at least 5
+// of the 9 nearest vectors have texture, agree both ways and differ from the camera. A lone vector
+// on a thin outline is noise, and holding it would break the line.
+fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
+ let g = select(-1.0, 1.0, frame == 0u) * global_flow();
+ let c = vec2<i32>(floor(qf / f32(pc.grid)));
+ let size = flow_size();
+ var votes = 0u;
+ for (var j = -1; j <= 1; j++) {
+  for (var i = -1; i <= 1; i++) {
+   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
+   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
+   let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
+   let f = raw_flow(frame, pf);
+   let b = raw_flow(1u - frame, pf + f);
+   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD) { votes += 1u; }
+  }
+ }
+ return votes >= 5u;
+}
+// Once per pair: bit 1 of each vector's evidence word = its neighbourhood in a moves on its own.
+@compute @workgroup_size(8, 8)
+fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = vec2<u32>(flow_size());
+ if (id.x >= size.x || id.y >= size.y) { return; }
+ let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
+ let i = id.y * size.x + id.x;
+ evidence[i] = (evidence[i] & 1u) | select(0u, 2u, moves_alone(0u, pf));
+}
+fn alone(qf: vec2<f32>) -> bool {
+ let i = clamp(vec2<i32>(floor(qf / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
+ return (evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)] & 2u) != 0u;
+}
+// Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
+fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
  let s = f32(pc.scale);
  let f = load_flow(frame, q / s);
  let back = load_flow(1u - frame, q / s + f);
- let g = select(-1.0, 1.0, frame == 0u) * global_flow();
- let ok = length(f + back) <= THRESHOLD;
- return vec2<bool>(ok, ok && length(f - g) <= THRESHOLD);
+ let e = length(f + back);
+ return vec2<f32>(e, select(1.0, 0.0, moves_alone(frame, q / s)));
 }
-// The source position of output point p in the chosen frame, with the camera correction where it applies.
+// The source position of output point p in the chosen frame (xy) and its disagreement (z),
+// with the camera correction where the point moves with the camera.
 fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
- let q = p + to_frame(frame, p);
- let v = visible(frame, q);
- if (!v.x) { return vec3<f32>(q, 0.0); }
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (v.y && any(shift != vec2<f32>(0.0))) {
-  let moved = q - shift;
-  if (visible(frame, moved).y) { return vec3<f32>(moved, 1.0); }
+ if (pc.local == 0u) {
+  // Camera only: what moves with the camera moves rigidly by the camera's motion, so grain and
+  // line art travel as one piece; what moves on its own stays as drawn (flagged z < 0).
+  if (alone(p / f32(pc.scale))) { return vec3<f32>(p, -1.0); }
+  let g = global_flow() * f32(pc.scale);
+  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
+  return vec3<f32>(p + carried - shift, 0.0);
  }
- return vec3<f32>(q, 1.0);
+ let q = p + to_frame(frame, p);
+ let c = check(frame, q);
+ if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
+  let moved = q - shift;
+  if (check(frame, moved).y > 0.0) { return vec3<f32>(moved, c.x); }
+ }
+ return vec3<f32>(q, c.x);
 }
+// The nearest picture where it is trusted (grain intact), else the other, else a weighted mix of
+// both warped samples: a soft patch in an occlusion reads better than a torn edge. Trust scales with
+// how far the picture is carried: the flow's disagreement times that distance is the position error,
+// so next to a real picture it is always used as is.
 fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
- if (first.z > 0.0) { return sample(near, plane, first.xy); }
+ // Held drawing: the picture the file shows at this instant, a, until b's own time.
+ if (first.z < 0.0) { return sample(0u, plane, p); }
+ let d_near = min(pc.alpha, 1.0 - pc.alpha);
+ if (first.z * d_near <= 0.5) { return sample(near, plane, first.xy); }
  let second = source(1u - near, p);
- if (second.z > 0.0) { return sample(1u - near, plane, second.xy); }
- return sample(near, plane, p);
+ let d_other = 1.0 - d_near;
+ if (second.z >= 0.0 && second.z * d_other <= 0.5) { return sample(1u - near, plane, second.xy); }
+ let wn = d_other / (0.25 + first.z * d_near);
+ let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
+ return (wn * sample(near, plane, first.xy) + wo * sample(1u - near, plane, second.xy)) / (wn + wo);
 }
 
 @compute @workgroup_size(64)

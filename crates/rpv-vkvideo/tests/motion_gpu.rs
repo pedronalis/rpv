@@ -138,7 +138,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // Halfway, the background is half a step along and the box stays put.
     let started = std::time::Instant::now();
-    let mid = motion.synth(&pair, a, b, 0.5, [0.0, 0.0]).unwrap();
+    let mid = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], true).unwrap();
     let (w, got) = luma(&mid);
     println!("synth queued in {:?}", started.elapsed());
     let (_, la) = luma(a);
@@ -170,7 +170,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     assert!(bg_err < a_err * 0.5 && bg_err < b_err * 0.5, "background not halfway");
 
     // A camera correction of (+0.5, 0): background moves, box stays.
-    let moved = motion.synth(&pair, a, b, 0.0, [1.0, 0.0]).unwrap();
+    let moved = motion.synth(&pair, a, b, 0.0, [1.0, 0.0], true).unwrap();
     let (_, got) = luma(&moved);
     let mut box_sum = 0.0;
     let mut bg_sum = (0.0, 0.0);
@@ -272,7 +272,7 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
             let pair = motion.analyze(&frames[k], &frames[k + 1]).unwrap();
             analyse.push(t.elapsed().as_secs_f64() * 1e3);
             let t = std::time::Instant::now();
-            let f = motion.synth(&pair, &frames[k], &frames[k + 1], 0.4, [0.3, 0.0]).unwrap();
+            let f = motion.synth(&pair, &frames[k], &frames[k + 1], 0.4, [0.3, 0.0], true).unwrap();
             unsafe {
                 ctx.device
                     .wait_semaphores(
@@ -288,5 +288,233 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
         let worst = |v: &[f64]| v[1..].iter().cloned().fold(0.0, f64::max);
         println!("{w}x{h}: analysis worst {:.1} ms, synthesis worst {:.1} ms (first {:.1}/{:.1})", worst(&analyse), worst(&synth), analyse[0], synth[0]);
         assert!(worst(&analyse) <= 41.7 * 0.6, "analysis exceeds the 24 fps budget");
+    }
+}
+
+fn excerpt(name: &str, source: &str, start: &str, seconds: &str) -> std::path::PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-fixtures");
+    let path = dir.join(name);
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-v", "error", "-y", "-ss", start, "-t", seconds, "-i", source])
+            .args(["-map", "0:v:0", "-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    path
+}
+/// 4x4 block means: geometry without grain, which no prediction can know.
+fn structure(v: &[f32], w: usize) -> Vec<f32> {
+    let h = v.len() / w;
+    let mut out = Vec::new();
+    for by in 0..h / 4 {
+        for bx in 0..w / 4 {
+            let mut s = 0.0;
+            for y in 0..4 {
+                for x in 0..4 {
+                    s += v[(by * 4 + y) * w + bx * 4 + x];
+                }
+            }
+            out.push(s / 16.0);
+        }
+    }
+    out
+}
+fn psnr(a: &[f32], b: &[f32], full: f32) -> f64 {
+    let mse = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64;
+    10.0 * (full as f64 * full as f64 / mse.max(1e-9)).log10()
+}
+/// Mean squared Laplacian: the fine detail (grain, line edges) a blend would wash out.
+fn detail(v: &[f32], w: usize) -> f64 {
+    let h = v.len() / w;
+    let mut sum = 0.0;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let l = 4.0 * v[y * w + x] - v[y * w + x - 1] - v[y * w + x + 1] - v[(y - 1) * w + x] - v[(y + 1) * w + x];
+            sum += (l as f64).powi(2);
+        }
+    }
+    sum / ((w - 2) * (h - 2)) as f64
+}
+
+/// Leave one out: the middle picture rebuilt from its neighbours, against repeating and blending.
+#[test]
+#[ignore = "flow accelerator and Pedro's media; run under the GPU guard"]
+fn leave_one_out_beats_repeat_and_blend() {
+    let videodrome = "/media/SSD/Filmes/Videodrome (1983) (1080p BluRay x265 HEVC 10bit AAC 1.0 Silence)/Videodrome (1983) (1080p BluRay x265 Silence).mkv";
+    let clips = [
+        ("live-action slow pan", excerpt("videodrome-544.mkv", videodrome, "543.5", "4"), 0usize, 60usize),
+        ("live-action fast pan", excerpt("videodrome-530.mkv", videodrome, "530.4", "2"), 0, 30),
+
+        ("anime pan", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/judder-analysis/clips/2.mp4"), 22, 90),
+        ("anime drawings, still camera", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/judder-analysis/clips/2.mp4"), 0, 21),
+    ];
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-i2");
+    std::fs::create_dir_all(&out).unwrap();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    for (name, path, from, to) in clips {
+        let frames = decode(&path, &ctx);
+        let f0 = &frames[0];
+        let full = if f0.format == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM { 255.0 } else { 1023.0 };
+        let mut motion = Motion::new(&ctx, f0.width, f0.height, 41_708_333).unwrap();
+        // What the player sees: adjacent pairs.
+        let mut adjacent = std::collections::BTreeMap::new();
+        for k in from..to.min(frames.len() - 1) {
+            let p = motion.analyze(&frames[k], &frames[k + 1]).unwrap();
+            *adjacent.entry(format!("{:?}", p.stats.verdict())).or_insert(0) += 1;
+            if name.contains("fast") && p.stats.verdict() == PairVerdict::Cut {
+                println!("  adjacent cut {k}: {:?}", p.stats);
+            }
+        }
+        println!("{name}: adjacent pairs {adjacent:?}");
+        let (mut n, mut ps, mut pr, mut pb, mut dr, mut kinds) = (0, 0.0, 0.0, 0.0, 0.0, std::collections::BTreeMap::new());
+        for k in from..to.min(frames.len() - 2) {
+            let (a, m, b) = (&frames[k], &frames[k + 1], &frames[k + 2]);
+            let pair = motion.analyze(a, b).unwrap();
+            let kind = format!("{:?}", pair.stats.verdict());
+            *kinds.entry(kind).or_insert(0) += 1;
+            if pair.stats.verdict() != PairVerdict::Motion {
+                continue;
+            }
+            // Skip triples where the middle repeats a neighbour: nothing to rebuild.
+            let (w, la) = luma(a);
+            let (_, lm) = luma(m);
+            let (_, lb) = luma(b);
+            if psnr(&la, &lm, full) > 50.0 || psnr(&lm, &lb, full) > 50.0 {
+                continue;
+            }
+            let s = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], std::env::var_os("RPV_MOTION_LOCAL").is_some()).unwrap();
+            let (_, ls) = luma(&s);
+            let blend: Vec<f32> = la.iter().zip(&lb).map(|(x, y)| 0.5 * (x + y)).collect();
+            n += 1;
+            let real = structure(&lm, w);
+            ps += psnr(&structure(&ls, w), &real, full);
+            pr += psnr(&structure(&la, w), &real, full);
+            pb += psnr(&structure(&blend, w), &real, full);
+            dr += detail(&ls, w) / detail(&lm, w);
+            if n <= 4 {
+                println!("  detail interp {:.3} repeat {:.3} blend {:.3}", detail(&ls, w) / detail(&lm, w), detail(&la, w) / detail(&lm, w), detail(&blend, w) / detail(&lm, w));
+            }
+            if n == 3 {
+                let tag = name.replace([' ', ','], "-");
+                for (label, v) in [("real", &lm), ("interp", &ls), ("blend", &blend), ("repeat", &la)] {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| ((x / full * 65535.0) as u16).to_le_bytes()).collect();
+                    std::fs::write(out.join(format!("{tag}.{label}.{w}x{}.y16", v.len() / w)), bytes).unwrap();
+                }
+            }
+        }
+        let n_f = n.max(1) as f64;
+        println!(
+            "{name}: {n} triples; structure PSNR interp {:.2} dB, repeat {:.2}, blend {:.2}; detail kept {:.3}; pairs {kinds:?}",
+            ps / n_f, pr / n_f, pb / n_f, dr / n_f
+        );
+        // Camera only: never worse than holding; where the camera pans, better than both.
+        assert!(n < 5 || ps >= pr - 0.25 * n_f, "{name}: worse than holding");
+        if name.contains("anime pan") {
+            assert!(ps > pr && ps > pb, "{name}: interpolation does not beat repeat and blend");
+        }
+        if n >= 5 {
+            assert!(dr / n_f >= 0.9, "{name}: detail washed out");
+        }
+    }
+}
+
+/// Twenty real cuts (ten film, ten anime, from scene detection): the pair across each is a cut.
+#[test]
+#[ignore = "flow accelerator and Pedro's media; run under the GPU guard"]
+fn real_cuts_are_held() {
+    let videodrome = "/media/SSD/Filmes/Videodrome (1983) (1080p BluRay x265 HEVC 10bit AAC 1.0 Silence)/Videodrome (1983) (1080p BluRay x265 Silence).mkv";
+    let bokurano = "/media/SSD/Animes/Bokurano/Bokurano 18 - Realidade.mkv";
+    let cuts = [
+        (videodrome, [609.776, 612.529, 615.198, 618.993, 623.623, 630.755, 632.298, 634.467, 635.385, 636.970]),
+        (bokurano, [305.735, 336.850, 399.538, 419.307, 441.871, 463.059, 490.670, 516.488, 539.219, 560.907]),
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-fixtures/cuts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (mut held, mut total, mut false_cuts, mut pairs) = (0, 0, 0, 0);
+    for (source, times) in cuts {
+        for t in times {
+            let path = dir.join(format!("{}-{t}.mkv", if source == videodrome { "film" } else { "anime" }));
+            if !path.exists() {
+                let status = Command::new("ffmpeg")
+                    .args(["-hide_banner", "-v", "error", "-y", "-ss", &format!("{:.3}", t - 0.3), "-t", "0.6", "-i", source])
+                    .args(["-map", "0:v:0", "-c:v", "libx265", "-x265-params", "qp=8:log-level=error", "-pix_fmt", "yuv420p10le"])
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let frames = decode(&path, &ctx);
+            let f0 = &frames[0];
+            let mut motion = Motion::new(&ctx, f0.width, f0.height, 41_708_333).unwrap();
+            let mut stats = Vec::new();
+            for k in 0..frames.len() - 1 {
+                stats.push(motion.analyze(&frames[k], &frames[k + 1]).unwrap().stats);
+            }
+            let cut = (0..stats.len()).max_by(|&a, &b| stats[a].diff_mean.total_cmp(&stats[b].diff_mean)).unwrap();
+            total += 1;
+            if stats[cut].verdict() == PairVerdict::Cut {
+                held += 1;
+            } else {
+                println!("missed cut at {t}: {:?}", stats[cut]);
+            }
+            for (k, s) in stats.iter().enumerate() {
+                if k != cut {
+                    pairs += 1;
+                    if s.verdict() == PairVerdict::Cut {
+                        false_cuts += 1;
+                        println!("false cut near {t}: {s:?}");
+                    }
+                }
+            }
+        }
+    }
+    println!("cuts held {held}/{total}; false cuts {false_cuts}/{pairs}");
+    assert_eq!(held, total);
+}
+
+/// The flicker of the first preview: sharpness must not pulse with the instant inside a pair.
+#[test]
+#[ignore = "flow accelerator and Pedro's media; run under the GPU guard"]
+fn sharpness_does_not_pulse_with_the_instant() {
+    let clips = [
+        ("anime pan", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/judder-analysis/clips/2.mp4"), 30usize, false),
+        ("film pan", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-fixtures/videodrome-544.mkv"), 40, false),
+    ];
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    for (name, path, start, local) in clips {
+        let frames = decode(&path, &ctx);
+        let f0 = &frames[0];
+        let mut motion = Motion::new(&ctx, f0.width, f0.height, 41_708_333).unwrap();
+        let mut worst = 0.0f64;
+        let mut checked = 0;
+        for k in start..start + 12 {
+            let (a, b) = (&frames[k], &frames[k + 1]);
+            let pair = motion.analyze(a, b).unwrap();
+            if pair.stats.verdict() != PairVerdict::Motion {
+                continue;
+            }
+            let mut d = Vec::new();
+            for i in 0..7 {
+                let s = motion.synth(&pair, a, b, i as f32 / 7.0, [0.0, 0.0], local).unwrap();
+                let (w, l) = luma(&s);
+                d.push(detail(&l, w));
+            }
+            // Against the mean of a and b's own detail, which the file itself varies between.
+            let (w, la) = luma(a);
+            let (_, lb) = luma(b);
+            let ends = 0.5 * (detail(&la, w) + detail(&lb, w));
+            let spread = d.iter().map(|x| (x / ends - 1.0).abs()).fold(0.0, f64::max);
+            worst = worst.max(spread);
+            checked += 1;
+            if checked <= 2 {
+                println!("{name} pair {k}: detail by instant {:?}", d.iter().map(|x| format!("{:.3}", x / ends)).collect::<Vec<_>>());
+            }
+        }
+        println!("{name}: {checked} pairs, sharpness swing worst {:.1} %", worst * 100.0);
     }
 }

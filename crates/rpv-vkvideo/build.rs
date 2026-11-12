@@ -35,7 +35,7 @@ fn main() {
     compile(
         &std::fs::read_to_string("src/motion.wgsl").unwrap(),
         "motion",
-        &["luma", "pair", "synth"],
+        &["luma", "pair", "synth", "classify"],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];
     let source = files

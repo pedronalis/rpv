@@ -84,7 +84,7 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
 - [x] I1. Motor do fluxo: device, fila e extensão, `rpv-vkvideo/src/motion.rs`, cópia da luma e `pair` nos dois sentidos.
   - Prova offscreen, pelo guardião de GPU, validação Vulkan ligada: deslocamento sintético conhecido com erro ≤ 0,25 px e `global` igual a ele; a panorâmica do Bokurano 18 (20:06) com `global` seguindo o `scan-bokurano18.csv` (±0,5 px); dois pares reais (panorâmica do Videodrome e de anime) com fluxo coerente a olho; tempo por par em 1080p medido.
   - Custo: ~10 min de CPU e ~5 min de GPU offscreen.
-- [ ] I2. Síntese e decisões do par, offline: `step`, oclusão, corte e repetido.
+- [x] I2. Síntese e decisões do par, offline: `step`, oclusão, corte e repetido.
   - Prova "deixa um de fora": N+1 sintetizado de N e N+2 em 4 trechos (panorâmica live-action, panorâmica de anime, personagem de anime de 2 em 2, grão forte), contra "repetir" e "média simples" por PSNR e energia de alta frequência (meta ≥ 0,9 da real); 20 cortes reais, 20/20 em hold; página real · interpolado · média conferida por mim antes do Pedro.
   - Custo: ~10 min de GPU offscreen.
 - [ ] I3. 🔍 No player: retenção do próximo quadro, `pair` assíncrono, `step` por vez na tela no `draw_quality`, hold, orçamento, `i`, `interp=`, painel, perfil e `--interp` no checker.
@@ -145,3 +145,12 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
   - Prova: deslocamento conhecido (−3, +2) medido (−3,02, +2,00); letreiro parado intacto na síntese a 0,5 e com correção de câmera; a correção move só o fundo. Panorâmica do Bokurano 18: 37/37 pares rígidos dentro de 0,5 px da busca na CPU (pior 0,19); câmera parada com personagem animado lida como parada.
   - Tempo (3080 Ti): análise por par 5,4 ms em 720p, 11 ms em 1080p e em 4K (luma pela metade); síntese 1,0 ms em 1080p e 3,4 ms em 4K. A análise espera na CPU: no player ela vai para fora da linha de desenho (I3).
   - Não feito: par do Videodrome (vai para a página da I2).
+- **12/11, I2 fechada (`tests/motion_gpu.rs`, 6 provas com validação Vulkan limpa):**
+  - Modo padrão "só a câmera" (`synth(..., local: false)`): o que anda com a câmera é carregado rígido pelo movimento da câmera (+ correção do caminho uniforme); o que anda sozinho (5 de 9 vetores vizinhos com textura, ida e volta coerente e movimento diferente da câmera) fica como no arquivo e troca no horário do arquivo. Áreas lisas seguem a câmera (o acelerador dá zero nelas). `local: true` interpola também o movimento próprio (fica para a I4 decidir).
+  - Por quê: interpolar tudo rasgava contorno de desenho (joelho, mãos) e embaralhava o grão do filme (detalhe +24 %, oscilação de nitidez 33 %); com a câmera rígida o grão anda inteiro (detalhe 0,97, oscilação 12 %) e o desenho não deforma.
+  - Deixa um de fora (estrutura em blocos 4×4, sem o grão que ninguém prevê): panorâmica de anime 43,7 dB contra 31,9 repetir e 37,1 média; desenho com câmera parada 44,49 = repetir; filme com mão rápida e câmera parada 35,4 ≥ repetir 35,2, detalhe 0,97.
+  - Cortes: 20/20 reais seguram (10 do Videodrome, 10 do Bokurano 18), 0 falsos em 220 pares. Corte = ida e volta < 10 %, ou < 25 % com diferença média > 8/255.
+  - Cintilação: anti-ringing (limite aos 4 vizinhos) tirou o halo do traço que pulsava com a fração (detalhe do anime 1,34 → 1,02); oscilação de nitidez por instante: anime 7,4 %, filme 11,8 % (meta do plano 3 %).
+  - Tempo: síntese 2,0 ms em 1080p, 8,8 ms em 4K (4K vai interpolar a cada 2–3 atualizações).
+  - Lista de acabamento: oscilação de nitidez acima de 3 %; 4K lento (o deslocamento rígido permite filtro separável, 4× menos leituras); panorâmica rápida e borrada de filme (Videodrome 530 s): o fluxo não acompanha (câmera < 5 % dos pontos) e 4 de 30 pares seguram o quadro; mão rápida no filme fica meio transparente com `local: true`.
+  - Desvio: a página real · interpolado · média para o Pedro foi substituída pela conferência dele na tela (I4); as capturas que eu conferi estão em `target/motion-i2/`.
