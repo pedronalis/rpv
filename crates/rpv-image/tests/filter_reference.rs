@@ -183,3 +183,132 @@ fn odd_chroma_uses_fixed_lattice_not_plane_dimension_ratio() {
     let r: Vec<_> = (0..65).map(f64::from).collect();
     assert_eq!(full.sample(32, &r, 0.0).unwrap(), 32.0);
 }
+#[test]
+fn polar_cubic_kernel_zeros_and_table() {
+    assert_eq!(polar_cubic(0.0), 1.0);
+    // Catmull-Rom: zero at 1 and at the radius, -1/16 at 1.5.
+    assert_eq!(polar_cubic(1.0), 0.0);
+    assert_eq!(polar_cubic(1.5), -0.0625);
+    assert_eq!(polar_cubic(POLAR_RADIUS), 0.0);
+    let polar = Polar::default();
+    assert_eq!(polar.knots().len(), POLAR_INTERVALS + 1);
+    assert_eq!(polar.weight(0.0), 1.0);
+    assert_eq!(polar.weight(POLAR_RADIUS * POLAR_RADIUS), 0.0);
+    for i in 1..200 {
+        let r = i as f64 * POLAR_RADIUS / 200.0;
+        // The r^3 term is not smooth in r^2 near 0: the first knot interval errs most.
+        assert!((polar.weight(r * r) - polar_cubic(r)).abs() < 1e-4, "{r}");
+    }
+    assert!(Filter::PolarCubic.separable() == Filter::CatmullRom);
+    assert!(weights(Filter::PolarCubic, 4, 8, 0.0).is_err());
+}
+#[test]
+fn ewa_upscaled_impulse_is_round_and_flat_fields_stay_flat() {
+    let polar = Polar::default();
+    let mut dot = vec![0.0; 81];
+    dot[40] = 1.0;
+    let flat = vec![0.25; 81];
+    let n = 9 * 8;
+    let mut image = vec![0.0; n * n];
+    for y in 0..n as u32 {
+        for x in 0..n as u32 {
+            let c = [polar_center(x, 9, n as u32), polar_center(y, 9, n as u32)];
+            image[y as usize * n + x as usize] = polar.sample(&dot, [9, 9], c, 0.8).unwrap();
+            let f = polar.sample(&flat, [9, 9], c, 0.8).unwrap();
+            assert!((f - 0.25).abs() < 1e-12);
+        }
+    }
+    // Transposition symmetry and equal response at equal radius along the
+    // axis and the diagonal: a separable product kernel fails the latter.
+    for y in 0..n {
+        for x in 0..n {
+            assert!((image[y * n + x] - image[x * n + y]).abs() < 1e-12);
+        }
+    }
+    for r in [0.3, 0.6, 0.9, 1.2, 1.6] {
+        let axis = polar.sample(&dot, [9, 9], [4.0 + r, 4.0], 0.0).unwrap();
+        let d = r / 2f64.sqrt();
+        let diagonal = polar.sample(&dot, [9, 9], [4.0 + d, 4.0 + d], 0.0).unwrap();
+        // Normalization of the short cubic varies with the sub-sample phase (up
+        // to ~5%); a separable product kernel differs by far more past r = 1
+        // (its contours are squares).
+        assert!(
+            (axis - diagonal).abs() < 0.06 * axis.abs() + 1e-3,
+            "{r} {axis} {diagonal}"
+        );
+    }
+}
+#[test]
+fn polar_antiring_is_continuous_in_the_output_position() {
+    // A tap entering or leaving a hard disc made the clamp range jump, which
+    // drew straight seams in fine texture and wavy colour edges at large
+    // upscales. Refining the sampling step must shrink every output step.
+    let polar = Polar::default();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let texture: Vec<f64> = (0..256)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        })
+        .collect();
+    let mut worst = 0f64;
+    for row in 0..40 {
+        let y = 5.0 + row as f64 * 0.137;
+        let mut previous = polar.sample(&texture, [16, 16], [4.0, y], 1.0).unwrap();
+        for step in 1..=80_000 {
+            let x = 4.0 + step as f64 * 1e-4;
+            let v = polar.sample(&texture, [16, 16], [x, y], 1.0).unwrap();
+            worst = worst.max((v - previous).abs());
+            previous = v;
+        }
+    }
+    assert!(worst < 2e-3, "antiringing jumps by {worst}");
+}
+#[test]
+fn ewa_antiring_clamps_to_the_nearest_four_samples() {
+    let polar = Polar::default();
+    let mut edge = vec![0.0; 64];
+    for (i, v) in edge.iter_mut().enumerate() {
+        *v = if i % 8 >= 4 { 1.0 } else { 0.0 };
+    }
+    let mut overshoot = 0f64;
+    for x in 0..64 {
+        let c = [polar_center(x, 8, 64), 3.5];
+        let raw = polar.sample(&edge, [8, 8], c, 0.0).unwrap();
+        let clamped = polar.sample(&edge, [8, 8], c, 1.0).unwrap();
+        overshoot = overshoot.max(raw - 1.0).max(-raw);
+        assert!((-1e-12..=1.0 + 1e-12).contains(&clamped));
+    }
+    assert!(
+        overshoot > 0.01,
+        "the polar kernel rings without antiringing"
+    );
+}
+#[test]
+fn polar_domains_round_trip_and_pin_their_endpoints() {
+    use rpv_image::filter::Domain;
+    let sigmoid = Domain::Sigmoid { white: 203.0 };
+    assert!(sigmoid.forward(0.0).abs() < 1e-12);
+    assert!((sigmoid.forward(203.0) - 1.0).abs() < 1e-12);
+    assert_eq!(sigmoid.forward(-5.0), sigmoid.forward(0.0));
+    assert_eq!(sigmoid.forward(400.0), sigmoid.forward(203.0));
+    for v in [0.0, 0.01, 1.0, 20.0, 101.5, 180.0, 203.0] {
+        assert!(
+            (sigmoid.inverse(sigmoid.forward(v)) - v).abs() < 1e-9,
+            "{v}"
+        );
+    }
+    // Dark tones get room, as in gamma light: 2% of white sits near 0.18.
+    assert!((0.15..0.2).contains(&sigmoid.forward(4.06)));
+    for v in [-300.0, -0.5, 0.0, 0.5, 100.0, 1000.0, 9999.0] {
+        let y = Domain::Pq.forward(v);
+        assert!(y.abs() <= 1.0 && (y >= 0.0) == (v >= 0.0));
+        assert!(
+            (Domain::Pq.inverse(y) - v).abs() < 1e-6 * v.abs().max(1.0),
+            "{v}"
+        );
+    }
+    assert_eq!(Domain::Linear.forward(-3.0), -3.0);
+}

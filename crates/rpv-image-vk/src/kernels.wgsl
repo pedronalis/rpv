@@ -132,7 +132,7 @@ fn decode(v0:f32,code:u32)->f32 {
  if code==16u {return pq_decode(v);}
  var result=v;
  switch code {
-  case 1u,6u,14u,15u:{if v<4.5*0.018053968510807{result=v/4.5;}else{result=pow((v+1.099296826809442-1.0)/1.099296826809442,1.0/0.45);}}
+  case 1u,6u,14u,15u:{result=pow(v,2.4);}
   case 4u:{result=pow(v,2.2);}
   case 5u:{result=pow(v,2.8);}
   case 13u:{result=srgb_decode(v);}
@@ -144,7 +144,7 @@ fn encode(nits:f32,code:u32,white:f32)->f32 {
  if code==16u {return pq_encode(nits);}
  let v=clamp(nits/white,0.0,1.0);
  switch code {
-  case 1u,6u,14u,15u:{if v<0.018053968510807 {return 4.5*v;}return 1.099296826809442*pow(v,0.45)-(1.099296826809442-1.0);}
+  case 1u,6u,14u,15u:{return pow(v,1.0/2.4);}
   case 4u:{return pow(v,1.0/2.2);}
   case 5u:{return pow(v,1.0/2.8);}
   case 13u:{if v<=0.0030412825601275183{return 12.92*v;}return 1.0550107189475866*pow(v,1.0/2.4)-0.0550107189475866;}

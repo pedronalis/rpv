@@ -211,3 +211,64 @@ fn black_adaptation_is_continuous_through_dark_source_boundary() {
         }
     }
 }
+#[test]
+fn ipt_domain_matches_an_independent_libplacebo_model() {
+    // Expected values from a separate numpy port of libplacebo v7's
+    // pl_shader_color_map (IPT, BT.2390 on I, hull gain), clipped to [0, 203].
+    let ipt = Ipt::new(1).unwrap();
+    for (rgb, peak, expected) in [
+        (
+            [1000.0, 200.0, 50.0],
+            10000.0,
+            [203.0, 92.675_69, 24.253_04],
+        ),
+        ([5.0, 40.0, 300.0], 1000.0, [5.0, 40.0, 203.0]),
+        ([80.0, 80.0, 80.0], 4000.0, [73.279_97; 3]),
+        // Super-white blue: cones above 10000 nits keep the hue; clamping
+        // them turned it pure cyan [0, 203, 203].
+        ([0.0, 3000.0, 60000.0], 10000.0, [0.0, 109.314_37, 203.0]),
+    ] {
+        let c = Curve::new(ToneMap::Bt2390, peak, Target::sdr(203.0)).unwrap();
+        let out = c.map_ipt(rgb, &ipt);
+        for (a, b) in out.iter().zip(expected) {
+            assert!(
+                (a - b).abs() <= 2e-3 * b.max(1.0),
+                "{rgb:?} {out:?} {expected:?}"
+            );
+        }
+    }
+}
+#[test]
+fn ipt_domain_is_identity_without_compression_and_bounded_and_monotonic_on_gray() {
+    let ipt = Ipt::new(1).unwrap();
+    let c = Curve::new(ToneMap::Bt2390, 203.0, Target::sdr(203.0)).unwrap();
+    assert!(c.is_identity());
+    assert_eq!(c.map_ipt([10.0, -1.0, 250.0], &ipt), [10.0, 0.0, 203.0]);
+    for black in [0.0, 0.05] {
+        let target = Target {
+            black_nits: black,
+            ..Target::sdr(203.0)
+        };
+        let c = Curve::new(ToneMap::Bt2390, 1000.0, target).unwrap();
+        assert!(!c.is_identity());
+        let mut last = 0.0;
+        for i in 0..=2000 {
+            let out = c.map_ipt([i as f64 * 0.6; 3], &ipt);
+            assert!(out.iter().all(|&v| (black..=203.0).contains(&v)), "{out:?}");
+            assert!(out[1] + 1e-9 >= last, "{i} {out:?}");
+            last = out[1];
+        }
+        assert!(
+            c.map_ipt([0.0; 3], &ipt)
+                .iter()
+                .all(|v| (v - black).abs() < 1e-5)
+        );
+        assert_eq!(c.map_ipt([f64::NAN, 1.0, 1.0], &ipt), [black; 3]);
+    }
+    // The hull gain never raises chroma when intensity drops.
+    for (from, to) in [(0.9, 0.6), (0.5, 0.49), (0.3, 0.1)] {
+        let g = hull_gain(from, to);
+        assert!(g > 0.0 && g <= 1.0, "{from} {to} {g}");
+    }
+    assert!((hull_gain(0.5, 0.5) - 1.0).abs() < 1e-15);
+}

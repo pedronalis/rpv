@@ -77,6 +77,7 @@ pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) ->
             Filter::Bilinear => 1.0,
             Filter::CatmullRom => 2.0,
             Filter::Lanczos3 => 3.0,
+            Filter::PolarCubic => return Err(Error::Invalid("polar filter is not separable")),
         };
     let work = (2.0 * radius).ceil() as usize + 2;
     if work
@@ -144,7 +145,205 @@ fn kernel(filter: Filter, x: f64) -> f64 {
                 (p.sin() / p) * ((p / 3.0).sin() / (p / 3.0))
             }
         }
+        Filter::PolarCubic => unreachable!("rejected by weights"),
     }
+}
+
+/// Support radius of the polar kernel, in source samples.
+pub const POLAR_RADIUS: f64 = 2.0;
+/// Antiringing bounds come from the taps around the positive-lobe mean, each
+/// faded by a smoothstep from full inside `ANTIRING_FULL` to nothing at
+/// `ANTIRING_RADIUS`. Every term is continuous in the output position, so the
+/// clamp range never jumps as a tap crosses a circle (a hard disc drew
+/// straight seams in fine texture and wavy colour edges at large upscales).
+pub const ANTIRING_FULL: f64 = 1.0;
+/// Outer edge of the antiringing fade; taps past it never bound the clamp.
+pub const ANTIRING_RADIUS: f64 = 1.5;
+/// Fade of a tap at squared distance `s` into the antiringing bounds.
+pub fn antiring_fade(s: f64) -> f64 {
+    let t =
+        ((ANTIRING_RADIUS - s.max(0.0).sqrt()) / (ANTIRING_RADIUS - ANTIRING_FULL)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+/// Intervals of the radial table, sampled uniformly in squared radius.
+pub const POLAR_INTERVALS: usize = 1024;
+
+/// Catmull-Rom (B=0, C=1/2) applied to the radial distance: round like EWA,
+/// with the thin strokes of the separable Catmull-Rom instead of jinc's blur.
+pub fn polar_cubic(r: f64) -> f64 {
+    if r < 1.0 {
+        (1.5 * r - 2.5) * r * r + 1.0
+    } else if r < POLAR_RADIUS {
+        ((-0.5 * r + 2.5) * r - 4.0) * r + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// The polar kernel as it is evaluated everywhere: a table of FP32 knots over
+/// squared radius, interpolated linearly. The GPU reads the same knots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Polar {
+    knots: Vec<f32>,
+}
+impl Default for Polar {
+    fn default() -> Self {
+        let r2 = POLAR_RADIUS * POLAR_RADIUS;
+        let knots = (0..=POLAR_INTERVALS)
+            .map(|i| polar_cubic((i as f64 * r2 / POLAR_INTERVALS as f64).sqrt()) as f32)
+            .collect();
+        Self { knots }
+    }
+}
+impl Polar {
+    pub fn knots(&self) -> &[f32] {
+        &self.knots
+    }
+    /// Weight for squared distance `s` (source samples squared).
+    pub fn weight(&self, s: f64) -> f64 {
+        let r2 = POLAR_RADIUS * POLAR_RADIUS;
+        if s.is_nan() || s >= r2 {
+            return 0.0;
+        }
+        let u = s.max(0.0) * POLAR_INTERVALS as f64 / r2;
+        let i = (u.floor() as usize).min(POLAR_INTERVALS - 1);
+        let t = u - i as f64;
+        let a = f64::from(self.knots[i]);
+        let b = f64::from(self.knots[i + 1]);
+        a + t * (b - a)
+    }
+    /// One output sample from a `width`x`height` plane (row-major), centered at
+    /// `center` in source sample coordinates. Taps outside the plane clamp to
+    /// its edge. Antiringing mixes toward a range around the mean of the
+    /// positive-lobe taps, widened by each nearby tap's deviation times its
+    /// `antiring_fade`, so an isolated sample stays round instead of taking a
+    /// 2x2 square and the range moves continuously with `center`.
+    pub fn sample(
+        &self,
+        source: &[f64],
+        size: [u32; 2],
+        center: [f64; 2],
+        antiring: f64,
+    ) -> Result<f64> {
+        let [w, h] = size;
+        if w == 0
+            || h == 0
+            || source.len() != w as usize * h as usize
+            || !center.iter().all(|c| c.is_finite())
+            || !antiring.is_finite()
+            || !(0.0..=1.0).contains(&antiring)
+        {
+            return Err(Error::Invalid("polar sample"));
+        }
+        let at = |x: i64, y: i64| {
+            let x = x.clamp(0, i64::from(w) - 1) as usize;
+            let y = y.clamp(0, i64::from(h) - 1) as usize;
+            source[y * w as usize + x]
+        };
+        let base = center.map(|c| c.floor() as i64);
+        let frac = [center[0] - base[0] as f64, center[1] - base[1] as f64];
+        let reference = at(base[0], base[1]);
+        let mut sum = 0.0;
+        let mut total = 0.0;
+        let mut lobe_sum = 0.0;
+        let mut lobe_total = 0.0;
+        for j in 0..8 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 0..8 {
+                let dx = (i - 3) as f64 - frac[0];
+                let s = dx * dx + dy * dy;
+                let weight = self.weight(s);
+                if weight == 0.0 {
+                    continue;
+                }
+                let v = at(base[0] + i - 3, base[1] + j - 3);
+                if weight > 0.0 {
+                    lobe_sum += weight * (v - reference);
+                    lobe_total += weight;
+                }
+                sum += weight * (v - reference);
+                total += weight;
+            }
+        }
+        if total.is_nan() || total.abs() <= 1e-12 || lobe_total.is_nan() || lobe_total <= 1e-12 {
+            return Err(Error::Invalid("polar normalization"));
+        }
+        let result = reference + sum / total;
+        // Within ANTIRING_RADIUS (< 2) of the center only offsets -1..=2 lie.
+        let mean = reference + lobe_sum / lobe_total;
+        let (mut below, mut above) = (0f64, 0f64);
+        for j in 2..6 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 2..6 {
+                let dx = (i - 3) as f64 - frac[0];
+                let fade = antiring_fade(dx * dx + dy * dy);
+                let d = at(base[0] + i - 3, base[1] + j - 3) - mean;
+                below = below.max(-d * fade);
+                above = above.max(d * fade);
+            }
+        }
+        Ok(result * (1.0 - antiring) + result.clamp(mean - below, mean + above) * antiring)
+    }
+}
+/// Light domain upscaling runs in. Linear light rings hard next to black
+/// (the negative lobe and clipped undershoot leave flat black blobs); the
+/// player encodes SDR with gamma 1/2.4 and HDR with PQ, as mpv scales the
+/// source signal with --sigmoid-upscaling=no.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Domain {
+    Linear,
+    /// Linear light normalized to `white`, clamped to [0, 1] and sigmoidized
+    /// (center 0.75, slope 6.5: libplacebo's and mpv's defaults).
+    Sigmoid {
+        white: f64,
+    },
+    /// Sign-preserving PQ of absolute nits (keeps out-of-gamut negatives).
+    Pq,
+    /// Sign-preserving BT.1886 gamma (1/2.4) of linear light normalized to
+    /// `white`, unclamped: mpv's `--sigmoid-upscaling=no` scales the decoded
+    /// signal, so super-whites and out-of-gamut colours keep their hue.
+    Gamma {
+        white: f64,
+    },
+}
+pub const SIGMOID_CENTER: f64 = 0.75;
+pub const SIGMOID_SLOPE: f64 = 6.5;
+/// `(offset, scale)` that make the logistic pass through (0,0) and (1,1).
+pub fn sigmoid_constants() -> (f64, f64) {
+    let offset = 1.0 / (1.0 + (SIGMOID_SLOPE * SIGMOID_CENTER).exp());
+    let scale = 1.0 / (1.0 + (SIGMOID_SLOPE * (SIGMOID_CENTER - 1.0)).exp()) - offset;
+    (offset, scale)
+}
+impl Domain {
+    pub fn forward(self, v: f64) -> f64 {
+        match self {
+            Domain::Linear => v,
+            Domain::Sigmoid { white } => {
+                let (offset, scale) = sigmoid_constants();
+                let x = (v / white).clamp(0.0, 1.0);
+                SIGMOID_CENTER - (1.0 / (x * scale + offset) - 1.0).ln() / SIGMOID_SLOPE
+            }
+            Domain::Pq => crate::color::pq_encode_signal(v.abs()).copysign(v),
+            Domain::Gamma { white } => (v / white).abs().powf(1.0 / 2.4).copysign(v),
+        }
+    }
+    pub fn inverse(self, v: f64) -> f64 {
+        match self {
+            Domain::Linear => v,
+            Domain::Sigmoid { white } => {
+                let (offset, scale) = sigmoid_constants();
+                let y = v.clamp(0.0, 1.0);
+                white * (1.0 / (1.0 + (SIGMOID_SLOPE * (SIGMOID_CENTER - y)).exp()) - offset)
+                    / scale
+            }
+            Domain::Pq => crate::color::pq_decode_signal(v.abs()).copysign(v),
+            Domain::Gamma { white } => white * v.abs().powf(2.4).copysign(v),
+        }
+    }
+}
+/// Center of output sample `out` in source coordinates for a `source`->`target` resize.
+pub fn polar_center(out: u32, source: u32, target: u32) -> f64 {
+    (f64::from(out) + 0.5) * f64::from(source) / f64::from(target) - 0.5
 }
 impl Weights {
     /// Whether the CPU-approved policy permits antiringing for this table.

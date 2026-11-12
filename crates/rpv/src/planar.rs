@@ -17,6 +17,9 @@ impl Upload {
             PixelFormat::Yuv422p10 => (2, 1, 10),
             PixelFormat::Yuv444p => (1, 1, 8),
             PixelFormat::Yuv444p10 => (1, 1, 10),
+            PixelFormat::Yuv420p12 => (2, 2, 12),
+            PixelFormat::Yuv422p12 => (2, 1, 12),
+            PixelFormat::Yuv444p12 => (1, 1, 12),
             _ => return Err(Error::Unsupported("packed software frame".into())),
         };
         if frame.width == 0
@@ -151,5 +154,32 @@ mod tests {
         assert_eq!(u.offsets, [0, 8, 12]);
         assert_eq!(u.payload, 12);
         assert_eq!(u.depth, 10);
+    }
+    #[test]
+    fn twelve_bit_planar_layouts_upload_two_byte_samples() {
+        for (format, chroma) in [
+            (PixelFormat::Yuv420p12, [1, 1]),
+            (PixelFormat::Yuv422p12, [1, 2]),
+            (PixelFormat::Yuv444p12, [2, 2]),
+        ] {
+            let mut f = frame();
+            f.width = 2;
+            f.height = 2;
+            f.format = format;
+            let plane = |w: usize, h: usize| Plane {
+                stride: w * 2,
+                data: (0..w * h * 2).map(|i| (i % 256) as u8).collect(),
+            };
+            f.planes = vec![
+                plane(2, 2),
+                plane(chroma[0], chroma[1]),
+                plane(chroma[0], chroma[1]),
+            ];
+            let u = Upload::new(&f).unwrap();
+            assert_eq!(u.depth, 12, "{format:?}");
+            assert_eq!(u.widths, [2, chroma[0] as u32, chroma[0] as u32]);
+            assert_eq!(u.heights, [2, chroma[1] as u32, chroma[1] as u32]);
+            assert_eq!(u.payload, (8 + 4 * chroma[0] * chroma[1]) as u64);
+        }
     }
 }

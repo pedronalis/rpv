@@ -136,6 +136,48 @@ fn roundtrip_and_output_black_are_explicit() {
     assert_eq!(tr.decode_rgb([f64::NAN; 3]), [0.0; 3]);
     assert_eq!(tr.encode_rgb([f64::INFINITY; 3]), [0.0; 3]);
 }
+// BT.709/601/2020 signals are display-referred: decoding with the inverse camera
+// OETF and re-encoding with BT.1886 lifted shadows (grey 108 -> 128, dark red
+// 43 -> 69 on the phase 7 bars). mpv/libplacebo and FFmpeg keep SDR unchanged.
+#[test]
+fn sdr_signal_decodes_with_bt1886_and_reaches_the_sdr_target_unchanged() {
+    for transfer in [1, 6, 14, 15] {
+        let tr = Transform::new(spec(transfer), Target::sdr(203.0)).unwrap();
+        for code in [0.0, 1.0, 16.0, 43.0, 65.0, 108.0, 131.0, 198.0, 255.0] {
+            let v = code / 255.0;
+            let linear = tr.decode_rgb([v; 3]);
+            close(linear[0], 203.0 * f64::powf(v, 2.4), 1e-9);
+            let output = tr.encode_rgb(linear);
+            close(output[0] * 255.0, code, 1e-9);
+        }
+        // Limited-range Y'CbCr grey and dark red from the bars clip, end to end.
+        let mut s = spec(transfer);
+        s.bit_depth = 8;
+        let tr = Transform::new(s, Target::sdr(203.0)).unwrap();
+        for (rgb, codes) in [
+            (
+                [108.0, 108.0, 108.0],
+                [16.0 + 219.0 * 108.0 / 255.0, 128.0, 128.0],
+            ),
+            ([43.0, 0.0, 0.0], ycbcr([43.0, 0.0, 0.0])),
+        ] {
+            let signal = tr.ycbcr_to_rgb(codes);
+            let output = tr.encode_rgb(tr.decode_rgb(signal));
+            for i in 0..3 {
+                close(output[i] * 255.0, rgb[i], 1e-4);
+            }
+        }
+    }
+}
+fn ycbcr(rgb: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = rgb.map(|v| v / 255.0);
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    [
+        16.0 + 219.0 * y,
+        128.0 + 224.0 * (b - y) / 1.8556,
+        128.0 + 224.0 * (r - y) / 1.5748,
+    ]
+}
 #[test]
 fn metadata_absence_zero_and_provenance_remain_distinct() {
     use rpv_image::color::{ContentLight, FrameMetadata, Origin, Tagged};
@@ -178,4 +220,43 @@ fn hlg_target_rejects_unimplemented_black_and_extended_gamma() {
         t.black_nits = 0.01;
         assert!(Transform::new(spec(18), t).is_err());
     }
+}
+#[test]
+fn sdr_super_whites_keep_their_hue_like_libplacebo() {
+    // The impulse clip: BT.2020 Y'CbCr white with Cb/Cr at +-128 codes decodes
+    // to R'G'B' beyond 1. libplacebo clamps only at zero before the EOTF, so
+    // the converted BT.709 colour stays blue-dominant (sky blue on screen);
+    // clamping at 1 first turned it cyan.
+    let mut s = spec(1);
+    s.matrix = 9;
+    s.primaries = 9;
+    let tr = Transform::new(s, Target::sdr(203.0)).unwrap();
+    let rgb = tr.ycbcr_to_rgb([940.0, 768.0, 256.0]);
+    assert!(rgb[1] > 1.0 && rgb[2] > 1.0, "{rgb:?}");
+    let linear = tr.decode_rgb(rgb);
+    assert!(linear[2] > 1.5 * linear[1], "{linear:?}");
+    let s709 = Transform::new(spec(1), Target::sdr(203.0)).unwrap();
+    close(s709.decode_rgb([1.2; 3])[0], 203.0 * 1.2f64.powf(2.4), 1e-9);
+    close(s709.decode_rgb([-0.1; 3])[0], 0.0, 0.0);
+}
+#[test]
+fn hdr_super_whites_extend_the_curves_like_libplacebo() {
+    // The PQ ramp's brightest cyan decodes to B' = 1.27: clamping it at 1
+    // made the end pure cyan, while mpv keeps it blue-leaning.
+    let pq = Transform::new(spec(16), Target::sdr(203.0)).unwrap();
+    let top = pq.decode_rgb([0.79, 1.06, 1.27]);
+    assert!(top[2] > 10000.0 && top[1] > 0.0, "{top:?}");
+    close(
+        rpv_image::color::pq_decode_signal(1.0),
+        rpv_image::color::pq_decode(1.0),
+        1e-9,
+    );
+    assert!(rpv_image::color::pq_decode_signal(3.0).is_finite());
+    for nits in [12000.0, 65128.0, 110199.0] {
+        let s = rpv_image::color::pq_encode_signal(nits);
+        assert!(s > 1.0);
+        close(rpv_image::color::pq_decode_signal(s), nits, 1e-6 * nits);
+    }
+    let hlg = Transform::new(spec(18), Target::sdr(203.0)).unwrap();
+    assert!(hlg.decode_rgb([1.1; 3])[0] > hlg.decode_rgb([1.0; 3])[0]);
 }

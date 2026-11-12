@@ -1,6 +1,6 @@
 //! Validated production geometry and bounded texture allocation plan (no Vulkan calls).
 use crate::{Error, Result};
-use rpv_image::{ColorSpec, Filter, Target, ToneMap};
+use rpv_image::{ColorSpec, Filter, Target, ToneDomain, ToneMap};
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packing {
@@ -29,6 +29,7 @@ pub struct Settings {
     pub source_peak_nits: f64,
     pub filter: Filter,
     pub tone: ToneMap,
+    pub tone_domain: ToneDomain,
     pub antiring: f32,
     pub dither: bool,
     pub deband: rpv_image::noise::Deband,
@@ -45,6 +46,14 @@ pub struct Plan {
     pub(crate) chroma_y: rpv_image::filter::Weights,
     pub(crate) scale_x: rpv_image::filter::Weights,
     pub(crate) scale_y: rpv_image::filter::Weights,
+    /// One 2D polar pass replaces both separable RGB passes (upscale on both axes).
+    pub(crate) polar_scale: bool,
+    /// 4:2:0 chroma is reconstructed with the same polar kernel.
+    pub(crate) polar_chroma: bool,
+    /// Light domain of the polar RGB pass (linear when there is none).
+    pub(crate) scale_domain: rpv_image::filter::Domain,
+    /// IPT matrices of the tone stage (ToneDomain::Ipt only).
+    pub(crate) ipt: Option<rpv_image::tone::Ipt>,
 }
 impl Plan {
     pub fn settings(&self) -> &Settings {
@@ -55,6 +64,18 @@ impl Plan {
     }
     pub fn nominal_bytes(&self) -> u64 {
         self.nominal_bytes
+    }
+    pub fn polar_scale(&self) -> bool {
+        self.polar_scale
+    }
+    pub fn polar_chroma(&self) -> bool {
+        self.polar_chroma
+    }
+    pub fn scale_domain(&self) -> rpv_image::filter::Domain {
+        self.scale_domain
+    }
+    pub fn ipt(&self) -> Option<rpv_image::tone::Ipt> {
+        self.ipt
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
@@ -137,7 +158,7 @@ impl Plan {
             if dst < src {
                 Filter::Lanczos3
             } else {
-                settings.filter
+                settings.filter.separable()
             }
         };
         let scale_x = weights(filter(s.visible[0], dst[0]), s.visible[0], dst[0], 0.0)?;
@@ -147,7 +168,7 @@ impl Plan {
             .chroma_location
             .ok_or(Error::Invalid("explicit chroma location required"))?;
         let chroma_x = rpv_image::filter::chroma_weights(
-            settings.filter,
+            settings.filter.separable(),
             s.extent[0],
             s.subsampling[0],
             location,
@@ -155,7 +176,7 @@ impl Plan {
         )
         .map_err(|_| Error::Invalid("production chroma"))?;
         let chroma_y = rpv_image::filter::chroma_weights(
-            settings.filter,
+            settings.filter.separable(),
             s.extent[1],
             s.subsampling[1],
             location,
@@ -165,12 +186,39 @@ impl Plan {
         validate_chroma_tiles(&chroma_y)?;
         let horizontal = s.visible[0] != dst[0];
         let vertical = s.visible[1] != dst[1];
-        let mut float_extents = vec![if horizontal && vertical {
+        let polar = settings.filter == Filter::PolarCubic;
+        let polar_scale =
+            polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
+        let polar_chroma = polar && s.subsampling == [1, 1];
+        // Polar upscaling encodes the source primaries' signal as mpv
+        // (--sigmoid-upscaling=no): SDR gamma 1/2.4, HDR PQ; separable stays linear.
+        let scale_domain = if !polar_scale {
+            rpv_image::filter::Domain::Linear
+        } else if matches!(settings.color.transfer, 16 | 18) {
+            rpv_image::filter::Domain::Pq
+        } else {
+            rpv_image::filter::Domain::Gamma {
+                white: transform.reference().sdr_white_nits,
+            }
+        };
+        let ipt = match settings.tone_domain {
+            ToneDomain::Channel => None,
+            ToneDomain::Ipt => Some(
+                rpv_image::tone::Ipt::new(settings.target.primaries)
+                    .map_err(|_| Error::Invalid("production tone"))?,
+            ),
+        };
+        let mut float_extents = vec![if polar_scale {
+            s.visible
+        } else if horizontal && vertical {
             [s.visible[0].max(dst[0]), s.visible[1].max(dst[1])]
         } else {
             s.visible
         }];
-        let linear_index = if horizontal {
+        let linear_index = if polar_scale {
+            float_extents.push(dst);
+            1
+        } else if horizontal {
             float_extents.push([dst[0], s.visible[1]]);
             if vertical { 0 } else { 1 }
         } else if vertical {
@@ -196,7 +244,8 @@ impl Plan {
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
             + crate::transfer_table::BYTES
-            + crate::transfer_table::power_bytes(settings.color.transfer);
+            + crate::transfer_table::power_bytes(settings.color.transfer)
+            + (rpv_image::filter::POLAR_INTERVALS + 1) * 4;
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
@@ -215,6 +264,10 @@ impl Plan {
             chroma_y,
             scale_x,
             scale_y,
+            polar_scale,
+            polar_chroma,
+            scale_domain,
+            ipt,
         })
     }
 }
@@ -293,6 +346,7 @@ pub(crate) mod tests {
             source_peak_nits: 203.0,
             filter: Filter::CatmullRom,
             tone: ToneMap::Bt2390,
+            tone_domain: ToneDomain::Channel,
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
@@ -413,6 +467,51 @@ pub(crate) mod tests {
             }
             assert_eq!(p.bindings(4), (p.linear_index, p.float_extents.len()));
         }
+    }
+    #[test]
+    fn polar_upscale_is_one_pass_into_the_canvas_and_downscale_stays_separable() {
+        let polar = |src, dst| {
+            let mut s = settings(src, dst);
+            s.filter = Filter::PolarCubic;
+            s
+        };
+        let p = Plan::new(polar([1920, 1080], [2560, 1440]), 0).unwrap();
+        assert!(p.polar_scale && p.polar_chroma);
+        assert_eq!(p.float_extents, vec![[1920, 1080], [2560, 1440]]);
+        assert_eq!(p.linear_index, 1);
+        assert_eq!(p.bindings(1), (0, 1));
+        for (src, dst) in [
+            ([2560, 1440], [1920, 1080]),
+            ([64, 64], [64, 64]),
+            ([64, 64], [128, 32]),
+        ] {
+            let p = Plan::new(polar(src, dst), 0).unwrap();
+            assert!(!p.polar_scale, "{src:?}->{dst:?}");
+        }
+        let mut s = polar([64, 48], [128, 96]);
+        s.source.subsampling = [1, 0];
+        s.source.packing = Packing::Planar;
+        assert!(!Plan::new(s, 0).unwrap().polar_chroma);
+        use rpv_image::filter::Domain;
+        // SDR polar upscaling is gamma-encoded, HDR is PQ-encoded, separable stays linear.
+        let p = Plan::new(polar([64, 48], [128, 96]), 0).unwrap();
+        assert!(matches!(p.scale_domain, Domain::Gamma { white } if white > 0.0));
+        let mut s = polar([64, 48], [128, 96]);
+        s.color.transfer = 16;
+        s.source_peak_nits = 1000.0;
+        assert_eq!(Plan::new(s, 0).unwrap().scale_domain, Domain::Pq);
+        let p = Plan::new(polar([128, 96], [64, 48]), 0).unwrap();
+        assert_eq!(p.scale_domain, Domain::Linear);
+        assert_eq!(
+            Plan::new(settings([64, 48], [128, 96]), 0)
+                .unwrap()
+                .scale_domain,
+            Domain::Linear
+        );
+        let mut s = settings([64, 48], [128, 96]);
+        assert!(Plan::new(s.clone(), 0).unwrap().ipt.is_none());
+        s.tone_domain = ToneDomain::Ipt;
+        assert!(Plan::new(s, 0).unwrap().ipt.is_some());
     }
     #[test]
     fn full_resolution_overlay_canvas_and_letterbox_are_budgeted() {

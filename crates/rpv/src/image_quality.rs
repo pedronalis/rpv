@@ -1,7 +1,7 @@
 //! Opt-in image graph parameters and source upload validation, independent of WSI.
 use crate::playback::Frame;
 use rpv_core::{PixelFormat, VideoFrame, VideoMetadata};
-use rpv_image::{Filter, Target, ToneMap};
+use rpv_image::{Filter, Target, ToneDomain, ToneMap};
 use rpv_image_vk::{
     Error, Result,
     graph::{Packing, Settings, Source},
@@ -166,7 +166,13 @@ pub fn request_with(
                     .filter(|&v| v > 0)
                     .map(|v| f64::from(v) / 10000.0)
             })
-            .unwrap_or(1000.0)
+            // libplacebo's fallback without metadata: PQ's nominal 10000
+            // nits, HLG's 1000 (as the mpv reference).
+            .unwrap_or(if color.transfer == 16 {
+                10000.0
+            } else {
+                1000.0
+            })
     } else {
         203.0
     };
@@ -186,15 +192,22 @@ pub fn request_with(
             color,
             target: options.target,
             source_peak_nits,
-            filter: Filter::CatmullRom,
+            // Polar Catmull-Rom upscaling of the source-primary signal (gamma SDR,
+            // PQ HDR, as mpv --sigmoid-upscaling=no; downscaling stays separable):
+            // v27's texture contrast, round dots; continuous full antiringing;
+            // BT.2390 on IPT intensity with hull desaturation, gamut clip.
+            filter: Filter::PolarCubic,
             tone: ToneMap::Bt2390,
+            tone_domain: ToneDomain::Ipt,
             antiring: 1.0,
             dither: true,
             deband: rpv_image::noise::Deband {
                 enabled: options.deband,
                 ..Default::default()
             },
-            measure_peak: matches!(color.transfer, 16 | 18),
+            // As the mpv reference (--hdr-compute-peak=no): the static
+            // metadata, or the nominal fallback, sets the source peak.
+            measure_peak: false,
         },
     })
 }
@@ -222,6 +235,9 @@ mod tests {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let a = request(&f, [2560, 1440], 1).unwrap();
         assert!(!a.settings.deband.enabled);
+        assert_eq!(a.settings.filter, Filter::PolarCubic);
+        assert_eq!(a.settings.tone_domain, ToneDomain::Ipt);
+        assert_eq!(a.settings.antiring, 1.0);
         let options = Options {
             deband: true,
             ..Default::default()

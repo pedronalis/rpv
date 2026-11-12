@@ -67,7 +67,7 @@ pub(crate) fn power_table(code: u16) -> Option<&'static [u32]> {
     static TABLES: [std::sync::OnceLock<Vec<u32>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     let index = power_index(code)?;
     Some(TABLES[index].get_or_init(|| {
-        let power = [1.0 / 0.45, 2.2, 2.8, 2.4][index];
+        let power = [2.4, 2.2, 2.8, 2.4][index];
         let step = 1.0 / INTERVALS as f64;
         let mut words = Vec::with_capacity(INTERVALS * 8);
         for i in 0..INTERVALS {
@@ -119,7 +119,7 @@ mod tests {
     }
     #[test]
     fn source_power_tables_retain_compensated_interpolation_precision() {
-        for (code, power) in [(1, 1.0 / 0.45), (4, 2.2), (5, 2.8), (13, 2.4)] {
+        for (code, power) in [(1, 2.4), (4, 2.2), (5, 2.8), (13, 2.4)] {
             let words = power_table(code).unwrap();
             assert_eq!(words.len() * 4, power_bytes(code));
             for i in 0..INTERVALS {
