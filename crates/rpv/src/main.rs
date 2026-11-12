@@ -399,6 +399,8 @@ enum Start {
 
 /// Touchpad pixels that count as one wheel notch.
 const WHEEL_NOTCH_PX: f64 = 40.0;
+/// Time a present needs from queueing to the compositor under VRR (render and commit).
+const VRR_LEAD_NS: u64 = 1_500_000;
 
 /// What the interface shows of the open file that does not change while it plays.
 struct UiFile {
@@ -1305,10 +1307,17 @@ impl App {
                     pts_ns: to_ns(rpv::playback::seconds(f.pts(), media.time_base)),
                     next_ns: media.next_pts().map(to_ns),
                 });
+                // Under VRR the screen has no grid: a present misses only when its time has
+                // passed, not when the one before it landed a little late.
+                let earliest = if caps.vrr {
+                    now + VRR_LEAD_NS
+                } else {
+                    gpu.presentation_target_ns()
+                };
                 let slot = self.pace.next(
                     now,
                     to_ns(clock),
-                    gpu.presentation_target_ns(),
+                    earliest,
                     frame,
                     min,
                     held_exact,
