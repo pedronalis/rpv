@@ -148,6 +148,12 @@ pub fn analyze_exact(rows: &[Row]) -> ExactReport {
         .filter(|r| r.actual_ns > 0 && r.target_ns > 0)
         .collect();
     rows.sort_by_key(|r| r.seq);
+    // Before the audio starts the player only queues the first picture: not measured.
+    let start = rows
+        .windows(2)
+        .position(|w| w[1].audio_clock_ns != w[0].audio_clock_ns)
+        .map_or(0, |i| i + 1);
+    let rows = &rows[start..];
     let mut errors: Vec<u64> = rows
         .iter()
         .map(|r| r.actual_ns.abs_diff(r.target_ns))
@@ -166,7 +172,7 @@ pub fn analyze_exact(rows: &[Row]) -> ExactReport {
         max_error_ns: errors.last().copied().unwrap_or(0),
         ..Default::default()
     };
-    for r in &rows {
+    for r in rows {
         let signed = r.actual_ns as i64 - r.target_ns as i64;
         if signed < 0 {
             report.early += 1;
@@ -369,8 +375,14 @@ mod exact_tests {
 
     #[test]
     fn presents_on_their_targets_pass() {
-        let r = analyze_exact(&run(|i| (i % 3) as i64 * 100_000));
-        assert_eq!((r.presents, r.early, r.frames), (600, 0, 98));
+        let mut held = run(|i| (i % 3) as i64 * 100_000);
+        // The preroll before the audio starts is left out.
+        for r in held.iter_mut().take(4) {
+            r.audio_clock_ns = 0;
+            r.actual_ns -= 40_000_000;
+        }
+        let r = analyze_exact(&held);
+        assert_eq!((r.presents, r.early, r.frames), (596, 0, 98));
         assert_eq!(r.max_error_ns, 200_000);
         assert_eq!(r.max_irregularity_ns, 300_000);
         assert!(r.passed());

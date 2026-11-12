@@ -37,8 +37,15 @@ enum Clock {
         fp: ext::present_timing::Device,
         stage: vk::PresentStageFlagsEXT,
         domain_id: u64,
-        /// The reporting domain is `CLOCK_MONOTONIC`, the clock targets are computed in.
+        /// The reported times convert to `CLOCK_MONOTONIC`, the clock targets are computed in:
+        /// the domain is it, or a present-stage clock calibrated against it.
         monotonic: bool,
+        /// Calibrates the present-stage clock when the driver offers no monotonic domain.
+        calibrated: Option<khr::calibrated_timestamps::Device>,
+        /// Present-stage clock minus `CLOCK_MONOTONIC`.
+        offset_ns: i64,
+        /// Presents since the last calibration.
+        since_calibration: u32,
         props_counter: u64,
         domains_counter: u64,
     },
@@ -118,6 +125,11 @@ pub struct Gpu {
     refresh_interval_ns: u64,
     /// The target time of the next present, when pacing exactly.
     aim: Option<u64>,
+    /// Target times asked, by present id, until reported.
+    aims: std::collections::BTreeMap<u64, u64>,
+    /// How late after its target an aimed present shows (filtered); the next targets are asked
+    /// that much earlier.
+    aim_bias_ns: i64,
     pub mode: &'static str,
 }
 
@@ -444,6 +456,8 @@ impl Gpu {
             refresh_ns: 0,
             refresh_interval_ns: 0,
             aim: None,
+            aims: Default::default(),
+            aim_bias_ns: 0,
             mode: "",
         };
         gpu.recreate(size.width, size.height)?;
@@ -649,14 +663,26 @@ impl Gpu {
         self.clock = match stage {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
-                let (domain_id, monotonic) = unsafe { self.setup_timing(&fp, handle)? };
+                let (domain_id, native) = unsafe { self.setup_timing(&fp, handle)? };
                 self.mode = "present_timing";
                 self.absolute = absolute;
+                let calibrated = (!native).then(|| {
+                    khr::calibrated_timestamps::Device::load(&self.instance, &self.device)
+                });
+                let offset_ns = calibrated
+                    .as_ref()
+                    .and_then(|c| calibrate(c, handle, stage, domain_id));
+                if !native {
+                    eprintln!("rpv: present-stage clock offset {offset_ns:?} ns");
+                }
                 Clock::PresentTiming {
                     fp,
                     stage,
                     domain_id,
-                    monotonic,
+                    monotonic: native || offset_ns.is_some(),
+                    calibrated,
+                    offset_ns: offset_ns.unwrap_or(0),
+                    since_calibration: 0,
                     props_counter: u64::MAX,
                     domains_counter: 0,
                 }
@@ -700,6 +726,11 @@ impl Gpu {
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
+            eprintln!(
+                "rpv: present timing domains {:?} ids {:?}",
+                &domains[..n],
+                &ids[..n]
+            );
             let monotonic = domains[..n]
                 .iter()
                 .position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC);
@@ -917,13 +948,26 @@ impl Gpu {
             info = info.push(&mut id2);
         }
         let aim = self.aim.take().filter(|_| self.absolute);
+        if let Some(target) = aim {
+            self.aims.insert(self.present_id, target);
+        }
+        // On a fixed refresh the screen rounds to its own refresh; only VRR follows the bias.
+        let bias = if self.refresh_interval_ns == u64::MAX {
+            self.aim_bias_ns
+        } else {
+            0
+        };
+        let aim = aim.map(|t| t.saturating_add_signed(-bias));
         let timing_info = match &self.clock {
             Clock::PresentTiming {
-                stage, domain_id, ..
+                stage,
+                domain_id,
+                offset_ns,
+                ..
             } => Some([vk::PresentTimingInfoEXT::default()
                 .present_stage_queries(*stage)
                 .time_domain_id(*domain_id)
-                .target_time(aim.unwrap_or(0))
+                .target_time(aim.map_or(0, |t| t.saturating_add_signed(*offset_ns)))
                 .target_time_domain_present_stage(*stage)]),
             _ => None,
         };
@@ -950,8 +994,17 @@ impl Gpu {
         }
         let mut rows = self.collect()?;
         for row in &mut rows {
+            let aimed = self.aims.remove(&row.seq);
+            if let Some(target) = aimed {
+                let late = row.actual_ns as i64 - target as i64;
+                if late.abs() < 5_000_000 {
+                    self.aim_bias_ns = (self.aim_bias_ns * 15 + late + self.aim_bias_ns) / 16;
+                }
+            }
             if row.seq > self.last_actual_seq {
-                if row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0 {
+                // Aimed presents follow their targets, not the screen's refresh.
+                if aimed.is_none() && row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0
+                {
                     let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
                     if (2_000_000..25_000_000).contains(&delta) {
                         self.observed_refresh_ns = if self.observed_refresh_ns == 0 {
@@ -983,6 +1036,7 @@ impl Gpu {
         }
         let cutoff = self.present_id.saturating_sub(256);
         self.metadata.retain(|&id, _| id >= cutoff);
+        self.aims.retain(|&id, _| id >= cutoff);
         Ok(rows)
     }
 
@@ -1018,10 +1072,24 @@ impl Gpu {
             Clock::PresentTiming {
                 fp,
                 stage,
+                domain_id,
                 props_counter,
                 domains_counter,
+                calibrated,
+                offset_ns,
+                since_calibration,
                 ..
             } => {
+                // The two clocks may drift apart: calibrate again about every 1.5 s at 165 Hz.
+                *since_calibration += 1;
+                if *since_calibration >= 256
+                    && let Some(offset) = calibrated
+                        .as_ref()
+                        .and_then(|c| calibrate(c, self.sc.handle, *stage, *domain_id))
+                {
+                    *offset_ns = offset;
+                    *since_calibration = 0;
+                }
                 let d = self.device.handle();
                 let mut stages = [[vk::PresentStageTimeEXT::default(); MAX_STAGES]; TIMING_BATCH];
                 let mut past: Vec<vk::PastPresentationTimingEXT> = stages
@@ -1079,7 +1147,12 @@ impl Gpu {
                         )
                     };
                     if let Some(s) = st.iter().find(|s| s.stage == *stage) {
-                        rows.push(row(t.present_id, s.time, self.refresh_ns));
+                        // 0: the image never reached the screen.
+                        let monotonic = match s.time {
+                            0 => 0,
+                            t => t.saturating_add_signed(-*offset_ns),
+                        };
+                        rows.push(row(t.present_id, monotonic, self.refresh_ns));
                     }
                 }
                 Ok(rows)
@@ -1138,6 +1211,28 @@ const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     base_array_layer: 0,
     layer_count: 1,
 };
+
+/// Present-stage clock minus `CLOCK_MONOTONIC`, read together by the driver; `None` when the
+/// driver cannot calibrate them.
+fn calibrate(
+    fp: &khr::calibrated_timestamps::Device,
+    swapchain: vk::SwapchainKHR,
+    stage: vk::PresentStageFlagsEXT,
+    domain_id: u64,
+) -> Option<i64> {
+    let mut local = vk::SwapchainCalibratedTimestampInfoEXT::default()
+        .swapchain(swapchain)
+        .present_stage(stage)
+        .time_domain_id(domain_id);
+    let info = [
+        vk::CalibratedTimestampInfoKHR::default()
+            .time_domain(vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT)
+            .push(&mut local),
+        vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+    ];
+    let (times, _deviation) = unsafe { fp.get_calibrated_timestamps(&info) }.ok()?;
+    Some(times[0] as i64 - times[1] as i64)
+}
 
 fn color(v: f32) -> vk::ClearValue {
     vk::ClearValue {

@@ -179,6 +179,8 @@ struct App {
     pace_exact: bool,
     /// What the information panel tells of exact pacing.
     pace_screen: Option<rpv::ui::data::ScreenPace>,
+    /// The capabilities last logged with `--log-timing`.
+    pace_caps: Option<rpv::pacing::PresentCaps>,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -1222,6 +1224,12 @@ impl App {
         let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
         let caps = gpu.present_caps();
+        let flags =
+            |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);
+        if self.opts.log_timing.is_some() && self.pace_caps.map(flags) != Some(flags(caps)) {
+            eprintln!("rpv: present caps {caps:?}");
+            self.pace_caps = Some(caps);
+        }
         let exact = self.settings.pacing.exact(caps);
         if exact.is_some() != self.pace_exact {
             self.pace_exact = exact.is_some();
@@ -2287,6 +2295,7 @@ fn main() -> ExitCode {
         pace: Default::default(),
         pace_exact: false,
         pace_screen: None,
+        pace_caps: None,
         playback,
         #[cfg(unix)]
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),

@@ -166,7 +166,11 @@ def main():
         with (folder / 'timing.csv').open() as stream:
             rows = list(csv.DictReader(stream))
         actual = [int(row['actual_ns']) for row in rows]
-        if native:
+        if native and args.pacing == 'exact':
+            # Paced presents run at the source's own rate, not the screen's.
+            shown = [b - a for a, b in zip(actual, actual[1:]) if b > a > 0]
+            result['measured_hz'] = 1e9 / sorted(shown)[len(shown) // 2]
+        elif native:
             result['measured_hz'] = episode.validate_refresh(actual)
         if args.pacing == 'exact':
             exact = subprocess.run([str(binary.parent / 'rpv-timing-check'), str(folder / 'timing.csv'),
