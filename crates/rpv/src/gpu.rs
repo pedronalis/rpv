@@ -283,6 +283,16 @@ impl Gpu {
                     .queue_priorities(&prio),
             );
         }
+        if let Some(f) = video_requirements.as_ref().and_then(|r| r.optical_flow)
+            && qinfo.iter().all(|q| q.queue_family_index != f)
+        {
+            qinfo.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(f)
+                    .queue_priorities(&prio),
+            );
+        }
+        let mut f_flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(video_requirements.is_some());
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
@@ -321,6 +331,9 @@ impl Gpu {
             }
             if r.unified_layouts {
                 dinfo = dinfo.push(&mut unified);
+            }
+            if r.optical_flow.is_some() {
+                dinfo = dinfo.push(&mut f_flow);
             }
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };

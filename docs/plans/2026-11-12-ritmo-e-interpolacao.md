@@ -45,14 +45,21 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
 
 **Device.** `create_device` habilita `VK_NV_optical_flow` e a feature `optical_flow` quando existem, e cria a fila da família com `QUEUE_OPTICAL_FLOW_BIT_NV`. Sem a extensão: "indisponível nesta placa".
 
-**Crate `crates/rpv-motion`.** ash + WGSL por naga no `build.rs` (como `rpv-image-vk`); pool, timeline e `Lease` no molde de `rpv-vkvideo/src/grain.rs`.
-- `Motion::supported(instance, phys) -> Option<FlowCaps>` (formatos e menor grid de `get_physical_device_optical_flow_image_formats_nv`).
-- `Motion::new(device, caps, flow_family, graphics_family, extent, depth) -> Result<Motion>`.
-- `pair(&mut self, a: &SourceViews, b: &SourceViews, ...) -> Result<PairTicket>`: uma vez por par, sem esperar na CPU. Shader copia a luma para R8 (converte P010, reduz à metade acima de 1080p); fluxo nos dois sentidos com custo (`BOTH_DIRECTIONS | ENABLE_COST`) na fila do fluxo; fim num timeline.
-- `verdict(&self, &PairTicket) -> Option<PairVerdict>`; `enum PairVerdict { Motion, Cut, Duplicate }`.
-- `step(&mut self, &PairTicket, alpha_q12: u16) -> Result<Synth>`: uma vez por vez na tela, fila gráfica. `Synth { views: SourceViews, ready: (timeline, value), lease }` entra no grafo como `Input::Gpu`.
+**Motor (`rpv-vkvideo/src/motion.rs`, no molde de `grain.rs`).** Desvio do plano original (crate `rpv-motion`): a imagem nova precisa sair como `GpuFrame`, cujos campos são do crate. O 3080 Ti expõe (12/11, `rpv-vkprobe`): grade 1×1/2×2/4×4, dois sentidos, custo, fluxo global; entrada `R8_UNORM`/NV12; fluxo `R16G16_SFIXED5_NV`; custo `R8_UINT`.
+- `Motion::new(ctx, width, height) -> Result<Motion>`: sessão `BOTH_DIRECTIONS | ENABLE_COST | ENABLE_GLOBAL_FLOW`, grade 1×1 até 1080p e 2×2 acima.
+- `analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair>`: luma em R8 (uma vez por quadro), fluxo na fila própria, estatísticas num buffer visível pela CPU. Não espera na CPU.
+- `Pair::stats(&self) -> Option<PairStats>` (`None` até ficar pronto): `global: [f32; 2]` px, `consistent` (fração de pontos com ida e volta ≤ 1 px), `camera` (fração que anda com a câmera), `diff_mean`, `diff_max`. `verdict()` → `Motion | Cut | Duplicate`.
+- `synth(&mut self, pair, a, b, alpha, camera_shift: [f32; 2]) -> Result<GpuFrame>`: fila de computação, saída no formato da fonte (NV12/P010) de um pool, `pts` do instante pedido.
 
-**Síntese.** No espaço da fonte (YUV, resolução da fonte, fp32 no warp), antes do grafo de imagem. Fluxos até t a partir dos dois fluxos do par; deforma o quadro mais próximo de t; o outro só preenche onde o mais próximo está oculto (ida e volta > 1 px); sem média fora das oclusões; onde nenhum é confiável, o quadro real mais próximo.
+**Caminho uniforme da câmera (mudança de contrato, análise de 12/11).** Sem ele, a imagem nova pelo tempo do arquivo troca o tranco por um balanço de velocidade (clipe 3; erro 1,21 px contra ~0 do clipe 1, que o Pedro escolheu).
+- `crates/rpv/src/motion_path.rs`: posição da câmera `c_k` = soma dos `global` dos pares; caminho = regressão linear ponderada sobre até 8 quadros (3 atrás, 4 à frente), avaliada no instante da vez na tela. `shift = caminho(t) − (c_k + α·g_k)`.
+- O `shift` vale só para os pontos que andam com a câmera (|fluxo − global| < 1 px). Letreiro, camada parada e personagem seguem o tempo do arquivo. Era isso que o clipe 1 errava ao empurrar a imagem inteira (o rastro que o Pedro viu).
+- Limite: |shift| ≤ meio passo da câmera no par; acima disso (aceleração, troca de plano), o caminho reancora no tempo do arquivo.
+- Lookahead: o player decodifica 6 quadros à frente com a interpolação ligada (hoje 4); com menos à frente, a janela encolhe.
+
+**Cintilação.** O clipe 1 tinha cintilação leve: a nitidez do Lanczos-3 muda com a fração de pixel, 24 vezes por segundo. Na síntese, a amostragem é um sinc janelado de 8 pontos (resposta quase plana até 0,8 de Nyquist) e o quadro real também passa por ela quando o deslocamento não é zero. A prova da I2 mede a energia de alta frequência por fração (variação ≤ 3 %).
+
+**Síntese.** No espaço da fonte (YUV, resolução da fonte, fp32), antes do grafo de imagem. Deforma o quadro mais próximo de t pelo fluxo até t (mais o `shift` nos pontos da câmera); o outro quadro só preenche onde o mais próximo está oculto (ida e volta > 1 px); sem média fora das oclusões; onde nenhum é confiável, o quadro real mais próximo.
 
 **Regras de hold (fase 9, linha 52).** α quantizado a 1/4096; hold em corte; hold em repetido (média < 0,5/255 e máxima local < 4/255); hold em intervalo > 125 ms; hold em par atrasado (`late_pair`, nunca bloqueia a tela); pausa congela, busca descarta os pares, `i` alterna sem pausar. Corte = mais de 40 % dos blocos sem consistência ida e volta (calibrado na I2).
 
@@ -64,17 +71,18 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
 
 **Perfil.** `RPV_INTERP_PROFILE=<csv>`, cabeçalho `seq,kind,alpha_q12,pair_ns,synth_ns,image_ns,total_ns`, `kind` ∈ `source|interp|hold_cut|hold_dup|hold_gap|hold_off|late_pair`.
 
-**Checker.** `--interp` (gate da fase 9): na síntese, |audio_clock_ns − (pts_i + α·Δ)| ≤ 10 ms; cadência ±1 ms; 0 perdas; 0 `late_pair`. Combina com `--exact`.
+**Checker.** `--interp`: cadência ±1 ms; 0 perdas; 0 `late_pair`; nos pontos da câmera, o tempo pode sair até meio quadro do arquivo (era 10 ms); nas panorâmicas, o passo da câmera por vez na tela varia ≤ 5 % (a medida do clipe 1). O perfil ganha `shift_x,shift_y` (px). Combina com `--exact`.
 
 ## Etapas
 
 - [x] R1. 🔍 Ritmo exato no código, provado fora da tela do Pedro: capacidade, `present(target)`, `pacing.rs`, `PaceClock`, escolha por vez na tela, `pacing=`, painel, `--exact` no checker e `verify-monitor.sh`.
   - Prova: testes de `slots` (tabela) e de `PaceClock` (espaçamento com jitter no relógio do áudio, reâncora na busca e na pausa); no isolado (62 Hz fixo), `ui-timing.py` com `pacing=nearest` igual a hoje (0 perdas, 0 cadência); `--pacing exact` com o padrão de teste: nenhuma apresentação antes do horário pedido e nenhuma mais de 1 atualização depois.
   - Custo: ~15 min de CPU pelo guard e ~5 min de isolado; telas acesas e player do Pedro fechado; o PC não fica parado.
-- [ ] R2. Monitor real com o Pedro na frente (M32Q; XG32V se ele quiser): sonda imprime VRR, absoluto e MONOTONIC e `hyprctl monitors` mostra `vrr: true` com o rpv em tela cheia; 60 s do Bokurano 18 com som real, `--log-timing`, `rpv-timing-check --fps 23.976 --exact` verde; o Pedro vê uma panorâmica lenta com `nearest` e com `auto`, 30 s cada. Pronto = ele não vê mais o tranco. Depois: merge em `main`, instalação, origem no handoff.
+- [~] R2. Monitor real com o Pedro na frente (M32Q; XG32V se ele quiser): sonda imprime VRR, absoluto e MONOTONIC e `hyprctl monitors` mostra `vrr: true` com o rpv em tela cheia; 60 s do Bokurano 18 com som real, `--log-timing`, `rpv-timing-check --fps 23.976 --exact` verde; o Pedro vê uma panorâmica lenta com `nearest` e com `auto`, 30 s cada. Pronto = ele não vê mais o tranco. Depois: merge em `main`, instalação, origem no handoff.
   - Custo: ~10 min da tela dele; nada mais rodando.
-- [ ] I1. Motor do fluxo: device, fila e extensão, crate `rpv-motion`, cópia da luma e `pair` nos dois sentidos.
-  - Prova offscreen, pelo guardião de GPU, validação Vulkan ligada: deslocamento sintético conhecido com erro ≤ 0,25 px; dois pares reais (panorâmica do Videodrome e de anime) com fluxo coerente a olho; tempo por par em 1080p medido.
+  - **Resultado (12/11): não resolveu.** O driver não informa VRR (`refreshInterval`) nem com `vrr: true` no Hyprland; `--pacing exact` forçado ficou pior que `nearest` (B) e o M32Q a 144 Hz (C) igual a `nearest`. O tranco é do arquivo: ver Histórico. `nearest` segue padrão; o ritmo exato fica no código para quando o driver informar VRR.
+- [x] I1. Motor do fluxo: device, fila e extensão, `rpv-vkvideo/src/motion.rs`, cópia da luma e `pair` nos dois sentidos.
+  - Prova offscreen, pelo guardião de GPU, validação Vulkan ligada: deslocamento sintético conhecido com erro ≤ 0,25 px e `global` igual a ele; a panorâmica do Bokurano 18 (20:06) com `global` seguindo o `scan-bokurano18.csv` (±0,5 px); dois pares reais (panorâmica do Videodrome e de anime) com fluxo coerente a olho; tempo por par em 1080p medido.
   - Custo: ~10 min de CPU e ~5 min de GPU offscreen.
 - [ ] I2. Síntese e decisões do par, offline: `step`, oclusão, corte e repetido.
   - Prova "deixa um de fora": N+1 sintetizado de N e N+2 em 4 trechos (panorâmica live-action, panorâmica de anime, personagem de anime de 2 em 2, grão forte), contra "repetir" e "média simples" por PSNR e energia de alta frequência (meta ≥ 0,9 da real); 20 cortes reais, 20/20 em hold; página real · interpolado · média conferida por mim antes do Pedro.
@@ -126,3 +134,14 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
   - Desvio do plano: `present(target)` virou `Gpu::aim(target)` lido pelo próprio `present`, sem mudar a assinatura dos três chamadores.
 - **12/11, R1 revisão 🔍 (/code-review high, 10 achados):** 8 corrigidos — troca de quadro perdia a 1ª vez por arredondamento de 1 ns (seleção com folga de 1 µs); travada em pausa esticava o espaçamento (pausa mantém o último); viés crescia em tela fixa (só com VRR, zera na recriação); calibração que falha no início desligava o exato para sempre (recalibra e liga; contador zera mesmo na falha); calibração com domínio de outro tipo (passa o tipo); `--exact` reprovava 2 vezes por quadro (runs de 2); âncora no relógio preso em 0 no início do arquivo (segura até o áudio andar); contagem de perdas com 1 vez por quadro (usa o espaçamento planejado). Recusados: rótulo do modo no painel (não há linha de ritmo no painel); log por recriação (fica uma linha).
   - Depois das correções, sob carga de outros projetos (média 22–39): padrão de teste exato p99 2,47 ms, 0 antes do horário além de 0,03 ms; `nearest` 1 cadência errada. A instalada, na mesma carga, deu 22 perdas e 5 cadências erradas (`…-145548`): a piora é da carga. Repetir a prova de 60 s com a máquina calma antes da R2.
+- **12/11, R2 no M32Q e análise do tranco (Fable, esforço alto):**
+  - VRR ligado no Hyprland, mas o driver nunca informa `refreshInterval` VRR: `auto` fica em `nearest`. `exact` forçado com compensação do atraso: 89 % das vezes dentro de 1 ms, 3,3 % além de 2 ms, 27 batidas sem imagem nova em 12 s. O Pedro preferiu `nearest` (A) ao exato (B); a 144 Hz (C) ficou igual ao A.
+  - O tranco está no arquivo: na panorâmica de 20:06 os passos são 4,7 · 4,7 · 6,3 · 9,5 px (o maior é o dobro do menor, 6 vezes por segundo); 4 de 10 panorâmicas do episódio têm passo desigual. Erro rms contra movimento uniforme: hoje 2,34 px; teto de qualquer ajuste de ritmo 1,83; imagens novas pelo tempo do arquivo 1,21; caminho uniforme ~0. O ritmo pesa 5× menos que o arquivo. O mpv do Pedro mostraria o mesmo (`video-sync=audio` desliga `interpolation`).
+  - Clipes cegos (`target/judder-analysis/clips`, 9,6 s de 20:05): 1 = caminho uniforme, 2 = arquivo, 3 = tempo do arquivo, 4 = passos igualados. O Pedro: 1 e 4 mais lisos, 1 melhor, com rastro leve e cintilação leve. Decisão dele: construir o caminho uniforme "até o estado da arte".
+- **12/11, I1 fechada (`crates/rpv-vkvideo/src/motion.rs`, `tests/motion_gpu.rs`, validação Vulkan limpa, guarda de tela do checkout principal):**
+  - Grade 4×4 com interpolação bilinear entre vetores: 6× mais rápida que 1×1 e mais firme na câmera. O nível do acelerador sai do tempo entre quadros (até metade dele): 720p/1080p a 24 qps no lento.
+  - O fluxo global do acelerador vem em passos de 4 px e com sinal errado: descartado. A câmera é o pico do histograma de 1/8 px dos pontos com textura e ida e volta coerente. Áreas lisas do desenho votam zero e puxavam a panorâmica para 1,7 px (real 2,55); a mediana também cedia a camadas paradas.
+  - Repetido exige câmera parada (< 0,3 px) além da diferença pequena: panorâmica lenta de anime tem diferença média de 0,5 a 0,8/255.
+  - Prova: deslocamento conhecido (−3, +2) medido (−3,02, +2,00); letreiro parado intacto na síntese a 0,5 e com correção de câmera; a correção move só o fundo. Panorâmica do Bokurano 18: 37/37 pares rígidos dentro de 0,5 px da busca na CPU (pior 0,19); câmera parada com personagem animado lida como parada.
+  - Tempo (3080 Ti): análise por par 5,4 ms em 720p, 11 ms em 1080p e em 4K (luma pela metade); síntese 1,0 ms em 1080p e 3,4 ms em 4K. A análise espera na CPU: no player ela vai para fora da linha de desenho (I3).
+  - Não feito: par do Videodrome (vai para a página da I2).
