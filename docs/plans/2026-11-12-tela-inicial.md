@@ -42,9 +42,12 @@ Objetivo: `rpv` aberto sem arquivo (pelo Vicinae) passa a mostrar a tela inicial
   - A lista de arquivos é lida e resolvida numa thread; fonte que não responde em 5 s é largada. Arquivo oculto (`._01.mkv` do Mac) não conta, nem no próximo/anterior. No X11 e no Windows, os arquivos do winit viram um lote só.
   - Achado no teste real: com o Quack aberto, o Hyprland põe o rpv em meia tela (1253×1398) e a tela inicial se sobrepunha. Agora a tela inicial e a de soltar escalam pela largura em janela mais estreita que 16:9, com o recente e a fileira presos embaixo.
   - /code-review high: 8 achados, 6 corrigidos. Recusados: aceitar "mover" (um gerenciador pode apagar o original depois de um "mover"); preferir "Season 1" a "Extras" ao soltar a pasta raiz (as pastas do Pedro são S1/S2).
-- [ ] H3. Miniaturas dos recentes: leitura do quadro ao gravar a posição, cache e desenho na tela inicial.
+- [x] H3. Miniaturas dos recentes: leitura do quadro ao gravar a posição, cache e desenho na tela inicial.
   - Prova: teste de ida e volta do arquivo `.rgb`; abrir e fechar um episódio no isolado e conferir a miniatura na captura `inicio`.
   - Custo: ~10 min de CPU e ~3 min de isolado.
+  - Feito 12/11 (98fbb61): no isolado, com o `rpv.conf` do Pedro (qualidade de imagem ligada), Ao Ashi 01, Black Clover 03 e Bokurano 18 vistos por 6 s cada; a tela inicial seguinte mostrou o quadro de cada um nos cartões, com o fio de progresso por cima, como na versão 3.
+  - O quadro entra na interface por um tipo novo de item (imagem colorida com cantos arredondados). Sem a qualidade de imagem, ou com o arquivo terminado, nada é guardado e o cartão fica escuro.
+  - Limite anotado: a legenda que estava na tela entra na miniatura (o quadro guardado é o que foi para a tela).
 - [ ] H4. Fechamento: capturas nas larguras do projeto, instalação no `~/.local` a partir de `main`, origem no handoff e conferir no Vicinae que o rpv abre e mostra o ícone.
 
 ## Riscos
