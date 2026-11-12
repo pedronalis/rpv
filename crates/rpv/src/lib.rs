@@ -28,3 +28,5 @@ mod test_allocation;
 pub mod dnd;
 #[cfg(unix)]
 pub mod hdr_wayland;
+#[cfg(unix)]
+pub mod hypr_vrr;

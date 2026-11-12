@@ -1,0 +1,107 @@
+//! Whether Hyprland runs the window's monitor in variable refresh. NVIDIA's driver never says so
+//! through present timing (its refresh interval stays fixed), while Hyprland does: with
+//! `misc:vrr = 2` it turns VRR on for a fullscreen window and off when it leaves.
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// Polls Hyprland on its own thread; the present loop only reads a flag.
+pub struct VrrWatch {
+    on: Arc<AtomicBool>,
+    monitor: Arc<Mutex<Option<String>>>,
+}
+
+impl VrrWatch {
+    /// `None` outside Hyprland.
+    pub fn start() -> Option<Self> {
+        let socket = socket()?;
+        let on = Arc::new(AtomicBool::new(false));
+        let monitor: Arc<Mutex<Option<String>>> = Arc::default();
+        let (flag, name) = (on.clone(), monitor.clone());
+        std::thread::Builder::new()
+            .name("rpv-vrr".into())
+            .spawn(move || {
+                loop {
+                    let wanted = name.lock().ok().and_then(|n| n.clone());
+                    let vrr = wanted.is_some_and(|m| {
+                        query(&socket).is_some_and(|text| monitor_vrr(&text, &m) == Some(true))
+                    });
+                    flag.store(vrr, Ordering::Relaxed);
+                    // Ends with the player: the watch is never dropped before exit.
+                    if Arc::strong_count(&flag) == 1 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })
+            .ok()?;
+        Some(Self { on, monitor })
+    }
+    /// The monitor the window is on (its connector name, as `DP-4`).
+    pub fn follow(&self, monitor: Option<String>) {
+        if let Ok(mut m) = self.monitor.lock()
+            && *m != monitor
+        {
+            *m = monitor;
+            self.on.store(false, Ordering::Relaxed);
+        }
+    }
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+}
+
+fn socket() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(signature)
+        .join(".socket.sock");
+    path.exists().then_some(path)
+}
+
+fn query(socket: &PathBuf) -> Option<String> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    stream.write_all(b"monitors").ok()?;
+    let mut text = String::new();
+    stream.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// The `vrr:` line of `name`'s block in `hyprctl monitors` text.
+fn monitor_vrr(text: &str, name: &str) -> Option<bool> {
+    let header = format!("Monitor {name} ");
+    let block = text.split("\nMonitor ").find_map(|b| {
+        let b = b.strip_prefix("Monitor ").unwrap_or(b);
+        format!("Monitor {b}").starts_with(&header).then_some(b)
+    })?;
+    block
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("vrr: "))
+        .map(|v| v.trim() == "true")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_window_monitors_vrr_line() {
+        let text = "Monitor DP-4 (ID 1):\n\t2560x1440@164.84700 at 2560x0\n\tvrr: true\n\n\
+                    Monitor HDMI-A-4 (ID 0):\n\tvrr: false\n";
+        assert_eq!(monitor_vrr(text, "DP-4"), Some(true));
+        assert_eq!(monitor_vrr(text, "HDMI-A-4"), Some(false));
+        assert_eq!(monitor_vrr(text, "DP-1"), None);
+        // A name that only starts like another one is not it.
+        assert_eq!(monitor_vrr("Monitor DP-40 (ID 2):\n\tvrr: true\n", "DP-4"), None);
+    }
+}

@@ -193,6 +193,9 @@ struct App {
     /// The capabilities last logged with `--log-timing`.
     pace_caps: Option<rpv::pacing::PresentCaps>,
     interp: rpv::interp::Interp,
+    /// Hyprland's VRR state for the window's monitor.
+    #[cfg(unix)]
+    vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
     /// `RPV_INTERP_PROFILE`: what each shown instant got.
     interp_profile: Option<std::io::BufWriter<std::fs::File>>,
     text_renderer: rpv::overlay::OverlayThread,
@@ -1257,7 +1260,19 @@ impl App {
         let mut decode_took = Duration::ZERO;
         let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
-        let caps = gpu.present_caps();
+        #[allow(unused_mut)]
+        let mut caps = gpu.present_caps();
+        // NVIDIA never reports VRR through present timing; Hyprland says when it is on.
+        #[cfg(unix)]
+        if let Some(watch) = &self.vrr_watch {
+            watch.follow(
+                self.window
+                    .as_ref()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.name()),
+            );
+            caps.vrr |= watch.on();
+        }
         let flags =
             |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);
         if self.opts.log_timing.is_some() && self.pace_caps.map(flags) != Some(flags(caps)) {
@@ -1311,9 +1326,10 @@ impl App {
                     } else {
                         (slot.target_ns as f64 - now as f64) / 1e9
                     };
-                // The boundary present's instant is the next frame's timestamp rounded to a
-                // nanosecond; a microsecond keeps that frame from losing its first present.
-                (slot.target_ns, position, audio_at, position + 1e-6, position)
+                // Frames start on the even grid, their timestamps up to a time-base quantum away:
+                // half a present's spacing keeps each present on its own frame.
+                let select = position + slot.step_ns as f64 / 2e9;
+                (slot.target_ns, position, audio_at, select, position)
             } else {
                 let target = gpu.presentation_target_ns();
                 let clock = media.audio.clock();
@@ -2373,6 +2389,8 @@ fn main() -> ExitCode {
         pace_screen: None,
         pace_caps: None,
         interp: rpv::interp::Interp::new(opts.interp.unwrap_or_default()),
+        #[cfg(unix)]
+        vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);

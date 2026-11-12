@@ -105,6 +105,10 @@ pub struct PaceClock {
     rate: f64,
     error_ns: f64,
     step_ns: i64,
+    /// Recent steps between frames: their mean is the source's own step.
+    steps: std::collections::VecDeque<i64>,
+    /// The last frame seen: its timestamp and where it starts on the even grid.
+    seen: Option<(i64, i64)>,
     reanchors: u64,
     late: u64,
 }
@@ -115,6 +119,7 @@ impl PaceClock {
         self.resume = true;
         self.rate = 0.0;
         self.error_ns = 0.0;
+        self.seen = None;
     }
     pub fn reanchors(&self) -> u64 {
         self.reanchors
@@ -145,12 +150,7 @@ impl PaceClock {
         min_refresh_ns: u64,
         paused: bool,
     ) -> Slot {
-        if let Some(f) = frame
-            && let Some(next) = f.next_ns
-            && (1_000_000..=1_000_000_000).contains(&(next - f.pts_ns))
-        {
-            self.step_ns = next - f.pts_ns;
-        }
+        let frame = frame.map(|f| self.even(f));
         if self.step_ns == 0 {
             self.step_ns = DEFAULT_STEP_NS;
         }
@@ -238,6 +238,57 @@ impl PaceClock {
             target_ns,
             slots: n,
             step_ns: step.round() as u64,
+        }
+    }
+
+    /// Timestamps are rounded to the file's time base (41 and 42 ms at 23.976 in Matroska): the
+    /// step is their recent mean, and each frame starts on that even grid, so the presents keep
+    /// one spacing (6.951 ms) instead of alternating 7.00 and 6.83 ms. A step far from the mean
+    /// (a variable-rate file) is taken as it is.
+    fn even(&mut self, f: Span) -> Span {
+        const KEEP: usize = 24;
+        const QUANTUM_NS: i64 = 1_500_000;
+        let measured = f
+            .next_ns
+            .map(|n| n - f.pts_ns)
+            .filter(|d| (1_000_000..=1_000_000_000).contains(d));
+        let mean = |steps: &std::collections::VecDeque<i64>| {
+            (!steps.is_empty()).then(|| steps.iter().sum::<i64>() / steps.len() as i64)
+        };
+        let changed = self.seen.is_none_or(|(pts, _)| pts != f.pts_ns);
+        if changed && let Some(d) = measured {
+            if mean(&self.steps).is_some_and(|m| (d - m).abs() > 2 * QUANTUM_NS) {
+                self.steps.clear();
+            }
+            self.steps.push_back(d);
+            if self.steps.len() > KEEP {
+                self.steps.pop_front();
+            }
+        }
+        self.step_ns = match (measured, mean(&self.steps)) {
+            (Some(d), Some(m)) if (d - m).abs() <= QUANTUM_NS => m,
+            (Some(d), _) => d,
+            (None, Some(m)) => m,
+            (None, None) => self.step_ns,
+        };
+        let step = if self.step_ns > 0 { self.step_ns } else { DEFAULT_STEP_NS };
+        let start = match self.seen {
+            Some((pts, start)) if pts == f.pts_ns => start,
+            Some((pts, start)) if f.pts_ns > pts => {
+                let n = ((f.pts_ns - start) as f64 / step as f64).round();
+                let even = start + (n * step as f64).round() as i64;
+                if n >= 1.0 && (f.pts_ns - even).abs() <= QUANTUM_NS {
+                    even
+                } else {
+                    f.pts_ns
+                }
+            }
+            _ => f.pts_ns,
+        };
+        self.seen = Some((f.pts_ns, start));
+        Span {
+            pts_ns: start,
+            next_ns: Some(start + step),
         }
     }
 
@@ -411,6 +462,45 @@ mod tests {
         fn audio(&self) -> i64 {
             self.now as i64 + self.audio_offset
         }
+    }
+
+    #[test]
+    fn millisecond_timestamps_keep_one_spacing_and_six_presents_per_frame() {
+        // 23.976 in Matroska: true starts every 41.708 ms, written rounded to the millisecond.
+        let pts = |k: i64| ((k as f64 * 1001.0 / 24.0).round() as i64) * 1_000_000;
+        let span = |k: i64| Span {
+            pts_ns: pts(k),
+            next_ns: Some(pts(k + 1)),
+        };
+        let mut pace = PaceClock::default();
+        let (mut now, offset) = (1_000_000_000_000u64, 5_000_000_000 - 1_000_000_000_000i64);
+        let mut frame = (5_000_000_000f64 / (1001.0 / 24.0 * 1e6)).floor() as i64;
+        let mut shown: Vec<(i64, u64)> = Vec::new();
+        for _ in 0..1500 {
+            let slot = pace.next(now, now as i64 + offset, now + 2_000_000, Some(span(frame)), M32Q, false);
+            // The player's choice: the newest frame whose timestamp is within half a spacing.
+            while pts(frame + 1) <= slot.media_ns + slot.step_ns as i64 / 2 {
+                frame += 1;
+            }
+            shown.push((frame, slot.target_ns));
+            if shown.len() >= 3 {
+                now = now.max(shown[shown.len() - 3].1);
+            }
+        }
+        let inner = &shown[100..1400];
+        let gaps: Vec<i64> = inner.windows(2).map(|w| w[1].1 as i64 - w[0].1 as i64).collect();
+        let (lo, hi) = (gaps.iter().min().unwrap(), gaps.iter().max().unwrap());
+        assert!(hi - lo <= 100_000, "spacing {lo}..{hi} ns");
+        let mut runs = std::collections::BTreeMap::<i64, u32>::new();
+        for (f, _) in inner {
+            *runs.entry(*f).or_default() += 1;
+        }
+        let counts: Vec<u32> = runs.values().copied().collect();
+        assert!(
+            counts[1..counts.len() - 1].iter().all(|&c| c == 6),
+            "presents per frame {:?}",
+            counts
+        );
     }
 
     fn noise(i: u64) -> i64 {
