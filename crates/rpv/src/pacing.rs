@@ -1,0 +1,566 @@
+//! Exact pacing: each source frame is shown on several equally spaced presents, each one
+//! asked of the driver for the monotonic instant the audio clock reaches it. Within a variable
+//! refresh range this removes the 6/7 refresh cadence of a fixed-rate screen.
+
+/// What the swapchain can do about presentation times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentCaps {
+    /// Presents may carry an absolute target time.
+    pub absolute: bool,
+    /// Target and reported times are `CLOCK_MONOTONIC`, the player's clock.
+    pub monotonic: bool,
+    /// The presentation engine runs in variable refresh mode (`refreshInterval == UINT64_MAX`).
+    pub vrr: bool,
+    /// The shortest refresh period: the minimum under VRR, the period otherwise; 0 when unknown.
+    pub min_refresh_ns: u64,
+}
+
+/// `pacing=` in `rpv.conf` (`auto`, `nearest`) and `--pacing` (also `exact`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Exact pacing when the screen runs VRR and the driver takes monotonic target times.
+    #[default]
+    Auto,
+    /// Each refresh shows the frame nearest to it, as before exact pacing.
+    Nearest,
+    /// Target times even on a fixed refresh, for proofs.
+    Exact,
+}
+
+impl Mode {
+    pub fn parse(value: &str) -> Option<Mode> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Mode::Auto),
+            "nearest" => Some(Mode::Nearest),
+            "exact" => Some(Mode::Exact),
+            _ => None,
+        }
+    }
+
+    /// The shortest refresh period to pace against, when this mode paces exactly on `caps`.
+    pub fn exact(self, caps: PresentCaps) -> Option<u64> {
+        let usable = caps.absolute && caps.monotonic && caps.min_refresh_ns > 0;
+        match self {
+            Mode::Nearest => None,
+            Mode::Auto => (usable && caps.vrr).then_some(caps.min_refresh_ns),
+            Mode::Exact => usable.then_some(caps.min_refresh_ns),
+        }
+    }
+}
+
+/// The most presents of one source frame lasting `step_ns` that stay at least `min_refresh_ns`
+/// apart: the largest `m ≥ 1` with `step_ns / m ≥ min_refresh_ns`.
+pub fn slots(step_ns: u64, min_refresh_ns: u64) -> u32 {
+    if min_refresh_ns == 0 {
+        return 1;
+    }
+    (step_ns / min_refresh_ns).clamp(1, u32::MAX as u64) as u32
+}
+
+/// The source frame on screen: its timestamp and the next frame's, when decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub pts_ns: i64,
+    pub next_ns: Option<i64>,
+}
+
+/// One present: the media instant it shows and the monotonic time asked of the driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub media_ns: i64,
+    pub target_ns: u64,
+    /// Presents per frame of the current source frame.
+    pub slots: u32,
+    /// Spacing of the presents of the current source frame.
+    pub step_ns: u64,
+}
+
+/// Fastest correction of the present spacing toward the audio clock (0.05 %: 0.5 ms per second).
+const MAX_RATE: f64 = 0.000_5;
+/// The correction changes by at most this much from one present to the next, so the spacing
+/// changes by at most 0.1 %.
+const RATE_SLEW: f64 = 0.000_1;
+/// Weight of each new error sample in the filtered error.
+const ERROR_WEIGHT: f64 = 0.02;
+/// The filtered error past which the targets jump back onto the audio clock.
+const REANCHOR_NS: f64 = 20_000_000.0;
+/// Source frame interval used until two frames have been seen.
+const DEFAULT_STEP_NS: i64 = 41_708_333;
+
+#[derive(Clone, Copy, Debug)]
+struct Last {
+    media_ns: i64,
+    target_ns: u64,
+    interval_ns: u64,
+}
+
+/// Turns the media instant of each present into a monotonic target. The audio clock stays the
+/// master; the targets follow it through a slow correction of their spacing, and jump back
+/// onto it after a seek, a pause, or an error over 20 ms.
+#[derive(Debug, Default)]
+pub struct PaceClock {
+    last: Option<Last>,
+    /// The next playing present must reanchor (after a reset or a pause).
+    resume: bool,
+    rate: f64,
+    error_ns: f64,
+    step_ns: i64,
+    reanchors: u64,
+    late: u64,
+}
+
+impl PaceClock {
+    /// Forget the grid after a seek or a file change: the next present reanchors.
+    pub fn reset(&mut self) {
+        self.resume = true;
+        self.rate = 0.0;
+        self.error_ns = 0.0;
+    }
+    pub fn reanchors(&self) -> u64 {
+        self.reanchors
+    }
+    /// Grid presents skipped because they could no longer be shown on time.
+    pub fn late(&self) -> u64 {
+        self.late
+    }
+    /// The target of the last present planned.
+    pub fn last_target(&self) -> Option<u64> {
+        self.last.map(|l| l.target_ns)
+    }
+    /// The media instant of the last present planned.
+    pub fn last_media(&self) -> Option<i64> {
+        self.last.map(|l| l.media_ns)
+    }
+
+    /// Plans the next present. `audio_ns` is the audio clock read at `now_ns`; `earliest_ns`
+    /// is the first time a new present could reach the screen; `frame` is the source frame
+    /// on screen. Paused, the media instant stays at the audio clock and the presents keep
+    /// their last spacing.
+    pub fn next(
+        &mut self,
+        now_ns: u64,
+        audio_ns: i64,
+        earliest_ns: u64,
+        frame: Option<Span>,
+        min_refresh_ns: u64,
+        paused: bool,
+    ) -> Slot {
+        if let Some(f) = frame
+            && let Some(next) = f.next_ns
+            && (1_000_000..=1_000_000_000).contains(&(next - f.pts_ns))
+        {
+            self.step_ns = next - f.pts_ns;
+        }
+        if self.step_ns == 0 {
+            self.step_ns = DEFAULT_STEP_NS;
+        }
+        let n = slots(self.step_ns as u64, min_refresh_ns);
+        let step = self.step_ns as f64 / n as f64;
+        let ideal = |media_ns: i64| (now_ns as i64 + (media_ns - audio_ns)).max(0) as u64;
+
+        let (media_ns, mut target_ns) = match self.last {
+            Some(l) if paused => {
+                self.resume = true;
+                (audio_ns, l.target_ns + l.interval_ns.max(min_refresh_ns))
+            }
+            Some(l) if !self.resume => {
+                let media = match frame {
+                    // Counted from the frame's own timestamp, so rounding never accumulates.
+                    Some(f) if (f.pts_ns..f.pts_ns + self.step_ns).contains(&l.media_ns) => {
+                        let k = ((l.media_ns - f.pts_ns) as f64 / step).round() + 1.0;
+                        self.on_grid(f, k, step)
+                    }
+                    _ => l.media_ns + step.round() as i64,
+                };
+                let spacing = (media - l.media_ns) as f64 * (1.0 + self.rate);
+                let target = l.target_ns + spacing.round().max(0.0) as u64;
+                self.error_ns +=
+                    ERROR_WEIGHT * ((ideal(media) as f64 - target as f64) - self.error_ns);
+                if self.error_ns.abs() > REANCHOR_NS {
+                    self.anchor(
+                        now_ns,
+                        audio_ns,
+                        earliest_ns,
+                        frame,
+                        step,
+                        Some(l),
+                        min_refresh_ns,
+                    )
+                } else {
+                    let wanted = (self.error_ns / 1e9).clamp(-MAX_RATE, MAX_RATE);
+                    self.rate += (wanted - self.rate).clamp(-RATE_SLEW, RATE_SLEW);
+                    (media, target)
+                }
+            }
+            None if paused => {
+                self.resume = true;
+                (audio_ns, earliest_ns)
+            }
+            last => self.anchor(
+                now_ns,
+                audio_ns,
+                earliest_ns,
+                frame,
+                step,
+                last,
+                min_refresh_ns,
+            ),
+        };
+        let mut media_ns = media_ns;
+        // A present that can no longer be on time skips its grid place rather than bunching up.
+        if !paused {
+            while target_ns < earliest_ns {
+                media_ns += step.round() as i64;
+                target_ns += (step * (1.0 + self.rate)).round() as u64;
+                self.late += 1;
+            }
+        } else {
+            let spacing = self
+                .last
+                .map_or(step as u64, |l| l.interval_ns.max(min_refresh_ns));
+            while target_ns < earliest_ns {
+                target_ns += spacing.max(1);
+            }
+        }
+        let interval_ns = self.last.map_or(step.round() as u64, |l| {
+            target_ns.saturating_sub(l.target_ns)
+        });
+        self.last = Some(Last {
+            media_ns,
+            target_ns,
+            interval_ns,
+        });
+        Slot {
+            media_ns,
+            target_ns,
+            slots: n,
+            step_ns: step.round() as u64,
+        }
+    }
+
+    /// Puts the next present on the audio clock, on the grid of the frame on screen.
+    #[allow(clippy::too_many_arguments)]
+    fn anchor(
+        &mut self,
+        now_ns: u64,
+        audio_ns: i64,
+        earliest_ns: u64,
+        frame: Option<Span>,
+        step: f64,
+        last: Option<Last>,
+        min_refresh_ns: u64,
+    ) -> (i64, u64) {
+        self.reanchors += 1;
+        self.resume = false;
+        self.rate = 0.0;
+        self.error_ns = 0.0;
+        // Never before the presents already queued.
+        let start = earliest_ns.max(last.map_or(0, |l| l.target_ns + min_refresh_ns));
+        let raw = audio_ns + start as i64 - now_ns as i64;
+        let media = match frame {
+            // The queued presents can put the start a few frames past the one on screen; the
+            // grid is extended at the same spacing.
+            Some(f) if raw > f.pts_ns && raw - f.pts_ns < 4 * self.step_ns => {
+                let k = ((raw - f.pts_ns) as f64 / step).ceil();
+                if raw < f.pts_ns + self.step_ns {
+                    self.on_grid(f, k, step)
+                } else {
+                    f.pts_ns + (k * step).round() as i64
+                }
+            }
+            _ => raw,
+        };
+        (media, (now_ns as i64 + (media - audio_ns)).max(0) as u64)
+    }
+
+    /// The `k`-th present of frame `f`; the last place snaps to the next frame's timestamp.
+    fn on_grid(&self, f: Span, k: f64, step: f64) -> i64 {
+        let boundary = f.pts_ns + self.step_ns;
+        let media = f.pts_ns + (k * step).round() as i64;
+        if media as f64 >= boundary as f64 - step / 2.0 {
+            boundary
+        } else {
+            media
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M32Q: u64 = 6_066_232;
+    const XG32V: u64 = 6_945_796;
+
+    fn ns(fps: f64) -> u64 {
+        (1e9 / fps).round() as u64
+    }
+
+    #[test]
+    fn slots_match_the_table() {
+        let fps = |n: f64, d: f64| ((1e9 * d / n).round()) as u64;
+        let cases = [
+            (fps(24000.0, 1001.0), 6, 6),
+            (ns(25.0), 6, 5),
+            (fps(30000.0, 1001.0), 5, 4),
+            (ns(50.0), 3, 2),
+            (fps(60000.0, 1001.0), 2, 2),
+            (55_000_000, 9, 7),
+        ];
+        for (step, m32q, xg32v) in cases {
+            assert_eq!(slots(step, M32Q), m32q, "{step} M32Q");
+            assert_eq!(slots(step, XG32V), xg32v, "{step} XG32V");
+            // The largest count whose spacing is at least the shortest refresh.
+            assert!(step / m32q as u64 >= M32Q && step / (m32q as u64 + 1) < M32Q);
+        }
+        let hz = |step: u64, min| slots(step, min) as f64 * 1e9 / step as f64;
+        assert!((hz(fps(24000.0, 1001.0), M32Q) - 143.856).abs() < 0.01);
+        assert!((hz(ns(25.0), XG32V) - 125.0).abs() < 0.01);
+        assert_eq!(slots(1_000, 0), 1);
+        assert_eq!(slots(1_000, 2_000), 1);
+    }
+
+    #[test]
+    fn auto_paces_only_on_vrr_with_monotonic_absolute_times() {
+        let caps = PresentCaps {
+            absolute: true,
+            monotonic: true,
+            vrr: true,
+            min_refresh_ns: M32Q,
+        };
+        assert_eq!(Mode::Auto.exact(caps), Some(M32Q));
+        assert_eq!(Mode::Nearest.exact(caps), None);
+        let fixed = PresentCaps { vrr: false, ..caps };
+        assert_eq!(Mode::Auto.exact(fixed), None);
+        assert_eq!(Mode::Exact.exact(fixed), Some(M32Q));
+        for broken in [
+            PresentCaps {
+                absolute: false,
+                ..caps
+            },
+            PresentCaps {
+                monotonic: false,
+                ..caps
+            },
+            PresentCaps {
+                min_refresh_ns: 0,
+                ..caps
+            },
+        ] {
+            assert_eq!(Mode::Auto.exact(broken), None);
+            assert_eq!(Mode::Exact.exact(broken), None);
+        }
+        assert_eq!(Mode::parse(" Nearest"), Some(Mode::Nearest));
+        assert_eq!(Mode::parse("vrr"), None);
+    }
+
+    /// A player driving the clock: source frames `step` apart, the audio clock running with
+    /// the monotonic clock plus `noise(i)`, presents queued `lead` ahead of the screen.
+    struct Run {
+        pace: PaceClock,
+        now: u64,
+        audio_offset: i64,
+        step: i64,
+        shown: Vec<(i64, i64, u64)>,
+    }
+
+    impl Run {
+        fn new(step: i64) -> Run {
+            Run {
+                pace: PaceClock::default(),
+                now: 1_000_000_000_000,
+                audio_offset: 5_000_000_000 - 1_000_000_000_000,
+                step,
+                shown: Vec::new(),
+            }
+        }
+        fn frame_at(&self, media: i64) -> Span {
+            let pts = media.div_euclid(self.step) * self.step;
+            Span {
+                pts_ns: pts,
+                next_ns: Some(pts + self.step),
+            }
+        }
+        /// One present; returns the slot. The frame on screen is the one of the last slot.
+        fn present(&mut self, noise: i64, paused: bool, min: u64) -> Slot {
+            let media = match self.pace.last {
+                Some(l) if !self.pace.resume => l.media_ns,
+                _ => self.audio(),
+            };
+            let frame = self.frame_at(media);
+            let audio = self.audio() + noise;
+            let slot = self.pace.next(
+                self.now,
+                audio,
+                self.now + 2_000_000,
+                Some(frame),
+                min,
+                paused,
+            );
+            let pts = self.frame_at(slot.media_ns).pts_ns;
+            self.shown.push((pts, slot.media_ns, slot.target_ns));
+            // The loop blocks until the present two places back has been shown.
+            if self.shown.len() >= 3 {
+                self.now = self.now.max(self.shown[self.shown.len() - 3].2);
+            }
+            slot
+        }
+        fn audio(&self) -> i64 {
+            self.now as i64 + self.audio_offset
+        }
+    }
+
+    fn noise(i: u64) -> i64 {
+        // Deterministic ±1 ms jitter.
+        let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        (x % 2_000_001) as i64 - 1_000_000
+    }
+
+    #[test]
+    fn spacing_is_even_within_each_frame_and_follows_the_audio_clock() {
+        let step = (1e9_f64 * 1001.0 / 24000.0).round() as i64;
+        let mut run = Run::new(step);
+        for i in 0..3_000 {
+            let slot = run.present(noise(i), false, M32Q);
+            assert_eq!(slot.slots, 6);
+        }
+        let shown = &run.shown[60..];
+        // Six presents per source frame.
+        let mut runs = Vec::new();
+        let mut count = 1;
+        for w in shown.windows(2) {
+            if w[1].0 == w[0].0 {
+                count += 1;
+            } else {
+                runs.push(count);
+                count = 1;
+            }
+        }
+        assert!(runs[1..].iter().all(|&c| c == 6), "{runs:?}");
+        // Even spacing: within a frame and from one present to the next.
+        for w in shown.windows(3) {
+            let a = w[1].2 - w[0].2;
+            let b = w[2].2 - w[1].2;
+            assert!(a.abs_diff(b) as f64 <= a as f64 * 0.001 + 2.0, "{a} {b}");
+        }
+        // Each target is where the true audio clock reaches the media instant.
+        for &(_, media, target) in shown {
+            let truth = media - run.audio_offset;
+            assert!(
+                (target as i64 - truth).abs() <= 2_000_000,
+                "{}",
+                target as i64 - truth
+            );
+        }
+        assert_eq!(run.pace.reanchors(), 1);
+        assert_eq!(run.pace.late(), 0);
+    }
+
+    #[test]
+    fn a_real_55ms_interval_gets_nine_presents() {
+        let mut pace = PaceClock::default();
+        let frame = Span {
+            pts_ns: 0,
+            next_ns: Some(55_000_000),
+        };
+        let first = pace.next(1_000, 0, 1_000, Some(frame), M32Q, false);
+        assert_eq!((first.slots, first.media_ns), (9, 0));
+        let mut last = first;
+        for i in 1..9 {
+            last = pace.next(1_000, 0, 1_000, Some(frame), M32Q, false);
+            assert_eq!(
+                last.media_ns,
+                (55_000_000.0 * i as f64 / 9.0).round() as i64
+            );
+        }
+        let next = Span {
+            pts_ns: 55_000_000,
+            next_ns: Some(97_000_000),
+        };
+        let boundary = pace.next(1_000, 0, 1_000, Some(frame), M32Q, false);
+        assert_eq!(boundary.media_ns, 55_000_000);
+        assert!(boundary.target_ns > last.target_ns);
+        let after = pace.next(1_000, 0, 1_000, Some(next), M32Q, false);
+        assert_eq!((after.slots, after.media_ns), (6, 62_000_000));
+    }
+
+    #[test]
+    fn seek_and_pause_reanchor_on_the_audio_clock() {
+        let step = 40_000_000;
+        let mut run = Run::new(step);
+        for _ in 0..200 {
+            run.present(0, false, XG32V);
+        }
+        // A seek: the audio jumps 10 s ahead and the clock forgets its grid.
+        run.audio_offset += 10_000_000_000;
+        run.pace.reset();
+        let slot = run.present(0, false, XG32V);
+        assert_eq!(run.pace.reanchors(), 2);
+        assert_eq!((slot.media_ns - run.audio_offset) as u64, slot.target_ns);
+        assert!(slot.target_ns >= run.now + 2_000_000);
+        // On the frame's grid of 5 presents.
+        assert_eq!((slot.media_ns % step) % (step / 5), 0);
+
+        // Paused: the picture holds, presents keep their spacing.
+        let n = run.shown.len();
+        let spacing = run.shown[n - 1].2 - run.shown[n - 2].2;
+        let held = run.audio();
+        let mut prev = run.shown[n - 1].2;
+        for _ in 0..20 {
+            // The loop runs two presents ahead of the screen.
+            run.now = prev - 2 * spacing;
+            let frame = run.frame_at(held);
+            let s = run
+                .pace
+                .next(run.now, held, run.now + 2_000_000, Some(frame), XG32V, true);
+            assert_eq!(s.media_ns, held);
+            assert_eq!(s.target_ns - prev, spacing);
+            prev = s.target_ns;
+        }
+        // Playing again: one reanchor after the queued presents, on the audio clock.
+        run.now = prev - 2 * spacing;
+        run.audio_offset = held - run.now as i64;
+        let resumed = run.present(0, false, XG32V);
+        assert_eq!(run.pace.reanchors(), 3);
+        assert!(resumed.target_ns >= prev + XG32V);
+        assert_eq!(
+            (resumed.media_ns - run.audio_offset) as u64,
+            resumed.target_ns
+        );
+    }
+
+    #[test]
+    fn a_late_present_skips_its_place_without_a_burst() {
+        let step = 40_000_000;
+        let mut run = Run::new(step);
+        for _ in 0..100 {
+            run.present(0, false, XG32V);
+        }
+        // The loop stalls for 50 ms.
+        run.now += 50_000_000;
+        let last = run.shown.last().unwrap().2;
+        let slot = run.present(0, false, XG32V);
+        assert!(slot.target_ns >= run.now + 2_000_000);
+        assert!(slot.target_ns - last >= 8_000_000);
+        assert!(run.pace.late() > 0);
+        assert_eq!(run.pace.reanchors(), 1);
+        let next = run.present(0, false, XG32V);
+        assert_eq!(next.target_ns - slot.target_ns, 8_000_000);
+    }
+
+    #[test]
+    fn an_error_over_20ms_reanchors() {
+        let step = 40_000_000;
+        let mut run = Run::new(step);
+        for _ in 0..100 {
+            run.present(0, false, XG32V);
+        }
+        run.audio_offset -= 200_000_000;
+        for _ in 0..100 {
+            run.present(0, false, XG32V);
+        }
+        assert_eq!(run.pace.reanchors(), 2);
+        let &(_, media, target) = run.shown.last().unwrap();
+        assert!((target as i64 - (media - run.audio_offset)).abs() <= 2_000_000);
+    }
+}

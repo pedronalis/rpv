@@ -111,6 +111,104 @@ pub fn analyze(rows: &[Row]) -> Report {
     }
 }
 
+/// What `--exact` checks of a run paced on target times: each present on its target, and the
+/// presents of each source frame evenly spaced.
+#[derive(Debug, Default, PartialEq)]
+pub struct ExactReport {
+    /// Presents with a target and a reported time.
+    pub presents: usize,
+    /// |actual − target| at the 99th and 99.9th percentiles, and the largest.
+    pub p99_error_ns: u64,
+    pub p999_error_ns: u64,
+    pub max_error_ns: u64,
+    /// Presents shown before their target, and the earliest of them (negative).
+    pub early: usize,
+    pub most_early_ns: i64,
+    /// Source frames whose spacing was measured (complete, playing runs of 3 or more presents).
+    pub frames: usize,
+    /// Largest spread (longest − shortest interval) within one source frame, and where.
+    pub max_irregularity_ns: u64,
+    pub worst_seq: u64,
+}
+
+impl ExactReport {
+    /// |actual − target| ≤ 1 ms in 99.9 % of presents, never over 3 ms; spread ≤ 0.5 ms.
+    pub fn passed(&self) -> bool {
+        self.presents > 0
+            && self.frames > 0
+            && self.p999_error_ns <= 1_000_000
+            && self.max_error_ns <= 3_000_000
+            && self.max_irregularity_ns <= 500_000
+    }
+}
+
+pub fn analyze_exact(rows: &[Row]) -> ExactReport {
+    let mut rows: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.actual_ns > 0 && r.target_ns > 0)
+        .collect();
+    rows.sort_by_key(|r| r.seq);
+    let mut errors: Vec<u64> = rows
+        .iter()
+        .map(|r| r.actual_ns.abs_diff(r.target_ns))
+        .collect();
+    errors.sort_unstable();
+    let percentile = |p: f64| {
+        errors
+            .get(((errors.len() as f64 * p).ceil() as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut report = ExactReport {
+        presents: rows.len(),
+        p99_error_ns: percentile(0.99),
+        p999_error_ns: percentile(0.999),
+        max_error_ns: errors.last().copied().unwrap_or(0),
+        ..Default::default()
+    };
+    for r in &rows {
+        let signed = r.actual_ns as i64 - r.target_ns as i64;
+        if signed < 0 {
+            report.early += 1;
+            report.most_early_ns = report.most_early_ns.min(signed);
+        }
+    }
+    // Runs of consecutive presents of one source frame; the first and the last run of the log
+    // may be cut, and a paused run has no source time running.
+    let mut runs: Vec<&[&Row]> = Vec::new();
+    let mut start = 0;
+    for i in 1..=rows.len() {
+        let split = i == rows.len()
+            || rows[i].seq != rows[i - 1].seq + 1
+            || rows[i].source_pts_us != rows[i - 1].source_pts_us;
+        if split {
+            runs.push(&rows[start..i]);
+            start = i;
+        }
+    }
+    let inner = runs.len().saturating_sub(1);
+    for run in runs.iter().take(inner).skip(1) {
+        if run.len() < 3
+            || run
+                .windows(2)
+                .any(|w| w[1].audio_clock_ns <= w[0].audio_clock_ns)
+        {
+            continue;
+        }
+        let intervals: Vec<u64> = run
+            .windows(2)
+            .map(|w| w[1].actual_ns.saturating_sub(w[0].actual_ns))
+            .collect();
+        let spread = intervals.iter().max().unwrap() - intervals.iter().min().unwrap();
+        report.frames += 1;
+        if spread > report.max_irregularity_ns {
+            report.max_irregularity_ns = spread;
+            report.worst_seq = run[0].seq;
+        }
+    }
+    report
+}
+
 /// Refresh cycles that repeated the previous image while playing, counted as presentation
 /// reports arrive, by the rule of [`analyze`]: consecutive present ids `k` refreshes apart
 /// missed `k - 1`. It keeps two numbers and never allocates, for the presentation loop.
@@ -244,6 +342,56 @@ mod tests {
         let away = self::rows(&[1000, 2_000_000_000, 2_000_001_000], 1000);
         assert_eq!(count(&away, &always), 0);
         assert_eq!(count(&self::rows(&[0, 3000], 1000), &always), 0);
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// Six presents per 23,976 frame, `spacing` apart, shown `late(i)` after their target.
+    fn run(late: impl Fn(u64) -> i64) -> Vec<Row> {
+        let spacing = 6_951_389u64;
+        (0..600u64)
+            .map(|i| {
+                let target = 1_000_000_000 + i * spacing;
+                Row {
+                    seq: i + 1,
+                    source_pts_us: (i / 6) as i64 * 41_708,
+                    target_ns: target,
+                    actual_ns: (target as i64 + late(i)) as u64,
+                    refresh_ns: 6_066_232,
+                    audio_clock_ns: (i * spacing) as i64,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn presents_on_their_targets_pass() {
+        let r = analyze_exact(&run(|i| (i % 3) as i64 * 100_000));
+        assert_eq!((r.presents, r.early, r.frames), (600, 0, 98));
+        assert_eq!(r.max_error_ns, 200_000);
+        assert_eq!(r.max_irregularity_ns, 300_000);
+        assert!(r.passed());
+    }
+
+    #[test]
+    fn one_present_a_refresh_late_breaks_the_frame_spacing() {
+        // The 6/7 judder: one present of a frame waits a whole refresh.
+        let r = analyze_exact(&run(|i| if i == 302 { 6_066_232 } else { 0 }));
+        assert!(r.max_error_ns > 3_000_000);
+        assert!(r.max_irregularity_ns > 500_000);
+        assert_eq!(r.worst_seq, 301);
+        assert!(!r.passed());
+        let early = analyze_exact(&run(|i| if i == 10 { -50_000 } else { 0 }));
+        assert_eq!((early.early, early.most_early_ns), (1, -50_000));
+        // A paused frame is not measured.
+        let mut paused = run(|i| if i == 302 { 2_000_000 } else { 0 });
+        for r in paused.iter_mut().filter(|r| (300..306).contains(&r.seq)) {
+            r.audio_clock_ns = 0;
+        }
+        assert_eq!(analyze_exact(&paused).max_irregularity_ns, 0);
     }
 }
 

@@ -4,6 +4,7 @@ mod ffmpeg;
 pub mod hdr_output;
 pub mod image_quality;
 pub mod overlay;
+pub mod pacing;
 pub mod planar;
 pub mod playback;
 mod playback_audio;

@@ -1,7 +1,7 @@
 //! The player's settings in `rpv.conf`: read at start, changed from the settings panel and
 //! written back without touching anything else in the file.
 //!
-//! The file is `key=value` lines; `#` starts a comment. Only the nine keys of [`Key`] belong
+//! The file is `key=value` lines; `#` starts a comment. Only the ten keys of [`Key`] belong
 //! to the player's settings. A save rewrites the line that sets each changed key (the last
 //! one, which is the one that counts), appends keys the file lacked, and keeps every other
 //! byte: comments, blank lines, order, unknown keys and earlier repeats.
@@ -22,10 +22,11 @@ pub enum Key {
     SubPosition,
     AutoplayNext,
     Resume,
+    Pacing,
 }
 
 impl Key {
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 10] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -35,6 +36,7 @@ impl Key {
         Key::SubPosition,
         Key::AutoplayNext,
         Key::Resume,
+        Key::Pacing,
     ];
 
     /// The key as written in the file.
@@ -49,6 +51,7 @@ impl Key {
             Key::SubPosition => "sub-position",
             Key::AutoplayNext => "autoplay-next",
             Key::Resume => "resume",
+            Key::Pacing => "pacing",
         }
     }
 
@@ -101,6 +104,8 @@ pub struct Settings {
     pub autoplay_next: bool,
     /// Open a file where it was left.
     pub resume: bool,
+    /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
+    pub pacing: crate::pacing::Mode,
 }
 
 impl Default for Settings {
@@ -116,6 +121,7 @@ impl Default for Settings {
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
             resume: true,
+            pacing: crate::pacing::Mode::Auto,
         }
     }
 }
@@ -186,6 +192,12 @@ impl Settings {
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
+                Key::Pacing => {
+                    s.pacing = match crate::pacing::Mode::parse(value) {
+                        Some(m @ (crate::pacing::Mode::Auto | crate::pacing::Mode::Nearest)) => m,
+                        _ => s.pacing,
+                    }
+                }
             }
         }
         s
@@ -221,6 +233,12 @@ impl Settings {
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::Resume => flag_text(self.resume).into(),
+            Key::Pacing => match self.pacing {
+                crate::pacing::Mode::Auto => "auto",
+                crate::pacing::Mode::Nearest => "nearest",
+                crate::pacing::Mode::Exact => "exact",
+            }
+            .into(),
         }
     }
 
@@ -246,6 +264,7 @@ impl Settings {
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
             Key::Resume => off(self.resume),
+            Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
         }
     }
 
@@ -267,6 +286,9 @@ impl Settings {
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
             Key::Resume => self.resume = on,
+            Key::Pacing => {
+                self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
+            }
         }
     }
 

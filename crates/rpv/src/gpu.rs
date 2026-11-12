@@ -37,6 +37,8 @@ enum Clock {
         fp: ext::present_timing::Device,
         stage: vk::PresentStageFlagsEXT,
         domain_id: u64,
+        /// The reporting domain is `CLOCK_MONOTONIC`, the clock targets are computed in.
+        monotonic: bool,
         props_counter: u64,
         domains_counter: u64,
     },
@@ -107,7 +109,15 @@ pub struct Gpu {
     has_id2: bool,
     has_wait2: bool,
     has_timing: bool,
+    /// The device took `presentAtAbsoluteTime`.
+    has_absolute: bool,
+    /// The swapchain takes absolute target times.
+    absolute: bool,
     refresh_ns: u64,
+    /// `refreshInterval` of the swapchain: `u64::MAX` under VRR, 0 when unknown.
+    refresh_interval_ns: u64,
+    /// The target time of the next present, when pacing exactly.
+    aim: Option<u64>,
     pub mode: &'static str,
 }
 
@@ -211,6 +221,7 @@ impl Gpu {
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing =
             has_id2 && q_timing.present_timing != 0 && has(khr::calibrated_timestamps::NAME);
+        let has_absolute = has_timing && q_timing.present_at_absolute_time != 0;
 
         let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
@@ -269,8 +280,9 @@ impl Gpu {
             .synchronization2(true);
         let mut f_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
         let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
-        let mut f_timing =
-            vk::PhysicalDevicePresentTimingFeaturesEXT::default().present_timing(true);
+        let mut f_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default()
+            .present_timing(true)
+            .present_at_absolute_time(has_absolute);
         let mut f_fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
         let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
@@ -427,7 +439,11 @@ impl Gpu {
             has_id2,
             has_wait2,
             has_timing,
+            has_absolute,
+            absolute: false,
             refresh_ns: 0,
+            refresh_interval_ns: 0,
+            aim: None,
             mode: "",
         };
         gpu.recreate(size.width, size.height)?;
@@ -502,6 +518,8 @@ impl Gpu {
         let id2 = self.has_id2 && c_id2.present_id2_supported != 0;
         let wait2 = id2 && self.has_wait2 && c_wait2.present_wait2_supported != 0;
         let timing = id2 && self.has_timing && c_timing.present_timing_supported != 0;
+        let absolute =
+            timing && self.has_absolute && c_timing.present_at_absolute_time_supported != 0;
         let stage = [
             vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE,
             vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT,
@@ -626,15 +644,19 @@ impl Gpu {
         }
 
         self.refresh_ns = 0;
+        self.refresh_interval_ns = 0;
+        self.absolute = false;
         self.clock = match stage {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
-                let domain_id = unsafe { self.setup_timing(&fp, handle)? };
+                let (domain_id, monotonic) = unsafe { self.setup_timing(&fp, handle)? };
                 self.mode = "present_timing";
+                self.absolute = absolute;
                 Clock::PresentTiming {
                     fp,
                     stage,
                     domain_id,
+                    monotonic,
                     props_counter: u64::MAX,
                     domains_counter: 0,
                 }
@@ -656,12 +678,13 @@ impl Gpu {
         Ok(())
     }
 
-    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered.
+    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered;
+    /// tells whether it was.
     unsafe fn setup_timing(
         &self,
         fp: &ext::present_timing::Device,
         sc: vk::SwapchainKHR,
-    ) -> Res<u64> {
+    ) -> Res<(u64, bool)> {
         let d = self.device.handle();
         unsafe {
             (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
@@ -677,12 +700,11 @@ impl Gpu {
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
-            let pick = domains[..n]
+            let monotonic = domains[..n]
                 .iter()
-                .position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC)
-                .unwrap_or(0);
-            ids.get(pick)
-                .copied()
+                .position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC);
+            ids.get(monotonic.unwrap_or(0))
+                .map(|&id| (id, monotonic.is_some()))
                 .ok_or_else(|| "o driver não informou domínio de tempo".into())
         }
     }
@@ -845,6 +867,32 @@ impl Gpu {
             .into_iter()
             .find(|&ns| ns > 0)
     }
+    /// What the swapchain can do about target times (see [`rpv::pacing::PresentCaps`]).
+    pub fn present_caps(&self) -> rpv::pacing::PresentCaps {
+        let monotonic = matches!(
+            self.clock,
+            Clock::PresentTiming {
+                monotonic: true,
+                ..
+            }
+        );
+        let vrr = self.refresh_interval_ns == u64::MAX;
+        rpv::pacing::PresentCaps {
+            absolute: self.absolute,
+            monotonic,
+            vrr,
+            // Under VRR only the driver knows the shortest refresh; the observed one is a cadence.
+            min_refresh_ns: if vrr {
+                self.refresh_ns
+            } else {
+                self.known_refresh_ns().unwrap_or(0)
+            },
+        }
+    }
+    /// Asks the next present to reach the screen at monotonic `target_ns` (absolute time).
+    pub fn aim(&mut self, target_ns: u64) {
+        self.aim = Some(target_ns);
+    }
     /// The swapchain presents HDR10 (PQ) rather than sRGB.
     pub fn output_hdr(&self) -> bool {
         self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
@@ -868,12 +916,15 @@ impl Gpu {
         if self.has_id2 && !matches!(self.clock, Clock::Cpu) {
             info = info.push(&mut id2);
         }
+        let aim = self.aim.take().filter(|_| self.absolute);
         let timing_info = match &self.clock {
             Clock::PresentTiming {
                 stage, domain_id, ..
             } => Some([vk::PresentTimingInfoEXT::default()
                 .present_stage_queries(*stage)
-                .time_domain_id(*domain_id)]),
+                .time_domain_id(*domain_id)
+                .target_time(aim.unwrap_or(0))
+                .target_time_domain_present_stage(*stage)]),
             _ => None,
         };
         let mut timings = vk::PresentTimingsInfoEXT::default();
@@ -1006,12 +1057,14 @@ impl Gpu {
                         )
                         .result()?
                     };
-                    // UINT64_MAX means variable refresh; keep 0 = unknown and let the analysis use intervals.
+                    // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
+                    // refresh; 0 means unknown, and the analysis then uses the intervals.
                     self.refresh_ns = if tp.refresh_duration == u64::MAX {
                         0
                     } else {
                         tp.refresh_duration
                     };
+                    self.refresh_interval_ns = tp.refresh_interval;
                 }
                 *domains_counter = props.time_domains_counter;
                 let mut rows = Vec::new();

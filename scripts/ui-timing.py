@@ -76,6 +76,11 @@ def main():
                         help='measure the overlay cost with the screens dark; not a timing proof')
     parser.add_argument('--size', default='2560x1440',
                         help='another size measures the cost only, at the isolate\'s own rate')
+    parser.add_argument('--pacing', choices=['auto', 'nearest', 'exact'],
+                        help='passed to the player; exact also runs the exact-pacing check')
+    parser.add_argument('--test-pattern', action='store_true',
+                        help='the test pattern instead of the episode (with --pacing exact: '
+                             'are the driver\'s target times kept?)')
     args = parser.parse_args()
     global SIZE
     SIZE = args.size
@@ -100,7 +105,10 @@ def main():
     folder = args.out.resolve() / ('bokurano18-ui-' + time.strftime('%Y%m%d-%H%M%S'))
     folder.mkdir(parents=True)
     result = dict(state='STARTING', binary=str(binary), seconds=args.seconds,
-                  mouse=not args.no_mouse, started=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+                  mouse=not args.no_mouse, pacing=args.pacing, test_pattern=args.test_pattern,
+                  started=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+    source = ['--test-pattern'] if args.test_pattern else [media['path']]
+    pacing = ['--pacing', args.pacing] if args.pacing else []
     save = lambda: (folder / 'result.json').write_text(json.dumps(result, indent=2))
     save()
     owned, runtime, stop = False, None, threading.Event()
@@ -131,7 +139,7 @@ def main():
         episode.run('hypr-isolado', 'run', 'phase3', '--', 'sh', '-c',
                     'sleep 1; renice -n 0 -p $$ >/dev/null || exit; exec "$@"', 'rpv-proof',
                     'env', 'RPV_TEST_AUDIO_CLOCK=1', f'XDG_STATE_HOME={state}',
-                    'python3', '-c', wrapper, exit_file, binary, media['path'],
+                    'python3', '-c', wrapper, exit_file, binary, *source, *pacing,
                     '--log-timing', folder / 'timing.csv', '--duration', str(args.seconds))
         episode.run('hypr-isolado', 'wait', 'rpv', '25')
         result.update(state='RUNNING')
@@ -155,11 +163,32 @@ def main():
         log = episode.run('hypr-isolado', 'logs', 'phase3').stdout
         (folder / 'player.log').write_text(log)
         assert exit_file.read_text() == '0', exit_file.read_text()
-        actual = []
-        with (folder / 'timing.csv').open() as source:
-            actual = [int(row['actual_ns']) for row in csv.DictReader(source)]
+        with (folder / 'timing.csv').open() as stream:
+            rows = list(csv.DictReader(stream))
+        actual = [int(row['actual_ns']) for row in rows]
         if native:
             result['measured_hz'] = episode.validate_refresh(actual)
+        if args.pacing == 'exact':
+            exact = subprocess.run([str(binary.parent / 'rpv-timing-check'), str(folder / 'timing.csv'),
+                                    '--fps', str(24000 / 1001), '--exact'],
+                                   capture_output=True, text=True)
+            (folder / 'exact-check.log').write_text(exact.stdout + exact.stderr)
+            result['exact_checker'] = exact.stdout.strip()
+            refresh = 1e9 / result.get('measured_hz', 165)
+            errors = [int(r['actual_ns']) - int(r['target_ns']) for r in rows
+                      if int(r['actual_ns']) > 0 and int(r['target_ns']) > 0]
+            # On a fixed refresh the driver can only round up to the next refresh.
+            result['targets'] = dict(
+                presents=len(errors), early=sum(e < 0 for e in errors),
+                over_one_refresh=sum(e > refresh for e in errors),
+                min_ms=min(errors) / 1e6 if errors else None,
+                max_ms=max(errors) / 1e6 if errors else None)
+        if args.test_pattern:
+            t = result.get('targets', {})
+            ok = bool(t.get('presents')) and t['early'] == 0 and t['over_one_refresh'] == 0
+            result.update(state='PASSED' if ok else 'FAILED')
+            print(json.dumps(t), flush=True)
+            return 0 if ok else 1
         check = subprocess.run([str(CHECKER), str(folder / 'timing.csv'), '--fps',
                                 str(24000 / 1001)], capture_output=True, text=True)
         (folder / 'timing-check.log').write_text(check.stdout + check.stderr)

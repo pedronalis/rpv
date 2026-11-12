@@ -1191,6 +1191,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
         Key::SubPosition => &["Embaixo", "Em cima"],
         Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
+        Key::Pacing => &["Automático", "Mais próximo"],
     }
 }
 
