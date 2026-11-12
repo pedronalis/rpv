@@ -115,3 +115,12 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
 
 ## Histórico
 
+- **12/11, R1 (código em `feat/ritmo` bc3337e..cd23b1b, revisão 🔍 em curso):**
+  - Texto da especificação: VRR é `refreshInterval == UINT64_MAX`; sob VRR, `refreshDuration` é o período mínimo; FRR é `refreshInterval == refreshDuration`.
+  - O driver só oferece o domínio `PRESENT_STAGE_LOCAL` (não `CLOCK_MONOTONIC`). Os horários passam por `vkGetCalibratedTimestampsKHR` (diferença medida: −136 ns, ou seja, o mesmo relógio), recalibrada a cada 256 apresentações. `monotonic` = domínio monotônico ou calibração que funcionou.
+  - No isolado o driver não informa `refreshDuration` (0). A taxa observada não é mais atualizada por apresentações com horário: antes ela acompanhava o próprio ritmo e derrubava 6 → 1 vez por quadro.
+  - Atraso fixo do estágio (~0,64 ms) compensado só com VRR; em tela fixa a imagem cai na batida.
+  - Prova `nearest` (60 s, Bokurano 18, isolado 165 Hz): 9.953 quadros, 0 perdas, 0 cadência, pior 6,38 ms — igual a antes (`target/pacing/bokurano18-ui-20261112-143449`).
+  - Horário pedido, padrão de teste `--pacing exact`: com o compositor seguindo os envios, erro p99 0,62 ms, máx 1,53 ms, 6 vezes em todos os 719 quadros (143,82 Hz); com o compositor preso a 165 Hz (mouse mexendo), 0 imagens antes do horário (12 a ≤ 0,06 ms, ruído de calibração) e pior 6,87 ms = 1 batida + 0,64 ms fixos (`…-143344`, `…-143953`).
+  - Episódio com `--pacing exact` em tela fixa e compositor preso a 165 Hz: cadência 5–6, 348 erradas — esperado; por isso o `auto` só liga com VRR.
+  - Desvio do plano: `present(target)` virou `Gpu::aim(target)` lido pelo próprio `present`, sem mudar a assinatura dos três chamadores.
