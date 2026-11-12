@@ -277,6 +277,69 @@ impl Pipeline {
             out.params[30 + index] = tables.len() as u32;
             tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
         }
+        // Polar kernel knots, siting and tone-domain words; unused words stay zero.
+        let plan = &out.plan;
+        out.params[16] = u32::from(plan.polar_scale);
+        out.params[17] = u32::from(plan.polar_chroma);
+        let siting = plan
+            .settings
+            .color
+            .chroma_location
+            .ok_or(Error::Invalid("explicit chroma location required"))?
+            .offset([1, 1])
+            .map_err(|_| Error::Invalid("production chroma"))?;
+        out.params[18] = (siting[0] as f32).to_bits();
+        out.params[19] = (siting[1] as f32).to_bits();
+        out.params[34] =
+            ((rpv_image::filter::POLAR_RADIUS * rpv_image::filter::POLAR_RADIUS) as f32).to_bits();
+        out.params[234] = (rpv_image::filter::ANTIRING_RADIUS as f32).to_bits();
+        out.params[235] = (rpv_image::filter::ANTIRING_FULL as f32).to_bits();
+        // Polar light domain (free tone-block words): 232 = 0 linear, 1 sigmoid
+        // (233 = white nits), 2 signed PQ, 3 signed gamma 1/2.4 (233 = white).
+        out.params[232] = match plan.scale_domain {
+            rpv_image::filter::Domain::Linear => 0,
+            rpv_image::filter::Domain::Sigmoid { white } => {
+                out.params[233] = (white as f32).to_bits();
+                1
+            }
+            rpv_image::filter::Domain::Pq => 2,
+            rpv_image::filter::Domain::Gamma { white } => {
+                out.params[233] = (white as f32).to_bits();
+                3
+            }
+        };
+        // Non-linear polar domains encode source primaries: 241..250 = the
+        // inverse gamut matrix (row-major); the shader returns through 134...
+        if plan.scale_domain != rpv_image::filter::Domain::Linear {
+            let gamut = rpv_image::color::Transform::new(plan.settings.color, plan.settings.target)
+                .map_err(|_| Error::Invalid("production color"))?
+                .gamut_matrix();
+            let gamut = rpv_image::color::inverse(gamut);
+            for (i, v) in gamut.iter().flatten().enumerate() {
+                out.params[241 + i] = (*v as f32).to_bits();
+            }
+        }
+        // IPT tone: words 214..223 RGB->LMS, 223..232 LMS->RGB (row-major), 240 enables.
+        if let Some(ipt) = plan.ipt {
+            out.params[240] = 1;
+            for (i, v) in ipt
+                .rgb_to_lms
+                .iter()
+                .chain(ipt.lms_to_rgb.iter())
+                .flatten()
+                .enumerate()
+            {
+                out.params[214 + i] = (*v as f32).to_bits();
+            }
+        }
+        out.params[62] = tables.len() as u32;
+        out.params[63] = rpv_image::filter::POLAR_INTERVALS as u32;
+        tables.extend(
+            rpv_image::filter::Polar::default()
+                .knots()
+                .iter()
+                .map(|v| v.to_bits()),
+        );
         out.params[58] = tables.len() as u32;
         out.params[59] = crate::transfer_table::INTERVALS as u32;
         tables.extend(crate::transfer_table::pq_table());
@@ -764,14 +827,18 @@ impl Pipeline {
             }
             self.stage(cb, 0, s.visible);
             self.stamp(cb, queries, 1);
-            if s.visible[0] != dst[0] {
+            if self.plan.polar_scale {
+                // One 2D pass; the vertical slot stays empty in the timestamps.
+                self.clear_canvas(cb);
+                self.stage(cb, 1, dst);
+            } else if s.visible[0] != dst[0] {
                 if s.visible[1] == dst[1] {
                     self.clear_canvas(cb);
                 }
                 self.stage(cb, 1, [dst[0], s.visible[1]]);
             }
             self.stamp(cb, queries, 2);
-            if s.visible[1] != dst[1] {
+            if s.visible[1] != dst[1] && !self.plan.polar_scale {
                 self.clear_canvas(cb);
                 self.stage(cb, 2, dst);
             }

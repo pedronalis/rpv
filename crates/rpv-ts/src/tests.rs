@@ -477,6 +477,136 @@ fn seek_bisection_lands_on_the_previous_keyframe() {
     assert!(first.pts.unwrap() >= 405_000);
 }
 
+/// A Blu-ray clip: video from 600 s, its audio a little earlier.
+fn blu_ray_clock() -> Vec<u8> {
+    const START: i64 = 600 * 90_000;
+    let mut b = Builder::new(true);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(0, &[(0x1b, VIDEO_PID, vec![]), (0x0f, AUDIO_PID, vec![])]),
+    );
+    b.pes_packet(
+        AUDIO_PID,
+        0xc0,
+        &adts_frame(100),
+        Some(START - 480),
+        None,
+        true,
+    );
+    for i in 0..200i64 {
+        let pts = START + i * 3600;
+        let idr = i % 25 == 0;
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(idr), Some(pts), None, false),
+            Some(pts),
+            idr,
+        );
+    }
+    b.out
+}
+
+#[test]
+fn start_time_is_the_earliest_audio_or_video_timestamp() {
+    let d = TsDemuxer::from_bytes(blu_ray_clock()).unwrap();
+    assert_eq!(
+        d.start_time(),
+        Some(Duration::from_nanos((600 * 90_000 - 480) * 100_000 / 9))
+    );
+    let duration = d.duration().unwrap().as_secs_f64();
+    assert!(duration > 6.0 && duration < 9.0, "a span, not {duration}");
+}
+
+#[test]
+fn seek_targets_are_on_the_container_clock() {
+    let mut d = TsDemuxer::from_bytes(blu_ray_clock()).unwrap();
+    d.seek(Duration::from_millis(604_500), SeekMode::Keyframe)
+        .unwrap();
+    let first = loop {
+        let packet = d.read_packet().unwrap().unwrap();
+        if packet.stream == 0 {
+            break packet;
+        }
+    };
+    assert!(first.keyframe);
+    assert_eq!(first.pts, Some(600 * 90_000 + 360_000));
+}
+
+/// 24 fps video in B-frame decode order (0, 3, 1, 2, 6, 4, 5, ...) and AAC with one frame per
+/// PES; with `audio_tail` the audio goes on for one second after the last picture. A
+/// `gap` puts one stray byte in the middle, off the packet grid. Returns the stream and
+/// where it ends, in 90 kHz ticks.
+fn ending(audio_tail: bool, gap: bool) -> (Vec<u8>, i64) {
+    const FRAME: i64 = 3750;
+    const AUDIO: i64 = 1920;
+    let mut b = Builder::new(false);
+    b.psi(0, &pat(PMT_PID));
+    b.psi(
+        PMT_PID,
+        &pmt(0, &[(0x1b, VIDEO_PID, vec![]), (0x0f, AUDIO_PID, vec![])]),
+    );
+    let mut order = vec![0i64];
+    for n in (1..240).step_by(3) {
+        order.extend([n + 2, n, n + 1]);
+    }
+    let mut audio = 0i64;
+    for (decoded, &n) in order.iter().enumerate() {
+        let (pts, dts) = (n * FRAME, decoded as i64 * FRAME);
+        b.packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, &h264_frame(n == 0), Some(pts), Some(dts), false),
+            Some(dts),
+            n == 0,
+        );
+        while audio <= dts {
+            b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(100), Some(audio), None, true);
+            audio += AUDIO;
+        }
+        if gap && decoded == 120 {
+            b.out.push(0);
+        }
+    }
+    let video_end = 241 * FRAME;
+    let end = if audio_tail {
+        let until = video_end + 90_000;
+        while audio < until {
+            b.pes_packet(AUDIO_PID, 0xc0, &adts_frame(100), Some(audio), None, true);
+            audio += AUDIO;
+        }
+        audio
+    } else {
+        video_end
+    };
+    (b.out, end)
+}
+
+fn length_ticks(data: Vec<u8>) -> i64 {
+    let d = TsDemuxer::from_bytes(data).unwrap();
+    ((d.duration().unwrap().as_nanos() * 9 + 50_000) / 100_000) as i64
+}
+
+#[test]
+fn the_end_of_b_frame_video_is_its_last_picture_plus_one_frame() {
+    let (data, end) = ending(false, false);
+    // Audio stops before the last picture's display ends; video alone decides.
+    assert_eq!(length_ticks(data), end);
+}
+
+#[test]
+fn audio_that_outlasts_the_picture_counts_its_last_frame() {
+    let (data, end) = ending(true, false);
+    assert_eq!(length_ticks(data), end);
+}
+
+#[test]
+fn a_stray_byte_does_not_lose_the_end_of_the_file() {
+    let (data, end) = ending(true, true);
+    assert_eq!(length_ticks(data), end);
+}
+
 #[test]
 fn duration_is_estimated_from_the_probe() {
     let mut b = Builder::new(false);
@@ -665,4 +795,78 @@ fn dvb_subtitle_pes_prefix_is_removed_and_segments_are_concatenated() {
     assert_eq!(d.streams()[0].codec, Codec::DvbSub);
     let packet = d.read_packet().unwrap().expect("subtitle packet");
     assert_eq!(packet.data, payload[2..16]);
+}
+
+/// Bytes from a fixed linear congruential generator, standing in for compressed audio.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x5250_5654_5331_u64;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
+fn sniff(bytes: &[u8]) -> bool {
+    let path = std::env::temp_dir().join(format!(
+        "rpv-ts-sniff-{}-{}",
+        std::process::id(),
+        bytes.len()
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let result = is_transport_stream(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    result
+}
+
+#[test]
+fn a_few_aligned_sync_bytes_in_other_data_are_not_a_transport_stream() {
+    // An MP3 once opened as a transport stream: three or more 0x47 bytes with plausible
+    // headers, 188 bytes apart, inside half a megabyte of compressed audio.
+    for run in [3, 5, 8] {
+        let mut bytes = noise(512 << 10);
+        for k in 0..run {
+            bytes[70_000 + k * PACKET..][..4].copy_from_slice(&[SYNC, 0x01, 0x00, 0x10]);
+        }
+        // The lenient resynchronisation search of the demuxer itself still finds them.
+        assert!(detect(&mut Reader::new(Input::memory(bytes.clone()))).is_ok());
+        assert!(!sniff(&bytes), "{run} syncs");
+    }
+    assert!(!sniff(&noise(4096)));
+    assert!(!sniff(&[SYNC; 100]));
+}
+
+#[test]
+fn real_packet_runs_are_a_transport_stream_in_every_wrapper() {
+    for m2ts in [false, true] {
+        let mut b = base_builder(m2ts);
+        for frame in 0..30 {
+            b.pes_packet(
+                VIDEO_PID,
+                0xe0,
+                &h264_frame(frame % 10 == 0),
+                Some(90_000 + frame * 3600),
+                None,
+                false,
+            );
+        }
+        assert!(sniff(&b.out), "m2ts {m2ts}");
+        // Behind junk, and stretched to 204-byte packets.
+        let mut prefixed = noise(511);
+        prefixed.extend_from_slice(&b.out);
+        assert!(sniff(&prefixed), "prefixed m2ts {m2ts}");
+        if !m2ts {
+            let dvhs: Vec<u8> = b
+                .out
+                .as_chunks::<PACKET>()
+                .0
+                .iter()
+                .flat_map(|packet| [&packet[..], &[0xff; 16]].concat())
+                .collect();
+            assert!(sniff(&dvhs));
+        }
+    }
 }

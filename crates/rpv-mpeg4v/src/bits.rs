@@ -14,6 +14,11 @@ impl<'a> Bits<'a> {
         self.pos
     }
 
+    /// Input size in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
     pub fn set_position(&mut self, pos: usize) {
         self.pos = pos.min(self.data.len().saturating_mul(8));
     }
@@ -23,21 +28,8 @@ impl<'a> Bits<'a> {
     }
 
     pub fn bits(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        debug_assert!(n <= 32);
-        let mut value = 0u32;
-        for _ in 0..n {
-            let byte = self.pos >> 3;
-            let shift = 7 - (self.pos & 7);
-            let bit = match self.data.get(byte) {
-                Some(&b) => (b >> shift) & 1,
-                None => 0,
-            };
-            value = (value << 1) | u32::from(bit);
-            self.pos += 1;
-        }
+        let value = self.peek(n);
+        self.pos += n as usize;
         value
     }
 
@@ -47,16 +39,14 @@ impl<'a> Bits<'a> {
             return 0;
         }
         debug_assert!(n <= 32);
-        let mut value = 0u32;
-        let mut pos = self.pos;
-        for _ in 0..n {
-            let byte = pos >> 3;
-            let shift = 7 - (pos & 7);
-            let bit = self.data.get(byte).map_or(0, |b| (b >> shift) & 1);
-            value = (value << 1) | u32::from(bit);
-            pos += 1;
+        // Eight bytes from the current one cover the 7-bit offset plus 32.
+        let mut word = [0u8; 8];
+        if let Some(rest) = self.data.get(self.pos >> 3..) {
+            let take = rest.len().min(8);
+            word[..take].copy_from_slice(&rest[..take]);
         }
-        value
+        let value = u64::from_be_bytes(word) << (self.pos & 7);
+        (value >> (64 - n)) as u32
     }
 
     pub fn skip(&mut self, n: u32) {

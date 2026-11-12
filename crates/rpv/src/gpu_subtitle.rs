@@ -165,7 +165,7 @@ impl Gpu {
                 descriptor_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
-                format: output::overlay_format(self.quality_enabled, self.sc.format),
+                format: self.overlay_format(),
                 uploaded_bytes: 0,
                 frame: Frame::default(),
             };
@@ -283,7 +283,7 @@ impl Gpu {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let dynamic = vk::PipelineDynamicStateCreateInfo::default()
                 .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [output::overlay_format(self.quality_enabled, self.sc.format)];
+            let formats = [self.overlay_format()];
             let mut rendering =
                 vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let pipeline = self
@@ -349,8 +349,11 @@ impl Gpu {
     fn prepare_packed_subtitles(&mut self) -> Option<u64> {
         let frame = &self.subtitle_frame;
         let packed = frame.packed.as_ref()?;
+        let overlay = self.overlay_format();
         let s = self.subtitles.as_mut()?;
-        if s.format != self.sc.format
+        // The store was built for the overlay target; comparing against the
+        // swapchain format rejected every batch once the image path was on.
+        if s.format != overlay
             || packed.bytes.len() as u64 > LIMIT
             || packed.bytes.len() % 4 != 0
             || packed.offsets.len() != frame.images.len()

@@ -483,3 +483,94 @@ fn buffered_chained_track_metadata_follows_the_worker_without_a_command() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn old_ape_plays_to_the_end_through_the_media_worker() {
+    use crate::playback::native_audio_tests::{fixture, with_dsd};
+    // Monkey's Audio 3.80: bit coded residuals, the 3.80 predictor.
+    let ape = fixture("../rpv-ape/tests/data/old/v3800-c2000.ape");
+    let media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ape);
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    assert!(media.current.is_some());
+}
+
+#[test]
+fn aac_ltp_plays_to_the_end_through_the_media_worker() {
+    use crate::playback::native_audio_tests::{fixture, with_dsd};
+    // AAC LTP stereo: long-term prediction on the native path, no bridge.
+    let ltp = fixture("../rpv-aac/tests/data/family/ltp-short.m4a");
+    let media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ltp);
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    assert!(media.current.is_some());
+}
+
+#[test]
+fn dsd64_plays_to_the_end_through_the_media_worker() {
+    use crate::playback::native_audio_tests::{fixture, with_dsd};
+    let dsd = fixture("../rpv-dsd/tests/data/stereo-lsbf.dsf");
+    let media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &dsd);
+    assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    assert!(media.current.is_some());
+}
+
+#[test]
+fn interlaced_vc1_plays_to_the_end_through_the_media_worker() {
+    // WVC1 field pictures (480i, 8 frames at 30000/1001 fps, MKV millisecond
+    // clock): the FFmpeg-free build decodes them natively to the last frame.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-vc1/tests/data/field-480i.mkv");
+    let media = Decoder::open(&path).unwrap();
+    assert_eq!(media.video.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    // Hang guard only: 16 unoptimized 720x480 fields take ~4 s alone in a
+    // debug build, more beside the parallel suite, so `until`'s 5 s is too tight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !media.eof {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "media worker did not make progress"
+        );
+        media.advance(10.0).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let last = media.current.as_ref().expect("a presented picture").pts();
+    let at = seconds(last, media.time_base);
+    assert!((at - 0.233).abs() < 1e-6, "last picture at {at}");
+}
+
+#[test]
+fn divx3_avi_plays_to_the_end_through_the_media_worker() {
+    // DivX ;-) 3.11 fourcc (MS-MPEG-4 v3) with MP3 audio: 30 pictures at 25 fps,
+    // the muxer skipped timestamp 1, so the last one is at 30/25 s.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi");
+    let media = Decoder::open(&path).unwrap();
+    assert_eq!(media.video.as_ref().unwrap().backend(), "native");
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(10.0).unwrap();
+        media.eof
+    });
+    let last = media.current.as_ref().expect("a presented picture").pts();
+    let at = seconds(last, media.time_base);
+    assert!((at - 30.0 / 25.0).abs() < 1e-6, "last picture at {at}");
+}

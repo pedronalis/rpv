@@ -75,6 +75,10 @@ pub fn resolve(
         Codec::Flac if private.starts_with(b"fLaC") && private.len() >= 42 => {
             Some(private[8..42].to_vec())
         }
+        // FFmpeg assumes WavPack 4.10 when CodecPrivate lacks the stream version.
+        Codec::Other(ref name) if name == "wavpack" && private.len() < 2 => {
+            Some(0x410u16.to_le_bytes().to_vec())
+        }
         _ => None,
     };
     (codec, extradata)
@@ -159,8 +163,11 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
             32 => other("pcm_s32le"),
             _ => Codec::Pcm,
         },
+        0x0002 => other("adpcm_ms"),
         0x0003 => other(if bits == 64 { "pcm_f64le" } else { "pcm_f32le" }),
+        0x0011 => other("adpcm_ima_wav"),
         0x0050 => Codec::Mp2,
+        0x000a => other("wmavoice"),
         0x0055 => Codec::Mp3,
         0x00ff | 0x1610 | 0x706d => Codec::Aac,
         0x2000 => Codec::Ac3,
@@ -170,6 +177,8 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
         0x0162 => other("wmapro"),
         0x0163 => other("wmalossless"),
         0xf1ac => Codec::Flac,
+        // The tail is the 80-byte Speex header, as FFmpeg passes it.
+        0xa109 => other("speex"),
         _ => Codec::Other(format!("wav:{tag:04x}")),
     };
     (codec, Some(extra.to_vec()))

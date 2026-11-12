@@ -1,0 +1,741 @@
+//! The player's settings in `rpv.conf`: read at start, changed from the settings panel and
+//! written back without touching anything else in the file.
+//!
+//! The file is `key=value` lines; `#` starts a comment. Only the nine keys of [`Key`] belong
+//! to the player's settings. A save rewrites the line that sets each changed key (the last
+//! one, which is the one that counts), appends keys the file lacked, and keeps every other
+//! byte: comments, blank lines, order, unknown keys and earlier repeats.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The settings `rpv.conf` holds for the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    AudioLang,
+    SubLang,
+    ImageQuality,
+    ImageDeband,
+    Hwdec,
+    SubSize,
+    SubPosition,
+    AutoplayNext,
+    Resume,
+}
+
+impl Key {
+    pub const ALL: [Key; 9] = [
+        Key::AudioLang,
+        Key::SubLang,
+        Key::ImageQuality,
+        Key::ImageDeband,
+        Key::Hwdec,
+        Key::SubSize,
+        Key::SubPosition,
+        Key::AutoplayNext,
+        Key::Resume,
+    ];
+
+    /// The key as written in the file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::AudioLang => "audio-lang",
+            Key::SubLang => "sub-lang",
+            Key::ImageQuality => "image-quality",
+            Key::ImageDeband => "image-deband",
+            Key::Hwdec => "hwdec",
+            Key::SubSize => "sub-size",
+            Key::SubPosition => "sub-position",
+            Key::AutoplayNext => "autoplay-next",
+            Key::Resume => "resume",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Key> {
+        Key::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// Size of plain-text subtitles (SRT and the like); styled subtitles keep their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl SubSize {
+    /// Text height relative to the medium size.
+    pub fn scale(self) -> f32 {
+        match self {
+            SubSize::Small => 0.8,
+            SubSize::Medium => 1.0,
+            SubSize::Large => 1.25,
+        }
+    }
+}
+
+/// Where plain-text subtitles sit on the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Preferred audio languages, first wins: `jpn,ja,por,pt`.
+    pub audio_lang: Vec<String>,
+    pub sub_lang: Vec<String>,
+    pub image_quality: bool,
+    /// Debanding; it works only with image quality on.
+    pub image_deband: bool,
+    /// Decode on the graphics card when it can.
+    pub hwdec: bool,
+    pub sub_size: SubSize,
+    pub sub_position: SubPosition,
+    /// Count down to the next file of the folder at the end of one.
+    pub autoplay_next: bool,
+    /// Open a file where it was left.
+    pub resume: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let languages = crate::tracks::Preferences::default();
+        Self {
+            audio_lang: languages.audio,
+            sub_lang: languages.subtitle,
+            image_quality: false,
+            image_deband: false,
+            hwdec: true,
+            sub_size: SubSize::Medium,
+            sub_position: SubPosition::Bottom,
+            autoplay_next: true,
+            resume: true,
+        }
+    }
+}
+
+/// `yes`/`no` and their usual spellings.
+fn flag(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "on" | "1" => Some(true),
+        "no" | "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn flag_text(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// A comma-separated language list, lowercased, without empty entries.
+pub fn language_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The setting and value of one line, if it sets one of the player's keys.
+fn setting(line: &str) -> Option<(Key, &str)> {
+    let code = line.split('#').next().unwrap_or("");
+    let (key, value) = code.split_once('=')?;
+    Some((Key::from_name(key.trim())?, value.trim()))
+}
+
+impl Settings {
+    /// Reads `text`; a later line wins over an earlier one, and a value the player does not
+    /// know leaves the default.
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for line in text.lines() {
+            let Some((key, value)) = setting(line) else {
+                continue;
+            };
+            match key {
+                Key::AudioLang => s.audio_lang = language_list(value),
+                Key::SubLang => s.sub_lang = language_list(value),
+                Key::ImageQuality => s.image_quality = flag(value).unwrap_or(s.image_quality),
+                Key::ImageDeband => s.image_deband = flag(value).unwrap_or(s.image_deband),
+                Key::Hwdec => {
+                    s.hwdec = match value.to_ascii_lowercase().as_str() {
+                        "auto" => true,
+                        other => flag(other).unwrap_or(s.hwdec),
+                    }
+                }
+                Key::SubSize => {
+                    s.sub_size = match value.to_ascii_lowercase().as_str() {
+                        "small" => SubSize::Small,
+                        "medium" => SubSize::Medium,
+                        "large" => SubSize::Large,
+                        _ => s.sub_size,
+                    }
+                }
+                Key::SubPosition => {
+                    s.sub_position = match value.to_ascii_lowercase().as_str() {
+                        "bottom" => SubPosition::Bottom,
+                        "top" => SubPosition::Top,
+                        _ => s.sub_position,
+                    }
+                }
+                Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
+                Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
+            }
+        }
+        s
+    }
+
+    /// The settings in `path`; a missing file is the defaults.
+    pub fn load(path: &Path) -> io::Result<Settings> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Settings::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `key`'s value as the file writes it.
+    pub fn value(&self, key: Key) -> String {
+        match key {
+            Key::AudioLang => self.audio_lang.join(","),
+            Key::SubLang => self.sub_lang.join(","),
+            Key::ImageQuality => flag_text(self.image_quality).into(),
+            Key::ImageDeband => flag_text(self.image_deband).into(),
+            Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
+            Key::SubSize => match self.sub_size {
+                SubSize::Small => "small",
+                SubSize::Medium => "medium",
+                SubSize::Large => "large",
+            }
+            .into(),
+            Key::SubPosition => match self.sub_position {
+                SubPosition::Bottom => "bottom",
+                SubPosition::Top => "top",
+            }
+            .into(),
+            Key::AutoplayNext => flag_text(self.autoplay_next).into(),
+            Key::Resume => flag_text(self.resume).into(),
+        }
+    }
+
+    /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
+    pub fn choices(key: Key) -> usize {
+        match key {
+            Key::AudioLang | Key::SubLang => 0,
+            Key::SubSize => 3,
+            _ => 2,
+        }
+    }
+
+    /// The choice of `key` now on, in the panel's order (on before off, auto before never,
+    /// small to large, bottom before top).
+    pub fn active(&self, key: Key) -> usize {
+        let off = |on: bool| usize::from(!on);
+        match key {
+            Key::AudioLang | Key::SubLang => 0,
+            Key::ImageQuality => off(self.image_quality),
+            Key::ImageDeband => off(self.image_deband),
+            Key::Hwdec => off(self.hwdec),
+            Key::SubSize => self.sub_size as usize,
+            Key::SubPosition => self.sub_position as usize,
+            Key::AutoplayNext => off(self.autoplay_next),
+            Key::Resume => off(self.resume),
+        }
+    }
+
+    /// Sets `key` to its choice `index`, in the order of [`Settings::active`]. Out of range
+    /// and the language lists change nothing.
+    pub fn choose(&mut self, key: Key, index: usize) {
+        if index >= Settings::choices(key) {
+            return;
+        }
+        let on = index == 0;
+        match key {
+            Key::AudioLang | Key::SubLang => {}
+            Key::ImageQuality => self.image_quality = on,
+            Key::ImageDeband => self.image_deband = on,
+            Key::Hwdec => self.hwdec = on,
+            Key::SubSize => {
+                self.sub_size = [SubSize::Small, SubSize::Medium, SubSize::Large][index]
+            }
+            Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
+            Key::AutoplayNext => self.autoplay_next = on,
+            Key::Resume => self.resume = on,
+        }
+    }
+
+    /// Puts language `code` first in the audio or subtitle list, with every code that names
+    /// the same language, keeping the rest in order.
+    /// The track languages a file opens with.
+    pub fn preferences(&self) -> crate::tracks::Preferences {
+        crate::tracks::Preferences {
+            audio: self.audio_lang.clone(),
+            subtitle: self.sub_lang.clone(),
+        }
+    }
+    pub fn prefer(&mut self, key: Key, code: &str) {
+        let list = match key {
+            Key::AudioLang => &mut self.audio_lang,
+            Key::SubLang => &mut self.sub_lang,
+            _ => return,
+        };
+        *list = promote(list, code);
+    }
+}
+
+/// What a language code stands for, the one grouping of the panel and the saved order: its
+/// name (`pob`, `pt` and `por` are all Português), or the code when the player has no name.
+pub fn group(code: &str) -> String {
+    let code = code.trim().to_lowercase();
+    crate::ui::data::language_name(&code)
+        .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
+}
+
+/// `list` with the codes of `code`'s language moved to the front, in their order; a language
+/// not in the list goes in first.
+pub fn promote(list: &[String], code: &str) -> Vec<String> {
+    let language = group(code);
+    let (mut first, rest): (Vec<String>, Vec<String>) =
+        list.iter().cloned().partition(|c| group(c) == language);
+    if first.is_empty() {
+        first.push(code.to_lowercase());
+    }
+    first.extend(rest);
+    first
+}
+
+/// The languages of a preference list in order, once each, by their first code.
+pub fn languages(list: &[String]) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for code in list {
+        let language = group(code);
+        if !seen.contains(&language) {
+            seen.push(language);
+            out.push(code.clone());
+        }
+    }
+    out
+}
+
+/// `rpv.conf` in the user's configuration folder.
+pub fn path() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    base.join("rpv/rpv.conf")
+}
+
+/// `original` with each `(key, value)` set: the last line setting the key gets the new value
+/// (its spacing and trailing comment stay), a key no line sets is appended. Every other byte
+/// is kept.
+pub fn rewrite(original: &str, changes: &[(Key, String)]) -> String {
+    let lines: Vec<&str> = original.split_inclusive('\n').collect();
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+    let mut missing = Vec::new();
+    for (key, value) in changes {
+        let last = lines
+            .iter()
+            .rposition(|l| setting(l).is_some_and(|(k, _)| k == *key));
+        match last {
+            Some(i) => out[i] = replace_value(lines[i], value),
+            None => missing.push(format!("{}={value}", key.name())),
+        }
+    }
+    let mut text = out.concat();
+    if !missing.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for line in missing {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// `line` (a `key=value` line, with its line ending) with `value` in place of its value.
+fn replace_value(line: &str, value: &str) -> String {
+    let body = line.trim_end_matches(['\n', '\r']);
+    let ending = &line[body.len()..];
+    let code_end = body.find('#').unwrap_or(body.len());
+    let (code, comment) = body.split_at(code_end);
+    let equals = code.find('=').expect("a setting line has '='");
+    let (head, old) = code.split_at(equals + 1);
+    let lead = &old[..old.len() - old.trim_start().len()];
+    let trail = &old[old.trim_end().len()..];
+    // `key=` followed directly by a comment keeps a space before it.
+    let trail = if trail.is_empty() && !comment.is_empty() {
+        " "
+    } else {
+        trail
+    };
+    format!("{head}{lead}{value}{trail}{comment}{ending}")
+}
+
+/// Writes `changes` into the file at `path`, creating it and its folder if needed. The file
+/// is replaced atomically (a temporary file in the same folder, synced, then renamed over
+/// it); on any failure the file on disk is left exactly as it was.
+pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
+    save_with(
+        path,
+        changes,
+        |from, to| fs::rename(from, to),
+        |dir| File::open(dir)?.sync_all(),
+    )
+}
+
+/// Where a write to `path` lands: the end of its chain of links, even one that points at a
+/// file not made yet, so a link (a dotfiles checkout) keeps pointing where it points.
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(dir) => dir.join(to),
+                    None => to,
+                };
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(path),
+        }
+    }
+    Err(io::Error::other("too many levels of links"))
+}
+
+fn save_with(
+    path: &Path,
+    changes: &[(Key, String)],
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = link_target(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no configuration folder"))?;
+    fs::create_dir_all(parent)?;
+    // Two players saving at once take turns, so neither loses the other's change.
+    #[cfg(unix)]
+    let lock = File::open(parent)?;
+    #[cfg(unix)]
+    lock.lock()?;
+    let (original, permissions) = match fs::read(&path) {
+        Ok(bytes) => (
+            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Some(fs::metadata(&path)?.permissions()),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
+        Err(e) => return Err(e),
+    };
+    let text = rewrite(&original, changes);
+    if text == original && permissions.is_some() {
+        return Ok(());
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = parent.join(format!(
+        ".rpv.conf-{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        rename(&temp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return result;
+    }
+    // The new file is in place and whole; the folder's flush only makes the rename survive
+    // a power cut, and the settings already hold.
+    #[cfg(unix)]
+    if let Err(e) = sync_dir(parent) {
+        eprintln!(
+            "rpv: {}: rpv.conf salvo sem confirmar a pasta no disco: {e}",
+            parent.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = sync_dir;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rpv-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const FILE: &str = "# rpv\n\
+        audio-lang=jpn,ja,por,pt  # first wins\n\
+        \n\
+        osd-font = Newsreader\n\
+        sub-size=small\r\n\
+        sub-size = large # the one that counts\n\
+        \tunknown=1\n\
+        hwdec=auto";
+
+    #[test]
+    fn reading_takes_the_last_line_and_ignores_unknown_values_and_keys() {
+        let s = Settings::parse(FILE);
+        assert_eq!(s.audio_lang, ["jpn", "ja", "por", "pt"]);
+        assert_eq!(s.sub_size, SubSize::Large);
+        assert!(s.hwdec && !s.image_quality && s.autoplay_next && s.resume);
+        let s = Settings::parse("image-quality=on\nresume=0\nautoplay-next=maybe\nhwdec=no");
+        assert!(s.image_quality && !s.resume && s.autoplay_next && !s.hwdec);
+    }
+
+    #[test]
+    fn a_save_changes_only_the_lines_of_the_changed_keys_byte_for_byte() {
+        let changes = [
+            (Key::SubSize, "medium".to_owned()),
+            (Key::AudioLang, "por,pt,jpn,ja".to_owned()),
+            (Key::Hwdec, "no".to_owned()),
+        ];
+        let text = rewrite(FILE, &changes);
+        let before: Vec<&str> = FILE.split_inclusive('\n').collect();
+        let after: Vec<&str> = text.split_inclusive('\n').collect();
+        assert_eq!(after.len(), before.len());
+        // Only the last sub-size line, the audio line and hwdec changed; the earlier repeat,
+        // comments, the blank line, unknown keys and the CRLF ending stay as they were.
+        let changed: Vec<usize> = (0..before.len())
+            .filter(|&i| before[i] != after[i])
+            .collect();
+        assert_eq!(changed, [1, 5, 7]);
+        assert_eq!(after[1], "audio-lang=por,pt,jpn,ja  # first wins\n");
+        assert_eq!(after[4], "sub-size=small\r\n");
+        assert_eq!(after[5], "sub-size = medium # the one that counts\n");
+        assert_eq!(after[7], "hwdec=no");
+        assert_eq!(Settings::parse(&text).sub_size, SubSize::Medium);
+        // Writing what is already there is the same file.
+        assert_eq!(rewrite(&text, &changes), text);
+    }
+
+    #[test]
+    fn a_key_the_file_lacks_is_appended_on_its_own_line() {
+        assert_eq!(
+            rewrite("hwdec=auto", &[(Key::Resume, "no".into())]),
+            "hwdec=auto\nresume=no\n"
+        );
+        assert_eq!(
+            rewrite("# only a comment\n", &[(Key::SubPosition, "top".into())]),
+            "# only a comment\nsub-position=top\n"
+        );
+        assert_eq!(rewrite("", &[(Key::Resume, "no".into())]), "resume=no\n");
+        // A commented-out setting is a comment, not the key.
+        assert_eq!(
+            rewrite("#resume=yes\n", &[(Key::Resume, "no".into())]),
+            "#resume=yes\nresume=no\n"
+        );
+        assert_eq!(
+            rewrite("resume=# empty\n", &[(Key::Resume, "no".into())]),
+            "resume=no # empty\n"
+        );
+    }
+
+    #[test]
+    fn saving_round_trips_and_creates_a_missing_file_and_folder() {
+        let dir = folder("roundtrip");
+        let path = dir.join("rpv/rpv.conf");
+        save(&path, &[(Key::SubSize, "large".into())]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sub-size=large\n");
+        fs::write(&path, FILE).unwrap();
+        save(
+            &path,
+            &[
+                (Key::AutoplayNext, "no".into()),
+                (Key::SubSize, "small".into()),
+            ],
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&FILE[..FILE.rfind("sub-size = large").unwrap()]));
+        assert!(text.contains("sub-size = small # the one that counts\n\tunknown=1\nhwdec=auto\n"));
+        assert!(text.ends_with("hwdec=auto\nautoplay-next=no\n"));
+        let s = Settings::load(&path).unwrap();
+        assert!(!s.autoplay_next && s.sub_size == SubSize::Small);
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(dir.join("rpv"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["rpv.conf"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_file_stays_a_link() {
+        let dir = folder("link");
+        let real = dir.join("dotfiles.conf");
+        fs::write(&real, "# mine\n").unwrap();
+        let link = dir.join("rpv.conf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        save(&link, &[(Key::Resume, "no".into())]).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "# mine\nresume=no\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_the_file_whole_and_no_temporary_behind() {
+        let dir = folder("rename");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, FILE).unwrap();
+        let error = save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |_, _| Err(io::Error::other("disk full")),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_write_permission_leaves_the_file_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("readonly");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, FILE).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anyway; the check means something only for a normal user.
+        let writable = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("probe"))
+            .is_ok();
+        let result = save(&path, &[(Key::Resume, "no".into())]);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !writable {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choices_follow_the_panel_order_and_languages_move_first_with_their_aliases() {
+        let mut s = Settings::default();
+        assert_eq!(s.active(Key::SubSize), 1);
+        s.choose(Key::SubSize, 2);
+        assert_eq!(s.sub_size, SubSize::Large);
+        s.choose(Key::ImageQuality, 0);
+        assert!(s.image_quality);
+        s.choose(Key::Hwdec, 1);
+        assert!(!s.hwdec && s.active(Key::Hwdec) == 1);
+        s.choose(Key::Hwdec, 5);
+        assert!(!s.hwdec);
+        s.audio_lang = language_list("jpn,ja,por,pt,eng,en");
+        s.prefer(Key::AudioLang, "pt");
+        assert_eq!(s.value(Key::AudioLang), "por,pt,jpn,ja,eng,en");
+        assert_eq!(languages(&s.audio_lang), ["por", "jpn", "eng"]);
+        s.prefer(Key::AudioLang, "deu");
+        assert_eq!(s.audio_lang[..2], ["deu", "por"]);
+        assert_eq!(
+            Settings::parse(&format!("audio-lang={}", s.value(Key::AudioLang))).audio_lang,
+            s.audio_lang
+        );
+        for key in Key::ALL {
+            let written = Settings::parse(&format!("{}={}", key.name(), s.value(key)));
+            assert_eq!(written.value(key), s.value(key), "{key:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_not_made_yet_stays_a_link_and_makes_the_file() {
+        let dir = folder("dangling");
+        let link = dir.join("rpv.conf");
+        std::os::unix::fs::symlink("dotfiles/rpv.conf", &link).unwrap();
+        fs::create_dir(dir.join("dotfiles")).unwrap();
+        save(&link, &[(Key::Resume, "no".into())]).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("dotfiles/rpv.conf")).unwrap(),
+            "resume=no\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_will_not_flush_after_the_rename_still_counts_as_saved() {
+        let dir = folder("dirsync");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, "# mine\n").unwrap();
+        save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |from, to| fs::rename(from, to),
+            |_| Err(io::Error::other("EIO")),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\nresume=no\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_moves_first_with_every_code_the_panel_shows_under_its_name() {
+        let list = language_list("eng,en,spa,es,pob,pt");
+        assert_eq!(
+            promote(&list, "es"),
+            ["spa", "es", "eng", "en", "pob", "pt"]
+        );
+        assert_eq!(
+            promote(&list, "pt"),
+            ["pob", "pt", "eng", "en", "spa", "es"]
+        );
+        assert_eq!(languages(&list), ["eng", "spa", "pob"]);
+        // A code without a name groups by itself.
+        assert_eq!(promote(&language_list("eng,tlh"), "tlh"), ["tlh", "eng"]);
+    }
+}

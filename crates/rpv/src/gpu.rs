@@ -74,10 +74,16 @@ pub struct Gpu {
     subtitle_degraded_frames: u64,
     subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
+    /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
+    osd_changed: bool,
+    /// Overlay uploads, for `--log-timing`.
+    pub osd_uploads: osd::Uploads,
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     last_actual_seq: u64,
     observed_refresh_ns: u64,
+    /// Refreshes that repeated an image while playing, for the information panel.
+    pub missed: rpv::timing::MissedRefreshes,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -391,10 +397,13 @@ impl Gpu {
             subtitle_degraded_frames: 0,
             subtitle_dropped_images: 0,
             overlay_dirty: true,
+            osd_changed: true,
+            osd_uploads: Default::default(),
             video_pts: None,
             last_actual_ns: 0,
             last_actual_seq: 0,
             observed_refresh_ns: 0,
+            missed: Default::default(),
             metadata: Default::default(),
             _entry: entry,
             instance,
@@ -433,15 +442,20 @@ impl Gpu {
         self.decode_context.as_ref()
     }
 
+    /// Format every overlay pass (subtitles, OSD) renders into. With the image
+    /// path enabled overlays target the float intermediate, never the swapchain.
+    pub(super) fn overlay_format(&self) -> vk::Format {
+        output::overlay_format(self.quality_enabled, self.sc.format)
+    }
+
     /// Unchanged window configurations must not destroy pending presentation reports.
     pub fn resize(&mut self, width: u32, height: u32, log_timing: bool) -> Res<()> {
         let old = self.sc.handle;
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
-            if self.subtitles.as_ref().is_some_and(|s| {
-                s.format != output::overlay_format(self.quality_enabled, self.sc.format)
-            }) {
+            let overlay = self.overlay_format();
+            if self.subtitles.as_ref().is_some_and(|s| s.format != overlay) {
                 self.subtitles = None;
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
@@ -455,14 +469,17 @@ impl Gpu {
         }
         Ok(())
     }
+    /// Waits until the device has finished every submitted picture, decoded ones included.
+    pub fn wait_idle(&self) -> Res<()> {
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        unsafe { self.device.device_wait_idle()? };
+        Ok(())
+    }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
-        {
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            unsafe { self.device.device_wait_idle()? };
-        }
+        self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
         let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
@@ -587,6 +604,7 @@ impl Gpu {
             extent,
         )?;
         self.sc = next;
+        self.sc.color_space = format.color_space;
         if let Some(metadata) = self.surface_state.config.metadata {
             let fp = self
                 .hdr_metadata
@@ -800,7 +818,7 @@ impl Gpu {
     }
 
     pub fn presentation_target_ns(&self) -> u64 {
-        let now = rpv_bridge::monotonic_ns();
+        let now = rpv_core::clock::monotonic_ns();
         let refresh = self.refresh_period_ns();
         if self.last_actual_ns == 0 {
             now + refresh * 2
@@ -820,6 +838,16 @@ impl Gpu {
         } else {
             16_666_667
         }
+    }
+    /// The output refresh period when the compositor or the presentation timing told it.
+    pub fn known_refresh_ns(&self) -> Option<u64> {
+        [self.refresh_ns, self.observed_refresh_ns]
+            .into_iter()
+            .find(|&ns| ns > 0)
+    }
+    /// The swapchain presents HDR10 (PQ) rather than sRGB.
+    pub fn output_hdr(&self) -> bool {
+        self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
     }
     pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
         self.metadata
@@ -885,7 +913,13 @@ impl Gpu {
                 self.last_actual_seq = row.seq;
                 self.last_actual_ns = row.actual_ns;
             }
-            if let Some((pts, target, audio, paused)) = self.metadata.remove(&row.seq) {
+            let stamped = self.metadata.remove(&row.seq);
+            if !matches!(self.clock, Clock::Cpu) {
+                let playing = stamped.is_some_and(|(.., paused)| !paused);
+                self.missed
+                    .observe(row.seq, row.actual_ns, self.refresh_period_ns(), playing);
+            }
+            if let Some((pts, target, audio, paused)) = stamped {
                 row.source_pts_us = pts;
                 row.target_ns = target;
                 row.audio_clock_ns = audio
@@ -902,7 +936,7 @@ impl Gpu {
     }
 
     fn cpu_ns(&self) -> u64 {
-        rpv_bridge::monotonic_ns()
+        rpv_core::clock::monotonic_ns()
     }
 
     fn collect(&mut self) -> Res<Vec<Row>> {

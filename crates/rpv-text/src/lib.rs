@@ -203,6 +203,8 @@ pub struct Layout {
     pub quads: Vec<Quad>,
     pub width: u32,
     pub height: u32,
+    /// Exact pen advance in pixels; `width` is its rounded-up magnitude.
+    pub advance: f32,
 }
 pub struct Atlas {
     pub width: u32,
@@ -224,7 +226,10 @@ struct Cached {
 pub struct Font {
     data: Vec<u8>,
     face: u32,
-    weight: Option<f32>,
+    /// Variation axis values (`wght`, `opsz`, ...); empty means the font's default instance.
+    variations: Vec<(String, f32)>,
+    /// OpenType features applied to the whole run (for example `tnum`).
+    features: Vec<harfrust::Feature>,
     pub atlas: Atlas,
     cache: HashMap<(u32, u32), Cached>,
 }
@@ -237,7 +242,8 @@ impl Font {
         Ok(Self {
             data,
             face,
-            weight: None,
+            variations: Vec::new(),
+            features: Vec::new(),
             atlas: Atlas {
                 width: 1024,
                 height: 128,
@@ -258,18 +264,22 @@ impl Font {
         let data = harfrust::ShaperData::new(&face);
         let instance = harfrust::ShaperInstance::from_variations(
             &face,
-            [("wght", self.weight.unwrap_or(400.0))],
+            self.variations
+                .iter()
+                .map(|(tag, value)| (tag.as_str(), *value)),
         );
         let shaper = data
             .shaper(&face)
-            .instance(self.weight.map(|_| &instance))
+            .instance((!self.variations.is_empty()).then_some(&instance))
             .build();
         let mut buffer = harfrust::UnicodeBuffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
         let glyphs = shaper.shape(
             buffer,
-            harfrust::ShapeOptions::default().scale(Some((size * 64.0) as i32)),
+            harfrust::ShapeOptions::default()
+                .scale(Some((size * 64.0) as i32))
+                .features(&self.features),
         );
         let shaped: Vec<_> = glyphs
             .glyph_infos()
@@ -300,6 +310,7 @@ impl Font {
         }
         Ok(Layout {
             quads,
+            advance: x,
             width: x.abs().ceil() as u32,
             height: (size * 1.3).ceil() as u32,
         })
@@ -311,10 +322,13 @@ impl Font {
         }
         let face = FontRef::from_index(&self.data, self.face).map_err(|e| e.to_string())?;
         let mut pen = Path::default();
-        let location = face
-            .axes()
-            .location(&[("wght", self.weight.unwrap_or(400.0))]);
-        let coords = if self.weight.is_some() {
+        let settings: Vec<_> = self
+            .variations
+            .iter()
+            .map(|(tag, value)| (tag.as_str(), *value))
+            .collect();
+        let location = face.axes().location(&settings);
+        let coords = if !self.variations.is_empty() {
             LocationRef::new(location.coords())
         } else {
             LocationRef::default()
@@ -419,14 +433,45 @@ mod subtitle_font_tests {
 
 impl Font {
     pub fn set_weight(&mut self, weight: f32) {
-        if self.weight != Some(weight) {
-            self.weight = Some(weight);
+        self.set_variations(&[("wght", weight)]);
+    }
+    /// Selects a variable-font instance. Axes the font lacks are ignored; changing the instance
+    /// drops every cached glyph.
+    pub fn set_variations(&mut self, axes: &[(&str, f32)]) {
+        let axes: Vec<(String, f32)> = axes.iter().map(|&(t, v)| (t.to_owned(), v)).collect();
+        if self.variations != axes {
+            self.variations = axes;
             self.cache.clear();
             self.atlas.alpha.fill(0);
             self.atlas.x = 0;
             self.atlas.y = 0;
             self.atlas.row_height = 0;
         }
+    }
+    /// Enables OpenType features (`*b"tnum"`, ...) for every later layout.
+    pub fn set_features(&mut self, features: &[([u8; 4], u32)]) {
+        self.features = features
+            .iter()
+            .map(|(tag, value)| harfrust::Feature::new(harfrust::Tag::new(tag), *value, ..))
+            .collect();
+    }
+    /// Variation axes as `(tag, min, default, max)`.
+    pub fn axes(&self) -> Vec<(String, f32, f32, f32)> {
+        FontRef::from_index(&self.data, self.face)
+            .map(|f| {
+                f.axes()
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.tag().to_string(),
+                            a.min_value(),
+                            a.default_value(),
+                            a.max_value(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
     pub fn covers(&self, c: char) -> bool {
         FontRef::from_index(&self.data, self.face)

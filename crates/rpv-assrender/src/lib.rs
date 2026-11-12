@@ -7,6 +7,7 @@
 
 mod drawing;
 mod geometry;
+pub mod icon;
 mod layout;
 mod raster;
 mod render;
@@ -20,6 +21,7 @@ pub use rpv_text::catalog::FaceRef;
 pub use layout::{
     Clip, ClipDrawing, EventLayout, GlyphLayout, Karaoke, LayoutEngine, LayoutFrame, Rect, Scales,
 };
+pub use raster::Mask;
 pub use render::{Frame, Image, MAX_FRAME_MASK_BYTES, MAX_IMAGES, Renderer};
 pub use rpv_ass::{Color, KaraokeKind};
 

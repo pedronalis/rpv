@@ -111,6 +111,8 @@ pub struct BridgeDemuxer {
     streams: Vec<StreamInfo>,
     video_metadata: std::collections::BTreeMap<u32, rpv_core::video_metadata::FrameMetadata>,
     attachments: Vec<Attachment>,
+    /// Encoded cover pictures of attached-picture streams (ID3 `APIC`, FLAC `PICTURE`, `covr`).
+    pictures: std::collections::BTreeMap<u32, Vec<u8>>,
 }
 // The context is uniquely owned and only used through &mut self after construction.
 unsafe impl Send for BridgeDemuxer {}
@@ -166,6 +168,7 @@ impl BridgeDemuxer {
             streams: vec![],
             video_metadata: Default::default(),
             attachments: vec![],
+            pictures: Default::default(),
         };
         unsafe {
             check(av::avformat_find_stream_info(ctx, ptr::null_mut()))?;
@@ -186,7 +189,13 @@ impl BridgeDemuxer {
                     av::AVMediaType::AVMEDIA_TYPE_SUBTITLE => StreamKind::Subtitle,
                     _ => continue,
                 };
-                if kind == StreamKind::Video {
+                if kind == StreamKind::Video && s.disposition & av::AV_DISPOSITION_ATTACHED_PIC != 0
+                {
+                    this.pictures.insert(
+                        i as u32,
+                        bytes(s.attached_pic.data, s.attached_pic.size.max(0) as usize),
+                    );
+                } else if kind == StreamKind::Video {
                     this.video_metadata
                         .insert(i as u32, crate::frame_metadata::codecpar(p)?);
                 }
@@ -218,6 +227,9 @@ impl BridgeDemuxer {
     }
 }
 impl Demuxer for BridgeDemuxer {
+    fn attached_picture(&self, stream: u32) -> Option<&[u8]> {
+        self.pictures.get(&stream).map(Vec::as_slice)
+    }
     fn video_metadata(&self, stream: u32) -> Option<rpv_core::video_metadata::FrameMetadata> {
         self.video_metadata.get(&stream).copied()
     }
@@ -235,6 +247,7 @@ impl Demuxer for BridgeDemuxer {
             AudioCoding {
                 block_align: p.block_align.max(0) as u32,
                 bit_rate: p.bit_rate.max(0) as u64,
+                bits_per_sample: p.bits_per_coded_sample.max(0) as u32,
             }
         }
     }
@@ -247,6 +260,10 @@ impl Demuxer for BridgeDemuxer {
     fn duration(&self) -> Option<Duration> {
         let d = unsafe { (*self.ctx).duration };
         (d >= 0).then(|| Duration::from_micros(d as u64))
+    }
+    fn start_time(&self) -> Option<Duration> {
+        let start = unsafe { (*self.ctx).start_time };
+        (start != av::AV_NOPTS_VALUE && start > 0).then(|| Duration::from_micros(start as u64))
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         unsafe {
@@ -327,6 +344,15 @@ impl Decoder {
             (*ctx).sample_rate = info.sample_rate as i32;
             (*ctx).block_align = block_align;
             (*ctx).bit_rate = bit_rate;
+            // FFmpeg refuses IMA WAV without its bit depth; the WAVE tag only exists at four.
+            if info.codec == Codec::Other("adpcm_ima_wav".into()) {
+                (*ctx).bits_per_coded_sample = 4;
+            }
+            // Monkey's Audio keeps its sample depth in the container header only.
+            if info.codec == Codec::Other("ape".into()) {
+                (*ctx).bits_per_coded_sample = i32::try_from(coding.bits_per_sample)
+                    .map_err(|_| Error::Invalid("audio bit depth overflow".into()))?;
+            }
             av::av_channel_layout_default(&mut (*ctx).ch_layout, info.channels as i32);
             (*ctx).pkt_timebase = av::AVRational {
                 num: info.time_base.num as i32,
@@ -442,6 +468,15 @@ impl VideoDecoder for BridgeVideoDecoder {
                 x if x == av::AVPixelFormat::AV_PIX_FMT_YUV444P10LE as i32 => {
                     (PixelFormat::Yuv444p10, 1, 1, 2)
                 }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV420P12LE as i32 => {
+                    (PixelFormat::Yuv420p12, 2, 2, 2)
+                }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV422P12LE as i32 => {
+                    (PixelFormat::Yuv422p12, 2, 1, 2)
+                }
+                x if x == av::AVPixelFormat::AV_PIX_FMT_YUV444P12LE as i32 => {
+                    (PixelFormat::Yuv444p12, 1, 1, 2)
+                }
                 _ => return Err(Error::Unsupported(format!("pixel format {}", f.format))),
             };
             let mut planes = Vec::new();
@@ -487,6 +522,139 @@ impl VideoDecoder for BridgeVideoDecoder {
                 .with_metadata(crate::frame_metadata::snapshot(f, format.bit_depth())),
             ))
         }
+    }
+}
+
+/// Decodes one encoded still picture (cover art: JPEG, PNG, BMP, GIF, WebP or TIFF) to
+/// full-range BT.601 YUV 4:4:4, the form JPEG itself stores, scaled down to fit `max` pixels
+/// on its longer side.
+pub fn decode_picture(data: &[u8], max: u32) -> Result<VideoFrame> {
+    let codec = match rpv_core::cover::image_mime(data) {
+        Some("image/jpeg") => "mjpeg",
+        Some("image/png") => "png",
+        Some("image/bmp") => "bmp",
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        Some("image/tiff") => "tiff",
+        _ => return Err(Error::Unsupported("picture format".into())),
+    };
+    let info = StreamInfo {
+        index: 0,
+        kind: StreamKind::Video,
+        codec: Codec::Other(codec.into()),
+        time_base: Rational { num: 1, den: 1 },
+        language: None,
+        title: None,
+        default: true,
+        forced: false,
+        extradata: vec![],
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+    };
+    let mut decoder = Decoder::new(&info)?;
+    decoder.send(&Packet {
+        stream: 0,
+        pts: Some(0),
+        dts: Some(0),
+        duration: None,
+        keyframe: true,
+        data: data.to_vec(),
+    })?;
+    decoder.finish()?;
+    if !decoder.receive()? {
+        return Err(Error::Invalid("picture without an image".into()));
+    }
+    let color = ColorInfo {
+        matrix: 6,
+        primaries: 1,
+        transfer: 13,
+        full_range: true,
+    };
+    unsafe {
+        let f = &*decoder.frame;
+        if f.width <= 0 || f.height <= 0 {
+            return Err(Error::Invalid("empty picture".into()));
+        }
+        let scale = (f64::from(max.max(1)) / f64::from(f.width.max(f.height))).min(1.0);
+        let width = ((f64::from(f.width) * scale).round() as i32).max(1);
+        let height = ((f64::from(f.height) * scale).round() as i32).max(1);
+        let sws = av::sws_getContext(
+            f.width,
+            f.height,
+            std::mem::transmute::<i32, av::AVPixelFormat>(f.format),
+            width,
+            height,
+            av::AVPixelFormat::AV_PIX_FMT_YUV444P,
+            av::SwsFlags::SWS_BICUBIC as i32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        if sws.is_null() {
+            return Err(Error::Unsupported(format!(
+                "picture pixel format {}",
+                f.format
+            )));
+        }
+        let (mut inv_table, mut table) = (ptr::null_mut(), ptr::null_mut());
+        let (mut src_range, mut dst_range) = (0, 0);
+        let (mut brightness, mut contrast, mut saturation) = (0, 0, 0);
+        av::sws_getColorspaceDetails(
+            sws,
+            &mut inv_table,
+            &mut src_range,
+            &mut table,
+            &mut dst_range,
+            &mut brightness,
+            &mut contrast,
+            &mut saturation,
+        );
+        av::sws_setColorspaceDetails(
+            sws,
+            inv_table,
+            src_range,
+            av::sws_getCoefficients(av::SWS_CS_ITU601),
+            1,
+            brightness,
+            contrast,
+            saturation,
+        );
+        let stride = width as usize;
+        let mut planes: Vec<Vec<u8>> = (0..3).map(|_| vec![0; stride * height as usize]).collect();
+        let destination = [
+            planes[0].as_mut_ptr(),
+            planes[1].as_mut_ptr(),
+            planes[2].as_mut_ptr(),
+            ptr::null_mut(),
+        ];
+        let strides = [width, width, width, 0];
+        let rows = av::sws_scale(
+            sws,
+            f.data.as_ptr() as *const *const u8,
+            f.linesize.as_ptr(),
+            0,
+            f.height,
+            destination.as_ptr(),
+            strides.as_ptr(),
+        );
+        av::sws_freeContext(sws);
+        if rows != height {
+            return Err(Error::Invalid("picture conversion".into()));
+        }
+        Ok(VideoFrame::new(rpv_core::VideoFrameParts {
+            pts: 0,
+            width: width as u32,
+            height: height as u32,
+            format: PixelFormat::Yuv444p,
+            color,
+            planes: planes
+                .drain(..)
+                .map(|data| Plane { stride, data })
+                .collect(),
+        })
+        .with_metadata(VideoMetadata::decoded(color, 8)))
     }
 }
 

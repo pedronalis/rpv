@@ -327,6 +327,7 @@ const AUDIO: &[(u16, &str)] = &[
     (0x6770, "vorbis"),
     (0x6771, "vorbis"),
     (0x704f, "opus"),
+    (0xa109, "speex"),
     (0xf1ac, "flac"),
 ];
 

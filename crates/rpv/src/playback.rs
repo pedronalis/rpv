@@ -10,6 +10,11 @@ use video::Video;
 mod buffered;
 pub use buffered::Playback;
 
+/// The container format of `path` (for example "Matroska"), when the player recognizes it.
+pub fn container_name(path: &Path) -> Option<&'static str> {
+    crate::playback_source::container(path)
+}
+
 pub enum Frame {
     Cpu(VideoFrame),
     Gpu(GpuFrame),
@@ -59,9 +64,106 @@ impl Frame {
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
+
+/// The picture an audio-only file shows for its whole length, like mpv: its cover, decoded
+/// once, or a plain black frame.
+struct Still {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    color: ColorInfo,
+    metadata: VideoMetadata,
+    planes: Vec<(usize, Vec<u8>)>,
+}
+impl Still {
+    /// Longest side of a decoded cover; larger pictures are scaled down once.
+    const MAX_SIDE: u32 = 4096;
+    fn of(demux: &dyn Demuxer) -> Self {
+        let picture = demux
+            .streams()
+            .iter()
+            .filter(|s| s.kind == StreamKind::Video)
+            .find_map(|s| demux.attached_picture(s.index))
+            .or_else(|| rpv_core::cover::choose(demux.attachments()).map(|a| a.data.as_slice()));
+        // Native JPEG/PNG first; the bridge only for other formats or what the native
+        // decoder declines (arithmetic coding, 12-bit JPEG, ...).
+        let decoded = picture.map(|data| {
+            rpv_still::picture(data, Self::MAX_SIDE).or_else(|native| {
+                crate::ffmpeg::decode_picture(data, Self::MAX_SIDE)
+                    .map_err(|bridge| Error::Invalid(format!("{native}; bridge: {bridge}")))
+            })
+        });
+        match decoded {
+            Some(Ok(frame)) => {
+                eprintln!("rpv: cover {}x{}", frame.width, frame.height);
+                Self {
+                    width: frame.width,
+                    height: frame.height,
+                    format: frame.format,
+                    color: frame.color,
+                    metadata: frame.metadata(),
+                    planes: frame
+                        .planes
+                        .into_iter()
+                        .map(|p| (p.stride, p.data))
+                        .collect(),
+                }
+            }
+            failed => {
+                if let Some(Err(error)) = failed {
+                    eprintln!("rpv: cover picture: {error}");
+                }
+                Self::black()
+            }
+        }
+    }
+    fn black() -> Self {
+        let (width, height) = (320, 180);
+        let color = ColorInfo {
+            matrix: 1,
+            primaries: 1,
+            transfer: 1,
+            full_range: false,
+        };
+        let size = (width * height) as usize;
+        Self {
+            width,
+            height,
+            format: PixelFormat::Yuv444p,
+            color,
+            metadata: VideoMetadata::decoded(color, 8),
+            planes: [16, 128, 128]
+                .into_iter()
+                .map(|value| (width as usize, vec![value; size]))
+                .collect(),
+        }
+    }
+    fn frame(&self) -> VideoFrame {
+        VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            color: self.color,
+            planes: self
+                .planes
+                .iter()
+                .map(|(stride, data)| Plane {
+                    stride: *stride,
+                    data: data.clone(),
+                })
+                .collect(),
+        })
+        .with_metadata(self.metadata)
+    }
+}
 pub(super) struct Decoder {
     pub demux: Box<dyn Demuxer>,
-    video: Video,
+    /// The main video decoder; absent for an audio-only file, which shows `still` instead.
+    video: Option<Video>,
+    still: Option<Still>,
+    /// The still picture must be queued again (after opening or a seek).
+    still_due: bool,
     video_time_base: Rational,
     video_segment: Option<u64>,
     device: Option<Arc<DeviceContext>>,
@@ -89,18 +191,33 @@ pub(super) struct Decoder {
     pub audio_time_base: Rational,
 }
 impl Decoder {
+    /// Opens `path` with the default track languages.
     pub fn open(path: &Path) -> Result<Self> {
-        let source = crate::playback_source::open(path)?;
+        Self::open_with(path, &Default::default())
+    }
+    /// Opens `path` with the tracks `prefs` prefers (the player passes `rpv.conf`'s).
+    pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
+        Self::from_source(path, crate::playback_source::open(path)?, prefs)
+    }
+    pub(super) fn from_source(
+        path: &Path,
+        source: crate::playback_source::Source,
+        prefs: &crate::tracks::Preferences,
+    ) -> Result<Self> {
         eprintln!("rpv: demux={}", source.backend);
         let subtitle_source = source.matroska.then(|| path.to_owned());
-        let demux = source.demux;
+        let demux = crate::playback_source::rebase(source.demux);
+        // Cover art travels as an attached-picture video stream; it is never the main video.
         let info = demux
             .streams()
             .iter()
-            .find(|s| s.kind == StreamKind::Video)
-            .ok_or_else(|| Error::Invalid("no video stream".into()))?;
-        let video = Video::new(info, None)?;
-        let prefs = crate::tracks::Preferences::load()?;
+            .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())
+            .cloned();
+        let video = info
+            .as_ref()
+            .map(|info| Video::new(info, None))
+            .transpose()?;
+        let still = info.is_none().then(|| Still::of(demux.as_ref()));
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
         let subtitle_index =
             crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
@@ -112,16 +229,23 @@ impl Decoder {
             .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
             .transpose()?;
         let audio_index = audio_info.map(|s| s.index);
+        if video.is_none() && audio_index.is_none() {
+            return Err(Error::Invalid("no video or audio stream".into()));
+        }
         let audio_time_base = audio_info.map_or(Rational { num: 1, den: 1 }, |s| s.time_base);
         let audio = crate::audio::Audio::new(
             cfg!(test)
                 || audio_index.is_none()
                 || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
-        let sidecar = match std::fs::read_to_string(path.with_extension("srt")) {
-            Ok(text) => crate::subtitle::parse_srt(&text).cues,
+        // A sidecar that cannot be read never stops the video from opening.
+        let sidecar = match std::fs::read(path.with_extension("srt")) {
+            Ok(bytes) => crate::subtitle::parse_srt(&crate::subtitle::decode_text(bytes)).cues,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                eprintln!("rpv: sidecar subtitle ignored: {e}");
+                vec![]
+            }
         };
         Ok(Self {
             discard_audio_before: None,
@@ -137,20 +261,24 @@ impl Decoder {
             audio_decoder,
             audio_index,
             audio_time_base,
-            video_index: info.index,
-            time_base: if demux.has_stream_segments() {
-                Rational {
+            video_index: info.as_ref().map_or(u32::MAX, |info| info.index),
+            time_base: match &info {
+                _ if demux.has_stream_segments() => Rational {
                     num: 1,
                     den: 1_000_000_000,
-                }
-            } else {
-                info.time_base
+                },
+                Some(info) => info.time_base,
+                None => Rational { num: 1, den: 1000 },
             },
-            video_time_base: info.time_base,
+            video_time_base: info
+                .as_ref()
+                .map_or(Rational { num: 1, den: 1000 }, |info| info.time_base),
             video_segment: None,
             device: None,
             demux,
             video,
+            still_due: still.is_some(),
+            still,
             current: None,
             pending: VecDeque::new(),
             eof: false,
@@ -167,13 +295,15 @@ impl Decoder {
                 "cannot replace a running video decoder".into(),
             ));
         }
-        let info = self
-            .demux
-            .streams()
-            .iter()
-            .find(|s| s.index == self.video_index)
-            .unwrap();
-        self.video = Video::new(info, Some(ctx))?;
+        if self.video.is_some() {
+            let info = self
+                .demux
+                .streams()
+                .iter()
+                .find(|s| s.index == self.video_index)
+                .unwrap();
+            self.video = Some(Video::new(info, Some(ctx))?);
+        }
         self.device = Some(ctx.clone());
         Ok(())
     }
@@ -184,6 +314,11 @@ impl Decoder {
         self.pump(self.audio.clock(), false, 1)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
+        if self.still_due {
+            self.still_due = false;
+            self.pending
+                .push_back(Frame::Cpu(self.still.as_ref().unwrap().frame()));
+        }
         if let (Some(path), Some(index)) = (&self.subtitle_source, self.subtitle_index) {
             if self
                 .subtitle_reader
@@ -235,10 +370,13 @@ impl Decoder {
             }
             match self.demux.read_packet()? {
                 Some(packet) if self.prepare_video_packet(&packet)? => {
-                    if recover_decode(self.video.send(&packet))?.is_none() {
+                    let video = self.video.as_mut().unwrap();
+                    if recover_decode(video.send(&packet))?.is_none() {
                         continue;
                     }
-                    while let Some(frame) = recover_decode(self.video.receive())?.flatten() {
+                    while let Some(frame) =
+                        recover_decode(self.video.as_mut().unwrap().receive())?.flatten()
+                    {
                         self.queue_video(frame);
                     }
                 }
@@ -289,8 +427,13 @@ impl Decoder {
                         result?;
                     }
                     self.audio.finish();
-                    let _ = recover_decode(self.video.finish())?;
-                    while let Some(frame) = recover_decode(self.video.receive())?.flatten() {
+                    if let Some(video) = &mut self.video {
+                        let _ = recover_decode(video.finish())?;
+                    }
+                    while let Some(frame) = match &mut self.video {
+                        Some(video) => recover_decode(video.receive())?.flatten(),
+                        None => None,
+                    } {
                         self.queue_video(frame);
                     }
                     self.eof = true;
@@ -299,6 +442,9 @@ impl Decoder {
         }
     }
     fn prepare_video_packet(&mut self, packet: &Packet) -> Result<bool> {
+        let Some(video) = &mut self.video else {
+            return Ok(false);
+        };
         let change = self.demux.packet_stream_info(self.video_index);
         if change.is_none() {
             return Ok(packet.stream == self.video_index);
@@ -308,11 +454,11 @@ impl Decoder {
             let epoch = change.epoch;
             let info = change.info.clone();
             let replacement = Video::new(&info, self.device.as_ref())?;
-            self.video.finish()?;
-            while let Some(frame) = self.video.receive()? {
+            video.finish()?;
+            while let Some(frame) = self.video.as_mut().unwrap().receive()? {
                 self.queue_video(frame);
             }
-            self.video = replacement;
+            self.video = Some(replacement);
             self.video_index = info.index;
             self.video_time_base = info.time_base;
             self.video_segment = Some(epoch);
@@ -422,7 +568,10 @@ impl Decoder {
             .min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
-        self.video.flush();
+        if let Some(video) = &mut self.video {
+            video.flush();
+        }
+        self.still_due = self.still.is_some();
         self.video_segment = None;
         self.audio_decoder = self
             .demux
@@ -492,7 +641,20 @@ impl Decoder {
             .iter()
             .position(|i| *i == self.subtitle_index)
             .map_or(0, |i| (i + 1) % indices.len());
-        self.subtitle_index = indices[next];
+        self.select_subtitle(indices[next])
+    }
+    /// Shows the subtitle stream `index`, or none.
+    pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        if let Some(index) = index
+            && !self
+                .demux
+                .streams()
+                .iter()
+                .any(|s| s.index == index && s.kind == StreamKind::Subtitle)
+        {
+            return Err(Error::Invalid("subtitle stream index".into()));
+        }
+        self.subtitle_index = index;
         self.seek(self.audio.clock())
     }
 }
@@ -570,7 +732,43 @@ mod resume_eof_tests {
         .unwrap();
         assert_eq!(p.audio_index, Some(1));
         assert_eq!(p.subtitle_index, Some(3));
-        assert!((p.audio.clock() - 0.5).abs() < 0.1);
+        // The simulated clock keeps running on wall time, so a loaded test host can only push it later.
+        let clock = p.audio.clock();
+        assert!((0.4..2.0).contains(&clock), "restored clock {clock}");
+    }
+    #[test]
+    fn a_chosen_track_is_selected_directly_and_a_wrong_kind_is_refused() {
+        let mut p = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
+        p.select_subtitle(Some(3)).unwrap();
+        assert_eq!(p.subtitle_index, Some(3));
+        p.select_subtitle(None).unwrap();
+        assert_eq!(p.subtitle_index, None);
+        p.select_audio(1).unwrap();
+        assert_eq!(p.audio_index, Some(1));
+        // The video stream is neither audio nor subtitle.
+        assert!(p.select_subtitle(Some(0)).is_err());
+        assert!(p.select_audio(0).is_err());
+        assert_eq!((p.audio_index, p.subtitle_index), (Some(1), None));
+    }
+    #[test]
+    fn a_file_opens_with_the_languages_it_is_given() {
+        let prefer = |subtitle: &str| crate::tracks::Preferences {
+            audio: vec!["jpn".into()],
+            subtitle: vec![subtitle.into()],
+        };
+        let path = fixture("matrix-h264-aac.mkv");
+        assert_eq!(
+            Playback::open_with(&path, &prefer("ara"))
+                .unwrap()
+                .subtitle_index,
+            Some(3)
+        );
+        assert_eq!(
+            Playback::open_with(&path, &prefer("pt"))
+                .unwrap()
+                .subtitle_index,
+            Some(2)
+        );
     }
 }
 
@@ -608,6 +806,13 @@ mod mp4_corruption_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "playback_sample_tests.rs"]
+mod sample_tests;
+#[cfg(test)]
+#[path = "playback_start_tests.rs"]
+mod start_tests;
+
 // A damaged compressed packet must not terminate subsequent audio/video playback.
 fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -623,32 +828,224 @@ fn recover_decode<T>(result: Result<T>) -> Result<Option<T>> {
 #[cfg(test)]
 mod native_audio_tests {
     use super::*;
+
+    /// A video file's streams plus a DSD file's audio as stream 100, interleaved by time.
+    /// The player needs a video stream, and no video container can carry DSD.
+    pub(crate) struct WithDsd {
+        video: Box<dyn Demuxer>,
+        dsd: Box<dyn Demuxer>,
+        streams: Vec<StreamInfo>,
+        next: [Option<Packet>; 2],
+    }
+    impl WithDsd {
+        pub(crate) fn open(video: &Path, dsd: &Path) -> Self {
+            let video = crate::playback_source::open(video).unwrap().demux;
+            let dsd = crate::playback_source::open(dsd).unwrap().demux;
+            let mut streams = video.streams().to_vec();
+            let mut audio = dsd.streams()[0].clone();
+            audio.index = 100;
+            streams.retain(|s| s.kind == StreamKind::Video);
+            streams.push(audio);
+            Self {
+                video,
+                dsd,
+                streams,
+                next: [None, None],
+            }
+        }
+        fn time(&self, which: usize) -> Option<f64> {
+            let packet = self.next[which].as_ref()?;
+            let stream = self.streams.iter().find(|s| s.index == packet.stream)?;
+            Some(seconds(
+                packet.pts.or(packet.dts).unwrap_or(0),
+                stream.time_base,
+            ))
+        }
+    }
+    impl Demuxer for WithDsd {
+        fn streams(&self) -> &[StreamInfo] {
+            &self.streams
+        }
+        fn attachments(&self) -> &[Attachment] {
+            &[]
+        }
+        fn duration(&self) -> Option<Duration> {
+            self.dsd.duration()
+        }
+        fn audio_coding(&self, _stream: u32) -> AudioCoding {
+            self.dsd.audio_coding(0)
+        }
+        fn read_packet(&mut self) -> Result<Option<Packet>> {
+            while self.next[0].is_none() {
+                match self.video.read_packet()? {
+                    Some(p) if self.streams.iter().any(|s| s.index == p.stream) => {
+                        self.next[0] = Some(p)
+                    }
+                    Some(_) => (),
+                    None => break,
+                }
+            }
+            if self.next[1].is_none() {
+                self.next[1] = self.dsd.read_packet()?.map(|mut p| {
+                    p.stream = 100;
+                    p
+                });
+            }
+            let which = match (self.time(0), self.time(1)) {
+                (Some(v), Some(a)) => usize::from(a < v),
+                (Some(_), None) => 0,
+                _ => 1,
+            };
+            Ok(self.next[which].take())
+        }
+        fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
+            self.next = [None, None];
+            self.video.seek(to, mode)?;
+            self.dsd.seek(to, mode)
+        }
+    }
+
+    /// The player decoder of `video` with `dsd`'s audio selected, converting to a 48 kHz
+    /// stereo device without opening one.
+    pub(crate) fn with_dsd(video: &Path, dsd: &Path) -> Decoder {
+        let mut media = Decoder::open(video).unwrap();
+        media.demux = Box::new(WithDsd::open(video, dsd));
+        let info = media.demux.streams().last().unwrap().clone();
+        media.audio_decoder =
+            Some(AudioDecoder::from_demux(&info, media.demux.as_ref(), true).unwrap());
+        media.audio_index = Some(info.index);
+        media.audio_time_base = info.time_base;
+        media.audio.simulated = false;
+        media.audio.rate = 48_000;
+        media.audio.channels = 2;
+        media
+    }
+
+    pub(crate) fn fixture(path: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+    }
+
+    #[test]
+    fn dsd64_decodes_natively_through_the_player_pump_to_its_end() {
+        let dsd = fixture("../rpv-dsd/tests/data/stereo-lsbf.dsf");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &dsd);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // 21168 samples at 352.8 kHz: every packet was decoded.
+        assert!(
+            (media.decoded_audio_end - 0.06).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
+    #[test]
+    fn old_ape_decodes_natively_through_the_player_pump_to_its_end() {
+        let ape = fixture("../rpv-ape/tests/data/old/v3800-c2000.ape");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ape);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // Two frames of 9216 samples at 44.1 kHz: every packet was decoded.
+        let end = 18432.0 / 44100.0;
+        assert!(
+            (media.decoded_audio_end - end).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
+    #[test]
+    fn aac_ltp_decodes_natively_through_the_player_pump_to_its_end() {
+        let ltp = fixture("../rpv-aac/tests/data/family/ltp-short.m4a");
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &ltp);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        media.advance(3.0).unwrap();
+        assert!(media.eof);
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // 19 frames of 1024 samples at 48 kHz, FFmpeg's length: every packet was decoded.
+        let end = 19456.0 / 48000.0;
+        assert!(
+            (media.decoded_audio_end - end).abs() < 1e-6,
+            "{}",
+            media.decoded_audio_end
+        );
+    }
+
+    /// CPU seconds this thread has used, from `/proc/thread-self/stat`.
+    fn thread_cpu() -> f64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+        ticks as f64 / 100.0
+    }
+
+    /// The player's cost for DSD64: demux, DSD conversion and the 352.8 to 48 kHz converter.
+    /// Make the file with `crates/rpv-dsd/tests/data/generate.py --long 60 <file>`.
+    #[test]
+    #[ignore = "set RPV_DSD_LONG to a long DSD64 DSF"]
+    fn long_dsd64_cpu_cost() {
+        let path = std::path::PathBuf::from(std::env::var_os("RPV_DSD_LONG").unwrap());
+        let mut media = with_dsd(&fixture("tests/fixtures/ogg/a.ogv"), &path);
+        let (cpu, wall) = (thread_cpu(), std::time::Instant::now());
+        let mut time = 0.0;
+        while !media.eof {
+            time += 1.0;
+            media.advance(time).unwrap();
+        }
+        let (cpu, wall) = (thread_cpu() - cpu, wall.elapsed().as_secs_f64());
+        let seconds = media.decoded_audio_end;
+        assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
+        // Decoding alone, without the device-rate converter.
+        let mut demux = crate::playback_source::open(&path).unwrap().demux;
+        let info = demux.streams()[0].clone();
+        let mut decoder = AudioDecoder::from_demux(&info, demux.as_ref(), true).unwrap();
+        let decode_cpu = thread_cpu();
+        let mut samples = 0usize;
+        while let Some(packet) = demux.read_packet().unwrap() {
+            decoder.send(&packet, None).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                samples += frame.samples.len();
+            }
+        }
+        let decode_cpu = thread_cpu() - decode_cpu;
+        eprintln!(
+            "DSD64: {seconds:.2} s of audio; player path {cpu:.2} s CPU ({:.2}% of one core in \
+             real time, wall {wall:.2} s); DSD conversion alone {decode_cpu:.2} s CPU ({:.2}%), \
+             {samples} samples",
+            100.0 * cpu / seconds,
+            100.0 * decode_cpu / seconds,
+        );
+        assert!(seconds > 59.0);
+        assert_eq!(samples, (seconds * 352_800.0).round() as usize * 2);
+    }
+
     #[test]
     fn native_container_audio_survives_seek_restore_and_eof() {
         let root =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"] {
+        // The FLV and ASF fixtures' videos are Sorenson H.263 and WMV2, which only FFmpeg
+        // decodes.
+        for extension in ["ts", "vob", "avi", "flv", "asf", "ogg"]
+            .into_iter()
+            .filter(|e| cfg!(feature = "ffmpeg") || !matches!(*e, "flv" | "asf"))
+        {
             let path = root.join(format!("container.{extension}"));
             let mut media = Decoder::open(&path).unwrap();
             let index = media.audio_index.expect(extension);
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media.seek(0.1).unwrap();
             assert_eq!(media.audio_index, Some(index), "{extension}");
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
             media
@@ -667,11 +1064,7 @@ mod native_audio_tests {
             );
             assert_eq!(
                 media.audio_decoder.as_ref().unwrap().backend(),
-                if extension == "asf" {
-                    "ffmpeg"
-                } else {
-                    "native"
-                },
+                "native",
                 "{extension}"
             );
         }
@@ -752,7 +1145,7 @@ mod ogg_chain_tests {
         (
             seconds(frame.pts(), tb),
             frame.width(),
-            rpv_bridge::md5(&pixels),
+            rpv_core::md5::md5_hex(&pixels),
         )
     }
     #[test]

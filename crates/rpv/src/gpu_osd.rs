@@ -8,7 +8,115 @@ pub(super) struct OsdGpu {
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
+    /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
+    interface: Option<(vk::Format, vk::Pipeline)>,
     count: u32,
+    /// The buffer holds the current words; a new buffer starts empty.
+    loaded: bool,
+}
+
+/// Overlay uploads: how many, their bytes and the time spent copying them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Uploads {
+    pub count: u64,
+    pub bytes: u64,
+    pub total: std::time::Duration,
+    pub max: std::time::Duration,
+}
+
+/// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes and glyphs.
+pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
+pub(super) const INTERFACE_KINDS: u32 = 0b1100;
+const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+
+/// The OSD pipeline drawing into `format`; `linear` converts colors for the float canvas.
+fn pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    linear: bool,
+    format: vk::Format,
+) -> Res<vk::Pipeline> {
+    unsafe {
+        let shaders = resources::Shaders::new(
+            device,
+            &[
+                if linear {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv")).as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
+                },
+                if linear {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv")).as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
+                },
+            ],
+        )?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(shaders.handles[0])
+                .name(c"vertex"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(shaders.handles[1])
+                .name(c"fragment"),
+        ];
+        let vertex = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let formats = [format];
+        let mut rendering =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let pipeline = device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&ms)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .push(&mut rendering)],
+            None,
+        );
+        match pipeline {
+            Ok(p) => Ok(p[0]),
+            Err((partial, error)) => {
+                for p in partial {
+                    if p != vk::Pipeline::null() {
+                        device.destroy_pipeline(p, None);
+                    }
+                }
+                Err(error.into())
+            }
+        }
+    }
 }
 impl OsdGpu {
     fn new(
@@ -25,7 +133,9 @@ impl OsdGpu {
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            interface: None,
             count: 0,
+            loaded: false,
         };
         unsafe {
             let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -41,7 +151,7 @@ impl OsdGpu {
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(20)];
+                .size(24)];
             let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -79,86 +189,12 @@ impl OsdGpu {
                     .buffer_info(&info)],
                 &[],
             );
-            let shaders = resources::Shaders::new(
+            owned.pipeline = pipeline(
                 device,
-                &[
-                    if quality_enabled {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv"))
-                            .as_slice()
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
-                    },
-                    if quality_enabled {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv"))
-                            .as_slice()
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
-                    },
-                ],
+                layout,
+                quality_enabled,
+                output::overlay_format(quality_enabled, format),
             )?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(shaders.handles[0])
-                    .name(c"vertex"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(shaders.handles[1])
-                    .name(c"fragment"),
-            ];
-            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-                .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [output::overlay_format(quality_enabled, format)];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let pipeline = device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
-                    .vertex_input_state(&vertex)
-                    .input_assembly_state(&assembly)
-                    .viewport_state(&viewport)
-                    .rasterization_state(&raster)
-                    .multisample_state(&ms)
-                    .color_blend_state(&blend)
-                    .dynamic_state(&dynamic)
-                    .layout(layout)
-                    .push(&mut rendering)],
-                None,
-            );
-            owned.pipeline = match pipeline {
-                Ok(p) => p[0],
-                Err((partial, error)) => {
-                    for p in partial {
-                        if p != vk::Pipeline::null() {
-                            device.destroy_pipeline(p, None);
-                        }
-                    }
-                    return Err(error.into());
-                }
-            };
             Ok(owned)
         }
     }
@@ -167,6 +203,9 @@ impl Drop for OsdGpu {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
+            if let Some((_, interface)) = self.interface {
+                self.device.destroy_pipeline(interface, None);
+            }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
@@ -191,15 +230,34 @@ impl Gpu {
         };
         if self.osd.is_none() {
             self.osd = Some(self.create_osd()?);
-            self.overlay_dirty = true;
         }
-        if !self.overlay_dirty {
+        // Checked every frame: an HDR round trip can bring the SDR swapchain back in another
+        // format while the overlay itself is unchanged.
+        if self.interface_after_encode() {
+            let format = self.sc.format;
+            let osd = self.osd.as_mut().unwrap();
+            if osd.interface.is_none_or(|(f, _)| f != format) {
+                if let Some((_, old)) = osd.interface.take() {
+                    // The previous pipeline may still be recording in flight: wait first.
+                    unsafe {
+                        self.device.device_wait_idle()?;
+                        self.device.destroy_pipeline(old, None);
+                    }
+                }
+                osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
+            }
+        }
+        // Only new words are copied: a subtitle or HDR change recomposes the picture
+        // (`overlay_dirty`) over the same interface, and copying its 4 to 7 MB on every
+        // changing subtitle frame took half a millisecond of the loop each time.
+        let osd = self.osd.as_mut().unwrap();
+        if !self.osd_changed && osd.loaded {
             return Ok(());
         }
-        let osd = self.osd.as_mut().unwrap();
         if words.len() < 2 || words.len() as u64 * 4 > osd.buffer.size || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());
         }
+        let started = std::time::Instant::now();
         unsafe {
             let mapped = self.device.map_memory(
                 osd.buffer.memory,
@@ -211,7 +269,131 @@ impl Gpu {
             self.device.unmap_memory(osd.buffer.memory);
         }
         osd.count = words[1];
-        self.overlay_dirty = false;
+        osd.loaded = true;
+        self.osd_changed = false;
+        let took = started.elapsed();
+        let u = &mut self.osd_uploads;
+        u.count += 1;
+        u.bytes += words.len() as u64 * 4;
+        u.total += took;
+        u.max = u.max.max(took);
+        Ok(())
+    }
+    /// New overlay words: they are copied before the next frame, which is recomposed.
+    pub fn overlay_changed(&mut self) {
+        self.overlay_dirty = true;
+        self.osd_changed = true;
+    }
+    /// Whether the interface items are drawn after encoding (see [`OsdGpu::interface`]). On an
+    /// HDR swapchain they stay on the linear canvas, converted like subtitles.
+    pub(super) fn interface_after_encode(&self) -> bool {
+        self.quality_enabled && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+    }
+    fn osd_params(&self, kinds: u32) -> [f32; 6] {
+        let e = self.sc.extent;
+        let video_height = if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
+            q.pipeline.settings().output[1] as f32
+        } else {
+            self.video.as_ref().map_or(e.height as f32, |v| {
+                v.height as f32
+                    * (e.width as f32 / v.width as f32).min(e.height as f32 / v.height as f32)
+            })
+        };
+        let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
+        [
+            e.width as f32,
+            e.height as f32,
+            radius,
+            radius + 1.0,
+            f32::from_bits(u32::from(self.quality_options.target.primaries)),
+            f32::from_bits(kinds),
+        ]
+    }
+    /// Draws the interface items over the encoded swapchain `image` (in TRANSFER_DST_OPTIMAL,
+    /// where it is left), after the quality path has blitted the picture into it.
+    pub(super) fn draw_interface(
+        &self,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        view: vk::ImageView,
+    ) -> Res<()> {
+        let Some((osd, pipeline)) = self.osd.as_ref().and_then(|o| {
+            o.interface
+                .filter(|(format, _)| *format == self.sc.format)
+                .map(|(_, p)| (o, p))
+        }) else {
+            return Ok(());
+        };
+        let e = self.sc.extent;
+        let transfer = (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        let attachment = (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        unsafe {
+            barrier(&self.device, cb, image, transfer, attachment);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            self.device.cmd_begin_rendering(
+                cb,
+                &vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: Default::default(),
+                        extent: e,
+                    })
+                    .layer_count(1)
+                    .color_attachments(&att),
+            );
+            self.device.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: e.width as f32,
+                    height: e.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: Default::default(),
+                    extent: e,
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                osd.layout,
+                0,
+                &[osd.set],
+                &[],
+            );
+            let params = self.osd_params(INTERFACE_KINDS);
+            self.device.cmd_push_constants(
+                cb,
+                osd.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+            );
+            self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+            self.device.cmd_end_rendering(cb);
+            barrier(&self.device, cb, image, attachment, transfer);
+        }
         Ok(())
     }
     pub(super) fn draw_osd(
@@ -294,30 +476,17 @@ impl Gpu {
                         &[osd.set],
                         &[],
                     );
-                    let video_height =
-                        if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
-                            q.pipeline.settings().output[1] as f32
-                        } else {
-                            self.video.as_ref().map_or(e.height as f32, |v| {
-                                v.height as f32
-                                    * (e.width as f32 / v.width as f32)
-                                        .min(e.height as f32 / v.height as f32)
-                            })
-                        };
-                    let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
-                    let params = [
-                        e.width as f32,
-                        e.height as f32,
-                        radius,
-                        radius + 1.0,
-                        f32::from_bits(u32::from(self.quality_options.target.primaries)),
-                    ];
+                    let params = self.osd_params(if self.interface_after_encode() {
+                        SUBTITLE_KINDS
+                    } else {
+                        ALL_KINDS
+                    });
                     self.device.cmd_push_constants(
                         cb,
                         osd.layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 20),
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
                     );
                     self.device.cmd_draw(cb, 6, osd.count, 0, 0);
                 }

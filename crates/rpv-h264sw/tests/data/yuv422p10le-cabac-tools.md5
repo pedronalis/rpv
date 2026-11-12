@@ -1,0 +1,30 @@
+#format: frame checksums
+#version: 2
+#hash: MD5
+#software: Lavf62.12.103
+#tb 0: 1/10
+#media_type 0: video
+#codec_id 0: rawvideo
+#dimensions 0: 50x36
+#sar 0: 1/1
+#stream#, dts,        pts, duration,     size, hash
+0,          0,          0,        1,     7200, e7255d4755925fc724c70d3709b1fbe6
+0,          1,          1,        1,     7200, 8667828ddeb694b4dd637d6122e04cd9
+0,          2,          2,        1,     7200, a6ee0403c4fe76e0ec383206b7c7de44
+0,          3,          3,        1,     7200, 1337824d4438c9313c3b72561a7b0268
+0,          4,          4,        1,     7200, 427304edd929ec1c30b6425a4c3a3daa
+0,          5,          5,        1,     7200, 02592523d56b3d3482e34120f8f37d64
+0,          6,          6,        1,     7200, 4a48f97bcbc1fcd34b030648f400d1c9
+0,          7,          7,        1,     7200, 3260ad46c3540bac254f2b712c904d10
+0,          8,          8,        1,     7200, 984407b41f6c930dbf340c48805cbe01
+0,          9,          9,        1,     7200, 41df7b9bf011ecfeb095654d4c6d0647
+0,         10,         10,        1,     7200, c0f7a586cf3ce1b421e9eadaba2cfee6
+0,         11,         11,        1,     7200, 98c58cf1d87bd7ff8a6599e92bd59ab1
+0,         12,         12,        1,     7200, 9af69dcfecea6817b1032b66eaba3e0c
+0,         13,         13,        1,     7200, a1613de2585e974e394638fd3557f8b5
+0,         14,         14,        1,     7200, a1768bef1c94d943d80504f3916073e1
+0,         15,         15,        1,     7200, 306a2f52cc21b157e45278489bc51a7a
+0,         16,         16,        1,     7200, 43c43ad6c8ee42c68da9b90ecfb1a267
+0,         17,         17,        1,     7200, 3e32f4d1119649ca51f0154c9f53ee29
+0,         18,         18,        1,     7200, cd5798f312cb2247439e09356348889c
+0,         19,         19,        1,     7200, 93bf65bbe13bb37703064e867e23feb8

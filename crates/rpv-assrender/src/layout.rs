@@ -2105,6 +2105,7 @@ fn shape_line(
     kerning: bool,
 ) -> LineShape {
     let levels = bidi_levels(chars, indexes, base_rtl);
+    let scripts = resolved_scripts(chars);
     let mut runs: Vec<ShapedRun> = Vec::new();
     let mut char_widths: HashMap<usize, f64> = HashMap::new();
     // libass wraps with the glyph ink box (`bbox.x_min/x_max + pos.x`), not the pen advance.
@@ -2128,7 +2129,7 @@ fn shape_line(
                 || current.size != previous.size
                 || current.drawing.is_some()
                 || previous.drawing.is_some()
-                || script_of(current.ch) != script_of(previous.ch)
+                || scripts[indexes[i]] != scripts[indexes[i - 1]]
                 || current.style.spacing != 0.0
             {
                 break;
@@ -2442,6 +2443,33 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
         }
     }
     PlacedLine { glyphs }
+}
+
+/// Script of every character in the event, with libass's `ass_shaper_determine_script`
+/// context rule: a common or inherited character (space, punctuation, digits, combining marks)
+/// takes the script of the closest strong character before it in the whole event, or the first
+/// one after it when nothing strong precedes it. libass splits shaping runs only where this
+/// resolved script changes, so `Clown"` stays one run and the font's pair positioning between
+/// `n` and `"` applies; splitting at every common character dropped those adjustments.
+fn resolved_scripts(chars: &[StyledChar]) -> Vec<u8> {
+    let mut scripts: Vec<u8> = chars.iter().map(|ch| script_of(ch.ch)).collect();
+    let mut last = 0u8;
+    for script in &mut scripts {
+        if *script == 0 {
+            *script = last;
+        } else {
+            last = *script;
+        }
+    }
+    let mut next = 0u8;
+    for script in scripts.iter_mut().rev() {
+        if *script == 0 {
+            *script = next;
+        } else {
+            next = *script;
+        }
+    }
+    scripts
 }
 
 fn script_of(ch: char) -> u8 {
@@ -3014,6 +3042,36 @@ mod tests {
             "kerning off {} should be wider than on {}",
             gap(&off),
             gap(&on)
+        );
+    }
+
+    #[test]
+    fn punctuation_shapes_in_the_latin_run_like_libass() {
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
+        // libass gives common characters (punctuation, spaces, digits) the script of their
+        // neighbour and shapes `T.` as one Latin run, so Arial's T/period pair tightens with
+        // `Kerning: yes`. Shaping the period as its own run lost that pair, the cause of the
+        // 4 px EventImages width misses on One Pace's `Pirate Buggy "the Clown"` sign.
+        let mut off = event_with_info("T.", "");
+        let off = one(&mut off, 1500);
+        let mut on = event_with_info("T.", "Kerning: yes");
+        let on = one(&mut on, 1500);
+        assert_eq!((off.glyphs.len(), on.glyphs.len()), (2, 2));
+        let gap = |layout: &EventLayout| layout.glyphs[1].x - layout.glyphs[0].x;
+        assert!(
+            gap(&on) < gap(&off) - 0.1,
+            "kerning off {} should be wider than on {}",
+            gap(&off),
+            gap(&on)
+        );
+        assert!(
+            on.rect.width < off.rect.width,
+            "kerned box {:?} should be narrower than {:?}",
+            on.rect,
+            off.rect
         );
     }
 

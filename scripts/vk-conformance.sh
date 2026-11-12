@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 codec=${1:?usage: vk-conformance.sh h264|hevc|av1|vp9}
 case "$codec" in h264|hevc|av1|vp9) ;; *) exit 2;; esac
-quiet-run nice -n 10 cargo build --release -j 8 -p rpv-vkvideo --bin rpv-vkmd5 --bin rpv-vkprobe
+quiet-run nice -n 10 cargo build --release -j 8 -p rpv-vkvideo --features tools --bin rpv-vkmd5 --bin rpv-vkprobe
 mkdir -p target/vk-conformance/"$codec"
 export RPV_VKVIDEO_OUTPUT=coincide
 python3 - "$codec" <<'PY'

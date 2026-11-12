@@ -16,9 +16,12 @@ use rpv_core::{AudioDecoder, AudioFrame, Error, Packet, Rational, Result};
 use std::collections::VecDeque;
 
 mod bits;
+mod demux;
 mod file;
 mod frame;
+mod picture;
 
+pub use demux::FlacDemuxer;
 pub use file::FlacFile;
 pub use frame::DecodedFrame;
 

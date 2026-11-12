@@ -657,7 +657,15 @@ fn event_boxes_match_patched_libass() {
         let boxes = read_event_boxes(&box_path);
         let mut episode_checked = 0usize;
         let mut episode_matched = 0usize;
+        let mut comparison = String::new();
         for (time, ordinal, rect) in &requests {
+            if let Some(&(x, y, width, height)) = boxes.get(&(*time, *ordinal as i32)) {
+                let _ = writeln!(
+                    comparison,
+                    "{time}\t{ordinal}\t{}\t{}\t{}\t{}\t{x}\t{y}\t{width}\t{height}",
+                    rect.x, rect.y, rect.width, rect.height
+                );
+            }
             let Some(&(x, y, width, height)) = boxes.get(&(*time, *ordinal as i32)) else {
                 differences.push(format!(
                     "{path}: event {ordinal} at {time}ms: no EventImages box"
@@ -685,6 +693,8 @@ fn event_boxes_match_patched_libass() {
                 ));
             }
         }
+        // Every compared box, for classifying the misses: time, ordinal, ours x/y/w/h, libass x/y/w/h.
+        fs::write(dir.join("comparison.tsv"), comparison).unwrap();
         eprintln!(
             "{path}: {episode_matched}/{episode_checked} EventImages boxes within 2 px ({skipped} unsupported transitions skipped)"
         );
@@ -699,11 +709,10 @@ fn event_boxes_match_patched_libass() {
         eprintln!("difference: {difference}");
     }
     assert!(checked > 0, "no event boxes compared");
-    // The remaining misses are line-break choices in libass's rebalancer (it measures ink
-    // bboxes, this layout measures advances), which shift the longest line by 4-5 px. Keep the
-    // task's 99% gate; the report lists every remaining case and its cause.
-    assert!(
-        matched * 100 >= checked * 99,
+    // Phase 3 target: every box within 2 px. Measured 10/11 on the five episodes: 19467/19467,
+    // worst 2 px, after common characters stopped splitting shaping runs.
+    assert_eq!(
+        matched, checked,
         "only {matched} of {checked} event boxes are within 2 px"
     );
 }

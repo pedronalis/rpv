@@ -366,3 +366,238 @@ fn he_aac_matches_iso_reference() {
         assert!(peak_lsb <= 2.0, "{name}: ISO peak {peak_lsb} LSB (limit 2)");
     }
 }
+
+/// AAC Main and LTP conformance vectors, whole: held to the AAC-LC limit.
+#[test]
+#[ignore = "external corpus; see docs/testing-external-corpora.md"]
+fn main_and_ltp_match_ffmpeg() {
+    check("am00_88.mp4", 2e-6);
+    check("am05_44.mp4", 2e-6);
+    check("ap05_48.mp4", 2e-6);
+    check("er_ad6000np_44_ep0.mp4", 2e-6);
+}
+
+fn family(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/family")
+        .join(name)
+}
+
+/// Decode an ADTS byte stream one frame per packet, as the demuxers deliver it.
+fn decode_adts(data: &[u8]) -> Result<(Vec<f32>, usize), String> {
+    let mut decoder = Decoder::new(&adts_stream()).map_err(|e| e.to_string())?;
+    let mut samples = Vec::new();
+    let mut pos = 0;
+    while pos + 7 <= data.len() {
+        let length = (usize::from(data[pos + 3] & 3) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+        let end = (pos + length.max(7)).min(data.len());
+        decoder
+            .send(&Packet {
+                stream: 0,
+                pts: None,
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data: data[pos..end].to_vec(),
+            })
+            .map_err(|e| e.to_string())?;
+        while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
+            samples.extend_from_slice(&frame.samples);
+        }
+        pos = end;
+    }
+    Ok((samples, decoder.channels()))
+}
+
+fn check_family(name: &str, ours: Vec<f32>, channels: usize, expected: &[f32]) {
+    let diff = compare(&ours, expected, channels);
+    eprintln!(
+        "{name}: {channels} ch, {} samples, max {:.9}, rms {:.9}",
+        ours.len() / channels.max(1),
+        diff.max,
+        diff.rms
+    );
+    assert!(ours.len() >= 4096, "{name}: decoded {}", ours.len());
+    assert_eq!(ours.len(), expected.len(), "{name}: sample count");
+    assert!(diff.max < 2e-6, "{name}: peak {}", diff.max);
+    assert!(diff.rms < 2e-7, "{name}: RMS {}", diff.rms);
+}
+
+/// Committed cuts of the Main and LTP vectors (scripts/fetch-aac-family.sh):
+/// every sample within the AAC-LC limit of FFmpeg's float decoder.
+#[test]
+fn main_and_ltp_fixtures_match_ffmpeg() {
+    for name in [
+        "main-mono-88k.m4a",
+        "main-5.1.m4a",
+        "ltp-stereo.m4a",
+        "ltp-short.m4a",
+        "er-ld-5.1.m4a",
+    ] {
+        let path = family(name);
+        let (ours, channels, _) = decode_file(&path, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let expected = reference(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        check_family(name, ours, channels, &expected);
+    }
+    let path = family("main-hulu.aac");
+    let (ours, channels) = decode_adts(&std::fs::read(&path).unwrap()).unwrap();
+    let expected = reference(&path).unwrap();
+    check_family("main-hulu.aac", ours, channels, &expected);
+}
+
+/// FFmpeg's float decoder output for an in-memory ADTS stream.
+fn reference_adts(data: &[u8]) -> Vec<f32> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-threads", "1", "-f", "aac", "-i", "pipe:0"])
+        .args(["-f", "f32le", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("ffmpeg");
+    let mut stdin = child.stdin.take().unwrap();
+    let input = data.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(output.status.success());
+    output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect()
+}
+
+/// Rewrite the profile field of every ADTS header in place.
+fn relabel_adts(data: &mut [u8], profile: u8) {
+    let mut pos = 0;
+    while pos + 7 <= data.len() {
+        data[pos + 2] = (data[pos + 2] & 0x3f) | (profile << 6);
+        let length = (usize::from(data[pos + 3] & 3) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+        pos += length.max(7);
+    }
+}
+
+/// AAC SSR (ADTS profile 2): FFmpeg skips the gain control data and decodes
+/// the rest as AAC-LC, and so do we. The LC fixture relabelled as SSR must
+/// decode exactly like FFmpeg decodes it.
+#[test]
+fn ssr_relabelled_lc_matches_ffmpeg() {
+    let mut data = include_bytes!("data/mono.aac").to_vec();
+    relabel_adts(&mut data, 2);
+    let (ours, channels) = decode_adts(&data).unwrap();
+    let expected = reference_adts(&data);
+    let lc = decode_adts(include_bytes!("data/mono.aac")).unwrap().0;
+    assert_eq!(ours, lc, "SSR decodes as LC");
+    check_family("mono.aac as SSR", ours, channels, &expected);
+}
+
+fn adts_frames(data: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos + 7 <= data.len() {
+        let length = (usize::from(data[pos + 3] & 3) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+        frames.push(&data[pos..pos + length]);
+        pos += length;
+    }
+    frames
+}
+
+/// Two raw data blocks per ADTS frame without CRC (VLB audio in NSV): FFmpeg
+/// decodes the second block from the leftover bytes; we split the frame.
+#[test]
+fn adts_with_two_raw_blocks_matches_ffmpeg() {
+    let original = include_bytes!("data/mono.aac");
+    let frames = adts_frames(original);
+    assert!(frames.iter().all(|frame| frame[1] & 1 == 1), "CRC absent");
+    let mut merged = Vec::new();
+    for pair in frames.chunks(2) {
+        let payload: Vec<u8> = pair.iter().flat_map(|frame| frame[7..].to_vec()).collect();
+        let mut header = pair[0][..7].to_vec();
+        let length = 7 + payload.len();
+        header[3] = (header[3] & 0xfc) | ((length >> 11) & 3) as u8;
+        header[4] = (length >> 3) as u8;
+        header[5] = (header[5] & 0x1f) | ((length & 7) << 5) as u8;
+        header[6] = (header[6] & 0xfc) | (pair.len() - 1) as u8;
+        merged.extend_from_slice(&header);
+        merged.extend_from_slice(&payload);
+    }
+    let (ours, channels) = decode_adts(&merged).unwrap();
+    assert_eq!(
+        ours,
+        decode_adts(original).unwrap().0,
+        "same as one block per frame"
+    );
+    check_family(
+        "mono.aac, two blocks per frame",
+        ours,
+        channels,
+        &reference_adts(&merged),
+    );
+}
+
+/// ER AAC LC: the AAC-LC fixture without TNS has the same channel stream
+/// syntax, so dropping each frame's 3-bit element type gives an ER frame.
+/// Decoded through an ER AudioSpecificConfig it must equal FFmpeg's LC decode.
+#[test]
+fn er_aac_lc_matches_ffmpeg_on_the_converted_lc_stream() {
+    let path = family("lc-mono-notns.aac");
+    let original = std::fs::read(&path).unwrap();
+    // Object type 17, 44.1 kHz, mono, extensionFlag 1, no resilience tools, epConfig 0.
+    let stream = StreamInfo {
+        extradata: vec![0x8a, 0x09, 0x00],
+        ..adts_stream()
+    };
+    let mut decoder = Decoder::new(&stream).unwrap();
+    let mut ours = Vec::new();
+    for frame in adts_frames(&original) {
+        let payload = &frame[7..];
+        let bit = |at: usize| u32::from(payload[at / 8] >> (7 - at % 8)) & 1;
+        let read = |at: usize, n: usize| (at..at + n).fold(0, |value, i| (value << 1) | bit(i));
+        // Skip the encoder's leading fill element (its libavcodec signature).
+        let mut at = 0;
+        while read(at, 3) == 6 {
+            let mut count = read(at + 3, 4) as usize;
+            at += 7;
+            if count == 15 {
+                count += read(at, 8) as usize - 1;
+                at += 8;
+            }
+            at += 8 * count;
+        }
+        assert_eq!(read(at, 3), 0, "SCE");
+        at += 3;
+        let er: Vec<u8> = (0..(payload.len() * 8 - at) / 8)
+            .map(|i| read(at + 8 * i, 8) as u8)
+            .collect();
+        decoder
+            .send(&Packet {
+                stream: 0,
+                pts: None,
+                dts: None,
+                duration: None,
+                keyframe: true,
+                data: er,
+            })
+            .unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            ours.extend_from_slice(&frame.samples);
+        }
+    }
+    assert_eq!(ours, decode_adts(&original).unwrap().0, "ER equals LC");
+    check_family(
+        "lc-mono-notns.aac as ER AAC LC",
+        ours,
+        1,
+        &reference(&path).unwrap(),
+    );
+}

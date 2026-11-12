@@ -1,0 +1,86 @@
+/* Fonte: Newsreader (OFL, Google Fonts) — uma família só, eixos opsz/wght/ital.
+   Primitivas: retângulos, retângulos arredondados, gradientes lineares
+   (vinheta de canto = produto de 2 gradientes lineares), ícones em path vetorial de traço 3px. Sem desfoque. */
+:root{
+  --w:#fff;
+  --dim:rgba(255,255,255,.84);
+  --soft:rgba(255,255,255,.72);
+  --faint:rgba(255,255,255,.48);
+  --track:rgba(255,255,255,.30);
+  --edge:96px;
+  --base:60px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:2560px;height:1440px;overflow:hidden}
+body{
+  position:relative;
+  background:#000 center/2560px 1440px no-repeat;
+  font-family:"Newsreader",serif;
+  font-optical-sizing:auto;
+  font-variant-numeric:lining-nums tabular-nums;
+  color:var(--w);
+  -webkit-font-smoothing:antialiased;
+}
+
+/* ---------- vinhetas de canto (gradiente vertical × máscara horizontal) ---------- */
+.vig{position:absolute;pointer-events:none}
+.vig.tl{left:0;top:0;width:1200px;height:420px;
+  background:linear-gradient(180deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.38) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.bl{left:0;bottom:0;width:1900px;height:400px;
+  background:linear-gradient(0deg,rgba(0,0,0,.76) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.8) 50%,transparent 100%)}
+.vig.br{right:0;bottom:0;width:1100px;height:400px;
+  background:linear-gradient(0deg,rgba(0,0,0,.74) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(270deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.floor{left:0;bottom:0;width:2560px;height:140px;
+  background:linear-gradient(0deg,rgba(0,0,0,.52),rgba(0,0,0,0))}
+.vig.r{right:0;top:270px;width:800px;height:900px;
+  background:linear-gradient(270deg,rgba(0,0,0,.62) 0%,rgba(0,0,0,.30) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(180deg,transparent 0%,#000 30%,#000 70%,transparent 100%)}
+
+/* ---------- canto superior esquerdo: episódio ---------- */
+.ep{position:absolute;left:var(--edge);top:64px;display:flex;align-items:last baseline;gap:22px}
+.ep .num{font-size:96px;line-height:1;font-weight:360;letter-spacing:-.02em;font-variation-settings:"opsz" 72}
+.ep .of{font-size:26px;color:var(--soft);margin-left:-10px;white-space:nowrap}
+.ep .stack{display:flex;flex-direction:column;gap:0;margin-left:14px}
+.ep .series{font-size:26px;font-style:italic;font-weight:500;color:var(--w);line-height:1.25}
+.ep .title{font-size:44px;font-weight:400;line-height:1.05;font-variation-settings:"opsz" 72}
+
+/* ---------- canto inferior direito: tempo ---------- */
+.time{position:absolute;right:var(--edge);bottom:calc(var(--base) - 14px);display:flex;align-items:baseline;gap:16px}
+.time .clock{font-size:26px;color:var(--soft);white-space:nowrap;margin-right:22px}
+.time .el{font-size:76px;font-weight:380;line-height:1;font-variation-settings:"opsz" 72}
+.time .du{font-size:34px;font-weight:450;color:var(--dim);white-space:nowrap}
+
+/* ---------- canto inferior esquerdo: controles ---------- */
+.ctl{position:absolute;left:calc(var(--edge) - 6px);bottom:var(--base);display:flex;align-items:center;gap:34px}
+.ctl svg{width:44px;height:44px;display:block;fill:none;stroke:var(--w);stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round}
+.ctl .pp svg{width:60px;height:60px;stroke-width:3}
+.ctl .gap{width:26px}
+.ctl .grp{display:flex;align-items:center;gap:16px}
+.ctl .slider{position:relative;width:130px;height:4px;background:var(--track)}
+.ctl .slider i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.ctl .lab{font-size:26px;color:var(--soft);white-space:nowrap;line-height:1}
+.ctl .on{position:relative}
+.ctl .on::after{content:"";position:absolute;left:8px;width:28px;bottom:-14px;height:3px;background:var(--w)}
+
+/* ---------- trilho de progresso na borda inferior ---------- */
+/* área de clique: 48px acima da borda (invisível) */
+.prog{position:absolute;left:0;right:0;bottom:0;height:10px;
+  background:linear-gradient(rgba(255,255,255,.34),rgba(255,255,255,.34)),rgba(0,0,0,.45)}
+.prog::before{content:"";position:absolute;left:0;right:0;bottom:0;height:48px}
+.prog .played{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.prog .ahead{position:absolute;top:0;bottom:0;background:rgba(255,255,255,.62)}
+.prog .cut{position:absolute;top:0;bottom:0;width:5px;margin-left:-2px;background:rgba(0,0,0,.9)}
+.prog .dot{position:absolute;bottom:0;width:22px;height:22px;border-radius:50%;background:var(--w);transform:translateX(-50%)}
+.prog.hover{height:16px}
+.prog.hover .dot{width:30px;height:30px}
+.hov{position:absolute;bottom:16px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center}
+.hov b{font-weight:450;font-size:32px;line-height:1;padding:10px 16px 12px;background:rgba(0,0,0,.74);border-radius:6px;margin-bottom:12px;white-space:nowrap}
+.hov b em{font-style:italic;color:var(--dim);font-weight:400}
+.hov i{display:block;width:3px;height:20px;background:var(--w)}
+
+/* ---------- escurecimento de tela ---------- */
+.dim{position:absolute;inset:0;background:rgba(6,6,9,.18)}
+.dim.deep{background:rgba(6,6,9,.55)}

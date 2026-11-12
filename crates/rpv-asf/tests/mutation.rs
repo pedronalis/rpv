@@ -41,6 +41,7 @@ fn corpus() -> Vec<Vec<u8>> {
         paths.push(root.join("test-data/flv-asf").join(name));
     }
     walk(&root.join("target/fate/asf"), &mut paths);
+    walk(&root.join("crates/rpv-asf/tests/data"), &mut paths);
     paths
         .iter()
         .filter_map(|path| std::fs::read(path).ok())

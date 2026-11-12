@@ -84,6 +84,12 @@ impl<'a> Picture<'a> {
         self.frame
     }
 
+    /// The picture being reconstructed, for decoders that only borrow this
+    /// one's motion compensation (MS-MPEG-4).
+    pub(crate) fn frame_mut(&mut self) -> &mut Frame {
+        &mut self.frame
+    }
+
     pub fn decode_h263(
         &mut self,
         header: &VopHeader,
@@ -2296,7 +2302,7 @@ impl<'a> Picture<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn motion(
+    pub(crate) fn motion(
         &mut self,
         reference: &Frame,
         mb_x: usize,

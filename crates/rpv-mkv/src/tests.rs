@@ -734,3 +734,105 @@ fn subtitle_scan_can_resume_after_its_temporary_time_limit() {
     assert_eq!(demux.read_packet().unwrap().unwrap().data, b"later");
     assert!(demux.read_packet().unwrap().is_none());
 }
+
+#[test]
+fn wavpack_frames_regain_their_block_headers() {
+    use codec::resolve;
+    assert_eq!(
+        resolve("A_WAVPACK4", &[], 44100, 44100, 2, 0),
+        (Codec::Other("wavpack".into()), Some(vec![0x10, 0x04]))
+    );
+    assert_eq!(
+        resolve("A_WAVPACK4", &[0x07, 0x04], 44100, 44100, 2, 0),
+        (Codec::Other("wavpack".into()), None)
+    );
+    let le = |v: u32| v.to_le_bytes();
+    // One stereo block: samples, flags (initial and final), checksum, body.
+    let single = [&le(4096)[..], &le(0x1800 | 0x11), &le(0xabcd), b"BODY"].concat();
+    let blocks = wavpack_blocks(&single, &[0x07, 0x04]).unwrap();
+    assert_eq!(&blocks[..4], b"wvpk");
+    assert_eq!(blocks[4..8], le(4 + 24));
+    assert_eq!(blocks[8..10], [0x07, 0x04]);
+    assert_eq!(blocks[20..24], le(4096));
+    assert_eq!(blocks[24..28], le(0x1811));
+    assert_eq!(blocks[28..32], le(0xabcd));
+    assert_eq!(&blocks[32..], b"BODY");
+    // Two blocks of a multichannel frame carry their own sizes.
+    let multi = [
+        &le(10)[..],
+        &le(0x800),
+        &le(1),
+        &le(2),
+        b"AB",
+        &le(0x1000),
+        &le(2),
+        &le(3),
+        b"CDE",
+    ]
+    .concat();
+    let blocks = wavpack_blocks(&multi, &[0x10, 0x04]).unwrap();
+    assert_eq!(blocks.len(), 2 * 32 + 5);
+    assert_eq!(&blocks[32..34], b"AB");
+    assert_eq!(&blocks[34..38], b"wvpk");
+    assert_eq!(blocks[54..58], le(10));
+    assert_eq!(&blocks[66..], b"CDE");
+    // Sizes past the frame and frames shorter than one block are left alone.
+    let mut long = multi.clone();
+    long[12..16].copy_from_slice(&le(1000));
+    assert!(wavpack_blocks(&long, &[0x10, 0x04]).is_none());
+    assert!(wavpack_blocks(&single[..10], &[0x10, 0x04]).is_none());
+}
+
+#[test]
+fn chapters_come_from_the_default_edition_without_hidden_atoms() {
+    // scripts/generate-mkv-chapters.sh: mkvmerge with tests/data/chapters.xml.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/chapters.mkv");
+    let demux = MkvDemuxer::open(&path).unwrap();
+    let ms = |ms: u64| Duration::from_millis(ms);
+    let got: Vec<_> = demux
+        .chapters()
+        .iter()
+        .map(|c| (c.start, c.end, c.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (ms(0), None, "Abertura"),
+            (ms(400), Some(ms(800)), "Episódio"),
+            (ms(800), None, "Encerramento"),
+        ]
+    );
+}
+
+#[test]
+fn a_file_without_chapters_reports_none() {
+    let bytes = file(&[
+        info(),
+        el(TRACKS, &pcm(1, &[])),
+        cluster(0, &[block(1, 0, 0x80, &[0; 4])]),
+    ]);
+    assert!(MkvDemuxer::from_bytes(bytes).unwrap().chapters().is_empty());
+}
+
+/// Lists the chapters of a real file into `target/mkv-synthetic/chapters.txt`, to compare with
+/// `ffprobe -show_chapters`:
+/// `RPV_CHAPTERS_FILE=<file.mkv> cargo test -p rpv-mkv -- --ignored list_chapters`.
+#[test]
+#[ignore]
+fn list_chapters() {
+    let path = std::env::var_os("RPV_CHAPTERS_FILE").expect("RPV_CHAPTERS_FILE");
+    let list: String = MkvDemuxer::open(Path::new(&path))
+        .unwrap()
+        .chapters()
+        .iter()
+        .map(|c| {
+            format!(
+                "start={} end={:?} title={}\n",
+                c.start.as_nanos(),
+                c.end.map(|e| e.as_nanos()),
+                c.name
+            )
+        })
+        .collect();
+    save("chapters.txt", list.as_bytes());
+}

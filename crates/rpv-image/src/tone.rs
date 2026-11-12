@@ -118,6 +118,85 @@ impl Curve {
         result.clamp(self.target.black_nits, white)
     }
 }
+/// libplacebo's IPT intensity space for one RGB gamut: HPE LMS with 4%
+/// crosstalk (D65), PQ-encoded per cone, mixed by the Ebner-Fairchild matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ipt {
+    pub rgb_to_lms: [[f64; 3]; 3],
+    pub lms_to_rgb: [[f64; 3]; 3],
+}
+/// Ebner & Fairchild (1998), PQ-encoded LMS to IPT.
+pub const LMS_TO_IPT: [[f64; 3]; 3] = [
+    [0.4000, 0.4000, 0.2000],
+    [4.4550, -4.8510, 0.3960],
+    [0.8056, 0.3572, -1.1628],
+];
+impl Ipt {
+    /// `primaries` is the H.273 code of the linear RGB the tone stage sees.
+    pub fn new(primaries: u16) -> Result<Self> {
+        crate::color::validate_primaries(primaries)?;
+        const HPE: [[f64; 3]; 3] = [
+            [0.40024, 0.70760, -0.08081],
+            [-0.22630, 1.16532, 0.04570],
+            [0.0, 0.0, 0.91822],
+        ];
+        let c = 0.04;
+        let crosstalk = [
+            [1.0 - 2.0 * c, c, c],
+            [c, 1.0 - 2.0 * c, c],
+            [c, c, 1.0 - 2.0 * c],
+        ];
+        let rgb_to_lms = crate::color::multiply(
+            crate::color::multiply(crosstalk, HPE),
+            crate::color::rgb_to_xyz(primaries),
+        );
+        Ok(Self {
+            rgb_to_lms,
+            lms_to_rgb: crate::color::inverse(rgb_to_lms),
+        })
+    }
+    pub fn ipt_to_lms() -> [[f64; 3]; 3] {
+        crate::color::inverse(LMS_TO_IPT)
+    }
+}
+/// Chroma gain after the intensity moves from `from` to `to` (libplacebo's
+/// hull rule): never raise saturation, desaturate as the gamut volume shrinks.
+pub fn hull_gain(from: f64, to: f64) -> f64 {
+    let hull = |x: f64| ((x - 6.0) * x + 9.0) * x;
+    (from / to).min(hull(to) / hull(from))
+}
+impl Curve {
+    /// Whether the curve is the identity on [0, source] (nothing to map).
+    pub fn is_identity(&self) -> bool {
+        self.target.black_nits == 0.0 && self.source.min(self.target.peak_nits) == self.source
+    }
+    /// Tone-map the IPT intensity (PQ of LMS) and scale chroma by the hull
+    /// gain. Linear RGB in, linear RGB out, clamped to [black, white].
+    pub fn map_ipt(&self, rgb: [f64; 3], ipt: &Ipt) -> [f64; 3] {
+        let black = self.target.black_nits;
+        let white = self.source.min(self.target.peak_nits);
+        if rgb.iter().any(|v| !v.is_finite()) {
+            return [black; 3];
+        }
+        if self.is_identity() {
+            return rgb.map(|v| v.clamp(black, white));
+        }
+        // Super-white cones stay above 10000 nits, as libplacebo's IPT.
+        let lms = crate::color::apply(ipt.rgb_to_lms, rgb).map(crate::color::pq_encode_signal);
+        let [i0, p, t] = crate::color::apply(LMS_TO_IPT, lms);
+        if i0 <= 0.0 {
+            return [black; 3];
+        }
+        let i1 = pq_encode(self.map_nits(pq_decode(i0)));
+        if i1 <= 0.0 {
+            return [black; 3];
+        }
+        let k = hull_gain(i0, i1);
+        let lms = crate::color::apply(Ipt::ipt_to_lms(), [i1, p * k, t * k])
+            .map(crate::color::pq_decode_signal);
+        crate::color::apply(ipt.lms_to_rgb, lms).map(|v| v.clamp(black, white))
+    }
+}
 fn endpoint(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
     let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
     m.clamp(0.0, 3.0 * d0)

@@ -27,9 +27,10 @@ mod tests {
             track(2, StreamKind::Subtitle, "por", false, false),
             track(3, StreamKind::Subtitle, "por", false, true),
         ];
-        let prefs = Preferences::parse(
+        let prefs = crate::settings::Settings::parse(
             "# comment\naudio-lang=jpn,ja,por,pt,eng,en\nsub-lang=por,pt,eng,en",
-        );
+        )
+        .preferences();
         assert_eq!(choose(&tracks, StreamKind::Audio, &prefs.audio), Some(1));
         assert_eq!(
             choose(&tracks, StreamKind::Subtitle, &prefs.subtitle),
@@ -56,8 +57,9 @@ mod tests {
 }
 
 use rpv_core::{StreamInfo, StreamKind};
-use std::path::PathBuf;
-#[derive(Debug)]
+/// Track languages in order of preference; `rpv.conf` sets them through
+/// [`crate::settings::Settings`].
+#[derive(Clone, Debug)]
 pub struct Preferences {
     pub audio: Vec<String>,
     pub subtitle: Vec<String>,
@@ -81,50 +83,8 @@ impl Default for Preferences {
         }
     }
 }
-impl Preferences {
-    pub fn parse(text: &str) -> Self {
-        let mut prefs = Self::default();
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let list = value
-                .split(',')
-                .map(|l| l.trim().to_lowercase())
-                .filter(|l| !l.is_empty())
-                .collect();
-            match key.trim() {
-                "audio-lang" => prefs.audio = list,
-                "sub-lang" => prefs.subtitle = list,
-                _ => (),
-            }
-        }
-        prefs
-    }
-    pub fn load() -> rpv_core::Result<Self> {
-        #[cfg(windows)]
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        #[cfg(not(windows))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-            });
-        match std::fs::read_to_string(base.join("rpv/rpv.conf")) {
-            Ok(text) => Ok(Self::parse(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-fn language(lang: &str) -> &str {
+/// One code per language, so `ja` and `jpn` compare equal.
+pub fn canonical(lang: &str) -> &str {
     match lang {
         "ja" | "jpn" => "jpn",
         "pt" | "por" => "por",
@@ -142,7 +102,11 @@ pub fn choose(streams: &[StreamInfo], kind: StreamKind, preferences: &[String]) 
             let rank = s
                 .language
                 .as_deref()
-                .and_then(|l| preferences.iter().position(|p| language(l) == language(p)))
+                .and_then(|l| {
+                    preferences
+                        .iter()
+                        .position(|p| canonical(l) == canonical(p))
+                })
                 .unwrap_or(usize::MAX);
             (
                 rank,

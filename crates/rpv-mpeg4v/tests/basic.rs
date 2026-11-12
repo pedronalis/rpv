@@ -121,3 +121,14 @@ fn h263_pending_frames_obey_the_same_queue_limit_as_mpeg4() {
     }
     assert_eq!(frames, 64);
 }
+
+#[test]
+fn avi_pictures_without_pts_take_the_dts_like_ffmpeg() {
+    // AVI stamps only B pictures; FFmpeg's best-effort stamps of tiny.avi are
+    // 25, 50, 75, 100 and none for the drained I, which follows on here.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.avi");
+    let (frames, error) = support::decode_avi_limit(&path, 5);
+    assert!(error.is_none(), "{error:?}");
+    let pts: Vec<i64> = frames.iter().map(|f| f.pts).collect();
+    assert_eq!(pts, [25, 50, 75, 100, 125]);
+}

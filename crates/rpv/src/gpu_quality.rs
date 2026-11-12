@@ -280,6 +280,9 @@ impl Gpu {
                     .dst_offsets([vk::Offset3D::default(), end])],
                 vk::Filter::NEAREST,
             );
+            if overlay.is_some() && self.interface_after_encode() {
+                self.draw_interface(cb, image, self.sc.views[index as usize])?;
+            }
             barrier(
                 &self.device,
                 cb,

@@ -8,8 +8,9 @@
 mod decoder;
 pub use decoder::Decoder;
 
-mod acdata;
+pub mod acdata;
 pub mod advanced;
+pub mod bframe;
 mod bitplane;
 mod bits;
 pub mod dsp;

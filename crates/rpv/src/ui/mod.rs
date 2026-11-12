@@ -1,0 +1,358 @@
+//! Player interface: drawing primitives, icons, the controls layout and the fixed screens of
+//! `--ui-test`.
+
+mod card;
+pub mod data;
+pub mod draw;
+pub mod episode;
+pub mod icons;
+pub mod layout;
+
+pub use data::{
+    Chapter, ClockTime, Countdown, InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView,
+    TrackItem, UiData, UiState,
+};
+pub use draw::Fonts;
+pub use episode::Episode;
+pub use layout::{Action, DrawItem, HitRect, layout};
+
+/// The interface drawn over one screen: OSD words and the areas a click acts on.
+pub fn draw(
+    state: &UiState,
+    data: &UiData,
+    screen: (u32, u32),
+    fonts: &mut Fonts,
+) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    let mut error = None;
+    let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
+        fonts.advance(style, text, tracking).unwrap_or_else(|e| {
+            error.get_or_insert(e);
+            0.0
+        })
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok((draw::paint(screen.0, screen.1, &items, fonts)?, hits))
+}
+
+/// A screen `--ui-test` can force, for captures with `--dump-frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// Every drawing primitive at once: shapes, vignette, gradient, text and icons.
+    Card,
+    Barra,
+    Pausa,
+    Volume,
+    Faixas,
+    Info,
+    Proximo,
+    Config,
+}
+
+impl Screen {
+    const NAMES: [(&str, Screen); 8] = [
+        ("card", Screen::Card),
+        ("barra", Screen::Barra),
+        ("pausa", Screen::Pausa),
+        ("volume", Screen::Volume),
+        ("faixas", Screen::Faixas),
+        ("info", Screen::Info),
+        ("proximo", Screen::Proximo),
+        ("config", Screen::Config),
+    ];
+
+    /// Parses a `--ui-test` argument.
+    pub fn from_arg(name: &str) -> Result<Screen, String> {
+        let Some(&(_, screen)) = Self::NAMES.iter().find(|(n, _)| *n == name) else {
+            let names: Vec<&str> = Self::NAMES.iter().map(|(n, _)| *n).collect();
+            return Err(format!(
+                "--ui-test: tela desconhecida \"{name}\"; use {}",
+                names.join(", ")
+            ));
+        };
+        Ok(screen)
+    }
+
+    /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
+    /// episode its background frame comes from.
+    pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        // The countdown screen shows 23:05 over the picture at 16:44, as the mockup does.
+        let (position, clock, paused) = match self {
+            Screen::Barra => (
+                655.0,
+                ClockTime {
+                    hour: 11,
+                    minute: 32,
+                },
+                false,
+            ),
+            Screen::Pausa => (
+                312.0,
+                ClockTime {
+                    hour: 11,
+                    minute: 20,
+                },
+                true,
+            ),
+            Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
+            Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
+            Screen::Proximo => (1385.0, ClockTime::default(), false),
+            Screen::Card => return None,
+        };
+        let instant = if self == Screen::Proximo {
+            1004.0
+        } else {
+            position
+        };
+        let track = |id: u32, name: &str, detail: &str, active: bool| TrackItem {
+            id: Some(id),
+            name: name.into(),
+            detail: Some(detail.into()),
+            active,
+        };
+        let row = |label: &str, value: &str, detail: Option<&str>| InfoRow {
+            label: label.into(),
+            value: value.into(),
+            detail: detail.map(Into::into),
+        };
+        let data = UiData {
+            episode: Episode {
+                serie: Some("Bokurano".into()),
+                numero: Some(18),
+                titulo: Some("Realidade".into()),
+            },
+            total: Some(24),
+            position,
+            duration: Some(1397.0),
+            chapters: [
+                (0.0, "Abertura"),
+                (90.0, "Episódio"),
+                (1307.0, "Encerramento"),
+            ]
+            .into_iter()
+            .map(|(start, name)| Chapter {
+                start,
+                name: name.into(),
+            })
+            .collect(),
+            tracks: "Português · Português".into(),
+            volume: 65,
+            muted: false,
+            paused,
+            clock,
+            fullscreen: true,
+            // Bokurano 18's streams, as `track_items` names them.
+            audio: vec![
+                track(1, "Português", "Álamo AC3 2.0", true),
+                track(2, "Japonês", "Japonês AC3 2.0", false),
+            ],
+            subtitles: vec![
+                track(3, "Português", "Joseph, Hakamatsu & markubex · ASS", true),
+                track(4, "Inglês", "Dekinai · ASS", false),
+                TrackItem {
+                    id: None,
+                    name: "Sem legenda".into(),
+                    detail: None,
+                    active: false,
+                },
+            ],
+            info: if self == Screen::Info {
+                vec![
+                    row(
+                        "Arquivo",
+                        "Bokurano 18 - Realidade.mkv",
+                        Some("524 MB · 23:17"),
+                    ),
+                    row(
+                        "Vídeo",
+                        "H.264 High 10",
+                        Some("1280×720 · 23,976 quadros/s · decodificado no processador"),
+                    ),
+                    row("Áudio", "AC-3 2.0", Some("48 kHz")),
+                    row("Legenda", "ASS", None),
+                    row("Tela", "2560×1440", Some("165 Hz · SDR")),
+                ]
+            } else {
+                Vec::new()
+            },
+            settings: (self == Screen::Config).then(|| {
+                // The mockup's choices: Japanese audio first, Portuguese subtitles, image
+                // quality and debanding on, medium subtitles at the bottom.
+                let language = |code: &str, name: &str| LanguageChoice {
+                    code: code.into(),
+                    name: name.into(),
+                    ranked: true,
+                };
+                let values = crate::settings::Settings {
+                    audio_lang: ["jpn", "ja", "por", "pt", "eng", "en"]
+                        .map(Into::into)
+                        .into(),
+                    sub_lang: ["por", "pt", "eng", "en"].map(Into::into).into(),
+                    image_quality: true,
+                    image_deband: true,
+                    hwdec: true,
+                    sub_size: crate::settings::SubSize::Medium,
+                    sub_position: crate::settings::SubPosition::Bottom,
+                    autoplay_next: true,
+                    resume: true,
+                };
+                SettingsView {
+                    audio: vec![
+                        language("jpn", "Japonês"),
+                        language("por", "Português"),
+                        language("eng", "Inglês"),
+                    ],
+                    subtitle: vec![language("por", "Português"), language("eng", "Inglês")],
+                    values,
+                }
+            }),
+            next: (self == Screen::Proximo).then(|| NextUp {
+                episode: Episode {
+                    serie: Some("Bokurano".into()),
+                    numero: Some(19),
+                    titulo: Some("Mãe".into()),
+                },
+                remaining: 8.0,
+            }),
+        };
+        let mut state = UiState::default();
+        // The controls show on every screen but the notice, which stands alone.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
+        match self {
+            Screen::Volume => state.notice = Some((Notice::Volume, far)),
+            Screen::Faixas => state.panel = Panel::Tracks,
+            Screen::Info => state.panel = Panel::Info,
+            Screen::Config => state.panel = Panel::Settings,
+            Screen::Proximo => {
+                state.next = Some(Countdown {
+                    until: far,
+                    held: None,
+                })
+            }
+            _ => state.visible_until = Some(far),
+        }
+        if self == Screen::Barra {
+            // The mockup's cursor over the line at 14:02 (842 s of 1397).
+            let scale = screen.1 as f32 / 1440.0;
+            state.hover = Some((
+                (842.0 / 1397.0 * screen.0 as f64) as f32,
+                screen.1 as f32 - 8.0 * scale,
+            ));
+        }
+        Some((state, data, instant))
+    }
+}
+
+/// OSD words for `screen` at `width` x `height` pixels.
+pub fn render(
+    screen: Screen,
+    width: u32,
+    height: u32,
+    fonts: &mut Fonts,
+) -> Result<Vec<u32>, String> {
+    match screen {
+        Screen::Card => card::render(width, height, fonts),
+        other => match other.fixture((width, height)) {
+            Some((state, data, _)) => Ok(draw(&state, &data, (width, height), fonts)?.0),
+            None => Err(format!("--ui-test: {other:?} ainda não foi desenhada")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_test_accepts_the_seven_screens_and_the_card_and_refuses_unknown_ones() {
+        assert_eq!(Screen::from_arg("card"), Ok(Screen::Card));
+        assert_eq!(Screen::from_arg("barra"), Ok(Screen::Barra));
+        assert_eq!(Screen::from_arg("pausa"), Ok(Screen::Pausa));
+        assert_eq!(Screen::from_arg("volume"), Ok(Screen::Volume));
+        assert_eq!(Screen::from_arg("faixas"), Ok(Screen::Faixas));
+        assert_eq!(Screen::from_arg("info"), Ok(Screen::Info));
+        assert_eq!(Screen::from_arg("proximo"), Ok(Screen::Proximo));
+        assert_eq!(Screen::from_arg("config"), Ok(Screen::Config));
+        let error = Screen::from_arg("menu").unwrap_err();
+        assert!(
+            error.contains("desconhecida") && error.contains("config"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mockup_screens_pack_inside_the_screen_at_every_height() {
+        // One player session draws at one screen size, and its glyph caches keep every screen
+        // it has shown: each size starts from fresh fonts and goes through all the screens.
+        for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
+            let mut fonts = Fonts::new(None);
+            for screen in [
+                Screen::Barra,
+                Screen::Pausa,
+                Screen::Volume,
+                Screen::Faixas,
+                Screen::Info,
+                Screen::Proximo,
+                Screen::Config,
+            ] {
+                let words = render(screen, width, height, &mut fonts).unwrap();
+                let count = words[1] as usize;
+                let rows = (words.len() - 2 - 8 * count) / 1024;
+                // Each change of the picture uploads the atlases again: about 1100 rows
+                // (4.4 MB) for the controls at 1440 lines on 11 Nov, 1340 with the tracks
+                // panel's large names; a jump here costs presentation time. Glyphs grow with
+                // the square of the height, so a 2160-line screen gets a third more.
+                let budget = if height > 1440 { 2048 } else { 1536 };
+                assert!(
+                    rows <= budget,
+                    "{screen:?} {width}x{height}: {rows} atlas rows"
+                );
+                for w in words[2..2 + 8 * count].as_chunks::<8>().0 {
+                    let (x, y) = (w[0] as i32, w[1] as i32);
+                    assert!(x >= 0 && y >= 0, "{screen:?} {w:?}");
+                    // Text and icons sit inside; a corner vignette wider than a 5:4 screen
+                    // runs past its edge, as in CSS, and the viewport clips it.
+                    if w[7] & 255 == 3 {
+                        assert!(
+                            x + w[2] as i32 <= width as i32 && y + w[3] as i32 <= height as i32,
+                            "{screen:?} {w:?}"
+                        );
+                        assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= rows);
+                    } else {
+                        assert!(y + w[3] as i32 <= height as i32, "{screen:?} {w:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interface_words_merge_over_subtitle_words() {
+        let mut fonts = Fonts::new(None);
+        let mut subtitle = draw::Canvas::new(640, 360);
+        subtitle
+            .text(
+                &mut fonts,
+                &draw::TextStyle::new(20.0, 400.0, draw::white(1.0)),
+                "Olá",
+                10,
+                300,
+            )
+            .unwrap();
+        let below = subtitle.pack(&fonts).unwrap();
+        let above = render(Screen::Pausa, 640, 360, &mut fonts).unwrap();
+        let merged = draw::merge(&below, &above).unwrap();
+        let rows_below = ((below.len() - 2 - 8 * below[1] as usize) / 1024) as u32;
+        assert_eq!(merged[1], below[1] + above[1]);
+        assert_eq!(merged.len(), below.len() + above.len() - 2);
+        let item =
+            |w: &[u32], i: usize| -> [u32; 8] { w[2 + 8 * i..10 + 8 * i].try_into().unwrap() };
+        for i in 0..above[1] as usize {
+            let (a, m) = (item(&above, i), item(&merged, below[1] as usize + i));
+            let shift = if a[7] & 255 == 3 { rows_below } else { 0 };
+            assert_eq!(m[5], a[5] + shift);
+            assert_eq!((m[0], m[4], m[6], m[7]), (a[0], a[4], a[6], a[7]));
+        }
+    }
+}

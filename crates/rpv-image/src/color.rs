@@ -187,6 +187,27 @@ pub fn pq_decode(v: f64) -> f64 {
         * ((p - 3424.0 / 4096.0).max(0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p))
             .powf(16384.0 / 2610.0)
 }
+/// PQ EOTF of a decoded source signal. Above 1 it extends the curve, as
+/// libplacebo does, so a super-white channel keeps its share of the hue; the
+/// signal is capped below the curve's pole (~1.98).
+pub fn pq_decode_signal(v: f64) -> f64 {
+    if !v.is_finite() || v <= 1.0 {
+        return pq_decode(v);
+    }
+    let p = v.min(PQ_SIGNAL_MAX).powf(32.0 / 2523.0);
+    10000.0 * ((p - 3424.0 / 4096.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p)).powf(16384.0 / 2610.0)
+}
+/// PQ inverse EOTF without the 10000-nit ceiling (libplacebo's IPT and
+/// linearize steps clamp only at zero), the inverse of `pq_decode_signal`.
+pub fn pq_encode_signal(nits: f64) -> f64 {
+    if !nits.is_finite() || nits <= 10000.0 {
+        return pq_encode(nits);
+    }
+    let p = (nits / 10000.0).powf(2610.0 / 16384.0);
+    ((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p)).powf(2523.0 / 32.0)
+}
+/// Largest PQ source signal decoded (the extended curve's pole is ~1.98).
+pub const PQ_SIGNAL_MAX: f64 = 1.9;
 pub fn pq_encode(nits: f64) -> f64 {
     if !nits.is_finite() {
         return 0.0;
@@ -195,20 +216,21 @@ pub fn pq_encode(nits: f64) -> f64 {
     ((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p)).powf(2523.0 / 32.0)
 }
 fn decode(v: f64, code: u16, white: f64) -> f64 {
-    let v = v.clamp(0.0, 1.0);
+    // Power curves, linear and PQ keep super-whites, as libplacebo's
+    // pl_shader_linearize clamps only at zero; sRGB stays in [0, 1].
+    let v = if matches!(code, 1 | 4 | 5 | 6 | 8 | 14 | 15 | 16) {
+        v.max(0.0)
+    } else {
+        v.clamp(0.0, 1.0)
+    };
     if code == 16 {
-        return pq_decode(v);
+        return pq_decode_signal(v);
     }
     white
         * match code {
-            1 | 6 | 14 | 15 => {
-                let (a, b) = (1.099296826809442, 0.018053968510807);
-                if v < 4.5 * b {
-                    v / 4.5
-                } else {
-                    ((v + a - 1.0) / a).powf(1.0 / 0.45)
-                }
-            }
+            // BT.709/601/2020 signals are display-referred: BT.1886 EOTF with
+            // zero black (as libplacebo/mpv), never the inverse camera OETF.
+            1 | 6 | 14 | 15 => v.powf(2.4),
             4 => v.powf(2.2),
             5 => v.powf(2.8),
             8 => v,
@@ -222,14 +244,7 @@ fn encode(nits: f64, code: u16, white: f64) -> f64 {
     }
     let v = (nits / white).clamp(0.0, 1.0);
     match code {
-        1 | 6 | 14 | 15 => {
-            let (a, b) = (1.099296826809442, 0.018053968510807);
-            if v < b {
-                4.5 * v
-            } else {
-                a * v.powf(0.45) - (a - 1.0)
-            }
-        }
+        1 | 6 | 14 | 15 => v.powf(1.0 / 2.4),
         4 => v.powf(1.0 / 2.2),
         5 => v.powf(1.0 / 2.8),
         8 => v,
@@ -257,7 +272,8 @@ fn hlg_gamma(peak: f64) -> f64 {
 }
 fn hlg_decode(rgb: [f64; 3], peak: f64, luma: [f64; 3]) -> [f64; 3] {
     let scene = rgb.map(|v| {
-        let v = v.clamp(0.0, 1.0);
+        // Super-whites continue the OETF^-1 (libplacebo clamps only at 0).
+        let v = v.max(0.0);
         if v <= 0.5 {
             v * v / 3.0
         } else {
@@ -290,13 +306,13 @@ fn hlg_encode(rgb: [f64; 3], peak: f64, luma: [f64; 3]) -> [f64; 3] {
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(x, y)| x * y).sum()
 }
-fn apply(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub fn apply(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     m.map(|r| dot(r, v))
 }
-fn multiply(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn multiply(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     a.map(|r| std::array::from_fn(|j| (0..3).map(|k| r[k] * b[k][j]).sum()))
 }
-fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut a = [[0.0; 6]; 3];
     for i in 0..3 {
         a[i][..3].copy_from_slice(&m[i]);
@@ -323,7 +339,7 @@ fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     }
     a.map(|r| [r[3], r[4], r[5]])
 }
-fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
+pub(crate) fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
     let xy = match code {
         1 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],
         5 => [[0.640, 0.330], [0.290, 0.600], [0.150, 0.060]],

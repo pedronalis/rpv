@@ -1,6 +1,7 @@
 //! Device-paced audio and an explicit silent clock when no output is available.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rpv_core::AudioFrame;
+use rpv_resample::Resampler;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -21,9 +22,8 @@ struct State {
     muted: bool,
     initialized: bool,
     eof: bool,
-    input_total: u64,
-    output_total: u64,
-    input_rate: u32,
+    /// Bumped by every reset, so the decoder side drops converter state from before a seek.
+    generation: u64,
 }
 pub struct Audio {
     state: Arc<Mutex<State>>,
@@ -31,6 +31,150 @@ pub struct Audio {
     pub rate: u32,
     pub channels: u16,
     pub simulated: bool,
+    converter: Converter,
+}
+
+/// Converts decoded audio to the device layout and rate on the decoder thread, outside the lock
+/// the output callback takes. Buffers are reused across blocks.
+#[derive(Default)]
+struct Converter {
+    segment: Option<Segment>,
+    mapped: Vec<f32>,
+    tail: Vec<f32>,
+    converted: Vec<f32>,
+    /// Filter tables designed so far; seeks and timestamp jumps must reuse them.
+    designs: u64,
+    /// Converter segments started so far.
+    segments: u64,
+    /// The last segment's converter, reset and reused when the next segment has the same rates.
+    spare: Option<Resampler>,
+}
+impl Converter {
+    /// Starts a segment, reusing the spare converter's filter table when the rates match.
+    fn start(&mut self, generation: u64, in_rate: u32, out_rate: u32, channels: usize) {
+        let reused = self.spare.take().filter(|spare| {
+            spare.input_rate() == in_rate
+                && spare.output_rate() == out_rate
+                && spare.channels() == channels
+        });
+        let kind = match reused {
+            Some(mut resampler) => {
+                resampler.reset();
+                Kind::Sinc(resampler)
+            }
+            None => match Resampler::new(in_rate, out_rate, channels) {
+                Ok(resampler) => {
+                    self.designs += 1;
+                    Kind::Sinc(resampler)
+                }
+                Err(_) => Kind::Linear { output_frames: 0 },
+            },
+        };
+        self.segments += 1;
+        self.segment = Some(Segment {
+            generation,
+            in_rate,
+            input_frames: 0,
+            kind,
+        });
+    }
+    /// Ends the current segment and keeps its converter as the spare. With `flush`, first
+    /// appends to `tail` the frames still owed for the input received, as if it fell silent.
+    fn retire(&mut self, flush: bool) {
+        let Some(segment) = self.segment.take() else {
+            return;
+        };
+        if let Kind::Sinc(mut resampler) = segment.kind {
+            if flush && let Err(e) = resampler.finish(&mut self.tail) {
+                eprintln!("rpv: erro na conversão de taxa de áudio: {e}");
+            }
+            self.spare = Some(resampler);
+        }
+    }
+}
+
+/// One continuous run of input at one sample rate, converted from a fresh filter state.
+///
+/// Output frame `n` of a segment represents the same media time as input frame
+/// `n * in_rate / out_rate`: the windowed-sinc kernel is symmetric, so its lookahead delays when
+/// frames become available, never where they belong. The frames still owed for input already
+/// received are the segment's lag; `finish` or a flush emits them.
+struct Segment {
+    generation: u64,
+    in_rate: u32,
+    input_frames: u64,
+    kind: Kind,
+}
+enum Kind {
+    Sinc(Resampler),
+    /// Rates or channel counts outside the windowed-sinc design keep linear interpolation.
+    Linear {
+        output_frames: u64,
+    },
+}
+impl Segment {
+    fn emitted(&self) -> u64 {
+        match &self.kind {
+            Kind::Sinc(resampler) => resampler.output_frames(),
+            Kind::Linear { output_frames } => *output_frames,
+        }
+    }
+    /// Device frames between the end of the converted output and the next input frame.
+    fn lag(&self, out_rate: u32) -> f64 {
+        self.input_frames as f64 * f64::from(out_rate) / f64::from(self.in_rate)
+            - self.emitted() as f64
+    }
+    fn process(&mut self, input: &[f32], channels: usize, out_rate: u32, output: &mut Vec<f32>) {
+        let frames = input.len() / channels;
+        match &mut self.kind {
+            Kind::Sinc(resampler) => {
+                if let Err(e) = resampler.process(input, output) {
+                    eprintln!("rpv: erro na conversão de taxa de áudio: {e}");
+                }
+            }
+            Kind::Linear { output_frames } => {
+                let previous = self.input_frames;
+                let end =
+                    (previous + frames as u64) * u64::from(out_rate) / u64::from(self.in_rate);
+                for index in *output_frames..end {
+                    let pos = (index as f64 * f64::from(self.in_rate) / f64::from(out_rate)
+                        - previous as f64)
+                        .max(0.0);
+                    let a = (pos as usize).min(frames.saturating_sub(1));
+                    let b = (a + 1).min(frames.saturating_sub(1));
+                    let t = (pos - a as f64).clamp(0.0, 1.0) as f32;
+                    for channel in 0..channels {
+                        let x = input[a * channels + channel];
+                        let y = input[b * channels + channel];
+                        output.push(x + (y - x) * t);
+                    }
+                }
+                *output_frames = end;
+            }
+        }
+        self.input_frames += frames as u64;
+    }
+}
+
+/// Device frames within which a block's timestamp counts as continuing the queue: 5 ms.
+///
+/// Matroska stamps audio in whole milliseconds, and real WEB-DL episodes carry stamps up to
+/// 2.67 ms off their sample count (never above 5 ms in the eight tracks measured on 11/11).
+/// Honouring that jitter cut the queue, or restarted the converter, about every two seconds.
+/// Real discontinuities are larger; a drifting clock is corrected in steps of at most 5 ms.
+fn join_tolerance(rate: u32) -> u32 {
+    rate / 200
+}
+
+/// Queues device frames starting at device frame `start` of the timeline.
+fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
+    let count = samples.len() / channels;
+    if count == 0 {
+        return;
+    }
+    s.samples.extend(samples.iter().copied());
+    s.blocks.push_back((start, count));
+    s.queued_end = Some(start.saturating_add(count as i64));
 }
 impl Audio {
     pub fn new(force_test: bool) -> Self {
@@ -49,14 +193,13 @@ impl Audio {
                 muted: false,
                 initialized: false,
                 eof: false,
-                input_total: 0,
-                output_total: 0,
-                input_rate: 0,
+                generation: 0,
             })),
             _stream: None,
             rate: 48000,
             channels: 2,
             simulated: true,
+            converter: Converter::default(),
         };
         if !force_test && let Err(e) = this.open() {
             eprintln!("rpv: saída de áudio indisponível ({e}); relógio de teste sem som");
@@ -104,57 +247,124 @@ impl Audio {
         self.simulated = false;
         Ok(())
     }
+    /// Converts a decoded block to the device layout and rate and queues it at its timestamp.
+    ///
+    /// Blocks whose timestamp continues the previous one within [`join_tolerance`] join it
+    /// seamlessly; a larger jump, an input-rate change or a reset starts a new converter segment
+    /// at the block's own timestamp after the previous segment's filter tail. Input at the device
+    /// rate is copied unchanged. The conversion runs without holding the callback's lock.
     pub fn enqueue(&mut self, frame: &AudioFrame, pts: f64) {
         if frame.channels == 0 || frame.sample_rate == 0 {
             return;
         }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.initialized {
-            s.start = pts;
-            s.at_anchor = pts;
-            s.anchor = Instant::now();
-            s.initialized = true;
+        let tolerance = f64::from(join_tolerance(self.rate));
+        let converter = &mut self.converter;
+        let (generation, aligned, restarted, continues) = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.initialized {
+                s.start = pts;
+                s.at_anchor = pts;
+                s.anchor = Instant::now();
+                s.initialized = true;
+            }
+            if self.simulated {
+                return;
+            }
+            if converter
+                .segment
+                .as_ref()
+                .is_some_and(|segment| segment.generation != s.generation)
+            {
+                converter.retire(false);
+            }
+            // One reference for every decision: the exact device frame where the running segment
+            // expects this block, against the block's own frame-rounded pts.
+            let desired = ((pts - s.start) * self.rate as f64).round();
+            let aligned = match (&converter.segment, s.queued_end) {
+                (Some(segment), Some(end)) => {
+                    (desired - (end as f64 + segment.lag(self.rate))).abs() <= tolerance
+                }
+                _ => false,
+            };
+            let continues = aligned
+                && converter
+                    .segment
+                    .as_ref()
+                    .is_some_and(|segment| segment.in_rate == frame.sample_rate);
+            let restarted = converter.segment.is_some() && !continues;
+            (s.generation, aligned, restarted, continues)
+        };
+
+        let channels = self.channels as usize;
+        let source_channels = frame.channels as usize;
+        let frames = frame.samples.len() / source_channels;
+        converter.tail.clear();
+        converter.converted.clear();
+        converter.mapped.clear();
+        if restarted {
+            converter.retire(true);
         }
-        if self.simulated {
-            return;
-        }
-        if s.input_rate != frame.sample_rate {
-            s.input_total = 0;
-            s.output_total = 0;
-            s.input_rate = frame.sample_rate;
-        }
-        let input_frames = frame.samples.len() / frame.channels as usize;
-        let previous_input = s.input_total;
-        s.input_total += input_frames as u64;
-        let end = s.input_total * self.rate as u64 / frame.sample_rate as u64;
-        let count = (end - s.output_total) as usize;
-        let desired = ((pts - s.start) * self.rate as f64).round() as i64;
-        let start = s
-            .queued_end
-            .filter(|&end| desired.abs_diff(end) <= self.rate as u64 / 500)
-            .unwrap_or(desired);
-        if count == 0 {
-            return;
-        }
-        // Carry fractional sample position across blocks; phase 5 replaces linear interpolation.
-        for i in 0..count {
-            let pos = ((s.output_total + i as u64) as f64 * frame.sample_rate as f64
-                / self.rate as f64
-                - previous_input as f64)
-                .max(0.0);
-            let a = (pos as usize).min(input_frames.saturating_sub(1));
-            let b = (a + 1).min(input_frames.saturating_sub(1));
-            let t = (pos - a as f64).clamp(0.0, 1.0) as f32;
-            for ch in 0..self.channels as usize {
-                let channel = ch.min(frame.channels as usize - 1);
-                let x = frame.samples[a * frame.channels as usize + channel];
-                let y = frame.samples[b * frame.channels as usize + channel];
-                s.samples.push_back(x + (y - x) * t);
+        if source_channels == channels {
+            converter
+                .mapped
+                .extend_from_slice(&frame.samples[..frames * channels]);
+        } else {
+            for index in 0..frames {
+                let input = &frame.samples[index * source_channels..][..source_channels];
+                // Device channels past the source's stay silent: stereo on a 5.1 device feeds
+                // the front pair only, never the centre or LFE. Mono feeds both fronts.
+                for channel in 0..channels {
+                    converter.mapped.push(match channel {
+                        c if c < source_channels => input[c],
+                        1 if source_channels == 1 => input[0],
+                        _ => 0.0,
+                    });
+                }
             }
         }
-        s.blocks.push_back((start, count));
-        s.queued_end = Some(start + count as i64);
-        s.output_total = end;
+        let bypass = frame.sample_rate == self.rate;
+        let fresh = !bypass && converter.segment.is_none();
+        if fresh {
+            converter.start(generation, frame.sample_rate, self.rate, channels);
+        }
+        if let Some(segment) = converter.segment.as_mut().filter(|_| !bypass) {
+            segment.process(
+                &converter.mapped,
+                channels,
+                self.rate,
+                &mut converter.converted,
+            );
+        }
+
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.generation != generation {
+            // A reset raced with the conversion: everything converted belongs before the seek.
+            converter.retire(false);
+            return;
+        }
+        if let Some(end) = s.queued_end {
+            push(&mut s, end, &converter.tail, channels);
+        }
+        let desired = ((pts - s.start) * self.rate as f64).round() as i64;
+        let start = match s.queued_end {
+            // Continuing, or restarting on time (an input-rate change): join the queue's end.
+            Some(end) if continues || (restarted && aligned) => end,
+            // A segment ended because the block is off its expected position: honour the pts.
+            Some(_) if restarted => desired,
+            // No converter segment to compare with: the device-frame snap of the queue's end.
+            end => end
+                .filter(|&end| desired.abs_diff(end) <= u64::from(join_tolerance(self.rate)))
+                .unwrap_or(desired),
+        };
+        if fresh {
+            s.queued_end = Some(start);
+        }
+        let output = if bypass {
+            &converter.mapped
+        } else {
+            &converter.converted
+        };
+        push(&mut s, start, output, channels);
     }
     pub fn control(&self) -> AudioControl {
         AudioControl {
@@ -175,14 +385,41 @@ impl Audio {
     pub fn resume_after(&mut self, until_visible: f64) {
         self.control().resume_after(until_visible);
     }
+    /// Marks end of stream after emitting the converter's filter tail.
     pub fn finish(&mut self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).eof = true;
+        let generation = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let converter = &mut self.converter;
+        converter.tail.clear();
+        let current = converter
+            .segment
+            .as_ref()
+            .is_some_and(|segment| segment.generation == generation);
+        converter.retire(current);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.generation == generation
+            && let Some(end) = s.queued_end
+        {
+            push(&mut s, end, &converter.tail, self.channels as usize);
+        }
+        s.eof = true;
     }
     pub fn volume(&mut self, delta: f32) {
         self.control().volume(delta);
     }
     pub fn mute(&mut self) {
         self.control().mute();
+    }
+    /// Sets the volume, from 0 to 1.
+    pub fn set_volume(&mut self, level: f32) {
+        self.control().set_volume(level);
+    }
+    /// Volume from 0 to 1, and whether the output is muted.
+    pub fn level(&self) -> (f32, bool) {
+        self.control().level()
     }
 }
 fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -243,8 +480,30 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 #[cfg(test)]
+#[path = "audio_resample_tests.rs"]
+mod resample_tests;
+
+#[cfg(test)]
+#[path = "audio_episode_oracle.rs"]
+mod episode_oracle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volume_and_mute_read_back_as_set() {
+        let mut a = Audio::new(true);
+        assert_eq!(a.level(), (1.0, false));
+        a.volume(-0.35);
+        a.mute();
+        let (volume, muted) = a.level();
+        assert!((volume - 0.65).abs() < 1e-6 && muted);
+        a.set_volume(1.7);
+        a.mute();
+        assert_eq!(a.level(), (1.0, false));
+        a.set_volume(f32::NAN);
+        assert_eq!(a.level().0, 1.0);
+    }
     #[test]
     fn device_clock_counts_samples_and_subtracts_latency() {
         let mut a = Audio::new(true);
@@ -303,8 +562,15 @@ mod pacing_regressions {
                 i as f64 * 1024.0 / 44100.0,
             );
         }
+        a.finish();
         let s = a.state.lock().unwrap();
-        assert_eq!(s.samples.len() / 2, 111455);
+        // Every output frame n with n * 44100 / 48000 < 102400 input frames: ceil(111455.78).
+        assert_eq!(s.samples.len() / 2, 111456);
+        let mut end = 0;
+        for &(start, count) in &s.blocks {
+            assert_eq!(start, end, "blocks must join without a gap or an overlap");
+            end = start + count as i64;
+        }
     }
 }
 
@@ -369,8 +635,14 @@ mod shared_reset_test {
         audio.enqueue(&frame, 0.0);
         audio.control().reset(2.0);
         audio.enqueue(&frame, 2.0);
-        // A fresh 1,024-frame 44.1 kHz block contains floor(1024 * 48000 / 44100) output frames.
-        assert_eq!(audio.state.lock().unwrap().samples.len(), 1114 * 2);
+        let mut fresh = Audio::new(true);
+        fresh.simulated = false;
+        fresh.reset(2.0);
+        fresh.enqueue(&frame, 2.0);
+        // After a shared reset the converter starts exactly like a fresh one.
+        let after_reset = audio.state.lock().unwrap().samples.clone();
+        assert!(!after_reset.is_empty());
+        assert_eq!(after_reset, fresh.state.lock().unwrap().samples);
     }
 }
 impl AudioControl {
@@ -428,11 +700,19 @@ impl AudioControl {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.muted = !s.muted;
     }
+    pub fn set_volume(&mut self, level: f32) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if level.is_finite() {
+            s.volume = level.clamp(0.0, 1.0);
+        }
+    }
+    pub fn level(&self) -> (f32, bool) {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.volume, s.muted)
+    }
     pub fn reset(&mut self, time: f64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.input_total = 0;
-        s.output_total = 0;
-        s.input_rate = 0;
+        s.generation = s.generation.wrapping_add(1);
         s.blocks.clear();
         s.queued_end = None;
         s.samples.clear();

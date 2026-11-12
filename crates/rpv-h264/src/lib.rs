@@ -4,6 +4,9 @@
 pub mod sei;
 pub mod syntax;
 pub use rpv_core::bits::nal_units;
+// Re-exported so dependent crates can name the Vulkan Video view types the
+// picture headers expose without depending on `ash` themselves.
+pub use ash;
 
 #[cfg(test)]
 mod tests {
@@ -35,13 +38,19 @@ pub struct Params {
 pub struct Picture {
     pub hdr: rpv_core::hdr::HdrState,
     pub header: ash::vk::native::StdVideoDecodeH264PictureInfo,
+    /// Parsed slice headers of this picture, in decode order, matching `offsets`.
+    pub slices: Vec<syntax::Slice>,
     pub bitstream: Vec<u8>,
     pub offsets: Vec<u32>,
     pub slot: u8,
     pub references: Vec<(u8, ash::vk::native::StdVideoDecodeH264ReferenceInfo)>,
     pub pts: i64,
     pub missing: bool,
+    /// An all-intra picture of a packet the container flags as a keyframe.
+    pub keyframe: bool,
     pub recovery: Option<sei::RecoveryPoint>,
+    /// The x264 build named by the last SEI before this picture started (FFmpeg's `x264_build`).
+    pub x264_build: Option<u32>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -52,5 +61,6 @@ pub enum Event {
 }
 mod state;
 pub use state::Parser;
+pub use state::picture_header;
 
 mod std_params;

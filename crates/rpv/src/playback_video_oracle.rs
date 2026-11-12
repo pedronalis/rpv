@@ -8,16 +8,20 @@ pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
     inputs_path(&path)
 }
 fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
-    let mut source = crate::playback_source::open(path).unwrap();
-    let info = source
-        .demux
+    // Raw elementary video has no native demuxer; FFmpeg's only carries the packets here.
+    let mut demux = match crate::playback_source::open(path) {
+        Ok(source) => source.demux,
+        Err(Error::Unsupported(_)) => Box::new(rpv_bridge::BridgeDemuxer::open(path).unwrap()),
+        Err(error) => panic!("{}: {error}", path.display()),
+    };
+    let info = demux
         .streams()
         .iter()
         .find(|s| s.kind == StreamKind::Video)
         .unwrap()
         .clone();
     let mut packets = Vec::new();
-    while let Some(packet) = source.demux.read_packet().unwrap_or_else(|e| {
+    while let Some(packet) = demux.read_packet().unwrap_or_else(|e| {
         panic!(
             "{} after {} selected packets: {e}",
             path.display(),
@@ -31,7 +35,7 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 12] {
+pub(super) fn fixtures() -> [&'static str; 25] {
     [
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
@@ -45,8 +49,29 @@ pub(super) fn fixtures() -> [&'static str; 12] {
         "rpv-vc1/tests/data/main-b.rcv",
         "rpv-vc1/tests/data/SA00040.vc1",
         "rpv-vc1/tests/data/SA00050.vc1",
+        // VC-1 Advanced: bilinear B pictures; interlaced field pictures in MKV.
+        "rpv-vc1/tests/data/advanced-bilinear-b.vc1",
+        "rpv-vc1/tests/data/field-480i.mkv",
+        // HEVC: Annex-B with B reordering (8 bit), TS (8 bit), MKV hvcC (10 bit).
+        "rpv-hevcsw/tests/data/tiny.hevc",
+        "../test-data/ts-hevc-ac3.ts",
+        "../test-data/hevc.mkv",
+        "rpv-av1sw/tests/data/tiny.ivf",
+        // H.264: Hi10p 4:2:0 with weighted prediction, 8 bit with B
+        // reordering, 4:2:2 and 4:4:4 10 bit (Annex B), 4:4:4 lossless
+        // (transform bypass), MKV avcC 8 bit.
+        "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
+        "rpv-h264sw/tests/data/synth-high8-cabac.h264",
+        "rpv-h264sw/tests/data/yuv422p10le-cabac.h264",
+        "rpv-h264sw/tests/data/yuv444p10le-cavlc-tools.h264",
+        "rpv-h264sw/tests/data/yuv444p-cabac-lossless.h264",
+        "../test-data/h264.mkv",
+        // MS-MPEG-4 v3 with the DivX ;-) 3.11 fourcc and MP3 audio.
+        "rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi",
     ]
 }
+const AV1: &str = "rpv-av1sw/tests/data/tiny.ivf";
+const H264: &str = "rpv-h264sw/tests/data/synth-high10-cabac.h264";
 #[test]
 fn approved_cpu_formats_do_not_enter_the_bridge() {
     for path in fixtures() {
@@ -137,6 +162,16 @@ pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
         Codec::Other(name) if name == "dnxhd" => {
             reference(rpv_dnxhd::Decoder::new(), info, packets, false, |_| Ok(()))
         }
+        Codec::Other(_) if rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).is_some() => {
+            let version = rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).unwrap();
+            reference(
+                rpv_mpeg4v::msmpeg4::Decoder::new(version, info.width, info.height).unwrap(),
+                info,
+                packets,
+                false,
+                |_| Ok(()),
+            )
+        }
         Codec::Vc1 => reference(
             rpv_vc1::Decoder::new(info).unwrap(),
             info,
@@ -152,6 +187,32 @@ pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
             |d| d.drain(),
         ),
         Codec::Vp9 => reference(rpv_vp9sw::Decoder::new(), info, packets, false, |_| Ok(())),
+        // Serial construction: independent of the player's worker count.
+        Codec::Hevc => reference(
+            rpv_hevcsw::Decoder::with_threads(info, 1).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
+        // The direct crate with one thread: the player runs it with frame
+        // threads, whose output must be identical.
+        Codec::Av1 => reference(
+            rpv_av1sw::Decoder::new(info).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.drain(),
+        ),
+        // The direct crate with one thread: the player runs it with frame
+        // threads, whose output must be identical.
+        Codec::H264 => reference(
+            rpv_h264sw::Decoder::new(info).unwrap(),
+            info,
+            packets,
+            false,
+            |d| d.finish(),
+        ),
         other => panic!("missing direct crate oracle {other:?}"),
     }
 }
@@ -225,6 +286,7 @@ fn corrupt_native_packet_waits_for_a_keyframe_without_permanent_fallback() {
     assert_eq!(got.5, want);
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn empty_packets_cannot_grow_the_replay_without_bound() {
     let (info, packets) = inputs(fixtures()[0]);
@@ -236,7 +298,7 @@ fn empty_packets_cannot_grow_the_replay_without_bound() {
         video.remember(&empty);
     }
     assert!(video.replay.is_empty());
-    video.fallback().unwrap();
+    video.fallback("test").unwrap();
     video.send(&packets[1]).unwrap();
     assert!(video.receive().unwrap().is_none());
     video.send(&packets[0]).unwrap();
@@ -304,8 +366,6 @@ fn approved_external_vectors_equal_direct_crates() {
                 )
             } else if name == "vp31.avi" {
                 Some("VP3 is not in the authorized player codec list")
-            } else if name == "SA10143.vc1" || name == "ilaced_twomv.vc1" {
-                Some("interlaced VC1 is tested separately through bridge fallback")
             } else {
                 None
             };
@@ -418,6 +478,7 @@ fn approved_external_vectors_equal_direct_crates() {
     );
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
     for relative in fixtures() {
@@ -425,9 +486,23 @@ fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
             .join("..")
             .join(relative);
         let (info, packets) = inputs_path(&path);
-        let want = expected(&info, &packets);
+        // The player counts from the container's start time (1.47 s in FFmpeg's TS).
+        let start = crate::playback_source::open(&path)
+            .unwrap()
+            .demux
+            .start_time()
+            .map_or(0, |start| {
+                crate::playback_source::start_ticks(start, info.time_base)
+            });
+        let want: Vec<_> = expected(&info, &packets)
+            .into_iter()
+            .map(|mut picture| {
+                picture.0 -= start;
+                picture
+            })
+            .collect();
         let mut media = crate::playback::Decoder::open(&path).unwrap();
-        assert_eq!(media.video.backend(), "native");
+        assert_eq!(media.video.as_ref().unwrap().backend(), "native");
         let mut got = Vec::new();
         let mut pumps = 0;
         loop {
@@ -448,6 +523,7 @@ fn demux_media_worker_and_eof_preserve_the_native_crate_pictures() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
     let (info, packets) = inputs(fixtures()[0]);
@@ -458,7 +534,7 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
         key.keyframe = i == 0;
         video.remember(&key);
     }
-    video.fallback().unwrap();
+    video.fallback("test").unwrap();
     assert!(video.buffered.is_empty());
     assert!(video.waiting_keyframe);
     let mut key = packets[0].clone();
@@ -469,8 +545,8 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
 }
 
 #[test]
-#[ignore = "external: pinned interlaced VC-1 must fall back to the bridge without picture loss"]
-fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
+#[ignore = "external: pinned interlaced VC-1 decodes natively, equal to the bridge"]
+fn interlaced_vc1_decodes_natively_equal_to_the_bridge() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fate/vc1");
     corpus::verify_corpus(
         &root,
@@ -498,12 +574,31 @@ fn interlaced_vc1_falls_back_with_the_complete_bridge_output() {
         while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
             got.push(record(frame));
         }
-        assert_eq!(video.backend(), "ffmpeg");
-        assert_eq!(got, want, "{name}");
-        println!("{name}: {} bridge-identical fallback frames", got.len());
+        assert_eq!(video.backend(), "native", "{name}");
+        // Pictures, format and color are exact. The bridge stamps SA10143's drained
+        // last picture 0 (a backward jump); native keeps the clock, so a pts may
+        // differ only where the bridge's goes backward.
+        let picture = |r: &Record| (r.1, r.2, r.3.clone(), r.4, r.5.clone());
+        assert_eq!(
+            got.iter().map(picture).collect::<Vec<_>>(),
+            want.iter().map(picture).collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert!(
+            got.windows(2).all(|w| w[0].0 < w[1].0),
+            "{name}: native pts"
+        );
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                a.0 == b.0 || (i > 0 && b.0 < want[i - 1].0),
+                "{name} pts {i}"
+            );
+        }
+        println!("{name}: {} bridge-identical native frames", got.len());
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn corrupt_vc1_packet_preserves_complete_output_before_reference_reset() {
     let (info, packets) = inputs("rpv-vc1/tests/data/SA00040.vc1");
@@ -521,7 +616,7 @@ fn corrupt_vc1_packet_preserves_complete_output_before_reference_reset() {
         bad.data.extend_from_slice(&[0, 0, 1, 0x0e]);
         assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
         if fallback {
-            video.fallback().unwrap();
+            video.fallback("test").unwrap();
         }
         video.finish().unwrap();
         let Some(Frame::Cpu(held)) = video.receive().unwrap() else {
@@ -555,4 +650,1225 @@ fn corrupt_native_recovery_keeps_bounded_output_and_accepts_a_new_key() {
     video.send(&key).unwrap();
     assert_eq!(video.receive().unwrap().unwrap().pts(), 1000);
     assert_eq!(video.backend(), "native");
+}
+
+fn facade_records(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
+    let mut got = Vec::new();
+    for packet in packets {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        got.push(record(frame));
+    }
+    got
+}
+
+/// HEVC the software decoder cannot hold (picture area, retained 4:4:4 bytes)
+/// starts on it, reports Unsupported and replays into the bridge without
+/// losing or repeating a picture.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn hevc_capacity_limits_replay_into_the_bridge_with_its_complete_output() {
+    for path in [
+        "rpv-hevcsw/tests/data/area-8192x2064.hevc",
+        "rpv-hevcsw/tests/data/rext444-4096x2752.hevc",
+    ] {
+        let (info, packets) = inputs(path);
+        let want = reference(
+            BridgeVideoDecoder::new(&info).unwrap(),
+            &info,
+            &packets,
+            false,
+            |d| d.finish(),
+        );
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{path}");
+        let got = facade_records(&mut video, &packets);
+        assert_eq!(video.backend(), "ffmpeg", "{path}");
+        assert_eq!(got, want, "{path}");
+    }
+}
+
+#[test]
+fn corrupt_hevc_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs("../test-data/hevc.mkv");
+    let first = expected(&info, &packets[..1]);
+    let mut video = Video::new(&info, None).unwrap();
+    video.send(&packets[0]).unwrap();
+    let mut bad = packets[1].clone();
+    bad.data = vec![0];
+    // Batched access units surface the damage when the batch is decoded:
+    // at the latest when the stream is finished.
+    let failed = matches!(video.send(&bad), Err(Error::Invalid(_)))
+        || matches!(video.finish(), Err(Error::Invalid(_)));
+    assert!(failed, "damaged access unit was accepted");
+    assert_eq!(video.backend(), "native");
+    for packet in packets[1..].iter().filter(|p| !p.keyframe) {
+        video.send(packet).unwrap();
+    }
+    let mut before = Vec::new();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        before.push(record(frame));
+    }
+    // Only the complete picture decoded before the damage survives.
+    assert_eq!(before, first);
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    let Some(Frame::Cpu(frame)) = video.receive().unwrap() else {
+        panic!("no picture after the new keyframe")
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, first[0].5);
+    assert_eq!(video.backend(), "native");
+}
+
+fn ffmpeg_framemd5(path: &Path) -> Vec<String> {
+    let out = std::process::Command::new("/usr/bin/ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffmpeg framemd5 {}", path.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+fn ffprobe_format(path: &Path) -> (String, String) {
+    let out = std::process::Command::new("/usr/bin/ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "stream=profile,pix_fmt",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_default()
+            .to_string()
+    };
+    (field("profile="), field("pix_fmt="))
+}
+
+/// Pinned HEVC conformance plus the 8/10-bit fixtures, decoded by the CPU
+/// player facade (no card), against `/usr/bin/ffmpeg` 8.1.3 framemd5.
+/// Vectors the crate classifies outside its profile set are listed, run
+/// through the facade for the record, and never counted as equal.
+#[test]
+#[ignore = "external: pinned HEVC conformance through the CPU player facade vs /usr/bin/ffmpeg"]
+fn hevc_conformance_through_the_player_equals_ffmpeg_framemd5() {
+    use std::fs;
+    let version = std::process::Command::new("/usr/bin/ffmpeg")
+        .arg("-version")
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout);
+    assert!(
+        version.starts_with("ffmpeg version 8.1.3 "),
+        "oracle must be /usr/bin/ffmpeg 8.1.3: {}",
+        version.lines().next().unwrap_or_default()
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let prefix = "test-data/conformance/hevc/fate/";
+    let manifest: String = include_str!("../../../scripts/conformance.sha256")
+        .lines()
+        .filter_map(|line| {
+            let (hash, path) = line.split_once("  ")?;
+            let name = path.strip_prefix(prefix)?;
+            (!name.ends_with("md5sum")).then(|| format!("{hash}  {name}\n"))
+        })
+        .collect();
+    let mut cases = corpus::verify_corpus(&root.join(prefix), &manifest).unwrap();
+    assert_eq!(cases.len(), 188, "pinned HEVC identities");
+    for fixture in [
+        "crates/rpv-hevcsw/tests/data/tiny.hevc",
+        "test-data/ts-hevc-ac3.ts",
+        "test-data/hevc.mkv",
+        "test-data/hevc.mp4",
+        "test-data/hevc-fragmented.mp4",
+    ] {
+        cases.push(root.join(fixture));
+    }
+    let (mut equal, mut different, mut frames) = (0, 0, 0);
+    let mut results = Vec::new();
+    let mut outside = Vec::new();
+    for path in cases {
+        let (profile, pix) = ffprobe_format(&path);
+        let supported = matches!(
+            pix.as_str(),
+            "yuv420p"
+                | "yuv420p10le"
+                | "yuv420p12le"
+                | "yuv422p10le"
+                | "yuv422p12le"
+                | "yuv444p"
+                | "yuv444p10le"
+                | "yuv444p12le"
+        ) && matches!(
+            profile.as_str(),
+            "Main" | "Main Still Picture" | "Main 10" | "Main 12" | "Rext" | "0" | "5"
+        );
+        if !supported {
+            let (info, packets) = inputs_path(&path);
+            let mut video = match Video::new(&info, None) {
+                Ok(video) => video,
+                Err(e) => {
+                    let note = format!("{profile}/{pix}: open {e:?}");
+                    println!("{}: fora ({note})", path.display());
+                    outside.push(serde_json::json!({"path":path,"note":note}));
+                    continue;
+                }
+            };
+            let mut outcome = Ok(0usize);
+            for packet in &packets {
+                let step = video.send(packet).and_then(|_| {
+                    let mut n = 0;
+                    while video.receive()?.is_some() {
+                        n += 1;
+                    }
+                    Ok(n)
+                });
+                outcome = match (outcome, step) {
+                    (Ok(a), Ok(b)) => Ok(a + b),
+                    (_, Err(e)) | (Err(e), _) => Err(e),
+                };
+                if outcome.is_err() {
+                    break;
+                }
+            }
+            let note = format!("{profile}/{pix}: backend={} {outcome:?}", video.backend());
+            println!("{}: fora ({note})", path.display());
+            outside.push(serde_json::json!({"path":path,"note":note}));
+            continue;
+        }
+        let (info, packets) = inputs_path(&path);
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native", "{}", path.display());
+        let got = facade_records(&mut video, &packets);
+        assert_eq!(video.backend(), "native", "{}", path.display());
+        let oracle = ffmpeg_framemd5(&path);
+        assert!(!oracle.is_empty(), "{}", path.display());
+        let ours: Vec<_> = got.iter().map(|r| r.5.clone()).collect();
+        let same = ours.len() == oracle.len() && ours == oracle;
+        if same {
+            equal += 1;
+            frames += oracle.len();
+        } else {
+            different += 1;
+        }
+        println!(
+            "{}: {} ({} frames, oracle {})",
+            path.display(),
+            if same { "igual" } else { "diferente" },
+            ours.len(),
+            oracle.len()
+        );
+        results.push(serde_json::json!({"path":path,"profile":profile,"pix_fmt":pix,"packets":packets.len(),"frames":ours.len(),"oracle_frames":oracle.len(),"equal":same,"records":got}));
+    }
+    let out = root.join("target/phase4-hevcsw-player-20261109");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("conformance-results.json"),
+        serde_json::to_string(&serde_json::json!({"ffmpeg":version.lines().next(),"equal":equal,"different":different,"frames":frames,"outside":outside,"results":results})).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "hevc player: {equal} igual, {different} diferente, {} fora, {frames} frames",
+        outside.len()
+    );
+    assert_eq!(different, 0);
+    assert!(equal >= 186 + 5, "HEVC player floor: {equal}");
+}
+
+/// Decode speed of a real file through the CPU facade, for the first
+/// `RPV_HEVC_PERF_SECONDS` of video. Reports, never asserts real time.
+#[test]
+#[ignore = "external: set RPV_HEVC_PERF_FILE (and optionally RPV_HEVC_PERF_SECONDS)"]
+fn hevc_cpu_decode_speed_of_a_real_file() {
+    let path = std::env::var_os("RPV_HEVC_PERF_FILE").expect("RPV_HEVC_PERF_FILE");
+    let seconds: f64 = std::env::var("RPV_HEVC_PERF_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120.0);
+    let mut source = crate::playback_source::open(Path::new(&path)).unwrap();
+    let info = source
+        .demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let limit = (seconds * info.time_base.den as f64 / info.time_base.num as f64) as i64;
+    let mut packets = Vec::new();
+    while let Some(packet) = source.demux.read_packet().unwrap() {
+        if packet.stream != info.index {
+            continue;
+        }
+        if packet.pts.is_some_and(|pts| pts >= limit) {
+            break;
+        }
+        packets.push(packet);
+    }
+    for backend in ["native", "ffmpeg"] {
+        let mut video = Video::new(&info, None).unwrap();
+        if backend == "ffmpeg" {
+            video.inner = Decoder::Cpu(Software::oracle(&info).unwrap());
+        }
+        let start = std::time::Instant::now();
+        let mut frames = 0usize;
+        for packet in &packets {
+            video.send(packet).unwrap();
+            while video.receive().unwrap().is_some() {
+                frames += 1;
+            }
+        }
+        video.finish().unwrap();
+        while video.receive().unwrap().is_some() {
+            frames += 1;
+        }
+        let wall = start.elapsed().as_secs_f64();
+        assert_eq!(video.backend(), backend);
+        println!(
+            "{backend}: {}x{} {:?} {} packets, {frames} frames in {wall:.2}s = {:.2} fps",
+            info.width,
+            info.height,
+            info.codec,
+            packets.len(),
+            frames as f64 / wall
+        );
+    }
+}
+
+#[test]
+fn av1_flush_with_frames_in_flight_restarts_cleanly() {
+    let (info, packets) = inputs(AV1);
+    let want = expected(&info, &packets);
+    for cut in [1, packets.len() / 2, packets.len() - 1] {
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        for packet in &packets[..cut] {
+            video.send(packet).unwrap();
+        }
+        video.flush();
+        assert!(video.receive().unwrap().is_none(), "cut {cut}");
+        assert_eq!(actual(&mut video, &packets), want, "cut {cut}");
+    }
+}
+
+#[test]
+fn av1_corrupt_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs(AV1);
+    let want = expected(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let mut bad = packets[1].clone();
+    bad.data = vec![0x12, 0x00, 0x32, 0x01, 0xff];
+    video.send(&packets[0]).unwrap();
+    assert!(matches!(video.send(&bad), Err(Error::Invalid(_))));
+    assert_eq!(video.backend(), "native");
+    for packet in &packets[2..] {
+        assert!(!packet.keyframe);
+        video.send(packet).unwrap();
+    }
+    video.flush();
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    let Some(Frame::Cpu(frame)) = video.receive().unwrap() else {
+        panic!("no picture after the new keyframe")
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, want[0].5);
+    assert_eq!(video.backend(), "native");
+}
+
+/// Every pinned AV1 vector (and `RPV_AV1SW_EXTRA` clips) through the
+/// player's media worker equals `/usr/bin/ffmpeg` with libdav1d frame by
+/// frame; monochrome (no gray format in rpv-core) must reach the bridge and
+/// be refused there.
+#[test]
+#[ignore = "external: pinned AV1 corpus and /usr/bin/ffmpeg libdav1d"]
+fn av1_vectors_through_the_media_worker_equal_libdav1d() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = include_str!("../../../scripts/conformance.sha256");
+    let mut cases = Vec::new();
+    for directory in ["fate", "libaom"] {
+        let prefix = format!("test-data/conformance/av1/{directory}/");
+        let manifest: String = manifest
+            .lines()
+            .filter_map(|line| {
+                let (hash, path) = line.split_once("  ")?;
+                let name = path.strip_prefix(&prefix)?;
+                Some(format!("{hash}  {name}\n"))
+            })
+            .collect();
+        cases.extend(corpus::verify_corpus(&root.join(&prefix), &manifest).unwrap());
+    }
+    assert_eq!(cases.len(), 255, "approved AV1 corpus membership");
+    if let Ok(dir) = std::env::var("RPV_AV1SW_EXTRA") {
+        let mut extra: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ivf"))
+            .collect();
+        extra.sort();
+        cases.extend(extra);
+    }
+    let (mut files, mut frames, mut refused) = (0, 0, 0);
+    for path in cases {
+        let out = std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v", "error", "-nostdin", "-threads", "2", "-c:v", "libdav1d", "-i",
+            ])
+            .arg(&path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-noautoscale",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "framemd5",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        let want = corpus::parse_framemd5(out).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut media = crate::playback::Decoder::open(&path).unwrap();
+        let mut got = Vec::new();
+        let mut pumps = 0;
+        let result = loop {
+            while let Some(frame) = media.pending.pop_front() {
+                let Frame::Cpu(frame) = frame else {
+                    panic!("CPU-only media proof")
+                };
+                got.push(record(frame).5);
+            }
+            if media.eof {
+                break Ok(());
+            }
+            if let Err(e) = media.pump(1_000_000.0, false, 1) {
+                break Err(e);
+            }
+            pumps += 1;
+            assert!(pumps < 100_000, "{name}: no EOF");
+        };
+        let backend = media.video.as_ref().unwrap().backend();
+        if name.contains("monochrome") {
+            // rpv-core has no gray format: the native decoder hands the
+            // stream to the bridge, which refuses it instead of showing a
+            // wrong picture.
+            assert_eq!(backend, "ffmpeg", "{name}");
+            assert!(
+                matches!(&result, Err(Error::Unsupported(m)) if m.starts_with("pixel format")),
+                "{name}: {result:?}"
+            );
+            assert!(got.is_empty(), "{name}");
+            refused += 1;
+            println!("{name}: refused by the bridge (gray)");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(backend, "native", "{name}");
+        assert_eq!(got, want, "{name}");
+        files += 1;
+        frames += got.len();
+        println!("{name}: {} frames equal", got.len());
+    }
+    assert_eq!(refused, 2, "the two pinned monochrome vectors");
+    println!("{files} files, {frames} frames equal to libdav1d, {refused} gray refused");
+}
+
+#[test]
+fn h264_flush_with_frames_in_flight_restarts_cleanly() {
+    let (info, packets) = inputs(H264);
+    let want = expected(&info, &packets);
+    for cut in [1, packets.len() / 2, packets.len() - 1] {
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        for packet in &packets[..cut] {
+            video.send(packet).unwrap();
+        }
+        video.flush();
+        assert!(video.receive().unwrap().is_none(), "cut {cut}");
+        assert_eq!(actual(&mut video, &packets), want, "cut {cut}");
+    }
+}
+
+#[test]
+fn h264_corrupt_packet_waits_for_a_keyframe_without_permanent_fallback() {
+    let (info, packets) = inputs(H264);
+    let want = expected(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    video.send(&packets[0]).unwrap();
+    let mut bad = packets[1].clone();
+    // A slice header that names a PPS that was never sent.
+    bad.data = vec![0, 0, 0, 1, 0x41, 0x9a, 0x7f, 0xff, 0xff];
+    // Frame threads report a worker failure on a later call, at the
+    // latest when the stream is finished.
+    let failed = matches!(video.send(&bad), Err(Error::Invalid(_)))
+        || matches!(video.finish(), Err(Error::Invalid(_)));
+    assert!(failed, "damaged access unit was accepted");
+    assert_eq!(video.backend(), "native");
+    for packet in packets[2..].iter().filter(|p| !p.keyframe) {
+        video.send(packet).unwrap();
+    }
+    video.flush();
+    let mut key = packets[0].clone();
+    key.pts = Some(9999);
+    video.send(&key).unwrap();
+    video.finish().unwrap();
+    let Some(Frame::Cpu(frame)) = video.receive().unwrap() else {
+        panic!("no picture after the new keyframe")
+    };
+    let got = record(frame);
+    assert_eq!(got.0, 9999);
+    assert_eq!(got.5, want[0].5);
+    assert_eq!(video.backend(), "native");
+}
+
+/// Elementary streams carry no timestamps (every picture has pts 0): the
+/// pictures still pending when a corrupt packet arrives are shown, not
+/// taken for repeats of the last one.
+#[test]
+fn h264_untimed_corrupt_packet_keeps_the_pending_pictures() {
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/FRext/HPCV_BRCM_A.264");
+    assert!(packets.iter().all(|p| p.pts.is_none()));
+    let want = expected(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let mut got = Vec::new();
+    let mut sent = 0;
+    while got.is_empty() {
+        video.send(&packets[sent]).unwrap();
+        sent += 1;
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    let shown = got.len();
+    for packet in &packets[sent..sent + 2] {
+        video.send(packet).unwrap();
+    }
+    let mut bad = packets[sent + 2].clone();
+    bad.data = vec![0, 0, 0, 1, 0x41, 0x9a, 0x7f, 0xff, 0xff];
+    let failed = matches!(video.send(&bad), Err(Error::Invalid(_)))
+        || matches!(video.finish(), Err(Error::Invalid(_)));
+    assert!(failed, "damaged access unit was accepted");
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        got.push(record(frame));
+    }
+    assert!(got.len() > shown, "pending pictures dropped");
+    // Pictures in display order; the cut may leave out a reordered one.
+    let mut rest = want.iter();
+    for record in &got {
+        assert!(
+            rest.any(|w| w == record),
+            "{record:?} out of order or wrong"
+        );
+    }
+}
+
+/// Field pictures are outside rpv-h264sw: the stream starts on it and the
+/// Unsupported picture replays into the bridge with the bridge's complete
+/// output, whether it shows up on a send (whole stream) or only when the
+/// stream is finished (its first field alone, which the bridge holds
+/// without a picture: nothing may appear or fail).
+#[cfg(not(feature = "ffmpeg"))]
+#[test]
+fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
+    // Interlaced field pictures: the own H.264 decoder refuses them while decoding.
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    let mut video = Video::new(&info, None).unwrap();
+    assert_eq!(video.backend(), "native");
+    let mut error = None;
+    for packet in &packets {
+        let result = video.send(packet).and_then(|()| {
+            while video.receive()?.is_some() {}
+            Ok(())
+        });
+        if let Err(e) = result {
+            error = Some(e);
+            break;
+        }
+    }
+    let error = error.or_else(|| video.finish().err());
+    match error {
+        Some(Error::Unsupported(message)) => assert!(
+            message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG)
+                && message.contains("h264")
+                && message.contains("field pictures"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn h264_out_of_scope_pictures_replay_into_the_bridge_on_send_and_finish() {
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    for (count, switched_on_send) in [(packets.len(), true), (1, false)] {
+        let packets = &packets[..count];
+        let mut bridge = BridgeVideoDecoder::new(&info).unwrap();
+        let mut want = Vec::new();
+        for packet in packets {
+            bridge.send(packet).unwrap();
+            while let Some(frame) = bridge.receive().unwrap() {
+                want.push(record(frame));
+            }
+        }
+        bridge.finish().unwrap();
+        while let Some(frame) = bridge.receive().unwrap() {
+            want.push(record(frame));
+        }
+        assert_eq!(want.is_empty(), count == 1);
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        let mut got = Vec::new();
+        for packet in packets {
+            video.send(packet).unwrap();
+            while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+                got.push(record(frame));
+            }
+        }
+        assert_eq!(
+            video.backend() == "ffmpeg",
+            switched_on_send,
+            "{count} packets: phase of the switch"
+        );
+        video.finish().unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+        assert_eq!(video.backend(), "ffmpeg", "{count} packets");
+        assert_eq!(got, want, "{count} packets");
+    }
+}
+
+/// Pictures through the facade, skipping packets reported as corrupt like
+/// the media worker.
+fn tolerant_records(video: &mut Video, packets: &[Packet]) -> Vec<Record> {
+    let mut got = Vec::new();
+    let mut take = |video: &mut Video| loop {
+        match video.receive() {
+            Ok(Some(Frame::Cpu(frame))) => got.push(record(frame)),
+            Ok(None) | Err(Error::Invalid(_)) => break,
+            Ok(Some(Frame::Gpu(_))) => panic!("CPU-only proof"),
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    for packet in packets {
+        match video.send(packet) {
+            Ok(()) => take(video),
+            Err(Error::Invalid(_)) => (),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    match video.finish() {
+        Ok(()) | Err(Error::Invalid(_)) => take(video),
+        Err(e) => panic!("{e:?}"),
+    }
+    got
+}
+
+/// SP slices and FMO are outside rpv-h264sw and show up after it already
+/// showed pictures, so the replay into the bridge must skip the pictures
+/// already shown: by timestamp, or by count in these elementary streams,
+/// which carry none. The bridge alone conceals FMO differently from run to
+/// run (86 to 91 of 305 frames differed between its own runs), so FM1_FT_E
+/// compares the sequence and leaves its pixels out.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn h264_refused_after_shown_pictures_continues_like_the_bridge_alone() {
+    for name in ["FM1_FT_E.264", "sp1_bt_a.h264", "sp2_bt_b.h264"] {
+        let path = format!("../test-data/conformance/h264/fate/{name}");
+        let (info, packets) = inputs(&path);
+        let mut timed = packets.clone();
+        for (i, packet) in timed.iter_mut().enumerate() {
+            packet.pts = Some(i as i64);
+        }
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        let mut cases = vec![(
+            "timed",
+            tolerant_records(&mut video, &timed),
+            bridge_player(&info, &timed),
+        )];
+        assert_eq!(video.backend(), "ffmpeg", "{name}");
+        let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(&path);
+        let (result, backend, got) = media_worker_records(&full);
+        result.unwrap();
+        assert_eq!(backend, "ffmpeg", "{name}");
+        cases.push(("media worker", got, bridge_player(&info, &packets)));
+        for (case, mut got, mut want) in cases {
+            if name == "FM1_FT_E.264" {
+                for record in got.iter_mut().chain(want.iter_mut()) {
+                    record.5.clear();
+                }
+            }
+            assert_eq!(got.len(), want.len(), "{name} {case}");
+            assert_eq!(got, want, "{name} {case}");
+        }
+    }
+}
+
+/// Transport streams time only the first access unit of each PES; a
+/// refusal on an untimed packet with nothing shown yet must replay the
+/// whole history (CAFI1 is refused on its first picture).
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn h264_mixed_timestamps_refused_before_anything_shown_play_like_the_bridge() {
+    let (info, mut packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    for (i, p) in packets.iter_mut().enumerate() {
+        p.pts = (i % 2 == 0).then_some(i as i64 * 10);
+    }
+    let want = bridge_player(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "ffmpeg");
+    assert_eq!(got.len(), want.len());
+    assert_eq!(got, want);
+}
+
+/// An in-scope stream followed at an IDR by an out-of-scope one: rpv-h264sw
+/// refuses the IDR picture only on the next send, with pictures of the
+/// previous GOP still pending, so those must replay into the bridge too.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn h264_refused_idr_keeps_the_previous_gop_tail() {
+    let (info, a) = inputs("rpv-h264sw/tests/data/synth-high8-cabac.h264");
+    let (_, b) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    let mut d = rpv_h264sw::Decoder::new(&info).unwrap();
+    let mut order = Vec::new();
+    for (i, p) in a.iter().enumerate() {
+        d.send(&with_pts(p, i as i64)).unwrap();
+        while let Some(f) = d.receive().unwrap() {
+            order.push((f.pts, record(f).5));
+        }
+    }
+    d.finish().unwrap();
+    while let Some(f) = d.receive().unwrap() {
+        order.push((f.pts, record(f).5));
+    }
+    let mut packets = a.clone();
+    for (rank, (index, _)) in order.iter().enumerate() {
+        packets[*index as usize].pts = Some(rank as i64 * 10);
+    }
+    let n = packets.len();
+    packets.extend(
+        b.iter()
+            .enumerate()
+            .map(|(i, p)| with_pts(p, (n + i) as i64 * 10)),
+    );
+    assert!(packets[n].keyframe);
+    let a_hashes: Vec<String> = order.into_iter().map(|o| o.1).collect();
+    let in_a = |r: &[Record]| r.iter().filter(|r| a_hashes.contains(&r.5)).count();
+    let want = bridge_player(&info, &packets);
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "ffmpeg");
+    assert_eq!(in_a(&want), a_hashes.len());
+    assert_eq!(in_a(&got), a_hashes.len());
+    assert_eq!(got, want);
+}
+
+/// Frame threads report a corrupt picture up to a few sends late, after
+/// the next keyframe was accepted; recovery must not drop that keyframe's
+/// GOP (nor when one thread reports it on the keyframe's own send).
+#[test]
+fn h264_corrupt_picture_before_a_keyframe_keeps_the_next_gop() {
+    for path in [
+        "../test-data/conformance/h264/fate/MIDR_MW_D.264",
+        "../test-data/conformance/h264/fate/BA_MW_D.264",
+    ] {
+        let (info, mut packets) = inputs(path);
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.pts = Some(i as i64);
+        }
+        let keys: Vec<usize> = (0..packets.len())
+            .filter(|&i| packets[i].keyframe)
+            .collect();
+        let k = *keys.iter().find(|&&k| k >= 6).unwrap();
+        let end = keys
+            .iter()
+            .find(|&&e| e > k)
+            .map_or(i64::MAX, |&e| e as i64);
+        let clean = expected(&info, &packets);
+        let gop = |r: &[Record]| -> Vec<Record> {
+            r.iter()
+                .filter(|r| r.0 >= k as i64 && r.0 < end)
+                .cloned()
+                .collect()
+        };
+        let want = gop(&clean);
+        assert!(!want.is_empty());
+        for back in 1..=8usize {
+            let mut bad = packets.clone();
+            let data = &mut bad[k - back].data;
+            let mut x = 0x1234_5678u32;
+            let from = data.len() / 3;
+            for b in &mut data[from..] {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (x >> 24) as u8;
+            }
+            let mut video = Video::new(&info, None).unwrap();
+            let got = tolerant_records(&mut video, &bad);
+            assert_eq!(video.backend(), "native");
+            assert_eq!(
+                gop(&got),
+                want,
+                "{path}: corrupt {back} before keyframe {k}"
+            );
+            assert!(
+                got.windows(2).all(|w| w[0].0 < w[1].0),
+                "{path}: pictures repeated or out of order"
+            );
+            // At most rpv-h264sw's error delay (4 threads + 2) is re-sent.
+            assert!(
+                video.restart_packets <= 6,
+                "{path}: {}",
+                video.restart_packets
+            );
+        }
+    }
+}
+
+/// A corrupt packet in the middle of a GOP: recovery waits for the next
+/// keyframe without decoding the GOP again (the restart only helps a
+/// keyframe sent after the damage, within the decoder's error delay).
+#[test]
+fn corrupt_packet_mid_gop_is_not_decoded_again() {
+    for (path, corrupt) in [
+        ("../test-data/h264.mkv", 40),
+        ("../test-data/conformance/h264/fate/BA_MW_D.264", 45),
+        ("../test-data/conformance/h264/fate/MIDR_MW_D.264", 95),
+        ("../test-data/hevc.mkv", 36),
+        ("../test-data/av1.mkv", 36),
+    ] {
+        let (info, mut packets) = inputs(path);
+        if packets[0].pts.is_none() {
+            for (i, p) in packets.iter_mut().enumerate() {
+                p.pts = Some(i as i64);
+            }
+        }
+        let data = &mut packets[corrupt].data;
+        let mut x = 0x1234_5678u32;
+        let from = data.len() / 3;
+        for b in &mut data[from..] {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (x >> 24) as u8;
+        }
+        let mut video = Video::new(&info, None).unwrap();
+        let got = tolerant_records(&mut video, &packets);
+        assert_eq!(video.backend(), "native", "{path}");
+        assert_eq!(video.restart_packets, 0, "{path}");
+        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{path}");
+    }
+}
+
+/// AVI carries only decode timestamps and transport streams time only the
+/// first access unit of a PES: a picture without pts takes, like the
+/// bridge's best-effort timestamp, the dts of the access unit decoded when
+/// FFmpeg outputs it, which stays in display order with B-frames too.
+#[test]
+fn pictures_without_pts_take_the_bridges_timestamps() {
+    for (name, codec) in [
+        ("gen-h264-mp3vbr.avi", "H.264"),
+        ("h5-review/h264-bframes.avi", "H.264 B-frames"),
+        ("h5-review/hevc-g20.avi", "HEVC B-frames"),
+        // No VUI reorder hint: the delay is the reorder seen, not the DPB size.
+        ("h5-review/ba-novui.avi", "H.264 without VUI"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data")
+            .join(name);
+        let (result, backend, got) = media_worker_records(&path);
+        result.unwrap();
+        assert_eq!(backend, "native", "{codec}");
+        let (info, packets) = inputs_path(&path);
+        assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
+        let want = bridge_player(&info, &packets);
+        assert_eq!(got.len(), want.len(), "{codec}");
+        // The bridge drains its last pictures without a timestamp (0); they
+        // continue the decoded spacing here instead.
+        let tail = want.iter().rev().take_while(|r| r.0 == 0).count();
+        let shown = want.len() - tail;
+        assert!(shown > 1, "{codec}");
+        assert_eq!(got[..shown], want[..shown], "{codec}");
+        for (g, w) in got[shown..].iter().zip(&want[shown..]) {
+            assert_eq!(
+                (g.1, g.2, &g.3, g.4, &g.5),
+                (w.1, w.2, &w.3, w.4, &w.5),
+                "{codec}"
+            );
+        }
+        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{codec}");
+    }
+    let (info, mut packets) = inputs("../test-data/ts-h264-aac.ts");
+    for p in packets.iter_mut().skip(1).step_by(2) {
+        p.pts = None;
+        p.dts = None;
+    }
+    let mut video = Video::new(&info, None).unwrap();
+    let got = tolerant_records(&mut video, &packets);
+    assert_eq!(video.backend(), "native");
+    assert_eq!(got, bridge_player(&info, &packets), "TS");
+}
+
+/// Frames of one GOP in `records`, by the timestamps of its first packet
+/// and of the next keyframe.
+fn gop_of(packets: &[Packet], key: usize, records: &[Record]) -> Vec<Record> {
+    let start = packets[key].pts.unwrap();
+    let end = packets[key + 1..]
+        .iter()
+        .find(|p| p.keyframe)
+        .map_or(i64::MAX, |p| p.pts.unwrap());
+    records
+        .iter()
+        .filter(|r| r.0 >= start && r.0 < end)
+        .cloned()
+        .collect()
+}
+
+fn scrambled(packets: &[Packet], index: usize) -> Vec<Packet> {
+    let mut bad = packets.to_vec();
+    let data = &mut bad[index].data;
+    let mut x = 0x1234_5678u32;
+    let from = data.len() / 3;
+    for b in &mut data[from..] {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (x >> 24) as u8;
+    }
+    bad
+}
+
+/// rpv-hevcsw batches access units up to a keyframe, so a damaged batch
+/// fails on the keyframe's own send: that keyframe's GOP must still play.
+#[test]
+fn hevc_damaged_batch_reported_on_the_keyframe_keeps_its_gop() {
+    let (info, packets) = inputs("../test-data/h5-review/hevc-g20.mkv");
+    let keys: Vec<usize> = (0..packets.len())
+        .filter(|&i| packets[i].keyframe)
+        .collect();
+    assert_eq!(keys, [0, 17, 37, 57]);
+    let clean = expected(&info, &packets);
+    let want = gop_of(&packets, 37, &clean);
+    assert_eq!(want.len(), 20);
+    for back in [1, 2, 4, 8] {
+        let bad = scrambled(&packets, 37 - back);
+        let mut video = Video::new(&info, None).unwrap();
+        let got = tolerant_records(&mut video, &bad);
+        assert_eq!(video.backend(), "native");
+        assert_eq!(gop_of(&packets, 37, &got), want, "corrupt {}", 37 - back);
+        assert!(
+            got.windows(2).all(|w| w[0].0 < w[1].0),
+            "corrupt {}",
+            37 - back
+        );
+    }
+}
+
+/// Finishing the damaged decoder flushes its reorder buffer: a P picture of
+/// the GOP being restarted comes out before its B pictures and must not
+/// hide them (1080p, so the error arrives late; timing varies, so repeated).
+#[test]
+fn h264_restart_keeps_the_b_pictures_of_the_restarted_gop() {
+    let (info, packets) = inputs("../test-data/h5-review/h264-1080-g12.mkv");
+    let clean = expected(&info, &packets);
+    for key in [12, 24, 36] {
+        let want = gop_of(&packets, key, &clean);
+        for round in 0..3 {
+            for back in [1, 2] {
+                let bad = scrambled(&packets, key - back);
+                let mut video = Video::new(&info, None).unwrap();
+                let got = tolerant_records(&mut video, &bad);
+                assert_eq!(
+                    gop_of(&packets, key, &got),
+                    want,
+                    "keyframe {key}, corrupt {}, round {round}",
+                    key - back
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn with_pts(packet: &Packet, pts: i64) -> Packet {
+    Packet {
+        pts: Some(pts),
+        ..packet.clone()
+    }
+}
+
+/// What the player showed before rpv-h264sw: the facade on the bridge,
+/// skipping packets the bridge reports as corrupt like the media worker.
+fn bridge_player(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
+    let mut video = Video::new(info, None).unwrap();
+    video.inner = super::Decoder::Cpu(super::Software::oracle(info).unwrap());
+    tolerant_records(&mut video, packets)
+}
+
+/// Pictures of `path` through the player's media worker until EOF, and the
+/// backend that decoded them.
+fn media_worker_records(path: &Path) -> (Result<()>, &'static str, Vec<Record>) {
+    let mut media = crate::playback::Decoder::open(path).unwrap();
+    let mut got = Vec::new();
+    let mut pumps = 0usize;
+    let result = loop {
+        while let Some(frame) = media.pending.pop_front() {
+            let Frame::Cpu(frame) = frame else {
+                panic!("CPU-only media proof")
+            };
+            got.push(record(frame));
+        }
+        if media.eof {
+            break Ok(());
+        }
+        if let Err(e) = media.pump(1_000_000.0, false, 1) {
+            break Err(e);
+        }
+        pumps += 1;
+        assert!(pumps < 1_000_000, "{}: no EOF", path.display());
+    };
+    (
+        result,
+        media.video.as_ref().expect("video stream").backend(),
+        got,
+    )
+}
+
+/// Every pinned H.264 conformance vector through the player's media worker:
+/// in-scope streams stay on rpv-h264sw (4 frame threads) and equal the
+/// direct crate with one thread, which the sweep proves equal to FFmpeg;
+/// field, FMO and SP/SI streams replay into the bridge and equal its own
+/// output (FM1_FT_E in sequence only, as the bridge alone differs between
+/// its own runs); monochrome (no gray format in rpv-core) reaches the bridge and is
+/// refused there. `RPV_H264SW_YAMATO=<chunk index>` adds a real Hi10p
+/// episode chunk, compared with the complete FFmpeg framemd5 of the episode
+/// (segments under `RPV_H264SW_YAMATO_DIR`, default this checkout's target).
+#[test]
+#[ignore = "external: pinned H.264 corpus, Yamato chunks and /usr/bin/ffmpeg oracles"]
+fn h264_vectors_through_the_media_worker_equal_the_crate_or_the_bridge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = include_str!("../../../scripts/conformance.sha256");
+    let mut cases = Vec::new();
+    for prefix in [
+        "test-data/conformance/h264/fate/",
+        "test-data/conformance/h264/fate/FRext/",
+    ] {
+        let manifest: String = manifest
+            .lines()
+            .filter_map(|line| {
+                let (hash, path) = line.split_once("  ")?;
+                let name = path.strip_prefix(prefix)?;
+                (!name.contains('/') && name != "md5sum").then(|| format!("{hash}  {name}\n"))
+            })
+            .collect();
+        cases.extend(corpus::verify_corpus(&root.join(prefix), &manifest).unwrap());
+    }
+    assert_eq!(cases.len(), 195, "pinned H.264 corpus membership");
+    let (mut native, mut bridged, mut refused, mut frames) = (0, 0, 0, 0);
+    let mut mismatched = Vec::new();
+    for path in &cases {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let (result, backend, mut got) = media_worker_records(path);
+        let (info, packets) = inputs_path(path);
+        if backend == "native" {
+            result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(got, expected(&info, &packets), "{name}");
+            native += 1;
+        } else if let Err(e) = &result {
+            assert!(
+                matches!(e, Error::Unsupported(m) if m.starts_with("pixel format")),
+                "{name}: {e:?}"
+            );
+            assert!(got.is_empty(), "{name}");
+            refused += 1;
+            println!("{name}: refused by the bridge ({e:?})");
+            continue;
+        } else {
+            let mut want = bridge_player(&info, &packets);
+            if name == "FM1_FT_E.264" {
+                // The bridge alone conceals FMO differently from run to run.
+                for record in got.iter_mut().chain(want.iter_mut()) {
+                    record.5.clear();
+                }
+            }
+            if got != want {
+                println!(
+                    "{name}: bridge fallback {} frames, bridge alone {}",
+                    got.len(),
+                    want.len()
+                );
+                mismatched.push(name.clone());
+            }
+            bridged += 1;
+        }
+        frames += got.len();
+        println!("{name}: {backend}, {} frames equal", got.len());
+    }
+    println!(
+        "{} files: {native} native, {bridged} bridge fallback, {refused} refused; {frames} frames equal",
+        cases.len()
+    );
+    assert!(native >= 109, "too few H.264 vectors on the own decoder");
+    assert!(
+        mismatched.is_empty(),
+        "bridge fallback differs: {mismatched:?}"
+    );
+    if let Ok(chunk) = std::env::var("RPV_H264SW_YAMATO") {
+        let base = std::env::var_os("RPV_H264SW_YAMATO_DIR").map_or_else(
+            || root.join("target/h264-software-20261109/yamato-segmented"),
+            std::path::PathBuf::from,
+        );
+        let segments: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("segments.json")).unwrap())
+                .unwrap();
+        let segment = &segments["segments"][chunk.parse::<usize>().unwrap()];
+        let first = segment["first_frame"].as_u64().unwrap() as usize;
+        let count = segment["pictures"].as_u64().unwrap() as usize;
+        let want: Vec<String> = std::fs::read_to_string(base.join("run/ffmpeg-full/full.framemd5"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .skip(first)
+            .take(count)
+            .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+            .collect();
+        let path = std::path::PathBuf::from(segment["file"].as_str().unwrap());
+        let start = std::time::Instant::now();
+        let (result, backend, got) = media_worker_records(&path);
+        let seconds = start.elapsed().as_secs_f64();
+        result.unwrap();
+        assert_eq!(backend, "native");
+        assert_eq!(got.len(), count, "Yamato chunk {chunk}: frame count");
+        let different = got.iter().zip(&want).filter(|(g, w)| &g.5 != *w).count();
+        assert_eq!(different, 0, "Yamato chunk {chunk}");
+        println!(
+            "Yamato chunk {chunk}: {count} frames equal to FFmpeg through the media worker, {:.1} fps",
+            count as f64 / seconds
+        );
+    }
+}
+
+/// rpv-h264sw reports a picture when the next access unit starts, so an
+/// Unsupported picture shows up while the following packet is sent. In an
+/// intra-only stream that packet is a keyframe as well: the replay must
+/// still hold the packet before it, or the bridge never sees that picture.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn h264_unsupported_picture_reported_on_the_next_keyframe_is_replayed() {
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAMA1_Sony_C.jsv");
+    assert!(packets.iter().all(|p| p.keyframe));
+    let mut bridge = BridgeVideoDecoder::new(&info).unwrap();
+    let mut want = Vec::new();
+    for packet in &packets {
+        bridge.send(packet).unwrap();
+        while let Some(frame) = bridge.receive().unwrap() {
+            want.push(record(frame));
+        }
+    }
+    bridge.finish().unwrap();
+    while let Some(frame) = bridge.receive().unwrap() {
+        want.push(record(frame));
+    }
+    let mut video = Video::new(&info, None).unwrap();
+    assert_eq!(video.backend(), "native");
+    let got = facade_records(&mut video, &packets);
+    assert_eq!(video.backend(), "ffmpeg");
+    assert_eq!(got, want);
+}
+
+/// Records after a seek: `packets[..cut]` played, a flush, then
+/// `packets[from..]` to the end.
+fn seek_records(video: &mut Video, packets: &[Packet], cut: usize, from: usize) -> Vec<Record> {
+    let mut got = Vec::new();
+    for packet in &packets[..cut] {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.flush();
+    got.clear();
+    for packet in &packets[from..] {
+        video.send(packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            got.push(record(frame));
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        got.push(record(frame));
+    }
+    got
+}
+
+/// Whether an Annex B packet carries an IDR slice.
+fn has_idr(data: &[u8]) -> bool {
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x9f == 5)
+}
+
+/// Demuxers flag plain I pictures as keyframes, so a seek lands on one
+/// that is no IDR. The native decoder resumes there like the bridge
+/// instead of showing nothing until the next IDR (or the end, when the
+/// stream has no other).
+#[test]
+fn h264_seek_to_a_non_idr_keyframe_resumes_like_the_bridge() {
+    for name in [
+        "BA1_Sony_D.jsv",
+        "CABA1_Sony_D.jsv",
+        "FRext/HPCV_BRCM_A.264",
+    ] {
+        let (info, mut packets) = inputs(&format!("../test-data/conformance/h264/fate/{name}"));
+        // Timed by decode order only, like AVI.
+        for (i, packet) in packets.iter_mut().enumerate() {
+            packet.pts = None;
+            packet.dts = Some(i as i64);
+        }
+        let from = (packets.len() / 2..packets.len())
+            .find(|&i| packets[i].keyframe)
+            .unwrap();
+        assert!(
+            !has_idr(&packets[from].data),
+            "{name}: the seek lands on an IDR"
+        );
+        let cut = (from + 5).min(packets.len());
+        let mut video = Video::new(&info, None).unwrap();
+        assert_eq!(video.backend(), "native");
+        let got = seek_records(&mut video, &packets, cut, from);
+        assert_eq!(video.backend(), "native", "{name}");
+        let mut bridge = Video::new(&info, None).unwrap();
+        bridge.inner = super::Decoder::Cpu(super::Software::oracle(&info).unwrap());
+        let want = seek_records(&mut bridge, &packets, cut, from);
+        assert!(!want.is_empty(), "{name}");
+        assert_eq!(got.len(), want.len(), "{name}: frames after the seek");
+        // The bridge stamps 0 on the pictures it drains at the end.
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got.5, want.5, "{name}: picture {i}");
+            if want.0 != 0 {
+                assert_eq!(got.0, want.0, "{name}: timestamp of picture {i}");
+            }
+        }
+    }
 }

@@ -87,6 +87,7 @@ pub struct MkvDemuxer {
     tracks: Vec<Track>,
     streams: Vec<StreamInfo>,
     attachments: Vec<Attachment>,
+    chapters: Vec<Chapter>,
     segment_start: u64,
     segment_end: u64,
     first_cluster: u64,
@@ -98,6 +99,8 @@ pub struct MkvDemuxer {
     seek_stream: Option<u32>,
     scale: u64,
     duration: Option<Duration>,
+    /// First audio or video timestamp of the first cluster, in ticks, when above zero.
+    start: Option<i64>,
     /// Next top-level element to read once the current cluster is done.
     top: u64,
     cluster: Option<Cluster>,
@@ -276,6 +279,7 @@ impl MkvDemuxer {
             tracks: vec![],
             streams: vec![],
             attachments: vec![],
+            chapters: vec![],
             segment_start: segment.data,
             segment_end: segment.end,
             first_cluster: segment.end,
@@ -284,6 +288,7 @@ impl MkvDemuxer {
             seek_stream: None,
             scale: 1_000_000,
             duration: None,
+            start: None,
             top: segment.end,
             cluster: None,
             cursor: 0,
@@ -364,7 +369,99 @@ impl MkvDemuxer {
         }
         this.cues.sort_unstable_by_key(|c| c.0);
         this.top = this.first_cluster;
+        this.start = this.first_ticks().filter(|&ticks| ticks > 0);
+        if let (Some(start), Some(duration)) = (this.start_time(), this.duration)
+            && this.duration_is_end_time(duration)
+        {
+            this.duration = Some(duration.saturating_sub(start));
+        }
         Ok(this)
+    }
+    /// Muxers disagree on `Duration` when the clock does not start at zero: FFmpeg writes
+    /// the end time, mkvmerge (`--split ... --link`, `--sync`) the length. Cue times are on
+    /// the absolute clock, so a Duration that reaches the last cue is an end time; one that
+    /// falls short of it, or a file without Cues, is a length, as FFmpeg reads it.
+    fn duration_is_end_time(&self, duration: Duration) -> bool {
+        self.cues.last().is_some_and(|&(time, _, _)| {
+            duration.as_nanos() >= time.max(0) as u128 * self.scale as u128
+        })
+    }
+    /// FFmpeg's `start_time`: the earliest audio or video block of the first cluster. A
+    /// `CodecDelay` moves the packet earlier but its priming is never heard, so, as in FFmpeg,
+    /// the block time itself is where sound starts. Only block headers are read.
+    fn first_ticks(&mut self) -> Option<i64> {
+        let (cluster, _) = header(&mut self.input, self.first_cluster, self.segment_end).ok()?;
+        if cluster.id != CLUSTER {
+            return None;
+        }
+        let mut wanted: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.info.kind, StreamKind::Video | StreamKind::Audio))
+            .map(|t| t.number)
+            .collect();
+        let (mut time, mut first, mut at) = (0i64, None::<i64>, cluster.data);
+        for _ in 0..256 {
+            if wanted.is_empty() {
+                break;
+            }
+            let Ok((e, truncated)) = header(&mut self.input, at, cluster.end) else {
+                break;
+            };
+            if LEVEL1.contains(&e.id) || truncated || e.unknown || e.end <= at {
+                break;
+            }
+            at = e.end;
+            let block = match e.id {
+                TIMESTAMP => {
+                    time = uint(&self.input.read(e.data, e.end - e.data).ok()?).ok()? as i64;
+                    continue;
+                }
+                0xa3 => e,
+                0xa0 => {
+                    let mut child_at = e.data;
+                    let mut found = None;
+                    while child_at < e.end {
+                        let Ok((child, bad)) = header(&mut self.input, child_at, e.end) else {
+                            break;
+                        };
+                        if bad || child.unknown || child.end <= child_at {
+                            break;
+                        }
+                        child_at = child.end;
+                        if child.id == 0xa1 {
+                            found = Some(child);
+                            break;
+                        }
+                    }
+                    let Some(block) = found else {
+                        continue;
+                    };
+                    block
+                }
+                _ => continue,
+            };
+            let Ok(bytes) = self
+                .input
+                .read(block.data, (block.end - block.data).min(11))
+            else {
+                break;
+            };
+            let mut cursor = 0;
+            let Ok((number, _)) = vint(&bytes, &mut cursor, false) else {
+                continue;
+            };
+            let Some(rel) = bytes.get(cursor..cursor + 2) else {
+                continue;
+            };
+            let Some(position) = wanted.iter().position(|&n| n == number) else {
+                continue;
+            };
+            wanted.swap_remove(position);
+            let pts = time + i16::from_be_bytes([rel[0], rel[1]]) as i64;
+            first = Some(first.map_or(pts, |f| f.min(pts)));
+        }
+        first
     }
     /// Handles one metadata element; only Info and Tracks are essential, the rest degrade silently.
     fn top_level(&mut self, at: u64, e: Element, meta: &mut Meta) -> Result<()> {
@@ -394,7 +491,7 @@ impl MkvDemuxer {
                         }
                     }
                     if let (Some(target), Some(position)) = (target, position)
-                        && [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES].contains(&target)
+                        && [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES, CHAPTERS].contains(&target)
                     {
                         meta.seeks.push((target, position));
                     }
@@ -431,6 +528,13 @@ impl MkvDemuxer {
                 }
             }
             ATTACHMENTS => self.read_attachments(e),
+            CHAPTERS => {
+                if e.end - e.data <= MAX_ELEMENT
+                    && let Ok(data) = self.input.read(e.data, e.end - e.data)
+                {
+                    self.chapters = read_chapters(&data);
+                }
+            }
             CUES => {
                 if let Ok(data) = self.input.read(e.data, e.end - e.data) {
                     let _ = self.read_cues(&data);
@@ -551,7 +655,12 @@ impl MkvDemuxer {
         let mut running = Some(0i64);
         for (lace, size) in sizes.into_iter().enumerate() {
             let payload = take(data, &mut at, size)?;
-            let bytes = decode(&track.encodings, payload)?;
+            let mut bytes = decode(&track.encodings, payload)?;
+            if track.codec_id.starts_with("A_WAVPACK4")
+                && let Some(blocks) = wavpack_blocks(&bytes, &track.info.extradata)
+            {
+                bytes = blocks;
+            }
             let lace = lace as i128;
             let (offset, explicit) = match block_duration {
                 Some(d) => {
@@ -730,8 +839,15 @@ impl Demuxer for MkvDemuxer {
     fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
+    fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    fn start_time(&self) -> Option<Duration> {
+        self.start
+            .map(|ticks| Duration::from_nanos((ticks as u64).saturating_mul(self.scale)))
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
@@ -881,6 +997,66 @@ impl Demuxer for MkvDemuxer {
     }
 }
 /// Reads an EBML signed integer (two's complement in its declared width).
+/// Chapters of the edition marked default, else the first edition: the top-level atoms that are
+/// neither hidden nor disabled, named by the first string of their first `ChapterDisplay`.
+/// Times are nanoseconds on the segment clock, whatever the `TimestampScale`.
+fn read_chapters(data: &[u8]) -> Vec<Chapter> {
+    let editions: Vec<&[u8]> = elements(data)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| *id == 0x45b9)
+        .map(|(_, body)| body)
+        .collect();
+    let flag = |body: &[u8], wanted: u64| {
+        elements(body)
+            .unwrap_or_default()
+            .iter()
+            .find(|(id, _)| *id == wanted)
+            .and_then(|(_, value)| uint(value).ok())
+    };
+    let Some(edition) = editions
+        .iter()
+        .find(|e| flag(e, 0x45db) == Some(1))
+        .or(editions.first())
+    else {
+        return vec![];
+    };
+    let mut chapters = Vec::new();
+    for (id, atom) in elements(edition).unwrap_or_default() {
+        if id != 0xb6 || chapters.len() >= 4096 {
+            continue;
+        }
+        let (mut start, mut end, mut name) = (None, None, None);
+        let (mut hidden, mut enabled) = (false, true);
+        for (id, value) in elements(atom).unwrap_or_default() {
+            match id {
+                0x91 => start = uint(value).ok(),
+                0x92 => end = uint(value).ok(),
+                0x98 => hidden = uint(value).is_ok_and(|v| v != 0),
+                0x4598 => enabled = uint(value).map_or(true, |v| v != 0),
+                0x80 if name.is_none() => {
+                    name = elements(value)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|(id, _)| *id == 0x85)
+                        .map(|(_, s)| text(s));
+                }
+                _ => (),
+            }
+        }
+        let Some(start) = start.filter(|_| !hidden && enabled) else {
+            continue;
+        };
+        chapters.push(Chapter {
+            start: Duration::from_nanos(start),
+            end: end.filter(|&e| e > start).map(Duration::from_nanos),
+            name: name.unwrap_or_default(),
+        });
+    }
+    chapters.sort_by_key(|c| c.start);
+    chapters
+}
+
 fn signed(data: &[u8]) -> Option<i64> {
     if data.is_empty() || data.len() > 8 {
         return None;
@@ -1077,6 +1253,11 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                 bit_rate: u64::from(u32::from_le_bytes(
                     info.extradata[8..12].try_into().unwrap(),
                 )) * 8,
+                // FFmpeg reads WAVEFORMATEX `wBitsPerSample`, or assumes 8 without it.
+                bits_per_sample: info
+                    .extradata
+                    .get(14..16)
+                    .map_or(8, |b| u32::from(u16::from_le_bytes([b[0], b[1]]))),
             }
         } else {
             AudioCoding::default()
@@ -1120,6 +1301,42 @@ fn decode(encodings: &[Encoding], payload: &[u8]) -> Result<Vec<u8>> {
         };
     }
     Ok(data)
+}
+/// Rebuilds the complete WavPack blocks of one frame from Matroska's stripped form, as
+/// FFmpeg's reader does: the sample count once, then per block its flags, checksum and, when
+/// the frame holds several blocks, their size. Malformed frames are left for the decoder to
+/// reject.
+fn wavpack_blocks(data: &[u8], extradata: &[u8]) -> Option<Vec<u8>> {
+    let version = extradata.get(..2)?;
+    let le32 = |data: &[u8]| u32::from_le_bytes(data[..4].try_into().unwrap());
+    let samples = data.get(..4)?;
+    if data.len() < 12 {
+        return None;
+    }
+    let mut rest = &data[4..];
+    let mut out = Vec::with_capacity(data.len() + 64);
+    while rest.len() >= 8 {
+        let (flags, crc) = (&rest[..4], &rest[4..8]);
+        rest = &rest[8..];
+        let size = if le32(flags) & 0x1800 != 0x1800 {
+            let size = le32(rest.get(..4)?) as usize;
+            rest = &rest[4..];
+            size
+        } else {
+            rest.len()
+        };
+        let body = rest.get(..size)?;
+        out.extend_from_slice(b"wvpk");
+        out.extend_from_slice(&(size as u32 + 24).to_le_bytes());
+        out.extend_from_slice(version);
+        out.extend_from_slice(&[0; 10]);
+        out.extend_from_slice(samples);
+        out.extend_from_slice(flags);
+        out.extend_from_slice(crc);
+        out.extend_from_slice(body);
+        rest = &rest[size..];
+    }
+    Some(out)
 }
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {

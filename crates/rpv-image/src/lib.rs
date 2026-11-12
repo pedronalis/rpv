@@ -126,9 +126,31 @@ pub enum Filter {
     Bilinear,
     CatmullRom,
     Lanczos3,
+    /// Polar Catmull-Rom (radial cubic, radius 2). Not separable:
+    /// separable consumers use [`Filter::separable`].
+    PolarCubic,
+}
+impl Filter {
+    /// The separable kernel used wherever a polar filter cannot apply
+    /// (one-axis scaling, 4:2:2/4:4:0 chroma).
+    pub fn separable(self) -> Filter {
+        match self {
+            Filter::PolarCubic => Filter::CatmullRom,
+            other => other,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneMap {
     Bt2390,
     Spline,
+}
+/// What the tone curve is applied to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneDomain {
+    /// Each linear channel independently (shifts hue and saturation of highlights).
+    Channel,
+    /// Intensity of IPT (PQ-encoded LMS), as libplacebo: hue is kept and
+    /// chroma follows the intensity hull; out-of-gamut colors clip at encoding.
+    Ipt,
 }

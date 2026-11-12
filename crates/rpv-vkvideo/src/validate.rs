@@ -222,13 +222,16 @@ mod tests {
                 idr_pic_id: 0,
                 PicOrderCnt: [0; 2],
             },
+            slices: Vec::new(),
             bitstream: vec![0, 0, 1, 0x65, 0x88],
             offsets: vec![0],
             slot: 1,
             references: Vec::new(),
             pts: 0,
             missing: false,
+            keyframe: false,
             recovery: None,
+            x264_build: None,
         }
     }
     #[test]

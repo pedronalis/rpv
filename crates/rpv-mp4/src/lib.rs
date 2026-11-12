@@ -142,6 +142,10 @@ pub struct Mp4Demuxer {
     trex: BTreeMap<u32, Defaults>,
     /// After a seek: video samples before this index precede the keyframe and are skipped.
     skip_video_before: usize,
+    /// The iTunes `covr` picture, which the player shows for an audio-only file.
+    attachments: Vec<Attachment>,
+    /// FFmpeg's `start_time` when above zero, e.g. after an initial empty edit.
+    start: Option<Duration>,
 }
 fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
     let bytes = input.read(at, (input.len - at).min(16))?;
@@ -276,12 +280,18 @@ impl Mp4Demuxer {
             samples.append(&mut t.samples);
         }
         let samples = interleave(samples, &streams);
-        let duration = (ticks > 0 && ticks != u64::MAX && ticks != u32::MAX as u64).then(|| {
-            Duration::new(
-                ticks / scale as u64,
-                ((ticks % scale as u64) * 1_000_000_000 / scale as u64) as u32,
-            )
-        });
+        let mut duration =
+            (ticks > 0 && ticks != u64::MAX && ticks != u32::MAX as u64).then(|| {
+                Duration::new(
+                    ticks / scale as u64,
+                    ((ticks % scale as u64) * 1_000_000_000 / scale as u64) as u32,
+                )
+            });
+        let start = start_time(&samples, &streams);
+        if let (Some(start), Some(end)) = (start, duration) {
+            // The movie timeline starts at zero, so its duration is where the file ends.
+            duration = Some(end.saturating_sub(start));
+        }
         Ok(Self {
             input,
             streams,
@@ -295,6 +305,8 @@ impl Mp4Demuxer {
             remaining: MAX_SAMPLES - count,
             trex,
             skip_video_before: 0,
+            attachments: covr_picture(&movie).into_iter().collect(),
+            start,
         })
     }
     /// Read one top-level header, never the media payload. Fragment indexes are built on demand.
@@ -344,10 +356,13 @@ impl Demuxer for Mp4Demuxer {
         &self.streams
     }
     fn attachments(&self) -> &[Attachment] {
-        &[]
+        &self.attachments
     }
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    fn start_time(&self) -> Option<Duration> {
+        self.start
     }
     fn audio_trim(&self, stream: u32) -> Option<AudioTrim> {
         Mp4Demuxer::audio_trim(self, stream)
@@ -413,11 +428,14 @@ impl Demuxer for Mp4Demuxer {
         }
     }
     fn seek(&mut self, to: Duration, _: SeekMode) -> Result<()> {
+        // Video keyframes decide where playback resumes; an audio-only file (music) seeks on
+        // its first audio track, whose samples are all sync samples.
         let video = self
             .streams
             .iter()
             .find(|s| s.kind == StreamKind::Video)
-            .ok_or_else(|| Error::Unsupported("seek requires a video sync track".into()))?;
+            .or_else(|| self.streams.iter().find(|s| s.kind == StreamKind::Audio))
+            .ok_or_else(|| Error::Unsupported("seek requires a video or audio track".into()))?;
         let (id, video_base) = (video.index, video.time_base);
         let target = to.as_secs_f64();
         // Index fragments until a video sample at or past the target is known; only new samples are checked.
@@ -609,22 +627,14 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     parse_samples(stbl, &mut track)?;
     Ok(track)
 }
-/// Priming samples declared by an Apple `iTunSMPB` string inside `moov/udta/meta/ilst`.
-///
-/// FFmpeg only consumes the priming field (and ignores the remainder/original-sample fields),
-/// so the native path does the same and leaves the tail to normal decoding.
-fn itunsmpb_priming(movie: &[u8]) -> Option<u64> {
-    let Ok(top) = atoms(movie, 0) else {
-        return None;
-    };
-    for udta in top {
+/// Items of every `moov/udta/meta/ilst` list (`meta` with or without its full-box header).
+fn ilst_items(movie: &[u8]) -> Vec<Atom<'_>> {
+    let mut out = Vec::new();
+    for udta in atoms(movie, 0).unwrap_or_default() {
         if &udta.kind != b"udta" {
             continue;
         }
-        let Ok(children) = atoms(udta.data, 0) else {
-            continue;
-        };
-        for meta in children {
+        for meta in atoms(udta.data, 0).unwrap_or_default() {
             if &meta.kind != b"meta" {
                 continue;
             }
@@ -635,48 +645,65 @@ fn itunsmpb_priming(movie: &[u8]) -> Option<u64> {
                     .and_then(|rest| optional(rest, b"ilst").ok().flatten()),
             ];
             for ilst in lists.into_iter().flatten() {
-                let Ok(items) = atoms(ilst, 0) else {
-                    continue;
-                };
-                for item in items {
-                    if &item.kind != b"----" {
-                        continue;
-                    }
-                    let Ok(fields) = atoms(item.data, 0) else {
-                        continue;
-                    };
-                    let mut name = None;
-                    let mut data = None;
-                    for child in fields {
-                        match &child.kind {
-                            b"name" => {
-                                let start = if child.data.len() >= 4 { 4 } else { 0 };
-                                name = child.data.get(start..);
-                            }
-                            b"data" => {
-                                let start = if child.data.len() >= 8 { 8 } else { 0 };
-                                data = child.data.get(start..);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if name != Some(b"iTunSMPB".as_slice()) {
-                        continue;
-                    }
-                    let Some(text) = data.and_then(|data| std::str::from_utf8(data).ok()) else {
-                        continue;
-                    };
-                    let mut fields = text.split_whitespace();
-                    if fields.next().is_some()
-                        && let Some(priming) = fields.next()
-                    {
-                        return u64::from_str_radix(priming, 16).ok();
-                    }
-                }
+                out.extend(atoms(ilst, 0).unwrap_or_default());
             }
         }
     }
+    out
+}
+
+/// Priming samples declared by an Apple `iTunSMPB` string inside `moov/udta/meta/ilst`.
+///
+/// FFmpeg only consumes the priming field (and ignores the remainder/original-sample fields),
+/// so the native path does the same and leaves the tail to normal decoding.
+fn itunsmpb_priming(movie: &[u8]) -> Option<u64> {
+    for item in ilst_items(movie) {
+        if &item.kind != b"----" {
+            continue;
+        }
+        let Ok(fields) = atoms(item.data, 0) else {
+            continue;
+        };
+        let mut name = None;
+        let mut data = None;
+        for child in fields {
+            match &child.kind {
+                b"name" => {
+                    let start = if child.data.len() >= 4 { 4 } else { 0 };
+                    name = child.data.get(start..);
+                }
+                b"data" => {
+                    let start = if child.data.len() >= 8 { 8 } else { 0 };
+                    data = child.data.get(start..);
+                }
+                _ => {}
+            }
+        }
+        if name != Some(b"iTunSMPB".as_slice()) {
+            continue;
+        }
+        let Some(text) = data.and_then(|data| std::str::from_utf8(data).ok()) else {
+            continue;
+        };
+        let mut fields = text.split_whitespace();
+        if fields.next().is_some()
+            && let Some(priming) = fields.next()
+        {
+            return u64::from_str_radix(priming, 16).ok();
+        }
+    }
     None
+}
+
+/// The first picture of the iTunes `covr` item: `data` atoms whose payload follows the
+/// 4 byte type and 4 byte locale.
+fn covr_picture(movie: &[u8]) -> Option<Attachment> {
+    ilst_items(movie)
+        .into_iter()
+        .filter(|item| &item.kind == b"covr")
+        .flat_map(|item| atoms(item.data, 0).unwrap_or_default())
+        .filter(|data| &data.kind == b"data")
+        .find_map(|data| rpv_core::cover::attachment(data.data.get(8..)?))
 }
 
 fn parse_description(
@@ -720,6 +747,8 @@ fn parse_description(
         b"Opus" => Codec::Opus,
         b"fLaC" => Codec::Flac,
         b"alac" => Codec::Alac,
+        b"samr" => Codec::Other("amr_nb".into()),
+        b"sawb" => Codec::Other("amr_wb".into()),
         b"twos" => pcm_by_depth(audio_depth, true)?,
         b"sowt" => pcm_by_depth(audio_depth, false)?,
         b"in24" => Codec::Other("pcm_s24be".into()),
@@ -761,6 +790,13 @@ fn parse_description(
         }
         StreamKind::Subtitle => return Ok(()),
     };
+    // 3GPP TS 26.244 fixes the AMR sample entry's channel count at 2 and its rate field is
+    // not authoritative; FFmpeg's reader forces mono at the codec's rate.
+    match &a.kind {
+        b"samr" => (info.channels, info.sample_rate) = (1, 8000),
+        b"sawb" => (info.channels, info.sample_rate) = (1, 16000),
+        _ => {}
+    }
     let children = a
         .data
         .get(start..)
@@ -1264,6 +1300,28 @@ fn parse_fragment(
 
 // Prefer nearby file positions, switching to DTS when streams diverge by over a second.
 // This bounds decoder lead while retaining the packet order of the comparison oracle.
+/// FFmpeg's `start_time`: the earliest presentation time among the first samples of each
+/// audio and video track, edit-list delays included. Only a positive value is a start.
+fn start_time(samples: &[Sample], streams: &[StreamInfo]) -> Option<Duration> {
+    streams
+        .iter()
+        .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+        .filter_map(|stream| {
+            let pts = samples
+                .iter()
+                .filter(|s| s.stream == stream.index)
+                .take(16)
+                .map(|s| s.pts)
+                .min()?;
+            let tb = stream.time_base;
+            (tb.den > 0 && tb.num > 0)
+                .then(|| pts as i128 * tb.num as i128 * 1_000_000_000 / tb.den as i128)
+        })
+        .min()
+        .filter(|&ns| ns > 0)
+        .map(|ns| Duration::from_nanos(ns.min(u64::MAX as i128) as u64))
+}
+
 fn interleave(samples: Vec<Sample>, streams: &[StreamInfo]) -> Vec<Sample> {
     let n = samples.len();
     let mut tracks: Vec<Vec<Sample>> = (0..streams.len()).map(|_| Vec::new()).collect();
@@ -1344,6 +1402,27 @@ fn valid_sample(data: &[u8], info: &StreamInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_only_files_seek_on_their_audio_track_and_keep_their_cover() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rpv/tests/fixtures/audio-only/cover.m4a");
+        let mut demux = Mp4Demuxer::open(&path).unwrap();
+        assert_eq!(demux.streams().len(), 1);
+        let cover = std::fs::read(path.with_file_name("cover.png")).unwrap();
+        assert_eq!(demux.attachments().len(), 1);
+        assert_eq!(demux.attachments()[0].data, cover);
+        assert_eq!(demux.attachments()[0].mime, "image/png");
+        let base = demux.streams()[0].time_base;
+        demux
+            .seek(Duration::from_millis(200), SeekMode::Keyframe)
+            .unwrap();
+        let first = demux.read_packet().unwrap().unwrap();
+        let at = seconds(first.pts.unwrap(), base);
+        assert!((0.17..=0.2).contains(&at), "{at}");
+        demux.seek(Duration::ZERO, SeekMode::Keyframe).unwrap();
+        let first = demux.read_packet().unwrap().unwrap();
+        assert!(seconds(first.pts.unwrap(), base) <= 0.0);
+    }
     #[test]
     fn nal_validation_tolerates_empty_units_and_short_padding() {
         let info = StreamInfo {

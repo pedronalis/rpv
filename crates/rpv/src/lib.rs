@@ -1,8 +1,8 @@
 pub mod audio;
 pub mod controls;
+mod ffmpeg;
 pub mod hdr_output;
 pub mod image_quality;
-pub mod osd;
 pub mod overlay;
 pub mod planar;
 pub mod playback;
@@ -10,11 +10,16 @@ mod playback_audio;
 mod playback_source;
 pub mod rich_subtitle;
 pub mod selection;
+pub mod settings;
 pub mod subtitle;
 pub mod subtitle_decode;
 pub mod subtitle_vtt;
 pub mod timing;
 pub mod tracks;
+pub mod ui;
+
+#[cfg(test)]
+mod test_allocation;
 
 #[cfg(unix)]
 pub mod hdr_wayland;

@@ -1,6 +1,6 @@
 //! Native Ogg demuxer: pages with CRC and lacing, packets spanning pages, multiplexed and chained
 //! bitstreams (each link has its own headers, codec parameters and timeline), granule timestamps
-//! for Vorbis, Opus, FLAC, Theora and VP8, per-link granule bisection and a summed chain duration.
+//! for Vorbis, Opus, FLAC, Speex, Theora and VP8, per-link granule bisection and a summed chain duration.
 //!
 //! Damaged input degrades instead of failing: a page with a bad CRC is skipped, a cut-off page ends
 //! the stream after the packets already complete, and an unknown codec's packets are ignored.
@@ -24,6 +24,7 @@ enum Kind {
     Vorbis,
     Opus,
     Flac,
+    Speex,
     Theora,
     Vp8,
     Unknown,
@@ -47,6 +48,8 @@ struct Headers {
     need_comments: bool,
     pictures: Vec<Picture>,
     theora: TheoraParams,
+    /// Speex header packets seen so far (header, then comment).
+    speex_seq: u32,
     /// Extradata of a chained link, waiting for the first data packet of that link.
     pending: Option<Vec<u8>>,
 }
@@ -111,6 +114,10 @@ struct Stream {
     eos: bool,
     start_time: Option<i64>,
     pre_skip: u32,
+    /// Samples in one Speex packet (frame size times frames per packet).
+    speex_packet: i64,
+    /// Page where the first data packet of the link starts; earlier pages hold headers.
+    data_start: u64,
     cur_dts: i64,
     final_pts: i64,
     final_duration: i64,
@@ -298,6 +305,7 @@ impl OggDemuxer {
                         continue;
                     }
                     if self.streams[index].header_pending {
+                        self.streams[index].data_start = part.start;
                         self.streams[index].header_pending = false;
                         self.streams[index].headers_known = true;
                         if self.streams[index].link > 0
@@ -379,6 +387,8 @@ impl OggDemuxer {
             eos: page.flags & FLAG_EOS != 0,
             start_time: None,
             pre_skip: 0,
+            speex_packet: 0,
+            data_start: 0,
             cur_dts: 0,
             final_pts: NO_PTS,
             final_duration: 0,
@@ -636,6 +646,7 @@ impl OggDemuxer {
             Kind::Vorbis => vorbis_header(st, data),
             Kind::Opus => opus_header(st, data, page.flags & FLAG_BOS != 0),
             Kind::Flac => flac_header(st, data),
+            Kind::Speex => speex_header(st, data),
             Kind::Theora => theora_header(st, data),
             Kind::Vp8 => vp8_header(st, data),
             Kind::Unknown => {
@@ -654,7 +665,9 @@ impl OggDemuxer {
         page_end: bool,
     ) -> Result<()> {
         let st = &mut self.streams[index];
-        if st.headers_known && is_header_packet(st.kind, data) {
+        // Speex comment packets have no signature; the header pages come before the data.
+        let speex_header_page = st.kind == Kind::Speex && page.start < st.data_start;
+        if st.headers_known && (is_header_packet(st.kind, data) || speex_header_page) {
             return Ok(());
         }
         if st.header_pending {
@@ -662,6 +675,7 @@ impl OggDemuxer {
                 Kind::Vorbis => vorbis_header(st, data)?,
                 Kind::Opus => opus_header(st, data, page.flags & FLAG_BOS != 0)?,
                 Kind::Flac => flac_header(st, data)?,
+                Kind::Speex => speex_header(st, data)?,
                 Kind::Theora => theora_header(st, data)?,
                 Kind::Vp8 => vp8_header(st, data)?,
                 Kind::Unknown => true,
@@ -685,6 +699,7 @@ impl OggDemuxer {
                 Kind::Vorbis => vorbis_packet(st, data, &ctx)?,
                 Kind::Opus => opus_packet(st, data, &ctx)?,
                 Kind::Flac => flac_packet(st, data),
+                Kind::Speex => speex_packet(st, &ctx),
                 Kind::Theora => theora_packet(st, data, &ctx),
                 Kind::Vp8 => vp8_packet(st, data, &ctx),
                 Kind::Unknown => return Ok(()),
@@ -937,6 +952,7 @@ fn is_header_packet(kind: Kind, data: &[u8]) -> bool {
         Kind::Flac => data.starts_with(b"\x7fFLAC") || data.first().is_some_and(|b| b & 0x7f == 4),
         Kind::Theora => data.first().is_some_and(|byte| byte & 0x80 != 0),
         Kind::Vp8 => data.len() >= 6 && data[0] == 0x4f && matches!(data[5], 1 | 2),
+        Kind::Speex => data.starts_with(b"Speex   "),
         Kind::Unknown => false,
     }
 }
@@ -978,6 +994,12 @@ impl Demuxer for OggDemuxer {
     }
     fn attachments(&self) -> &[Attachment] {
         &self.attachments
+    }
+    fn attached_picture(&self, stream: u32) -> Option<&[u8]> {
+        self.attached
+            .iter()
+            .find(|(info, _)| info.index == stream)
+            .map(|(_, packet)| packet.data.as_slice())
     }
     fn duration(&self) -> Option<Duration> {
         self.duration
@@ -1117,6 +1139,7 @@ fn new_info(index: u32, kind: Kind) -> StreamInfo {
         Kind::Flac => Codec::Flac,
         Kind::Theora => Codec::Theora,
         Kind::Vp8 => Codec::Vp8,
+        Kind::Speex => Codec::Other("speex".into()),
         Kind::Unknown => Codec::Other("unknown".into()),
     };
     let stream_kind = match kind {
@@ -1152,6 +1175,8 @@ fn kind_of(data: &[u8]) -> Kind {
         Kind::Theora
     } else if data.starts_with(b"OVP80") {
         Kind::Vp8
+    } else if data.starts_with(b"Speex   ") {
+        Kind::Speex
     } else {
         Kind::Unknown
     }
@@ -1506,6 +1531,48 @@ fn opus_header(st: &mut Stream, data: &[u8], bos: bool) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+/// The Speex header packet, then the comment packet; like FFmpeg, packets after these two
+/// are data even when the header announces extra headers.
+fn speex_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
+    match st.headers.speex_seq {
+        0 => {
+            if data.len() < 68 || !data.starts_with(b"Speex   ") {
+                return Err(invalid("invalid Speex header"));
+            }
+            let field = |at: usize| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let rate = field(36);
+            let channels = field(48);
+            let (size, frames) = (field(56), field(64));
+            if rate <= 0 {
+                return Err(invalid("invalid Speex sample rate"));
+            }
+            if !(1..=2).contains(&channels) {
+                return Err(invalid("invalid Speex channel count"));
+            }
+            if size < 0
+                || frames < 0
+                || i64::from(size) * i64::from(frames) > i64::from(i32::MAX / 256)
+            {
+                return Err(invalid("invalid Speex packet size"));
+            }
+            st.speex_packet = i64::from(size) * i64::from(frames.max(1));
+            if let Some(info) = st.info.as_mut() {
+                info.codec = Codec::Other("speex".into());
+                info.kind = StreamKind::Audio;
+                set_audio(info, rate as u32, channels as u16);
+                info.extradata = data.to_vec();
+            }
+            if st.link > 0 {
+                st.headers.pending = Some(data.to_vec());
+            }
+        }
+        1 => metadata(st, data),
+        _ => return Ok(false),
+    }
+    st.headers.speex_seq += 1;
+    Ok(true)
 }
 
 fn flac_header(st: &mut Stream, data: &[u8]) -> Result<bool> {
@@ -1882,6 +1949,31 @@ fn flac_duration(data: &[u8]) -> i64 {
             .map_or(0, |v| u16::from_be_bytes([v[0], v[1]]) as i64 + 1),
         _ => 0,
     }
+}
+
+/// FFmpeg's Speex timing: every packet lasts the header's packet size, the first page's
+/// granule fixes the start, and the last packet of the final page takes what the granule
+/// leaves.
+fn speex_packet(st: &mut Stream, ctx: &Ctx<'_>) -> (bool, i64) {
+    let size = st.speex_packet;
+    let earlier = size.saturating_mul(ctx.remaining.len() as i64);
+    if ctx.eos
+        && ctx.granule > 0
+        && let Some(last) = st.lastpts
+    {
+        st.final_duration = ctx.granule.saturating_sub(last).saturating_sub(earlier);
+    }
+    if st.lastpts == Some(0) && ctx.granule > 0 {
+        let start = ctx.granule.saturating_sub(earlier.saturating_add(size));
+        st.lastpts = Some(start);
+        st.lastdts = Some(start);
+    }
+    let duration = if ctx.eos && ctx.page_end && st.final_duration != 0 {
+        st.final_duration
+    } else {
+        size
+    };
+    (false, duration)
 }
 
 fn theora_packet(st: &mut Stream, data: &[u8], ctx: &Ctx<'_>) -> (bool, i64) {

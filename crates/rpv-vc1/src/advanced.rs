@@ -606,34 +606,7 @@ fn parse_frame_header_inner(
                 }
             }
             if entry.dquant != 0 {
-                if entry.dquant != 2 {
-                    header.dquantfrm = br.read_bool()?;
-                    if !header.dquantfrm {
-                        header.bits = br.bits_used();
-                        return Ok(header);
-                    }
-                    header.dqprofile = br.read(2)? as u8;
-                    match header.dqprofile {
-                        1 | 2 => {
-                            header.dqsbedge = br.read(2)? as u8;
-                        }
-                        3 => {
-                            header.dqbilevel = br.read_bool()?;
-                            if !header.dqbilevel {
-                                header.halfpq = false;
-                                header.bits = br.bits_used();
-                                return Ok(header);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let pqdiff = br.read(3)?;
-                header.altpq = if pqdiff == 7 {
-                    br.read(5)? as u8
-                } else {
-                    (pq as u32 + pqdiff + 1).min(31) as u8
-                };
+                vop_dquant(&mut br, &mut header, entry, pq)?;
             }
             if entry.vstransform {
                 header.ttmbf = br.read_bool()?;
@@ -697,34 +670,7 @@ fn parse_frame_header_inner(
                 header.cbptab = br.read(2)? as u8;
             }
             if entry.dquant != 0 {
-                if entry.dquant != 2 {
-                    header.dquantfrm = br.read_bool()?;
-                    if !header.dquantfrm {
-                        header.bits = br.bits_used();
-                        return Ok(header);
-                    }
-                    header.dqprofile = br.read(2)? as u8;
-                    match header.dqprofile {
-                        1 | 2 => {
-                            header.dqsbedge = br.read(2)? as u8;
-                        }
-                        3 => {
-                            header.dqbilevel = br.read_bool()?;
-                            if !header.dqbilevel {
-                                header.halfpq = false;
-                                header.bits = br.bits_used();
-                                return Ok(header);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let pqdiff = br.read(3)?;
-                header.altpq = if pqdiff == 7 {
-                    br.read(5)? as u8
-                } else {
-                    (pq as u32 + pqdiff + 1).min(31) as u8
-                };
+                vop_dquant(&mut br, &mut header, entry, pq)?;
             }
             if entry.vstransform {
                 header.ttmbf = br.read_bool()?;
@@ -754,35 +700,46 @@ fn parse_frame_header_inner(
     if matches!(picture_type, PictureType::I | PictureType::Bi) && entry.dquant != 0 {
         // I pictures also carry the VOP DQUANT syntax, after the DC syntax
         // (SMPTE 421M 7.1.1.33).
-        if entry.dquant != 2 {
-            header.dquantfrm = br.read_bool()?;
-            if !header.dquantfrm {
-                header.bits = br.bits_used();
-                return Ok(header);
-            }
-            header.dqprofile = br.read(2)? as u8;
-            match header.dqprofile {
-                1 | 2 => header.dqsbedge = br.read(2)? as u8,
-                3 => {
-                    header.dqbilevel = br.read_bool()?;
-                    if !header.dqbilevel {
-                        header.halfpq = false;
-                        header.bits = br.bits_used();
-                        return Ok(header);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let pqdiff = br.read(3)?;
-        header.altpq = if pqdiff == 7 {
-            br.read(5)? as u8
-        } else {
-            (pq as u32 + pqdiff + 1).min(31) as u8
-        };
+        vop_dquant(&mut br, &mut header, entry, pq)?;
     }
     header.bits = br.bits_used();
     Ok(header)
+}
+
+/// VOPDQUANT (SMPTE 421M 7.1.1.31). An absent DQUANTFRM or a non-bilevel
+/// all-macroblock profile ends only this syntax element; the picture layer
+/// continues with the transform and AC/DC table syntax.
+fn vop_dquant(
+    br: &mut BitReader,
+    header: &mut AdvancedFrameHeader,
+    entry: &EntryPoint,
+    pq: u8,
+) -> Result<()> {
+    if entry.dquant != 2 {
+        header.dquantfrm = br.read_bool()?;
+        if !header.dquantfrm {
+            return Ok(());
+        }
+        header.dqprofile = br.read(2)? as u8;
+        match header.dqprofile {
+            1 | 2 => header.dqsbedge = br.read(2)? as u8,
+            3 => {
+                header.dqbilevel = br.read_bool()?;
+                if !header.dqbilevel {
+                    header.halfpq = false;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    let pqdiff = br.read(3)?;
+    header.altpq = if pqdiff == 7 {
+        br.read(5)? as u8
+    } else {
+        (pq as u32 + pqdiff + 1).min(31) as u8
+    };
+    Ok(())
 }
 
 impl AdvancedFrameHeader {

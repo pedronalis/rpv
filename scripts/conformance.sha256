@@ -1230,3 +1230,7 @@ b5b1c12f6a828715bcdc15e7485c2c43a0afb53488093ed4fadbc02f9bed78bb  test-data/conf
 420031773559167de34d58492e5335106a378d14620a5f0397c31f612f5a21bc  test-data/conformance/vp9/libvpx/vp91-2-04-yv444.webm
 c4b56b148d5039aa824fde3d4877dbd2604d0de7f77af96f4ba1ade537396a38  test-data/conformance/vp9/libvpx/vp92-2-20-10bit-yuv420.webm
 89a9601f4e13c0de213968d54b6cf97fdb91698ada7d2d7a827025b05174de91  test-data/conformance/vp9/libvpx/vp92-2-20-12bit-yuv420.webm
+5a2e2183c487d948f434eaf49f5caac00ecb04e49e2a844e55be22a6f60194ca  test-data/fate-samples/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF
+641c3df3b187c8f31b99667b7f20828b50078da39bb3ef69b2d77ef72f415ec1  test-data/fate-samples/h264/lossless.h264
+1f01c0c8c18a73dd2ffcc765fbb29edb25de708c3085a561ac735517e0e1f2f0  test-data/fate-samples/h264/reinit-small_420_8-to-large_444_10.h264
+6f8d2f7d20a84a4ce0a7b441521c9ab4b5e3456a155933c2e441bda527fc48a2  test-data/fate-samples/h264/reinit-small_422_9-to-small_420_9.h264

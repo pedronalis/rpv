@@ -266,12 +266,13 @@ fn seeking_keeps_the_timeline_after_a_keyframe() {
     while let Some(packet) = reference.read_packet().unwrap() {
         all.push(packet);
     }
-    let target = Duration::from_secs(1);
     let base = all
         .iter()
         .find(|p| p.stream == 0)
         .and_then(|p| p.pts)
         .unwrap_or(0);
+    // Seek targets are on the packets' own clock, one second after the first picture.
+    let target = Duration::from_nanos(base as u64 * 100_000 / 9) + Duration::from_secs(1);
     let mut demuxer = TsDemuxer::open(&path).unwrap();
     demuxer.seek(target, rpv_core::SeekMode::Keyframe).unwrap();
     // The keyframe packet is the anchor; an audio packet from the same neighbourhood may come

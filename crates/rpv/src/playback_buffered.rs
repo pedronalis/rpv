@@ -5,12 +5,16 @@ use std::{sync::mpsc, thread};
 #[cfg(test)]
 #[path = "playback_stall_tests.rs"]
 mod stall_tests;
+#[cfg(test)]
+#[path = "playback_still_tests.rs"]
+mod still_tests;
 
 const READY: usize = 4;
 
 pub struct Metadata {
     attachments: Vec<Attachment>,
     streams: Vec<StreamInfo>,
+    chapters: Vec<Chapter>,
 }
 impl Metadata {
     pub fn streams(&self) -> &[StreamInfo] {
@@ -19,6 +23,9 @@ impl Metadata {
     pub fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
 }
 
 enum Command {
@@ -26,6 +33,8 @@ enum Command {
     Restore(crate::controls::Position),
     Audio,
     Subtitle,
+    SelectAudio(u32),
+    SelectSubtitle(Option<u32>),
 }
 struct Snapshot {
     current: Option<Frame>,
@@ -88,6 +97,8 @@ pub struct Playback {
     pending: VecDeque<Frame>,
     pub time_base: Rational,
     pub eof: bool,
+    /// The main video stream; `u32::MAX` for audio alone.
+    pub video_index: u32,
     pub audio_index: Option<u32>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
@@ -102,17 +113,23 @@ impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self::from_decoder(Decoder::open(path)?))
     }
+    /// Opens `path` with the tracks `prefs` prefers.
+    pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
+        Ok(Self::from_decoder(Decoder::open_with(path, prefs)?))
+    }
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
+                chapters: media.demux.chapters().to_vec(),
             },
             audio: media.audio.control(),
             current: media.current.take(),
             pending: VecDeque::new(),
             time_base: media.time_base,
             eof: media.eof,
+            video_index: media.video_index,
             audio_index: media.audio_index,
             subtitle_index: media.subtitle_index,
             subtitles_visible: media.subtitles_visible,
@@ -342,6 +359,14 @@ impl Playback {
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         self.command(Command::Subtitle)
     }
+    /// Plays the audio stream `index`, as `#` does when it reaches it.
+    pub fn select_audio(&mut self, index: u32) -> Result<()> {
+        self.command(Command::SelectAudio(index))
+    }
+    /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it.
+    pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.command(Command::SelectSubtitle(index))
+    }
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>) {
         (
             self.generation,
@@ -384,6 +409,8 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
         Command::Restore(position) => media.restore(&position),
         Command::Audio => media.cycle_audio(),
         Command::Subtitle => media.cycle_subtitle(),
+        Command::SelectAudio(index) => media.select_audio(index),
+        Command::SelectSubtitle(index) => media.select_subtitle(index),
     }
 }
 fn decode(

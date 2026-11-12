@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 mod au;
+pub mod raw;
 mod split;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,8 @@ const MAX_PES: usize = 64 << 20;
 const MAX_SECTION: usize = 4096;
 const BISECT_WINDOW: u64 = 2 << 20;
 const KEYFRAME_LOOKBACK: u64 = 48 << 20;
+/// Bytes read at the end of the file for its last timestamp.
+const TAIL: u64 = 1 << 20;
 
 /// A bounded random-access reader with a shared block cache, so sequential packet reads do not
 /// seek for every 188 bytes.
@@ -628,6 +631,10 @@ pub struct TsDemuxer {
     seek_track: Option<u16>,
     skip_until: Option<i64>,
     duration: Option<Duration>,
+    /// First PES timestamp of each PID in the probe window, before unwrapping.
+    first_pts: HashMap<u16, i64>,
+    /// Earliest first timestamp of the audio and video tracks, in 90 kHz ticks.
+    start_pts: Option<i64>,
     eof: bool,
 }
 
@@ -668,11 +675,14 @@ impl TsDemuxer {
             seek_track: None,
             skip_until: None,
             duration: None,
+            first_pts: HashMap::new(),
+            start_pts: None,
             eof: false,
         };
         this.scan()?;
         this.probe_pass()?;
         this.finalize_streams();
+        this.start_pts = this.start_pts();
         this.pos = this.start;
         this.eof = false;
         this.queue.clear();
@@ -694,8 +704,12 @@ impl TsDemuxer {
 
     /// Scans a bounded prefix so all streams and an initial timestamp are known before playback.
     fn scan(&mut self) -> Result<()> {
+        // PES timestamps and PCRs are kept apart: a muxer may offset one clock and not the
+        // other, and a span from a PCR to a PTS measures that offset, not the file.
         let mut probe_start: Option<(u64, i64)> = None;
         let mut probe_end: Option<(u64, i64)> = None;
+        let mut pcr_start: Option<(u64, i64)> = None;
+        let mut pcr_end: Option<(u64, i64)> = None;
         let mut pos = self.start;
         while pos + self.packet_size as u64 <= self.reader.len() && pos - self.start < PROBE {
             let packet = self.reader.packet(pos, self.packet_size)?;
@@ -711,10 +725,10 @@ impl TsDemuxer {
             };
             if let Some(pcr) = adaptation.pcr {
                 let ts90 = pcr / 300;
-                if probe_start.is_none() {
-                    probe_start = Some((pos, ts90));
+                if pcr_start.is_none() {
+                    pcr_start = Some((pos, ts90));
                 }
-                probe_end = Some((pos, ts90));
+                pcr_end = Some((pos, ts90));
             }
             let pusi = ts[1] & 0x40 != 0;
             if pusi && payload_at < PACKET && self.tracks.get(&pid).is_some_and(|t| t.probe) {
@@ -734,6 +748,7 @@ impl TsDemuxer {
                         None
                     };
                     if let Some(pts) = pts {
+                        self.first_pts.entry(pid).or_insert(pts);
                         let unwrapped = unwrap_ts(pts, self.base.unwrap_or(pts));
                         if Some(pid) == self.seek_track && self.base.is_none() {
                             self.base = Some(unwrapped);
@@ -746,6 +761,9 @@ impl TsDemuxer {
                 }
             }
             pos += self.packet_size as u64;
+        }
+        if probe_start.is_none() {
+            (probe_start, probe_end) = (pcr_start, pcr_end);
         }
         self.probe_start = probe_start;
         self.probe_end = probe_end;
@@ -835,8 +853,138 @@ impl TsDemuxer {
         }
     }
 
-    /// A constant-bitrate duration estimate from timestamps seen in the probe prefix.
-    fn estimate_duration(&self) -> Option<Duration> {
+    /// FFmpeg's `start_time`: the earliest first timestamp among the audio and video tracks,
+    /// unwrapped against the seek anchor as every packet is.
+    fn start_pts(&self) -> Option<i64> {
+        let base = self.base?;
+        self.first_pts
+            .iter()
+            .filter(|(pid, _)| {
+                self.tracks
+                    .get(pid)
+                    .is_some_and(|t| matches!(t.kind, StreamKind::Video | StreamKind::Audio))
+            })
+            .map(|(_, &pts)| unwrap_ts(pts, base))
+            .min()
+    }
+
+    /// Where the presentation ends, from the final `TAIL` bytes as FFmpeg's
+    /// `estimate_timings_from_pts` reads the end of the file: the latest picture plus one
+    /// frame interval (the smallest step between consecutive PES timestamps, so B-frame
+    /// order does not stretch it), and the last audio PES plus its own length (its bytes at
+    /// the byte rate of the PES before it, since one PES may hold several frames).
+    fn end_pts(&mut self) -> Option<i64> {
+        #[derive(Default)]
+        struct Tail {
+            /// Start and payload bytes of the PES being read, and of the one before it.
+            pes: Option<(i64, u64)>,
+            previous: Option<(i64, u64)>,
+            latest: i64,
+            step: Option<i64>,
+            video: bool,
+        }
+        let base = self.base?;
+        let len = self.reader.len();
+        let size = self.packet_size as u64;
+        // The tail need not be on the packet grid of the start: find its own sync.
+        let mut pos = self
+            .resync_at(len.saturating_sub(TAIL).max(self.start))
+            .ok()??;
+        let mut tracks: HashMap<u16, Tail> = HashMap::new();
+        while pos + size <= len {
+            let Ok(packet) = self.reader.packet(pos, self.packet_size) else {
+                break;
+            };
+            let ts = &packet[self.sync_offset..self.sync_offset + PACKET];
+            if ts[0] != SYNC {
+                match self.resync_at(pos + 1) {
+                    Ok(Some(next)) if next > pos => {
+                        pos = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            pos += size;
+            let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+            let Some(video) = self.tracks.get(&pid).and_then(|t| match t.kind {
+                StreamKind::Video => Some(true),
+                StreamKind::Audio => Some(false),
+                StreamKind::Subtitle => None,
+            }) else {
+                continue;
+            };
+            let Ok((_, payload_at)) = Adaptation::parse(ts) else {
+                continue;
+            };
+            if payload_at >= PACKET {
+                continue;
+            }
+            let payload = &ts[payload_at..];
+            let tail = tracks.entry(pid).or_default();
+            tail.video = video;
+            let pts = (ts[1] & 0x40 != 0
+                && payload.len() > 14
+                && payload[..3] == [0, 0, 1]
+                && payload[7] & 0x80 != 0)
+                .then(|| read_timestamp(&payload[9..14]))
+                .flatten();
+            let Some(pts) = pts else {
+                if let Some((_, bytes)) = &mut tail.pes {
+                    *bytes += payload.len() as u64;
+                }
+                continue;
+            };
+            let pts = unwrap_ts(pts, base);
+            let header = (9 + payload[8] as usize).min(payload.len());
+            if let Some((last, _)) = tail.pes {
+                let step = pts - last;
+                if video && (1..=90_000).contains(&step) {
+                    tail.step = Some(tail.step.map_or(step, |s| s.min(step)));
+                }
+                tail.previous = tail.pes;
+                tail.latest = tail.latest.max(pts);
+            } else {
+                tail.latest = pts;
+            }
+            tail.pes = Some((pts, (payload.len() - header) as u64));
+        }
+        tracks
+            .into_values()
+            .filter_map(|tail| {
+                let (pts, bytes) = tail.pes?;
+                if tail.video {
+                    return Some(tail.latest + tail.step.unwrap_or(0));
+                }
+                // Audio: this PES lasts its bytes at the previous PES's byte rate.
+                let Some((before, before_bytes)) = tail.previous else {
+                    return Some(tail.latest);
+                };
+                let span = pts - before;
+                let length = if before_bytes > 0 && (1..=180_000).contains(&span) {
+                    (bytes as i128 * span as i128 / before_bytes as i128) as i64
+                } else {
+                    0
+                };
+                Some(tail.latest.max(pts + length))
+            })
+            .max()
+    }
+
+    /// From the start time to the last timestamp in the file; without either, a
+    /// constant-bitrate estimate from the timestamps seen in the probe prefix.
+    fn estimate_duration(&mut self) -> Option<Duration> {
+        if let (Some(start), Some(end)) = (self.start_pts.or(self.base), self.end_pts())
+            && end > start
+        {
+            return Some(Duration::from_nanos(
+                ((end - start) as u64).saturating_mul(100_000) / 9,
+            ));
+        }
+        self.probe_estimate()
+    }
+
+    fn probe_estimate(&self) -> Option<Duration> {
         let (Some((start_at, start_ts)), Some((end_at, end_ts))) =
             (self.probe_start, self.probe_end)
         else {
@@ -1469,13 +1617,22 @@ impl Demuxer for TsDemuxer {
         self.duration
     }
 
+    fn start_time(&self) -> Option<Duration> {
+        self.start_pts
+            .filter(|&pts| pts > 0)
+            .map(|pts| Duration::from_nanos((pts as u64).saturating_mul(100_000) / 9))
+    }
+
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         self.read_packet_impl()
     }
 
     fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
-        let base = self.base.unwrap_or(0);
-        let target = base.saturating_add((to.as_secs_f64() * 90_000.0) as i64);
+        // Packet timestamps are unwrapped near the anchor, so the target is too.
+        let target = unwrap_ts(
+            (to.as_nanos() * 9 / 100_000).min(i64::MAX as u128) as i64,
+            self.base.unwrap_or(0),
+        );
         let at = self.bisect(target);
         let mut at = self.refine(at, target);
         match mode {
@@ -1510,14 +1667,67 @@ impl Demuxer for TsDemuxer {
     }
 }
 
-/// Recognizes all packet sizes and resynchronization prefixes accepted by the demuxer.
+/// Whether a file of unknown type is a transport stream, as FFmpeg's `mpegts_probe` decides:
+/// in blocks of up to 100 packets, the transport packet headers that line up at one of the
+/// 188/192/204-byte spacings, less the noise of headers at other offsets, must stand out. A
+/// few `0x47` bytes that happen to sit 188 bytes apart in an MP3 or other file do not.
 pub fn is_transport_stream(path: &Path) -> Result<bool> {
     let mut reader = Reader::new(Input::open(path)?);
+    let take = reader.len().min(512 << 10) as usize;
+    if !probe_score(reader.read(0, take)?) {
+        return Ok(false);
+    }
     match detect(&mut reader) {
         Ok(_) => Ok(true),
         Err(Error::Unsupported(_)) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// FFmpeg's `analyze` with `probe` set: the most headers that share one offset modulo
+/// `size`, less a tenth of the headers beyond ten times that count. A header counts when its
+/// PID is the null PID or its adaptation field control is not the reserved zero.
+fn sync_score(data: &[u8], size: usize) -> i64 {
+    let mut stat = [0i64; DVHS_PACKET];
+    let (mut all, mut best) = (0i64, 0i64);
+    for i in 0..data.len().saturating_sub(3) {
+        if data[i] != SYNC {
+            continue;
+        }
+        let pid = u16::from_be_bytes([data[i + 1], data[i + 2]]) & 0x1fff;
+        if pid == 0x1fff || data[i + 3] & 0x30 != 0 {
+            let slot = &mut stat[i % size];
+            *slot += 1;
+            all += 1;
+            best = best.max(*slot);
+        }
+    }
+    best - (all - 10 * best).max(0) / 10
+}
+
+/// FFmpeg's `mpegts_probe` acceptance over the first bytes of a file.
+fn probe_score(data: &[u8]) -> bool {
+    const CHECK_COUNT: i64 = 10;
+    const CHECK_BLOCK: usize = 100;
+    let count = data.len() / DVHS_PACKET;
+    if count == 0 {
+        return false;
+    }
+    let (mut sum, mut max) = (0i64, 0i64);
+    for first in (0..count).step_by(CHECK_BLOCK) {
+        let left = (count - first).min(CHECK_BLOCK);
+        let score = [PACKET, M2TS_PACKET, DVHS_PACKET]
+            .into_iter()
+            .map(|size| sync_score(&data[size * first..size * (first + left)], size))
+            .max()
+            .unwrap();
+        sum += score;
+        max = max.max(score);
+    }
+    let count = count as i64;
+    let sum = sum * CHECK_COUNT / count;
+    let max = max * CHECK_COUNT / CHECK_BLOCK as i64;
+    sum > 6 || count > CHECK_COUNT && max > 6
 }
 
 fn detect(reader: &mut Reader) -> Result<(usize, usize, u64)> {

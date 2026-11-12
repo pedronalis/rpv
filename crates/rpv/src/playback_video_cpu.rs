@@ -1,10 +1,15 @@
 //! Approved software decoders; the bridge remains the last backend.
-use rpv_bridge::BridgeVideoDecoder;
+use crate::ffmpeg::BridgeVideoDecoder;
 use rpv_core::*;
 
 trait Native: VideoDecoder {
     fn finish(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// How many packets after a damaged one its error can still be
+    /// reported; 0 when it fails on its own send.
+    fn error_delay(&self) -> usize {
+        0
     }
 }
 impl Native for rpv_vp8::Decoder {}
@@ -12,6 +17,23 @@ impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
 impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_av1sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+}
+impl Native for rpv_h264sw::Decoder {
+    /// Reports every error still pending from the frame threads at once.
+    fn finish(&mut self) -> Result<()> {
+        rpv_h264sw::Decoder::finish(self)
+    }
+    /// Picture k is decoded when packet k+1 starts it; its worker is joined
+    /// at the latest when the picture `H264_THREADS` later spawns (packet
+    /// k+1+threads), and the failure surfaces on the next send.
+    fn error_delay(&self) -> usize {
+        H264_THREADS + 2
+    }
+}
 impl Native for rpv_vc1::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -27,10 +49,125 @@ impl Native for rpv_mpeg4v::Decoder {
         self.drain()
     }
 }
+impl Native for rpv_mpeg4v::msmpeg4::Decoder {}
+
+/// Feeds `rpv-hevcsw` several access units per call, so pictures that do not
+/// depend on each other are reconstructed in parallel. The batch never spans
+/// a keyframe (the facade's replay starts at the last one), is sized so its
+/// output fits the decoder's 64 MiB queue, and a failed batch is replayed
+/// packet by packet so earlier pictures survive exactly as with single sends.
+struct HevcBatch {
+    inner: rpv_hevcsw::Decoder,
+    pending: Vec<Packet>,
+    limit: usize,
+    draining: bool,
+}
+/// Most access units one batch holds.
+const HEVC_BATCH: usize = 24;
+/// Decoder output queue and per-batch reconstruction budget. Fewer, larger
+/// batches mean fewer barriers between frame-parallel decodes; 1080p 10-bit
+/// fits 24 pictures, 4K 10-bit six.
+const HEVC_BUDGET: usize = 160 << 20;
+/// Output bytes one batch may produce, below the budget.
+const HEVC_BATCH_BYTES: usize = 150 << 20;
+impl HevcBatch {
+    fn new(info: &StreamInfo) -> Result<Self> {
+        // Until a picture reveals the real format, assume 4:4:4 stored in
+        // 16-bit samples, the largest output per luma sample.
+        let worst = (info.width as usize)
+            .saturating_mul(info.height as usize)
+            .saturating_mul(6);
+        let mut inner = rpv_hevcsw::Decoder::with_threads(info, HEVC_THREADS)?;
+        inner.set_budget(HEVC_BUDGET);
+        Ok(Self {
+            inner,
+            pending: Vec::new(),
+            limit: Self::limit_for(worst),
+            draining: false,
+        })
+    }
+    fn limit_for(frame_bytes: usize) -> usize {
+        if frame_bytes == 0 {
+            return 1;
+        }
+        (HEVC_BATCH_BYTES / frame_bytes).clamp(1, HEVC_BATCH)
+    }
+    fn submit(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending);
+        match self.inner.send_batch(&batch) {
+            Err(Error::Invalid(_)) => {
+                // Commit the access units before the damaged one; its error
+                // reaches the facade, which waits for the next keyframe.
+                for packet in &batch {
+                    self.inner.send(packet)?;
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+impl VideoDecoder for HevcBatch {
+    fn send(&mut self, packet: &Packet) -> Result<()> {
+        if packet.keyframe {
+            self.submit()?;
+        }
+        self.draining = false;
+        self.pending.push(packet.clone());
+        if self.pending.len() >= self.limit {
+            self.submit()?;
+        }
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        let mut frame = self.inner.receive()?;
+        if frame.is_none() && self.draining {
+            // EOF drain runs only once the batch output was consumed, so the
+            // delayed pictures never share the output queue with it.
+            self.draining = false;
+            self.inner.drain()?;
+            frame = self.inner.receive()?;
+        }
+        if let Some(frame) = &frame {
+            let bytes = frame.planes.iter().map(|p| p.data.len()).sum();
+            self.limit = Self::limit_for(bytes);
+        }
+        Ok(frame)
+    }
+    fn flush(&mut self) {
+        self.pending.clear();
+        self.draining = false;
+        self.inner.flush();
+    }
+}
+impl Native for HevcBatch {
+    fn finish(&mut self) -> Result<()> {
+        self.submit()?;
+        self.draining = true;
+        Ok(())
+    }
+    /// A batch never crosses a keyframe: the keyframe's send submits the
+    /// batch before it, so a damaged one fails on the keyframe itself.
+    fn error_delay(&self) -> usize {
+        1
+    }
+}
+
+/// Fixed like VP9: the player must not depend on `RPV_THREADS`.
+const HEVC_THREADS: usize = 4;
+/// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
+/// a 1440x1080 episode) was measured with 4; the output equals one thread.
+const H264_THREADS: usize = 4;
 
 enum Inner {
     Native(Box<dyn Native>),
     Bridge(BridgeVideoDecoder),
+    /// FFmpeg as the tests' reference, in builds with or without the `ffmpeg` feature.
+    #[cfg(test)]
+    Oracle(rpv_bridge::BridgeVideoDecoder),
 }
 pub(super) struct Software {
     inner: Inner,
@@ -45,17 +182,17 @@ impl Software {
             Codec::Mpeg4Asp => Box::new(rpv_mpeg4v::Decoder::new()),
             Codec::Theora => match rpv_theora::Decoder::new(&info.extradata) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Vc1 => match rpv_vc1::Decoder::new(info) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Other(name) if name == "wmv3" => match rpv_vc1::Decoder::new(info) {
                 Ok(d) => Box::new(d),
-                Err(Error::Unsupported(_)) => return Self::bridge(info),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::ProRes => Box::new(rpv_prores::Decoder::new()),
@@ -64,9 +201,43 @@ impl Software {
                 decoder.set_threads(4);
                 Box::new(decoder)
             }
+            // Progressive 4:2:0/4:2:2/4:4:4 8/10 bit; interlaced or other
+            // out-of-scope pictures and budget limits surface as Unsupported
+            // while decoding and replay into the bridge.
+            Codec::H264 => match rpv_h264sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(H264_THREADS)?;
+                    Box::new(d)
+                }
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
+                Err(e) => return Err(e),
+            },
+            // Main/Main 10/RExt 8-12 bit; depth, chroma and capacity limits
+            // surface as Unsupported while decoding and replay into the bridge.
+            Codec::Hevc => match HevcBatch::new(info) {
+                Ok(d) => Box::new(d),
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
+                Err(e) => return Err(e),
+            },
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(mut d) => {
+                    d.set_threads(4);
+                    Box::new(d)
+                }
+                Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
+                Err(e) => return Err(e),
+            },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
+            }
+            // MS-MPEG-4 v1/v2/v3 (MP41/MP42/MP43/DIV3 and relatives).
+            Codec::Other(_) if rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).is_some() => {
+                let version = rpv_mpeg4v::msmpeg4::Version::from_codec(&info.codec).unwrap();
+                match rpv_mpeg4v::msmpeg4::Decoder::new(version, info.width, info.height) {
+                    Ok(d) => Box::new(d),
+                    Err(error) => return Self::refused(info, &error.to_string()),
+                }
             }
             _ => return Self::bridge(info),
         };
@@ -86,6 +257,10 @@ impl Software {
             needs_initialization: true,
         })
     }
+    /// The bridge after the native decoder refused `info` for `reason`.
+    fn refused(info: &StreamInfo, reason: &str) -> Result<Self> {
+        Self::bridge(info).map_err(|error| crate::ffmpeg::because(error, reason))
+    }
     pub fn bridge(info: &StreamInfo) -> Result<Self> {
         Ok(Self {
             inner: Inner::Bridge(BridgeVideoDecoder::new(info)?),
@@ -93,8 +268,26 @@ impl Software {
             needs_initialization: false,
         })
     }
+    /// The real FFmpeg decoder the tests compare with.
+    #[cfg(test)]
+    pub fn oracle(info: &StreamInfo) -> Result<Self> {
+        Ok(Self {
+            inner: Inner::Oracle(rpv_bridge::BridgeVideoDecoder::new(info)?),
+            initialization: None,
+            needs_initialization: false,
+        })
+    }
     pub fn is_native(&self) -> bool {
         matches!(self.inner, Inner::Native(_))
+    }
+    /// See `Native::error_delay`.
+    pub fn error_delay(&self) -> usize {
+        match &self.inner {
+            Inner::Native(d) => d.error_delay(),
+            Inner::Bridge(_) => 0,
+            #[cfg(test)]
+            Inner::Oracle(_) => 0,
+        }
     }
     pub fn send(&mut self, packet: &Packet) -> Result<()> {
         match &mut self.inner {
@@ -108,24 +301,32 @@ impl Software {
                 d.send(packet)
             }
             Inner::Bridge(d) => d.send(packet),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.send(packet),
         }
     }
     pub fn receive(&mut self) -> Result<Option<VideoFrame>> {
         match &mut self.inner {
             Inner::Native(d) => d.receive(),
             Inner::Bridge(d) => d.receive(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.receive(),
         }
     }
     pub fn finish(&mut self) -> Result<()> {
         match &mut self.inner {
             Inner::Native(d) => d.finish(),
             Inner::Bridge(d) => d.finish(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.finish(),
         }
     }
     pub fn flush(&mut self) {
         match &mut self.inner {
             Inner::Native(d) => d.flush(),
             Inner::Bridge(d) => d.flush(),
+            #[cfg(test)]
+            Inner::Oracle(d) => d.flush(),
         }
         self.needs_initialization = self.is_native();
     }
@@ -135,17 +336,20 @@ impl Software {
 mod tests {
     use super::super::{Decoder as Backend, Video, oracle};
     use super::*;
+    #[cfg(feature = "ffmpeg")]
     enum Stage {
         Send,
         Receive,
         Finish,
     }
+    #[cfg(feature = "ffmpeg")]
     struct FormatChange {
         inner: rpv_vp8::Decoder,
         stage: Stage,
         packets: usize,
         signaled: bool,
     }
+    #[cfg(feature = "ffmpeg")]
     impl VideoDecoder for FormatChange {
         fn send(&mut self, packet: &Packet) -> Result<()> {
             self.packets += 1;
@@ -165,6 +369,7 @@ mod tests {
             self.inner.flush();
         }
     }
+    #[cfg(feature = "ffmpeg")]
     impl Native for FormatChange {
         fn finish(&mut self) -> Result<()> {
             if matches!(self.stage, Stage::Finish) {
@@ -173,6 +378,92 @@ mod tests {
             Ok(())
         }
     }
+    /// rpv-h264sw on one thread, reporting a damaged picture `lag` sends
+    /// late without taking the reporting packet (the frame threads' case).
+    struct LateError {
+        inner: rpv_h264sw::Decoder,
+        sends: usize,
+        report_on: usize,
+        delay: usize,
+    }
+    impl VideoDecoder for LateError {
+        fn send(&mut self, packet: &Packet) -> Result<()> {
+            self.sends += 1;
+            if self.sends == self.report_on {
+                return Err(Error::Invalid("test late error".into()));
+            }
+            self.inner.send(packet)
+        }
+        fn receive(&mut self) -> Result<Option<VideoFrame>> {
+            VideoDecoder::receive(&mut self.inner)
+        }
+        fn flush(&mut self) {
+            VideoDecoder::flush(&mut self.inner);
+        }
+    }
+    impl Native for LateError {
+        fn finish(&mut self) -> Result<()> {
+            rpv_h264sw::Decoder::finish(&mut self.inner)
+        }
+        fn error_delay(&self) -> usize {
+            self.delay
+        }
+    }
+    /// Recovery restarts at a keyframe exactly when the error can still
+    /// concern a packet before it: reported up to the declared delay after
+    /// that packet, the keyframe's GOP plays; one send later it is skipped.
+    #[test]
+    fn recovery_restarts_at_a_keyframe_up_to_the_declared_error_delay() {
+        let (info, mut packets) = oracle::inputs("../test-data/conformance/h264/fate/BA_MW_D.264");
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.pts = Some(i as i64);
+        }
+        assert!(packets[30].keyframe && packets[60].keyframe);
+        let want = oracle::expected(&info, &packets);
+        let delay = Native::error_delay(&rpv_h264sw::Decoder::new(&info).unwrap());
+        for lag in 1..=delay + 1 {
+            let mut video = Video::new(&info, None).unwrap();
+            video.inner = Backend::Cpu(Software {
+                inner: Inner::Native(Box::new(LateError {
+                    inner: rpv_h264sw::Decoder::new(&info).unwrap(),
+                    sends: 0,
+                    // The damaged packet is 29, the one before the keyframe.
+                    report_on: 29 + lag + 1,
+                    delay,
+                })),
+                initialization: None,
+                needs_initialization: false,
+            });
+            let mut got = Vec::new();
+            for packet in &packets {
+                if video.send(packet).is_ok() {
+                    while let Some(crate::playback::Frame::Cpu(f)) = video.receive().unwrap() {
+                        got.push(oracle::record(f));
+                    }
+                }
+            }
+            video.finish().unwrap();
+            while let Some(crate::playback::Frame::Cpu(f)) = video.receive().unwrap() {
+                got.push(oracle::record(f));
+            }
+            if lag <= delay {
+                assert_eq!(got, want, "lag {lag}");
+                assert_eq!(video.restart_packets, lag, "lag {lag}");
+            } else {
+                // Pictures decoded before the report come out; the reporting
+                // packet and the rest of the GOP wait for the next keyframe.
+                assert_eq!(video.restart_packets, 0);
+                let lost = (29 + lag) as i64..60;
+                let kept: Vec<_> = want
+                    .iter()
+                    .filter(|r| !lost.contains(&r.0))
+                    .cloned()
+                    .collect();
+                assert_eq!(got, kept);
+            }
+        }
+    }
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn unsupported_send_receive_and_finish_replay_into_bridge_without_duplicates() {
         let (info, packets) = oracle::inputs(oracle::fixtures()[0]);
@@ -215,6 +506,29 @@ mod tests {
                     .map(|r| (&r.0, &r.1, &r.2, &r.3, &r.5))
                     .collect::<Vec<_>>()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection {
+    use super::super::oracle;
+    use super::*;
+    #[test]
+    fn h264_prefers_the_own_decoder_over_the_bridge() {
+        for path in [
+            "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
+            "../test-data/h264.mkv",
+        ] {
+            let (info, _) = oracle::inputs(path);
+            assert!(Software::new(&info).unwrap().is_native(), "{path}");
+        }
+    }
+    #[test]
+    fn hevc_prefers_the_own_decoder_over_the_bridge() {
+        for path in ["../test-data/hevc.mkv", "../test-data/ts-hevc-ac3.ts"] {
+            let (info, _) = oracle::inputs(path);
+            assert!(Software::new(&info).unwrap().is_native(), "{path}");
         }
     }
 }

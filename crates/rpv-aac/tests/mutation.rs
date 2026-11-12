@@ -223,3 +223,83 @@ fn mutation_fuzz() {
     let seconds = fuzz_seconds();
     run(seconds);
 }
+
+/// Mutation fuzz of the AAC Main, LTP, ER AAC LD/LC and multi-block ADTS
+/// paths on the committed family fixtures (seed `0x5250564141433033`).
+#[test]
+fn family_mutation_fuzz() {
+    let family = fixtures().join("family");
+    let mut targets: Vec<(Decoder, Vec<Vec<u8>>)> = Vec::new();
+    for name in [
+        "main-mono-88k.m4a",
+        "main-5.1.m4a",
+        "ltp-stereo.m4a",
+        "er-ld-5.1.m4a",
+    ] {
+        let path = family.join(name);
+        let demux = Mp4Demuxer::open(&path).expect("fixture");
+        let stream = demux.streams()[0].clone();
+        let (_, blocks) = mp4_frames(&path);
+        targets.push((Decoder::new(&stream).expect(name), blocks));
+    }
+    // ER AAC LC (object type 17, 44.1 kHz, mono) fed with LC raw blocks.
+    let (_, lc_blocks) = mp4_frames(&fixtures().join("mono.m4a"));
+    let er_lc = StreamInfo {
+        extradata: vec![0x8a, 0x09, 0x00],
+        ..adts_stream()
+    };
+    targets.push((Decoder::new(&er_lc).expect("ER AAC LC"), lc_blocks));
+    // ADTS Main, the same frames relabelled LTP, and two raw blocks per frame.
+    let hulu = std::fs::read(family.join("main-hulu.aac")).expect("ADTS Main");
+    let mut ltp = hulu.clone();
+    let mut multi = hulu.clone();
+    let mut pos = 0;
+    while pos + 7 <= hulu.len() {
+        ltp[pos + 2] = (ltp[pos + 2] & 0x3f) | (3 << 6);
+        multi[pos + 6] |= 1;
+        let length = (usize::from(hulu[pos + 3] & 3) << 11)
+            | (usize::from(hulu[pos + 4]) << 3)
+            | usize::from(hulu[pos + 5] >> 5);
+        pos += length.max(7);
+    }
+    let adts_inputs = [hulu, ltp, multi];
+    let mut adts: Vec<Decoder> = (0..3)
+        .map(|_| Decoder::new(&adts_stream()).expect("ADTS decoder"))
+        .collect();
+
+    let seconds = fuzz_seconds();
+    let seed = 0x5250_5641_4143_3033u64;
+    let mut rng = Rng(seed);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut iterations = 0u64;
+    while Instant::now() < deadline {
+        let which = rng.below(targets.len() + adts.len());
+        let data = if which < targets.len() {
+            let blocks = &targets[which].1;
+            let pick = rng.below(blocks.len());
+            mutate(&mut rng, &blocks[pick])
+        } else {
+            let input = &adts_inputs[which - targets.len()];
+            let start = rng.below(input.len().saturating_sub(1));
+            let len = rng.below((input.len() - start).min(4096)).max(1);
+            mutate(&mut rng, &input[start..start + len])
+        };
+        let packet = Packet {
+            stream: 0,
+            pts: Some((rng.next() % 1000) as i64),
+            dts: None,
+            duration: None,
+            keyframe: true,
+            data,
+        };
+        let decoder = if which < targets.len() {
+            &mut targets[which].0
+        } else {
+            &mut adts[which - targets.len()]
+        };
+        let _ = decoder.send(&packet);
+        while let Ok(Some(_)) = decoder.receive() {}
+        iterations += 1;
+    }
+    eprintln!("aac family fuzz: seed {seed:#x}, {iterations} iterations in {seconds}s");
+}

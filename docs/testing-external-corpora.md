@@ -59,7 +59,7 @@ reproduz a diferença conhecida no recorte final de edit-list; não está verde.
 | rpv-vorbis | Ogg/MKV versionados e mutação | Corpus FATE e álbuns reais |
 | rpv-mp3 | Fixture `tests/data/sine.mp3` contra FFmpeg e mutação curta | FATE, arquivos reais, mutação longa |
 | rpv-opus | Fixtures e vetores versionados em `tests/data`; timeline, canais, mutações | Métricas espectrais pesadas já ignoradas, referências completas e arquivos reais |
-| rpv-aac | Mono/stereo AAC-LC gerados e versionados; mutação MP4/ADTS; regressão para ruído ADTS | Quatro testes FATE (mono/stereo, multicanal, HE-AAC v1/v2 e ADTS); episódios reais |
+| rpv-aac | Mono/stereo AAC-LC gerados e versionados; cortes Main/LTP/ER AAC LD de `scripts/fetch-aac-family.sh`; SSR, ER AAC LC e dois blocos por quadro ADTS derivados do LC; hashes fixos da saída LC (`pinned`); mutação MP4/ADTS e da família | Testes FATE (mono/stereo, multicanal, HE-AAC v1/v2, ADTS, Main/LTP/LD inteiros) e hashes fixos LC/HE-AAC; episódios reais |
 | rpv-ac3 | Sintéticos/header e pacote vazio | FATE AC-3/E-AC-3, quatro testes de containers e arquivos reais |
 | rpv-pcm | Layouts sintéticos, raw gerado de seno e containers gerados pelo teste | Mutação longa também pode usar corpus raw local |
 | rpv-alac | Fixtures versionadas 20/32 bits, oráculo multicanal gerado pelo teste e mutação curta | Mutação longa também inclui corpus 16/24 bits gerado |
@@ -76,6 +76,8 @@ padrão; quando invocada, exige `target/fate/aac/al_sbr_ps_06_new.mp4` (SBR+PS),
 sem sucesso silencioso se faltar o vetor. Os testes de TS/AVI que exigem geração prévia também são explicitamente ignorados; não contam como passados quando os arquivos estão ausentes.
 
 ## Fixtures novas versionadas
+
+AAC Main/LTP/ER AAC LD: a FFmpeg 8 não codifica mais Main nem LTP, então `scripts/fetch-aac-family.sh --fixtures` versiona cortes por cópia de stream dos vetores FATE `am00_88`, `am05_44`, `ap05_48` e `er_ad6000np_44_ep0` e do FLV AAC Main do samples.ffmpeg.org (originais em `test-data/aac-family`, fixados em `scripts/aac-family.sha256`), mais um LC sem TNS que o teste de ER AAC LC converte. Todos ficam no limite do LC (pico < 2e-6, RMS < 2e-7).
 
 AAC: tons de 5.120 amostras, mono 44,1 kHz e stereo 48 kHz. Desativar edit list e terminar no limite de bloco evita confundir o oráculo do codec com descarte final do container. Os dois PCM decodificados são comparados integralmente com FFmpeg, mesma contagem, pico < 2e-6 e RMS < 2e-7.
 
@@ -118,7 +120,7 @@ quiet-run nice -n 19 cargo test -j 4 -p rpv-pgs --test pgs_movies -- --ignored -
 quiet-run nice -n 19 cargo test -j 4 -p rpv-vobsub --test real_vobsub -- --ignored --nocapture
 quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test real_font_selection -- --ignored --nocapture
 quiet-run nice -n 19 cargo test -j 4 -p rpv-assrender --test layout_libass real_anime_ink_boxes_match_libass -- --ignored --nocapture
-CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass real_episodes_match_libass -- --ignored --nocapture
+CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p rpv-assrender --test raster_libass -- --ignored --nocapture --exact real_episodes_match_libass
 ```
 
 Para campanhas longas: `RPV_FUZZ_SECS=600 CARGO_TARGET_DIR=target/fase3-build quiet-run nice -n 19 cargo test -j 4 --release -p <crate> --test mutation mutation_campaign -- --ignored --nocapture`. AAC normal usa `mutation_fuzz` sem `--ignored`; HE-AAC usa campanha separada `he_aac_mutation_fuzz -- --ignored --nocapture` (mesmo `RPV_FUZZ_SECS`, semente `0x5250564141433032`, arquivo `target/fate/aac/al_sbr_ps_06_new.mp4` obrigatório); ASS/WebVTT/PGS/VobSub/DVB usam o nome documentado no próprio teste. Não rodar todas as campanhas simultaneamente. Libass de depuração: seguir `build_patched_oracle()` em `layout_libass.rs`; os dois testes de caixas internas não dependem só do libass instalado.
@@ -356,6 +358,17 @@ It does not open Vulkan, a window or an audio device, and does not prove timing.
 
 ```sh
 RPV_AUDIO_FILE=/absolute/episode.mkv RPV_AUDIO_ORDINAL=0 PATH=/usr/bin:$PATH CARGO_TARGET_DIR=target/fase3-build quiet-run python3 -c 'import os; os.setpriority(os.PRIO_PROCESS,0,19); os.sched_setaffinity(0,{0,1,2,3}); os.execvp("cargo",["cargo","test","--release","-j","4","-p","rpv","--lib","playback_audio::oracle::whole_file_pcm_matches_ffmpeg","--","--ignored","--exact","--nocapture"])'
+```
+
+The whole-episode output oracle takes the same variables and a track that is not
+at 48 kHz. It runs the native decoder's PCM through the player's rate conversion
+and output callback, pulled in 1024-frame periods as a 48 kHz device would, and
+compares every 10 s window with FFmpeg's SoXR conversion: zero lag in every
+window, one converter segment, no underrun, the same length and at most -80 dB.
+The isolated timing runs cannot reach this path: they use the silent test clock.
+
+```sh
+RPV_AUDIO_FILE=/absolute/episode.mkv python3 scripts/cpu-proof-guard.py --heavy -- cargo test -j 4 --release -p rpv --lib audio::episode_oracle -- --ignored --nocapture
 ```
 
 Native Opus is compared with FFmpeg's `opus` decoder, as in its crate oracle.
@@ -687,7 +700,7 @@ All commands used `/tmp/rpv-cpu`, a user systemd service invoking `quiet-run`, N
 
 ```sh
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv -p rpv-ogg
-/tmp/rpv-cpu cargo test --release -j4 -p rpv --bin rpv-pktcmp
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --features ffmpeg --bin rpv-pktcmp
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-ts -p rpv-ps -p rpv-avi -p rpv-asf -p rpv-flv --test oracle -- --ignored --nocapture
 RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-flv --test mutation mutation_campaign -- --ignored --exact --nocapture --test-threads=1
@@ -706,7 +719,7 @@ Normal tests use twelve small versioned inputs (80 pictures), repeat the exact p
 /tmp/rpv-cpu cargo test --release -j4 -p rpv-vp8 -p rpv-mpeg2v -p rpv-mpeg4v -p rpv-theora -p rpv-prores -p rpv-dnxhd -p rpv-vc1 -p rpv-vp9sw -p rpv-avi -p rpv-asf
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback
 /tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::approved_external_vectors_equal_direct_crates -- --ignored --exact --nocapture
-/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::interlaced_vc1_falls_back_with_the_complete_bridge_output -- --ignored --exact --nocapture
+/tmp/rpv-cpu cargo test --release -j4 -p rpv --lib playback::video::oracle::interlaced_vc1_decodes_natively_equal_to_the_bridge -- --ignored --exact --nocapture
 RPV_FUZZ_SECS=600 /tmp/rpv-cpu cargo test --release -j4 -p rpv-vc1 --test player streaming_mutation_campaign -- --ignored --exact --nocapture
 ```
 
@@ -751,3 +764,29 @@ de adquirir o isolado. O manifesto novo precisa trazer `ass_pixel_test_binary`
 incluído em `files`. Retorno 75 preserva a tentativa e cede ao timing/player real;
 zero testes ou ausência de recibo não autorizam capturas. Manifestos históricos
 continuam associados aos binários com os quais foram medidos.
+
+## VC-1 interlaced and Advanced B natively in the player, 2026-11-10
+
+The FFmpeg-free build now decodes interlaced field and frame pictures and
+Advanced B pictures (including half-pel bilinear) in `rpv-vc1`'s streaming
+decoder; `Unsupported` remains only for interlaced overlap smoothing, Main
+DQUANT/RANGEREDFRM/X8/multires and field-picture slices. The oracle test
+`interlaced_vc1_decodes_natively_equal_to_the_bridge` asserts the native
+backend, and the FATE sweep no longer excludes `SA10143`/`ilaced_twomv`.
+
+Public samples are pinned by `scripts/fetch-vc1-family.sh` and
+`scripts/vc1-family.sha256` (downloaded to `test-data/vc1-family`, read only).
+Compare one file against `/usr/bin/ffmpeg -fps_mode passthrough` framemd5:
+
+```sh
+RPV_VC1_FILE=<file> cargo test --release -j4 -p rpv-vc1 --test external -- --ignored --nocapture
+```
+
+Result: 15 complete samples equal on every picture (7,068 pictures, including
+the 1080i field and frame interlaced, EVO, M2TS, WMV and AVI wrappers); the four
+truncated samples are equal up to their cut last packet. A real WMV3 Main
+704x376 file is equal on all 20,459 pictures; its "bitstream ended" came from
+P intra luma reading the sequence AC table instead of the picture one, followed
+by the missing Main loop filter/intensity compensation, references cropped to
+the display height and a per-block 1MV clamp. Small regressions for each live in
+`crates/rpv-vc1/tests/data` (see its README).

@@ -29,7 +29,9 @@ fn packet(data: Vec<u8>, pts: i64, keyframe: bool) -> Packet {
     }
 }
 fn simple() -> (StreamInfo, Vec<Packet>) {
-    let data = include_bytes!("data/main-b.rcv");
+    rcv(include_bytes!("data/main-b.rcv"))
+}
+fn rcv(data: &[u8]) -> (StreamInfo, Vec<Packet>) {
     let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let extra = data[8..8 + size].to_vec();
     let at = 8 + size;
@@ -102,12 +104,20 @@ fn progressive_adapter_matches_literal_ffmpeg_hashes_and_flush() {
     for ((info, packets), expected) in [
         (simple(), include_str!("data/main-b.rcv.md5")),
         (
+            rcv(include_bytes!("data/main-4mv-376.rcv")),
+            include_str!("data/main-4mv-376.rcv.md5"),
+        ),
+        (
             advanced(include_bytes!("data/SA00040.vc1")),
             include_str!("data/SA00040.vc1.md5"),
         ),
         (
             advanced(include_bytes!("data/SA00050.vc1")),
             include_str!("data/SA00050.vc1.md5"),
+        ),
+        (
+            advanced(include_bytes!("data/advanced-bilinear-b.vc1")),
+            include_str!("data/advanced-bilinear-b.vc1.md5"),
         ),
     ] {
         let mut decoder = Decoder::new(&info).unwrap();
@@ -292,4 +302,58 @@ fn a_bad_packet_preserves_a_previously_held_complete_picture() {
         .take(2)
         .collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn a_picture_height_off_the_macroblock_grid_decodes_and_crops() {
+    let (full, packets) = simple();
+    assert_eq!(full.height % 16, 0);
+    let cut = StreamInfo {
+        height: full.height - 8,
+        ..full.clone()
+    };
+    let decode = |info: &StreamInfo| {
+        let mut decoder = Decoder::new(info).unwrap();
+        let mut frames = Vec::new();
+        for packet in &packets {
+            decoder.send(packet).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                frames.push(frame);
+            }
+        }
+        decoder.drain().unwrap();
+        while let Some(frame) = decoder.receive().unwrap() {
+            frames.push(frame);
+        }
+        frames
+    };
+    let (whole, cropped) = (decode(&full), decode(&cut));
+    assert_eq!(whole.len(), cropped.len());
+    // The leading I picture is the full decode without its last 8 rows.
+    let (a, b) = (&whole[0], &cropped[0]);
+    assert_eq!((b.width, b.height), (full.width, cut.height));
+    let rows = |frame: &VideoFrame, plane: usize, count: usize| {
+        let p = &frame.planes[plane];
+        p.data[..p.stride * count].to_vec()
+    };
+    assert_eq!(rows(a, 0, cut.height as usize), b.planes[0].data);
+    assert_eq!(rows(a, 1, cut.height as usize / 2), b.planes[1].data);
+}
+
+#[test]
+fn a_main_p_intra_macroblock_reads_luma_with_the_picture_ac_table() {
+    // One P picture whose intra luma blocks use TRANSACFRM: reading them with
+    // the I-picture-only TRANSACFRM2 (always zero in P) ran past the payload.
+    let sequence = rpv_vc1::simple::parse_sequence_header(&[0x4b, 0xf9, 0x0a, 0x01]).unwrap();
+    let payload = include_bytes!("data/main-p-intra-ac.bin");
+    let header = rpv_vc1::simple::parse_frame_header(payload, &sequence, 44, 24).unwrap();
+    let (width, height) = (704, 384);
+    let flat = rpv_vc1::intra::Planes {
+        width,
+        height,
+        y: vec![128; width * height],
+        u: vec![128; width * height / 4],
+        v: vec![128; width * height / 4],
+    };
+    rpv_vc1::simple::decode_p_frame(payload, &sequence, &header, &flat, width, height).unwrap();
 }

@@ -1,4 +1,8 @@
+pub mod best_effort;
+pub mod clock;
+pub mod cover;
 pub mod hdr;
+pub mod md5;
 pub mod video_metadata;
 pub use video_metadata::VideoMetadata;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -75,6 +79,14 @@ pub struct StreamInfo {
     pub channels: u16,
 }
 
+/// A named point on the presentation timeline, on the same clock as the packets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    pub start: std::time::Duration,
+    pub end: Option<std::time::Duration>,
+    pub name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Attachment {
     pub name: String,
@@ -120,14 +132,30 @@ pub struct PacketStreamInfo<'a> {
 pub struct AudioCoding {
     pub block_align: u32,
     pub bit_rate: u64,
+    /// Coded bits per sample when the container states it, else zero.
+    pub bits_per_sample: u32,
 }
 
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     fn attachments(&self) -> &[Attachment];
+    /// Chapters in start order, on the packets' own clock (including `start_time`). Formats
+    /// without chapters return none.
+    fn chapters(&self) -> &[Chapter] {
+        &[]
+    }
+    /// Length of the presentation, counted from `start_time`.
     fn duration(&self) -> Option<std::time::Duration>;
     fn read_packet(&mut self) -> Result<Option<Packet>>;
+    /// `to` is on the packets' own clock, so it includes `start_time`, as in FFmpeg.
     fn seek(&mut self, to: std::time::Duration, mode: SeekMode) -> Result<()>;
+    /// Timestamp of the first audio or video sample when the container's clock does not
+    /// start at zero (FFmpeg's `start_time`): Blu-ray M2TS at 600 s, broadcast captures,
+    /// Matroska cut from a longer recording. Packets keep these timestamps; the player
+    /// subtracts this value once so its own clock starts at zero.
+    fn start_time(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Whether this file has sequential stream segments with independent codec state.
     fn has_stream_segments(&self) -> bool {
         false
@@ -156,6 +184,16 @@ pub trait Demuxer: Send {
     }
     /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
     fn packet_discard_padding(&self) -> Option<u64> {
+        None
+    }
+    /// Encoded picture of a video stream that is cover art (an attached picture), not a
+    /// playable track. A player never selects such a stream as the main video.
+    fn attached_picture(&self, _stream: u32) -> Option<&[u8]> {
+        None
+    }
+    /// Speaker mask (WAVE_FORMAT_EXTENSIBLE bits) the container states for an audio stream
+    /// whose codec carries none.
+    fn audio_channel_mask(&self, _stream: u32) -> Option<u64> {
         None
     }
 }

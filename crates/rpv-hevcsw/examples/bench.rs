@@ -31,19 +31,35 @@ fn main() {
         let mut dec = rpv_hevcsw::Decoder::with_threads(&info, n).expect("decoder");
         let start = Instant::now();
         let mut frames = 0;
-        while frames < limit {
+        // `RPV_BENCH_BATCH=N` sends N access units per call (frame parallelism).
+        let batch: usize = std::env::var("RPV_BENCH_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let mut pending = Vec::new();
+        let mut read = 0;
+        while read < limit {
             let Some(packet) = demux.read_packet().expect("packet") else {
                 break;
             };
             if packet.stream != info.index {
                 continue;
             }
-            dec.send(&packet).expect("send");
+            read += 1;
+            pending.push(packet);
+            if pending.len() == batch {
+                dec.send_batch(&pending).expect("send");
+                pending.clear();
+            }
             while dec.receive().expect("receive").is_some() {
                 frames += 1;
             }
         }
-        if frames < limit {
+        dec.send_batch(&pending).expect("send");
+        while dec.receive().expect("receive").is_some() {
+            frames += 1;
+        }
+        {
             dec.drain().expect("drain");
             while dec.receive().expect("receive").is_some() {
                 frames += 1;

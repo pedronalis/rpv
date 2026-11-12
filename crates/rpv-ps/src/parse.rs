@@ -114,14 +114,21 @@ impl VideoSplitter {
 
     fn set_picture_ts(&mut self, position: usize) {
         self.picture_ts = (None, None);
-        if let Some(segment) = self.segments.iter_mut().find(|segment| {
-            !segment.consumed && segment.start <= position && position < segment.end
-        }) && segment.dts.is_some()
-        {
-            // `ff_fetch_timestamp` consumes the PES timestamp: a second picture
-            // starting inside the same PES has no timestamp of its own.
-            segment.consumed = true;
-            self.picture_ts = (segment.pts, segment.dts);
+        // `ff_fetch_timestamp`: the newest PES timestamp that started at or before
+        // this picture and was not consumed yet, even when its PES ended earlier
+        // (a sequence header closing the PES with the picture start in the next).
+        let found = self
+            .segments
+            .iter()
+            .rposition(|s| !s.consumed && s.start <= position && s.dts.is_some());
+        if let Some(index) = found {
+            self.picture_ts = (self.segments[index].pts, self.segments[index].dts);
+        }
+        // Timestamps older than this picture can no longer belong to a later one.
+        for segment in &mut self.segments {
+            if segment.start <= position {
+                segment.consumed = true;
+            }
         }
     }
 

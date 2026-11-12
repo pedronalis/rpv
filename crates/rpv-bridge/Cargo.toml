@@ -11,4 +11,4 @@ rpv-core = { path = "../rpv-core" }
 # Windows import libraries, so src/windows.rs keeps the API with Unsupported errors until
 # phase 8 supplies them.
 [target.'cfg(not(windows))'.dependencies]
-ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat", "swresample"] }
+ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "avformat", "swresample", "swscale"] }

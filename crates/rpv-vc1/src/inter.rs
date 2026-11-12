@@ -11,7 +11,7 @@
 //! reported as `Unsupported`.
 
 use crate::acdata;
-use crate::advanced::{AdvancedFrameHeader, MbGeometry};
+use crate::advanced::{AdvancedFrameHeader, MbGeometry, MvMode};
 use crate::bits::BitReader;
 use crate::dsp;
 use crate::interdata;
@@ -19,14 +19,14 @@ use crate::intra::{self, Planes};
 use crate::tables;
 use crate::vlc;
 use crate::{EntryPoint, invalid};
-use rpv_core::{Error, Result};
+use rpv_core::Result;
 
 pub(crate) const OFFSET_TABLE: [[i32; 9]; 2] = [
     [0, 1, 2, 4, 8, 16, 32, 64, 128],
     [0, 1, 3, 7, 15, 31, 63, 127, 255],
 ];
 pub(crate) const SIZE_TABLE: [i32; 6] = [0, 2, 3, 4, 5, 8];
-const PAD: usize = 32;
+pub(crate) const PAD: usize = 32;
 
 pub(crate) struct MvGrid {
     pub(crate) mbw: usize,
@@ -343,10 +343,14 @@ fn pred_mv(
     Ok(())
 }
 
-fn decode_mvdata(
+/// MVDATA (8.3.5.2); half-pel pictures send one bit less for the largest
+/// offsets and for escaped differentials.
+pub(crate) fn decode_mvdata_q(
     br: &mut BitReader,
     header: &AdvancedFrameHeader,
+    quarter_sample: bool,
 ) -> Result<(i32, i32, bool, bool)> {
+    let less = |index1: i32| i32::from(!quarter_sample && index1 == 5);
     let table = &interdata::vc1_mv_diff[(header.mv_table_index & 3) as usize];
     let symbol = vlc::decode(br, table)?;
     let mut index = symbol as i32 + 1;
@@ -359,8 +363,8 @@ fn decode_mvdata(
     let (dmv_x, dmv_y) = if index == 0 {
         (0, 0)
     } else if index == 35 {
-        let x = br.read((header.k_x - 1 + 1) as u32)? as i32;
-        let y = br.read((header.k_y - 1 + 1) as u32)? as i32;
+        let x = br.read((header.k_x - 1 + u8::from(quarter_sample)) as u32)? as i32;
+        let y = br.read((header.k_y - 1 + u8::from(quarter_sample)) as u32)? as i32;
         (x, y)
     } else if index == 36 {
         intra = true;
@@ -368,7 +372,7 @@ fn decode_mvdata(
     } else {
         let index1 = index % 6;
         let mut x = OFFSET_TABLE[1][index1 as usize];
-        let bits = SIZE_TABLE[index1 as usize];
+        let bits = SIZE_TABLE[index1 as usize] - less(index1);
         if bits > 0 {
             let value = br.read(bits as u32)? as i32;
             let sign = 0 - (value & 1);
@@ -376,7 +380,7 @@ fn decode_mvdata(
         }
         let index1 = index / 6;
         let mut y = OFFSET_TABLE[1][index1 as usize];
-        let bits = SIZE_TABLE[index1 as usize];
+        let bits = SIZE_TABLE[index1 as usize] - less(index1);
         if bits > 0 {
             let value = br.read(bits as u32)? as i32;
             let sign = 0 - (value & 1);
@@ -635,13 +639,27 @@ fn mc_luma(
     mx: i32,
     my: i32,
     rnd: bool,
+    one_mv: bool,
+    mspel: bool,
 ) {
     // Clamp the source origin to the reference decoder's window so that the
-    // interpolation taps stay inside the edge-replicated padding.
-    let sx = (x as i32 + (mx >> 2)).clamp(-17, padded.width as i32) + PAD as i32;
-    let sy = (y as i32 + (my >> 2)).clamp(-18, padded.height as i32 + 1) + PAD as i32;
+    // interpolation taps stay inside the edge-replicated padding. A one-vector
+    // macroblock clamps its origin and keeps the block offset (vc1_mc_1mv).
+    let (ox, oy) = if one_mv { (x & !15, y & !15) } else { (x, y) };
+    let sx = (ox as i32 + (mx >> 2)).clamp(-17, padded.width as i32) + (x - ox + PAD) as i32;
+    let sy = (oy as i32 + (my >> 2)).clamp(-18, padded.height as i32 + 1) + (y - oy + PAD) as i32;
     let sx = sx as usize;
     let sy = sy as usize;
+    if !mspel {
+        // Half-pel bilinear pictures (MVMODE 1MV-HPEL-BILIN).
+        let mut block = [0u8; 64];
+        let dxy = ((my & 2) | ((mx & 2) >> 1)) as usize;
+        crate::bframe::hpel(&mut block, &padded.y, padded.y_stride, sx, sy, dxy, rnd);
+        for row in 0..8 {
+            dst[(y + row) * dst_stride + x..][..8].copy_from_slice(&block[row * 8..][..8]);
+        }
+        return;
+    }
     dsp::mspel_mc8(
         &mut dst[y * dst_stride + x..],
         dst_stride,
@@ -653,6 +671,16 @@ fn mc_luma(
         (my & 3) as u8,
         i32::from(rnd),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+/// FASTUVMC rounds chroma vectors toward zero to the half-pel grid.
+pub(crate) fn fast_uv(uvmx: i32, uvmy: i32, fastuvmc: bool) -> (i32, i32) {
+    if !fastuvmc {
+        return (uvmx, uvmy);
+    }
+    let round = |v: i32| v + if v < 0 { v & 1 } else { -(v & 1) };
+    (round(uvmx), round(uvmy))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,6 +839,19 @@ pub fn decode_p_frame_slices_state(
     slices: &[crate::Slice],
     esc3: &mut crate::Esc3,
 ) -> Result<Planes> {
+    decode_p_frame_motion(payload, entry, header, reference, slices, esc3).map(|(planes, _)| planes)
+}
+
+/// Decode a progressive or frame-interlaced P picture and return, for a
+/// progressive picture, the per-macroblock vectors B direct mode reads.
+pub fn decode_p_frame_motion(
+    payload: &[u8],
+    entry: &EntryPoint,
+    header: &AdvancedFrameHeader,
+    reference: &Planes,
+    slices: &[crate::Slice],
+    esc3: &mut crate::Esc3,
+) -> Result<(Planes, Vec<[i16; 2]>)> {
     if header.picture_type != crate::PictureType::P {
         return Err(invalid("decode_p_frame on a non-P picture"));
     }
@@ -823,7 +864,7 @@ pub fn decode_p_frame_slices_state(
         return crate::intfr::decode_p_frame_intfr_slices_state(
             payload, entry, header, reference, slices, esc3,
         )
-        .map(|frame| frame.planes);
+        .map(|frame| (frame.planes, Vec::new()));
     }
     // The reference clears the level width at every picture boundary while
     // the run width survives in the decoder context.
@@ -833,6 +874,28 @@ pub fn decode_p_frame_slices_state(
     let height = entry.coded_height as usize;
     let uv_width = width / 2;
     let uv_height = height / 2;
+    // MVMODE (with MVMODE2 under intensity compensation) selects quarter- or
+    // half-pel vectors and bicubic or bilinear luma interpolation.
+    let mode = if header.mv_mode == Some(MvMode::IntensityComp) {
+        header.mv_mode2
+    } else {
+        header.mv_mode
+    };
+    let quarter_sample = !matches!(mode, Some(MvMode::Hpel) | Some(MvMode::HpelBilin));
+    let mspel = mode != Some(MvMode::HpelBilin);
+    let pel = if quarter_sample { 1 } else { 2 };
+    let mvdata = |br: &mut BitReader| {
+        decode_mvdata_q(br, header, quarter_sample)
+            .map(|(x, y, coeffs, intra)| (x * pel, y * pel, coeffs, intra))
+    };
+    let compensated;
+    let reference = if header.mv_mode == Some(MvMode::IntensityComp) {
+        compensated =
+            crate::simple::intensity_compensate(reference, header.lumscale, header.lumshift);
+        &compensated
+    } else {
+        reference
+    };
     let padded = Padded {
         y: pad_plane(&reference.y, width, height, width),
         u: pad_plane(&reference.u, uv_width, uv_height, uv_width),
@@ -848,17 +911,19 @@ pub fn decode_p_frame_slices_state(
         v_field: Vec::new(),
     };
     let unescaped = crate::unescape(payload);
+    // Reconstruct whole macroblock rows; the filter reads the rows below the
+    // picture, and the result is cropped to the coded size.
+    let work_height = geom.height * 16;
     let mut output = Planes {
         width,
-        height,
-        y: vec![0u8; width * height],
-        u: vec![0u8; uv_width * uv_height],
-        v: vec![0u8; uv_width * uv_height],
+        height: work_height,
+        y: vec![0u8; width * work_height],
+        u: vec![0u8; uv_width * work_height / 2],
+        v: vec![0u8; uv_width * work_height / 2],
     };
     let mut mv_grid = MvGrid::new(geom.width, geom.height);
     let codingset = intra::ac_codingset(true, header.c_ac_table_index, header.pqindex);
     let luma_intra_codingset = intra::ac_codingset(false, header.c_ac_table_index, header.pqindex);
-    let mquant = header.pq as i32;
     let rnd = header.rnd;
     let tt_index = header.tt_index();
     let mut intra_state = intra::State::new(header, entry, width, height);
@@ -871,6 +936,9 @@ pub fn decode_p_frame_slices_state(
     let mut p_ttblk = vec![0u32; mb_count];
     let mut p_mv = vec![[[0i16; 2]; 4]; mb_count];
     let mut p_cmv = vec![[0i16; 2]; mb_count];
+    // Per-macroblock vector a following B picture reads in direct mode: the
+    // 1MV vector, the 4MV chroma vector, zero for intra (motion_val[1]).
+    let mut motion = vec![[0i16; 2]; mb_count];
 
     let mut parts: Vec<(usize, usize, &[u8], usize)> = Vec::new();
     let first_end = slices
@@ -901,6 +969,10 @@ pub fn decode_p_frame_slices_state(
             intra_state.set_slice_first_line(mby == start_row);
             for mbx in 0..geom.width {
                 let mb_pos = mby * geom.width + mbx;
+                // MQUANT (GET_MQUANT) where the macroblock layer carries it.
+                let mut mquant = header.pq as i32;
+                let read_mquant =
+                    |br: &mut BitReader| intra::get_mquant(br, header, entry, mbx, mby, geom);
                 let mut block_cbp = 0u32;
                 let mut block_tt = 0u32;
                 let mut block_intra = 0u8;
@@ -966,12 +1038,16 @@ pub fn decode_p_frame_slices_state(
                             mv[0] as i32,
                             mv[1] as i32,
                             rnd,
+                            !fourmv,
+                            mspel,
                         );
                     }
                     if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
+                        motion[mb_pos] = [tx as i16, ty as i16];
                         let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
                         let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
                         p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                        let (uvmx, uvmy) = fast_uv(uvmx, uvmy, entry.fastuvmc);
                         mc_chroma(
                             &padded.u,
                             padded.uv_stride,
@@ -1021,7 +1097,7 @@ pub fn decode_p_frame_slices_state(
                         let mut has_coeffs = false;
                         let mut is_intra_block = false;
                         if val {
-                            let (x, y, coeffs, intra_block) = decode_mvdata(&mut br, header)?;
+                            let (x, y, coeffs, intra_block) = mvdata(&mut br)?;
                             dmv_x = x;
                             dmv_y = y;
                             has_coeffs = coeffs;
@@ -1063,6 +1139,8 @@ pub fn decode_p_frame_slices_state(
                                 mv[0] as i32,
                                 mv[1] as i32,
                                 rnd,
+                                false,
+                                mspel,
                             );
                         }
                     }
@@ -1071,9 +1149,11 @@ pub fn decode_p_frame_slices_state(
                     is_coded[4] = (cbp >> 1) & 1 != 0;
                     is_coded[5] = cbp & 1 != 0;
                     if let Some((tx, ty)) = chroma_mv(&mv_grid, mbx, mby) {
+                        motion[mb_pos] = [tx as i16, ty as i16];
                         let uvmx = (tx + if tx & 3 == 3 { 1 } else { 0 }) >> 1;
                         let uvmy = (ty + if ty & 3 == 3 { 1 } else { 0 }) >> 1;
                         p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                        let (uvmx, uvmy) = fast_uv(uvmx, uvmy, entry.fastuvmc);
                         mc_chroma(
                             &padded.u,
                             padded.uv_stride,
@@ -1110,6 +1190,10 @@ pub fn decode_p_frame_slices_state(
                             block_cbp |= 0xF << (i * 4);
                         }
                     }
+                    let coded_inter = (0..6).any(|i| !is_intra[i] && is_coded[i]);
+                    if intra_count > 0 || coded_inter {
+                        mquant = read_mquant(&mut br)?;
+                    }
                     if intra_count > 0 {
                         let mut intrapred = false;
                         for i in 0..6usize {
@@ -1126,7 +1210,6 @@ pub fn decode_p_frame_slices_state(
                         intra_state.set_ac_pred(ac_pred);
                         intra_state.set_qscale(mbx, mby, mquant as i16);
                     }
-                    let coded_inter = (0..6).any(|i| !is_intra[i] && is_coded[i]);
                     if !header.ttmbf && coded_inter {
                         ttmb = vlc::decode(&mut br, &interdata::vc1_ttmb[tt_index])? as i32;
                     }
@@ -1225,7 +1308,7 @@ pub fn decode_p_frame_slices_state(
                     continue;
                 }
 
-                let (dmv_x, dmv_y, has_coeffs, is_intra_block) = decode_mvdata(&mut br, header)?;
+                let (dmv_x, dmv_y, has_coeffs, is_intra_block) = mvdata(&mut br)?;
                 if is_intra_block {
                     // An intra MB in 1MV mode has no motion data at all: the
                     // reference predictor returns before reading the hybrid bit.
@@ -1235,13 +1318,17 @@ pub fn decode_p_frame_slices_state(
                         mv_grid.intra[index] = 1;
                     }
                     mv_grid.chroma_intra[mby * geom.width + mbx] = 1;
-                    let ac_pred = br.read_bool()?;
                     // An intra MB without the "has coeffs" flag keeps CBP at zero
-                    // and reads no CBP VLC at all (7.1.1.6, table 17).
-                    let cbp = if has_coeffs {
-                        decode_cbp_p(&mut br, header)?
+                    // and reads no CBP VLC at all (7.1.1.6, table 17); MQUANT
+                    // then precedes ACPRED, otherwise it follows the CBP.
+                    let (ac_pred, cbp) = if has_coeffs {
+                        let ac_pred = br.read_bool()?;
+                        let cbp = decode_cbp_p(&mut br, header)?;
+                        mquant = read_mquant(&mut br)?;
+                        (ac_pred, cbp)
                     } else {
-                        0
+                        mquant = read_mquant(&mut br)?;
+                        (br.read_bool()?, 0)
                     };
                     intra_state.set_ac_pred(ac_pred);
                     intra_state.set_qscale(mbx, mby, mquant as i16);
@@ -1289,7 +1376,9 @@ pub fn decode_p_frame_slices_state(
                     header.k_y,
                 )?;
                 let cbp = if has_coeffs {
-                    decode_cbp_p(&mut br, header)?
+                    let cbp = decode_cbp_p(&mut br, header)?;
+                    mquant = read_mquant(&mut br)?;
+                    cbp
                 } else {
                     0
                 };
@@ -1314,6 +1403,8 @@ pub fn decode_p_frame_slices_state(
                         mv[0] as i32,
                         mv[1] as i32,
                         rnd,
+                        true,
+                        mspel,
                     );
                 }
                 let mx = mv[0] as i32;
@@ -1321,6 +1412,8 @@ pub fn decode_p_frame_slices_state(
                 let uvmx = (mx + if mx & 3 == 3 { 1 } else { 0 }) >> 1;
                 let uvmy = (my + if my & 3 == 3 { 1 } else { 0 }) >> 1;
                 p_cmv[mb_pos] = [uvmx as i16, uvmy as i16];
+                let (uvmx, uvmy) = fast_uv(uvmx, uvmy, entry.fastuvmc);
+                motion[mb_pos] = mv;
                 for n in 0..4 {
                     p_mv[mb_pos][n] = mv;
                 }
@@ -1419,34 +1512,14 @@ pub fn decode_p_frame_slices_state(
         }
     }
     if !intra_records.is_empty() {
-        if header.pq >= 9 && entry.overlap {
-            return Err(Error::Unsupported(
-                "vc1: overlap smoothing for intra blocks in P pictures".into(),
-            ));
-        }
-        for (mbx, mby, flags) in intra_records {
-            for n in 0..4usize {
-                if !flags[n] {
-                    continue;
-                }
-                let block = intra_state.block(intra::Plane::Luma, mbx, mby, n);
-                intra::put_block(
-                    &block,
-                    &mut output.y,
-                    width,
-                    mbx * 16 + (n & 1) * 8,
-                    mby * 16 + (n >> 1) * 8,
-                );
-            }
-            if flags[4] {
-                let block = intra_state.block(intra::Plane::U, mbx, mby, 4);
-                intra::put_block(&block, &mut output.u, uv_width, mbx * 8, mby * 8);
-            }
-            if flags[5] {
-                let block = intra_state.block(intra::Plane::V, mbx, mby, 4);
-                intra::put_block(&block, &mut output.v, uv_width, mbx * 8, mby * 8);
-            }
-        }
+        put_intra_blocks(
+            &intra_state,
+            &intra_records,
+            &mut output,
+            geom,
+            header.pq >= 9 && entry.overlap,
+            &slice_starts,
+        );
     }
     let _ = tables::MB_I_TABLE;
     esc3.level_length = intra_state.esc3_level_length;
@@ -1471,7 +1544,100 @@ pub fn decode_p_frame_slices_state(
             Some(&slice_starts),
         );
     }
-    Ok(output)
+    Ok((crate::simple::crop(output, width, height), motion))
+}
+
+/// Write the intra blocks of a P picture, first smoothing every edge between
+/// two intra blocks when overlap applies (ff_vc1_p_overlap_filter): all
+/// vertical edges, then all horizontal ones, none across a slice top.
+fn put_intra_blocks(
+    state: &intra::State,
+    records: &[(usize, usize, [bool; 6])],
+    output: &mut Planes,
+    geom: MbGeometry,
+    overlap: bool,
+    slice_starts: &[usize],
+) {
+    let (bw, bh) = (geom.width * 2, geom.height * 2);
+    let mut luma: Vec<Option<[i16; 64]>> = vec![None; bw * bh];
+    let mut chroma: [Vec<Option<[i16; 64]>>; 2] = [
+        vec![None; geom.width * geom.height],
+        vec![None; geom.width * geom.height],
+    ];
+    for &(mbx, mby, flags) in records {
+        for n in 0..4usize {
+            if flags[n] {
+                luma[(mby * 2 + (n >> 1)) * bw + mbx * 2 + (n & 1)] =
+                    Some(state.block(intra::Plane::Luma, mbx, mby, n));
+            }
+        }
+        for (k, plane) in [intra::Plane::U, intra::Plane::V].into_iter().enumerate() {
+            if flags[4 + k] {
+                chroma[k][mby * geom.width + mbx] = Some(state.block(plane, mbx, mby, 4));
+            }
+        }
+    }
+    if overlap {
+        let pair = |grid: &mut Vec<Option<[i16; 64]>>, a: usize, b: usize, vertical: bool| {
+            if let (Some(mut first), Some(mut second)) = (grid[a], grid[b]) {
+                if vertical {
+                    intra::v_overlap(&mut first, &mut second);
+                } else {
+                    intra::h_overlap(&mut first, &mut second);
+                }
+                grid[a] = Some(first);
+                grid[b] = Some(second);
+            }
+        };
+        for row in 0..bh {
+            for col in 1..bw {
+                pair(&mut luma, row * bw + col - 1, row * bw + col, false);
+            }
+        }
+        for plane in &mut chroma {
+            for mby in 0..geom.height {
+                for mbx in 1..geom.width {
+                    let at = mby * geom.width + mbx;
+                    pair(plane, at - 1, at, false);
+                }
+            }
+        }
+        let slice_top = |mby: usize| slice_starts.contains(&mby);
+        for row in 1..bh {
+            if row % 2 == 0 && slice_top(row / 2) {
+                continue;
+            }
+            for col in 0..bw {
+                pair(&mut luma, (row - 1) * bw + col, row * bw + col, true);
+            }
+        }
+        for plane in &mut chroma {
+            for mby in 1..geom.height {
+                if slice_top(mby) {
+                    continue;
+                }
+                for mbx in 0..geom.width {
+                    let at = mby * geom.width + mbx;
+                    pair(plane, at - geom.width, at, true);
+                }
+            }
+        }
+    }
+    let width = output.width;
+    for (index, block) in luma.iter().enumerate() {
+        if let Some(block) = block {
+            let (x, y) = ((index % bw) * 8, (index / bw) * 8);
+            intra::put_block(block, &mut output.y, width, x, y);
+        }
+    }
+    for (plane, blocks) in [&mut output.u, &mut output.v].into_iter().zip(&chroma) {
+        for (index, block) in blocks.iter().enumerate() {
+            if let Some(block) = block {
+                let (x, y) = ((index % geom.width) * 8, (index / geom.width) * 8);
+                intra::put_block(block, plane, width / 2, x, y);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
