@@ -148,12 +148,54 @@ fn digits(bytes: &[u8], from: usize) -> usize {
         .count()
 }
 
+/// [`parse`] of the file name at `path`. A name that starts with its number ("03 - Título")
+/// takes the series from its folder, without tags, passing over season folders ("S1").
+pub fn of_path(path: &Path) -> Episode {
+    let name = path
+        .file_name()
+        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let episode = parse(&name);
+    if episode.serie.is_some() {
+        return episode;
+    }
+    let stem = Path::new(&name)
+        .file_stem()
+        .map_or(name.clone(), |s| s.to_string_lossy().into_owned());
+    let parts: Vec<&str> = strip_tags(&stem).split(" - ").map(str::trim).collect();
+    match number(parts[0]) {
+        Some(numero) if parts.len() >= 2 => Episode {
+            serie: folder_series(path),
+            numero: Some(numero),
+            titulo: title(&parts[1..]),
+        },
+        _ => episode,
+    }
+}
+
+/// The series a folder names: "Black Clover [WEBRip 1080p]" is "Black Clover"; "S1",
+/// "Season 2" and "Temporada 3" give their parent's name.
+fn folder_series(path: &Path) -> Option<String> {
+    for folder in path.ancestors().skip(1) {
+        let name = folder.file_name()?.to_string_lossy();
+        let name = strip_tags(&name);
+        let lower = name.to_lowercase();
+        let season = ["s", "season ", "temporada "].iter().any(|prefix| {
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !season && !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 /// How many of `files` are numbered episodes of `serie`; `None` when no file is.
 pub fn total(serie: &str, files: &[std::path::PathBuf]) -> Option<u32> {
     let count = files
         .iter()
-        .filter_map(|f| f.file_name())
-        .map(|n| parse(&n.to_string_lossy()))
+        .map(|f| of_path(f))
         .filter(|e| {
             e.numero.is_some()
                 && e.serie
@@ -227,6 +269,37 @@ mod tests {
         assert_eq!(parse("Nome - Especial.mkv"), raw("Nome - Especial"));
         assert_eq!(parse("Nome - 12345.mkv"), raw("Nome - 12345"));
         assert_eq!(parse("Classics.mkv"), raw("Classics"));
+    }
+
+    #[test]
+    fn a_name_that_starts_with_the_number_takes_the_series_from_its_folder() {
+        assert_eq!(
+            of_path(Path::new(
+                "/run/media/pedro/LaCIE NTFS/Animes/Black Clover [WEBRip 1080p] [Dual-Audio]/\
+                 03 - Para a Capital Real do Reino de Clover!.mkv"
+            )),
+            ep(
+                "Black Clover",
+                3,
+                Some("Para a Capital Real do Reino de Clover!")
+            )
+        );
+        assert_eq!(
+            of_path(Path::new(
+                "/m/Séries/Ao Ashi/S1/[Erai-raws] Ao Ashi - 01 [1080p].mkv"
+            )),
+            ep("Ao Ashi", 1, None)
+        );
+        assert_eq!(
+            of_path(Path::new("/m/Séries/Nome/Season 2/05 - O Retorno.mkv")),
+            ep("Nome", 5, Some("O Retorno"))
+        );
+        // Neither a number first nor a known pattern: the bare name, as before.
+        assert_eq!(
+            of_path(Path::new("/m/Filmes/Blade Runner 2049.mkv")),
+            parse("Blade Runner 2049.mkv")
+        );
+        assert_eq!(of_path(Path::new("05 - Solto.mkv")).serie, None);
     }
 
     #[test]

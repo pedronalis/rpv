@@ -140,9 +140,6 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             _ => return Err("only one input file is accepted".into()),
         }
     }
-    if !opts.test_pattern && opts.file.is_none() {
-        return Err("uso: rpv --test-pattern [--monitor <saída>] [--log-timing <csv>] [--duration <segundos>]".into());
-    }
     Ok(opts)
 }
 
@@ -192,7 +189,122 @@ struct App {
     stopped_at_end: bool,
     /// Volume and mute of the last file closed, for the next one to open with.
     level: Option<(f32, bool)>,
+    /// The start screen, while the player opened without a file shows it.
+    home: Option<Home>,
+    /// The black picture behind the start screen when no file is open.
+    black: Option<rpv::playback::Frame>,
+    /// The file picker's answer while it is open, and whether the player was in full screen
+    /// when it opened: Hyprland takes the full screen away for the picker's window.
+    picker: Option<(std::sync::mpsc::Receiver<Option<std::path::PathBuf>>, bool)>,
     error: Option<String>,
+}
+
+/// The start screen: the files left unfinished, newest first. Their episode totals and
+/// lengths are read in the background, and show once known.
+struct Home {
+    positions: Vec<rpv::controls::Position>,
+    recents: std::sync::Arc<std::sync::Mutex<Vec<rpv::ui::Recent>>>,
+}
+
+impl Home {
+    fn new(positions: Vec<rpv::controls::Position>) -> Self {
+        let recents: Vec<rpv::ui::Recent> = positions
+            .iter()
+            .map(|p| rpv::ui::Recent {
+                episode: rpv::ui::episode::of_path(&p.path),
+                total: None,
+                position: p.seconds,
+                duration: None,
+            })
+            .collect();
+        let recents = std::sync::Arc::new(std::sync::Mutex::new(recents));
+        let (shared, paths) = (
+            recents.clone(),
+            positions.iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
+        );
+        // A file on a sleeping external disk can take seconds to read.
+        std::thread::spawn(move || {
+            for (i, path) in paths.iter().enumerate() {
+                let total = series_total(path, &rpv::ui::episode::of_path(path));
+                let duration = rpv::playback::duration_of(path);
+                if let Ok(mut recents) = shared.lock() {
+                    recents[i].total = total;
+                    recents[i].duration = duration;
+                }
+            }
+        });
+        Self { positions, recents }
+    }
+    fn view(&self) -> rpv::ui::HomeView {
+        rpv::ui::HomeView {
+            recents: self.recents.lock().map_or(Vec::new(), |r| r.clone()),
+        }
+    }
+}
+
+/// Episodes of `episode`'s series in the folder of `path`.
+fn series_total(path: &std::path::Path, episode: &rpv::ui::Episode) -> Option<u32> {
+    let files = rpv::controls::siblings(path).ok()?;
+    rpv::ui::episode::total(episode.serie.as_deref()?, &files)
+}
+
+/// A 16:9 black picture, for the start screen with no file behind it.
+fn black_frame() -> rpv::playback::Frame {
+    use rpv_core::{ColorInfo, PixelFormat, Plane, VideoFrame, VideoFrameParts, VideoMetadata};
+    let (width, height) = (64, 36);
+    let color = ColorInfo {
+        matrix: 6,
+        primaries: 1,
+        transfer: 13,
+        full_range: true,
+    };
+    let plane = |value: u8| Plane {
+        stride: width as usize,
+        data: vec![value; (width * height) as usize],
+    };
+    rpv::playback::Frame::Cpu(
+        VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width,
+            height,
+            format: PixelFormat::Yuv444p,
+            color,
+            planes: vec![plane(0), plane(128), plane(128)],
+        })
+        .with_metadata(VideoMetadata::decoded(color, 8)),
+    )
+}
+
+/// The file the system's picker chooses; `None` when it is closed without one.
+fn pick_file() -> Option<std::path::PathBuf> {
+    // shortcut: zenity as the file picker; switch to the FileChooser portal over D-Bus where
+    // zenity is missing.
+    let output = std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Abrir vídeo"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let mut bytes = out.stdout;
+            while bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            if bytes.is_empty() {
+                return None;
+            }
+            #[cfg(unix)]
+            let path = std::path::PathBuf::from(
+                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
+            );
+            #[cfg(not(unix))]
+            let path = std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+            Some(path)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("rpv: seletor de arquivos (zenity): {e}");
+            None
+        }
+    }
 }
 
 /// How a file opens: where it was left (if `resume` is on), at a given place in a given
@@ -226,11 +338,8 @@ impl UiFile {
         let name = path
             .and_then(|p| p.file_name())
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let episode = rpv::ui::episode::parse(&name);
-        let total = episode.serie.as_deref().and_then(|serie| {
-            let files = rpv::controls::siblings(path?).ok()?;
-            rpv::ui::episode::total(serie, &files)
-        });
+        let episode = path.map_or_else(Default::default, rpv::ui::episode::of_path);
+        let total = path.and_then(|path| series_total(path, &episode));
         let chapters = media
             .demux
             .chapters()
@@ -273,6 +382,23 @@ enum KeyAction {
     Panel(rpv::ui::Panel),
     /// Stop the countdown to the next episode and stay at the end.
     CancelNext,
+    /// The start screen: play the newest unfinished file.
+    Continue,
+    /// The start screen: choose a file to open.
+    OpenPicker,
+}
+
+/// The start screen's keys: Enter or space continues, `o` opens the picker, `f` and Esc as
+/// while playing; the others wait for a file.
+fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
+    use KeyAction::*;
+    Some(match key {
+        Key::Named(NamedKey::Enter | NamedKey::Space) => Continue,
+        Key::Character("o" | "O") => OpenPicker,
+        Key::Named(NamedKey::Escape) | Key::Character("q") => Quit,
+        Key::Character("f") => Fullscreen,
+        _ => return None,
+    })
 }
 
 /// mpv's keys for what the player does, plus `Tab` (tracks) and `i`/`I` (information). Esc
@@ -422,6 +548,86 @@ impl App {
             }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Inside => {}
+            Action::Continue => self.open_recent(0),
+            Action::OpenRecent(i) => self.open_recent(i),
+            Action::OpenPicker => self.open_picker(),
+        }
+    }
+    /// Opens unfinished file `i` of the start screen where it was left; the newest one is
+    /// already open behind the screen and only starts playing.
+    fn open_recent(&mut self, i: usize) {
+        let Some(home) = &self.home else {
+            return;
+        };
+        let Some(position) = home.positions.get(i).cloned() else {
+            return;
+        };
+        if i == 0 && self.playback.is_some() && self.opts.file.as_ref() == Some(&position.path) {
+            self.home = None;
+            if let Some(p) = &mut self.playback {
+                p.subtitles_visible = true;
+            }
+            if self.paused {
+                self.toggle_pause();
+            }
+            eprintln!("rpv: continuar {}", position.path.display());
+            return;
+        }
+        let start = Start::At {
+            position: position.clone(),
+            paused: false,
+            subtitles: true,
+        };
+        self.open_from_home(position.path, start);
+    }
+    /// Opens `path` from the start screen; if it fails, the screen stays.
+    fn open_from_home(&mut self, path: std::path::PathBuf, start: Start) {
+        let home = self.home.take();
+        if let Err(e) = self.open(path, start) {
+            eprintln!("rpv: {e}");
+            self.home = home;
+        }
+    }
+    /// Opens the system's file picker without stopping the player; the chosen file opens when
+    /// the answer comes.
+    fn open_picker(&mut self) {
+        if self.picker.is_some() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(pick_file());
+        });
+        let fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some());
+        self.picker = Some((receive, fullscreen));
+    }
+    /// The picker's answer, once it comes.
+    fn picked_file(&mut self) {
+        let Some((receive, fullscreen)) = &self.picker else {
+            return;
+        };
+        let path = match receive.try_recv() {
+            Ok(path) => path,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        if *fullscreen && let Some(w) = &self.window {
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        self.picker = None;
+        let Some(path) = path.and_then(|p| p.canonicalize().ok()) else {
+            return;
+        };
+        if self.home.is_some() {
+            self.open_from_home(path, Start::Saved);
+        } else {
+            self.save_position();
+            if let Err(e) = self.open(path, Start::Saved) {
+                eprintln!("rpv: {e}");
+            }
         }
     }
     /// Plays audio stream `index`, through the same media command as `#`.
@@ -554,6 +760,14 @@ impl App {
             }
             KeyAction::CancelNext => {
                 self.stop_at_end();
+                None
+            }
+            KeyAction::Continue => {
+                self.open_recent(0);
+                None
+            }
+            KeyAction::OpenPicker => {
+                self.open_picker();
                 None
             }
         };
@@ -964,7 +1178,7 @@ impl App {
                     .ui_test
                     .and_then(|ui| ui.fixture((gpu.extent().width, gpu.extent().height)));
                 let text = self.opts.text_test.clone().unwrap_or_else(|| {
-                    if media.rich_subtitles() || fixture.is_some() {
+                    if media.rich_subtitles() || fixture.is_some() || self.home.is_some() {
                         String::new()
                     } else {
                         media.subtitle(position)
@@ -979,6 +1193,8 @@ impl App {
                     .is_some_and(|w| w.fullscreen().is_some());
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
+                } else if let Some(home) = &self.home {
+                    Some(home_frame(home))
                 } else if visible || self.ui.notice_at(now).is_some() || self.ui.next.is_some() {
                     let file = self
                         .ui_file
@@ -1006,8 +1222,7 @@ impl App {
                         episode: self
                             .next_file
                             .as_deref()
-                            .and_then(|f| f.file_name())
-                            .map(|n| rpv::ui::episode::parse(&n.to_string_lossy()))
+                            .map(rpv::ui::episode::of_path)
                             .unwrap_or_default(),
                         remaining: countdown.remaining(now),
                     });
@@ -1029,7 +1244,8 @@ impl App {
                     None
                 };
                 if let Some(window) = &self.window {
-                    window.set_cursor_visible(visible && fixture.is_none());
+                    window
+                        .set_cursor_visible((visible || self.home.is_some()) && fixture.is_none());
                 }
                 let placement = rpv::overlay::Placement::of(&self.settings);
                 self.text_renderer.placement = placement;
@@ -1216,6 +1432,36 @@ impl App {
             } else {
                 gpu.draw_test_pattern(self.bar_x)
             }
+        } else if let Some(home) = &self.home {
+            // Nothing open behind the start screen: it draws over a black picture.
+            let screen = gpu.extent();
+            let interface = home_frame(home);
+            let key = format!(
+                "inicio:{}x{}:{:?}",
+                screen.width, screen.height, interface.data
+            );
+            if key != self.overlay_key
+                && let Some(result) = self.text_renderer.request(
+                    &key,
+                    "",
+                    screen.width,
+                    screen.height,
+                    screen.height,
+                    Some(&interface),
+                )
+            {
+                self.overlay = result
+                    .inspect_err(|e| eprintln!("rpv: interface: {e}"))
+                    .ok();
+                self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
+                self.overlay_key = key;
+                gpu.overlay_changed();
+            }
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(true);
+            }
+            let black = self.black.get_or_insert_with(black_frame);
+            gpu.draw_video(black, self.overlay.as_deref().map(|o| o.words.as_slice()))
         } else {
             gpu.draw_test_pattern(self.bar_x)
         };
@@ -1500,6 +1746,19 @@ fn ui_frame(
             info: facts.map_or(Vec::new(), rpv::ui::data::info_rows),
             settings: None,
             next: None,
+            home: None,
+            dragging: None,
+        },
+    }
+}
+
+/// The start screen as the interface draws it.
+fn home_frame(home: &Home) -> rpv::overlay::UiFrame {
+    rpv::overlay::UiFrame {
+        state: Default::default(),
+        data: rpv::ui::UiData {
+            home: Some(home.view()),
+            ..Default::default()
         },
     }
 }
@@ -1578,13 +1837,29 @@ impl ApplicationHandler for App {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 self.gpu = Some(g);
                 if let (Some(media), Some(path)) = (self.playback.take(), self.opts.file.clone()) {
-                    let start = match self.opts.ui_test.and_then(|ui| ui.fixture((1, 1))) {
-                        Some((_, _, instant)) => Start::Still(instant),
-                        None => Start::Saved,
+                    let newest = self
+                        .home
+                        .as_ref()
+                        .and_then(|h| h.positions.first().cloned());
+                    let start = match (newest, self.opts.ui_test.and_then(|ui| ui.fixture((1, 1))))
+                    {
+                        // The start screen's picture: the newest file, still, where it was left.
+                        (Some(position), _) => Start::At {
+                            position,
+                            paused: true,
+                            subtitles: false,
+                        },
+                        (None, Some((_, _, instant))) => Start::Still(instant),
+                        (None, None) => Start::Saved,
                     };
                     // Start the media clock only after presentation has actually begun.
                     if let Err(e) = self.start(media, path, start) {
-                        return self.fail(el, e);
+                        if self.home.is_none() {
+                            return self.fail(el, e);
+                        }
+                        eprintln!("rpv: fundo da tela inicial: {e}");
+                        self.playback = None;
+                        self.opts.file = None;
                     }
                 }
             }
@@ -1610,7 +1885,9 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 let now = Instant::now();
-                if (self.ui.visible(now, self.paused) || self.ui.next.is_some())
+                if (self.ui.visible(now, self.paused)
+                    || self.ui.next.is_some()
+                    || self.home.is_some())
                     && let Some((x, y)) = self.ui.hover
                 {
                     self.ui.moved((x, y), now);
@@ -1629,6 +1906,7 @@ impl ApplicationHandler for App {
                     }
                 };
                 if steps != 0
+                    && self.home.is_none()
                     && let Some(p) = &mut self.playback
                 {
                     p.audio.volume(0.05 * steps as f32);
@@ -1647,7 +1925,11 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Some(action) = key_action(
+                if self.home.is_some() {
+                    if let Some(action) = home_key_action(event.logical_key.as_ref()) {
+                        self.key(el, action);
+                    }
+                } else if let Some(action) = key_action(
                     event.logical_key.as_ref(),
                     self.ui.panel != rpv::ui::Panel::None,
                     self.ui.next.is_some(),
@@ -1661,6 +1943,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        self.picked_file();
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1684,6 +1967,18 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Without a file the player opens on the start screen, over the newest unfinished file.
+    let home = (opts.file.is_none() && !opts.test_pattern).then(|| {
+        Home::new(
+            rpv::controls::recent(&rpv::controls::state_path(), 3).unwrap_or_else(|e| {
+                eprintln!("rpv: arquivos recentes: {e}");
+                Vec::new()
+            }),
+        )
+    });
+    if let Some(newest) = home.as_ref().and_then(|h| h.positions.first()) {
+        opts.file = Some(newest.path.clone());
+    }
     let settings_path = rpv::settings::path();
     let settings = run_settings(
         rpv::settings::Settings::load(&settings_path).unwrap_or_else(|e| {
@@ -1706,6 +2001,11 @@ fn main() -> ExitCode {
         .transpose()
     {
         Ok(p) => p,
+        Err(e) if home.is_some() => {
+            eprintln!("rpv: fundo da tela inicial: {e}");
+            opts.file = None;
+            None
+        }
         Err(e) => {
             eprintln!("rpv: {e}");
             return ExitCode::FAILURE;
@@ -1739,6 +2039,9 @@ fn main() -> ExitCode {
         next_file: None,
         stopped_at_end: false,
         level: None,
+        home,
+        black: None,
+        picker: None,
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
@@ -1763,7 +2066,8 @@ fn main() -> ExitCode {
     let result = EventLoop::new()
         .map_err(|e| e.to_string())
         .and_then(|el| el.run_app(&mut app).map_err(|e| e.to_string()));
-    if app.opts.ui_test.is_none() {
+    // The start screen's picture was not watched: its place stays as it was.
+    if app.opts.ui_test.is_none() && app.home.is_none() {
         app.save_position();
     }
     if app.opts.log_timing.is_some() {
@@ -1821,6 +2125,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn without_a_file_the_player_opens_on_the_start_screen_and_its_keys() {
+        let opts = parse_args_from(std::iter::empty()).unwrap();
+        assert!(opts.file.is_none() && !opts.test_pattern);
+        use KeyAction::*;
+        let key = |k: Key<&str>| home_key_action(k);
+        assert_eq!(key(Key::Named(NamedKey::Enter)), Some(Continue));
+        assert_eq!(key(Key::Named(NamedKey::Space)), Some(Continue));
+        assert_eq!(key(Key::Character("o")), Some(OpenPicker));
+        assert_eq!(key(Key::Named(NamedKey::Escape)), Some(Quit));
+        assert_eq!(key(Key::Character("f")), Some(Fullscreen));
+        // Seeking, volume and tracks wait for a file.
+        for other in [
+            Key::Named(NamedKey::ArrowRight),
+            Key::Character("m"),
+            Key::Character("9"),
+            Key::Character("j"),
+            Key::Named(NamedKey::Tab),
+        ] {
+            assert_eq!(key(other), None);
+        }
+        // While playing, `o` still does nothing.
+        assert_eq!(key_action(Key::Character("o"), false, false), None);
+    }
     #[test]
     fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
         let opts =

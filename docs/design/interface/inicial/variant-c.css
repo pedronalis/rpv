@@ -1,0 +1,84 @@
+/* Versão C — o quadro onde você parou.
+   Herda tokens, fonte e corpo de ../mockups/style.css.
+   Primitivas usadas: quadro de vídeo, retângulos (arredondados), círculos, gradientes lineares,
+   texto Newsreader e ícones de traço 3px no viewBox 48. Sem desfoque, sem sombra. */
+
+/* ---------- escurecimento sobre o quadro ---------- */
+.shade{position:absolute;pointer-events:none}
+.shade.all{inset:0;background:rgba(4,5,8,.16)}
+.shade.deep{inset:0;background:rgba(4,5,8,.86)}
+.shade.bottom{left:0;right:0;bottom:0;height:860px;
+  background:linear-gradient(0deg,rgba(0,0,0,.92) 0%,rgba(0,0,0,.70) 30%,rgba(0,0,0,.28) 64%,rgba(0,0,0,0) 100%)}
+.shade.left{left:0;top:0;bottom:0;width:1560px;
+  background:linear-gradient(90deg,rgba(0,0,0,.66) 0%,rgba(0,0,0,.34) 46%,rgba(0,0,0,0) 100%)}
+.shade.top{left:0;right:0;top:0;height:280px;
+  background:linear-gradient(180deg,rgba(0,0,0,.50),rgba(0,0,0,0))}
+
+/* ---------- ícones de traço (mesma família da barra) ---------- */
+.ico{display:block;fill:none;stroke:var(--w);stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+
+/* ---------- logo ---------- */
+.mark{position:absolute;left:calc(var(--edge) - 8px);top:58px;width:200px;height:66px;opacity:.84}
+.mark svg{width:100%;height:100%;display:block}
+
+/* ---------- o convite: o episódio onde parou ---------- */
+.hero{position:absolute;left:var(--edge);bottom:var(--base)}
+.hero .head{display:flex;align-items:last baseline}
+.hero .num{font-size:236px;line-height:.78;font-weight:330;letter-spacing:-.035em;font-variation-settings:"opsz" 72}
+.hero .of{font-size:40px;color:var(--soft);margin-left:14px;white-space:nowrap}
+.hero .stack{display:flex;flex-direction:column;margin-left:52px}
+.hero .series{font-size:46px;font-style:italic;font-weight:500;line-height:1.15;margin-bottom:6px}
+.hero .title{font-size:124px;font-weight:370;line-height:.9;letter-spacing:-.012em;font-variation-settings:"opsz" 72}
+.hero .go{display:flex;align-items:center;gap:30px;margin-top:70px}
+.hero .go .ico{width:76px;height:76px;margin-left:-10px}
+.hero .fio{position:relative;width:600px;height:5px;
+  background:linear-gradient(rgba(255,255,255,.30),rgba(255,255,255,.30)),rgba(0,0,0,.4)}
+.hero .fio i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.hero .fio b{position:absolute;top:50%;width:24px;height:24px;border-radius:50%;background:var(--w);transform:translate(-50%,-50%)}
+.hero .t{display:flex;align-items:baseline;gap:12px;margin-left:6px}
+.hero .t .el{font-size:60px;font-weight:380;line-height:1;font-variation-settings:"opsz" 72}
+.hero .t .du{font-size:32px;font-weight:450;color:var(--dim);white-space:nowrap}
+
+/* ---------- recentes: fileira discreta ---------- */
+.recent{position:absolute;right:var(--edge);bottom:calc(var(--base) + 15px);display:flex;gap:36px;align-items:flex-end}
+.card{width:288px}
+.card .pic{position:relative;width:288px;height:162px;border-radius:4px;overflow:hidden;
+  background:#000 center/cover no-repeat}
+.card .pic::after{content:"";position:absolute;inset:0;background:rgba(0,0,0,.36)}
+.card .rail{position:absolute;left:0;right:0;bottom:0;height:5px;z-index:1;
+  background:linear-gradient(rgba(255,255,255,.34),rgba(255,255,255,.34)),rgba(0,0,0,.55)}
+.card .rail i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.card .cap{display:flex;align-items:baseline;gap:14px;margin-top:20px;white-space:nowrap}
+.card .cap .n{font-size:34px;font-weight:400;line-height:1}
+.card .cap .s{font-size:28px;font-style:italic;color:var(--dim);line-height:1}
+.card.open .pic{display:flex;align-items:center;justify-content:center;
+  background:rgba(255,255,255,.07)}
+.card.open .pic::after{display:none}
+.card.open .ico{width:60px;height:60px;stroke:var(--dim)}
+.card.open .cap{margin-bottom:-5px}
+.card.open .cap .s{font-style:normal;color:var(--dim)}
+.key{display:inline-flex;align-items:center;justify-content:center;min-width:40px;height:40px;padding:0 10px;
+  border-radius:6px;background:rgba(255,255,255,.14);font-size:26px;line-height:1;color:var(--w);
+  font-style:normal;transform:translateY(-4px)}
+
+/* ---------- primeira vez ---------- */
+.first{position:absolute;left:0;right:0;top:50%;transform:translateY(-52%);display:flex;flex-direction:column;align-items:center}
+.first .logo{width:640px;height:212px}
+.first .logo svg{width:100%;height:100%;display:block}
+.first h1{font-size:64px;font-weight:380;line-height:1.1;margin-top:96px;font-variation-settings:"opsz" 72;letter-spacing:-.005em}
+.first .open{display:flex;align-items:center;gap:18px;margin-top:44px;font-size:36px;color:var(--dim)}
+.first .open .ico{width:46px;height:46px;stroke:var(--dim)}
+.first .open .key{margin-left:10px;transform:none}
+
+/* ---------- arraste ---------- */
+.edge{position:absolute;background:var(--w)}
+.edge.t{left:40px;right:40px;top:40px;height:4px}
+.edge.b{left:40px;right:40px;bottom:40px;height:4px}
+.edge.l{left:40px;top:40px;bottom:40px;width:4px}
+.edge.r{right:40px;top:40px;bottom:40px;width:4px}
+.drop{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:center}
+.drop .ico{width:132px;height:132px;stroke-width:1.6;margin-left:14px}
+.drop h1{font-size:112px;font-weight:370;line-height:1;margin-top:56px;letter-spacing:-.012em;font-variation-settings:"opsz" 72}
+.drop .file{display:flex;align-items:baseline;gap:16px;margin-top:34px;white-space:nowrap}
+.drop .file .n{font-size:44px;font-weight:400;line-height:1}
+.drop .file .s{font-size:40px;font-style:italic;color:var(--dim);line-height:1}

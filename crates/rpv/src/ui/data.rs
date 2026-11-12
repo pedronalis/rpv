@@ -100,6 +100,29 @@ pub struct UiData {
     pub settings: Option<SettingsView>,
     /// The next episode while its countdown runs (mockup 6).
     pub next: Option<NextUp>,
+    /// The start screen, shown in place of the controls when the player opens without a file.
+    pub home: Option<HomeView>,
+    /// A file is being dragged over the window, with its episode once its name is known.
+    pub dragging: Option<Option<Episode>>,
+}
+
+/// One file left unfinished, on the start screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recent {
+    pub episode: Episode,
+    /// Episodes of the series in the folder.
+    pub total: Option<u32>,
+    /// Where it was left, in seconds.
+    pub position: f64,
+    /// Known once the file has been read.
+    pub duration: Option<f64>,
+}
+
+/// The start screen: the files left unfinished, newest first; the newest is the picture
+/// behind it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomeView {
+    pub recents: Vec<Recent>,
 }
 
 /// One language of the settings panel's preference lists.

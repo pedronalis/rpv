@@ -256,7 +256,8 @@ impl Font {
         })
     }
     pub fn layout(&mut self, text: &str, size: f32) -> Result<Layout> {
-        if !size.is_finite() || !(1.0..=256.0).contains(&size) || text.len() > 16384 {
+        // The start screen's episode number is 354 px tall on a 2160-line screen.
+        if !size.is_finite() || !(1.0..=1024.0).contains(&size) || text.len() > 16384 {
             return Err("text limits exceeded".into());
         }
         let face =

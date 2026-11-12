@@ -38,6 +38,23 @@ pub const VOL_MUTED: &str = "m 7 19 l 14 19 l 24 11 l 24 37 l 14 29 l 7 29 l 7 1
 pub const ENTERFS: &str = "m 8 18 l 8 8 l 18 8 m 30 8 l 40 8 l 40 18 \
      m 8 30 l 8 40 l 18 40 m 40 30 l 40 40 l 30 40";
 
+/// A folder, from the start screen's "Abrir".
+pub const FOLDER: &str = "m 6 35.5 l 6 12.5 b 6 11.167 6.667 10.5 8 10.5 l 18 10.5 \
+     l 22.5 15.5 l 40 15.5 b 41.333 15.5 42 16.167 42 17.5 l 42 35.5 \
+     b 42 36.833 41.333 37.5 40 37.5 l 8 37.5 b 6.667 37.5 6 36.833 6 35.5 m 6 21 l 42 21";
+
+/// The logo's player frame in four strokes, from the 512-unit `rpv.svg` (scaled by 48/512):
+/// the frame with its lower left edge, stroked 2.25; the rest of the progress line, at 34 %
+/// opacity; the playhead, a dot 5.25 wide; and the play triangle, stroked 2.0625. The SVG runs
+/// the lower edge on to the dot's center; it stops at the dot here, because the pieces are drawn
+/// one over another with the logo's opacity, and an overlap would show brighter.
+pub const LOGO_FRAME: &str = "m 9 30.1875 l 9 16.3125 b 9 14.9375 9.6875 14.25 11.0625 14.25 \
+     l 36.9375 14.25 b 38.3125 14.25 39 14.9375 39 16.3125 l 39 32.25 \
+     m 9 30.1875 b 9 31.5625 9.6875 32.25 11.0625 32.25 l 16 32.25";
+pub const LOGO_REST: &str = "m 24 32.25 l 39 32.25";
+pub const LOGO_HEAD: &str = "m 19.3125 32.25 l 19.3125 32.25";
+pub const LOGO_PLAY: &str = "m 21.375 18.1875 l 28.6594 22.8656 l 21.375 27.5531 l 21.375 18.1875";
+
 /// Every icon, in the order of the control row.
 pub const ALL: [(&str, &str); 9] = [
     ("prev", PREV),
@@ -57,10 +74,12 @@ mod tests {
 
     #[test]
     fn every_icon_rasterizes_inside_its_square() {
-        for (name, path) in ALL
-            .into_iter()
-            .chain([("vol-muted", VOL_MUTED), ("enterfs", ENTERFS)])
-        {
+        for (name, path) in ALL.into_iter().chain([
+            ("vol-muted", VOL_MUTED),
+            ("enterfs", ENTERFS),
+            ("folder", FOLDER),
+            ("logo", LOGO_FRAME),
+        ]) {
             let mask = rpv_assrender::icon::rasterize(path, 3.2, 44);
             assert_eq!((mask.w, mask.h), (44, 44), "{name}");
             let ink = mask.data.iter().filter(|&&a| a > 0).count();

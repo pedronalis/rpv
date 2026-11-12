@@ -15,8 +15,8 @@ use super::icons;
 use crate::settings::Key;
 
 /// Text colors of style.css: `--dim`, `--soft`, `--faint`.
-const DIM: f32 = 0.84;
-const SOFT: f32 = 0.72;
+pub(super) const DIM: f32 = 0.84;
+pub(super) const SOFT: f32 = 0.72;
 const FAINT: f32 = 0.48;
 
 /// Newsreader's ascent and descent (hhea and typo metrics, 1470 and 530 of 2000 units), so
@@ -89,6 +89,12 @@ pub enum Action {
     Setting(Key, Option<u8>),
     /// The countdown screen: open the next episode now.
     NextEpisode,
+    /// The start screen: play the newest unfinished file from where it was left.
+    Continue,
+    /// The start screen: open this unfinished file, counted from the newest.
+    OpenRecent(usize),
+    /// The start screen: choose a file to open.
+    OpenPicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,20 +135,20 @@ pub fn over_progress(screen: (u32, u32), at: (f32, f32)) -> bool {
 /// Measures text: the advance of `text` set in `style` with `tracking`, in pixels.
 pub type Measure<'a> = dyn FnMut(&TextStyle, &str, f32) -> f32 + 'a;
 
-struct Page {
+pub(super) struct Page {
     scale: f32,
-    width: f32,
-    height: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
     items: Vec<DrawItem>,
-    hits: Vec<HitRect>,
+    pub(super) hits: Vec<HitRect>,
 }
 
 impl Page {
-    fn v(&self, design: f32) -> f32 {
+    pub(super) fn v(&self, design: f32) -> f32 {
         design * self.scale
     }
     /// A rectangle from screen-pixel edges, rounded so neighbors share their edges.
-    fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Rect {
+    pub(super) fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Rect {
         let (l, t) = (left.round() as i32, top.round() as i32);
         let (r, b) = (right.round() as i32, bottom.round() as i32);
         Rect {
@@ -152,22 +158,29 @@ impl Page {
             h: (b - t).max(0) as u32,
         }
     }
-    fn shape(&mut self, shape: Shape) {
+    pub(super) fn shape(&mut self, shape: Shape) {
         if shape.rect.w > 0 && shape.rect.h > 0 {
             self.items.push(DrawItem::Shape(shape));
         }
     }
-    fn fill(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: u32) {
+    pub(super) fn fill(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: u32) {
         let rect = self.rect(left, top, right, bottom);
         self.shape(Shape::solid(rect, 0.0, color));
     }
     /// `size` design pixels. The optical size stays the design's, as the mockup's CSS sets it
     /// on its 1440 page: following the screen pixels would draw a wider, softer cut on a 2160
     /// screen and a narrower one on 1080, and the rows would no longer scale together.
-    fn style(&self, size: f32, weight: f32, color: u32) -> TextStyle {
+    pub(super) fn style(&self, size: f32, weight: f32, color: u32) -> TextStyle {
         TextStyle::new(self.v(size), weight, color).opsz(size)
     }
-    fn text(&mut self, style: TextStyle, text: &str, x: f32, baseline: f32, tracking: f32) {
+    pub(super) fn text(
+        &mut self,
+        style: TextStyle,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        tracking: f32,
+    ) {
         self.items.push(DrawItem::Text {
             style,
             text: text.to_owned(),
@@ -178,10 +191,17 @@ impl Page {
     }
     /// An icon drawn in a `size` design-pixel square with its left edge at `x` and centered on
     /// `center`. `stroke` is in the icon's 48-unit box, like the SVG `stroke-width`.
-    fn icon(&mut self, path: &'static str, x: f32, center: f32, size: f32, stroke: f32) -> Rect {
+    pub(super) fn icon(
+        &mut self,
+        path: &'static str,
+        x: f32,
+        center: f32,
+        size: f32,
+        stroke: f32,
+    ) -> Rect {
         self.icon_colored(path, x, center, size, stroke, white(1.0))
     }
-    fn icon_colored(
+    pub(super) fn icon_colored(
         &mut self,
         path: &'static str,
         x: f32,
@@ -207,7 +227,7 @@ impl Page {
         });
         rect
     }
-    fn hit(&mut self, rect: Rect, pad: f32, action: Action) {
+    pub(super) fn hit(&mut self, rect: Rect, pad: f32, action: Action) {
         let pad = self.v(pad).round() as i32;
         self.hits.push(HitRect {
             rect: Rect {
@@ -220,10 +240,10 @@ impl Page {
         });
     }
     /// A CSS linear gradient under a linear-gradient mask, as in [`super::draw::vignette`].
-    fn vignette(&mut self, rect: Rect, along: &[(f32, f32)], across: &[(f32, f32)]) {
+    pub(super) fn vignette(&mut self, rect: Rect, along: &[(f32, f32)], across: &[(f32, f32)]) {
         self.vignette_in(rect, GradientDir::Vertical, along, across);
     }
-    fn vignette_in(
+    pub(super) fn vignette_in(
         &mut self,
         rect: Rect,
         gradient_dir: GradientDir,
@@ -297,6 +317,22 @@ pub fn layout(
         hits: Vec::new(),
     };
     let (w, h) = (p.width, p.height);
+    if let Some(file) = &data.dragging {
+        // Over the start screen's first page, the drop screen keeps its black.
+        if data
+            .home
+            .as_ref()
+            .is_some_and(|home| home.recents.is_empty())
+        {
+            p.fill(0.0, 0.0, w, h, black(1.0));
+        }
+        super::home::drop_screen(&mut p, file.as_ref(), measure);
+        return (p.items, p.hits);
+    }
+    if let Some(home) = &data.home {
+        super::home::layout(&mut p, home, measure);
+        return (p.items, p.hits);
+    }
     if let Some(next) = &data.next {
         // Mockup 6 alone: the countdown replaces the controls; a click anywhere opens the
         // next episode, except on the line, which still seeks.
@@ -440,7 +476,7 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
 }
 
 /// `text`, cut with an ellipsis to fit `room` pixels.
-fn fit(text: &str, style: &TextStyle, room: f32, measure: &mut Measure) -> String {
+pub(super) fn fit(text: &str, style: &TextStyle, room: f32, measure: &mut Measure) -> String {
     if measure(style, text, 0.0) <= room {
         return text.to_owned();
     }

@@ -290,14 +290,18 @@ impl Canvas {
             self.text(fonts, style, text, x.round() as i32, baseline)?;
             return Ok(advance);
         }
+        // Each character where the shaped run puts it, kerning included, plus the tracking
+        // before it: the advance of the text up to and with it, less its own advance.
+        let face = fonts.face(style)?;
         let mut pen = x;
-        let mut buffer = [0u8; 4];
-        for c in text.chars() {
-            let c = c.encode_utf8(&mut buffer);
-            let face = fonts.face(style)?;
-            let advance = fonts.faces[face].1.layout(c, style.size)?.advance;
-            self.text(fonts, style, c, pen.round() as i32, baseline)?;
-            pen += advance + tracking;
+        for (n, (i, c)) in text.char_indices().enumerate() {
+            let end = i + c.len_utf8();
+            let font = &mut fonts.faces[face].1;
+            let own = font.layout(&text[i..end], style.size)?.advance;
+            let at = font.layout(&text[..end], style.size)?.advance - own;
+            pen = x + at + tracking * n as f32;
+            self.text(fonts, style, &text[i..end], pen.round() as i32, baseline)?;
+            pen += own + tracking;
         }
         Ok(pen - x)
     }

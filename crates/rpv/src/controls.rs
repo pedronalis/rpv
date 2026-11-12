@@ -43,6 +43,55 @@ mod tests {
         assert_eq!(names, ["01 a.mp3", "02 b.FLAC", "03 c.m4a", "04.mkv"]);
     }
     #[test]
+    fn recent_files_come_newest_first_without_missing_files() {
+        let dir = std::env::temp_dir().join(format!("rpv-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("positions.tsv");
+        assert!(recent(&store, 3).unwrap().is_empty());
+        for (name, seconds) in [
+            ("a", 1.0),
+            ("b", 2.0),
+            ("gone", 3.0),
+            ("c", 4.0),
+            ("d", 5.0),
+        ] {
+            let path = dir.join(format!("{name}.mkv"));
+            if name != "gone" {
+                std::fs::write(&path, b"").unwrap();
+            }
+            let position = Position {
+                path,
+                seconds,
+                audio_idx: -1,
+                sub_idx: -1,
+            };
+            save_position(&store, &position, None).unwrap();
+        }
+        // Watching "a" again moves it to the front.
+        let a = Position {
+            path: dir.join("a.mkv"),
+            seconds: 9.0,
+            audio_idx: -1,
+            sub_idx: -1,
+        };
+        save_position(&store, &a, None).unwrap();
+        let names: Vec<_> = recent(&store, 3)
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p.path.file_stem().unwrap().to_string_lossy().into_owned(),
+                    p.seconds,
+                )
+            })
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            names,
+            [("a".into(), 9.0), ("d".into(), 5.0), ("c".into(), 4.0)]
+        );
+    }
+    #[test]
     fn atomic_resume_preserves_other_entries_and_removes_finished_video() {
         let dir = std::env::temp_dir().join(format!("rpv-position-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -195,6 +244,16 @@ fn read_positions(store: &Path) -> Result<Vec<Position>> {
 }
 pub fn load_position(store: &Path, path: &Path) -> Result<Option<Position>> {
     Ok(read_positions(store)?.into_iter().find(|p| p.path == path))
+}
+/// The `n` files left unfinished most recently, newest first: [`save_position`] moves a
+/// file to the end of the store. Files that no longer exist are left out.
+pub fn recent(store: &Path, n: usize) -> Result<Vec<Position>> {
+    Ok(read_positions(store)?
+        .into_iter()
+        .rev()
+        .filter(|p| p.path.is_file())
+        .take(n)
+        .collect())
 }
 pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -> Result<()> {
     let path = position

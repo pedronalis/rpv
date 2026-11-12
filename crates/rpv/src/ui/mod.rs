@@ -5,12 +5,13 @@ mod card;
 pub mod data;
 pub mod draw;
 pub mod episode;
+mod home;
 pub mod icons;
 pub mod layout;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView,
-    TrackItem, UiData, UiState,
+    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, NextUp, Notice, Panel,
+    Recent, SettingsView, TrackItem, UiData, UiState,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -48,10 +49,16 @@ pub enum Screen {
     Info,
     Proximo,
     Config,
+    /// The start screen over the newest unfinished file, with two more and "Abrir".
+    Inicio,
+    /// The start screen before anything was watched.
+    Primeira,
+    /// A file dragged over the start screen.
+    Arraste,
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 8] = [
+    const NAMES: [(&str, Screen); 11] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -60,6 +67,9 @@ impl Screen {
         ("info", Screen::Info),
         ("proximo", Screen::Proximo),
         ("config", Screen::Config),
+        ("inicio", Screen::Inicio),
+        ("primeira", Screen::Primeira),
+        ("arraste", Screen::Arraste),
     ];
 
     /// Parses a `--ui-test` argument.
@@ -77,6 +87,10 @@ impl Screen {
     /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
     /// episode its background frame comes from.
     pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        if let Some(data) = self.home() {
+            // Bokurano 18 where it was left, behind the start screen.
+            return Some((UiState::default(), data, 64.39));
+        }
         // The countdown screen shows 23:05 over the picture at 16:44, as the mockup does.
         let (position, clock, paused) = match self {
             Screen::Barra => (
@@ -98,7 +112,7 @@ impl Screen {
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
             Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
-            Screen::Card => return None,
+            Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
         };
         let instant = if self == Screen::Proximo {
             1004.0
@@ -215,6 +229,8 @@ impl Screen {
                 },
                 remaining: 8.0,
             }),
+            home: None,
+            dragging: None,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
@@ -241,6 +257,44 @@ impl Screen {
             ));
         }
         Some((state, data, instant))
+    }
+}
+
+impl Screen {
+    /// The start screens' data, as the mockups of 12 Nov show them: the three files left
+    /// unfinished on the player's machine, the newest first.
+    fn home(self) -> Option<UiData> {
+        let recent =
+            |serie: &str, numero, titulo: Option<&str>, total, position, duration| Recent {
+                episode: Episode {
+                    serie: Some(serie.into()),
+                    numero: Some(numero),
+                    titulo: titulo.map(Into::into),
+                },
+                total,
+                position,
+                duration: Some(duration),
+            };
+        let recents = match self {
+            Screen::Inicio | Screen::Arraste => vec![
+                recent("Bokurano", 18, Some("Realidade"), Some(24), 64.39, 1397.0),
+                recent("Ao Ashi", 1, None, None, 120.78, 1468.0),
+                recent("Black Clover", 3, None, None, 297.0, 1421.0),
+            ],
+            Screen::Primeira => Vec::new(),
+            _ => return None,
+        };
+        Some(UiData {
+            home: Some(HomeView { recents }),
+            dragging: (self == Screen::Arraste).then(|| {
+                Some(Episode {
+                    serie: Some("Ao Ashi".into()),
+                    numero: Some(2),
+                    titulo: None,
+                })
+            }),
+            ..Default::default()
+        })
     }
 }
 
@@ -274,6 +328,9 @@ mod tests {
         assert_eq!(Screen::from_arg("info"), Ok(Screen::Info));
         assert_eq!(Screen::from_arg("proximo"), Ok(Screen::Proximo));
         assert_eq!(Screen::from_arg("config"), Ok(Screen::Config));
+        assert_eq!(Screen::from_arg("inicio"), Ok(Screen::Inicio));
+        assert_eq!(Screen::from_arg("primeira"), Ok(Screen::Primeira));
+        assert_eq!(Screen::from_arg("arraste"), Ok(Screen::Arraste));
         let error = Screen::from_arg("menu").unwrap_err();
         assert!(
             error.contains("desconhecida") && error.contains("config"),
@@ -295,6 +352,9 @@ mod tests {
                 Screen::Info,
                 Screen::Proximo,
                 Screen::Config,
+                Screen::Inicio,
+                Screen::Primeira,
+                Screen::Arraste,
             ] {
                 let words = render(screen, width, height, &mut fonts).unwrap();
                 let count = words[1] as usize;
@@ -304,6 +364,11 @@ mod tests {
                 // panel's large names; a jump here costs presentation time. Glyphs grow with
                 // the square of the height, so a 2160-line screen gets a third more.
                 let budget = if height > 1440 { 2048 } else { 1536 };
+                // The start screens change only when a file's length arrives, never while a
+                // file plays; their big numbers and titles may take up to half of the 32 MB
+                // the GPU keeps for the overlay.
+                let home = matches!(screen, Screen::Inicio | Screen::Primeira | Screen::Arraste);
+                let budget = if home { 4096 } else { budget };
                 assert!(
                     rows <= budget,
                     "{screen:?} {width}x{height}: {rows} atlas rows"

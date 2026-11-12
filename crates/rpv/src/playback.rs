@@ -61,6 +61,13 @@ impl Frame {
     }
 }
 
+/// The length of the file at `path`, read from its container without decoding.
+pub fn duration_of(path: &Path) -> Option<f64> {
+    let source = crate::playback_source::open(path).ok()?;
+    crate::playback_source::rebase(source.demux)
+        .duration()
+        .map(|d| d.as_secs_f64())
+}
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
