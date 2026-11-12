@@ -68,7 +68,7 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
 
 ## Etapas
 
-- [ ] R1. 🔍 Ritmo exato no código, provado fora da tela do Pedro: capacidade, `present(target)`, `pacing.rs`, `PaceClock`, escolha por vez na tela, `pacing=`, painel, `--exact` no checker e `verify-monitor.sh`.
+- [x] R1. 🔍 Ritmo exato no código, provado fora da tela do Pedro: capacidade, `present(target)`, `pacing.rs`, `PaceClock`, escolha por vez na tela, `pacing=`, painel, `--exact` no checker e `verify-monitor.sh`.
   - Prova: testes de `slots` (tabela) e de `PaceClock` (espaçamento com jitter no relógio do áudio, reâncora na busca e na pausa); no isolado (62 Hz fixo), `ui-timing.py` com `pacing=nearest` igual a hoje (0 perdas, 0 cadência); `--pacing exact` com o padrão de teste: nenhuma apresentação antes do horário pedido e nenhuma mais de 1 atualização depois.
   - Custo: ~15 min de CPU pelo guard e ~5 min de isolado; telas acesas e player do Pedro fechado; o PC não fica parado.
 - [ ] R2. Monitor real com o Pedro na frente (M32Q; XG32V se ele quiser): sonda imprime VRR, absoluto e MONOTONIC e `hyprctl monitors` mostra `vrr: true` com o rpv em tela cheia; 60 s do Bokurano 18 com som real, `--log-timing`, `rpv-timing-check --fps 23.976 --exact` verde; o Pedro vê uma panorâmica lenta com `nearest` e com `auto`, 30 s cada. Pronto = ele não vê mais o tranco. Depois: merge em `main`, instalação, origem no handoff.
