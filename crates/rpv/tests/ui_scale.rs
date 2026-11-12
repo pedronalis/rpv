@@ -3,12 +3,15 @@
 
 use rpv::ui::{DrawItem, Fonts, Screen, layout};
 
-const SCREENS: [Screen; 5] = [
+const SCREENS: [Screen; 8] = [
     Screen::Barra,
     Screen::Pausa,
     Screen::Volume,
     Screen::Faixas,
     Screen::Info,
+    Screen::Inicio,
+    Screen::Primeira,
+    Screen::Arraste,
 ];
 const SIZES: [(u32, u32); 3] = [(1920, 1080), (2560, 1440), (3840, 2160)];
 
@@ -93,7 +96,14 @@ fn every_text_and_icon_sits_inside_the_screen_apart_from_the_others() {
             }
             for (i, a) in inks.iter().enumerate() {
                 for b in &inks[i + 1..] {
-                    assert!(!a.overlaps(b), "{screen:?} {size:?}: {a:?} runs into {b:?}");
+                    // The logo is one mark drawn as layers in the same square.
+                    let layers = a.what.starts_with("icon")
+                        && b.what.starts_with("icon")
+                        && (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
+                    assert!(
+                        layers || !a.overlaps(b),
+                        "{screen:?} {size:?}: {a:?} runs into {b:?}"
+                    );
                 }
             }
         }
