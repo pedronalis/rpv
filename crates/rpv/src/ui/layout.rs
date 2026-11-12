@@ -61,6 +61,11 @@ pub enum DrawItem {
         stroke: f32,
         color: u32,
     },
+    Picture {
+        picture: super::draw::Picture,
+        rect: Rect,
+        radius: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -200,6 +205,13 @@ impl Page {
         stroke: f32,
     ) -> Rect {
         self.icon_colored(path, x, center, size, stroke, white(1.0))
+    }
+    pub(super) fn picture(&mut self, picture: &super::draw::Picture, rect: Rect, radius: f32) {
+        self.items.push(DrawItem::Picture {
+            picture: picture.clone(),
+            rect,
+            radius,
+        });
     }
     pub(super) fn icon_colored(
         &mut self,

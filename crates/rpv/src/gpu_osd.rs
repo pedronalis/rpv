@@ -25,9 +25,10 @@ pub struct Uploads {
     pub max: std::time::Duration,
 }
 
-/// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes and glyphs.
+/// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes, glyphs
+/// and pictures.
 pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
-pub(super) const INTERFACE_KINDS: u32 = 0b1100;
+pub(super) const INTERFACE_KINDS: u32 = 0b11100;
 const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
 
 /// The OSD pipeline drawing into `format`; `linear` converts colors for the float canvas.

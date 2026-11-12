@@ -274,6 +274,7 @@ impl Screen {
                 total,
                 position,
                 duration: Some(duration),
+                picture: None,
             };
         let recents = match self {
             Screen::Inicio | Screen::Arraste => vec![

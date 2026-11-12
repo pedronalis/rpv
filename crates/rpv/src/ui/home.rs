@@ -162,7 +162,10 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
 fn recent_card(p: &mut Page, x: f32, recent: &Recent, measure: &mut Measure) {
     let (top, bottom) = (y(p, 1149.0), y(p, 1311.0));
     let picture = p.rect(x, top, x + p.v(CARD), bottom);
-    p.shape(Shape::solid(picture, p.v(4.0), white(0.07)));
+    match &recent.picture {
+        Some(frame) => p.picture(frame, picture, p.v(4.0)),
+        None => p.shape(Shape::solid(picture, p.v(4.0), white(0.07))),
+    }
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
         // `.rail`: white at 34 % over black at 55 %, along the picture's bottom.
         let top = y(p, 1306.0);

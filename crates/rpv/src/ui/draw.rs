@@ -2,8 +2,9 @@
 //!
 //! The OSD buffer is `[atlas width, item count, items..., atlas]`, eight words per item:
 //! `x, y, w, h, word 4, word 5, color, word 7`. The low byte of word 7 is the item kind
-//! (see `osd.wgsl`): 0 subtitle glyph, 1 solid quad, 2 shape, 3 interface glyph or icon. Glyph
-//! kinds read their coverage from the atlas at `(word 4, word 5)`.
+//! (see `osd.wgsl`): 0 subtitle glyph, 1 solid quad, 2 shape, 3 interface glyph or icon, 4
+//! picture. Glyph kinds read their coverage from the atlas at `(word 4, word 5)`, pictures
+//! their colors.
 
 use rpv_text::Font;
 use std::path::Path;
@@ -17,6 +18,80 @@ const ATLAS_ROWS: u32 = 4096;
 
 const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
+const KIND_PICTURE: u32 = 4;
+
+/// A small picture the interface shows, like the last frame seen of a recent file: `width` x
+/// `height` straight-alpha colors in the OSD packing ([`rgba`]), row by row.
+#[derive(Clone)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: std::sync::Arc<[u32]>,
+}
+
+impl Picture {
+    /// A picture from RGB rows, opaque.
+    pub fn from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<Self> {
+        (width > 0 && rgb.len() == (width * height * 3) as usize).then(|| Self {
+            width,
+            height,
+            pixels: rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|[r, g, b]| rgba(*r, *g, *b, 1.0))
+                .collect(),
+        })
+    }
+    /// The color at `(x, y)` in picture pixels, blended from the four nearest pixels.
+    fn sample(&self, x: f32, y: f32) -> u32 {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (x, y) = (
+            (x - 0.5).clamp(0.0, (w - 1) as f32),
+            (y - 0.5).clamp(0.0, (h - 1) as f32),
+        );
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |x: usize, y: usize, shift: u32| ((self.pixels[y * w + x] >> shift) & 255) as f32;
+        (0..4).fold(0, |color, channel| {
+            let shift = channel * 8;
+            let top = at(x0, y0, shift) * (1.0 - fx) + at(x1, y0, shift) * fx;
+            let bottom = at(x0, y1, shift) * (1.0 - fx) + at(x1, y1, shift) * fx;
+            color | (((top * (1.0 - fy) + bottom * fy).round() as u32) << shift)
+        })
+    }
+    /// The picture redrawn `width` x `height`.
+    pub fn scaled(&self, width: u32, height: u32) -> Vec<u32> {
+        let (sx, sy) = (
+            self.width as f32 / width as f32,
+            self.height as f32 / height as f32,
+        );
+        (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| self.sample((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy))
+            })
+            .collect()
+    }
+}
+
+// The overlay's cache key prints the interface data: a picture prints its size and a digest.
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digest = self.pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &p| {
+            (h ^ u64::from(p)).wrapping_mul(0x100_0000_01b3)
+        });
+        write!(f, "Picture({}x{} {digest:016x})", self.width, self.height)
+    }
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (std::sync::Arc::ptr_eq(&self.pixels, &other.pixels) || self.pixels == other.pixels)
+    }
+}
 
 /// Straight-alpha color in the OSD packing: red in the low byte, alpha in the high byte.
 pub const fn rgba(r: u8, g: u8, b: u8, alpha: f32) -> u32 {
@@ -220,6 +295,7 @@ enum Item {
 enum Source {
     Face(usize),
     Icons,
+    Pictures,
 }
 
 /// Draw list for one overlay, in painting order.
@@ -229,6 +305,8 @@ pub struct Canvas {
     items: Vec<Item>,
     icons: Vec<u8>,
     shelf: (u32, u32, u32),
+    pictures: Vec<u32>,
+    picture_shelf: (u32, u32, u32),
 }
 
 impl Canvas {
@@ -239,6 +317,8 @@ impl Canvas {
             items: Vec::new(),
             icons: Vec::new(),
             shelf: (0, 0, 0),
+            pictures: Vec::new(),
+            picture_shelf: (0, 0, 0),
         }
     }
     pub fn shape(&mut self, shape: Shape) {
@@ -345,6 +425,44 @@ impl Canvas {
         self.shelf = (sx + mask.w, sy, row.max(mask.h));
         Ok(())
     }
+    /// Draws `picture` into `rect`, its corners rounded by `radius` pixels.
+    pub fn picture(&mut self, picture: &Picture, rect: Rect, radius: f32) -> Result<(), String> {
+        let (w, h) = (rect.w, rect.h);
+        if w == 0 || h == 0 || picture.width == 0 || picture.height == 0 {
+            return Ok(());
+        }
+        let (mut sx, mut sy, mut row) = self.picture_shelf;
+        if sx + w > ATLAS_WIDTH {
+            (sx, sy, row) = (0, sy + row, 0);
+        }
+        if w > ATLAS_WIDTH || sy + h > ATLAS_ROWS {
+            return Err("picture atlas full".into());
+        }
+        let rows = ((sy + h) * ATLAS_WIDTH) as usize;
+        if self.pictures.len() < rows {
+            self.pictures.resize(rows, 0);
+        }
+        for (r, line) in picture.scaled(w, h).chunks(w as usize).enumerate() {
+            let to = ((sy + r as u32) * ATLAS_WIDTH + sx) as usize;
+            self.pictures[to..to + w as usize].copy_from_slice(line);
+        }
+        let radius = radius.round().clamp(0.0, 255.0) as u32;
+        self.items.push(Item::Glyph {
+            source: Source::Pictures,
+            words: [
+                rect.x as u32,
+                rect.y as u32,
+                w,
+                h,
+                sx,
+                sy,
+                white(1.0),
+                KIND_PICTURE | (radius << 8),
+            ],
+        });
+        self.picture_shelf = (sx + w, sy, row.max(h));
+        Ok(())
+    }
     /// The OSD words: items in painting order, then the glyph atlases stacked vertically.
     pub fn pack(&self, fonts: &Fonts) -> Result<Vec<u32>, String> {
         let mut sources: Vec<Source> = self
@@ -360,6 +478,7 @@ impl Canvas {
         let height = |s: &Source| match s {
             Source::Face(f) => fonts.faces[*f].1.atlas.height,
             Source::Icons => self.icons.len() as u32 / ATLAS_WIDTH,
+            Source::Pictures => self.pictures.len() as u32 / ATLAS_WIDTH,
         };
         let mut offsets = Vec::with_capacity(sources.len());
         let mut rows = 0;
@@ -392,6 +511,7 @@ impl Canvas {
                     words.extend(atlas.alpha.iter().map(|&a| u32::from(a)));
                 }
                 Source::Icons => words.extend(self.icons.iter().map(|&a| u32::from(a))),
+                Source::Pictures => words.extend_from_slice(&self.pictures),
             }
         }
         Ok(words)
@@ -427,6 +547,11 @@ pub fn paint(
                 stroke,
                 color,
             } => canvas.icon(path, *x, *y, *size, *stroke, *color)?,
+            DrawItem::Picture {
+                picture,
+                rect,
+                radius,
+            } => canvas.picture(picture, *rect, *radius)?,
         }
     }
     canvas.pack(fonts)
@@ -457,8 +582,8 @@ pub fn merge(below: &[u32], above: &[u32]) -> Result<Vec<u32>, String> {
     words.extend_from_slice(&below[2..items_below]);
     for item in above[2..items_above].as_chunks::<8>().0 {
         let mut item = *item;
-        // Glyph kinds read the atlas at word 5; shapes keep their radius there.
-        if matches!(item[7] & 255, 0 | 3) {
+        // Glyph and picture kinds read the atlas at word 5; shapes keep their radius there.
+        if matches!(item[7] & 255, 0 | 3 | 4) {
             item[5] += rows_below;
         }
         words.extend(item);
@@ -527,6 +652,38 @@ pub fn reversed(stops: &[(f32, f32)]) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_redrawn_at_its_card_size_and_packed_with_its_colors() {
+        // Left half red, right half blue, 4 x 2.
+        let rgb: Vec<u8> = (0..8)
+            .flat_map(|i| if i % 4 < 2 { [255, 0, 0] } else { [0, 0, 255] })
+            .collect();
+        let picture = Picture::from_rgb(4, 2, &rgb).unwrap();
+        assert!(Picture::from_rgb(4, 2, &rgb[3..]).is_none());
+        let scaled = picture.scaled(8, 4);
+        assert_eq!(scaled[0], rgba(255, 0, 0, 1.0));
+        assert_eq!(scaled[7], rgba(0, 0, 255, 1.0));
+        let mut canvas = Canvas::new(100, 100);
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            w: 8,
+            h: 4,
+        };
+        canvas.picture(&picture, rect, 3.0).unwrap();
+        let fonts = Fonts::new(None);
+        let words = canvas.pack(&fonts).unwrap();
+        let item = &words[2..10];
+        assert_eq!(&item[..4], &[10, 20, 8, 4]);
+        assert_eq!(item[7], KIND_PICTURE | (3 << 8));
+        let atlas = &words[10..];
+        assert_eq!(atlas.len(), (ATLAS_WIDTH * 4) as usize);
+        assert_eq!(atlas[0], rgba(255, 0, 0, 1.0));
+        assert_eq!(atlas[ATLAS_WIDTH as usize + 7], rgba(0, 0, 255, 1.0));
+        // The overlay's cache key names the picture by its size and digest, not its pixels.
+        assert!(format!("{picture:?}").starts_with("Picture(4x2 "));
+    }
 
     #[test]
     fn rounded_rectangle_coverage_is_full_inside_empty_outside_and_half_on_the_edge() {

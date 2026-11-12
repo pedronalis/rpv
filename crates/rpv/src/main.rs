@@ -224,6 +224,7 @@ impl Home {
                 total: None,
                 position: p.seconds,
                 duration: None,
+                picture: None,
             })
             .collect();
         let recents = std::sync::Arc::new(std::sync::Mutex::new(recents));
@@ -236,9 +237,12 @@ impl Home {
             for (i, path) in paths.iter().enumerate() {
                 let total = series_total(path, &rpv::ui::episode::of_path(path));
                 let duration = rpv::playback::duration_of(path);
+                let picture = rpv::controls::load_picture(path)
+                    .and_then(|(w, h, rgb)| rpv::ui::draw::Picture::from_rgb(w, h, &rgb));
                 if let Ok(mut recents) = shared.lock() {
                     recents[i].total = total;
                     recents[i].duration = duration;
+                    recents[i].picture = picture;
                 }
             }
         });
@@ -467,14 +471,33 @@ impl App {
         ))
     }
     fn save_position(&self) {
-        if let (Some(position), Some(p)) = (self.position(), &self.playback)
-            && let Err(e) = rpv::controls::save_position(
-                &rpv::controls::state_path(),
-                &position,
-                p.duration().map(|d| d.as_secs_f64()),
-            )
+        let (Some(position), Some(p)) = (self.position(), &self.playback) else {
+            return;
+        };
+        let duration = p.duration().map(|d| d.as_secs_f64());
+        if let Err(e) =
+            rpv::controls::save_position(&rpv::controls::state_path(), &position, duration)
         {
             eprintln!("rpv: salvando posição: {e}");
+            return;
+        }
+        // A finished file leaves the start screen: its frame is not needed.
+        if !duration.is_some_and(|d| position.seconds >= 0.95 * d) {
+            self.keep_picture(&position.path);
+        }
+    }
+    /// Keeps the picture on screen as the last frame seen of `video`, for its card on the
+    /// start screen. Only the image-quality path has the picture in host-readable RGBA8.
+    fn keep_picture(&self, video: &std::path::Path) {
+        let picture = match self.gpu.as_ref().map(|g| g.encoded_picture()) {
+            Some(Ok(Some(picture))) => picture,
+            Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
+            _ => return,
+        };
+        let (rgba, [width, height]) = picture;
+        let rgb = rpv::controls::picture_of(&rgba, width, height);
+        if let Err(e) = rpv::controls::save_picture(video, &rgb) {
+            eprintln!("rpv: quadro para a tela inicial: {e}");
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {

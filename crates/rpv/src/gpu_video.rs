@@ -892,13 +892,41 @@ impl Gpu {
                 let v = self.video.as_ref().ok_or("no video frame")?;
                 (v.output.size, Some(v.output.handle), None)
             };
+        std::fs::write(path, self.read_back(size, source_buffer, source_image)?)?;
+        Ok(())
+    }
+    /// The picture last encoded for the screen, as RGBA8 rows of its size, when the
+    /// image-quality path is on and encodes RGBA8; the start screen keeps it per file.
+    pub fn encoded_picture(&self) -> Res<Option<(Vec<u8>, [u32; 2])>> {
+        let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) else {
+            return Ok(None);
+        };
+        let (image, format, extent) = q.pipeline.encoded();
+        if format != vk::Format::R8G8B8A8_UNORM {
+            return Ok(None);
+        }
+        let size = u64::from(extent[0]) * u64::from(extent[1]) * 4;
+        Ok(Some((
+            self.read_back(size, None, Some((image, extent)))?,
+            extent,
+        )))
+    }
+    /// Copies `size` bytes of the video output buffer or of an image in `GENERAL` layout to
+    /// host memory, once every frame in flight is done.
+    fn read_back(
+        &self,
+        size: u64,
+        source_buffer: Option<vk::Buffer>,
+        source_image: Option<(vk::Image, [u32; 2])>,
+    ) -> Res<Vec<u8>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
-            // Readback exists only for --dump-frame; normal rendering never crosses host RGB memory.
+            // Readback serves --dump-frame and the start screen's frame of a file left; normal
+            // rendering never crosses host RGB memory.
             let readback = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
             let cb = self.cmds[0];
             let mut submitted = false;
-            let result = (|| -> Res<()> {
+            let result = (|| -> Res<Vec<u8>> {
                 self.device
                     .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
@@ -966,21 +994,17 @@ impl Gpu {
                     readback.size,
                     vk::MemoryMapFlags::empty(),
                 )?;
-                let result = std::fs::write(
-                    path,
-                    std::slice::from_raw_parts(mapped.cast::<u8>(), readback.size as usize),
-                );
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), readback.size as usize)
+                    .to_vec();
                 self.device.unmap_memory(readback.memory);
-                result?;
-                Ok(())
+                Ok(bytes)
             })();
             if !submitted {
                 self.device.destroy_buffer(readback.handle, None);
                 self.device.free_memory(readback.memory, None);
             }
-            result?;
+            result
         }
-        Ok(())
     }
     pub(super) fn destroy_video(&mut self) {
         self.video_pts = None;

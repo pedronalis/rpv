@@ -116,6 +116,8 @@ pub struct Recent {
     pub position: f64,
     /// Known once the file has been read.
     pub duration: Option<f64>,
+    /// The last frame seen of it, when the player kept one.
+    pub picture: Option<super::draw::Picture>,
 }
 
 /// The start screen: the files left unfinished, newest first; the newest is the picture

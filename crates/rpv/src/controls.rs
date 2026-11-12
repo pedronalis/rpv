@@ -79,6 +79,37 @@ mod tests {
         );
     }
     #[test]
+    fn the_last_frame_is_cut_to_the_middle_kept_whole_and_read_back() {
+        // A 4:3 frame, gray with a white middle: its 16:9 cut keeps the middle rows only.
+        let (w, h) = (768u32, 576u32);
+        let mut rgba = vec![128u8; (w * h * 4) as usize];
+        for y in 72..504 {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                rgba[at..at + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+        let rgb = picture_of(&rgba, w, h);
+        assert_eq!(rgb.len(), (PICTURE.0 * PICTURE.1 * 3) as usize);
+        assert!(rgb.iter().all(|&c| c == 255));
+        let dir = std::env::temp_dir().join(format!("rpv-picture-{}", std::process::id()));
+        let video = dir.join("a.mkv");
+        // SAFETY: this test alone reads XDG_CACHE_HOME.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
+        assert!(load_picture(&video).is_none());
+        save_picture(&video, &rgb).unwrap();
+        assert!(save_picture(&video, &rgb[3..]).is_err());
+        let (pw, ph, back) = load_picture(&video).unwrap();
+        assert_eq!((pw, ph), PICTURE);
+        assert_eq!(back, rgb);
+        assert!(picture_path(&video).starts_with(dir.join("rpv/quadros")));
+        assert_ne!(picture_path(&video), picture_path(&dir.join("b.mkv")));
+        // A cut file is not a picture.
+        std::fs::write(picture_path(&video), [0u8; 20]).unwrap();
+        assert!(load_picture(&video).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn recent_files_come_newest_first_without_missing_files() {
         let dir = std::env::temp_dir().join(format!("rpv-recent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -385,6 +416,107 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
     }
     result
 }
+/// Size of the last frame kept of each recent file, for the start screen's cards.
+pub const PICTURE: (u32, u32) = (384, 216);
+
+/// Where the last frame seen of `video` is kept: `$XDG_CACHE_HOME/rpv/quadros/<digest>.rgb`.
+pub fn picture_path(video: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        });
+    // FNV-1a: the same name for the same path in every build.
+    let digest = video
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+    base.join(format!("rpv/quadros/{digest:016x}.rgb"))
+}
+
+/// The middle of a `width` x `height` RGBA8 frame, cut to 16:9 and averaged down to
+/// [`PICTURE`], as RGB.
+pub fn picture_of(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (pw, ph) = (PICTURE.0 as u64, PICTURE.1 as u64);
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (cw, ch) = if w * ph > h * pw {
+        (h * pw / ph, h)
+    } else {
+        (w, w * ph / pw)
+    };
+    let (left, top) = ((w - cw) / 2, (h - ch) / 2);
+    let mut rgb = Vec::with_capacity((pw * ph * 3) as usize);
+    for y in 0..ph {
+        let (y0, y1) = (
+            top + y * ch / ph,
+            (top + (y + 1) * ch / ph).max(top + y * ch / ph + 1),
+        );
+        for x in 0..pw {
+            let (x0, x1) = (
+                left + x * cw / pw,
+                (left + (x + 1) * cw / pw).max(left + x * cw / pw + 1),
+            );
+            let mut sum = [0u64; 3];
+            for sy in y0..y1.min(h) {
+                for sx in x0..x1.min(w) {
+                    let at = ((sy * w + sx) * 4) as usize;
+                    for (c, total) in sum.iter_mut().enumerate() {
+                        *total += u64::from(rgba.get(at + c).copied().unwrap_or(0));
+                    }
+                }
+            }
+            let count = ((y1.min(h) - y0) * (x1.min(w) - x0)).max(1);
+            rgb.extend(sum.map(|s| ((s + count / 2) / count) as u8));
+        }
+    }
+    rgb
+}
+
+/// Keeps `rgb` ([`PICTURE`], 3 bytes a pixel) as the last frame seen of `video`: an 8-byte
+/// header (width, height, u32 little-endian), then the rows. Written whole or not at all.
+pub fn save_picture(video: &Path, rgb: &[u8]) -> Result<()> {
+    let (w, h) = PICTURE;
+    if rgb.len() != (w * h * 3) as usize {
+        return Err(Error::Invalid("picture of another size".into()));
+    }
+    let path = picture_path(video);
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Invalid("no cache directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&w.to_le_bytes())?;
+        file.write_all(&h.to_le_bytes())?;
+        file.write_all(rgb)?;
+        fs::rename(&temp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// The last frame kept of `video`: width, height and RGB rows, if a whole one is there.
+pub fn load_picture(video: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let data = fs::read(picture_path(video)).ok()?;
+    let w = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+    let h = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+    let rgb = data.get(8..)?;
+    (w > 0 && h > 0 && w <= 4096 && h <= 4096 && rgb.len() == (w * h * 3) as usize)
+        .then(|| (w, h, rgb.to_vec()))
+}
+
 pub fn state_path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")

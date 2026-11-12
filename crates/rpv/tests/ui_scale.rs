@@ -70,7 +70,7 @@ fn inks(screen: Screen, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
                 right: (x + size as i32) as f32,
                 bottom: (y + size as i32) as f32,
             }),
-            DrawItem::Shape(_) => None,
+            DrawItem::Shape(_) | DrawItem::Picture { .. } => None,
         })
         .collect()
 }
