@@ -78,6 +78,7 @@ def main():
                         help='another size measures the cost only, at the isolate\'s own rate')
     parser.add_argument('--pacing', choices=['auto', 'nearest', 'exact'],
                         help='passed to the player; exact also runs the exact-pacing check')
+    parser.add_argument('--file', type=Path, help='another media file instead of the episode')
     parser.add_argument('--test-pattern', action='store_true',
                         help='the test pattern instead of the episode (with --pacing exact: '
                              'are the driver\'s target times kept?)')
@@ -107,7 +108,8 @@ def main():
     result = dict(state='STARTING', binary=str(binary), seconds=args.seconds,
                   mouse=not args.no_mouse, pacing=args.pacing, test_pattern=args.test_pattern,
                   started=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
-    source = ['--test-pattern'] if args.test_pattern else [media['path']]
+    source = (['--test-pattern'] if args.test_pattern
+              else [str(args.file)] if args.file else [media['path']])
     pacing = ['--pacing', args.pacing] if args.pacing else []
     save = lambda: (folder / 'result.json').write_text(json.dumps(result, indent=2))
     save()

@@ -958,13 +958,8 @@ impl Gpu {
                 });
             self.aims.insert(self.present_id, (target, spacing));
         }
-        // On a fixed refresh the screen rounds to its own refresh; only VRR follows the bias.
-        let bias = if self.refresh_interval_ns == u64::MAX {
-            self.aim_bias_ns
-        } else {
-            0
-        };
-        let aim = aim.map(|t| t.saturating_add_signed(-bias));
+        // The compositor's steady delay; on a fixed refresh it settles at the mean rounding.
+        let aim = aim.map(|t| t.saturating_add_signed(-self.aim_bias_ns));
         let timing_info = match &self.clock {
             Clock::PresentTiming {
                 stage,
@@ -1002,9 +997,7 @@ impl Gpu {
         let mut rows = self.collect()?;
         for row in &mut rows {
             let aimed = self.aims.remove(&row.seq);
-            if let Some((target, _)) = aimed
-                && self.refresh_interval_ns == u64::MAX
-            {
+            if let Some((target, _)) = aimed {
                 let late = row.actual_ns as i64 - target as i64;
                 if late.abs() < 5_000_000 {
                     self.aim_bias_ns += late / 16;
