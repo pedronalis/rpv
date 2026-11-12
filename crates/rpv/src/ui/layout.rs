@@ -779,7 +779,14 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
             let (label, name) = match notice {
-                Notice::Interp(on) => ("Interpolação", if on { "Ligada" } else { "Desligada" }),
+                Notice::Interp(on) => (
+                    "Interpolação",
+                    match on {
+                        Some(true) => "Ligada",
+                        Some(false) => "Desligada",
+                        None => "Indisponível",
+                    },
+                ),
                 _ => {
                     let (label, items) = if notice == Notice::Audio {
                         ("Áudio", &data.audio)

@@ -63,6 +63,14 @@ const STILL: f32 = 0.3;
 /// building a new picture only every `stride` refreshes.
 const SYNTH_NS_PER_PIXEL: f64 = 1.06;
 
+struct Built {
+    /// Identity of the pair's first picture.
+    pair: u64,
+    frame: GpuFrame,
+    instant: i64,
+    step: (f32, [f32; 2]),
+}
+
 struct Pic {
     frame: GpuFrame,
     ns: i64,
@@ -81,6 +89,8 @@ enum Choice {
 pub struct Interp {
     pub mode: Mode,
     motion: Option<Motion>,
+    /// The device `motion` was built on.
+    device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
     /// The engine could not start on this device or failed; holds until the next file.
     pub unavailable: bool,
@@ -93,7 +103,7 @@ pub struct Interp {
     fed_ns: Option<i64>,
     path: CameraPath,
     /// The last built picture, for the refreshes that reuse it.
-    last: Option<(u64, GpuFrame)>,
+    last: Option<Built>,
     refreshes: u64,
     pumps: u64,
     next_begin: u64,
@@ -114,11 +124,12 @@ impl Interp {
             ..Default::default()
         }
     }
-    /// What the information panel tells: nothing while off.
-    pub fn label(&self) -> Option<&'static str> {
+    /// What the information panel tells: nothing while off. `quality`: the image graph draws,
+    /// the only path in-between pictures are built for.
+    pub fn label(&self, quality: bool) -> Option<&'static str> {
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable => Some("interpolação indisponível"),
+            _ if self.unavailable || !quality => Some("interpolação indisponível"),
             Mode::Camera => Some("câmera interpolada"),
             Mode::All => Some("tudo interpolado"),
         }
@@ -130,7 +141,8 @@ impl Interp {
         self.path.reset();
         self.last = None;
         self.copies.clear();
-        // An analysis in flight finishes and is dropped: its first picture is no longer known.
+        self.flight = None;
+        // An analysis in flight finishes and is dropped: its pictures are no longer known.
     }
 
     /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
@@ -145,12 +157,16 @@ impl Interp {
         held: bool,
     ) -> (Option<Frame>, Kind) {
         if self.mode == Mode::Off || self.unavailable {
+            // Its pictures and buffers go back to the device (hundreds of MB at 4K).
+            if self.motion.take().is_some() {
+                self.reset();
+            }
             return (None, Kind::HoldOff);
         }
         let Some(ctx) = ctx else {
             return (None, Kind::HoldOff);
         };
-        if let Err(e) = self.pump(ctx, media, interval_ns) {
+        if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: interpolação desligada: {e}");
             self.unavailable = true;
             self.motion = None;
@@ -172,18 +188,20 @@ impl Interp {
             let Choice::Hold(kind) = choice else { unreachable!() };
             return (self.own(media).map(Frame::Gpu), kind);
         };
-        self.last_step = (alpha, shift);
         let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
-        self.last_instant_ns = Some(a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64);
+        let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
         self.refreshes += 1;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
         let stride = ((pixels * SYNTH_NS_PER_PIXEL) / (0.5 * interval_ns as f64)).ceil().max(1.0) as u64;
         let a = self.pics[0].frame.identity();
-        if let Some((pair, frame)) = &self.last
-            && *pair == a
+        if let Some(last) = &self.last
+            && last.pair == a
             && !self.refreshes.is_multiple_of(stride)
         {
-            return (Some(Frame::Gpu(frame.clone())), Kind::Interp);
+            // The picture reused shows its own instant, not this refresh's.
+            self.last_step = last.step;
+            self.last_instant_ns = Some(last.instant);
+            return (Some(Frame::Gpu(last.frame.clone())), Kind::Interp);
         }
         let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
             return (None, Kind::HoldCut);
@@ -197,7 +215,14 @@ impl Interp {
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
-                self.last = Some((a, frame.clone()));
+                self.last_step = (alpha, shift);
+                self.last_instant_ns = Some(instant);
+                self.last = Some(Built {
+                    pair: a,
+                    frame: frame.clone(),
+                    instant,
+                    step: (alpha, shift),
+                });
                 (Some(Frame::Gpu(frame)), Kind::Interp)
             }
             Err(e) => {
@@ -244,7 +269,13 @@ impl Interp {
     }
 
     /// Collects a finished analysis and starts the next one; never waits.
-    fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback, interval_ns: u64) -> rpv_core::Result<()> {
+    fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
+        // A new device (image quality or deband changed): nothing of the old one is usable.
+        if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
+            self.motion = None;
+            self.device = None;
+            self.reset();
+        }
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
         {
@@ -286,13 +317,20 @@ impl Interp {
         let size = (next.width(), next.height());
         if self.motion.is_none() || self.size != size {
             self.motion = None;
-            let mut motion = Motion::new(ctx, size.0, size.1, interval_ns)?;
+            // The flow's quality level follows the time between source pictures.
+            let times: Vec<i64> = media.current.iter().chain(media.upcoming()).take(2).map(to_ns).collect();
+            let source_ns = match times[..] {
+                [a, b] if b > a => (b - a) as u64,
+                _ => 41_708_333,
+            };
+            let mut motion = Motion::new(ctx, size.0, size.1, source_ns)?;
             let ten = match next {
                 Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
                 Frame::Cpu(c) => c.format.bit_depth() > 8,
             };
             motion.prepare(ten, matches!(next, Frame::Cpu(_)))?;
             self.motion = Some(motion);
+            self.device = Some(ctx.clone());
             self.size = size;
             self.reset();
             self.fed_ns = Some(ns);

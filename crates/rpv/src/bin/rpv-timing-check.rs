@@ -131,7 +131,7 @@ fn main() -> ExitCode {
                 Some((f.next()?.parse().ok()?, f.next()?.to_owned()))
             })
             .collect();
-        let e = rpv::timing::analyze_interp(&rows, &profile);
+        let e = rpv::timing::analyze_interp(&rows, &profile, r.refresh_ns);
         println!(
             "interpolação: {} de {} quadros construídos · pares atrasados: {} · desvio do áudio: {:.3} ms · passo do instante: {:.3} ms",
             e.built,

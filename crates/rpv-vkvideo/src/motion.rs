@@ -730,9 +730,11 @@ impl Motion {
         if reached < *value {
             return Ok(None);
         }
-        let (a, b, flow, _, stats) = self.pending.take().unwrap();
+        let (a, b, flow, value, stats) = self.pending.take().unwrap();
         if let Some(cmd) = stats {
-            let done = self.submit(self.ctx.compute_family, cmd, &[])?;
+            // Already reached: never blocks the queue, and makes the flow's writes visible.
+            let flowed = [(self.flow_timeline.handle, value)];
+            let done = self.submit(self.ctx.compute_family, cmd, &flowed)?;
             self.pending = Some((a, b, flow, done, None));
             return Ok(None);
         }

@@ -589,7 +589,6 @@ impl App {
     fn toggle_pause(&mut self) {
         self.selection_clock.reset();
         self.pace.reset();
-        self.interp.reset();
         self.paused = !self.paused;
         if let Some(media) = &mut self.playback {
             media.audio.pause(self.paused);
@@ -861,7 +860,9 @@ impl App {
                     Mode::Off
                 };
                 self.interp.reset();
-                Some(Notice::Interp(self.interp.mode != Mode::Off))
+                let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
+                let on = self.interp.mode != Mode::Off;
+                Some(Notice::Interp((quality || !on).then_some(on)))
             }
             KeyAction::Mute => {
                 if let Some(p) = &mut self.playback {
@@ -1452,7 +1453,7 @@ impl App {
                                 hdr: gpu.output_hdr(),
                                 missed: gpu.missed.count(),
                                 pace: self.pace_screen,
-                                interp: self.interp.label(),
+                                interp: self.interp.label(gpu.image_quality_enabled()),
                             },
                         )
                     });

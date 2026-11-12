@@ -315,8 +315,9 @@ pub enum Notice {
     NotSaved,
     /// A changed setting could not be put to work; the previous one is back.
     NotApplied,
-    /// In-between pictures turned on or off (`u`).
-    Interp(bool),
+    /// In-between pictures turned on or off (`u`); `None`: they cannot be built (image quality
+    /// off).
+    Interp(Option<bool>),
 }
 
 /// How long a notice stays on screen.

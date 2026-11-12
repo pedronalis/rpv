@@ -263,7 +263,8 @@ pub struct InterpReport {
     pub late: usize,
     /// Largest |audio clock − shown instant| over built pictures.
     pub max_av_error_ns: i64,
-    /// Largest |instant step − present step| between consecutive built pictures.
+    /// Largest |instant step − refreshes between them| for consecutive built pictures: the
+    /// instant moves by whole refreshes; a late present from the compositor is not the player's.
     pub max_step_error_ns: i64,
 }
 impl InterpReport {
@@ -275,19 +276,22 @@ impl InterpReport {
     }
 }
 
-pub fn analyze_interp(rows: &[Row], profile: &[(u64, String)]) -> InterpReport {
+pub fn analyze_interp(rows: &[Row], profile: &[(u64, String)], refresh_ns: u64) -> InterpReport {
     let kinds: std::collections::HashMap<u64, &str> =
         profile.iter().map(|(seq, k)| (*seq, k.as_str())).collect();
     let mut report = InterpReport {
         shown: profile.len(),
         ..Default::default()
     };
+    // A pair is in once an instant needed one (built, or held on its verdict); a hold while
+    // paused or starting begins again.
     let mut started = false;
     for (_, kind) in profile {
         match kind.as_str() {
             "late_pair" if started => report.late += 1,
-            "late_pair" | "hold_off" => {}
-            _ => started = true,
+            "hold_off" => started = false,
+            "interp" | "source" | "hold_cut" | "hold_gap" => started = true,
+            _ => {}
         }
     }
     let mut rows: Vec<&Row> = rows.iter().filter(|r| r.actual_ns > 0).collect();
@@ -301,7 +305,9 @@ pub fn analyze_interp(rows: &[Row], profile: &[(u64, String)]) -> InterpReport {
     for w in rows.windows(2) {
         if w[1].seq == w[0].seq + 1 && built(w[0]) && built(w[1]) {
             let shown = (w[1].source_pts_us - w[0].source_pts_us) * 1000;
-            let presented = w[1].actual_ns as i64 - w[0].actual_ns as i64;
+            let gap = w[1].actual_ns - w[0].actual_ns;
+            let refreshes = (gap + refresh_ns / 2) / refresh_ns.max(1);
+            let presented = (refreshes * refresh_ns) as i64;
             // A reused picture (4K builds every few refreshes) does not advance.
             if shown != 0 {
                 report.max_step_error_ns = report.max_step_error_ns.max((shown - presented).abs());
@@ -336,16 +342,16 @@ mod tests {
             .collect();
         let kinds = ["late_pair", "interp", "interp", "source", "interp", "interp"];
         let profile: Vec<_> = kinds.iter().enumerate().map(|(i, k)| (i as u64 + 1, k.to_string())).collect();
-        let r = analyze_interp(&rows, &profile);
+        let r = analyze_interp(&rows, &profile, R);
         assert_eq!((r.built, r.late), (4, 0));
         assert!(r.max_av_error_ns <= 2_001_000 && r.max_step_error_ns <= 1_000, "{r:?}");
         assert!(r.passed());
         let mut late = profile.clone();
         late[3].1 = "late_pair".into();
-        assert_eq!(analyze_interp(&rows, &late).late, 1);
+        assert_eq!(analyze_interp(&rows, &late, R).late, 1);
         let mut jump = rows;
         jump[2].source_pts_us += 3_000;
-        assert!(!analyze_interp(&jump, &profile).passed());
+        assert!(!analyze_interp(&jump, &profile, R).passed());
     }
 
     fn rows(times: &[u64], refresh: u64) -> Vec<Row> {
