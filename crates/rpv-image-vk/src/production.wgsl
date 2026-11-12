@@ -197,7 +197,7 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  if params[130u]==16u {
   // Super-whites extend the curve (rpv_image::color::pq_decode_signal).
   for(var c=0u;c<3u;c++){
-   if rgb[c].x>1.0 {linear[c]=wide(pq_signal_nits(rgb[c].x+rgb[c].y));}else{linear[c]=wide_pq_lut(rgb[c]);}
+   if rgb[c].x>1.0 {linear[c]=wide_pq_signal(rgb[c]);}else{linear[c]=wide_pq_lut(rgb[c]);}
   }
  }else if params[130u]==18u {
   for(var c=0u;c<3u;c++){
@@ -263,6 +263,15 @@ fn pq_encode_fine(n:f32)->f32 {
  let slope=d.x*dlog;
  if !(slope>0.0) {return v;}
  return v+((n-d.x)-d.y)/slope;
+}
+// Two-limb PQ EOTF past signal 1 (capped at 1.9, below the pole) for the
+// source decode, whose gamut matrix can cancel super-white channels down to
+// a few nits. One call site (convert-16 only): keep it out of scaling/tone.
+fn wide_pq_signal(signal:vec2<f32>)->vec2<f32>{
+ let s=select(signal,wide(1.9),signal.x>1.9);
+ let power=wide_exp(wide_mul(wide_log(s),vec2(0.012683313339948654,1.7570731154770147e-10)));
+ let ratio=wide_div(wide_add(power,wide(-3424.0/4096.0)),wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power)));
+ return wide_mul(wide(10000.0),wide_exp(wide_mul(wide_log(ratio),vec2(6.277394771575928,-1.355606018549338e-7))));
 }
 // PQ past signal 1 / 10000 nits (rpv_image::color::pq_*_signal) in FP32,
 // kept accurate by carrying p-1 (expm1/log1p series) instead of p: the
