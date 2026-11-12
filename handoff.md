@@ -1,3 +1,11 @@
+## Tela inicial — 12/11
+
+- Pedro pediu ("pelo lançador o rpv não abre e está sem icone, se abrir ele deve ter algo tipo que tem no mpv, arraste o vídeo aqui para assistir") e escolheu a versão 3 ("Gostei do 3"). Plano `docs/plans/2026-11-12-tela-inicial.md`, etapas H1–H4; referência `docs/design/interface/inicial/variant-c-*`.
+- **H1 fechada na branch `feat/tela-inicial`** (69c396e, de `main` 323ad6a): rpv sem arquivo abre a tela inicial sobre o recente mais novo pausado; Enter/espaço continuam, `o` abre o zenity, cliques nos cartões e no "Abrir". Gate: 279+39+… testes, Clippy `-D warnings`, fmt. Isolado: Ao Ashi 01 em 02:00 / 24:30 com Black Clover 03 e Bokurano 18 ao lado; Enter continuou com legenda (`retomada=120.782`); seletor abre e a tela cheia volta ao cancelar. Fidelidade: primeira 0,02 %, arraste 0,03 %, início com todos os blocos a ≤1 px (o fundo é de outro quadro e as miniaturas são da H3). Revisor independente: só a bolinha do logo do canto mais clara (corrigida na mesma branch).
+- **Instalado 12/11 ~10h40 a partir de `feat/tela-inicial` 63ccbd3** (base `main` 323ad6a, a instalada antes), SHA rpv `8a17a49b…`, timing-check `10ee434e…`, sem FFmpeg. Anterior: `main` 323ad6a (`579d4222…`).
+- A placa de vídeo estava com 11,7 de 12 GB ocupados por outros projetos (sussurro, jarvis/omnivoice, 14 filmcraft-cli) e a recaptura com a correção do logo falhou por memória; refazer quando liberar. Com a placa assim cheia, o rpv instalado também pode não abrir.
+- Falta: H2 (arrastar e soltar), H3 (miniaturas), H4 (larguras, Vicinae com ícone). Ícone no Vicinae: serviço reiniciado de manhã, ainda não conferido.
+
 ## Interface — 11/11
 
 - Plano aprovado: `docs/plans/2026-11-11-interface.md` (na branch `feat/ui`, worktree `~/dev/worktrees/rpv-ui`, criada de `integration/next` 7a421fc; commit 529cc21 com plano e mockups em `docs/design/interface/`). Worktree próprio para não tirar `integration/next` do `rpv-integration`.
