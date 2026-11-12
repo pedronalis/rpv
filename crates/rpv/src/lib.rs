@@ -3,6 +3,7 @@ pub mod controls;
 mod ffmpeg;
 pub mod hdr_output;
 pub mod image_quality;
+pub mod interp;
 pub mod overlay;
 pub mod motion_path;
 pub mod pacing;

@@ -518,3 +518,51 @@ fn sharpness_does_not_pulse_with_the_instant() {
         println!("{name}: {checked} pairs, sharpness swing worst {:.1} %", worst * 100.0);
     }
 }
+
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn processor_pictures_reach_the_device_unchanged() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    // Odd strides (padding past each row) as the software decoders may leave them.
+    let (w, h) = (642usize, 362usize);
+    for ten in [false, true] {
+        let size = if ten { 2 } else { 1 };
+        let plane = |pw: usize, ph: usize, seed: u32| {
+            let stride = pw * size + 6;
+            let mut data = vec![0xEEu8; stride * ph];
+            for y in 0..ph {
+                for x in 0..pw {
+                    let v = (x as u32 * 7 + y as u32 * 13 + seed) % if ten { 1024 } else { 256 };
+                    let at = y * stride + x * size;
+                    if ten {
+                        data[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    } else {
+                        data[at] = v as u8;
+                    }
+                }
+            }
+            Plane { stride, data }
+        };
+        let frame = VideoFrame::new(VideoFrameParts {
+            pts: 7,
+            width: w as u32,
+            height: h as u32,
+            format: if ten { PixelFormat::Yuv420p10 } else { PixelFormat::Yuv420p },
+            color: rpv_core::ColorInfo { matrix: 1, primaries: 1, transfer: 1, full_range: false },
+            planes: vec![plane(w, h, 0), plane(w / 2, h / 2, 5), plane(w / 2, h / 2, 9)],
+        });
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 6_066_232).unwrap();
+        let back = motion.upload(&frame).unwrap().download();
+        for (k, (sent, got)) in frame.planes.iter().zip(&back.planes).enumerate() {
+            let (pw, ph) = if k == 0 { (w, h) } else { (w / 2, h / 2) };
+            for y in 0..ph {
+                assert_eq!(
+                    &sent.data[y * sent.stride..y * sent.stride + pw * size],
+                    &got.data[y * got.stride..y * got.stride + pw * size],
+                    "ten={ten} plane {k} row {y}"
+                );
+            }
+        }
+    }
+}

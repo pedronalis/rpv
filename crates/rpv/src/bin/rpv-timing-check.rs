@@ -3,7 +3,7 @@ use std::{fs::File, io::BufReader, process::ExitCode};
 fn main() -> ExitCode {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!(
-            "uso: rpv-timing-check <csv> [--fps <fonte>] [--isolated] [--source-pts <microseconds.txt>] [--exact]"
+            "uso: rpv-timing-check <csv> [--fps <fonte>] [--isolated] [--source-pts <microseconds.txt>] [--exact] [--interp <perfil.csv>]"
         );
         return ExitCode::from(2);
     };
@@ -116,6 +116,32 @@ fn main() -> ExitCode {
         media_ok =
             media.transitions > 1 && media.bad_cadence == 0 && media.max_av_error_ns <= 10_000_000;
     }
+    let mut interp_ok = true;
+    if let Some(i) = args.iter().position(|s| s == "--interp") {
+        let profile = args.get(i + 1).map(std::fs::read_to_string);
+        let Some(Ok(profile)) = profile else {
+            eprintln!("--interp precisa do perfil (RPV_INTERP_PROFILE)");
+            return ExitCode::from(2);
+        };
+        let profile: Vec<(u64, String)> = profile
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let mut f = l.split(',');
+                Some((f.next()?.parse().ok()?, f.next()?.to_owned()))
+            })
+            .collect();
+        let e = rpv::timing::analyze_interp(&rows, &profile);
+        println!(
+            "interpolação: {} de {} quadros construídos · pares atrasados: {} · desvio do áudio: {:.3} ms · passo do instante: {:.3} ms",
+            e.built,
+            e.shown,
+            e.late,
+            e.max_av_error_ns as f64 / 1e6,
+            e.max_step_error_ns as f64 / 1e6
+        );
+        interp_ok = e.passed();
+    }
     let mut exact_ok = true;
     if args.iter().any(|s| s == "--exact") {
         let e = rpv::timing::analyze_exact(&rows);
@@ -136,7 +162,7 @@ fn main() -> ExitCode {
         );
         exact_ok = e.passed();
     }
-    if r.frames < 2 || r.missed > 0 || r.unreported > 0 || !media_ok || !exact_ok {
+    if r.frames < 2 || r.missed > 0 || r.unreported > 0 || !media_ok || !exact_ok || !interp_ok {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

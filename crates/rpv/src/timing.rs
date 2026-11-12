@@ -251,6 +251,66 @@ impl MissedRefreshes {
     }
 }
 
+/// What `--interp` checks of a run with in-between pictures (`RPV_INTERP_PROFILE` joined by
+/// `seq`): each shown instant on the audio clock, advancing with the presents, and no pair
+/// missing its instant once the first one is in.
+#[derive(Debug, Default, PartialEq)]
+pub struct InterpReport {
+    /// Profiled presents, and how many showed a built picture.
+    pub shown: usize,
+    pub built: usize,
+    /// `late_pair` after the first instant that had its pair.
+    pub late: usize,
+    /// Largest |audio clock − shown instant| over built pictures.
+    pub max_av_error_ns: i64,
+    /// Largest |instant step − present step| between consecutive built pictures.
+    pub max_step_error_ns: i64,
+}
+impl InterpReport {
+    pub fn passed(&self) -> bool {
+        self.built > 0
+            && self.late == 0
+            && self.max_av_error_ns <= 10_000_000
+            && self.max_step_error_ns <= 1_000_000
+    }
+}
+
+pub fn analyze_interp(rows: &[Row], profile: &[(u64, String)]) -> InterpReport {
+    let kinds: std::collections::HashMap<u64, &str> =
+        profile.iter().map(|(seq, k)| (*seq, k.as_str())).collect();
+    let mut report = InterpReport {
+        shown: profile.len(),
+        ..Default::default()
+    };
+    let mut started = false;
+    for (_, kind) in profile {
+        match kind.as_str() {
+            "late_pair" if started => report.late += 1,
+            "late_pair" | "hold_off" => {}
+            _ => started = true,
+        }
+    }
+    let mut rows: Vec<&Row> = rows.iter().filter(|r| r.actual_ns > 0).collect();
+    rows.sort_by_key(|r| r.seq);
+    let built = |r: &Row| kinds.get(&r.seq) == Some(&"interp");
+    for r in rows.iter().filter(|r| built(r)) {
+        report.built += 1;
+        let error = r.audio_clock_ns - r.source_pts_us * 1000;
+        report.max_av_error_ns = report.max_av_error_ns.max(error.abs());
+    }
+    for w in rows.windows(2) {
+        if w[1].seq == w[0].seq + 1 && built(w[0]) && built(w[1]) {
+            let shown = (w[1].source_pts_us - w[0].source_pts_us) * 1000;
+            let presented = w[1].actual_ns as i64 - w[0].actual_ns as i64;
+            // A reused picture (4K builds every few refreshes) does not advance.
+            if shown != 0 {
+                report.max_step_error_ns = report.max_step_error_ns.max((shown - presented).abs());
+            }
+        }
+    }
+    report
+}
+
 fn median(values: impl Iterator<Item = u64>) -> Option<u64> {
     let mut v: Vec<u64> = values.collect();
     v.sort_unstable();
@@ -260,6 +320,33 @@ fn median(values: impl Iterator<Item = u64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interp_checks_audio_steps_and_late_pairs() {
+        const R: u64 = 6_944_444;
+        let rows: Vec<Row> = (0..6u64)
+            .map(|k| Row {
+                seq: k + 1,
+                source_pts_us: (k * R / 1000) as i64,
+                target_ns: 0,
+                actual_ns: 1_000_000_000 + k * R,
+                refresh_ns: R,
+                audio_clock_ns: (k * R) as i64 + 2_000_000,
+            })
+            .collect();
+        let kinds = ["late_pair", "interp", "interp", "source", "interp", "interp"];
+        let profile: Vec<_> = kinds.iter().enumerate().map(|(i, k)| (i as u64 + 1, k.to_string())).collect();
+        let r = analyze_interp(&rows, &profile);
+        assert_eq!((r.built, r.late), (4, 0));
+        assert!(r.max_av_error_ns <= 2_001_000 && r.max_step_error_ns <= 1_000, "{r:?}");
+        assert!(r.passed());
+        let mut late = profile.clone();
+        late[3].1 = "late_pair".into();
+        assert_eq!(analyze_interp(&rows, &late).late, 1);
+        let mut jump = rows;
+        jump[2].source_pts_us += 3_000;
+        assert!(!analyze_interp(&jump, &profile).passed());
+    }
 
     fn rows(times: &[u64], refresh: u64) -> Vec<Row> {
         times

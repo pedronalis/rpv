@@ -483,6 +483,11 @@ impl Gpu {
         Ok(gpu)
     }
 
+    /// The image graph draws the video (the path in-between pictures are built for).
+    pub fn image_quality_enabled(&self) -> bool {
+        self.quality_enabled
+    }
+
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
         self.decode_context.as_ref()
     }

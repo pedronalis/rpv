@@ -79,6 +79,8 @@ def main():
     parser.add_argument('--pacing', choices=['auto', 'nearest', 'exact'],
                         help='passed to the player; exact also runs the exact-pacing check')
     parser.add_argument('--file', type=Path, help='another media file instead of the episode')
+    parser.add_argument('--interp', choices=['off', 'camera', 'all'],
+                        help='in-between pictures on; checks them instead of the source cadence')
     parser.add_argument('--test-pattern', action='store_true',
                         help='the test pattern instead of the episode (with --pacing exact: '
                              'are the driver\'s target times kept?)')
@@ -111,6 +113,9 @@ def main():
     source = (['--test-pattern'] if args.test_pattern
               else [str(args.file)] if args.file else [media['path']])
     pacing = ['--pacing', args.pacing] if args.pacing else []
+    # In-between pictures are built for the image graph; deband as in Pedro's rpv.conf.
+    pacing += ['--interp', args.interp, '--image-deband'] if args.interp else []
+    profile = [f'RPV_INTERP_PROFILE={folder / "interp.csv"}'] if args.interp else []
     save = lambda: (folder / 'result.json').write_text(json.dumps(result, indent=2))
     save()
     owned, runtime, stop = False, None, threading.Event()
@@ -140,7 +145,7 @@ def main():
                    't.write_text(str(r.returncode)); t.replace(p); sys.exit(r.returncode)')
         episode.run('hypr-isolado', 'run', 'phase3', '--', 'sh', '-c',
                     'sleep 1; renice -n 0 -p $$ >/dev/null || exit; exec "$@"', 'rpv-proof',
-                    'env', 'RPV_TEST_AUDIO_CLOCK=1', f'XDG_STATE_HOME={state}',
+                    'env', 'RPV_TEST_AUDIO_CLOCK=1', f'XDG_STATE_HOME={state}', *profile,
                     'python3', '-c', wrapper, exit_file, binary, *source, *pacing,
                     '--log-timing', folder / 'timing.csv', '--duration', str(args.seconds))
         episode.run('hypr-isolado', 'wait', 'rpv', '25')
@@ -195,8 +200,11 @@ def main():
             result.update(state='PASSED' if ok else 'FAILED')
             print(json.dumps(t), flush=True)
             return 0 if ok else 1
-        check = subprocess.run([str(CHECKER), str(folder / 'timing.csv'), '--fps',
-                                str(24000 / 1001)], capture_output=True, text=True)
+        # In-between pictures change the shown instant at every refresh: no source cadence.
+        command = ([str(binary.parent / 'rpv-timing-check'), str(folder / 'timing.csv'),
+                    '--interp', str(folder / 'interp.csv')] if args.interp
+                   else [str(CHECKER), str(folder / 'timing.csv'), '--fps', str(24000 / 1001)])
+        check = subprocess.run(command, capture_output=True, text=True)
         (folder / 'timing-check.log').write_text(check.stdout + check.stderr)
         verdict = 'PASSED' if check.returncode == 0 else 'FAILED'
         result.update(state=('COST_ONLY_' + verdict) if args.cost_only else verdict,

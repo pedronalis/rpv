@@ -29,6 +29,8 @@ struct Opts {
     test_pattern: bool,
     /// `--pacing`, over `rpv.conf`'s `pacing=`.
     pacing: Option<rpv::pacing::Mode>,
+    /// `--interp`: in-between pictures (off until Pedro chooses the default on his screen).
+    interp: Option<rpv::interp::Mode>,
 }
 
 impl Opts {
@@ -89,6 +91,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         ui_test: None,
         test_pattern: false,
         pacing: None,
+        interp: None,
     };
     let mut args = args;
     while let Some(a) = args.next() {
@@ -125,6 +128,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                         .as_deref()
                         .and_then(rpv::pacing::Mode::parse)
                         .ok_or("--pacing precisa de auto, nearest ou exact")?,
+                )
+            }
+            "--interp" => {
+                opts.interp = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::interp::Mode::parse)
+                        .ok_or("--interp precisa de off, camera ou all")?,
                 )
             }
             "--dump-frame" => {
@@ -181,6 +192,9 @@ struct App {
     pace_screen: Option<rpv::ui::data::ScreenPace>,
     /// The capabilities last logged with `--log-timing`.
     pace_caps: Option<rpv::pacing::PresentCaps>,
+    interp: rpv::interp::Interp,
+    /// `RPV_INTERP_PROFILE`: what each shown instant got.
+    interp_profile: Option<std::io::BufWriter<std::fs::File>>,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -433,6 +447,8 @@ enum KeyAction {
     CycleAudio,
     CycleSubtitle,
     ToggleSubtitles,
+    /// In-between pictures on or off (`u`; `i` is the information panel, as in mpv).
+    ToggleInterp,
     Mute,
     /// Volume up or down by this many steps of 5.
     Volume(i32),
@@ -477,6 +493,7 @@ fn key_action(key: Key<&str>, panel_open: bool, counting_down: bool) -> Option<K
         Key::Character("#") => CycleAudio,
         Key::Character("j") => CycleSubtitle,
         Key::Character("v") => ToggleSubtitles,
+        Key::Character("u") => ToggleInterp,
         Key::Character("m") => Mute,
         Key::Character("9") => Volume(-1),
         Key::Character("0") => Volume(1),
@@ -556,6 +573,7 @@ impl App {
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.selection_clock.reset();
         self.pace.reset();
+        self.interp.reset();
         if let Some(p) = &mut self.playback {
             let time = time.max(0.0);
             if let Err(e) = p.seek(time) {
@@ -571,6 +589,7 @@ impl App {
     fn toggle_pause(&mut self) {
         self.selection_clock.reset();
         self.pace.reset();
+        self.interp.reset();
         self.paused = !self.paused;
         if let Some(media) = &mut self.playback {
             media.audio.pause(self.paused);
@@ -740,6 +759,7 @@ impl App {
         }
         self.selection_clock.reset();
         self.pace.reset();
+        self.interp.reset();
         p.select_audio(index)?;
         self.log_tracks();
         Ok(())
@@ -808,6 +828,7 @@ impl App {
             KeyAction::CycleAudio => {
                 self.selection_clock.reset();
                 self.pace.reset();
+                self.interp.reset();
                 if let Some(p) = &mut self.playback
                     && let Err(e) = p.cycle_audio()
                 {
@@ -831,6 +852,16 @@ impl App {
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
+            }
+            KeyAction::ToggleInterp => {
+                use rpv::interp::Mode;
+                self.interp.mode = if self.interp.mode == Mode::Off {
+                    self.opts.interp.filter(|m| *m != Mode::Off).unwrap_or(Mode::Camera)
+                } else {
+                    Mode::Off
+                };
+                self.interp.reset();
+                Some(Notice::Interp(self.interp.mode != Mode::Off))
             }
             KeyAction::Mute => {
                 if let Some(p) = &mut self.playback {
@@ -991,8 +1022,10 @@ impl App {
         self.last_picture = None;
         p.start_buffering().map_err(e)?;
         self.playback = Some(p);
+        self.interp.unavailable = false;
         self.selection_clock.reset();
         self.pace.reset();
+        self.interp.reset();
         eprintln!("rpv: aberto {}", path.display());
         self.log_tracks();
         self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
@@ -1234,6 +1267,7 @@ impl App {
         if exact.is_some() != self.pace_exact {
             self.pace_exact = exact.is_some();
             self.pace.reset();
+            self.interp.reset();
             self.selection_clock.reset();
             if self.opts.log_timing.is_some() {
                 eprintln!("rpv: pacing exact={} caps={caps:?}", self.pace_exact);
@@ -1245,9 +1279,9 @@ impl App {
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
             let held_exact = held || media.audio.clock() <= 0.0;
-            // The present's target, the media instant it shows, the audio clock then, and the
-            // instant whose frame it shows.
-            let (target, position, audio_at, select_at) = if let Some(min) = exact {
+            // The present's target, the media instant it shows, the audio clock then, the
+            // instant whose frame it shows, and the steady instant an in-between picture shows.
+            let (target, position, audio_at, select_at, shown_at) = if let Some(min) = exact {
                 let now = rpv_core::clock::monotonic_ns();
                 let clock = media.audio.clock();
                 let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
@@ -1278,7 +1312,7 @@ impl App {
                     };
                 // The boundary present's instant is the next frame's timestamp rounded to a
                 // nanosecond; a microsecond keeps that frame from losing its first present.
-                (slot.target_ns, position, audio_at, position + 1e-6)
+                (slot.target_ns, position, audio_at, position + 1e-6, position)
             } else {
                 let target = gpu.presentation_target_ns();
                 let clock = media.audio.clock();
@@ -1314,25 +1348,60 @@ impl App {
                     } else {
                         gpu.refresh_period_ns() as f64 / 2e9
                     };
-                (target, position, position, select_at)
+                (target, position, position, select_at, selection_position)
             };
             if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
             }
             decode_took = t0.elapsed();
-            if let Some(frame) = &media.current {
-                let (source_pts_us, subtitle_ms) =
+            if let Some(source) = &media.current {
+                let interp_start = Instant::now();
+                let (between, kind) = if !gpu.image_quality_enabled() {
+                    (None, rpv::interp::Kind::HoldOff)
+                } else {
+                    let ctx = gpu.video_context().cloned();
+                    self.interp.frame(
+                        ctx.as_ref(),
+                        media,
+                        shown_at,
+                        gpu.refresh_period_ns(),
+                        held,
+                    )
+                };
+                if let Some(profile) = &mut self.interp_profile
+                    && self.interp.mode != rpv::interp::Mode::Off
+                {
+                    use std::io::Write;
+                    let (alpha, shift) = self.interp.last_step;
+                    let _ = writeln!(
+                        profile,
+                        "{},{},{},{:.3},{:.3},{}",
+                        gpu.present_id + 1,
+                        kind.name(),
+                        (alpha * 4096.0).round() as u32,
+                        shift[0],
+                        shift[1],
+                        interp_start.elapsed().as_nanos(),
+                    );
+                }
+                let frame = between.as_ref().unwrap_or(source);
+                let (mut source_pts_us, subtitle_ms) =
                     frame_times(frame.pts(), media.time_base, position);
+                if kind == rpv::interp::Kind::Interp
+                    && let Some(ns) = self.interp.last_instant_ns
+                {
+                    source_pts_us = ns / 1000;
+                }
                 gpu.stamp(
                     source_pts_us,
                     target,
                     (audio_at * 1e9) as i64,
                     self.paused || self.preroll,
                 );
-                if self.last_picture != Some(frame.identity()) {
-                    self.last_picture = Some(frame.identity());
+                if self.last_picture != Some(source.identity()) {
+                    self.last_picture = Some(source.identity());
                     self.rate
-                        .picture(rpv::playback::seconds(frame.pts(), media.time_base));
+                        .picture(rpv::playback::seconds(source.pts(), media.time_base));
                 }
                 let fixture = self
                     .opts
@@ -1372,7 +1441,7 @@ impl App {
                         media_facts(
                             file,
                             media,
-                            frame,
+                            source,
                             self.rate.rate(),
                             rpv::ui::data::ScreenFacts {
                                 width: screen.width,
@@ -1383,6 +1452,7 @@ impl App {
                                 hdr: gpu.output_hdr(),
                                 missed: gpu.missed.count(),
                                 pace: self.pace_screen,
+                                interp: self.interp.label(),
                             },
                         )
                     });
@@ -2301,6 +2371,13 @@ fn main() -> ExitCode {
         pace_exact: false,
         pace_screen: None,
         pace_caps: None,
+        interp: rpv::interp::Interp::new(opts.interp.unwrap_or_default()),
+        interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
+            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns").ok()?;
+            Some(f)
+        }),
         playback,
         #[cfg(unix)]
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
@@ -2550,6 +2627,7 @@ mod subtitle_clock_tests {
         assert_eq!(k(named(NamedKey::ArrowUp)), Some(Seek(60)));
         assert_eq!(k(ch("#")), Some(CycleAudio));
         assert_eq!(k(ch("j")), Some(CycleSubtitle));
+        assert_eq!(k(ch("u")), Some(ToggleInterp));
         assert_eq!(k(ch("v")), Some(ToggleSubtitles));
         assert_eq!(k(ch("m")), Some(Mute));
         assert_eq!(k(ch("9")), Some(Volume(-1)));
