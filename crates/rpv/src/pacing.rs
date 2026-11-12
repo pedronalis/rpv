@@ -222,9 +222,12 @@ impl PaceClock {
                 target_ns += spacing.max(1);
             }
         }
-        let interval_ns = self.last.map_or(step.round() as u64, |l| {
-            target_ns.saturating_sub(l.target_ns)
-        });
+        // Paused, the spacing stays the last playing one: a stall never stretches it.
+        let interval_ns = match self.last {
+            Some(l) if paused => l.interval_ns,
+            Some(l) => target_ns.saturating_sub(l.target_ns),
+            None => step.round() as u64,
+        };
         self.last = Some(Last {
             media_ns,
             target_ns,
@@ -517,6 +520,17 @@ mod tests {
             assert_eq!(s.target_ns - prev, spacing);
             prev = s.target_ns;
         }
+        // A stall while paused does not stretch the spacing.
+        run.now = prev + 2_000_000_000;
+        let frame = run.frame_at(held);
+        let late = run
+            .pace
+            .next(run.now, held, run.now + 2_000_000, Some(frame), XG32V, true);
+        let after = run
+            .pace
+            .next(run.now, held, run.now + 2_000_000, Some(frame), XG32V, true);
+        assert_eq!(after.target_ns - late.target_ns, spacing);
+        prev = after.target_ns;
         // Playing again: one reanchor after the queued presents, on the audio clock.
         run.now = prev - 2 * spacing;
         run.audio_offset = held - run.now as i64;

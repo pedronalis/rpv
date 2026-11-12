@@ -1242,6 +1242,9 @@ impl App {
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
             let held = self.paused || self.preroll;
+            // At a file's start the clock reads 0 until the audio, still behind the queued
+            // presents, reaches it: holding then keeps the anchor off a clamped clock.
+            let held_exact = held || media.audio.clock() <= 0.0;
             // The present's target, the media instant it shows, the audio clock then, and the
             // instant whose frame it shows.
             let (target, position, audio_at, select_at) = if let Some(min) = exact {
@@ -1258,7 +1261,7 @@ impl App {
                     gpu.presentation_target_ns(),
                     frame,
                     min,
-                    held,
+                    held_exact,
                 );
                 gpu.aim(slot.target_ns);
                 self.pace_screen = Some(rpv::ui::data::ScreenPace {
@@ -1268,12 +1271,14 @@ impl App {
                 });
                 let position = slot.media_ns as f64 / 1e9;
                 let audio_at = clock
-                    + if held {
+                    + if held_exact {
                         0.0
                     } else {
                         (slot.target_ns as f64 - now as f64) / 1e9
                     };
-                (slot.target_ns, position, audio_at, position)
+                // The boundary present's instant is the next frame's timestamp rounded to a
+                // nanosecond; a microsecond keeps that frame from losing its first present.
+                (slot.target_ns, position, audio_at, position + 1e-6)
             } else {
                 let target = gpu.presentation_target_ns();
                 let clock = media.audio.clock();

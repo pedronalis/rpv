@@ -124,7 +124,7 @@ pub struct ExactReport {
     /// Presents shown before their target, and the earliest of them (negative).
     pub early: usize,
     pub most_early_ns: i64,
-    /// Source frames whose spacing was measured (complete, playing runs of 3 or more presents).
+    /// Source frames whose spacing was measured (complete, playing runs of 2 or more presents).
     pub frames: usize,
     /// Largest spread (longest − shortest interval) within one source frame, and where.
     pub max_irregularity_ns: u64,
@@ -194,7 +194,7 @@ pub fn analyze_exact(rows: &[Row]) -> ExactReport {
     }
     let inner = runs.len().saturating_sub(1);
     for run in runs.iter().take(inner).skip(1) {
-        if run.len() < 3
+        if run.len() < 2
             || run
                 .windows(2)
                 .any(|w| w[1].audio_clock_ns <= w[0].audio_clock_ns)
