@@ -315,6 +315,8 @@ pub enum Notice {
     NotSaved,
     /// A changed setting could not be put to work; the previous one is back.
     NotApplied,
+    /// The interpolation mode `u` turned to; `None`: it cannot be built (image quality off).
+    Interp(Option<crate::interp::Mode>),
 }
 
 /// How long a notice stays on screen.
@@ -618,6 +620,20 @@ pub struct ScreenFacts {
     /// Refreshes that repeated an image while playing this file (see
     /// [`crate::timing::MissedRefreshes`]); told only when there are some.
     pub missed: u64,
+    /// Exact pacing, when on: it replaces the refresh rate.
+    pub pace: Option<ScreenPace>,
+    /// In-between pictures, when on (see [`crate::interp::Interp::label`]).
+    pub interp: Option<&'static str>,
+}
+
+/// Exact pacing on screen (see [`crate::pacing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPace {
+    /// Presents per second.
+    pub hz: f64,
+    /// Presents per source frame.
+    pub per_frame: u32,
+    pub vrr: bool,
 }
 
 /// "1 quadro perdido", "1.204 quadros perdidos".
@@ -731,7 +747,13 @@ pub fn info_rows(facts: &MediaFacts) -> Vec<InfoRow> {
             label: "Tela".into(),
             value: format!("{}×{}", s.width, s.height),
             detail: join(vec![
-                s.refresh_hz.map(|hz| format!("{} Hz", decimal(hz, 2))),
+                s.pace
+                    .map(|p| p.hz)
+                    .or(s.refresh_hz)
+                    .map(|hz| format!("{} Hz", decimal(hz, 2))),
+                s.pace.filter(|p| p.vrr).map(|_| "VRR".to_owned()),
+                s.pace.map(|p| format!("{} por quadro", p.per_frame)),
+                s.interp.map(str::to_owned),
                 Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
                 (s.missed > 0).then(|| missed_text(s.missed)),
             ]),
@@ -1092,6 +1114,8 @@ mod tests {
                 refresh_hz: Some(165.0),
                 hdr: false,
                 missed: 0,
+                pace: None,
+                interp: None,
             }),
         };
         // The mockup rounded the size up; the file has 548 928 626 bytes, 523.5 MiB.
@@ -1136,6 +1160,21 @@ mod tests {
         assert_eq!(
             info_rows(&more)[4].detail.as_deref(),
             Some("165 Hz · SDR · 1 quadro perdido")
+        );
+        // Exact pacing tells its own rate and presents per source frame.
+        more.screen.as_mut().unwrap().pace = Some(ScreenPace {
+            hz: 143.856,
+            per_frame: 6,
+            vrr: true,
+        });
+        assert_eq!(
+            info_rows(&more)[4].detail.as_deref(),
+            Some("143,86 Hz · VRR · 6 por quadro · SDR · 1 quadro perdido")
+        );
+        more.screen.as_mut().unwrap().interp = Some("câmera interpolada");
+        assert_eq!(
+            info_rows(&more)[4].detail.as_deref(),
+            Some("143,86 Hz · VRR · 6 por quadro · câmera interpolada · SDR · 1 quadro perdido")
         );
         assert_eq!(missed_text(1204), "1.204 quadros perdidos");
         assert_eq!(missed_text(1_000_000), "1.000.000 quadros perdidos");

@@ -3,7 +3,10 @@ pub mod controls;
 mod ffmpeg;
 pub mod hdr_output;
 pub mod image_quality;
+pub mod interp;
+pub mod motion_path;
 pub mod overlay;
+pub mod pacing;
 pub mod planar;
 pub mod playback;
 mod playback_audio;
@@ -22,6 +25,10 @@ pub mod ui;
 mod test_allocation;
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
+pub mod content_type;
+#[cfg(all(unix, not(target_vendor = "apple")))]
 pub mod dnd;
 #[cfg(unix)]
 pub mod hdr_wayland;
+#[cfg(unix)]
+pub mod hypr_vrr;

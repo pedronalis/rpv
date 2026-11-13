@@ -777,16 +777,31 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             p.text(style, &text, x, p.v(baseline_in(664.0, 112.0, 112.0)), 0.0);
         }
         Notice::NotSaved | Notice::NotApplied => {}
-        Notice::Audio | Notice::Subtitle => {
-            let (label, items) = if notice == Notice::Audio {
-                ("Áudio", &data.audio)
-            } else {
-                ("Legenda", &data.subtitles)
+        Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
+            let (label, name) = match notice {
+                Notice::Interp(on) => (
+                    "Interpolação",
+                    match on {
+                        Some(crate::interp::Mode::Off) => "Desligada",
+                        Some(crate::interp::Mode::Steady) => "Passo igual",
+                        Some(crate::interp::Mode::Camera) => "Câmera",
+                        Some(crate::interp::Mode::All) => "Tudo",
+                        None => "Indisponível",
+                    },
+                ),
+                _ => {
+                    let (label, items) = if notice == Notice::Audio {
+                        ("Áudio", &data.audio)
+                    } else {
+                        ("Legenda", &data.subtitles)
+                    };
+                    let name = items
+                        .iter()
+                        .find(|t| t.active)
+                        .map_or("Sem legenda", |t| t.name.as_str());
+                    (label, name)
+                }
             };
-            let name = items
-                .iter()
-                .find(|t| t.active)
-                .map_or("Sem legenda", |t| t.name.as_str());
             // The panel's column head over its entry name, centered on the middle: a 38 px
             // line, 14 px, an 85.68 px line.
             let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
@@ -1191,6 +1206,8 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
         Key::SubPosition => &["Embaixo", "Em cima"],
         Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
+        Key::Pacing => &["Automático", "Mais próximo"],
+        Key::Interp => &["Desligada", "Passo igual", "Câmera", "Tudo"],
     }
 }
 

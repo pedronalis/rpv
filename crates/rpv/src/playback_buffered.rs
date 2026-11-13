@@ -9,7 +9,8 @@ mod stall_tests;
 #[path = "playback_still_tests.rs"]
 mod still_tests;
 
-const READY: usize = 4;
+/// Decoded frames kept ahead: in-between pictures see the camera path 4–8 pictures ahead.
+const READY: usize = 6;
 
 pub struct Metadata {
     attachments: Vec<Attachment>,
@@ -283,6 +284,19 @@ impl Playback {
     }
     pub fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    /// The timestamp (seconds) of the frame after the one on screen, when decoded.
+    pub fn next_pts(&self) -> Option<f64> {
+        self.pending
+            .front()
+            .or_else(|| self.direct.as_ref().and_then(|d| d.pending.front()))
+            .map(|f| seconds(f.pts(), self.time_base))
+    }
+    /// The decoded frames after the one on screen, in order.
+    pub fn upcoming(&self) -> impl Iterator<Item = &Frame> {
+        self.pending
+            .iter()
+            .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
         self.pending.clear();

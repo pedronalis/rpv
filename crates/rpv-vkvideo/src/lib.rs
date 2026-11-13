@@ -47,6 +47,8 @@ pub struct Requirements {
     pub codecs: Vec<CodecCaps>,
     pub query_status: bool,
     pub unified_layouts: bool,
+    /// Queue family of the optical-flow accelerator, when `VK_NV_optical_flow` is usable.
+    pub optical_flow: Option<u32>,
 }
 
 fn choose_output(
@@ -220,10 +222,26 @@ pub fn probe(
                 codecs,
                 query_status: status[family].query_result_status_support != 0,
                 unified_layouts,
+                optical_flow: None,
             });
         }
     }
-    best
+    let mut best = best?;
+    let mut flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default();
+    if has(ash::nv::optical_flow::NAME) {
+        let mut features = vk::PhysicalDeviceFeatures2::default().push(&mut flow);
+        unsafe { instance.get_physical_device_features2(pdev, &mut features) };
+    }
+    if flow.optical_flow != 0 {
+        best.optical_flow = flags
+            .iter()
+            .position(|f| f.contains(vk::QueueFlags::OPTICAL_FLOW_NV))
+            .map(|f| f as u32);
+    }
+    if best.optical_flow.is_some() {
+        best.extensions.push(ash::nv::optical_flow::NAME);
+    }
+    Some(best)
 }
 
 fn query_profile(
@@ -341,6 +359,8 @@ pub struct DeviceContext {
     pub decode: (u32, vk::Queue),
     pub compute_family: u32,
     pub requirements: Requirements,
+    /// The optical-flow queue; its submissions also take `submit_lock`.
+    pub optical_flow: Option<(u32, vk::Queue)>,
     pub submit_lock: std::sync::Mutex<()>,
     validation: Option<validation_layer::Validation>,
 }
@@ -364,6 +384,9 @@ impl DeviceContext {
         let decode = (requirements.decode_family, unsafe {
             device.get_device_queue(requirements.decode_family, 0)
         });
+        let optical_flow = requirements
+            .optical_flow
+            .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
         Ok(Self {
             entry,
             instance,
@@ -371,6 +394,7 @@ impl DeviceContext {
             device,
             decode,
             compute_family,
+            optical_flow,
             requirements,
             submit_lock: std::sync::Mutex::new(()),
             validation,
@@ -439,7 +463,17 @@ impl DeviceContext {
                         .queue_priorities(&priority),
                 );
             }
+            if let Some(f) = requirements.optical_flow
+                && queues.iter().all(|q| q.queue_family_index != f)
+            {
+                queues.push(
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(f)
+                        .queue_priorities(&priority),
+                );
+            }
             let extensions: Vec<_> = requirements.extensions.iter().map(|e| e.as_ptr()).collect();
+            let mut flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
             let mut vp9 =
@@ -461,6 +495,9 @@ impl DeviceContext {
             if requirements.unified_layouts {
                 info = info.push(&mut unified);
             }
+            if requirements.optical_flow.is_some() {
+                info = info.push(&mut flow);
+            }
             let device = match unsafe { instance.create_device(pdev, &info, None) } {
                 Ok(d) => d,
                 Err(_) => continue,
@@ -468,6 +505,9 @@ impl DeviceContext {
             let decode = (requirements.decode_family, unsafe {
                 device.get_device_queue(requirements.decode_family, 0)
             });
+            let optical_flow = requirements
+                .optical_flow
+                .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
             let ctx = Self {
                 entry,
                 instance,
@@ -475,6 +515,7 @@ impl DeviceContext {
                 device,
                 decode,
                 compute_family: compute_family as u32,
+                optical_flow,
                 requirements,
                 submit_lock: std::sync::Mutex::new(()),
                 validation,
@@ -572,6 +613,8 @@ mod video_session;
 
 mod av1_decoder;
 mod grain;
+mod motion;
+pub use motion::{Motion, Pair, PairStats, PairVerdict};
 
 mod vp9_validate;
 

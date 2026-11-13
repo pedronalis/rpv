@@ -1,0 +1,616 @@
+//! In-between pictures at each shown instant, built on the GPU from the distinct pictures around
+//! it (see `rpv_vkvideo::Motion`), with the camera on its even path (see [`CameraPath`]).
+//!
+//! Analysis runs one pair at a time on the optical-flow queue and is never waited for: a pair not
+//! ready when its instant comes shows the real picture (`LatePair`).
+use crate::{
+    motion_path::CameraPath,
+    playback::{Frame, Playback, seconds},
+};
+use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairVerdict};
+use std::{collections::VecDeque, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Mode {
+    #[default]
+    Off,
+    /// Each source picture whole, only moved onto the camera's even path: no picture is invented.
+    Steady,
+    /// Only what follows the camera moves between pictures; drawings switch at their time.
+    Camera,
+    /// Every motion is interpolated (live action).
+    All,
+}
+impl Mode {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "steady" => Self::Steady,
+            "camera" => Self::Camera,
+            "all" => Self::All,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Steady => "steady",
+            Self::Camera => "camera",
+            Self::All => "all",
+        }
+    }
+    /// Builds pictures between two source pictures: these show one picture per refresh.
+    pub fn between(self) -> bool {
+        matches!(self, Self::Camera | Self::All)
+    }
+    /// The next mode of the `u` key: off, steady, then `moving` (camera or all), then off.
+    pub fn cycle(self, moving: Self) -> Self {
+        match self {
+            Self::Off => Self::Steady,
+            Self::Steady => moving,
+            Self::Camera | Self::All => Self::Off,
+        }
+    }
+}
+
+/// What a shown instant got; the profile's `kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Source,
+    Interp,
+    HoldCut,
+    HoldDup,
+    HoldGap,
+    HoldOff,
+    LatePair,
+}
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Interp => "interp",
+            Self::HoldCut => "hold_cut",
+            Self::HoldDup => "hold_dup",
+            Self::HoldGap => "hold_gap",
+            Self::HoldOff => "hold_off",
+            Self::LatePair => "late_pair",
+        }
+    }
+}
+
+/// Longest step between distinct pictures that is interpolated (phase 9).
+const GAP_NS: i64 = 125_000_000;
+/// Camera motion below this (source pixels) shows the real picture: nothing would move.
+const STILL: f32 = 0.3;
+/// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
+/// building a new picture only every `stride` refreshes.
+const SYNTH_NS_PER_PIXEL: f64 = 1.06;
+
+struct Built {
+    /// Identity of the pair's first picture.
+    pair: u64,
+    frame: GpuFrame,
+    instant: i64,
+    step: (f32, [f32; 2]),
+}
+
+struct Pic {
+    frame: GpuFrame,
+    ns: i64,
+}
+
+/// What [`Interp::choose`] decided for an instant, before any GPU work.
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Hold(Kind),
+    /// Between `pics[0]` and `pics[1]` at this fraction (quantized to 1/4096), with the camera
+    /// `shift` from its file-time position.
+    Between {
+        alpha: f32,
+        shift: [f32; 2],
+    },
+}
+
+#[derive(Default)]
+pub struct Interp {
+    pub mode: Mode,
+    motion: Option<Motion>,
+    /// The device `motion` was built on.
+    device: Option<Arc<DeviceContext>>,
+    size: (u32, u32),
+    /// The engine could not start on this device or failed; holds until the next file.
+    pub unavailable: bool,
+    /// Distinct pictures in time order; `links[i]` is the pair from `pics[i]` to `pics[i + 1]`,
+    /// `None` across a cut.
+    pics: VecDeque<Pic>,
+    links: VecDeque<Option<Pair>>,
+    flight: Option<Pic>,
+    /// Newest timestamp handed to the analysis.
+    fed_ns: Option<i64>,
+    path: CameraPath,
+    /// The last built picture, for the refreshes that reuse it.
+    last: Option<Built>,
+    refreshes: u64,
+    pumps: u64,
+    next_begin: u64,
+    /// Device copies of the newest processor pictures, by their identity: each is uploaded once,
+    /// for analysis or to be shown.
+    copies: VecDeque<(u64, GpuFrame)>,
+    /// The fraction and camera shift of the last instant built (for the profile).
+    pub last_step: (f32, [f32; 2]),
+    /// The exact instant of the last picture built: its timestamp is rounded to the file's
+    /// time base (a millisecond in Matroska).
+    pub last_instant_ns: Option<i64>,
+}
+
+impl Interp {
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Default::default()
+        }
+    }
+    /// What the information panel tells: nothing while off. `quality`: the image graph draws,
+    /// the only path in-between pictures are built for.
+    pub fn label(&self, quality: bool) -> Option<&'static str> {
+        match self.mode {
+            Mode::Off => None,
+            _ if self.unavailable || !quality => Some("interpolação indisponível"),
+            Mode::Steady => Some("passo igual"),
+            Mode::Camera => Some("câmera interpolada"),
+            Mode::All => Some("tudo interpolado"),
+        }
+    }
+    pub fn reset(&mut self) {
+        self.pics.clear();
+        self.links.clear();
+        self.fed_ns = None;
+        self.path.reset();
+        self.last = None;
+        self.copies.clear();
+        self.flight = None;
+        // An analysis in flight finishes and is dropped: its pictures are no longer known.
+    }
+
+    /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
+    /// `interval_ns` is the time between refreshes.
+    /// `held`: paused or starting; the picture is the player's own.
+    pub fn frame(
+        &mut self,
+        ctx: Option<&Arc<DeviceContext>>,
+        media: &Playback,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+    ) -> (Option<Frame>, Kind) {
+        if self.mode == Mode::Off || self.unavailable {
+            // Its pictures and buffers go back to the device (hundreds of MB at 4K).
+            if self.motion.take().is_some() {
+                self.reset();
+            }
+            return (None, Kind::HoldOff);
+        }
+        let Some(ctx) = ctx else {
+            return (None, Kind::HoldOff);
+        };
+        if let Err(e) = self.pump(ctx, media) {
+            eprintln!("rpv: interpolação desligada: {e}");
+            self.unavailable = true;
+            self.motion = None;
+            self.reset();
+            return (None, Kind::HoldOff);
+        }
+        if held {
+            return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
+        }
+        let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
+        // Steady shows the player's own picture: the one its clock chose, whose timestamp may
+        // be a time-base quantum past the even instant.
+        let t_ns = match (&media.current, self.mode) {
+            (Some(f), Mode::Steady) => to_ns(f),
+            _ => (t * 1e9).round() as i64,
+        };
+        while self.pics.len() >= 2 && self.pics[1].ns <= t_ns {
+            self.pics.pop_front();
+            self.links.pop_front();
+        }
+        let choice = self.choose(t_ns);
+        self.last_step = (0.0, [0.0; 2]);
+        self.last_instant_ns = None;
+        let Choice::Between { alpha, shift } = choice else {
+            let Choice::Hold(kind) = choice else {
+                unreachable!()
+            };
+            return (self.own(media).map(Frame::Gpu), kind);
+        };
+        let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
+        let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
+        self.refreshes += 1;
+        let pixels = f64::from(self.size.0) * f64::from(self.size.1);
+        let stride = ((pixels * SYNTH_NS_PER_PIXEL) / (0.5 * interval_ns as f64))
+            .ceil()
+            .max(1.0) as u64;
+        let a = self.pics[0].frame.identity();
+        // Steady: one picture per source picture, its place fixed when first shown.
+        if let Some(last) = &self.last
+            && last.pair == a
+            && (self.mode == Mode::Steady || !self.refreshes.is_multiple_of(stride))
+        {
+            // The picture reused shows its own instant, not this refresh's; steady shows the
+            // file's own picture (a repeated drawing reuses the first one's).
+            self.last_step = last.step;
+            self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                t_ns
+            } else {
+                last.instant
+            });
+            return (Some(Frame::Gpu(last.frame.clone())), Kind::Interp);
+        }
+        let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
+            return (None, Kind::HoldCut);
+        };
+        match motion.synth(
+            pair,
+            &self.pics[0].frame,
+            &self.pics[1].frame,
+            alpha,
+            shift,
+            self.mode == Mode::All,
+        ) {
+            Ok(frame) => {
+                self.last_step = (alpha, shift);
+                self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                    t_ns
+                } else {
+                    instant
+                });
+                self.last = Some(Built {
+                    pair: a,
+                    frame: frame.clone(),
+                    instant,
+                    step: (alpha, shift),
+                });
+                (Some(Frame::Gpu(frame)), Kind::Interp)
+            }
+            Err(e) => {
+                eprintln!("rpv: interpolação desligada: {e}");
+                self.unavailable = true;
+                self.motion = None;
+                self.reset();
+                (None, Kind::HoldOff)
+            }
+        }
+    }
+
+    /// The player's own picture when it was decoded on the processor: its device copy (uploaded
+    /// once), so the image graph keeps one input layout; switching rebuilds it (about 3 s).
+    fn own(&mut self, media: &Playback) -> Option<GpuFrame> {
+        let Some(Frame::Cpu(current)) = &media.current else {
+            return None;
+        };
+        let id = current.identity();
+        if let Some((_, frame)) = self.copies.iter().find(|(i, _)| *i == id) {
+            return Some(frame.clone());
+        }
+        let frame = self.motion.as_mut()?.upload(current).ok()?;
+        self.keep_copy(id, &frame);
+        Some(frame)
+    }
+    fn keep_copy(&mut self, id: u64, frame: &GpuFrame) {
+        // The read-ahead and the picture on screen.
+        if self.copies.len() >= 8 {
+            self.copies.pop_front();
+        }
+        self.copies.push_back((id, frame.clone()));
+    }
+
+    fn choose(&self, t_ns: i64) -> Choice {
+        let span = match (self.pics.front(), self.pics.get(1)) {
+            (Some(a), Some(b)) => {
+                Some((a.ns, b.ns, self.links[0].as_ref().map(|p| p.stats.global)))
+            }
+            _ => None,
+        };
+        // Every picture up to the instant was measured a repeat of the newest distinct one: the
+        // one in analysis, if any, comes later.
+        let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
+        decide(self.mode, &self.path, span, repeats, t_ns)
+    }
+
+    /// Collects a finished analysis and starts the next one; never waits.
+    fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
+        // A new device (image quality or deband changed): nothing of the old one is usable.
+        if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
+            self.motion = None;
+            self.device = None;
+            self.reset();
+        }
+        if let Some(motion) = self.motion.as_mut()
+            && let Some(pair) = motion.poll()?
+        {
+            let b = self.flight.take();
+            if let Some(b) = b
+                && self
+                    .pics
+                    .back()
+                    .is_some_and(|a| a.frame.identity() == pair.a)
+                && b.frame.identity() == pair.b
+            {
+                match pair.stats.verdict() {
+                    PairVerdict::Duplicate => {}
+                    PairVerdict::Motion => {
+                        self.path.push(b.ns, Some(pair.stats.global));
+                        self.links.push_back(Some(pair));
+                        self.pics.push_back(b);
+                    }
+                    PairVerdict::Cut => {
+                        self.path.push(b.ns, None);
+                        self.links.push_back(None);
+                        self.pics.push_back(b);
+                    }
+                }
+            }
+        }
+        self.pumps += 1;
+        // At most one new analysis every other refresh: filling the read-ahead after opening or
+        // a seek otherwise loads every refresh at once.
+        if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
+            return Ok(());
+        }
+        let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
+        let next = media
+            .current
+            .iter()
+            .chain(media.upcoming())
+            .find(|f| self.fed_ns.is_none_or(|fed| to_ns(f) > fed));
+        let Some(next) = next else { return Ok(()) };
+        let ns = to_ns(next);
+        self.fed_ns = Some(ns);
+        let size = (next.width(), next.height());
+        if self.motion.is_none() || self.size != size {
+            self.motion = None;
+            // The flow's quality level follows the time between source pictures.
+            let times: Vec<i64> = media
+                .current
+                .iter()
+                .chain(media.upcoming())
+                .take(2)
+                .map(to_ns)
+                .collect();
+            let source_ns = match times[..] {
+                [a, b] if b > a => (b - a) as u64,
+                _ => 41_708_333,
+            };
+            let mut motion = Motion::new(ctx, size.0, size.1, source_ns)?;
+            let ten = match next {
+                Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
+                Frame::Cpu(c) => c.format.bit_depth() > 8,
+            };
+            motion.prepare(ten, matches!(next, Frame::Cpu(_)))?;
+            self.motion = Some(motion);
+            self.device = Some(ctx.clone());
+            self.size = size;
+            self.reset();
+            self.fed_ns = Some(ns);
+        }
+        // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
+        let frame = match next {
+            Frame::Gpu(g) => g.clone(),
+            Frame::Cpu(c) => {
+                let frame = self.motion.as_mut().unwrap().upload(c)?;
+                self.keep_copy(c.identity(), &frame);
+                frame
+            }
+        };
+        let pic = Pic { frame, ns };
+        let Some(a) = self.pics.back() else {
+            self.path.push(pic.ns, None);
+            self.pics.push_back(pic);
+            return Ok(());
+        };
+        self.motion.as_mut().unwrap().begin(&a.frame, &pic.frame)?;
+        self.next_begin = self.pumps + 2;
+        self.flight = Some(pic);
+        Ok(())
+    }
+}
+
+/// The decision for the instant `t_ns` between the distinct pictures of `span` (their times and
+/// the camera motion of their pair, `None` across a cut).
+fn decide(
+    mode: Mode,
+    path: &CameraPath,
+    span: Option<(i64, i64, Option<[f32; 2]>)>,
+    repeats: bool,
+    t_ns: i64,
+) -> Choice {
+    let Some((a, b, link)) = span else {
+        return Choice::Hold(if repeats {
+            Kind::HoldDup
+        } else {
+            Kind::LatePair
+        });
+    };
+    if t_ns < a {
+        return Choice::Hold(Kind::Source);
+    }
+    let Some(global) = link else {
+        return Choice::Hold(Kind::HoldCut);
+    };
+    if b - a > GAP_NS {
+        return Choice::Hold(Kind::HoldGap);
+    }
+    // Drawings swapped every few pictures: all of them as drawn, not a glide between some.
+    if path.brief(a) {
+        return Choice::Hold(Kind::HoldCut);
+    }
+    // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
+    let keep_shake = mode != Mode::All;
+    let shift = path.shift(a, b, t_ns, keep_shake);
+    let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
+    if mode == Mode::Steady {
+        // The picture at its own instant, moved to where the even path is then.
+        let shift = path.shift(a, b, a, keep_shake);
+        if still(global) && still(shift) {
+            return Choice::Hold(Kind::Source);
+        }
+        return Choice::Between { alpha: 0.0, shift };
+    }
+    if mode == Mode::Camera && still(global) && still(shift) {
+        return Choice::Hold(Kind::Source);
+    }
+    let alpha = (t_ns - a) as f64 / (b - a) as f64;
+    Choice::Between {
+        alpha: ((alpha * 4096.0).round() / 4096.0) as f32,
+        shift,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: i64 = 41_708_333;
+
+    fn path(steps: &[(i64, Option<[f32; 2]>)]) -> CameraPath {
+        let mut p = CameraPath::default();
+        for &(t, s) in steps {
+            p.push(t, s);
+        }
+        p
+    }
+
+    #[test]
+    fn modes_parse() {
+        assert_eq!(Mode::parse("camera"), Some(Mode::Camera));
+        assert_eq!(Mode::parse("all"), Some(Mode::All));
+        assert_eq!(Mode::parse("off"), Some(Mode::Off));
+        assert_eq!(Mode::parse("steady"), Some(Mode::Steady));
+        assert_eq!(Mode::parse("on"), None);
+        for m in [Mode::Off, Mode::Steady, Mode::Camera, Mode::All] {
+            assert_eq!(Mode::parse(m.name()), Some(m));
+        }
+    }
+
+    #[test]
+    fn the_key_turns_off_steady_camera() {
+        let turn = |m: Mode| m.cycle(Mode::Camera);
+        assert_eq!(turn(Mode::Off), Mode::Steady);
+        assert_eq!(turn(Mode::Steady), Mode::Camera);
+        assert_eq!(turn(Mode::Camera), Mode::Off);
+        assert_eq!(Mode::Steady.cycle(Mode::All), Mode::All);
+        assert_eq!(Mode::All.cycle(Mode::All), Mode::Off);
+    }
+
+    #[test]
+    fn steady_shows_each_picture_whole_on_the_even_path() {
+        // Uneven steps 2.35, 2.35, 3.15, 4.75: each picture moves onto the line through them.
+        let cadence = [2.35f32, 2.35, 3.15, 4.75];
+        let mut p = CameraPath::default();
+        let mut pos = vec![0.0f64];
+        p.push(0, None);
+        for k in 1..=24 {
+            let s = cadence[(k - 1) % 4];
+            pos.push(pos[k - 1] + f64::from(s));
+            p.push(k as i64 * STEP, Some([0.0, s]));
+        }
+        let shown: Vec<f64> = (8..16)
+            .map(|k| {
+                let (a, b) = (k as i64 * STEP, (k as i64 + 1) * STEP);
+                let span = Some((a, b, Some([0.0, cadence[k % 4]])));
+                // Every refresh of the picture gets the same place: the picture at its own instant.
+                let at = |t| decide(Mode::Steady, &p, span, false, t);
+                let Choice::Between { alpha, shift } = at(a + STEP / 2) else {
+                    panic!()
+                };
+                assert_eq!(at(a + 1), Choice::Between { alpha, shift });
+                assert_eq!(alpha, 0.0);
+                pos[k] + f64::from(shift[1])
+            })
+            .collect();
+        let steps: Vec<f64> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+        let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+        let spread = steps.iter().map(|d| (d - mean).abs()).fold(0.0, f64::max) / mean;
+        // The file's own steps swing from 0.74 to 1.5 times their mean.
+        assert!(spread <= 0.1, "steps {steps:?}");
+        // A still camera shows the real picture, as in camera mode.
+        let still = path(&[(0, None), (STEP, Some([0.1, 0.0]))]);
+        let span = Some((0, STEP, Some([0.1, 0.0])));
+        assert_eq!(
+            decide(Mode::Steady, &still, span, false, 1),
+            Choice::Hold(Kind::Source)
+        );
+    }
+
+    #[test]
+    fn without_a_next_picture_the_instant_holds() {
+        let p = CameraPath::default();
+        assert_eq!(
+            decide(Mode::Camera, &p, None, false, 0),
+            Choice::Hold(Kind::LatePair)
+        );
+        assert_eq!(
+            decide(Mode::Camera, &p, None, true, 0),
+            Choice::Hold(Kind::HoldDup)
+        );
+    }
+
+    #[test]
+    fn cuts_long_gaps_and_a_still_camera_show_the_real_picture() {
+        let p = path(&[(0, None), (STEP, Some([4.0, 0.0])), (2 * STEP, None)]);
+        let d = |span, t| decide(Mode::Camera, &p, Some(span), false, t);
+        assert_eq!(
+            d((STEP, 2 * STEP, None), STEP + 1),
+            Choice::Hold(Kind::HoldCut)
+        );
+        // Drawn on threes at 24 frames/s (125 ms) is still interpolated; one more frame is not.
+        let three = 125_125_000;
+        assert_eq!(
+            d((0, 4 * STEP, Some([4.0, 0.0])), STEP),
+            Choice::Hold(Kind::HoldGap)
+        );
+        let open = path(&[(0, None), (STEP, Some([4.0, 0.0]))]);
+        let span = Some((0, three - 125_000, Some([4.0, 0.0])));
+        assert!(matches!(
+            decide(Mode::Camera, &open, span, false, STEP),
+            Choice::Between { .. }
+        ));
+        // The same pair in a shot that ended after two pictures (drawings swapped over a moving
+        // camera) is shown as drawn.
+        assert_eq!(
+            d((0, three - 125_000, Some([4.0, 0.0])), STEP),
+            Choice::Hold(Kind::HoldCut)
+        );
+        // A pair whose camera did not move needs nothing built in camera mode; all mode builds it.
+        let still = path(&[(0, None), (STEP, Some([0.1, 0.0]))]);
+        let span = Some((0, STEP, Some([0.1, 0.0])));
+        assert_eq!(
+            decide(Mode::Camera, &still, span, false, STEP / 2),
+            Choice::Hold(Kind::Source)
+        );
+        assert!(matches!(
+            decide(Mode::All, &still, span, false, STEP / 2),
+            Choice::Between { .. }
+        ));
+        // Before the first picture of the span (just after a seek).
+        assert_eq!(
+            d((STEP, 2 * STEP, Some([4.0, 0.0])), 0),
+            Choice::Hold(Kind::Source)
+        );
+    }
+
+    #[test]
+    fn the_instant_is_a_fraction_of_the_span_in_steps_of_1_4096() {
+        let p = path(&[(0, None), (STEP, Some([4.0, 0.0]))]);
+        let Choice::Between { alpha, .. } = decide(
+            Mode::Camera,
+            &p,
+            Some((0, STEP, Some([4.0, 0.0]))),
+            false,
+            STEP / 3,
+        ) else {
+            panic!()
+        };
+        assert_eq!(alpha, 1365.0 / 4096.0);
+    }
+}

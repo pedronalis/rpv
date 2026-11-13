@@ -1,0 +1,1535 @@
+//! Motion between decoded pictures on the optical-flow accelerator, and in-between pictures from it.
+//!
+//! `analyze` measures a pair once (dense flow both ways, the camera's global flow, pair statistics);
+//! `synth` builds the picture at an instant of the pair, shifting only points that move with the
+//! camera by the caller's camera correction. Output is a `GpuFrame` in the source layout.
+use crate::{
+    DeviceContext, GpuFrame, Lease,
+    frame::Pool,
+    resource::{Buffer, CommandPool, Image, Timeline, memory_type},
+    vk_error,
+};
+use ash::vk::{self, TaggedStructure};
+use rpv_core::{Error, Result};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+
+const FLOW: vk::Format = vk::Format::R16G16_SFIXED5_NV;
+const SLOTS: usize = 6;
+const BINS: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairStats {
+    /// The camera's motion from a to b, source pixels.
+    pub global: [f32; 2],
+    /// Share of textured points whose forward and backward flow agree within a flow pixel.
+    pub consistent: f32,
+    /// Share of points that agree and move with the camera.
+    pub camera: f32,
+    /// Mean |a − b| luma, 1/255 units.
+    pub diff_mean: f32,
+    /// Largest 8×8 block mean |a − b| luma, 1/255 units.
+    pub diff_max: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairVerdict {
+    Motion,
+    Cut,
+    Duplicate,
+}
+impl PairStats {
+    pub fn verdict(&self) -> PairVerdict {
+        let still = self.global[0].hypot(self.global[1]) < 0.3;
+        if still && self.diff_mean < 0.5 && self.diff_max < 4.0 {
+            PairVerdict::Duplicate
+        } else if self.consistent < 0.1 || (self.consistent < 0.25 && self.diff_mean > 8.0) {
+            PairVerdict::Cut
+        } else {
+            PairVerdict::Motion
+        }
+    }
+}
+
+/// A single-plane image the flow accelerator and the shaders share.
+struct Plane {
+    ctx: Arc<DeviceContext>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    native: vk::ImageView,
+    shader: vk::ImageView,
+}
+impl Plane {
+    fn new(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        shader_format: vk::Format,
+        flow_usage: vk::OpticalFlowUsageFlagsNV,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        let families = [ctx.compute_family, ctx.optical_flow.map_or(0, |f| f.0)];
+        let mut of = vk::OpticalFlowImageFormatInfoNV::default().usage(flow_usage);
+        let mut info = vk::ImageCreateInfo::default()
+            .flags(if shader_format != format {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            })
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push(&mut of);
+        info = if families[0] != families[1] {
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families)
+        } else {
+            info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
+        let mut p = Self {
+            ctx: ctx.clone(),
+            image: unsafe { ctx.device.create_image(&info, None) }.map_err(vk_error)?,
+            memory: vk::DeviceMemory::null(),
+            native: vk::ImageView::null(),
+            shader: vk::ImageView::null(),
+        };
+        let req = unsafe { ctx.device.get_image_memory_requirements(p.image) };
+        p.memory = unsafe {
+            ctx.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(memory_type(
+                        ctx,
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )?),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
+        unsafe { ctx.device.bind_image_memory(p.image, p.memory, 0) }.map_err(vk_error)?;
+        let view = |format| unsafe {
+            ctx.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(p.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    ),
+                None,
+            )
+        };
+        p.native = view(format).map_err(vk_error)?;
+        p.shader = if shader_format == format {
+            p.native
+        } else {
+            view(shader_format).map_err(vk_error)?
+        };
+        Ok(p)
+    }
+}
+impl Drop for Plane {
+    fn drop(&mut self) {
+        unsafe {
+            if self.shader != self.native {
+                self.ctx.device.destroy_image_view(self.shader, None);
+            }
+            self.ctx.device.destroy_image_view(self.native, None);
+            self.ctx.device.destroy_image(self.image, None);
+            self.ctx.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// The flow of one analysed pair; retained by every in-between picture built from it.
+pub struct PairFlow {
+    fwd: Plane,
+    bwd: Plane,
+    evidence: Buffer,
+    /// The pair whose camera classification the evidence holds (set by the first synthesis).
+    classified: std::sync::atomic::AtomicU64,
+}
+pub struct Pair {
+    pub a: u64,
+    pub b: u64,
+    pub stats: PairStats,
+    flow: Arc<PairFlow>,
+}
+
+struct Slot {
+    cmd: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    output: Option<Buffer>,
+    value: u64,
+    held: Vec<Lease>,
+    flow: Option<Arc<PairFlow>>,
+}
+
+/// First and second picture, flow, the value awaited, and the statistics pass still to submit.
+type Analysis = (u64, u64, Arc<PairFlow>, u64, Option<vk::CommandBuffer>);
+
+pub struct Motion {
+    ctx: Arc<DeviceContext>,
+    of: ash::nv::optical_flow::Device,
+    session: vk::OpticalFlowSessionNV,
+    width: u32,
+    height: u32,
+    scale: u32,
+    grid: u32,
+    flow_extent: vk::Extent2D,
+    layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 4],
+    descriptors: vk::DescriptorPool,
+    compute: CommandPool,
+    _flow_commands: CommandPool,
+    analysis: [vk::CommandBuffer; 3],
+    analysis_set: [vk::DescriptorSet; 3],
+    stats: Buffer,
+    /// The pair in analysis, the value it waits for, and its statistics pass while the flow
+    /// still runs: submitted only then, so the compute queue (shared with the player's drawing)
+    /// never waits on the flow accelerator.
+    pending: Option<Analysis>,
+    lumas: Vec<(u64, Plane)>,
+    flows: Vec<Arc<PairFlow>>,
+    slots: Vec<Slot>,
+    next_slot: usize,
+    /// Command, staging buffer and completion value of each processor-picture upload.
+    uploads: Vec<(vk::CommandBuffer, Option<Buffer>, u64)>,
+    next_upload: usize,
+    timeline: Arc<Timeline>,
+    value: u64,
+    /// The flow accelerator's own completion counter: its queue finishes out of order with the
+    /// compute queue, and one counter must only ever be signalled upward.
+    flow_timeline: Arc<Timeline>,
+    flow_value: u64,
+    pool: Pool,
+    uncertain: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Params {
+    w: u32,
+    h: u32,
+    scale: u32,
+    bytes: u32,
+    uv_offset: u32,
+    total: u32,
+    alpha: f32,
+    shift_x: f32,
+    shift_y: f32,
+    glob_x: f32,
+    glob_y: f32,
+    grid: u32,
+    local: u32,
+}
+impl Params {
+    fn bytes(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts((self as *const Self).cast(), std::mem::size_of::<Self>())
+        }
+    }
+}
+
+fn barrier_general(device: &ash::Device, cmd: vk::CommandBuffer, images: &[vk::Image]) {
+    let barriers: Vec<_> = images
+        .iter()
+        .map(|&i| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(i)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )
+        })
+        .collect();
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+        )
+    };
+}
+fn compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b)) };
+}
+
+impl Motion {
+    /// The flow extent: source size up to 1080p, half above.
+    pub fn scale_for(width: u32, height: u32) -> u32 {
+        if width * height > 1920 * 1088 { 2 } else { 1 }
+    }
+    /// `interval_ns`: time between source pictures; the flow quality is chosen to use at most half.
+    pub fn new(ctx: &Arc<DeviceContext>, width: u32, height: u32, interval_ns: u64) -> Result<Self> {
+        let Some((flow_family, _)) = ctx.optical_flow else {
+            return Err(Error::Unsupported("optical flow unavailable".into()));
+        };
+        let scale = Self::scale_for(width, height);
+        let flow_extent = vk::Extent2D {
+            width: width.div_ceil(scale).max(32),
+            height: height.div_ceil(scale).max(32),
+        };
+        // 4x4 vectors, bilinear between them: 6x faster than 1x1 and steadier on camera motion.
+        let grid = 4;
+        // Measured 12/11 on the 3080 Ti, both directions, per million flow pixels.
+        let pixels = flow_extent.width as f64 * flow_extent.height as f64 / 1e6;
+        let level = if pixels * 5.6e6 <= interval_ns as f64 * 0.5 {
+            vk::OpticalFlowPerformanceLevelNV::SLOW
+        } else if pixels * 4.0e6 <= interval_ns as f64 * 0.5 {
+            vk::OpticalFlowPerformanceLevelNV::MEDIUM
+        } else {
+            vk::OpticalFlowPerformanceLevelNV::FAST
+        };
+        let of = ash::nv::optical_flow::Device::load(&ctx.instance, &ctx.device);
+        let mut session = vk::OpticalFlowSessionNV::null();
+        unsafe {
+            (of.fp().create_optical_flow_session_nv)(
+                ctx.device.handle(),
+                &vk::OpticalFlowSessionCreateInfoNV::default()
+                    .width(flow_extent.width)
+                    .height(flow_extent.height)
+                    .image_format(vk::Format::R8_UNORM)
+                    .flow_vector_format(FLOW)
+                    .output_grid_size(match grid {
+                        4 => vk::OpticalFlowGridSizeFlagsNV::TYPE_4X4,
+                        2 => vk::OpticalFlowGridSizeFlagsNV::TYPE_2X2,
+                        _ => vk::OpticalFlowGridSizeFlagsNV::TYPE_1X1,
+                    })
+                    .performance_level(level)
+                    .flags(vk::OpticalFlowSessionCreateFlagsNV::BOTH_DIRECTIONS),
+                std::ptr::null(),
+                &mut session,
+            )
+        }
+        .result()
+        .map_err(vk_error)?;
+        let compute = CommandPool::new(ctx, ctx.compute_family)?;
+        let flow_commands = CommandPool::new(ctx, flow_family)?;
+        let analysis = {
+            let c = compute.allocate(2)?;
+            let f = flow_commands.allocate(1)?;
+            [c[0], f[0], c[1]]
+        };
+        let stats = Buffer::new(
+            ctx,
+            (8 + 2 * BINS as u64) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            None,
+        )?;
+        let mut m = Self {
+            ctx: ctx.clone(),
+            of,
+            session,
+            width,
+            height,
+            scale,
+            grid,
+            flow_extent,
+            layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 4],
+            descriptors: vk::DescriptorPool::null(),
+            analysis,
+            analysis_set: [vk::DescriptorSet::null(); 3],
+            compute,
+            _flow_commands: flow_commands,
+            stats,
+            pending: None,
+            lumas: Vec::new(),
+            flows: Vec::new(),
+            slots: Vec::new(),
+            next_slot: 0,
+            uploads: Vec::new(),
+            next_upload: 0,
+            timeline: Timeline::new(ctx)?,
+            value: 0,
+            flow_timeline: Timeline::new(ctx)?,
+            flow_value: 0,
+            pool: Arc::new(Mutex::new(Vec::new())),
+            uncertain: false,
+        };
+        m.create_pipelines()?;
+        let cmds = m.compute.allocate(SLOTS as u32)?;
+        let sets = m.allocate_sets(SLOTS)?;
+        for (cmd, set) in cmds.into_iter().zip(sets) {
+            m.slots.push(Slot {
+                cmd,
+                set,
+                output: None,
+                value: 0,
+                held: Vec::new(),
+                flow: None,
+            });
+        }
+        let sets = m.allocate_sets(3)?;
+        m.analysis_set.copy_from_slice(&sets);
+        m.uploads = m.compute.allocate(4)?.into_iter().map(|c| (c, None, 0)).collect();
+        Ok(m)
+    }
+
+    fn create_pipelines(&mut self) -> Result<()> {
+        let ctx = &self.ctx;
+        let kinds = [
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+        ];
+        let bindings: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(ty)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let sets = (SLOTS + 3) as u32;
+        unsafe {
+            self.layout = ctx
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .map_err(vk_error)?;
+            self.pipeline_layout = ctx
+                .device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&[self.layout])
+                        .push_constant_ranges(&[vk::PushConstantRange::default()
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                            .size(std::mem::size_of::<Params>() as u32)]),
+                    None,
+                )
+                .map_err(vk_error)?;
+            let sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLED_IMAGE,
+                    descriptor_count: 7 * sets,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_IMAGE,
+                    descriptor_count: sets,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 3 * sets,
+                },
+            ];
+            self.descriptors = ctx
+                .device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(sets)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .map_err(vk_error)?;
+            for (i, (bytes, name)) in [
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv")).as_slice(),
+                    c"luma",
+                ),
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair.spv")).as_slice(),
+                    c"pair",
+                ),
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv")).as_slice(),
+                    c"synth",
+                ),
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv")).as_slice(),
+                    c"classify",
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let words: Vec<_> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| u32::from_le_bytes(*x))
+                    .collect();
+                let module = ctx
+                    .device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                    .map_err(vk_error)?;
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(name),
+                    )
+                    .layout(self.pipeline_layout);
+                let result =
+                    ctx.device
+                        .create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+                ctx.device.destroy_shader_module(module, None);
+                match result {
+                    Ok(v) => self.pipelines[i] = v[0],
+                    Err((v, e)) => {
+                        for p in v {
+                            ctx.device.destroy_pipeline(p, None);
+                        }
+                        return Err(vk_error(e));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn allocate_sets(&self, n: usize) -> Result<Vec<vk::DescriptorSet>> {
+        let layouts = vec![self.layout; n];
+        unsafe {
+            self.ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptors)
+                    .set_layouts(&layouts),
+            )
+        }
+        .map_err(vk_error)
+    }
+    /// Where the chroma rows start and the size of a packed picture with `bytes` per sample.
+    fn packed(&self, bytes: u32) -> (u32, u32) {
+        let uv_offset = (self.width * self.height * bytes).next_multiple_of(4);
+        let total = uv_offset + self.width.div_ceil(2) * self.height.div_ceil(2) * 2 * bytes;
+        (uv_offset, total)
+    }
+    fn params(&self, frame: &GpuFrame) -> Params {
+        let bytes = if frame.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+            1
+        } else {
+            2
+        };
+        let (uv_offset, total) = self.packed(bytes);
+        Params {
+            w: self.width,
+            h: self.height,
+            scale: self.scale,
+            grid: self.grid,
+            bytes,
+            uv_offset,
+            total: total.next_multiple_of(4),
+            ..Default::default()
+        }
+    }
+    /// Writes bindings: images (binding, view, layout kind), buffers (binding, buffer).
+    fn bind(
+        &self,
+        set: vk::DescriptorSet,
+        images: &[(u32, vk::ImageView)],
+        buffers: &[(u32, &Buffer)],
+    ) {
+        let infos: Vec<_> = images
+            .iter()
+            .map(|(_, v)| {
+                [vk::DescriptorImageInfo::default()
+                    .image_view(*v)
+                    .image_layout(vk::ImageLayout::GENERAL)]
+            })
+            .collect();
+        let binfos: Vec<_> = buffers
+            .iter()
+            .map(|(_, b)| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(b.handle)
+                    .range(b.size)]
+            })
+            .collect();
+        let mut writes = Vec::new();
+        for ((binding, _), info) in images.iter().zip(&infos) {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .descriptor_type(if *binding == 4 {
+                        vk::DescriptorType::STORAGE_IMAGE
+                    } else {
+                        vk::DescriptorType::SAMPLED_IMAGE
+                    })
+                    .image_info(info),
+            );
+        }
+        for ((binding, _), info) in buffers.iter().zip(&binfos) {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info),
+            );
+        }
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+    }
+    fn submit(
+        &mut self,
+        family: u32,
+        cmd: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+    ) -> Result<u64> {
+        self.submit_counted(family, cmd, waits, false)
+    }
+    /// `flow`: signals the flow accelerator's counter instead of the compute one.
+    fn submit_counted(
+        &mut self,
+        family: u32,
+        cmd: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+        flow: bool,
+    ) -> Result<u64> {
+        let (timeline, next) = if flow {
+            (self.flow_timeline.handle, self.flow_value + 1)
+        } else {
+            (self.timeline.handle, self.value + 1)
+        };
+        let waits: Vec<_> = waits
+            .iter()
+            .map(|&(s, v)| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(s)
+                    .value(v)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            })
+            .collect();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(timeline)
+            .value(next)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let ctx = &self.ctx;
+        let lock = ctx
+            .submit_lock
+            .lock()
+            .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
+        let queue = unsafe { ctx.device.get_device_queue(family, 0) };
+        let r = unsafe {
+            ctx.device.queue_submit2(
+                queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits)
+                    .signal_semaphore_infos(&signals)
+                    .command_buffer_infos(&commands)],
+                vk::Fence::null(),
+            )
+        };
+        drop(lock);
+        if let Err(e) = r {
+            self.uncertain = true;
+            return Err(vk_error(e));
+        }
+        if flow {
+            self.flow_value = next;
+        } else {
+            self.value = next;
+        }
+        Ok(next)
+    }
+    fn record(&self, cmd: vk::CommandBuffer) -> Result<()> {
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(vk_error)?;
+            self.ctx
+                .device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(vk_error)
+        }
+    }
+    fn check(&self, f: &GpuFrame) -> Result<()> {
+        if f.width != self.width
+            || f.height != self.height
+            || f.crop != [0, 0]
+            || !matches!(
+                f.format,
+                vk::Format::G8_B8R8_2PLANE_420_UNORM
+                    | vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+            )
+        {
+            return Err(Error::Invalid("motion input layout".into()));
+        }
+        Ok(())
+    }
+
+    /// Measures the pair a → b, waiting for the accelerator (a few milliseconds at 1080p).
+    pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
+        self.begin(a, b)?;
+        loop {
+            let (_, _, _, value, stats) = self.pending.as_ref().unwrap();
+            let timeline = if stats.is_some() { &self.flow_timeline } else { &self.timeline };
+            timeline
+                .wait(*value)
+                .inspect_err(|_| self.uncertain = true)?;
+            if let Some(pair) = self.poll()? {
+                return Ok(pair);
+            }
+        }
+    }
+    /// Whether an analysis is in flight; one at a time, since the session's bindings are shared.
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    /// The analysis begun last, once the device finished it; never waits.
+    pub fn poll(&mut self) -> Result<Option<Pair>> {
+        let Some((_, _, _, value, stats)) = &self.pending else {
+            return Ok(None);
+        };
+        // The flow first (its own counter), then the statistics pass (the compute counter).
+        let timeline = if stats.is_some() { &self.flow_timeline } else { &self.timeline };
+        let reached = unsafe {
+            self.ctx
+                .device
+                .get_semaphore_counter_value(timeline.handle)
+        }
+        .map_err(vk_error)?;
+        if reached < *value {
+            return Ok(None);
+        }
+        let (a, b, flow, value, stats) = self.pending.take().unwrap();
+        if let Some(cmd) = stats {
+            // Already reached: never blocks the queue, and makes the flow's writes visible.
+            let flowed = [(self.flow_timeline.handle, value)];
+            let done = self.submit(self.ctx.compute_family, cmd, &flowed)?;
+            self.pending = Some((a, b, flow, done, None));
+            return Ok(None);
+        }
+        Ok(Some(self.finish(a, b, flow)?))
+    }
+    /// Starts measuring the pair a → b without waiting; `poll` returns it.
+    pub fn begin(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
+        self.check(a)?;
+        self.check(b)?;
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        if self.pending.is_some() {
+            return Err(Error::Invalid("motion analysis already in flight".into()));
+        }
+        // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
+        // device finished with the others (no analysis in flight).
+        let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
+            .into_iter()
+            .partition(|(id, _)| *id == a.identity() || *id == b.identity());
+        self.lumas = keep;
+        let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
+        let mut fresh = Vec::new();
+        for f in [a, b] {
+            if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
+                let p = match spare.pop() {
+                    Some(p) => p,
+                    None => Plane::new(
+                        &self.ctx,
+                        self.flow_extent,
+                        vk::Format::R8_UNORM,
+                        vk::Format::R8_UNORM,
+                        vk::OpticalFlowUsageFlagsNV::INPUT,
+                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                    )?,
+                };
+                fresh.push((f, p.image, p.native));
+                self.lumas.push((f.identity(), p));
+            }
+        }
+        reclaim(&mut self.flows);
+        let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
+            Some(f) => f.clone(),
+            None => {
+                let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+                let mk = |u, extent| {
+                    Plane::new(&self.ctx, extent, FLOW, vk::Format::R16G16_SINT, u, usage)
+                };
+                let f = Arc::new(PairFlow {
+                    fwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
+                    bwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
+                    evidence: Buffer::device_local(
+                        &self.ctx,
+                        self.vectors().width as u64 * self.vectors().height as u64 * 4,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                    classified: std::sync::atomic::AtomicU64::new(0),
+                });
+                self.flows.push(f.clone());
+                f
+            }
+        };
+        let luma_a = self.luma_view(a.identity());
+        let luma_b = self.luma_view(b.identity());
+        let d = self.ctx.device.clone();
+        let p = self.params(a);
+        // 1. Lumas on the compute queue.
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        unsafe {
+            barrier_general(
+                &d,
+                cmd,
+                &[flow.fwd.image, flow.bwd.image],
+            );
+            barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
+            d.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+        }
+        // One luma per descriptor set; at most two fresh pictures.
+        for (i, (f, _, view)) in fresh.iter().enumerate() {
+            let set = self.analysis_set[i];
+            self.bind(set, &[(0, f.luma), (4, *view)], &[]);
+            unsafe {
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_dispatch(
+                    cmd,
+                    self.flow_extent.width.div_ceil(8),
+                    self.flow_extent.height.div_ceil(8),
+                    1,
+                );
+            }
+        }
+        unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
+        let compute_family = self.ctx.compute_family;
+        let lumas_done = self.submit(compute_family, cmd, &[a.ready, b.ready])?;
+
+        // 2. Flow both ways on the accelerator.
+        let fp = self.of.fp();
+        let bind = |point, view| unsafe {
+            (fp.bind_optical_flow_session_image_nv)(
+                d.handle(),
+                self.session,
+                point,
+                view,
+                vk::ImageLayout::GENERAL,
+            )
+            .result()
+            .map_err(vk_error)
+        };
+        use vk::OpticalFlowSessionBindingPointNV as B;
+        bind(B::INPUT, luma_a)?;
+        bind(B::REFERENCE, luma_b)?;
+        bind(B::FLOW_VECTOR, flow.fwd.native)?;
+        bind(B::BACKWARD_FLOW_VECTOR, flow.bwd.native)?;
+        let cmd = self.analysis[1];
+        self.record(cmd)?;
+        unsafe {
+            (fp.cmd_optical_flow_execute_nv)(
+                cmd,
+                self.session,
+                &vk::OpticalFlowExecuteInfoNV::default(),
+            );
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let flow_family = self.ctx.optical_flow.unwrap().0;
+        let flowed =
+            self.submit_counted(flow_family, cmd, &[(self.timeline.handle, lumas_done)], true)?;
+
+        // 3. Pair statistics.
+        let cmd = self.analysis[2];
+        let set = self.analysis_set[2];
+        self.bind(
+            set,
+            &[
+                (0, a.luma),
+                (2, b.luma),
+                (5, flow.fwd.shader),
+                (6, flow.bwd.shader),
+            ],
+            &[(8, &self.stats), (10, &flow.evidence)],
+        );
+        self.record(cmd)?;
+        unsafe {
+            d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
+            compute_barrier(&d, cmd);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            let v = self.vectors();
+            d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+            compute_barrier(&d, cmd);
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        flow.classified.store(0, Ordering::Release);
+        self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd)));
+        Ok(())
+    }
+    fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
+        let raw = self.stats.read()?;
+        let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        let textured = word(2).max(1) as f32;
+        let hist = |axis: usize| -> Vec<u32> { (0..BINS).map(|i| word(8 + axis * BINS + i)).collect() };
+        let (hx, hy) = (hist(0), hist(1));
+        let s = self.scale as f32;
+        let (gx, gy) = (peak(&hx), peak(&hy));
+        let consistent = word(0) as f32 / textured;
+        // Share of agreeing textured points near the camera, times the agreeing share.
+        let camera = near(&hx, gx).min(near(&hy, gy)) as f32 / word(1).max(1) as f32 * consistent;
+        let stats = PairStats {
+            global: [gx * s, gy * s],
+            consistent,
+            camera,
+            diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
+            diff_max: word(4) as f32 / 4.0,
+        };
+        Ok(Pair { a, b, stats, flow })
+    }
+    /// Test aid: the raw forward (0), backward (1) or global (2) flow words of a pair.
+    #[doc(hidden)]
+    pub fn debug_flow(&mut self, pair: &Pair, which: u32) -> Result<Vec<[i16; 2]>> {
+        let (plane, extent) = match which {
+            0 => (&pair.flow.fwd, self.vectors()),
+            _ => (&pair.flow.bwd, self.vectors()),
+        };
+        let image = plane.image;
+        let size = extent.width as u64 * extent.height as u64 * 4;
+        let buffer = Buffer::new(&self.ctx, size, vk::BufferUsageFlags::TRANSFER_DST, None)?;
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        unsafe {
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::GENERAL,
+                buffer.handle,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })],
+            );
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        let done = self.submit(family, cmd, &[])?;
+        self.timeline.wait(done)?;
+        Ok(buffer
+            .read()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| [i16::from_le_bytes([w[0], w[1]]), i16::from_le_bytes([w[2], w[3]])])
+            .collect())
+    }
+    fn vectors(&self) -> vk::Extent2D {
+        vk::Extent2D {
+            width: self.flow_extent.width.div_ceil(self.grid),
+            height: self.flow_extent.height.div_ceil(self.grid),
+        }
+    }
+    fn luma_view(&self, id: u64) -> vk::ImageView {
+        self.lumas.iter().find(|(i, _)| *i == id).unwrap().1.native
+    }
+
+    /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
+    /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
+    /// holds it, so a new pose replaces the old one at once instead of morphing.
+    pub fn synth(
+        &mut self,
+        pair: &Pair,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        alpha: f32,
+        shift: [f32; 2],
+        local: bool,
+    ) -> Result<GpuFrame> {
+        if pair.a != a.identity() || pair.b != b.identity() {
+            return Err(Error::Invalid("motion pair does not match its pictures".into()));
+        }
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        let mut p = self.params(a);
+        p.alpha = alpha.clamp(0.0, 1.0);
+        p.glob_x = pair.stats.global[0] / self.scale as f32;
+        p.glob_y = pair.stats.global[1] / self.scale as f32;
+        p.local = local.into();
+        p.shift_x = shift[0];
+        p.shift_y = shift[1];
+        let i = self.next_slot;
+        self.next_slot = (i + 1) % SLOTS;
+        self.timeline
+            .wait(self.slots[i].value)
+            .inspect_err(|_| self.uncertain = true)?;
+        self.slots[i].held.clear();
+        self.slots[i].flow = None;
+        if self.slots[i]
+            .output
+            .as_ref()
+            .is_none_or(|o| o.size < p.total as u64)
+        {
+            self.slots[i].output = Some(Buffer::device_local(
+                &self.ctx,
+                p.total as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            )?);
+        }
+        let image = self.output_image(a.format)?;
+        let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
+        let output = self.slots[i].output.as_ref().unwrap();
+        self.bind(
+            set,
+            &[
+                (0, a.luma),
+                (1, a.chroma),
+                (2, b.luma),
+                (3, b.chroma),
+                (5, pair.flow.fwd.shader),
+                (6, pair.flow.bwd.shader),
+            ],
+            &[(9, output), (10, &pair.flow.evidence)],
+        );
+        let d = self.ctx.device.clone();
+        let output = output.handle;
+        self.record(cmd)?;
+        // The camera classification needs the pair's camera motion: once, before its first picture.
+        let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        unsafe {
+            if classify {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                let v = self.vectors();
+                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+            }
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            self.record_copy(cmd, output, &image, p.uv_offset as u64);
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let compute_family = self.ctx.compute_family;
+        let value = self.submit(compute_family, cmd, &[a.ready, b.ready])?;
+        let slot = &mut self.slots[i];
+        slot.value = value;
+        slot.held = vec![a.lease.clone(), b.lease.clone()];
+        slot.flow = Some(pair.flow.clone());
+        image.initialized.store(true, Ordering::Release);
+        let near = if alpha > 0.5 { b } else { a };
+        let pts = a.pts + ((b.pts - a.pts) as f64 * alpha as f64).round() as i64;
+        Ok(GpuFrame {
+            identity: rpv_core::next_picture_id(),
+            pts,
+            width: self.width,
+            height: self.height,
+            format: a.format,
+            color: near.color,
+            image: image.handle,
+            luma: image.luma,
+            chroma: image.chroma,
+            ready: (self.timeline.handle, value),
+            lease: Lease {
+                image,
+                timeline: self.timeline.clone(),
+                _pool: self.pool.clone(),
+            },
+            crop: [0; 2],
+            metadata: Box::new(near.metadata()),
+        })
+    }
+    /// Copies a packed picture (`synth`'s layout: luma rows, then interleaved chroma rows at
+    /// `uv_offset`) from `src` into `image`, readable by any stage when the commands finish.
+    fn record_copy(&self, cmd: vk::CommandBuffer, src: vk::Buffer, image: &Image, uv_offset: u64) {
+        let d = &self.ctx.device;
+        unsafe {
+            let layout = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(if image.initialized.load(Ordering::Acquire) {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                })
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image.handle)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            let written = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&written)
+                    .image_memory_barriers(&layout),
+            );
+            let regions = [
+                vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::PLANE_0)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: self.width,
+                        height: self.height,
+                        depth: 1,
+                    }),
+                vk::BufferImageCopy::default()
+                    .buffer_offset(uv_offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::PLANE_1)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: self.width.div_ceil(2),
+                        height: self.height.div_ceil(2),
+                        depth: 1,
+                    }),
+            ];
+            d.cmd_copy_buffer_to_image(
+                cmd,
+                src,
+                image.handle,
+                vk::ImageLayout::GENERAL,
+                &regions,
+            );
+            let done = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&done));
+        }
+    }
+
+    /// Allocates now what the first pictures of a file would (pictures, upload and output
+    /// buffers), so its first refreshes do not pay for allocations.
+    /// `uploads`: the pictures come from the processor (see [`Motion::upload`]).
+    pub fn prepare(&mut self, ten: bool, uploads: bool) -> Result<()> {
+        let format = if ten {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM
+        };
+        // In-between ring and the picture on screen; uploaded read-ahead too.
+        let held = (0..if uploads { 14 } else { 8 })
+            .map(|_| self.output_image(format))
+            .collect::<Result<Vec<_>>>()?;
+        drop(held);
+        let (_, total) = self.packed(if ten { 2 } else { 1 });
+        let total = u64::from(total.next_multiple_of(4));
+        for slot in &mut self.slots {
+            if slot.output.as_ref().is_none_or(|o| o.size < total) {
+                slot.output = Some(Buffer::device_local(
+                    &self.ctx,
+                    total,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                )?);
+            }
+        }
+        for upload in self.uploads.iter_mut().filter(|_| uploads) {
+            if upload.1.as_ref().is_none_or(|b| b.size < total) {
+                upload.1 = Some(Buffer::new(
+                    &self.ctx,
+                    total,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    None,
+                )?);
+            }
+        }
+        // One analysis and one picture of a flat pair: the driver finishes building the
+        // pipelines and the flow session at their first use, which costs several refreshes.
+        let size = if ten { 2 } else { 1 };
+        let (w, h) = (self.width as usize, self.height as usize);
+        let plane = |pw: usize, ph: usize| rpv_core::Plane {
+            stride: pw * size,
+            data: vec![0x20; pw * ph * size],
+        };
+        let flat = rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
+            pts: 0,
+            width: self.width,
+            height: self.height,
+            format: if ten {
+                rpv_core::PixelFormat::Yuv420p10
+            } else {
+                rpv_core::PixelFormat::Yuv420p
+            },
+            color: rpv_core::ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![plane(w, h), plane(w.div_ceil(2), h.div_ceil(2)), plane(w.div_ceil(2), h.div_ceil(2))],
+        });
+        let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
+        let pair = self.analyze(&a, &b)?;
+        let picture = self.synth(&pair, &a, &b, 0.5, [0.0; 2], false)?;
+        self.timeline
+            .wait(picture.ready.1)
+            .inspect_err(|_| self.uncertain = true)?;
+        Ok(())
+    }
+
+    /// A picture decoded on the processor, copied to the device in the layout `synth` writes, so
+    /// analysis and synthesis take it like a decoded one. 4:2:0 at 8 or 10 bits only.
+    pub fn upload(&mut self, frame: &rpv_core::VideoFrame) -> Result<GpuFrame> {
+        use rpv_core::PixelFormat as F;
+        let (ten, interleaved) = match frame.format {
+            F::Yuv420p => (false, false),
+            F::Yuv420p10 => (true, false),
+            F::Nv12 => (false, true),
+            F::P010 => (true, true),
+            _ => return Err(Error::Invalid("motion upload format".into())),
+        };
+        if frame.width != self.width || frame.height != self.height {
+            return Err(Error::Invalid("motion upload extent".into()));
+        }
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
+        let bytes = pack(frame, ten, interleaved, uv_offset as usize)?;
+        let uv_offset = u64::from(uv_offset);
+        let i = self.next_upload;
+        self.next_upload = (i + 1) % self.uploads.len();
+        self.timeline
+            .wait(self.uploads[i].2)
+            .inspect_err(|_| self.uncertain = true)?;
+        if self.uploads[i].1.as_ref().is_none_or(|b| b.size < bytes.len() as u64) {
+            self.uploads[i].1 = Some(Buffer::new(
+                &self.ctx,
+                bytes.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                None,
+            )?);
+        }
+        let staging = self.uploads[i].1.as_ref().unwrap();
+        staging.write(&bytes)?;
+        let format = if ten {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM
+        };
+        let image = self.output_image(format)?;
+        let (cmd, src) = (self.uploads[i].0, staging.handle);
+        self.record(cmd)?;
+        self.record_copy(cmd, src, &image, uv_offset);
+        unsafe { self.ctx.device.end_command_buffer(cmd) }.map_err(vk_error)?;
+        let value = self.submit(self.ctx.compute_family, cmd, &[])?;
+        self.uploads[i].2 = value;
+        image.initialized.store(true, Ordering::Release);
+        Ok(GpuFrame {
+            identity: frame.identity(),
+            pts: frame.pts,
+            width: self.width,
+            height: self.height,
+            format,
+            color: frame.color,
+            image: image.handle,
+            luma: image.luma,
+            chroma: image.chroma,
+            ready: (self.timeline.handle, value),
+            lease: Lease {
+                image,
+                timeline: self.timeline.clone(),
+                _pool: self.pool.clone(),
+            },
+            crop: [0; 2],
+            metadata: Box::new(frame.metadata()),
+        })
+    }
+
+    fn output_image(&self, format: vk::Format) -> Result<Arc<Image>> {
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+        let extent = crate::resource::planar_extent(
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+            format,
+        )?;
+        if let Some(i) = pool.iter().find(|i| {
+            Arc::strong_count(i) == 1 && i.extent == extent && i.format == format
+        }) {
+            return Ok(i.clone());
+        }
+        reclaim(&mut pool);
+        // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
+        if pool.len() >= 24 {
+            return Err(Error::Invalid("all motion image leases are still in use".into()));
+        }
+        let i = Image::plain(
+            &self.ctx,
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+            format,
+        )?;
+        pool.push(i.clone());
+        Ok(i)
+    }
+}
+impl Drop for Motion {
+    fn drop(&mut self) {
+        if self.uncertain
+            || self.timeline.wait(self.value).is_err()
+            || self.flow_timeline.wait(self.flow_value).is_err()
+        {
+            // The device may still read these; leaking beats a use-after-free.
+            std::mem::forget(std::mem::take(&mut self.lumas));
+            std::mem::forget(std::mem::take(&mut self.flows));
+            std::mem::forget(std::mem::take(&mut self.slots));
+            std::mem::forget(std::mem::take(&mut self.uploads));
+            return;
+        }
+        unsafe {
+            let d = &self.ctx.device;
+            for p in self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_pipeline_layout(self.pipeline_layout, None);
+            d.destroy_descriptor_pool(self.descriptors, None);
+            d.destroy_descriptor_set_layout(self.layout, None);
+            (self.of.fp().destroy_optical_flow_session_nv)(d.handle(), self.session, std::ptr::null());
+        }
+    }
+}
+/// The dominant motion of a 1/8-pixel histogram: the busiest half-pixel window, refined to the
+/// mean inside it; flow pixels. A large still layer does not drag a pan towards zero.
+fn peak(h: &[u32]) -> f32 {
+    let window = |c: usize| -> u64 { h[c.saturating_sub(4)..(c + 5).min(h.len())].iter().map(|&v| v as u64).sum() };
+    let Some(c) = (0..h.len()).filter(|&c| h[c] > 0).max_by_key(|&c| window(c)) else {
+        return 0.0;
+    };
+    let (mut n, mut sum) = (0.0, 0.0);
+    for i in c.saturating_sub(6)..(c + 7).min(h.len()) {
+        n += h[i] as f64;
+        sum += h[i] as f64 * (i as f64 - (h.len() / 2) as f64);
+    }
+    (sum / n / 8.0) as f32
+}
+/// Points within a flow pixel of `at`.
+fn near(h: &[u32], at: f32) -> u32 {
+    let centre = (at * 8.0).round() as i64 + (h.len() / 2) as i64;
+    (centre - 8..=centre + 8)
+        .filter(|&i| i >= 0 && (i as usize) < h.len())
+        .map(|i| h[i as usize])
+        .sum()
+}
+fn reclaim<T>(pool: &mut Vec<Arc<T>>) {
+    let mut seen = 0;
+    pool.retain(|i| {
+        let keep = Arc::strong_count(i) > 1 || seen < 2;
+        seen += usize::from(Arc::strong_count(i) == 1);
+        keep
+    });
+}
+
+/// `frame`'s 4:2:0 planes as `synth` packs them: luma rows, then U/V interleaved; 10-bit
+/// samples in the high bits of 16 (P010).
+fn pack(
+    frame: &rpv_core::VideoFrame,
+    ten: bool,
+    interleaved: bool,
+    uv_offset: usize,
+) -> Result<Vec<u8>> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let size = if ten { 2 } else { 1 };
+    let planes = if interleaved { 2 } else { 3 };
+    if frame.planes.len() != planes {
+        return Err(Error::Invalid("motion upload plane count".into()));
+    }
+    let fits = |p: &rpv_core::Plane, row: usize, rows: usize| {
+        p.stride >= row && p.stride * (rows - 1) + row <= p.data.len()
+    };
+    let chroma_row = if interleaved { cw * 2 } else { cw } * size;
+    if !fits(&frame.planes[0], w * size, h)
+        || frame.planes[1..].iter().any(|p| !fits(p, chroma_row, ch))
+    {
+        return Err(Error::Invalid("motion upload truncated plane".into()));
+    }
+    // Low-aligned 10-bit planar samples move to the high bits; P010 already is.
+    let shift = if ten && !interleaved { 6 } else { 0 };
+    let put = |dst: &mut [u8], src: &[u8]| {
+        if shift == 0 {
+            dst.copy_from_slice(src);
+        } else {
+            for (d, s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+                *d = (u16::from_le_bytes(*s) << shift).to_le_bytes();
+            }
+        }
+    };
+    let luma_row = w * size;
+    let mut out = vec![0u8; uv_offset + ch * cw * 2 * size];
+    let (luma, chroma) = out.split_at_mut(uv_offset);
+    let luma = &mut luma[..h * luma_row];
+    let y = &frame.planes[0];
+    for (r, dst) in luma.chunks_exact_mut(luma_row).enumerate() {
+        put(dst, &y.data[r * y.stride..r * y.stride + luma_row]);
+    }
+    let uv_row = cw * 2 * size;
+    if interleaved {
+        let uv = &frame.planes[1];
+        for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
+            put(dst, &uv.data[r * uv.stride..r * uv.stride + uv_row]);
+        }
+    } else {
+        let (u, v) = (&frame.planes[1], &frame.planes[2]);
+        for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
+            let ur = &u.data[r * u.stride..r * u.stride + cw * size];
+            let vr = &v.data[r * v.stride..r * v.stride + cw * size];
+            for ((d, us), vs) in dst
+                .chunks_exact_mut(2 * size)
+                .zip(ur.chunks_exact(size))
+                .zip(vr.chunks_exact(size))
+            {
+                put(&mut d[..size], us);
+                put(&mut d[size..], vs);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stats(diff_mean: f32, diff_max: f32, consistent: f32) -> PairStats {
+        PairStats {
+            global: [0.0; 2],
+            consistent,
+            camera: 0.0,
+            diff_mean,
+            diff_max,
+        }
+    }
+    #[test]
+    fn peak_finds_the_pan_past_a_still_layer() {
+        let mut h = vec![0u32; BINS];
+        h[BINS / 2 - 24] = 10; // −3 px
+        h[BINS / 2 + 40] = 3; // an outlier at +5 px
+        h[BINS / 2] = 8; // a still layer, smaller than the pan
+        assert!((peak(&h) + 3.0).abs() < 0.07, "{}", peak(&h));
+        assert_eq!(near(&h, -3.0), 10);
+    }
+    #[test]
+    fn verdict_holds_repeated_drawings_and_cuts() {
+        assert_eq!(stats(0.2, 3.0, 1.0).verdict(), PairVerdict::Duplicate);
+        let mut panning = stats(0.2, 3.0, 1.0);
+        panning.global = [0.0, 1.0];
+        assert_eq!(panning.verdict(), PairVerdict::Motion);
+        assert_eq!(stats(0.2, 9.0, 1.0).verdict(), PairVerdict::Motion);
+        assert_eq!(stats(20.0, 60.0, 0.2).verdict(), PairVerdict::Cut);
+        assert_eq!(stats(6.0, 40.0, 0.2).verdict(), PairVerdict::Motion); // fast blurred pan
+        assert_eq!(stats(3.0, 12.0, 0.9).verdict(), PairVerdict::Motion);
+    }
+}

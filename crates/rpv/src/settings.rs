@@ -1,7 +1,7 @@
 //! The player's settings in `rpv.conf`: read at start, changed from the settings panel and
 //! written back without touching anything else in the file.
 //!
-//! The file is `key=value` lines; `#` starts a comment. Only the nine keys of [`Key`] belong
+//! The file is `key=value` lines; `#` starts a comment. Only the ten keys of [`Key`] belong
 //! to the player's settings. A save rewrites the line that sets each changed key (the last
 //! one, which is the one that counts), appends keys the file lacked, and keeps every other
 //! byte: comments, blank lines, order, unknown keys and earlier repeats.
@@ -22,10 +22,12 @@ pub enum Key {
     SubPosition,
     AutoplayNext,
     Resume,
+    Pacing,
+    Interp,
 }
 
 impl Key {
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 11] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -35,6 +37,8 @@ impl Key {
         Key::SubPosition,
         Key::AutoplayNext,
         Key::Resume,
+        Key::Pacing,
+        Key::Interp,
     ];
 
     /// The key as written in the file.
@@ -49,6 +53,8 @@ impl Key {
             Key::SubPosition => "sub-position",
             Key::AutoplayNext => "autoplay-next",
             Key::Resume => "resume",
+            Key::Pacing => "pacing",
+            Key::Interp => "interp",
         }
     }
 
@@ -101,6 +107,10 @@ pub struct Settings {
     pub autoplay_next: bool,
     /// Open a file where it was left.
     pub resume: bool,
+    /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
+    pub pacing: crate::pacing::Mode,
+    /// In-between pictures (`off`, `steady`, `camera`, `all`); `off` until Pedro chooses.
+    pub interp: crate::interp::Mode,
 }
 
 impl Default for Settings {
@@ -116,9 +126,19 @@ impl Default for Settings {
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
             resume: true,
+            pacing: crate::pacing::Mode::Auto,
+            interp: crate::interp::Mode::Off,
         }
     }
 }
+
+/// The interpolation choices in order.
+const INTERP: [crate::interp::Mode; 4] = [
+    crate::interp::Mode::Off,
+    crate::interp::Mode::Steady,
+    crate::interp::Mode::Camera,
+    crate::interp::Mode::All,
+];
 
 /// `yes`/`no` and their usual spellings.
 fn flag(value: &str) -> Option<bool> {
@@ -186,6 +206,16 @@ impl Settings {
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
+                Key::Pacing => {
+                    s.pacing = match crate::pacing::Mode::parse(value) {
+                        Some(m @ (crate::pacing::Mode::Auto | crate::pacing::Mode::Nearest)) => m,
+                        _ => s.pacing,
+                    }
+                }
+                Key::Interp => {
+                    s.interp =
+                        crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
+                }
             }
         }
         s
@@ -221,6 +251,13 @@ impl Settings {
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::Resume => flag_text(self.resume).into(),
+            Key::Pacing => match self.pacing {
+                crate::pacing::Mode::Auto => "auto",
+                crate::pacing::Mode::Nearest => "nearest",
+                crate::pacing::Mode::Exact => "exact",
+            }
+            .into(),
+            Key::Interp => self.interp.name().into(),
         }
     }
 
@@ -229,6 +266,7 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => 0,
             Key::SubSize => 3,
+            Key::Interp => 4,
             _ => 2,
         }
     }
@@ -246,6 +284,8 @@ impl Settings {
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
             Key::Resume => off(self.resume),
+            Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
+            Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
         }
     }
 
@@ -267,6 +307,10 @@ impl Settings {
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
             Key::Resume => self.resume = on,
+            Key::Pacing => {
+                self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
+            }
+            Key::Interp => self.interp = INTERP[index],
         }
     }
 

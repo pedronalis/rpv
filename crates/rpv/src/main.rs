@@ -27,6 +27,10 @@ struct Opts {
     text_font: Option<std::path::PathBuf>,
     ui_test: Option<rpv::ui::Screen>,
     test_pattern: bool,
+    /// `--pacing`, over `rpv.conf`'s `pacing=`.
+    pacing: Option<rpv::pacing::Mode>,
+    /// `--interp`: in-between pictures (off until Pedro chooses the default on his screen).
+    interp: Option<rpv::interp::Mode>,
 }
 
 impl Opts {
@@ -58,6 +62,12 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     if let Some(on) = opts.hwdec {
         settings.hwdec = on;
     }
+    if let Some(mode) = opts.pacing {
+        settings.pacing = mode;
+    }
+    if let Some(mode) = opts.interp {
+        settings.interp = mode;
+    }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
@@ -83,6 +93,8 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         text_font: None,
         ui_test: None,
         test_pattern: false,
+        pacing: None,
+        interp: None,
     };
     let mut args = args;
     while let Some(a) = args.next() {
@@ -113,6 +125,22 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                 )?)
             }
             "--test-pattern" => opts.test_pattern = true,
+            "--pacing" => {
+                opts.pacing = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::pacing::Mode::parse)
+                        .ok_or("--pacing precisa de auto, nearest ou exact")?,
+                )
+            }
+            "--interp" => {
+                opts.interp = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::interp::Mode::parse)
+                        .ok_or("--interp precisa de off, steady, camera ou all")?,
+                )
+            }
             "--dump-frame" => {
                 opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into())
             }
@@ -158,7 +186,25 @@ struct App {
     paused: bool,
     preroll: bool,
     preroll_start_id: u64,
+    /// When the first picture of the file was first presented, for the VRR wait.
+    preroll_since: Option<Instant>,
+    /// Whether the panel left its fixed grid since the file opened.
+    vrr_seen: rpv::pacing::VrrSeen,
     selection_clock: rpv::selection::SelectionClock,
+    /// Target times of the presents when pacing exactly.
+    pace: rpv::pacing::PaceClock,
+    /// The last frame paced exactly; a change of mode starts both clocks again.
+    pace_exact: bool,
+    /// What the information panel tells of exact pacing.
+    pace_screen: Option<rpv::ui::data::ScreenPace>,
+    /// The capabilities last logged with `--log-timing`.
+    pace_caps: Option<rpv::pacing::PresentCaps>,
+    interp: rpv::interp::Interp,
+    /// Hyprland's VRR state for the window's monitor.
+    #[cfg(unix)]
+    vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
+    /// `RPV_INTERP_PROFILE`: what each shown instant got.
+    interp_profile: Option<std::io::BufWriter<std::fs::File>>,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -199,6 +245,8 @@ struct App {
     /// Files dropped on the window on Wayland; winit takes them on X11 and Windows.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     drops: Option<rpv::dnd::Drops>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    content_type: Option<rpv::content_type::ContentType>,
     /// Files are being dragged over the window, with the episode a drop would open once the
     /// source has said which files they are.
     dragging: Option<Option<rpv::ui::Episode>>,
@@ -360,6 +408,8 @@ enum Start {
 
 /// Touchpad pixels that count as one wheel notch.
 const WHEEL_NOTCH_PX: f64 = 40.0;
+/// Time a present needs from queueing to the compositor under VRR (render and commit).
+const VRR_LEAD_NS: u64 = 1_500_000;
 
 /// What the interface shows of the open file that does not change while it plays.
 struct UiFile {
@@ -411,6 +461,8 @@ enum KeyAction {
     CycleAudio,
     CycleSubtitle,
     ToggleSubtitles,
+    /// In-between pictures on or off (`u`; `i` is the information panel, as in mpv).
+    ToggleInterp,
     Mute,
     /// Volume up or down by this many steps of 5.
     Volume(i32),
@@ -455,6 +507,7 @@ fn key_action(key: Key<&str>, panel_open: bool, counting_down: bool) -> Option<K
         Key::Character("#") => CycleAudio,
         Key::Character("j") => CycleSubtitle,
         Key::Character("v") => ToggleSubtitles,
+        Key::Character("u") => ToggleInterp,
         Key::Character("m") => Mute,
         Key::Character("9") => Volume(-1),
         Key::Character("0") => Volume(1),
@@ -533,6 +586,8 @@ impl App {
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.selection_clock.reset();
+        self.pace.reset();
+        self.interp.reset();
         if let Some(p) = &mut self.playback {
             let time = time.max(0.0);
             if let Err(e) = p.seek(time) {
@@ -547,6 +602,7 @@ impl App {
     }
     fn toggle_pause(&mut self) {
         self.selection_clock.reset();
+        self.pace.reset();
         self.paused = !self.paused;
         if let Some(media) = &mut self.playback {
             media.audio.pause(self.paused);
@@ -715,6 +771,8 @@ impl App {
             return Ok(());
         }
         self.selection_clock.reset();
+        self.pace.reset();
+        self.interp.reset();
         p.select_audio(index)?;
         self.log_tracks();
         Ok(())
@@ -782,6 +840,8 @@ impl App {
             }
             KeyAction::CycleAudio => {
                 self.selection_clock.reset();
+                self.pace.reset();
+                self.interp.reset();
                 if let Some(p) = &mut self.playback
                     && let Err(e) = p.cycle_audio()
                 {
@@ -805,6 +865,22 @@ impl App {
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
+            }
+            KeyAction::ToggleInterp => {
+                use rpv::interp::Mode;
+                // `all` (live action) when asked for; camera otherwise.
+                let moving = if self.settings.interp == Mode::All {
+                    Mode::All
+                } else {
+                    Mode::Camera
+                };
+                self.interp.mode = self.interp.mode.cycle(moving);
+                self.interp.reset();
+                let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
+                let mode = self.interp.mode;
+                Some(Notice::Interp(
+                    (quality || mode == Mode::Off).then_some(mode),
+                ))
             }
             KeyAction::Mute => {
                 if let Some(p) = &mut self.playback {
@@ -965,13 +1041,18 @@ impl App {
         self.last_picture = None;
         p.start_buffering().map_err(e)?;
         self.playback = Some(p);
+        self.interp.unavailable = false;
         self.selection_clock.reset();
+        self.pace.reset();
+        self.interp.reset();
         eprintln!("rpv: aberto {}", path.display());
         self.log_tracks();
         self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
+        self.preroll_since = None;
+        self.vrr_seen.reset();
         self.ui.next = None;
         self.next_file = None;
         if let Some(g) = &mut self.gpu {
@@ -1196,58 +1277,194 @@ impl App {
         let mut decode_took = Duration::ZERO;
         let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
+        #[allow(unused_mut)]
+        let mut caps = gpu.present_caps();
+        // NVIDIA never reports VRR through present timing; Hyprland says when it is on.
+        #[cfg(unix)]
+        if let Some(watch) = &self.vrr_watch {
+            watch.follow(
+                self.window
+                    .as_ref()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.name()),
+            );
+            caps.vrr |= watch.on();
+        }
+        let flags =
+            |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);
+        if self.opts.log_timing.is_some() && self.pace_caps.map(flags) != Some(flags(caps)) {
+            eprintln!("rpv: present caps {caps:?}");
+            self.pace_caps = Some(caps);
+        }
+        // In-between pictures take every refresh at the screen's top rate (the nearest path,
+        // proven in I3); everything else paces exactly when the screen allows it.
+        let building =
+            self.interp.mode.between() && !self.interp.unavailable && gpu.image_quality_enabled();
+        let exact = if building {
+            None
+        } else {
+            self.settings.pacing.exact(caps)
+        };
+        // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
+        // waits for the panel, at most 500 ms, so playing starts on the even spacing.
+        #[allow(unused_mut)]
+        let mut vrr_expected = false;
+        #[cfg(unix)]
+        if let Some(watch) = &self.vrr_watch {
+            vrr_expected = watch.expects()
+                && self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.fullscreen().is_some())
+                && !building
+                && self.settings.pacing != rpv::pacing::Mode::Nearest;
+        }
+        if self.preroll {
+            self.preroll_since.get_or_insert_with(Instant::now);
+        }
+        let vrr_settling = self.preroll
+            && vrr_expected
+            && !(caps.vrr && self.vrr_seen.live())
+            && self
+                .preroll_since
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if exact.is_some() != self.pace_exact {
+            self.pace_exact = exact.is_some();
+            self.pace.reset();
+            self.interp.reset();
+            self.selection_clock.reset();
+            if self.opts.log_timing.is_some() {
+                eprintln!("rpv: pacing exact={} caps={caps:?}", self.pace_exact);
+            }
+        }
+        self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
-            let target = gpu.presentation_target_ns();
-            let clock = media.audio.clock();
-            let position = clock
-                + if self.paused || self.preroll {
-                    0.0
+            let held = self.paused || self.preroll;
+            // At a file's start the clock reads 0 until the audio, still behind the queued
+            // presents, reaches it: holding then keeps the anchor off a clamped clock.
+            let held_exact = held || media.audio.clock() <= 0.0;
+            // The present's target, the media instant it shows, the audio clock then, the
+            // instant whose frame it shows, and the steady instant an in-between picture shows.
+            let (target, position, audio_at, select_at, shown_at) = if let Some(min) = exact {
+                let now = rpv_core::clock::monotonic_ns();
+                let clock = media.audio.clock();
+                let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
+                let frame = media.current.as_ref().map(|f| rpv::pacing::Span {
+                    pts_ns: to_ns(rpv::playback::seconds(f.pts(), media.time_base)),
+                    next_ns: media.next_pts().map(to_ns),
+                });
+                // Under VRR the screen has no grid: a present misses only when its time has
+                // passed, not when the one before it landed a little late.
+                let earliest = if caps.vrr {
+                    now + VRR_LEAD_NS
                 } else {
-                    target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
+                    gpu.presentation_target_ns()
                 };
-            let selection_position = if self.paused || self.preroll {
-                self.selection_clock.reset();
-                position
+                self.pace.vrr = caps.vrr;
+                let slot = self
+                    .pace
+                    .next(now, to_ns(clock), earliest, frame, min, held_exact);
+                gpu.aim(slot.target_ns);
+                self.pace_screen = Some(rpv::ui::data::ScreenPace {
+                    hz: 1e9 / slot.step_ns.max(1) as f64,
+                    per_frame: slot.slots,
+                    vrr: caps.vrr,
+                });
+                let position = slot.media_ns as f64 / 1e9;
+                let audio_at = clock
+                    + if held_exact {
+                        0.0
+                    } else {
+                        (slot.target_ns as f64 - now as f64) / 1e9
+                    };
+                // Frames start on the even grid, their timestamps up to a time-base quantum away:
+                // half a present's spacing keeps each present on its own frame.
+                let select = position + slot.step_ns as f64 / 2e9;
+                (slot.target_ns, position, audio_at, select, position)
             } else {
-                let before = self.selection_clock.reanchors();
-                let phase = self.selection_clock.at(
-                    gpu.present_id + 1,
-                    (position * 1e9) as i64,
-                    gpu.refresh_period_ns(),
-                );
-                if self.opts.log_timing.is_some() && self.selection_clock.reanchors() != before {
-                    eprintln!(
-                        "rpv: selection_reanchor seq={} count={}",
+                let target = gpu.presentation_target_ns();
+                let clock = media.audio.clock();
+                let position = clock
+                    + if self.paused || self.preroll {
+                        0.0
+                    } else {
+                        target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
+                    };
+                let selection_position = if self.paused || self.preroll {
+                    self.selection_clock.reset();
+                    position
+                } else {
+                    let before = self.selection_clock.reanchors();
+                    let phase = self.selection_clock.at(
                         gpu.present_id + 1,
-                        self.selection_clock.reanchors(),
+                        (position * 1e9) as i64,
+                        gpu.refresh_period_ns(),
                     );
-                }
-                phase as f64 / 1e9
-            };
-            if let Err(e) = media.advance(
-                selection_position
+                    if self.opts.log_timing.is_some() && self.selection_clock.reanchors() != before
+                    {
+                        eprintln!(
+                            "rpv: selection_reanchor seq={} count={}",
+                            gpu.present_id + 1,
+                            self.selection_clock.reanchors(),
+                        );
+                    }
+                    phase as f64 / 1e9
+                };
+                let select_at = selection_position
                     + if self.paused || self.preroll {
                         0.0
                     } else {
                         gpu.refresh_period_ns() as f64 / 2e9
-                    },
-            ) {
+                    };
+                (target, position, position, select_at, selection_position)
+            };
+            if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
             }
             decode_took = t0.elapsed();
-            if let Some(frame) = &media.current {
-                let (source_pts_us, subtitle_ms) =
+            if let Some(source) = &media.current {
+                let interp_start = Instant::now();
+                let (between, kind) = if !gpu.image_quality_enabled() {
+                    (None, rpv::interp::Kind::HoldOff)
+                } else {
+                    let ctx = gpu.video_context().cloned();
+                    self.interp
+                        .frame(ctx.as_ref(), media, shown_at, gpu.refresh_period_ns(), held)
+                };
+                if let Some(profile) = &mut self.interp_profile
+                    && self.interp.mode != rpv::interp::Mode::Off
+                {
+                    use std::io::Write;
+                    let (alpha, shift) = self.interp.last_step;
+                    let _ = writeln!(
+                        profile,
+                        "{},{},{},{:.3},{:.3},{}",
+                        gpu.present_id + 1,
+                        kind.name(),
+                        (alpha * 4096.0).round() as u32,
+                        shift[0],
+                        shift[1],
+                        interp_start.elapsed().as_nanos(),
+                    );
+                }
+                let frame = between.as_ref().unwrap_or(source);
+                let (mut source_pts_us, subtitle_ms) =
                     frame_times(frame.pts(), media.time_base, position);
+                if kind == rpv::interp::Kind::Interp
+                    && let Some(ns) = self.interp.last_instant_ns
+                {
+                    source_pts_us = ns / 1000;
+                }
                 gpu.stamp(
                     source_pts_us,
                     target,
-                    (position * 1e9) as i64,
+                    (audio_at * 1e9) as i64,
                     self.paused || self.preroll,
                 );
-                if self.last_picture != Some(frame.identity()) {
-                    self.last_picture = Some(frame.identity());
+                if self.last_picture != Some(source.identity()) {
+                    self.last_picture = Some(source.identity());
                     self.rate
-                        .picture(rpv::playback::seconds(frame.pts(), media.time_base));
+                        .picture(rpv::playback::seconds(source.pts(), media.time_base));
                 }
                 let fixture = self
                     .opts
@@ -1287,7 +1504,7 @@ impl App {
                         media_facts(
                             file,
                             media,
-                            frame,
+                            source,
                             self.rate.rate(),
                             rpv::ui::data::ScreenFacts {
                                 width: screen.width,
@@ -1297,6 +1514,8 @@ impl App {
                                     .map(|ns| (1e11 / ns as f64).round() / 100.0),
                                 hdr: gpu.output_hdr(),
                                 missed: gpu.missed.count(),
+                                pace: self.pace_screen,
+                                interp: self.interp.label(gpu.image_quality_enabled()),
                             },
                         )
                     });
@@ -1547,6 +1766,31 @@ impl App {
             let black = self.black.get_or_insert_with(black_frame);
             gpu.draw_video(black, self.overlay.as_deref().map(|o| o.words.as_slice()))
         } else {
+            if let Some(min) = exact {
+                // A 23,976 frames/s source on the monotonic clock: only the driver's target times.
+                const STEP: i64 = 41_708_333;
+                let now = rpv_core::clock::monotonic_ns();
+                let frame = |at: i64| rpv::pacing::Span {
+                    pts_ns: at.div_euclid(STEP) * STEP,
+                    next_ns: Some(at.div_euclid(STEP) * STEP + STEP),
+                };
+                let on = self.pace.last_media().unwrap_or(now as i64);
+                let slot = self.pace.next(
+                    now,
+                    now as i64,
+                    gpu.presentation_target_ns(),
+                    Some(frame(on)),
+                    min,
+                    false,
+                );
+                gpu.aim(slot.target_ns);
+                gpu.stamp(
+                    frame(slot.media_ns).pts_ns / 1000,
+                    slot.target_ns,
+                    slot.media_ns,
+                    false,
+                );
+            }
             gpu.draw_test_pattern(self.bar_x)
         };
         if let Some(path) = self.opts.dump_frame.take()
@@ -1570,26 +1814,43 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
+                for r in &rows {
+                    self.vrr_seen.observe(r.seq, r.actual_ns, r.refresh_ns);
+                }
                 if self.preroll
                     && self.subtitle_ready
+                    && !vrr_settling
                     && rows.iter().any(|r| r.seq >= self.preroll_start_id)
                 {
                     self.preroll = false;
+                    if self.opts.log_timing.is_some() {
+                        eprintln!(
+                            "rpv: playing after {:.0} ms of first picture · vrr seen={}",
+                            self.preroll_since
+                                .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
+                            self.vrr_seen.live()
+                        );
+                    }
                     if let Some(media) = &mut self.playback {
                         if self.paused {
                             media.audio.pause(true);
                         } else {
                             // Frames queued during preroll still show the first image; FIFO shows them one
                             // refresh apart after the last reported present.
-                            let until = rows
-                                .iter()
-                                .filter(|r| r.actual_ns > 0)
-                                .max_by_key(|r| r.seq)
-                                .map_or(0, |r| {
-                                    let queued = gpu.present_id.saturating_sub(r.seq);
-                                    (r.actual_ns + queued * gpu.refresh_period_ns())
-                                        .saturating_sub(rpv_core::clock::monotonic_ns())
-                                });
+                            let now = rpv_core::clock::monotonic_ns();
+                            let until = match self.pace.last_target().filter(|_| self.pace_exact) {
+                                // Paced exactly, the last present queued shows at its target.
+                                Some(target) => target.saturating_sub(now),
+                                None => rows
+                                    .iter()
+                                    .filter(|r| r.actual_ns > 0)
+                                    .max_by_key(|r| r.seq)
+                                    .map_or(0, |r| {
+                                        let queued = gpu.present_id.saturating_sub(r.seq);
+                                        (r.actual_ns + queued * gpu.refresh_period_ns())
+                                            .saturating_sub(now)
+                                    }),
+                            };
                             media.audio.resume_after(until as f64 / 1e9);
                         }
                     }
@@ -1920,6 +2181,20 @@ impl ApplicationHandler for App {
             // listener first.
             self.drops = Some(unsafe { rpv::dnd::Drops::new(wayland.display.as_ptr()) });
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let (Ok(display), Ok(handle)) = (
+            winit::raw_window_handle::HasDisplayHandle::display_handle(&window),
+            winit::raw_window_handle::HasWindowHandle::window_handle(&window),
+        ) && let (
+            winit::raw_window_handle::RawDisplayHandle::Wayland(display),
+            winit::raw_window_handle::RawWindowHandle::Wayland(surface),
+        ) = (display.as_raw(), handle.as_raw())
+        {
+            // SAFETY: both live until the event loop ends; `exiting` drops the hint first.
+            self.content_type = unsafe {
+                rpv::content_type::mark_game(display.display.as_ptr(), surface.surface.as_ptr())
+            };
+        }
         match gpu::Gpu::new(
             &window,
             self.opts.log_timing.is_some(),
@@ -2076,6 +2351,7 @@ impl ApplicationHandler for App {
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {
+            self.content_type = None;
             self.drops = None;
         }
     }
@@ -2142,6 +2418,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let interp_mode = settings.interp;
     let mut app = App {
         text_renderer: rpv::overlay::OverlayThread::new(
             playback.as_ref().map_or(&[], |p| p.demux.attachments()),
@@ -2175,12 +2452,29 @@ fn main() -> ExitCode {
         picker: None,
         #[cfg(all(unix, not(target_vendor = "apple")))]
         drops: None,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        content_type: None,
         dragging: None,
         hovered: None,
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
+        preroll_since: None,
+        vrr_seen: Default::default(),
         selection_clock: Default::default(),
+        pace: Default::default(),
+        pace_exact: false,
+        pace_screen: None,
+        pace_caps: None,
+        interp: rpv::interp::Interp::new(interp_mode),
+        #[cfg(unix)]
+        vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
+        interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
+            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns").ok()?;
+            Some(f)
+        }),
         playback,
         #[cfg(unix)]
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
@@ -2207,8 +2501,10 @@ fn main() -> ExitCode {
     }
     if app.opts.log_timing.is_some() {
         eprintln!(
-            "rpv: selection_reanchors={}",
-            app.selection_clock.reanchors()
+            "rpv: selection_reanchors={} pace_reanchors={} pace_late={}",
+            app.selection_clock.reanchors(),
+            app.pace.reanchors(),
+            app.pace.late()
         );
     }
     if let Some(gpu) = &app.gpu {
@@ -2428,6 +2724,7 @@ mod subtitle_clock_tests {
         assert_eq!(k(named(NamedKey::ArrowUp)), Some(Seek(60)));
         assert_eq!(k(ch("#")), Some(CycleAudio));
         assert_eq!(k(ch("j")), Some(CycleSubtitle));
+        assert_eq!(k(ch("u")), Some(ToggleInterp));
         assert_eq!(k(ch("v")), Some(ToggleSubtitles));
         assert_eq!(k(ch("m")), Some(Mute));
         assert_eq!(k(ch("9")), Some(Volume(-1)));
