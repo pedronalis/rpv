@@ -962,15 +962,322 @@ def gate_table(items, res, pan, rec):
     return all(r[4] for r in table)
 
 
+# ---------------------------------------------------------------------------------------------
+# Comparison clip (--clip): today's camera mode next to the two-layer split, one frame per refresh
+
+FFMPEG = "/home/linuxbrew/.linuxbrew/bin/ffmpeg"
+MKVMERGE = "/usr/bin/mkvmerge"
+CLIP_PAIRS = (12, 108)  # pan pairs rendered (inclusive)
+CLIP_X = (320, 960)  # source columns shown of each variant (640 px)
+CLIP_RATE = "1000000000/6066232"  # one frame per refresh tick
+CLIP_TS_SCALE = REFRESH // 8  # 758279 ns: Matroska ticks, 8 per frame, so every timestamp is exact
+CLIP_PAD = 12  # edge padding before the spline prefilter (what map_coordinates does for "nearest")
+CLIP_BLACK, CLIP_GREY = 16, 128  # limited-range luma: divider, labels
+HANDS_X = (432, 832)  # check: source columns holding the hands/collar X (weighted by the on-screen m)
+CLIP_SIGMA = 1.0  # check: gaussian blur before the Lucas-Kanade step measure
+
+
+def clip_ticks(items, res, pan, use_layers):
+    """Every refresh tick as `shown_relative` walks it: time (source frames since pan pair 0), pair j,
+    alpha, the layer motions (d0, d1), each layer's path shift (s0, s1) and the mask (None: m = 0).
+    use_layers: the `Layers` output, layer 0 = the global (variant i); otherwise both layers = global."""
+    N = len(pan)
+    fa = [items[k]["fa"] for k in pan]
+    fb = [items[k]["fb"] for k in pan]
+    paths = [CameraPath(), CameraPath()]
+    for p in paths:
+        p.push(fa[0] * STEP, None)
+    motion = []
+    for k in pan:
+        r, g = res[k], [float(items[k]["g"][0]), float(items[k]["g"][1])]
+        if use_layers and r["on"]:
+            motion.append(([[float(v) for v in r["d_i"][L]] for L in range(2)], r["mask"]))
+        else:
+            motion.append(([g, g], None))
+    pushed, out = 0, []
+    t = fa[0] * STEP
+    while t < fb[-1] * STEP:
+        i = min(int((t - fa[0] * STEP) // STEP), N - 1)
+        while pushed < min(i + 5, N):
+            for L in range(2):
+                paths[L].push(fb[pushed] * STEP, motion[pushed][0][L])
+            pushed += 1
+        a_pts, b_pts = fa[i] * STEP, fb[i] * STEP
+        alpha = (t - a_pts) / (b_pts - a_pts)
+        sh = [paths[L].shift(a_pts, b_pts, t, True) for L in range(2)]
+        out.append(dict(T=(t - fa[0] * STEP) / STEP, j=i, alpha=alpha, d=motion[i][0], s=sh, mask=motion[i][1]))
+        t += REFRESH
+    return out
+
+
+def clip_coeffs(img):
+    """Cubic spline coefficients of a frame, padded like map_coordinates pads for mode "nearest"."""
+    from scipy.ndimage import spline_filter
+    return spline_filter(np.pad(img.astype(np.float64), CLIP_PAD, mode="edge"), order=3, mode="nearest")
+
+
+def clip_m(tk, xs, ys):
+    """Per-pixel m on screen: the mask (frame a coordinates) read where layer 0 carries p from."""
+    if tk["mask"] is None:
+        return np.zeros_like(xs)
+    alpha, d0, s0 = tk["alpha"], tk["d"][0], tk["s"][0]
+    return mask_field(tk["mask"], xs - alpha * d0[0] - s0[0], ys - alpha * d0[1] - s0[1])
+
+
+def clip_render(ca, cb, tk, xs, ys):
+    """The picture at one tick over pixel centres (xs, ys): motion mv = d0 + m (d1 - d0), path shift
+    s = s0 + m (s1 - s0); alpha <= 0.5 shows a carried forward by alpha mv + s, otherwise b carried back
+    by (1 - alpha) mv and forward by s (hard switch, as the player). Same convention as `halfway`:
+    b(p) = a(p - mv), content at q in a sits at q + alpha mv + s on screen."""
+    from scipy.ndimage import map_coordinates
+    alpha, (d0, d1), (s0, s1) = tk["alpha"], tk["d"], tk["s"]
+    m = clip_m(tk, xs, ys)
+    mvx, mvy = d0[0] + m * (d1[0] - d0[0]), d0[1] + m * (d1[1] - d0[1])
+    sx, sy = s0[0] + m * (s1[0] - s0[0]), s0[1] + m * (s1[1] - s0[1])
+    if alpha <= 0.5:
+        src, qx, qy = ca, xs - alpha * mvx - sx, ys - alpha * mvy - sy
+    else:
+        src, qx, qy = cb, xs + (1 - alpha) * mvx - sx, ys + (1 - alpha) * mvy - sy
+    v = map_coordinates(src, [qy - 0.5 + CLIP_PAD, qx - 0.5 + CLIP_PAD], order=3, mode="nearest",
+                        prefilter=False)
+    return np.clip(np.rint(v), 0, 255).astype(np.uint8)
+
+
+def clip_labels():
+    """Y plane overlay: "A" top left, "B" top right, 2 px divider; returns (mask, values)."""
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("L", (W, H), 0)
+    dr = ImageDraw.Draw(im)
+    font = ImageFont.load_default(size=14)
+    dr.text((8, 6), "A", fill=255, font=font)
+    bw = dr.textbbox((0, 0), "B", font=font)[2]
+    dr.text((W - 8 - bw, 6), "B", fill=255, font=font)
+    lab = np.asarray(im) >= 128
+    div = np.zeros((H, W), bool)
+    div[:, W // 2 - 1:W // 2 + 1] = True
+    return lab, div
+
+
+def lk_shift(a, b, w, iters=2):
+    """Translation d with b(p) ~ a(p - d) over the weight w (Lucas-Kanade, frames already blurred),
+    b warped back by the running estimate. Used instead of `pc` for the clip check: between two
+    output frames the whitened cross-power locks onto the resampling's sub-pixel phase error
+    (+-0.13 px alternating from one refresh to the next), larger than the jumps being measured."""
+    from scipy.ndimage import map_coordinates
+    d = np.zeros(2)
+    ys, xs = np.mgrid[0:a.shape[0], 0:a.shape[1]].astype(np.float64)
+    for n in range(iters):
+        bw = b if n == 0 else map_coordinates(b, [ys + d[1], xs + d[0]], order=3, mode="nearest")
+        iy, ix = np.gradient((a + bw) / 2)
+        it = bw - a
+        r = solve2((w * ix * ix).sum(), (w * ix * iy).sum(), (w * iy * iy).sum(),
+                   (w * ix * it).sum(), (w * iy * it).sum())
+        d = d - np.array(r)
+    return d
+
+
+def clip_check_steps(Y, m):
+    """y step between two consecutive output frames of the hands/collar X (weight m, the on-screen
+    mask) and of the rest (1 - m), per half (A, B); labels, divider and edges excluded."""
+    from scipy.ndimage import gaussian_filter
+    bl = [gaussian_filter(y.astype(np.float64), CLIP_SIGMA) for y in Y]
+    edge = np.zeros((H, W // 2))
+    edge[28:H - 8, 8:W // 2 - 8] = 1
+    h0, h1 = HANDS_X[0] - CLIP_X[0], HANDS_X[1] - CLIP_X[0]
+    out = []
+    for half in range(2):
+        a, b = (x[:, half * (W // 2):(half + 1) * (W // 2)] for x in bl)
+        hands = lk_shift(a[:, h0:h1], b[:, h0:h1], (m * edge)[:, h0:h1])[1]
+        rest = lk_shift(a, b, (1 - m) * edge)[1]
+        out += [hands, rest]
+    return out
+
+
+def clip(items, res, out_path, reuse=False):
+    import subprocess
+    from PIL import Image
+    t0, c0 = time.time(), time.process_time()
+    pan = [k for k, it in enumerate(items) if it["set"] == 0]
+    ticks = {v: clip_ticks(items, res, pan, v == "A") for v in ("A", "B")}  # A = split, B = today
+    sel = [n for n, tk in enumerate(ticks["A"]) if CLIP_PAIRS[0] <= tk["j"] <= CLIP_PAIRS[1]]
+    off_pairs = [j for j in range(CLIP_PAIRS[0], CLIP_PAIRS[1] + 1) if not res[pan[j]]["on"]]
+    nf = len(sel)
+    ys, xs = np.mgrid[0:H, CLIP_X[0]:CLIP_X[1]].astype(np.float64) + 0.5
+
+    # Convention check: alpha = 0, s = 0 gives frame a; alpha = 1, s = 0 gives frame b.
+    it = items[pan[CLIP_PAIRS[0]]]
+    a = pgm(it["dir"] / f"{it['tag']}.a.pgm")
+    b = pgm(it["dir"] / f"{it['tag']}.b.pgm")
+    ca, cb = clip_coeffs(a), clip_coeffs(b)
+    tk0 = dict(ticks["A"][sel[0]], alpha=0.0, s=[[0.0, 0.0], [0.0, 0.0]])
+    tk1 = dict(tk0, alpha=1.0)
+    e0 = np.abs(clip_render(ca, cb, tk0, xs, ys).astype(int) - a[:, CLIP_X[0]:CLIP_X[1]]).max()
+    e1 = np.abs(clip_render(ca, cb, tk1, xs, ys).astype(int) - b[:, CLIP_X[0]:CLIP_X[1]]).max()
+    print(f"convention check: alpha 0 vs frame a max |diff| {e0}, alpha 1 vs frame b {e1}")
+    assert e0 == 0 and e1 == 0
+
+    # Frames kept: 5 for the lossless check, the a-to-b switch of a phase-3 pair, one mid-shot frame.
+    refs = set(np.linspace(0, nf - 1, 5).astype(int).tolist())
+    jsw = next(j for j in range(60, CLIP_PAIRS[1]) if j % 4 == 3)
+    before = max(n for n, s in enumerate(sel) if ticks["A"][s]["j"] == jsw and ticks["A"][s]["alpha"] <= 0.5)
+    shots = {"switch-before": before, "switch-after": before + 1, "mid": nf // 2}
+    lab, div = clip_labels()
+    uv = np.full(2 * (H // 2) * (W // 2), 128, np.uint8).tobytes()
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+           "-s", f"{W}x{H}", "-framerate", CLIP_RATE, "-color_range", "tv", "-i", "-", "-an",
+           "-c:v", "libx264", "-qp", "0", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+           "-color_range", "tv", str(out_path.with_suffix(".ffmpeg.mkv"))]
+    enc = None if reuse else subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    kept, cur = {}, None
+    for n, s in enumerate(sel):
+        if reuse and not (n in refs or n in shots.values()):
+            continue
+        j = ticks["A"][s]["j"]
+        if cur != j:
+            it = items[pan[j]]
+            ca = clip_coeffs(pgm(it["dir"] / f"{it['tag']}.a.pgm"))
+            cb = clip_coeffs(pgm(it["dir"] / f"{it['tag']}.b.pgm"))
+            cur = j
+        Y = np.empty((H, W), np.uint8)
+        Y[:, :W // 2] = clip_render(ca, cb, ticks["A"][s], xs, ys)
+        Y[:, W // 2:] = clip_render(ca, cb, ticks["B"][s], xs, ys)
+        Y[div] = CLIP_BLACK
+        Y[lab] = CLIP_GREY
+        if n in refs or n in shots.values():
+            kept[n] = Y.copy()
+        if enc is not None:
+            enc.stdin.write(Y.tobytes() + uv)
+    if enc is not None:
+        enc.stdin.close()
+        assert enc.wait() == 0
+        # ffmpeg's Matroska muxer rounds timestamps to 1 ms (+-0.5 ms against a 6.07 ms refresh);
+        # remux (bitstream untouched) with a timestamp scale that makes every frame exactly 8 ticks.
+        tmp = out_path.with_suffix(".ffmpeg.mkv")
+        subprocess.run([MKVMERGE, "-q", "-o", str(out_path), "--timestamp-scale", str(CLIP_TS_SCALE),
+                        "--default-duration", f"0:{CLIP_RATE}fps", str(tmp)], check=True)
+        tmp.unlink()
+    t_render = time.time() - t0
+    print(f"rendered {len(kept) if reuse else nf} frames (pairs {CLIP_PAIRS[0]}-{CLIP_PAIRS[1]}, split off in {off_pairs or 'none'}) "
+          f"in {t_render:.1f} s")
+
+    # Decode the file back: lossless check on the kept frames, then the hands-vs-rest check.
+    dec = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(out_path),
+                            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], stdout=subprocess.PIPE)
+    fsize = W * H * 3 // 2
+    prev, rel, lossless, uv_ok, k = None, [], [], True, 0
+    while True:
+        buf = dec.stdout.read(fsize)
+        if len(buf) < fsize:
+            break
+        Y = np.frombuffer(buf, np.uint8, W * H).reshape(H, W)
+        uv_ok &= bool((np.frombuffer(buf, np.uint8, offset=W * H) == 128).all())
+        if k in refs:
+            lossless.append((k, int(np.abs(Y.astype(int) - kept[k]).max())))
+        if prev is not None:
+            rel.append(clip_check_steps((prev, Y), clip_m(ticks["A"][sel[k - 1]], xs, ys)))
+        prev = Y.copy()
+        k += 1
+    dec.wait()
+    print(f"decoded {k} frames; lossless (frame, max |Y diff|): {lossless}; U = V = 128: {uv_ok}")
+
+    rel = np.array(rel)  # (nf - 1, 4): hands step, rest step for A, then for B
+    T = np.array([ticks["A"][s]["T"] for s in sel])
+    sw = np.array([ticks["A"][sel[n]]["j"] == ticks["A"][sel[n + 1]]["j"]
+                   and ticks["A"][sel[n]]["alpha"] <= 0.5 < ticks["A"][sel[n + 1]]["alpha"] for n in range(nf - 1)])
+    ph = np.array([ticks["A"][sel[n]]["j"] % 4 for n in range(nf - 1)])
+    period = 4 * STEP / REFRESH  # ticks per 4-pair cycle
+    half = int(period // 2)
+    ker = np.ones(2 * half + 1)
+    ker[0] = ker[-1] = (period - (2 * half - 1)) / 2  # boxcar of exactly one cycle
+    ker /= ker.sum()
+    print(f"hands/collar X minus the rest, y, source px, {k - 1} refresh-to-refresh steps "
+          f"({sw.sum()} at an a-to-b switch):")
+    for v, name in enumerate(("A", "B")):
+        hs, rs = rel[:, 2 * v], rel[:, 2 * v + 1]
+        st = hs - rs
+        pos = np.concatenate([[0.0], np.cumsum(st)])
+        det, Tv = pos[half:-half] - np.convolve(pos, ker, mode="valid"), T[half:-half]
+        bins = round(period)
+        phase = ((Tv % 4) / 4 * bins).astype(int) % bins
+        prof = np.array([det[phase == q].mean() for q in range(bins)])
+        cyc = Tv // 4
+        per_cycle = [np.ptp(det[cyc == c]) for c in np.unique(cyc) if (cyc == c).sum() >= bins - 1]
+        a = np.abs(st)
+        print(f"  {name}: |rel step| p99 {np.percentile(a, 99):.3f} max {a.max():.3f}; at switches mean "
+              f"{a[sw].mean():.3f}, elsewhere p99 {np.percentile(a[~sw], 99):.3f}; detrended relative position "
+              f"p2p: cycle-folded {np.ptp(prof):.3f}, per cycle median {np.median(per_cycle):.3f} "
+              f"(max {np.max(per_cycle):.3f})")
+        # where a switch jump comes from: the hands or the rest (step minus the neighbouring steps' mean)
+        nb = lambda x: x[1:-1] - 0.5 * (x[:-2] + x[2:])
+        swi, phi = sw[1:-1], ph[1:-1]
+        print(f"     switch jump by pair phase 0..3: rel "
+              f"{[round(float(nb(st)[swi & (phi == q)].mean()), 3) for q in range(4)]}, hands "
+              f"{[round(float(nb(hs)[swi & (phi == q)].mean()), 3) for q in range(4)]}, rest "
+              f"{[round(float(nb(rs)[swi & (phi == q)].mean()), 3) for q in range(4)]}")
+
+    # PNGs: switch frames whole and hands at 2x, mid-shot hands at 2x per half.
+    pdir = OUT / "clip-frames"
+    pdir.mkdir(parents=True, exist_ok=True)
+
+    def hands_box(n):
+        m = clip_m(ticks["A"][sel[n]], xs, ys)
+        cy = int((m * ys).sum() / m.sum()) if m.sum() > 0 else H // 2
+        cx = int((m * (xs - CLIP_X[0])).sum() / m.sum()) if m.sum() > 0 else W // 4
+        y0 = min(max(cy - 120, 0), H - 240)
+        x0 = min(max(cx - 160, 0), W // 2 - 320)
+        return y0, x0
+
+    def zoom(Y, half, y0, x0):
+        c = Y[y0:y0 + 240, half * (W // 2) + x0:half * (W // 2) + x0 + 320]
+        return np.kron(c, np.ones((2, 2), np.uint8))
+
+    for name in ("switch-before", "switch-after"):
+        n = shots[name]
+        Image.fromarray(kept[n]).save(pdir / f"{name}.png")
+        y0, x0 = hands_box(shots["switch-before"])
+        za, zb = zoom(kept[n], 0, y0, x0), zoom(kept[n], 1, y0, x0)
+        gap = np.full((za.shape[0], 4), CLIP_BLACK, np.uint8)
+        Image.fromarray(np.concatenate([za, gap, zb], 1)).save(pdir / f"{name}-hands-x2.png")
+    y0, x0 = hands_box(shots["mid"])
+    for half, name in enumerate(("A", "B")):
+        Image.fromarray(zoom(kept[shots["mid"]], half, y0, x0)).save(pdir / f"mid-{name}-hands-x2.png")
+    tb, ta = ticks["A"][sel[shots["switch-before"]]], ticks["A"][sel[shots["switch-after"]]]
+    print(f"PNGs in {pdir}: switch of pair {jsw} (frames {shots['switch-before']} alpha {tb['alpha']:.3f} -> "
+          f"{shots['switch-after']} alpha {ta['alpha']:.3f}, d1 - g y {tb['d'][1][1] - tb['d'][0][1]:+.3f}), "
+          f"mid frame {shots['mid']} (pair {ticks['A'][sel[shots['mid']]]['j']})")
+
+    with open(out_path.with_suffix(".txt"), "w") as f:
+        f.write(f"{out_path.name}\n"
+                f"A (left) = split: two layers, layer 1 (mask) with its own motion and path, layer 0 = global\n"
+                f"B (right) = today: every pixel by the global, one camera path\n"
+                f"pan pairs {CLIP_PAIRS[0]}-{CLIP_PAIRS[1]} of target/motion-f3, source columns "
+                f"{CLIP_X[0]}-{CLIP_X[1]} full height, one frame per refresh tick ({REFRESH} ns)\n"
+                f"frames {nf}, frame rate {CLIP_RATE} = {1e9 / REFRESH:.6f} fps, {nf * REFRESH / 1e9:.3f} s\n"
+                f"Y = luma unchanged (bicubic), U = V = 128, limited range, libx264 qp 0 (lossless), "
+                f"Matroska timestamp scale {CLIP_TS_SCALE} ns (8 ticks per frame, exact)\n")
+    print(f"clip wall {time.time() - t0:.1f} s, cpu {time.process_time() - c0:.1f} s")
+    ok = all(d == 0 for _, d in lossless) and len(lossless) == len(refs) and uv_ok and k == nf
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gate", action="store_true")
     ap.add_argument("--quick", action="store_true", help="Layers only, no image measurement")
     ap.add_argument("--layers-only", action="store_true",
                     help="Layers only from the existing blocks.bin (no block sums, no image measurement)")
+    ap.add_argument("--clip", type=Path, metavar="OUT.mkv",
+                    help="render the A/B comparison clip (A = split, B = today) from blocks.bin and check it")
+    ap.add_argument("--clip-reuse", action="store_true",
+                    help="with --clip: keep the existing file, re-render only the checked frames")
     args = ap.parse_args()
     t0 = time.time()
     c0 = time.process_time()
+    if args.clip:
+        items = load_bin()
+        res = run_layers(items)
+        print(f"layers: {time.time() - t0:.1f} s")
+        return clip(items, res, args.clip.resolve(), args.clip_reuse)
     items = load_bin() if args.layers_only else load()
     print(f"inputs: {len(items)} pairs, {time.time() - t0:.1f} s")
     res = run_layers(items)
