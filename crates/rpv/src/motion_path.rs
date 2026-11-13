@@ -13,7 +13,9 @@ const KEEP: usize = 24;
 
 #[derive(Default)]
 pub struct CameraPath {
-    points: VecDeque<(i64, [f64; 2])>,
+    /// Time, camera position and shot of each distinct picture.
+    points: VecDeque<(i64, [f64; 2], u64)>,
+    shot: u64,
 }
 
 impl CameraPath {
@@ -22,14 +24,19 @@ impl CameraPath {
     }
     /// A distinct picture at `pts_ns`; `step` is the camera motion from the previous one (source
     /// pixels), `None` after a cut or at the start: a new shot starts its own path.
+    /// The shot that ends keeps its points: its last pictures are still to be shown when the cut is
+    /// pushed, four pictures ahead.
     pub fn push(&mut self, pts_ns: i64, step: Option<[f32; 2]>) {
         match (step, self.points.back()) {
-            (Some(s), Some(&(t, p))) if pts_ns > t => self
+            (Some(s), Some(&(t, p, shot))) if pts_ns > t => self
                 .points
-                .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64])),
-            _ => {
-                self.points.clear();
-                self.points.push_back((pts_ns, [0.0; 2]));
+                .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64], shot)),
+            (_, last) => {
+                if last.is_some_and(|&(t, ..)| pts_ns <= t) {
+                    self.points.clear();
+                }
+                self.shot += 1;
+                self.points.push_back((pts_ns, [0.0; 2], self.shot));
             }
         }
         while self.points.len() > KEEP {
@@ -39,14 +46,22 @@ impl CameraPath {
     /// How far the even path is from the file-time position at `t_ns`, between the distinct pictures
     /// `a_pts` and `b_pts` (source pixels). Zero when either picture is not on the path.
     pub fn shift(&self, a_pts: i64, b_pts: i64, t_ns: i64) -> [f32; 2] {
-        let find = |t| self.points.iter().position(|&(p, _)| p == t);
+        let find = |t| self.points.iter().position(|&(p, ..)| p == t);
         let (Some(ia), Some(ib)) = (find(a_pts), find(b_pts)) else {
             return [0.0; 2];
         };
-        if ib != ia + 1 {
+        let shot = self.points[ia].2;
+        if ib != ia + 1 || self.points[ib].2 != shot {
             return [0.0; 2];
         }
         let (pa, pb) = (self.points[ia].1, self.points[ib].1);
+        // The step into a: a picture that arrived still (a shot's first, or before the camera starts)
+        // stays where it is drawn.
+        let before = ia
+            .checked_sub(1)
+            .map(|i| self.points[i])
+            .filter(|p| p.2 == shot)
+            .map_or(0.0, |(_, p, _)| (pa[0] - p[0]).hypot(pa[1] - p[1]));
         let alpha = ((t_ns - a_pts) as f64 / (b_pts - a_pts) as f64).clamp(0.0, 1.0);
         let file = [
             pa[0] + alpha * (pb[0] - pa[0]),
@@ -56,12 +71,12 @@ impl CameraPath {
         let window: Vec<_> = self
             .points
             .iter()
-            .filter(|(p, _)| ((p - t_ns) as f64).abs() < reach)
+            .filter(|(p, _, s)| *s == shot && ((p - t_ns) as f64).abs() < reach)
             .collect();
         // Tricube-weighted least squares for a straight line in time.
         let (mut sw, mut st, mut stt) = (0.0, 0.0, 0.0);
         let (mut sp, mut stp) = ([0.0; 2], [0.0; 2]);
-        for (p, pos) in window {
+        for (p, pos, _) in window {
             let d = (*p - t_ns) as f64 / reach;
             let w = (1.0 - d.abs().powi(3)).powi(3);
             let x = d;
@@ -75,8 +90,9 @@ impl CameraPath {
         }
         let det = sw * stt - st * st;
         let mut out = [0.0f32; 2];
-        // Up to one camera step (half a picture each way, the file's own unevenness reaches ±19 ms).
-        let limit = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+        // Up to one camera step (half a picture each way, the file's own unevenness reaches ±19 ms),
+        // the smaller of the steps into and out of a.
+        let limit = (pb[0] - pa[0]).hypot(pb[1] - pa[1]).min(before);
         for k in 0..2 {
             // The line at d = 0 (the instant itself).
             let at = if det.abs() < 1e-12 {
@@ -181,9 +197,15 @@ mod tests {
         }
         let s = path.shift(6 * STEP, 7 * STEP, 6 * STEP + STEP / 2);
         assert!(s[1].abs() <= 20.0 + 1e-3, "{s:?}");
+        // The last still picture stays put although the line already leans into the move.
+        assert_eq!(path.shift(5 * STEP, 6 * STEP, 5 * STEP), [0.0, 0.0]);
+        let before = path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2);
+        assert_ne!(before, [0.0, 0.0]);
         path.push(10 * STEP, None);
         path.push(11 * STEP, Some([5.0, 0.0]));
-        assert_eq!(path.shift(6 * STEP, 7 * STEP, 6 * STEP + 1), [0.0, 0.0]);
+        // The cut is known pictures ahead: the shot's last pictures keep their correction.
+        assert_eq!(path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2), before);
+        assert_eq!(path.shift(9 * STEP, 10 * STEP, 9 * STEP + 1), [0.0, 0.0]);
         let s = path.shift(10 * STEP, 11 * STEP, 10 * STEP + STEP / 2);
         assert!(s[0].abs() < 1e-3, "{s:?}");
     }

@@ -566,3 +566,201 @@ fn processor_pictures_reach_the_device_unchanged() {
         }
     }
 }
+
+/// F3 reproduction (Pedro, 13/11): "camera: squares over the character; steady: the background
+/// moves". The 20:05 pan of Bokurano 18, as the player builds it: camera mode halfway through
+/// each pair, steady (α = 0) with a known camera correction, and the map of what moved.
+/// Writes 8-bit PGMs to `target/motion-f3`.
+#[test]
+#[ignore = "flow accelerator and Pedro's media; run under the GPU guard"]
+fn f3_pan_renders() {
+    let bokurano = "/media/SSD/Animes/Bokurano/Bokurano 18 - Realidade.mkv";
+    // RPV_F3_START / RPV_F3_SECONDS choose another stretch; RPV_F3_ALL saves every moving pair.
+    let start = std::env::var("RPV_F3_START").unwrap_or("1205.5".into());
+    let seconds = std::env::var("RPV_F3_SECONDS").unwrap_or("5".into());
+    let all = std::env::var_os("RPV_F3_ALL").is_some();
+    let path = excerpt(&format!("bokurano-{start}-{seconds}.mkv"), bokurano, &start, &seconds);
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-f3");
+    std::fs::create_dir_all(&out).unwrap();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    // 10-bit H.264: the player decodes it on the processor and uploads each picture.
+    let (w, h) = (1280usize, 720usize);
+    let raw = Command::new("ffmpeg")
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    let size = w * h * 3; // 10-bit 4:2:0: 1.5 samples per pixel, 2 bytes each
+    let full = 1023.0;
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(true, true).unwrap();
+    let cpu = |n: usize, bytes: &[u8]| {
+        use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+        let (y, uv) = bytes.split_at(w * h * 2);
+        let (u, v) = uv.split_at(w * h / 2);
+        VideoFrame::new(VideoFrameParts {
+            pts: n as i64,
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Yuv420p10,
+            color: rpv_core::ColorInfo { matrix: 1, primaries: 1, transfer: 1, full_range: false },
+            planes: vec![
+                Plane { stride: w * 2, data: y.to_vec() },
+                Plane { stride: w, data: u.to_vec() },
+                Plane { stride: w, data: v.to_vec() },
+            ],
+        })
+    };
+    let pictures: Vec<&[u8]> = raw.stdout.chunks_exact(size).collect();
+    let save = |name: String, w: usize, v: &[f32]| {
+        let h = v.len() / w;
+        let mut bytes = format!("P5\n{w} {h}\n255\n").into_bytes();
+        bytes.extend(v.iter().map(|x| (x / full * 255.0).clamp(0.0, 255.0) as u8));
+        std::fs::write(out.join(name), bytes).unwrap();
+    };
+    let mut saved = 0;
+    let (mut a_index, mut a) = (0usize, motion.upload(&cpu(0, pictures[0])).unwrap());
+    for k in 1..pictures.len() {
+        let b = motion.upload(&cpu(k, pictures[k])).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        match pair.stats.verdict() {
+            PairVerdict::Duplicate => continue,
+            PairVerdict::Cut => {
+                (a_index, a) = (k, b);
+                continue;
+            }
+            PairVerdict::Motion => {}
+        }
+        let g = pair.stats.global;
+        // Only pairs where the camera moves.
+        if g[0].hypot(g[1]) >= if all { 0.3 } else { 1.0 } && (all || saved < 6) && k > 10 {
+            let (w, la) = luma(&a);
+            let (_, lb) = luma(&b);
+            let cam = motion.synth(&pair, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
+            let (_, lc) = luma(&cam);
+            drop(cam);
+            // Steady with a 3 px correction: what moved shows in the difference from a.
+            let steady = motion.synth(&pair, &a, &b, 0.0, [0.0, 3.0], false).unwrap();
+            let (_, ls) = luma(&steady);
+            drop(steady);
+            let moved: Vec<f32> = ls.iter().zip(&la).map(|(s, a)| ((s - a).abs() * 4.0).min(full)).collect();
+            let tag = format!("{saved}-{a_index:03}-{k:03}");
+            save(format!("{tag}.a.pgm"), w, &la);
+            save(format!("{tag}.b.pgm"), w, &lb);
+            save(format!("{tag}.camera.pgm"), w, &lc);
+            save(format!("{tag}.steady.pgm"), w, &ls);
+            save(format!("{tag}.moved.pgm"), w, &moved);
+            // Chroma, U above V, each half size (10-bit values like the luma).
+            let uv = |f: &GpuFrame| {
+                let v = f.download();
+                let (cw, ch) = (v.width as usize / 2, v.height as usize / 2);
+                let mut out = Vec::with_capacity(cw * ch * 2);
+                for p in &v.planes[1..3] {
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let at = y * p.stride + x * 2;
+                            out.push(u16::from_le_bytes([p.data[at], p.data[at + 1]]) as f32);
+                        }
+                    }
+                }
+                (cw, out)
+            };
+            let cam = motion.synth(&pair, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
+            let (cw, ca) = uv(&a);
+            let (_, cc) = uv(&cam);
+            drop(cam);
+            save(format!("{tag}.uv-a.pgm"), cw, &ca);
+            save(format!("{tag}.uv-camera.pgm"), cw, &cc);
+            // Nothing moved: the picture must come back as it was.
+            let same = motion.synth(&pair, &a, &b, 0.0, [0.0, 0.0], false).unwrap();
+            let (_, cs) = uv(&same);
+            let (_, ys) = luma(&same);
+            drop(same);
+            save(format!("{tag}.uv-same.pgm"), cw, &cs);
+            if saved == 0 {
+                for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
+                    let f = motion.synth(&pair, &a, &b, 0.0, [0.0, dy], false).unwrap();
+                    let (_, c) = uv(&f);
+                    let (_, l) = luma(&f);
+                    drop(f);
+                    save(format!("shift-{dy}.uv.pgm"), cw, &c);
+                    save(format!("shift-{dy}.y.pgm"), w, &l);
+                }
+            }
+            save(format!("{tag}.same.pgm"), w, &ys);
+            println!("{tag}: global {:.3} {:.3}", g[0], g[1]);
+            saved += 1;
+        }
+        drop(pair);
+        (a_index, a) = (k, b);
+    }
+    assert!(saved > 0);
+}
+
+/// Chroma follows a sub-pixel camera correction as the luma does (F3: squares of color over the
+/// character in camera mode). A still, strongly coloured picture shifted by known corrections.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn chroma_follows_a_subpixel_correction() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    // Smooth luma and chroma waves along y (period 24 luma rows): any shift shows in both.
+    let wave = |y: f64, period: f64| 512.0 + 300.0 * (y * std::f64::consts::TAU / period).sin();
+    let plane = |pw: usize, ph: usize, period: f64, scale: f64, center: f64| {
+        let mut data = Vec::with_capacity(pw * ph * 2);
+        for y in 0..ph {
+            for _ in 0..pw {
+                let v = wave((y as f64 + center) * scale, period).round() as u16;
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Plane { stride: pw * 2, data }
+    };
+    // Chroma row r sits at luma y = 2r + 0.5 (MPEG-2: vertically centred).
+    let frame = |n| {
+        VideoFrame::new(VideoFrameParts {
+            pts: n,
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Yuv420p10,
+            color: rpv_core::ColorInfo { matrix: 1, primaries: 1, transfer: 1, full_range: false },
+            planes: vec![plane(w, h, 24.0, 1.0, 0.0), plane(w / 2, h / 2, 24.0, 2.0, 0.25), plane(w / 2, h / 2, 24.0, 2.0, 0.25)],
+        })
+    };
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(true, true).unwrap();
+    let a = motion.upload(&frame(0)).unwrap();
+    let b = motion.upload(&frame(1)).unwrap();
+    let pair = motion.analyze(&a, &b).unwrap();
+    // Phase of a wave along y over the middle rows, in luma rows.
+    let phase = |rows: Vec<f64>, step: f64| {
+        let (mut s, mut c) = (0.0, 0.0);
+        for (r, v) in rows.iter().enumerate().skip(8).take(rows.len() - 16) {
+            let t = r as f64 * step * std::f64::consts::TAU / 24.0;
+            s += (v - 512.0) * t.sin();
+            c += (v - 512.0) * t.cos();
+        }
+        c.atan2(s) / std::f64::consts::TAU * 24.0
+    };
+    let column = |f: &GpuFrame| {
+        let v = f.download();
+        let col = |k: usize, rows: usize| -> Vec<f64> {
+            let p = &v.planes[k];
+            (0..rows).map(|y| u16::from_le_bytes([p.data[y * p.stride + 20], p.data[y * p.stride + 21]]) as f64).collect()
+        };
+        (phase(col(0, h), 1.0), phase(col(1, h / 2), 2.0))
+    };
+    let (y0, c0) = column(&a);
+    for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
+        let f = motion.synth(&pair, &a, &b, 0.0, [0.0, dy], false).unwrap();
+        let (y1, c1) = column(&f);
+        drop(f);
+        let (ly, lc) = ((y0 - y1) as f32, (c0 - c1) as f32);
+        println!("correction {dy}: luma moved {ly:.3} rows, chroma {lc:.3} luma rows");
+        assert!((ly.abs() - dy).abs() < 0.05, "luma {ly}");
+        assert!((lc.abs() - dy).abs() < 0.1, "chroma moved {lc} luma rows for a {dy} correction");
+    }
+}

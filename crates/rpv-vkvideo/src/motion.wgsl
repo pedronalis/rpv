@@ -214,14 +214,48 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return votes >= 5u;
 }
-// Once per pair: bit 1 of each vector's evidence word = its neighbourhood in a moves on its own.
+// Luma of b at source point q, bilinear.
+fn b_luma(q: vec2<f32>) -> f32 {
+ let u = q - 0.5;
+ let i = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let p00 = textureLoad(b_y, clamp(i, vec2<i32>(0), m), 0).x;
+ let p10 = textureLoad(b_y, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
+ let p01 = textureLoad(b_y, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
+ let p11 = textureLoad(b_y, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
+ return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+// Whether the drawing around flow point qf stays in place on screen from a to b, rather than
+// travelling with the camera: a mouth that changes on a face in a pan travels with the face (holding
+// it alone tears squares out of the face); a caption still over the pan stays.
+fn stays(qf: vec2<f32>) -> bool {
+ let s = f32(pc.scale);
+ let g = global_flow() * s;
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let c = vec2<i32>(floor(qf * s));
+ var still = 0.0;
+ var carried = 0.0;
+ for (var y = -4; y < 4; y++) {
+  for (var x = -4; x < 4; x++) {
+   let p = clamp(c + vec2<i32>(x, y), vec2<i32>(0), m);
+   let a = textureLoad(a_y, p, 0).x;
+   let q = vec2<f32>(p) + 0.5;
+   still += abs(a - b_luma(q));
+   carried += abs(a - b_luma(q + g));
+  }
+ }
+ return still < carried;
+}
+// Once per pair: bit 1 of each vector's evidence word = its neighbourhood in a moves on its own and
+// stays on screen.
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
  let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
- evidence[i] = (evidence[i] & 1u) | select(0u, 2u, moves_alone(0u, pf));
+ evidence[i] = (evidence[i] & 1u) | select(0u, 2u, moves_alone(0u, pf) && stays(pf));
 }
 fn alone(qf: vec2<f32>) -> bool {
  let i = clamp(vec2<i32>(floor(qf / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
