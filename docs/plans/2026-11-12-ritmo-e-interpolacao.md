@@ -235,6 +235,7 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
   - **13/11 ~17h10:** revisão sem bloqueador (3 itens de acabamento no handoff), merge 8d9d769, instalado (rpv `f2a551a5…`). Prova de 60 s na tela inconclusiva: pausada aos 11 s; ritmo 260 de 260 trocas a ±2 ms; checker vermelho por som e imagem 15,8 ms afastados na partida em 20:00, fechando 0,5 ms/s (régua 10 ms). Repetir com a tela livre.
   - **13/11 ~18h20, fechada:** prova repetida com a tela livre (`target/f4-installed.x60ogowf`, carga 10): checker verde, 1.416 de 1.423 trocas a ±2 ms (pior 4,8 ms), 3 por quadro, 0 pulados, som e imagem nunca acima de 10 ms. Handoff reescrito.
 - [ ] F5. Filme (Videodrome): `camera` contra `all`. Decide o padrão para filme. ~5 min da tela.
+  - **13/11 ~19h, fora da tela (`target/f5-isolado/`, README com os comandos):** 3 trechos de 20 s (travelling 1640 s, plano parado com gente 4472 s, biblioteca com 25 cortes 2360 s). Custo por imagem intermediária em 1080p: `camera` 1,5–1,7 ms (pior 5,1), `all` 2,1–2,8 ms (pior 11,6); análise do par 13–14 ms nos dois. Imagens intermediárias dos pares de maior movimento (`stills/`): `camera` abre buracos escuros e rasgos em quem se mexe contra a panorâmica; `all` pontilha contornos e desmancha em blocos um primeiro plano desfocado (`w3-cuts/1-197-198`); em panorâmica de 88 px os dois quebram. Faltam as 6 medições de ritmo (`bash target/f5-isolado/timing-runs.sh`, ~3 min de placa; a 1ª tentativa disputou a placa com um jogo do Pedro e não vale) e o veredito do olho dele. O teste que gera as imagens ficou em `target/f5-isolado/film_pair_stills.patch`, fora do repo.
 - [ ] N1 continua fechada: só se F2 e F3 não satisfizerem, com orçamento (~US$ 50–150 por rodada) e o sim do Pedro.
 
 ### Riscos (Rodada 2)
@@ -342,6 +343,17 @@ Execução: cada etapa é um subagente Opus, esforço alto, no worktree. A sess�
 - **Camada falsa numa cena comum:** as travas (8% dos blocos, 6 imagens, ≤ 1 px, sem troca de rótulo) seguram; a G1 prova no trecho do tremor e a G4 em 18:10.
 - **Mais de duas camadas:** fica com as duas maiores; a terceira segue a mais parecida. Aceito.
 - **Protótipo e motor divergirem:** o teste da G2 compara os dois nos mesmos blocos.
+
+### Investigação do tremor da panorâmica 20:06 (13/11, depois da Rodada 3)
+
+Medido nos quadros do arquivo (pares 12–107 de `target/motion-f3` do worktree; scripts só no scratchpad da sessão).
+
+- **O player não acrescenta nada.** Mudança na retina de quem segue a panorâmica, caixa da personagem, 2–15 Hz: filtro do player 1,348; sem trava 1,352; spline 1,352; filtro ideal 1,353; arquivo sozinho 1,405. Desligado: 2,728. Posição mostrada menos a perseguição: rms 0,033 px.
+- **A causa está no arquivo.** A caixa da personagem anda contra o fundo em dente de serra de 4 quadros: dy rms 0,169 px, pico a pico 0,552 px. Isso explica 49% da mudança por pixel acima de 1,5 Hz (ciclo de 4: 51,7%; par/ímpar da compressão: 5,3%; fase de amostragem: igual ao controle aleatório). Pico em 5,99 Hz; a nitidez alterna quadro a quadro (~5% da energia de gradiente).
+- **O clipe da Rodada 3** cortou 57% da parte de 6 Hz nas mãos e 30% do total de 2–15 Hz nelas; nada no resto. Bate com o "exatamente igual" do Pedro.
+- **Candidata:** mistura temporal dos quadros alinhados pela câmera. Potência 2–11 Hz na personagem / nitidez mantida: quadro mais próximo 1,523 / 100%; 3 quadros 0,456 / 97,7%; 5 quadros (1-2-3-2-1) 0,114 / 97,1%; 7 quadros 0,045 / 96,9%. Custo no motor: mais quadros retidos e proteção por área contra rastro em parte animada.
+- **Teste para o olho (em curso):** clipe de três painéis, 1 = desenho parado deslizando (controle), 2 = hoje, 3 = mistura de 5. Aprovado pelo Pedro em 13/11 ("sim").
+- Não fechado: pico perto de 3,9 Hz que só apareceu na primeira simulação (a perseguição dela seguia o global somado, que deriva ~1 px/s); mudança de 2–5 Hz na altura do rosto, igual nos dois lados do clipe.
 
 ### Decisões (Rodada 3)
 
