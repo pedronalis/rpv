@@ -1307,11 +1307,12 @@ impl App {
         };
         // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
         // waits for the panel, at most 500 ms, so playing starts on the even spacing. A monitor
-        // where VRR never turns on only waits for the watcher's first reading.
+        // where VRR never turns on only waits for the watcher to read it (and 150 ms).
         #[allow(unused_mut)]
-        let mut vrr_expected = false;
+        let (mut vrr_expected, mut vrr_read) = (false, true);
         #[cfg(unix)]
         if let Some(watch) = &self.vrr_watch {
+            vrr_read = watch.read();
             vrr_expected = watch.expects()
                 && self
                     .window
@@ -1329,7 +1330,7 @@ impl App {
         let vrr_settling = self.preroll
             && vrr_expected
             && self.preroll_since.is_some_and(|t| {
-                rpv::pacing::vrr_settling(t.elapsed(), caps.vrr, &self.vrr_seen, spacing)
+                rpv::pacing::vrr_settling(t.elapsed(), vrr_read, caps.vrr, &self.vrr_seen, spacing)
             });
         if exact.is_some() != self.pace_exact {
             self.pace_exact = exact.is_some();
