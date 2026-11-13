@@ -111,6 +111,25 @@ impl VrrSeen {
     }
 }
 
+/// Longest the first picture waits for the panel to follow Hyprland's VRR.
+const SETTLE_MAX: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long the first picture waits for the Hyprland watcher's first reading of the window's
+/// monitor (it polls every 50 ms once it knows the monitor).
+const FIRST_READING: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether the first picture, drawn `waited` ago, still waits for the panel to leave its fixed
+/// grid. `vrr`: VRR is on for the window's monitor (Hyprland's watcher or the driver says so).
+/// Until it is, only the watcher's first reading is awaited: on a monitor where VRR never turns
+/// on, playing starts after [`FIRST_READING`] instead of [`SETTLE_MAX`].
+pub fn vrr_settling(waited: std::time::Duration, vrr: bool, seen: &VrrSeen) -> bool {
+    let awaited = if vrr {
+        !seen.live()
+    } else {
+        waited < FIRST_READING
+    };
+    waited < SETTLE_MAX && awaited
+}
+
 /// The source frame on screen: its timestamp and the next frame's, when decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -435,6 +454,31 @@ mod tests {
         assert!(seen.live());
         seen.reset();
         assert!(!seen.live());
+    }
+
+    #[test]
+    fn the_first_picture_waits_for_vrr_only_where_it_turns_on() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let mut seen = VrrSeen::default();
+        // A monitor where VRR never turns on (HDMI-A-4): only the first reading is awaited.
+        assert!(vrr_settling(ms(0), false, &seen));
+        assert!(vrr_settling(ms(149), false, &seen));
+        assert!(!vrr_settling(ms(150), false, &seen));
+        assert!(!vrr_settling(ms(400), false, &seen));
+        // VRR on (DP-4): the wait lasts until the panel leaves the grid, at most 500 ms.
+        assert!(vrr_settling(ms(149), true, &seen));
+        assert!(vrr_settling(ms(499), true, &seen));
+        assert!(!vrr_settling(ms(500), true, &seen));
+        const R: u64 = 6_066_231;
+        for seq in 0..4 {
+            seen.observe(seq, 1_000_000_000 + seq * 13_902_778, R);
+        }
+        assert!(seen.live());
+        assert!(!vrr_settling(ms(300), true, &seen));
+        // VRR turning off again ends the wait past the first reading.
+        seen.reset();
+        assert!(!vrr_settling(ms(300), false, &seen));
     }
 
     const M32Q: u64 = 6_066_232;
