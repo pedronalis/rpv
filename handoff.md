@@ -3,7 +3,8 @@
 - Pedido do Pedro ("vamos começar com essas, planeja"): plano `docs/plans/2026-11-12-ritmo-e-interpolacao.md` (linha 12 do plano mestre), na branch `feat/ritmo`, worktree `~/dev/worktrees/rpv-ritmo`, base `main` 93b7eac.
 - **R1 feita (e68ce9a..a571dd4):** modo exato (`pacing=auto|nearest`, `--pacing exact`), horário pedido ao driver, painel "143,86 Hz · VRR · 6 por quadro", `rpv-timing-check --exact`, `verify-monitor.sh --seconds/--exact`, `ui-timing.py --pacing/--test-pattern`. O driver só tem relógio do estágio de apresentação: os horários passam por calibração (diferença −136 ns). /code-review high: 8 de 10 corrigidos. Testes do crate 412/0, Clippy, fmt.
 - Provas no isolado: modo atual 9.953 quadros/0 perdas/0 cadência (igual a antes); horário respeitado (p99 0,62 ms; nenhuma imagem antes do horário). Depois das correções a máquina estava com carga 22–39 de outros projetos e a prova de 60 s piorou junto com a instalada (que piorou mais): repetição armada para quando a carga cair (`target/pacing/`).
-- **Próximo:** R2 com o Pedro na frente do M32Q (~10 min, nada mais rodando): `scripts/verify-monitor.sh DP-4 143.856 <Bokurano 18> --seconds 60 --exact` com o binário de `target/cpu-proof-builds/5f4561a2c9fac512/release` copiado para `target/release`; depois 30 s de panorâmica com `--pacing nearest` e 30 s com `auto`. Hyprland já está com `misc:vrr = 2` (VRR só em tela cheia). Nada instalado ainda.
+- **Rodada 2 aprovada (12/11 noite):** depois do "trava e sobe" na panorâmica dos 20:05, o alvo virou imagem nova no caminho uniforme (clipe 1). Seção "Rodada 2" do plano, etapas F1–F5.
+- **Próximo:** plano `docs/plans/2026-11-12-ritmo-e-interpolacao.md`, Rodada 2, etapa F1 (worktree `~/dev/worktrees/rpv-ritmo`).
 
 ## Tela inicial — 12/11
 
