@@ -10,6 +10,10 @@ use std::collections::VecDeque;
 /// Fixed in time so the line moves continuously as the instant moves.
 const REACH_NS: f64 = 210e6;
 const KEEP: usize = 24;
+/// Steps under this (source pixels) have no direction: the measure's own noise.
+const SHAKE_STEP: f64 = 0.25;
+/// A shot with fewer pictures than this is a flash or a cycle of drawings, not a camera move.
+const BRIEF: usize = 5;
 
 #[derive(Default)]
 pub struct CameraPath {
@@ -43,9 +47,22 @@ impl CameraPath {
             self.points.pop_front();
         }
     }
+    /// Whether the shot of the picture at `a_pts` is known to have ended with fewer than [`BRIEF`]
+    /// pictures (drawings swapped every few pictures over a moving camera): gliding between some of
+    /// them and not others would stutter, so the caller shows them as drawn.
+    pub fn brief(&self, a_pts: i64) -> bool {
+        let Some(&(_, _, shot)) = self.points.iter().find(|p| p.0 == a_pts) else {
+            return false;
+        };
+        let ended = self.points.back().is_some_and(|p| p.2 != shot);
+        ended && self.points.iter().filter(|p| p.2 == shot).count() < BRIEF
+    }
     /// How far the even path is from the file-time position at `t_ns`, between the distinct pictures
     /// `a_pts` and `b_pts` (source pixels). Zero when either picture is not on the path.
-    pub fn shift(&self, a_pts: i64, b_pts: i64, t_ns: i64) -> [f32; 2] {
+    /// With `keep_shake`, an axis whose steps go back and forth around the pair (a shake drawn on
+    /// purpose) is neither evened nor glided: the correction undoes the in-between motion there, so
+    /// each picture shows where it was drawn and the shake keeps its beat.
+    pub fn shift(&self, a_pts: i64, b_pts: i64, t_ns: i64, keep_shake: bool) -> [f32; 2] {
         let find = |t| self.points.iter().position(|&(p, ..)| p == t);
         let (Some(ia), Some(ib)) = (find(a_pts), find(b_pts)) else {
             return [0.0; 2];
@@ -62,12 +79,33 @@ impl CameraPath {
             .map(|i| self.points[i])
             .filter(|p| p.2 == shot)
             .map_or(0.0, |(_, p, _)| (pa[0] - p[0]).hypot(pa[1] - p[1]));
+        // In the steps the in-between picture uses, so both pick the same nearer picture.
         let alpha = ((t_ns - a_pts) as f64 / (b_pts - a_pts) as f64).clamp(0.0, 1.0);
+        let alpha = (alpha * 4096.0).round() / 4096.0;
         let file = [
             pa[0] + alpha * (pb[0] - pa[0]),
             pa[1] + alpha * (pb[1] - pa[1]),
         ];
         let reach = REACH_NS.max(1.5 * (b_pts - a_pts) as f64);
+        // Judged around the middle of the pair, so the answer holds for the whole pair.
+        let shakes = |k: usize| {
+            let mid = (a_pts + b_pts) / 2;
+            let near: Vec<f64> = self
+                .points
+                .iter()
+                .filter(|(p, _, s)| *s == shot && ((p - mid) as f64).abs() < reach)
+                .map(|p| p.1[k])
+                .collect();
+            let (mut turns, mut last) = (0, 0.0);
+            for d in near.windows(2).map(|w| w[1] - w[0]) {
+                if d.abs() >= SHAKE_STEP {
+                    turns += usize::from(last * d < 0.0);
+                    last = d;
+                }
+            }
+            keep_shake && turns >= 2
+        };
+        let shake = [shakes(0), shakes(1)];
         let window: Vec<_> = self
             .points
             .iter()
@@ -93,7 +131,7 @@ impl CameraPath {
         // Up to one camera step (half a picture each way, the file's own unevenness reaches ±19 ms),
         // the smaller of the steps into and out of a.
         let limit = (pb[0] - pa[0]).hypot(pb[1] - pa[1]).min(before);
-        for k in 0..2 {
+        for k in (0..2).filter(|&k| !shake[k]) {
             // The line at d = 0 (the instant itself).
             let at = if det.abs() < 1e-12 {
                 sp[k] / sw
@@ -107,6 +145,11 @@ impl CameraPath {
         if len > limit {
             let k = if len > 0.0 { limit / len } else { 0.0 };
             out = [(out[0] as f64 * k) as f32, (out[1] as f64 * k) as f32];
+        }
+        for k in (0..2).filter(|&k| shake[k]) {
+            // The nearer picture, back where it was drawn.
+            let step = pb[k] - pa[k];
+            out[k] = (if alpha > 0.5 { 1.0 - alpha } else { -alpha } * step) as f32;
         }
         out
     }
@@ -139,7 +182,7 @@ mod tests {
             let (a, b) = (k as i64 * STEP, (k as i64 + 1) * STEP);
             let alpha = (t - a) as f64 / STEP as f64;
             let file = pos[k] + alpha * (pos[k + 1] - pos[k]);
-            out.push(file + path.shift(a, b, t)[1] as f64);
+            out.push(file + path.shift(a, b, t, true)[1] as f64);
             t += REFRESH;
         }
         out
@@ -174,14 +217,14 @@ mod tests {
             path.push(k * STEP, (k > 0).then_some([0.0, 0.0]));
         }
         assert_eq!(
-            path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3),
+            path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3, true),
             [0.0, 0.0]
         );
         let mut path = CameraPath::default();
         for k in 0..12 {
             path.push(k * STEP, (k > 0).then_some([3.0, -1.0]));
         }
-        let s = path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3);
+        let s = path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3, true);
         assert!(s[0].abs() < 1e-3 && s[1].abs() < 1e-3, "{s:?}");
     }
 
@@ -195,18 +238,68 @@ mod tests {
         for k in 6..10 {
             path.push(k * STEP, Some([0.0, 20.0]));
         }
-        let s = path.shift(6 * STEP, 7 * STEP, 6 * STEP + STEP / 2);
+        let s = path.shift(6 * STEP, 7 * STEP, 6 * STEP + STEP / 2, true);
         assert!(s[1].abs() <= 20.0 + 1e-3, "{s:?}");
         // The last still picture stays put although the line already leans into the move.
-        assert_eq!(path.shift(5 * STEP, 6 * STEP, 5 * STEP), [0.0, 0.0]);
-        let before = path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2);
+        assert_eq!(path.shift(5 * STEP, 6 * STEP, 5 * STEP, true), [0.0, 0.0]);
+        let before = path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2, true);
         assert_ne!(before, [0.0, 0.0]);
         path.push(10 * STEP, None);
         path.push(11 * STEP, Some([5.0, 0.0]));
         // The cut is known pictures ahead: the shot's last pictures keep their correction.
-        assert_eq!(path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2), before);
-        assert_eq!(path.shift(9 * STEP, 10 * STEP, 9 * STEP + 1), [0.0, 0.0]);
-        let s = path.shift(10 * STEP, 11 * STEP, 10 * STEP + STEP / 2);
+        assert_eq!(path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2, true), before);
+        assert_eq!(path.shift(9 * STEP, 10 * STEP, 9 * STEP + 1, true), [0.0, 0.0]);
+        let s = path.shift(10 * STEP, 11 * STEP, 10 * STEP + STEP / 2, true);
         assert!(s[0].abs() < 1e-3, "{s:?}");
+    }
+
+    /// The ground shake of Bokurano 18 at 20:16: a pan of about 6 px a picture sideways while the
+    /// picture jumps up and down by 1 px.
+    #[test]
+    fn a_drawn_shake_keeps_its_beat_while_the_travel_is_evened() {
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        let step = |k: i64| [[5.0, 7.0][(k % 2) as usize], [1.0, -1.0][(k % 2) as usize]];
+        for k in 1..16 {
+            path.push(k * STEP, Some(step(k)));
+        }
+        let (a, b) = (8 * STEP, 9 * STEP);
+        for (t, alpha) in [(a + STEP / 4, 0.25f32), (a + 3 * STEP / 4, 0.75)] {
+            let s = path.shift(a, b, t, true);
+            // Shown height = drawn height of the nearer picture: the glide (alpha * step) undone.
+            let nearer = if alpha > 0.5 { 1.0 - alpha } else { -alpha };
+            assert!((s[1] - nearer * step(9)[1]).abs() < 1e-3, "{s:?}");
+            // Sideways the path is still evened: the correction is not the undoing of the glide.
+            assert!((s[0] - nearer * step(9)[0]).abs() > 0.5, "{s:?}");
+            // Without the rule (film) the shake is evened like any camera move.
+            assert!((path.shift(a, b, t, false)[1] - s[1]).abs() > 0.1);
+        }
+        // One turn is a camera that comes back, not a shake.
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        for k in 1..16 {
+            path.push(k * STEP, Some([0.0, if k < 8 { 2.0 } else { -2.0 }]));
+        }
+        let t = 7 * STEP + STEP / 4;
+        assert_eq!(path.shift(7 * STEP, 8 * STEP, t, true), path.shift(7 * STEP, 8 * STEP, t, false));
+    }
+
+    #[test]
+    fn a_shot_of_a_few_pictures_is_brief_once_it_has_ended() {
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        path.push(STEP, Some([0.0, 6.0]));
+        path.push(2 * STEP, Some([0.0, 6.0]));
+        // Still open: it may be a long shot.
+        assert!(!path.brief(0));
+        path.push(3 * STEP, None);
+        assert!(path.brief(0) && path.brief(2 * STEP));
+        assert!(!path.brief(3 * STEP));
+        for k in 4..8 {
+            path.push(k * STEP, Some([0.0, 6.0]));
+        }
+        path.push(8 * STEP, None);
+        // Five pictures: a shot.
+        assert!(!path.brief(3 * STEP));
     }
 }

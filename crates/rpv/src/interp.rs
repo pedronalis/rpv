@@ -440,11 +440,17 @@ fn decide(
     if b - a > GAP_NS {
         return Choice::Hold(Kind::HoldGap);
     }
-    let shift = path.shift(a, b, t_ns);
+    // Drawings swapped every few pictures: all of them as drawn, not a glide between some.
+    if path.brief(a) {
+        return Choice::Hold(Kind::HoldCut);
+    }
+    // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
+    let keep_shake = mode != Mode::All;
+    let shift = path.shift(a, b, t_ns, keep_shake);
     let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
-        let shift = path.shift(a, b, a);
+        let shift = path.shift(a, b, a, keep_shake);
         if still(global) && still(shift) {
             return Choice::Hold(Kind::Source);
         }
@@ -563,10 +569,18 @@ mod tests {
             d((0, 4 * STEP, Some([4.0, 0.0])), STEP),
             Choice::Hold(Kind::HoldGap)
         );
+        let open = path(&[(0, None), (STEP, Some([4.0, 0.0]))]);
+        let span = Some((0, three - 125_000, Some([4.0, 0.0])));
         assert!(matches!(
-            d((0, three - 125_000, Some([4.0, 0.0])), STEP),
+            decide(Mode::Camera, &open, span, false, STEP),
             Choice::Between { .. }
         ));
+        // The same pair in a shot that ended after two pictures (drawings swapped over a moving
+        // camera) is shown as drawn.
+        assert_eq!(
+            d((0, three - 125_000, Some([4.0, 0.0])), STEP),
+            Choice::Hold(Kind::HoldCut)
+        );
         // A pair whose camera did not move needs nothing built in camera mode; all mode builds it.
         let still = path(&[(0, None), (STEP, Some([0.1, 0.0]))]);
         let span = Some((0, STEP, Some([0.1, 0.0])));
