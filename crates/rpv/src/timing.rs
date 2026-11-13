@@ -243,7 +243,7 @@ pub fn variable_refresh(rows: &[Row], refresh_ns: u64) -> bool {
 pub struct VrrReport {
     /// Intervals between consecutive frame changes, while playing and fully reported.
     pub changes: usize,
-    /// Of them, within 1 ms of the step.
+    /// Of them, within 2 ms of the step.
     pub within: usize,
     pub max_error_ns: u64,
     pub worst_seq: u64,
@@ -256,7 +256,9 @@ pub struct VrrReport {
 }
 
 impl VrrReport {
-    /// Within 1 ms in 99.5 % of changes, never over 5 ms, no frame skipped, one count per frame.
+    /// Within 2 ms in 99.5 % of changes, never over 5 ms, no frame skipped, one count per frame.
+    /// The driver lands each present within about ±0.8 ms of its target (M32Q, 12/11): 1 ms
+    /// measured that spread, not what the eye sees (approved by Pedro, 12/11).
     pub fn passed(&self) -> bool {
         self.changes > 0
             && self.within * 1000 >= self.changes * 995
@@ -325,7 +327,7 @@ pub fn analyze_vrr(rows: &[Row], step_ns: Option<u64>) -> VrrReport {
         let interval = run[0].actual_ns.saturating_sub(before[0].actual_ns);
         let error = interval.abs_diff(step);
         report.changes += 1;
-        if error <= 1_000_000 {
+        if error <= 2_000_000 {
             report.within += 1;
         }
         if error > report.max_error_ns {
@@ -1003,8 +1005,9 @@ mod vrr_tests {
         }
         let r = analyze_vrr(&held, Some(STEP));
         assert!(r.passed(), "{r:?}");
-        // One change 1.5 ms late: the interval before it is long, the one after short.
-        let late = analyze_vrr(&run(|k| if k == 100 { 1_500_000 } else { 0 }), Some(STEP));
+        // One change 2.5 ms late: the interval before it is long, the one after short.
+        let late = analyze_vrr(&run(|k| if k == 100 { 2_500_000 } else { 0 }), Some(STEP));
+        assert!(analyze_vrr(&run(|k| if k == 100 { 1_500_000 } else { 0 }), Some(STEP)).passed());
         assert_eq!(late.changes - late.within, 2);
         assert!(!late.passed(), "2 of 297 is under 99.5 %");
         let worst = analyze_vrr(&run(|k| if k == 100 { 6_000_000 } else { 0 }), Some(STEP));

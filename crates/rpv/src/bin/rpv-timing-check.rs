@@ -174,7 +174,7 @@ fn main() -> ExitCode {
         if vrr {
             let v = rpv::timing::analyze_vrr(&rows, fps_arg.map(|f| (1e9 / f).round() as u64));
             println!(
-                "trocas de quadro a ±1 ms do passo ({:.3} ms): {} de {} · pior {:.3} ms (seq={}) · quadros pulados: {} · apresentações por quadro: {}–{}",
+                "trocas de quadro a ±2 ms do passo ({:.3} ms): {} de {} · pior {:.3} ms (seq={}) · quadros pulados: {} · apresentações por quadro: {}–{}",
                 v.step_ns as f64 / 1e6,
                 v.within,
                 v.changes,

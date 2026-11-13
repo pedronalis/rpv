@@ -198,7 +198,7 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
 - Em tela cheia num monitor onde o Hyprland liga VRR, o player segura a primeira imagem até saber se o VRR ligou, no máximo 500 ms.
 
 **Checker com VRR**
-- `rpv-timing-check --exact` com VRR mede o que o olho vê: intervalo entre trocas de quadro a ±1 ms do passo em 99,5 % das trocas, máximo 5 ms; contagem por quadro constante. As réguas de "atualização sem quadro novo" e de vblank não se aplicam com VRR. O CSV não muda.
+- `rpv-timing-check --exact` com VRR mede o que o olho vê: intervalo entre trocas de quadro a ±2 ms do passo em 99,5 % das trocas (era ±1 ms; o Pedro aprovou a troca em 12/11 depois da medida da dispersão do driver), máximo 5 ms; contagem por quadro constante. As réguas de "atualização sem quadro novo" e de vblank não se aplicam com VRR. O CSV não muda.
 
 ### Etapas (Rodada 2)
 
@@ -209,6 +209,11 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
   - Medido no M32Q (rodadas `target/f1-steady.*` e `f1-camera.*`, que por engano rodaram sem `--image-quality`, então valem como "desligada"): 3 por quadro em todos os quadros, 0 pulados, pior troca 5,5 ms; só 97,3–97,6 % das trocas a ±1 ms (régua 99,5 %). Causa: o driver põe cada imagem com dispersão de p1 −0,8 ms a p99 +0,8 ms (carga média 9 de outros projetos); as trocas fora vêm em pares ±1,0–1,3 ms.
   - O Hyprland marca VRR ~450–500 ms antes de o monitor sair da grade de 165 Hz: a partida espera quase o teto de 500 ms.
   - Rodadas com interpolação de verdade (`target/f1b-*`) invalidadas: 2–3 s depois de abrir, uma janela de outro projeto (`openbot`) abriu no mesmo monitor, tirou o rpv da tela cheia e o VRR desligou. Repetir com a tela livre: `scratchpad/f1-runs.sh` da sessão (3 × 60 s, `--image-quality --image-deband`).
+  - **12/11 23h40, 3ª tentativa (`target/f1c-*`):** meta de troca passou a ±2 ms (aprovada pelo Pedro). Rodada antiga limpa passa (1.418 de 1.424, pior 3,2 ms); a outra não (98,4 %, trecho ruim 44–54 s).
+    - `steady` fechou com `ERROR_OUT_OF_DATE_KHR`: os caminhos de vídeo não recriavam a tela quando ela fica desatualizada ao pegar a imagem (defeito também na instalada). Corrigido como no padrão de teste.
+    - `camera`: 3.564 imagens novas, 0 pares atrasados, mas 13 atualizações perdidas em grupos (6 s, 36 s ×7, 47 s ×3, 54 s) e saltos de A/V acima de 10 ms: checker `--interp` reprovado. Não deu para separar perturbação de fora do risco "redesenho do Hyprland a 165 Hz com VRR" (plano B).
+    - Desligada: de novo atrapalhada (VRR desligado pelo Hyprland com a janela em tela cheia e paradas de até 455 ms, sinal de algo por cima no DP-4).
+    - Próximo: repetir as 3 rodadas com o Pedro fora do PC; se a `camera` limpa ainda perder atualizações, aplicar o plano B.
 - [ ] F2. O Pedro julga na tela (o I4): 20:05, 18:13 (camada parada) e personagem andando sem câmera, girando com `u`. Pronto = ele escolhe o padrão de `interp` para anime. ~5 min da tela.
 - [ ] F3. Uma rodada de acabamento só no que ele apontar na F2 (reproduzir com `motion_gpu.rs`, corrigir a causa maior, medir antes e depois). Não existe se a F2 sair limpa.
 - [ ] F4. 🔍 `/code-review` de `pacing.rs`, `hypr_vrr.rs`, `content_type.rs`, `gpu.rs`, `interp.rs`, `motion.rs`; merge em `main`; instalar; origem no handoff; reescrever o `handoff.md`. Prova: Bokurano 18 no instalado, 60 s, checker verde no padrão escolhido.
