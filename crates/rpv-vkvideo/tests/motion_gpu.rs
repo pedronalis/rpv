@@ -659,12 +659,20 @@ fn f3_pan_renders() {
             let cam = motion.synth(&pair, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
             let (_, lc) = luma(&cam);
             drop(cam);
+            let tag = format!("{saved}-{a_index:03}-{k:03}");
+            // RPV_F3_SWEEP=<px>: what the screen shows between a and b, six in-betweens (about one
+            // per refresh at 165 Hz) with that much path correction.
+            if let Some(dy) = std::env::var("RPV_F3_SWEEP").ok().and_then(|v| v.parse::<f32>().ok()) {
+                for i in 1..7 {
+                    let f = motion.synth(&pair, &a, &b, i as f32 / 7.0, [0.0, dy], false).unwrap();
+                    save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
+                }
+            }
             // Steady with a 3 px correction: what moved shows in the difference from a.
             let steady = motion.synth(&pair, &a, &b, 0.0, [0.0, 3.0], false).unwrap();
             let (_, ls) = luma(&steady);
             drop(steady);
             let moved: Vec<f32> = ls.iter().zip(&la).map(|(s, a)| ((s - a).abs() * 4.0).min(full)).collect();
-            let tag = format!("{saved}-{a_index:03}-{k:03}");
             save(format!("{tag}.a.pgm"), w, &la);
             save(format!("{tag}.b.pgm"), w, &lb);
             save(format!("{tag}.camera.pgm"), w, &lc);
