@@ -70,18 +70,22 @@ SHAKE = range(3, 74)
 L_MIN_TEX = 400.0  # block is textured if xx + yy >= this
 L_COND_MIN = 200.0  # cold start: block solution used if min eigenvalue >= this ...
 L_COND_RATIO = 0.1  # ... and min/max eigenvalue >= this
-L_DECAY = 0.85  # score kept per pair (after the shift by the previous global)
+L_DECAY = 0.85  # score kept per evidence pair (pairs below L_D_SMALL keep the score as it is)
 L_GAIN = 1.0  # score gain per px of |d1 - d0|
-L_SAT = 1.0  # |score| at which a block is wholly in one layer
+L_SAT = 0.5  # spatial support at which a block is wholly in layer 1
 L_NREF = 4000.0  # texture (d^T A d / |d|^2) at which a block's evidence is fully trusted
 L_EV_CLIP = 1.5  # normalised evidence clipped to +-this
-L_D_SMALL = 0.08  # px; a pair with |d1 - d0| below this does not change the score
-L_CONF = 0.75  # a block is confidently in a layer if m >= L_CONF or m <= 1 - L_CONF
-L_SHARE = 0.08  # each layer needs this share of the textured blocks, confidently
+L_D_SMALL = 0.08  # px; a pair with |d1 - d0| below this neither changes nor decays the score
+L_CONF = 0.75  # a block is confidently in layer 1 if m >= L_CONF
+L_NEIGH = 4  # a block is in layer 1 only if this many of its 8 neighbours have score > 0
+L_SHARE1 = 0.08  # layer 1 exists if this share of the textured blocks is confidently in it
+L_SHARE0 = 0.5  # layer 0 (the rest) keeps at least this share of the textured blocks
 L_D_MAX = 1.0  # px; |d1 - d0| above this switches the split off
 L_HOLD = 6  # consecutive pairs meeting the conditions before the split is on
 L_SWAP = 0.5  # a pair whose confident blocks agree with the previous mask below this share swapped
 L_ROUNDS = 3  # cold start reassignment rounds
+L_SEED = 0.25  # cold start: score given to each block of the compact group (minus to the rest)
+L_OWN0 = False  # layer 0 moves by the global (False, variant i) or by its own fitted motion (True, ii)
 
 
 def solve2(a, b, c, x, y):
@@ -93,7 +97,16 @@ def solve2(a, b, c, x, y):
 
 
 class Layers:
-    """Two rigid layers from the five block sums only. Port-friendly: plain loops over blocks."""
+    """Layer 1 = one spatially coherent region whose motion departs from the rest; layer 0 = the
+    rest (the default: weak, undecided or isolated blocks stay in layer 0). Five block sums only.
+    Port-friendly: plain loops over blocks.
+
+    Per pair: move the score by the previous global; if no layer-1 region exists yet, cold start
+    (two groups from the per-block solutions, the spatially more compact one seeds layer 1);
+    otherwise fit d1 on the mask and d0 on its complement and add each block's evidence to its score
+    (the score decays only on pairs that bring evidence). The mask is the 3x3 mean of the score,
+    kept only where the block has L_NEIGH positive neighbours.
+    """
 
     def __init__(self, cols=COLS, rows=ROWS):
         self.cols, self.rows = cols, rows
@@ -109,13 +122,11 @@ class Layers:
         self.prev_m = None  # f64 per block, previous pair's m (for the swap check)
         # diagnostics, not part of the contract
         self.info = {}
+        self.colds = 0  # cold-start pairs since the last reset
+        self.seeded = False  # the split has been on in this shot: no more cold starts
 
     def mask(self):
         return self._mask
-
-    def _m(self, s):
-        v = 0.5 + s / (2.0 * L_SAT)
-        return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
 
     def _shift_score(self, g):
         """score(r, c) <- score(r - gy/16, c - gx/16), bilinear by hand, zero outside."""
@@ -140,6 +151,30 @@ class Layers:
                         acc += wy * wx * old[yy * cols + xx]
                 out[r * cols + c] = acc
         self.score = out
+
+    def _support(self, score):
+        """m per block: 3x3 mean of the score over L_SAT, clamped to 0..1, and 0 unless the block
+        itself is positive with at least L_NEIGH positive neighbours (isolated blocks drop out)."""
+        cols, rows = self.cols, self.rows
+        m = [0.0] * (cols * rows)
+        for r in range(rows):
+            for c in range(cols):
+                i = r * cols + c
+                if score[i] <= 0.0:
+                    continue
+                acc, k, pos = 0.0, 0, 0
+                for rr in range(max(r - 1, 0), min(r + 2, rows)):
+                    for cc in range(max(c - 1, 0), min(c + 2, cols)):
+                        j = rr * cols + cc
+                        acc += score[j]
+                        k += 1
+                        if j != i and score[j] > 0.0:
+                            pos += 1
+                if pos < L_NEIGH:
+                    continue
+                v = acc / k / L_SAT
+                m[i] = 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
+        return m
 
     def _solve(self, blocks, tex, weight):
         """Weighted sum of the normal equations of the textured blocks; residual motion."""
@@ -169,8 +204,18 @@ class Layers:
         den = dx * dx * xx + 2.0 * dx * dy * xy + dy * dy * yy
         return e(d0) - e(d1), den
 
+    def _spread(self, idx):
+        """Spatial spread of a group of blocks: trace of the covariance of (col, row)."""
+        if not idx:
+            return float("inf")
+        n = float(len(idx))
+        mc = sum(i % self.cols for i in idx) / n
+        mr = sum(i // self.cols for i in idx) / n
+        return sum((i % self.cols - mc) ** 2 + (i // self.cols - mr) ** 2 for i in idx) / n
+
     def _cold(self, blocks, tex):
-        """Split well-conditioned per-block solutions along their principal axis, then reassign."""
+        """Split well-conditioned per-block solutions along their principal axis, reassign, and
+        orient: layer 1 is the group with the smaller spatial spread (the compact one)."""
         pts = []
         for i in tex:
             xx, xy, yy, xt, yt = (float(v) for v in blocks[i])
@@ -209,29 +254,42 @@ class Layers:
             side[i] = 1.0 if v >= thr else 0.0
         member = [i for _, i in s]
         for _ in range(L_ROUNDS):
-            w1 = side
             w0 = [0.0] * len(side)
             for i in member:
                 w0[i] = 1.0 - side[i]
             d0 = self._solve(blocks, member, w0)
-            d1 = self._solve(blocks, member, w1)
+            d1 = self._solve(blocks, member, side)
             side = [0.0] * len(side)
             member = tex
             for i in tex:
                 e, _ = self._evidence(blocks[i], d0, d1)
                 side[i] = 1.0 if e > 0.0 else 0.0
-        n1 = sum(side[i] for i in tex)
+        # Spatially coherent part of each group (>= L_NEIGH same-group textured neighbours).
+        is_tex = [False] * len(side)
+        for i in tex:
+            is_tex[i] = True
+        core = ([], [])
+        for i in tex:
+            r, c = divmod(i, self.cols)
+            same = 0
+            for rr in range(max(r - 1, 0), min(r + 2, self.rows)):
+                for cc in range(max(c - 1, 0), min(c + 2, self.cols)):
+                    j = rr * self.cols + cc
+                    if j != i and is_tex[j] and side[j] == side[i]:
+                        same += 1
+            if same >= L_NEIGH:
+                core[int(side[i])].append(i)
+        flip = self._spread(core[0]) < self._spread(core[1])
+        one = core[0] if flip else core[1]
+        w1 = [0.0] * len(side)
         w0 = [0.0] * len(side)
         for i in tex:
-            w0[i] = 1.0 - side[i]
+            w0[i] = 1.0
+        for i in one:
+            w1[i], w0[i] = 1.0, 0.0
         d0 = self._solve(blocks, tex, w0)
-        d1 = self._solve(blocks, tex, side)
-        # Orientation: follow the existing score; with none, layer 0 is the larger group.
-        corr = sum(self.score[i] * (1.0 if side[i] > 0.5 else -1.0) for i in tex)
-        flip = corr < 0.0 if corr != 0.0 else n1 > len(tex) - n1
-        if flip:
-            d0, d1 = d1, d0
-        return d0, d1
+        d1 = self._solve(blocks, tex, w1)
+        return d0, d1, one
 
     def push(self, global_, blocks, cols):
         """Motion of each layer (source px); both = global while the split is off."""
@@ -239,24 +297,34 @@ class Layers:
         g = [float(global_[0]), float(global_[1])]
         if self.last_global is not None:
             self._shift_score(self.last_global)
-            self.score = [s * L_DECAY for s in self.score]
         self.last_global = g
         n = self.cols * self.rows
         tex = [i for i in range(n) if float(blocks[i][0]) + float(blocks[i][2]) >= L_MIN_TEX]
         nt = len(tex)
-        m = [self._m(s) for s in self.score]
-        conf1 = sum(1 for i in tex if m[i] >= L_CONF)
-        conf0 = sum(1 for i in tex if m[i] <= 1.0 - L_CONF)
-        cold = nt == 0 or conf1 < L_SHARE * nt or conf0 < L_SHARE * nt
+        is_tex = [False] * n
+        for i in tex:
+            is_tex[i] = True
+        m = self._support(self.score)
+        n1 = sum(1 for i in tex if m[i] >= L_CONF)
+        # Cold start only until the split first goes on in this shot; afterwards the mask persists
+        # and follows the motion (a weak pair switches the split off, it never reseeds).
+        cold = nt > 0 and n1 < L_SHARE1 * nt and not self.seeded
         d0 = d1 = [0.0, 0.0]
-        if nt:
-            if not cold:
-                d0 = self._solve(blocks, tex, [1.0 - v for v in m])
-                d1 = self._solve(blocks, tex, m)
-            else:
-                r = self._cold(blocks, tex)
-                if r is not None:
-                    d0, d1 = r
+        if cold:
+            self.colds += 1
+            r = self._cold(blocks, tex)
+            if r is not None:
+                d0, d1, one = r
+                # Seed (added, so repeated cold pairs accumulate rather than erase): the compact
+                # group leans to layer 1, every other textured block to layer 0.
+                is_one = [False] * n
+                for i in one:
+                    is_one[i] = True
+                for i in tex:
+                    self.score[i] += L_SEED if is_one[i] else -L_SEED
+        elif nt:
+            d0 = self._solve(blocks, tex, [1.0 - v for v in m])
+            d1 = self._solve(blocks, tex, m)
         dd = ((d1[0] - d0[0]) ** 2 + (d1[1] - d0[1]) ** 2) ** 0.5
         if nt and dd >= L_D_SMALL:
             for i in tex:
@@ -267,11 +335,8 @@ class Layers:
                 ev = -L_EV_CLIP if ev < -L_EV_CLIP else L_EV_CLIP if ev > L_EV_CLIP else ev
                 conf = den / (dd * dd * L_NREF)
                 conf = 1.0 if conf > 1.0 else conf
-                self.score[i] += L_GAIN * dd * conf * ev
+                self.score[i] = L_DECAY * self.score[i] + L_GAIN * dd * conf * ev
         # Textureless blocks take the mean score of their 3x3 neighbourhood (floods flat areas).
-        is_tex = [False] * n
-        for i in tex:
-            is_tex[i] = True
         src = list(self.score)
         for r in range(self.rows):
             for c in range(self.cols):
@@ -284,7 +349,7 @@ class Layers:
                         acc += src[rr * self.cols + cc]
                         k += 1
                 self.score[i] = acc / k
-        m = [self._m(s) for s in self.score]
+        m = self._support(self.score)
         if nt:
             d0 = self._solve(blocks, tex, [1.0 - v for v in m])
             d1 = self._solve(blocks, tex, m)
@@ -299,19 +364,22 @@ class Layers:
                     tot += 1
                     agree += int((m[i] > 0.5) == (self.prev_m[i] > 0.5))
         swapped = tot > 0 and agree < L_SWAP * tot
-        ok = nt > 0 and conf1 >= L_SHARE * nt and conf0 >= L_SHARE * nt and dd <= L_D_MAX and not swapped
+        ok = (nt > 0 and conf1 >= L_SHARE1 * nt and conf0 >= L_SHARE0 * nt and dd <= L_D_MAX
+              and not swapped and not cold)
         self.age = self.age + 1 if ok else 0
         self.on = self.age >= L_HOLD
-        # prev_m for the next pair is this mask moved by g: shift a copy through the score shifter.
+        self.seeded |= self.on
+        # prev_m for the next pair is this mask moved by g.
         keep = self.score
         self._shift_score(g)
-        self.prev_m = [self._m(s) for s in self.score]
+        self.prev_m = self._support(self.score)
         self.score = keep
         self.info = dict(tex=nt, conf0=conf0, conf1=conf1, cold=cold, dd=dd, swapped=swapped,
-                         r0=d0, r1=d1, m=m)
+                         r0=d0, r1=d1, m=m, colds=self.colds)
         if self.on:
             self._mask = bytes(int(round(255.0 * v)) for v in m)
-            return [[g[0] + d0[0], g[1] + d0[1]], [g[0] + d1[0], g[1] + d1[1]]]
+            b0 = [g[0] + d0[0], g[1] + d0[1]] if L_OWN0 else list(g)
+            return [b0, [g[0] + d1[0], g[1] + d1[1]]]
         self._mask = bytes(n)
         return [g, list(g)]
 
@@ -400,10 +468,11 @@ def _win(shape):
     return np.hanning(shape[0])[:, None] * np.hanning(shape[1])[None, :]
 
 
-def pc(a, b, parabolic=False):
+def pc(a, b, parabolic=False, weight=None):
     """Shift d with b(p) ~ a(p - d), phase correlation of high-passed, windowed crops.
-    Sub-pixel by an upsampled DFT of the cross-power spectrum (exact sinc peak), or parabolic."""
-    wnd = _win(a.shape)
+    Sub-pixel by an upsampled DFT of the cross-power spectrum (exact sinc peak), or parabolic.
+    `weight` (same shape, 0..1) restricts the measure to a class of pixels (information only)."""
+    wnd = _win(a.shape) if weight is None else _win(a.shape) * weight
     A = np.fft.fft2(highpass(a) * wnd)
     B = np.fft.fft2(highpass(b) * wnd)
     R = B * np.conj(A)
@@ -550,7 +619,7 @@ class CameraPath:
 # ---------------------------------------------------------------------------------------------
 
 CSV_COLUMNS = ("set,n,tag,cut,gx,gy,d0x,d0y,d1x,d1y,on,tex_blocks,conf0_blocks,conf1_blocks,"
-               "mask_ge128_blocks,mask_sum,r0x,r0y,r1x,r1y,cold")
+               "mask_ge128_blocks,mask_sum,r0x,r0y,r1x,r1y,cold,colds_in_shot")
 
 
 def run_layers(items):
@@ -563,20 +632,27 @@ def run_layers(items):
         mk = lay.mask()
         inf = lay.info
         arr = np.frombuffer(mk, np.uint8)
-        rows.append(dict(d=d, on=lay.on, mask=mk, tex=inf["tex"], conf0=inf["conf0"], conf1=inf["conf1"],
-                         ge=int((arr >= 128).sum()), msum=int(arr.sum(dtype=np.int64)), r0=inf["r0"],
-                         r1=inf["r1"], cold=inf["cold"], m=np.array(inf["m"]).reshape(ROWS, COLS),
-                         dd=inf["dd"]))
+        g = [float(it["g"][0]), float(it["g"][1])]
+        if lay.on:  # both variants of layer 0's motion, for the gate
+            d_ii = [[g[0] + inf["r0"][0], g[1] + inf["r0"][1]], d[1]]
+            d_i = [g, d[1]]
+        else:
+            d_i = d_ii = d
+        rows.append(dict(d=d, d_i=d_i, d_ii=d_ii, on=lay.on, mask=mk, tex=inf["tex"], conf0=inf["conf0"],
+                         conf1=inf["conf1"], ge=int((arr >= 128).sum()), msum=int(arr.sum(dtype=np.int64)),
+                         r0=inf["r0"], r1=inf["r1"], cold=inf["cold"], colds=inf["colds"],
+                         m=np.array(inf["m"]).reshape(ROWS, COLS), dd=inf["dd"]))
     return rows
 
 
-def write_outputs(items, res):
+def write_outputs(items, res, blocks_bin=True):
     OUT.mkdir(parents=True, exist_ok=True)
-    with open(OUT / "blocks.bin", "wb") as f:
-        f.write(b"RPVL" + struct.pack("<5I", 1, COLS, ROWS, BLOCK, len(items)))
-        for it in items:
-            f.write(struct.pack("<BBHIII2f", it["set"], it["cut"], 0, it["n"], it["fa"], it["fb"], *it["g"]))
-            f.write(np.asarray(it["blocks"], "<f4").tobytes())
+    if blocks_bin:
+        with open(OUT / "blocks.bin", "wb") as f:
+            f.write(b"RPVL" + struct.pack("<5I", 1, COLS, ROWS, BLOCK, len(items)))
+            for it in items:
+                f.write(struct.pack("<BBHIII2f", it["set"], it["cut"], 0, it["n"], it["fa"], it["fb"], *it["g"]))
+                f.write(np.asarray(it["blocks"], "<f4").tobytes())
     with open(OUT / "delta.csv", "w") as f:
         f.write(CSV_COLUMNS + "\n")
         for it, r in zip(items, res):
@@ -584,7 +660,7 @@ def write_outputs(items, res):
             f.write(f"{'pan' if it['set'] == 0 else 'clouds'},{it['n']},{it['tag']},{it['cut']},"
                     f"{it['g'][0]:.6f},{it['g'][1]:.6f},{d0x:.6f},{d0y:.6f},{d1x:.6f},{d1y:.6f},"
                     f"{int(r['on'])},{r['tex']},{r['conf0']},{r['conf1']},{r['ge']},{r['msum']},"
-                    f"{r['r0'][0]:.6f},{r['r0'][1]:.6f},{r['r1'][0]:.6f},{r['r1'][1]:.6f},{int(r['cold'])}\n")
+                    f"{r['r0'][0]:.6f},{r['r0'][1]:.6f},{r['r1'][0]:.6f},{r['r1'][1]:.6f},{int(r['cold'])},{r['colds']}\n")
 
 
 def contact_sheet(items, res, picks):
@@ -621,7 +697,57 @@ def load(heavy_log=True):
         a = pgm(it["dir"] / f"{it['tag']}.a.pgm")
         b = pgm(it["dir"] / f"{it['tag']}.b.pgm")
         it["blocks"], _ = block_sums(a, b, it["g"])
+        it["bmax"] = block_max(a)
     return items
+
+
+def load_bin():
+    """Fast path: the pairs and block sums from blocks.bin (no recomputation)."""
+    raw = open(OUT / "blocks.bin", "rb").read()
+    assert raw[:4] == b"RPVL"
+    ver, cols, rows, block, npairs = struct.unpack_from("<5I", raw, 4)
+    assert (ver, cols, rows, block) == (1, COLS, ROWS, BLOCK)
+    tags = {(it["set"], it["n"]): it["tag"] for it in pairs(PAN, "sweep.log", 0, ())
+            + pairs(CLOUDS, "gpu-tests9.log", 1, CLOUD_CUTS)}
+    off, items = 24, []
+    for _ in range(npairs):
+        st, cut, _z, n, fa, fb, gx, gy = struct.unpack_from("<BBHIII2f", raw, off)
+        off += struct.calcsize("<BBHIII2f")
+        blk = np.frombuffer(raw, "<f4", rows * cols * 5, off).reshape(rows * cols, 5)
+        off += rows * cols * 5 * 4
+        d = PAN if st == 0 else CLOUDS
+        it = dict(set=st, n=n, fa=fa, fb=fb, tag=tags[(st, n)], g=(gx, gy), cut=cut, dir=d, blocks=blk)
+        it["bmax"] = block_max(pgm(d / f"{it['tag']}.a.pgm"))
+        items.append(it)
+    return items
+
+
+def block_max(a):
+    pad = np.zeros((ROWS * BLOCK, COLS * BLOCK), np.float32)
+    pad[:H, :W] = a
+    return pad.reshape(ROWS, BLOCK, COLS, BLOCK).max(axis=(1, 3))
+
+
+CLASS_COLS = (20, 60)  # character columns (blocks) for the information classes
+
+
+def classes(it):
+    """Information classes per pair from block luma: bright interior (block max >= 200) and the
+    character's dark outline (textured, max < 150, no 8-neighbour with max >= 170), both in block
+    columns 20..59; city strips = textured blocks in the bgL / bgR columns."""
+    bm = it["bmax"]
+    tex = ((it["blocks"][:, 0] + it["blocks"][:, 2]) >= L_MIN_TEX).reshape(ROWS, COLS)
+    colsel = np.zeros((ROWS, COLS), bool)
+    colsel[:, CLASS_COLS[0]:CLASS_COLS[1]] = True
+    p = np.pad(bm, 1)
+    nb = np.max([p[1 + dy:1 + dy + ROWS, 1 + dx:1 + dx + COLS] for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                 if (dy, dx) != (0, 0)], axis=0)
+    bright = (bm >= 200) & colsel
+    outline = tex & colsel & (bm < 150) & (nb < 170)
+    city = np.zeros((ROWS, COLS), bool)
+    city[:, :300 // BLOCK] = True
+    city[:, 980 // BLOCK:] = True
+    return dict(bright=bright, outline=outline, city=city & tex)
 
 
 def region_m(mask, region, a):
@@ -634,29 +760,51 @@ def region_m(mask, region, a):
     return float((m * w).sum() / w.sum())
 
 
-def measure(items, res, verbose):
+CLS_REGION = (0, 720, CLASS_COLS[0] * BLOCK, CLASS_COLS[1] * BLOCK)
+
+
+def measure(items, res, verbose, base=None):
+    """Per pan pair: region steps, mid-pair jumps with the split off and on. `base` (a previous
+    rec of the same pairs) supplies the split-off numbers so a second variant only redoes `on`."""
     pan = [k for k, it in enumerate(items) if it["set"] == 0]
     N = len(pan)
     rec = []
-    for k in pan:
+    for j, k in enumerate(pan):
         it, r = items[k], res[k]
         a = pgm(it["dir"] / f"{it['tag']}.a.pgm")
         b = pgm(it["dir"] / f"{it['tag']}.b.pgm")
         g = it["g"]
-        row = dict(step={}, jump_off={}, jump_on={}, m={}, valid={})
+        row = dict(step={}, jump_off={}, jump_on={}, m={}, valid={}, cls_off={}, cls_on={})
+        if base is not None:
+            for key in ("step", "valid", "jump_off", "cls_off"):
+                row[key] = base[j][key]
         (d0, d1) = r["d"]
         delta = (d1[0] - d0[0], d1[1] - d0[1])
         for name, (y0, y1, x0, x1) in REGIONS.items():
-            row["step"][name] = pc(a[y0:y1, x0:x1], b[y0:y1, x0:x1])
-            # The strips lock onto still content (step ~ 0) early in the shot: no measure there.
-            row["valid"][name] = (abs(row["step"][name][0] - g[0]) < 1.0
-                                  and abs(row["step"][name][1] - g[1]) < 1.0)
-            ha, hb = halfway(a, b, (y0, y1, x0, x1), g, None, None)
-            row["jump_off"][name] = pc(ha, hb)
+            if base is None:
+                row["step"][name] = pc(a[y0:y1, x0:x1], b[y0:y1, x0:x1])
+                # The strips lock onto still content (step ~ 0) early in the shot: no measure there.
+                row["valid"][name] = (abs(row["step"][name][0] - g[0]) < 1.0
+                                      and abs(row["step"][name][1] - g[1]) < 1.0)
+                ha, hb = halfway(a, b, (y0, y1, x0, x1), g, None, None)
+                row["jump_off"][name] = pc(ha, hb)
             if r["on"]:
                 ha, hb = halfway(a, b, (y0, y1, x0, x1), d0, delta, r["mask"])
                 row["jump_on"][name] = pc(ha, hb)
                 row["m"][name] = region_m(r["mask"], (y0, y1, x0, x1), a)
+        # Information classes (not gating): jump measured over the class pixels only.
+        y0, y1, x0, x1 = CLS_REGION
+        cl = classes(it)
+        wts = {c: np.kron(cl[c].astype(np.float64), np.ones((BLOCK, BLOCK)))[y0:y1, x0:x1]
+               for c in ("bright", "outline")}
+        if base is None:
+            ha, hb = halfway(a, b, CLS_REGION, g, None, None)
+            for c, wt in wts.items():
+                row["cls_off"][c] = pc(ha, hb, weight=wt) if wt.sum() >= 4 * BLOCK * BLOCK else None
+        if r["on"]:
+            ha, hb = halfway(a, b, CLS_REGION, d0, delta, r["mask"])
+            for c, wt in wts.items():
+                row["cls_on"][c] = pc(ha, hb, weight=wt) if wt.sum() >= 4 * BLOCK * BLOCK else None
         rec.append(row)
     return pan, rec
 
@@ -719,45 +867,63 @@ def label_check(items, res, pan, rec):
             for i, k in enumerate(pan) if res[k]["on"]]
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--gate", action="store_true")
-    ap.add_argument("--quick", action="store_true", help="Layers only, no image measurement")
-    args = ap.parse_args()
-    t0 = time.time()
-    c0 = time.process_time()
-    items = load()
-    print(f"block sums: {len(items)} pairs, {time.time() - t0:.1f} s")
-    res = run_layers(items)
-    write_outputs(items, res)
+def shot_colds(items, res):
+    """Cold-start pairs per shot (a shot starts at a cut), and those after the split first went on."""
+    out, cur = [], None
+    for it, r in zip(items, res):
+        if it["cut"] or cur is None or it["set"] != cur["set"]:
+            cur = dict(set=it["set"], first=it["n"], last=it["n"], colds=0, after_on=0, seen_on=False)
+            out.append(cur)
+        cur["last"] = it["n"]
+        cur["colds"] += int(r["cold"])
+        cur["after_on"] += int(r["cold"] and cur["seen_on"])
+        cur["seen_on"] |= r["on"]
+    return out
+
+
+def layer_summary(items, res):
     pan = [k for k, it in enumerate(items) if it["set"] == 0]
     cl = [k for k, it in enumerate(items) if it["set"] == 1]
-    picks = [pan[i] for i in np.linspace(12, len(pan) - 1, 6).astype(int)]
-    contact_sheet(items, res, picks)
-    print(f"layers: {time.time() - t0:.1f} s")
+    on_pan = [res[k]["on"] for k in pan]
+    print("pan d1-d0 (y) by phase, on-pairs:",
+          [round(float(np.mean([res[k]["d_ii"][1][1] - res[k]["d_ii"][0][1] for k in pan[ph::4] if res[k]["on"]] or [0])), 3)
+           for ph in range(4)])
+    print("pan r0 / r1 (minus global, y) by phase, pairs 12+:",
+          [round(float(np.mean([res[k]["r0"][1] for k in pan[12:] if pan.index(k) % 4 == ph])), 3) for ph in range(4)],
+          [round(float(np.mean([res[k]["r1"][1] for k in pan[12:] if pan.index(k) % 4 == ph])), 3) for ph in range(4)])
+    share = {c: [] for c in ("bright", "outline", "city")}
+    n1 = []
+    for k in pan[12:]:
+        cls = classes(items[k])
+        m = res[k]["m"]
+        n1.append(int((m >= 0.5).sum()))
+        for c in share:
+            if cls[c].any():
+                share[c].append(float((m[cls[c]] >= 0.5).mean()))
+    print("pan 12+: share in layer 1 (m >= 0.5) of", {c: round(float(np.mean(v)), 3) for c, v in share.items()},
+          f"; layer-1 blocks median {int(np.median(n1))}")
+    print(f"pan on after 12: {np.mean(on_pan[12:]):.3f}; shake on {sum(res[cl[i]]['on'] for i in SHAKE)}/71; "
+          f"clouds on {sum(res[cl[i]]['on'] for i in range(74, 100))}/26; "
+          f"pairs 0-2 on {sum(res[cl[i]]['on'] for i in range(0, 3))}/3")
+    for sh in shot_colds(items, res):
+        print(f"shot {'pan' if sh['set'] == 0 else 'clouds'} {sh['first']}-{sh['last']}: cold-start pairs "
+              f"{sh['colds']}, after first on {sh['after_on']}")
+
+
+def gate_table(items, res, pan, rec):
+    cl = [k for k, it in enumerate(items) if it["set"] == 1]
     on_pan = [res[k]["on"] for k in pan]
     on_after = float(np.mean(on_pan[12:]))
     shake_on = sum(res[cl[i]]["on"] for i in SHAKE)
     clouds_on = sum(res[cl[i]]["on"] for i in range(74, 100))
     first_on = sum(res[cl[i]]["on"] for i in range(0, 3))
-    print("pan d1-d0 (y) by phase, on-pairs:",
-          [round(float(np.mean([res[k]["d"][1][1] - res[k]["d"][0][1] for k in pan[ph::4] if res[k]["on"]] or [0])), 3)
-           for ph in range(4)])
-    print("pan r0 (d0-global, y) by phase:",
-          [round(float(np.mean([res[k]["r0"][1] for k in pan[ph::4]])), 3) for ph in range(4)])
-    print(f"pan on after 12: {on_after:.3f}; shake on {shake_on}/71; clouds on {clouds_on}/26; pairs 0-2 on {first_on}/3")
-    if args.quick:
-        return 0
-    pan, rec = measure(items, res, True)
     on_idx = [i for i, k in enumerate(pan) if res[k]["on"]]
     table = []
-    jumps_ok = True
     for name in REGIONS:
         use = [i for i in on_idx if rec[i]["valid"][name]]
         on_v = np.array([np.hypot(*rec[i]["jump_on"][name]) for i in use])
         off_v = np.array([np.hypot(*rec[i]["jump_off"][name]) for i in use])
         p90, mx = float(np.percentile(on_v, 90)), float(on_v.max())
-        jumps_ok &= p90 <= 0.1
         table.append((f"jump {name} p90 (max), {len(use)} pairs", f"{p90:.3f} ({mx:.3f})", "<= 0.1",
                       f"{np.percentile(off_v, 90):.3f} ({off_v.max():.3f})", p90 <= 0.1))
     p2p_on_n, rms_on_n = shown_relative(items, res, pan, rec, True, True)
@@ -773,26 +939,65 @@ def main():
     table.append(("on, pan pairs after 12", f"{on_after * 100:.1f}%", ">= 90%", "0%", on_after >= 0.9))
     labels = label_check(items, res, pan, rec)
     swaps = len(set(labels))
-    lab_ok = swaps == 1 and labels[0][0] != labels[0][1] and labels[0][1] == labels[0][2]
+    lab_ok = bool(labels) and swaps == 1 and labels[0][0] != labels[0][1] and labels[0][1] == labels[0][2]
     table.append(("label (char, bgL, bgR) on-pairs", f"{sorted(set(labels))}", "one, char != bg", "-", lab_ok))
     table.append(("shake shot on (pairs 3-73)", f"{shake_on}/71", "0", "0", shake_on == 0))
     table.append(("clouds shot on (74-99), info", f"{clouds_on}/26", "-", "0", True))
     table.append(("pairs 0-2 on, info", f"{first_on}/3", "-", "0", True))
-    print()
-    print(f"{'criterion':40s} {'split on':22s} {'threshold':16s} {'split off':18s} pass")
+    for c in ("bright", "outline"):
+        use = [i for i in on_idx if rec[i]["cls_on"].get(c) is not None and rec[i]["cls_off"].get(c) is not None]
+        if use:
+            on_v = np.array([np.hypot(*rec[i]["cls_on"][c]) for i in use])
+            off_v = np.array([np.hypot(*rec[i]["cls_off"][c]) for i in use])
+            table.append((f"jump class {c} p90 (max), {len(use)} pairs, info",
+                          f"{np.percentile(on_v, 90):.3f} ({on_v.max():.3f})", "-",
+                          f"{np.percentile(off_v, 90):.3f} ({off_v.max():.3f})", True))
+    print(f"{'criterion':46s} {'split on':22s} {'threshold':16s} {'split off':18s} pass")
     for row in table:
-        print(f"{row[0]:40s} {row[1]:22s} {row[2]:16s} {row[3]:18s} {'yes' if row[4] else 'NO'}")
-    ok = all(r[4] for r in table)
-    # per-region jumps by phase, for the record
+        print(f"{row[0]:46s} {row[1]:22s} {row[2]:16s} {row[3]:18s} {'yes' if row[4] else 'NO'}")
     for name in REGIONS:
         print(f"jump {name} y by phase on/off:",
-              [round(float(np.mean([rec[i]['jump_on'][name][1] for i in on_idx if i % 4 == ph and rec[i]['valid'][name]])), 3) for ph in range(4)],
-              [round(float(np.mean([rec[i]['jump_off'][name][1] for i in on_idx if i % 4 == ph and rec[i]['valid'][name]])), 3) for ph in range(4)])
+              [round(float(np.mean([rec[i]['jump_on'][name][1] for i in on_idx if i % 4 == ph and rec[i]['valid'][name]] or [0])), 3) for ph in range(4)],
+              [round(float(np.mean([rec[i]['jump_off'][name][1] for i in on_idx if i % 4 == ph and rec[i]['valid'][name]] or [0])), 3) for ph in range(4)])
+    return all(r[4] for r in table)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gate", action="store_true")
+    ap.add_argument("--quick", action="store_true", help="Layers only, no image measurement")
+    ap.add_argument("--layers-only", action="store_true",
+                    help="Layers only from the existing blocks.bin (no block sums, no image measurement)")
+    args = ap.parse_args()
+    t0 = time.time()
+    c0 = time.process_time()
+    items = load_bin() if args.layers_only else load()
+    print(f"inputs: {len(items)} pairs, {time.time() - t0:.1f} s")
+    res = run_layers(items)
+    write_outputs(items, res, blocks_bin=not args.layers_only)
+    pan = [k for k, it in enumerate(items) if it["set"] == 0]
+    picks = [pan[i] for i in np.linspace(12, len(pan) - 1, 6).astype(int)]
+    contact_sheet(items, res, picks)
+    print(f"layers: {time.time() - t0:.1f} s")
+    layer_summary(items, res)
+    if args.quick or args.layers_only:
+        print(f"wall {time.time() - t0:.1f} s, cpu {time.process_time() - c0:.1f} s")
+        return 0
+    verdict = {}
+    base = None
+    for var in ("i", "ii"):
+        rv = [dict(r, d=r["d_" + var]) for r in res]
+        pan, rec = measure(items, rv, True, base)
+        base = base or rec
+        print()
+        print(f"variant ({var}): layer 0 moves by {'the global' if var == 'i' else 'its own fitted motion'}")
+        verdict[var] = gate_table(items, rv, pan, rec)
     print("measure invalid (strip locked on still content), pan pairs:",
-          {n: sum(not r["valid"][n] for r in rec) for n in REGIONS})
+          {n: sum(not r["valid"][n] for r in base) for n in REGIONS})
     print(f"wall {time.time() - t0:.1f} s, cpu {time.process_time() - c0:.1f} s")
-    print("GATE", "PASS" if ok else "FAIL")
-    return 0 if (ok or not args.gate) else 1
+    print("GATE", "PASS" if any(verdict.values()) else "FAIL",
+          {f"variant {v}": ("pass" if ok else "fail") for v, ok in verdict.items()})
+    return 0 if (any(verdict.values()) or not args.gate) else 1
 
 
 if __name__ == "__main__":
