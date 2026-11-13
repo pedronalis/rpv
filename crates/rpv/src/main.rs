@@ -238,6 +238,8 @@ struct App {
     /// Files dropped on the window on Wayland; winit takes them on X11 and Windows.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     drops: Option<rpv::dnd::Drops>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    content_type: Option<rpv::content_type::ContentType>,
     /// Files are being dragged over the window, with the episode a drop would open once the
     /// source has said which files they are.
     dragging: Option<Option<rpv::ui::Episode>>,
@@ -2133,6 +2135,20 @@ impl ApplicationHandler for App {
             // listener first.
             self.drops = Some(unsafe { rpv::dnd::Drops::new(wayland.display.as_ptr()) });
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let (Ok(display), Ok(handle)) = (
+            winit::raw_window_handle::HasDisplayHandle::display_handle(&window),
+            winit::raw_window_handle::HasWindowHandle::window_handle(&window),
+        ) && let (
+            winit::raw_window_handle::RawDisplayHandle::Wayland(display),
+            winit::raw_window_handle::RawWindowHandle::Wayland(surface),
+        ) = (display.as_raw(), handle.as_raw())
+        {
+            // SAFETY: both live until the event loop ends; `exiting` drops the hint first.
+            self.content_type = unsafe {
+                rpv::content_type::mark_game(display.display.as_ptr(), surface.surface.as_ptr())
+            };
+        }
         match gpu::Gpu::new(
             &window,
             self.opts.log_timing.is_some(),
@@ -2289,6 +2305,7 @@ impl ApplicationHandler for App {
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {
+            self.content_type = None;
             self.drops = None;
         }
     }
@@ -2388,6 +2405,8 @@ fn main() -> ExitCode {
         picker: None,
         #[cfg(all(unix, not(target_vendor = "apple")))]
         drops: None,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        content_type: None,
         dragging: None,
         hovered: None,
         paused: false,

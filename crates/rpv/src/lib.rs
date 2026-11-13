@@ -25,6 +25,8 @@ pub mod ui;
 mod test_allocation;
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
+pub mod content_type;
+#[cfg(all(unix, not(target_vendor = "apple")))]
 pub mod dnd;
 #[cfg(unix)]
 pub mod hdr_wayland;

@@ -26,6 +26,26 @@ use winit::window::Window;
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const FRAMES_IN_FLIGHT: usize = 2;
+
+/// `RPV_PRESENT_PROFILE=<csv>`: per present, its aimed time (bias applied), the bias, and when
+/// it was handed to the queue (`seq,aim_ns,bias_ns,submit_ns,queued_ns`).
+fn present_profile(seq: u64, aim: Option<u64>, bias_ns: i64, submit_ns: u64) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("RPV_PRESENT_PROFILE")?;
+        let mut f = std::fs::File::create(path).ok()?;
+        let _ = writeln!(f, "seq,aim_ns,bias_ns,submit_ns,queued_ns");
+        Some(std::sync::Mutex::new(f))
+    });
+    if let Some(f) = file
+        && let Ok(mut f) = f.lock()
+    {
+        let queued = rpv_core::clock::monotonic_ns();
+        let _ = writeln!(f, "{seq},{},{bias_ns},{submit_ns},{queued}", aim.unwrap_or(0));
+    }
+}
 const TIMING_QUEUE: u32 = 64;
 const TIMING_BATCH: usize = 16;
 const MAX_STAGES: usize = 4;
@@ -996,6 +1016,7 @@ impl Gpu {
             timings = timings.timing_infos(t);
             info = info.push(&mut timings);
         }
+        let submit_ns = rpv_core::clock::monotonic_ns();
         let result = {
             let _lock = self
                 .decode_context
@@ -1012,6 +1033,7 @@ impl Gpu {
             }
             Err(e) => return Err(e.into()),
         }
+        present_profile(self.present_id, aim, self.aim_bias_ns, submit_ns);
         let mut rows = self.collect()?;
         for row in &mut rows {
             let aimed = self.aims.remove(&row.seq);
