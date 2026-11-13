@@ -5,7 +5,10 @@
 - Provas no isolado: modo atual 9.953 quadros/0 perdas/0 cadência (igual a antes); horário respeitado (p99 0,62 ms; nenhuma imagem antes do horário). Depois das correções a máquina estava com carga 22–39 de outros projetos e a prova de 60 s piorou junto com a instalada (que piorou mais): repetição armada para quando a carga cair (`target/pacing/`).
 - **Rodada 2 aprovada (12/11 noite):** depois do "trava e sobe" na panorâmica dos 20:05, o alvo virou imagem nova no caminho uniforme (clipe 1). Seção "Rodada 2" do plano, etapas F1–F5.
 - **F1 com código pronto (feat/ritmo 36cd098 e 4405a87):** modo passo igual, `u` girando, `interp=`, espera do VRR na partida, checker com VRR (troca a ±2 ms, aprovado). Corrigido fechamento por `ERROR_OUT_OF_DATE_KHR` nos caminhos de vídeo (existe na instalada). Provas na tela atrapalhadas 3 vezes (janela de outro projeto e algo por cima do DP-4); `camera` perdeu 13 atualizações.
-- **Próximo:** F1, repetir as 3 rodadas de 60 s com o Pedro fora do PC (detalhes no plano, Rodada 2, F1).
+- **F2 feita (13/11):** "câmera: quadradinhos em cima da personagem; passo igual: uma mexida no fundo; off ok". Padrão continua `off`.
+- **F3 em curso (feat/ritmo 2e41849, 8155b53 e o commit de notas seguinte):** passo igual corrigido nas pontas do plano; câmera decide por pixel, com peso suave, o que fica parado. Player de teste: `~/dev/worktrees/rpv-ritmo/target/cpu-proof-builds/5f4561a2c9fac512/release/rpv` (13/11 13h10, de 8155b53); build sempre pelo guard do próprio worktree (o do repo principal grava no `target` errado e deixou binário velho na revisão das 11h58). Capturas e medidas limpas; a sessão do Pedro das 13h55 partiu com a tela recém-acordada (4,3 s a 60 Hz) e não vale como veredito. Detalhes no plano, Rodada 2, F3.
+- **Próximo:** F3, veredito do Pedro na panorâmica 20:06 em `camera` e `steady` com partida limpa (abrir uns 10 s antes, com ele na tela). Depois F4.
+- Estacionamento: partida depois de tela apagada (driver informa 60 Hz por segundos) · salto de até 1 px na tela no meio de cada par na personagem (`camera`) · nuvens 20:18,5 alternam liso e parado · 1º quadro leva 4–22 s no isolado · guard de tela do worktree devolve 75.
 
 ## Tela inicial — 12/11
 
