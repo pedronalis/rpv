@@ -714,8 +714,30 @@ impl Motion {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+    /// Gives back the source pictures of the syntheses the device finished. A slot otherwise
+    /// holds them until its reuse six syntheses later: with one in-between picture per source
+    /// picture, six pictures the player has dropped, out of the decoder's own pool (32 layers
+    /// for VP9). Never waits; a lost submission keeps them, as the drop does.
+    fn release_finished(&mut self) {
+        if self.uncertain {
+            return;
+        }
+        let Ok(reached) = (unsafe {
+            self.ctx
+                .device
+                .get_semaphore_counter_value(self.timeline.handle)
+        }) else {
+            return;
+        };
+        for slot in &mut self.slots {
+            if slot.value <= reached {
+                slot.held.clear();
+            }
+        }
+    }
     /// The analysis begun last, once the device finished it; never waits.
     pub fn poll(&mut self) -> Result<Option<Pair>> {
+        self.release_finished();
         let Some((_, _, _, value, stats)) = &self.pending else {
             return Ok(None);
         };

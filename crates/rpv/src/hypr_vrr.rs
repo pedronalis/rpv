@@ -6,7 +6,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,7 +21,11 @@ pub struct VrrWatch {
     /// `misc:vrr` is not 0: Hyprland turns VRR on for a fullscreen window (1 always, 2 for any
     /// fullscreen window, 3 for one marked game or video, as the player is).
     expects: Arc<AtomicBool>,
+    /// The watcher has read the window's monitor since the window landed on it.
+    read: Arc<AtomicBool>,
     monitor: Arc<Mutex<Option<String>>>,
+    /// Wakes the watcher when the window lands on another monitor.
+    wake: Arc<Condvar>,
 }
 
 impl VrrWatch {
@@ -31,7 +35,10 @@ impl VrrWatch {
         let on = Arc::new(AtomicBool::new(false));
         let monitor: Arc<Mutex<Option<String>>> = Arc::default();
         let expects = Arc::new(AtomicBool::new(false));
+        let read = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Condvar::new());
         let (flag, name, wanted_vrr) = (on.clone(), monitor.clone(), expects.clone());
+        let (has_read, woken) = (read.clone(), wake.clone());
         std::thread::Builder::new()
             .name("rpv-vrr".into())
             .spawn(move || {
@@ -50,26 +57,39 @@ impl VrrWatch {
                     if wanted != seen {
                         (seen, quick) = (wanted.clone(), QUICK_POLLS);
                     }
-                    let vrr = wanted.is_some_and(|m| {
+                    let vrr = wanted.as_deref().is_some_and(|m| {
                         query(&socket, b"monitors")
-                            .is_some_and(|text| monitor_vrr(&text, &m) == Some(true))
+                            .is_some_and(|text| monitor_vrr(&text, m) == Some(true))
                     });
-                    flag.store(vrr, Ordering::Relaxed);
+                    let Ok(current) = name.lock() else { return };
+                    // A reading counts only while the window is still on the monitor read.
+                    if *current == wanted {
+                        flag.store(vrr, Ordering::Relaxed);
+                        has_read.store(wanted.is_some(), Ordering::Relaxed);
+                    }
                     // Ends with the player: the watch is never dropped before exit.
                     if Arc::strong_count(&flag) == 1 {
                         return;
                     }
                     // Right after the window lands on a monitor, VRR is caught within 50 ms so
-                    // the first presents already pace exactly.
+                    // the first presents already pace exactly; landing on one wakes the watcher.
                     quick = if vrr { 0 } else { quick.saturating_sub(1) };
-                    std::thread::sleep(Duration::from_millis(if quick > 0 { 50 } else { 500 }));
+                    let pause = Duration::from_millis(if quick > 0 { 50 } else { 500 });
+                    if woken
+                        .wait_timeout_while(current, pause, |m| *m == wanted)
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             })
             .ok()?;
         Some(Self {
             on,
             expects,
+            read,
             monitor,
+            wake,
         })
     }
     /// The monitor the window is on (its connector name, as `DP-4`).
@@ -79,10 +99,16 @@ impl VrrWatch {
         {
             *m = monitor;
             self.on.store(false, Ordering::Relaxed);
+            self.read.store(false, Ordering::Relaxed);
+            self.wake.notify_one();
         }
     }
     pub fn on(&self) -> bool {
         self.on.load(Ordering::Relaxed)
+    }
+    /// Whether [`Self::on`] already comes from a reading of the window's monitor.
+    pub fn read(&self) -> bool {
+        self.read.load(Ordering::Relaxed)
     }
     /// Hyprland turns VRR on for the fullscreen player (read once, at start).
     pub fn expects(&self) -> bool {
