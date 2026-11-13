@@ -84,6 +84,14 @@ pub fn slots(step_ns: u64, min_refresh_ns: u64, vrr: bool) -> u32 {
 pub struct VrrSeen {
     last: Option<(u64, u64)>,
     off: u32,
+    /// The driver's refresh period in the last report, when it gave one.
+    refresh_ns: u64,
+}
+
+/// Whether two presents `delta_ns` apart are more than 0.5 ms off the `refresh_ns` grid.
+fn off_grid(delta_ns: u64, refresh_ns: u64) -> bool {
+    let d = delta_ns % refresh_ns;
+    d.min(refresh_ns - d) > 500_000
 }
 
 impl VrrSeen {
@@ -95,19 +103,26 @@ impl VrrSeen {
         if actual_ns == 0 {
             return;
         }
-        if let Some((s, a)) = self.last
-            && refresh_ns > 0
-            && refresh_ns != u64::MAX
-            && !self.live()
-        {
-            let d = actual_ns.saturating_sub(a) % refresh_ns;
-            let off = seq == s + 1 && actual_ns > a && d.min(refresh_ns - d) > 500_000;
-            self.off = if off { self.off + 1 } else { 0 };
+        if refresh_ns > 0 && refresh_ns != u64::MAX {
+            self.refresh_ns = refresh_ns;
+            if let Some((s, a)) = self.last
+                && !self.live()
+            {
+                let off = seq == s + 1 && actual_ns > a && off_grid(actual_ns - a, refresh_ns);
+                self.off = if off { self.off + 1 } else { 0 };
+            }
         }
         self.last = Some((seq, actual_ns));
     }
     pub fn live(&self) -> bool {
         self.off >= 3
+    }
+    /// Whether presents `spacing_ns` apart can ever be seen off the grid. A spacing within
+    /// 0.5 ms of a whole number of refreshes (13.903 ms against 2 × 6.944 ms at 144 Hz with
+    /// 23.976 fps) lands on the same times on the fixed grid: there is nothing to wait for.
+    /// Unknown until a report gives the refresh period.
+    pub fn can_see(&self, spacing_ns: u64) -> bool {
+        self.refresh_ns == 0 || off_grid(spacing_ns, self.refresh_ns)
     }
 }
 
@@ -120,10 +135,17 @@ const FIRST_READING: std::time::Duration = std::time::Duration::from_millis(150)
 /// Whether the first picture, drawn `waited` ago, still waits for the panel to leave its fixed
 /// grid. `vrr`: VRR is on for the window's monitor (Hyprland's watcher or the driver says so).
 /// Until it is, only the watcher's first reading is awaited: on a monitor where VRR never turns
-/// on, playing starts after [`FIRST_READING`] instead of [`SETTLE_MAX`].
-pub fn vrr_settling(waited: std::time::Duration, vrr: bool, seen: &VrrSeen) -> bool {
+/// on, playing starts after [`FIRST_READING`] instead of [`SETTLE_MAX`]. `spacing_ns`: the
+/// spacing of the presents planned, when paced exactly; one the panel cannot show off the grid
+/// (see [`VrrSeen::can_see`]) ends the wait.
+pub fn vrr_settling(
+    waited: std::time::Duration,
+    vrr: bool,
+    seen: &VrrSeen,
+    spacing_ns: Option<u64>,
+) -> bool {
     let awaited = if vrr {
-        !seen.live()
+        !seen.live() && spacing_ns.is_none_or(|s| seen.can_see(s))
     } else {
         waited < FIRST_READING
     };
@@ -210,6 +232,11 @@ impl PaceClock {
     /// The media instant of the last present planned.
     pub fn last_media(&self) -> Option<i64> {
         self.last.map(|l| l.media_ns)
+    }
+    /// The spacing of the last present planned from the one before (paused or starting, the
+    /// spacing the presents keep).
+    pub fn last_spacing(&self) -> Option<u64> {
+        self.last.map(|l| l.interval_ns)
     }
 
     /// Plans the next present. `audio_ns` is the audio clock read at `now_ns`; `earliest_ns`
@@ -462,23 +489,55 @@ mod tests {
         let ms = Duration::from_millis;
         let mut seen = VrrSeen::default();
         // A monitor where VRR never turns on (HDMI-A-4): only the first reading is awaited.
-        assert!(vrr_settling(ms(0), false, &seen));
-        assert!(vrr_settling(ms(149), false, &seen));
-        assert!(!vrr_settling(ms(150), false, &seen));
-        assert!(!vrr_settling(ms(400), false, &seen));
+        assert!(vrr_settling(ms(0), false, &seen, None));
+        assert!(vrr_settling(ms(149), false, &seen, None));
+        assert!(!vrr_settling(ms(150), false, &seen, None));
+        assert!(!vrr_settling(ms(400), false, &seen, None));
         // VRR on (DP-4): the wait lasts until the panel leaves the grid, at most 500 ms.
-        assert!(vrr_settling(ms(149), true, &seen));
-        assert!(vrr_settling(ms(499), true, &seen));
-        assert!(!vrr_settling(ms(500), true, &seen));
+        assert!(vrr_settling(ms(149), true, &seen, None));
+        assert!(vrr_settling(ms(499), true, &seen, None));
+        assert!(!vrr_settling(ms(500), true, &seen, None));
         const R: u64 = 6_066_231;
         for seq in 0..4 {
             seen.observe(seq, 1_000_000_000 + seq * 13_902_778, R);
         }
         assert!(seen.live());
-        assert!(!vrr_settling(ms(300), true, &seen));
+        assert!(!vrr_settling(ms(300), true, &seen, None));
         // VRR turning off again ends the wait past the first reading.
         seen.reset();
-        assert!(!vrr_settling(ms(300), false, &seen));
+        assert!(!vrr_settling(ms(300), false, &seen, None));
+    }
+
+    #[test]
+    fn a_spacing_on_the_grid_has_nothing_to_wait_for() {
+        let at = std::time::Duration::from_millis(100);
+        const STEP: u64 = 41_708_333;
+        let spacing = |r: u64| STEP / u64::from(slots(STEP, r, true));
+        // 144 Hz (exact and the XG32V) and 240 Hz with 23.976 fps: 13.903 ms and 8.342 ms, within
+        // 0.014 ms of two refreshes.
+        for r in [6_944_444, XG32V, 4_166_667] {
+            let s = spacing(r);
+            let mut seen = VrrSeen::default();
+            // Before a report gives the refresh period, the wait goes on.
+            assert!(vrr_settling(at, true, &seen, Some(s)));
+            // Under VRR the presents land exactly `s` apart and are never seen off the grid.
+            for seq in 0..40 {
+                seen.observe(seq, 1_000_000_000 + seq * s, r);
+            }
+            assert!(!seen.live(), "{r}");
+            assert!(!seen.can_see(s), "{r}");
+            assert!(!vrr_settling(at, true, &seen, Some(s)), "{r}");
+        }
+        // The M32Q's 13.903 ms is 1.77 ms off its 6.066 ms grid: the wait lasts until it is seen.
+        let s = spacing(M32Q);
+        let mut seen = VrrSeen::default();
+        seen.observe(0, 1_000_000_000, M32Q);
+        assert!(seen.can_see(s));
+        assert!(vrr_settling(at, true, &seen, Some(s)));
+        for seq in 1..4 {
+            seen.observe(seq, 1_000_000_000 + seq * s, M32Q);
+        }
+        assert!(!vrr_settling(at, true, &seen, Some(s)));
     }
 
     const M32Q: u64 = 6_066_232;

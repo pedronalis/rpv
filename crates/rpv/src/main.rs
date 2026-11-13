@@ -1323,11 +1323,14 @@ impl App {
         if self.preroll {
             self.preroll_since.get_or_insert_with(Instant::now);
         }
+        // The spacing of the presents paced so far (the last frame's): one the panel shows on
+        // the same times with or without VRR has nothing to wait for.
+        let spacing = self.pace_exact.then(|| self.pace.last_spacing()).flatten();
         let vrr_settling = self.preroll
             && vrr_expected
-            && self
-                .preroll_since
-                .is_some_and(|t| rpv::pacing::vrr_settling(t.elapsed(), caps.vrr, &self.vrr_seen));
+            && self.preroll_since.is_some_and(|t| {
+                rpv::pacing::vrr_settling(t.elapsed(), caps.vrr, &self.vrr_seen, spacing)
+            });
         if exact.is_some() != self.pace_exact {
             self.pace_exact = exact.is_some();
             self.pace.reset();
