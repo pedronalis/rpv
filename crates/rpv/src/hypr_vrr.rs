@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+/// Quick polls (50 ms) after the window lands on a monitor: two seconds.
+const QUICK_POLLS: u32 = 40;
+
 /// Polls Hyprland on its own thread; the present loop only reads a flag.
 pub struct VrrWatch {
     on: Arc<AtomicBool>,
@@ -28,8 +31,12 @@ impl VrrWatch {
         std::thread::Builder::new()
             .name("rpv-vrr".into())
             .spawn(move || {
+                let (mut seen, mut quick) = (None, 0u32);
                 loop {
                     let wanted = name.lock().ok().and_then(|n| n.clone());
+                    if wanted != seen {
+                        (seen, quick) = (wanted.clone(), QUICK_POLLS);
+                    }
                     let vrr = wanted.is_some_and(|m| {
                         query(&socket).is_some_and(|text| monitor_vrr(&text, &m) == Some(true))
                     });
@@ -38,7 +45,10 @@ impl VrrWatch {
                     if Arc::strong_count(&flag) == 1 {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    // Right after the window lands on a monitor, VRR is caught within 50 ms so
+                    // the first presents already pace exactly.
+                    quick = if vrr { 0 } else { quick.saturating_sub(1) };
+                    std::thread::sleep(Duration::from_millis(if quick > 0 { 50 } else { 500 }));
                 }
             })
             .ok()?;

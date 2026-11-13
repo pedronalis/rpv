@@ -37,29 +37,43 @@ impl Mode {
         }
     }
 
-    /// The shortest spacing between presents, when this mode paces exactly on `caps`. Under
-    /// VRR it is two scanouts: a compositor's extra scanout (a panel ticking under the
-    /// fullscreen window) then delays a present by up to its spacing's slack instead of a whole
-    /// refresh, and Hyprland's commit timing, which releases a commit due within one refresh of
-    /// the last flip at once, no longer moves every other present early.
+    /// The shortest refresh period to pace against, when this mode paces exactly on `caps`.
     pub fn exact(self, caps: PresentCaps) -> Option<u64> {
         let usable = caps.absolute && caps.monotonic && caps.min_refresh_ns > 0;
-        let floor = caps.min_refresh_ns * if caps.vrr { 2 } else { 1 };
         match self {
             Mode::Nearest => None,
-            Mode::Auto => (usable && caps.vrr).then_some(floor),
-            Mode::Exact => usable.then_some(floor),
+            Mode::Auto => (usable && caps.vrr).then_some(caps.min_refresh_ns),
+            Mode::Exact => usable.then_some(caps.min_refresh_ns),
         }
     }
 }
 
-/// The most presents of one source frame lasting `step_ns` that stay at least `min_refresh_ns`
-/// apart: the largest `m ≥ 1` with `step_ns / m ≥ min_refresh_ns`.
-pub fn slots(step_ns: u64, min_refresh_ns: u64) -> u32 {
+/// Longest spacing under VRR: past it a late present nears the panel's lowest rate (48 Hz,
+/// 20.8 ms), where the panel rescans on its own and the present waits a whole scanout more.
+const MAX_SPACING_NS: u64 = 16_900_000;
+/// Least slack over the shortest refresh when a frame takes one more present to stay under
+/// [`MAX_SPACING_NS`].
+const VRR_SLACK_NS: u64 = 3_000_000;
+
+/// How many presents show one source frame lasting `step_ns`. On a fixed refresh, the most
+/// that stay `min_refresh_ns` apart. Under VRR, the most that stay two scanouts apart: an
+/// extra compositor scanout (a panel ticking under the fullscreen window) then delays a present
+/// by its slack instead of a whole refresh, and Hyprland's commit timing, which releases at once
+/// a commit due within one refresh of the last flip, no longer moves every other present early.
+pub fn slots(step_ns: u64, min_refresh_ns: u64, vrr: bool) -> u32 {
     if min_refresh_ns == 0 {
         return 1;
     }
-    (step_ns / min_refresh_ns).clamp(1, u32::MAX as u64) as u32
+    if !vrr {
+        return (step_ns / min_refresh_ns).clamp(1, u32::MAX as u64) as u32;
+    }
+    let n = (step_ns / (2 * min_refresh_ns)).max(1);
+    let n = if step_ns / n > MAX_SPACING_NS && step_ns / (n + 1) >= min_refresh_ns + VRR_SLACK_NS {
+        n + 1
+    } else {
+        n
+    };
+    n.min(u32::MAX as u64) as u32
 }
 
 /// The source frame on screen: its timestamp and the next frame's, when decoded.
@@ -116,6 +130,8 @@ pub struct PaceClock {
     seen: Option<(i64, i64)>,
     reanchors: u64,
     late: u64,
+    /// The screen runs variable refresh (see [`slots`]).
+    pub vrr: bool,
 }
 
 impl PaceClock {
@@ -159,7 +175,7 @@ impl PaceClock {
         if self.step_ns == 0 {
             self.step_ns = DEFAULT_STEP_NS;
         }
-        let n = slots(self.step_ns as u64, min_refresh_ns);
+        let n = slots(self.step_ns as u64, min_refresh_ns, self.vrr);
         let step = self.step_ns as f64 / n as f64;
         let ideal = |media_ns: i64| (now_ns as i64 + (media_ns - audio_ns)).max(0) as u64;
 
@@ -358,7 +374,8 @@ mod tests {
     #[test]
     fn slots_match_the_table() {
         let fps = |n: f64, d: f64| ((1e9 * d / n).round()) as u64;
-        let cases = [
+        // Fixed refresh: the most presents a refresh apart.
+        let fixed = [
             (fps(24000.0, 1001.0), 6, 6),
             (ns(25.0), 6, 5),
             (fps(30000.0, 1001.0), 5, 4),
@@ -366,17 +383,36 @@ mod tests {
             (fps(60000.0, 1001.0), 2, 2),
             (55_000_000, 9, 7),
         ];
-        for (step, m32q, xg32v) in cases {
-            assert_eq!(slots(step, M32Q), m32q, "{step} M32Q");
-            assert_eq!(slots(step, XG32V), xg32v, "{step} XG32V");
-            // The largest count whose spacing is at least the shortest refresh.
-            assert!(step / m32q as u64 >= M32Q && step / (m32q as u64 + 1) < M32Q);
+        for (step, m32q, xg32v) in fixed {
+            assert_eq!(slots(step, M32Q, false), m32q, "{step} M32Q");
+            assert_eq!(slots(step, XG32V, false), xg32v, "{step} XG32V");
         }
-        let hz = |step: u64, min| slots(step, min) as f64 * 1e9 / step as f64;
-        assert!((hz(fps(24000.0, 1001.0), M32Q) - 143.856).abs() < 0.01);
-        assert!((hz(ns(25.0), XG32V) - 125.0).abs() < 0.01);
-        assert_eq!(slots(1_000, 0), 1);
-        assert_eq!(slots(1_000, 2_000), 1);
+        // VRR: two scanouts apart, never spaced past 16.9 ms when one more present fits.
+        let vrr = [
+            (fps(24000.0, 1001.0), 3, 3),
+            (ns(24.0), 3, 3),
+            (ns(25.0), 3, 3),
+            (fps(30000.0, 1001.0), 2, 2),
+            (ns(50.0), 2, 2),
+            (fps(60000.0, 1001.0), 1, 1),
+            (ns(120.0), 1, 1),
+            (55_000_000, 4, 4),
+            (22_000_000, 2, 2),
+        ];
+        for (step, m32q, xg32v) in vrr {
+            assert_eq!(slots(step, M32Q, true), m32q, "{step} M32Q VRR");
+            assert_eq!(slots(step, XG32V, true), xg32v, "{step} XG32V VRR");
+            for (min, n) in [(M32Q, m32q), (XG32V, xg32v)] {
+                let spacing = step / n as u64;
+                assert!(spacing <= MAX_SPACING_NS || step < 2 * min, "{step} {min}");
+                assert!(n == 1 || spacing >= min + VRR_SLACK_NS, "{step} {min}");
+            }
+        }
+        let hz = |step: u64, min| slots(step, min, true) as f64 * 1e9 / step as f64;
+        assert!((hz(fps(24000.0, 1001.0), M32Q) - 71.928).abs() < 0.01);
+        assert!((hz(ns(50.0), XG32V) - 100.0).abs() < 0.01);
+        assert_eq!(slots(1_000, 0, true), 1);
+        assert_eq!(slots(1_000, 2_000, false), 1);
     }
 
     #[test]
@@ -387,9 +423,7 @@ mod tests {
             vrr: true,
             min_refresh_ns: M32Q,
         };
-        assert_eq!(Mode::Auto.exact(caps), Some(2 * M32Q));
-        // 23.976 under VRR: 3 presents a frame (71.93 Hz), each a full scanout clear of the next.
-        assert_eq!(slots(41_708_333, 2 * M32Q), 3);
+        assert_eq!(Mode::Auto.exact(caps), Some(M32Q));
         assert_eq!(Mode::Nearest.exact(caps), None);
         let fixed = PresentCaps { vrr: false, ..caps };
         assert_eq!(Mode::Auto.exact(fixed), None);

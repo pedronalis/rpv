@@ -1314,6 +1314,7 @@ impl App {
                 } else {
                     gpu.presentation_target_ns()
                 };
+                self.pace.vrr = caps.vrr;
                 let slot = self.pace.next(
                     now,
                     to_ns(clock),
