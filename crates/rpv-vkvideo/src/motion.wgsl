@@ -226,40 +226,83 @@ fn b_luma(q: vec2<f32>) -> f32 {
  let p11 = textureLoad(b_y, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
  return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
 }
-// Whether the drawing around flow point qf stays in place on screen from a to b, rather than
-// travelling with the camera: a mouth that changes on a face in a pan travels with the face (holding
-// it alone tears squares out of the face); a caption still over the pan stays.
-fn stays(qf: vec2<f32>) -> bool {
- let s = f32(pc.scale);
- let g = global_flow() * s;
+// How much output point p shows something that stays on screen (a at p) rather than something the
+// camera brings there (a at pa), 0 to 1: each guess is checked against b in a 5 px square, pixel by
+// pixel, so the line between a still figure and the panning background follows the drawing, not the
+// 4 px grid. Flat areas look the same either way and go with the camera. Between clear wins the two
+// guesses mix: they lie a camera step apart, so a doubtful lip reads soft instead of torn.
+fn stays_at(p: vec2<f32>, pa: vec2<f32>) -> f32 {
+ let g = global_flow() * f32(pc.scale);
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let c = vec2<i32>(floor(qf * s));
+ let c = vec2<i32>(floor(p));
+ let ca = vec2<i32>(floor(pa));
  var still = 0.0;
  var carried = 0.0;
- for (var y = -4; y < 4; y++) {
-  for (var x = -4; x < 4; x++) {
-   let p = clamp(c + vec2<i32>(x, y), vec2<i32>(0), m);
-   let a = textureLoad(a_y, p, 0).x;
-   let q = vec2<f32>(p) + 0.5;
-   still += abs(a - b_luma(q));
-   carried += abs(a - b_luma(q + g));
+ for (var y = -2; y <= 2; y++) {
+  for (var x = -2; x <= 2; x++) {
+   let d = vec2<i32>(x, y);
+   let q = clamp(c + d, vec2<i32>(0), m);
+   still += abs(textureLoad(a_y, q, 0).x - textureLoad(b_y, q, 0).x);
+   let qa = clamp(ca + d, vec2<i32>(0), m);
+   carried += abs(textureLoad(a_y, qa, 0).x - b_luma(vec2<f32>(qa) + 0.5 + g));
   }
  }
- return still < carried;
+ return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
 }
-// Once per pair: bit 1 of each vector's evidence word = its neighbourhood in a moves on its own and
-// stays on screen.
+// Whether a layer moving on its own is near flow point qf (its cell or a neighbour).
+fn near_layer(qf: vec2<f32>) -> bool {
+ let c = vec2<i32>(floor(qf / f32(pc.grid)));
+ let size = flow_size();
+ for (var j = -1; j <= 1; j++) {
+  for (var i = -1; i <= 1; i++) {
+   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
+   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 2u) != 0u) { return true; }
+  }
+ }
+ return false;
+}
+// How near flow point qf is to a layer moving on its own, 0 to 1: near_layer blended between the
+// four nearest cell centres, so the area that may hold has no 4 px square edge.
+fn layer_share(qf: vec2<f32>) -> f32 {
+ let g = f32(pc.grid);
+ let u = qf / g - 0.5;
+ let i = floor(u);
+ let f = u - i;
+ let n00 = select(0.0, 1.0, near_layer((i + 0.5) * g));
+ let n10 = select(0.0, 1.0, near_layer((i + vec2<f32>(1.5, 0.5)) * g));
+ let n01 = select(0.0, 1.0, near_layer((i + vec2<f32>(0.5, 1.5)) * g));
+ let n11 = select(0.0, 1.0, near_layer((i + 1.5) * g));
+ return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
+}
+// Whether a whole layer around flow point qf moves on its own: 17 of the 25 nearest vectors (a
+// 20 px square of source at 720p) agree both ways and differ from the camera. A caption or a figure
+// is that large; a mouth or an eye changing on a panning face is a thin strip, and holding its cells
+// while the face travels tears squares out of the face.
+fn layer_alone(qf: vec2<f32>) -> bool {
+ let g = global_flow();
+ let c = vec2<i32>(floor(qf / f32(pc.grid)));
+ let size = flow_size();
+ var votes = 0u;
+ for (var j = -2; j <= 2; j++) {
+  for (var i = -2; i <= 2; i++) {
+   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
+   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
+   let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
+   let f = raw_flow(0u, pf);
+   let b = raw_flow(1u, pf + f);
+   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD) { votes += 1u; }
+  }
+ }
+ return votes >= 17u;
+}
+// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own.
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
  let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
- evidence[i] = (evidence[i] & 1u) | select(0u, 2u, moves_alone(0u, pf) && stays(pf));
-}
-fn alone(qf: vec2<f32>) -> bool {
- let i = clamp(vec2<i32>(floor(qf / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
- return (evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)] & 2u) != 0u;
+ evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf));
 }
 // Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
 fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
@@ -275,11 +318,14 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
  if (pc.local == 0u) {
   // Camera only: what moves with the camera moves rigidly by the camera's motion, so grain and
-  // line art travel as one piece; what moves on its own stays as drawn (flagged z < 0).
-  if (alone(p / f32(pc.scale))) { return vec3<f32>(p, -1.0); }
+  // line art travel as one piece; what moves on its own stays as drawn (z < 0).
   let g = global_flow() * f32(pc.scale);
+  let pa = p - pc.alpha * g - shift;
+  // z = minus the share of the drawing held where it is (a at p).
+  let share = layer_share(p / f32(pc.scale));
+  let held = select(0.0, share * stays_at(p, pa), share > 0.0);
   let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
-  return vec3<f32>(p + carried - shift, 0.0);
+  return vec3<f32>(p + carried - shift, -held);
  }
  let q = p + to_frame(frame, p);
  let c = check(frame, q);
@@ -297,7 +343,11 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
  // Held drawing: the picture the file shows at this instant, a, until b's own time.
- if (first.z < 0.0) { return sample(0u, plane, p); }
+ if (first.z < 0.0) {
+  let held = sample(0u, plane, p);
+  if (first.z <= -1.0) { return held; }
+  return mix(sample(near, plane, first.xy), held, -first.z);
+ }
  let d_near = min(pc.alpha, 1.0 - pc.alpha);
  if (first.z * d_near <= 0.5) { return sample(near, plane, first.xy); }
  let second = source(1u - near, p);

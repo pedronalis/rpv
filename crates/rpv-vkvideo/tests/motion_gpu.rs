@@ -188,6 +188,24 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     println!("shift: background vs a(x−1) {:.1}, vs a {:.1}; box {:.1}", bg_sum.0, bg_sum.1, box_sum);
     assert!(bg_sum.0 < bg_sum.1 * 0.2, "background did not follow the correction");
     assert!(box_sum / 256.0 / full < 0.01, "box followed the camera correction");
+
+    // Camera mode: the still box is a whole layer, held as drawn; the background travels.
+    let cam = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], false).unwrap();
+    let (_, got) = luma(&cam);
+    let at = |x0: usize, y0: usize, size: usize, want: &dyn Fn(usize, usize) -> f32| {
+        let mut sum = 0.0;
+        for y in y0..y0 + size {
+            for x in x0..x0 + size {
+                sum += (got[y * w + x] - want(x, y)).abs();
+            }
+        }
+        sum / (size * size) as f32
+    };
+    let box_err = at(110, 90, 16, &|x, y| la[y * w + x]);
+    let bg_err = at(700, 400, 64, &bg);
+    println!("camera mode: box {box_err:.1}, background {bg_err:.1} (a {a_err:.1})");
+    assert!(box_err / full < 0.01, "camera mode moved the still box: {box_err}");
+    assert!(bg_err < a_err * 0.5, "camera mode left the background behind");
 }
 
 /// The real pan (Bokurano 18, 20:05): the camera motion of every pair matches a CPU block search.
