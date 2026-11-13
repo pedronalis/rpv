@@ -163,3 +163,63 @@ Conferido na aprovação: driver 620.70.06 com `presentAtAbsoluteTime = true`; `
   - Revisão de código (alta, a2c57dc..b0cdff3), corrigido: troca de device (qualidade/deband) recriava o grafo mas mantinha o motor no device antigo; instante do quadro reaproveitado em 4K registrado com o horário novo; estatísticas sem espera formal no contador do fluxo; nível de qualidade do fluxo escolhido pelo intervalo da tela em vez do da fonte (agora o mesmo das provas da I2); `--interp` contava par atrasado na abertura; pausar jogava fora os pares analisados; aviso e painel diziam "ligada" com a qualidade de imagem desligada ("Indisponível"); desligar mantinha a memória do motor.
   - Prova depois da revisão: 0 pares atrasados, desvio do áudio 3,3 ms, passo do instante 0,03 ms (medido em atualizações inteiras: um present atrasado do compositor não é do player); 2 perdas nos primeiros 0,3 s depois de abrir, 0 no resto do minuto (sem interpolação: 1 perda no minuto).
   - Acabamento (I3): 2 perdas na abertura; o primeiro `u` de um arquivo prepara o motor dentro da atualização (pausa curta); envio de 4K de 10 bits copia duas vezes na CPU.
+
+## Rodada 2 — panorâmica lisa: o que sobra depois do VRR (12/11)
+
+O Pedro viu a panorâmica dos 20:05 com o ritmo novo: "trava e sobe, trava e sobe". O ritmo da tela já está certo (164 de 166 trocas a menos de 1 ms do ideal, VRR, 3 por quadro). O "trava e sobe" está no arquivo: passo desigual desenhado (4,7 · 4,7 · 6,3 · 9,5 px) e 24 imagens por segundo paradas 42 ms cada.
+
+| Cenário (panorâmica 20:06, erro contra movimento uniforme) | Erro rms | Pico a pico |
+|---|---|---|
+| Antes de hoje (165 Hz fixo, tranco 6/7) | 2,34 px | 11,5 px |
+| Hoje (VRR, ritmo exato): o teto sem mexer na imagem | 1,83 px | 6,3 px |
+| Passos igualados, sem imagens novas (clipe 4) | não medido | não medido |
+| Imagens novas pelo tempo do arquivo (clipe 3) | 1,21 px | 5,4 px |
+| Imagens novas no caminho uniforme (clipe 1) | ~0 | ~0 |
+
+O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3); falta ligá-lo ao ritmo novo, provar no M32Q e o Pedro julgar.
+
+### Contratos (Rodada 2)
+
+**Regra de ritmo com interpolação**
+- Interpolação ligada e disponível: uma imagem por atualização na taxa máxima da tela (164,85 Hz no M32Q), pelo caminho `nearest` já provado (`SelectionClock`). O VRR do Hyprland continua ligado; o player só deixa de pedir horário.
+- Interpolação desligada, indisponível ou caída por orçamento: ritmo exato com VRR, como hoje (3 por quadro em 23,976).
+- Ponto único da decisão: `main.rs`, onde se calcula `exact`. Trocar de modo zera `pace`, `interp` e `selection_clock`.
+- Plano B, só se a F1 mostrar atualizações perdidas a 165 Hz com VRR: ritmo exato com 6 por quadro (143,86 Hz) enquanto a interpolação constrói.
+
+**Modo "passo igual"**
+- `--interp steady` e `Mode::Steady` em `interp.rs`: cada quadro do arquivo aparece inteiro, sem imagem nova entre dois quadros; só é deslocado para o caminho uniforme da câmera (`CameraPath::shift` no instante do próprio quadro, α = 0).
+- Ritmo: exato com VRR, igual ao modo desligado. Segurar: as mesmas regras (corte, repetido, intervalo > 125 ms, câmera parada).
+
+**Tecla e configuração**
+- `u` gira: desligada → passo igual → câmera. O aviso mostra o nome do modo.
+- `rpv.conf`: `interp=off|steady|camera|all`. Padrão `off` até a F2.
+
+**Partida**
+- Em tela cheia num monitor onde o Hyprland liga VRR, o player segura a primeira imagem até saber se o VRR ligou, no máximo 500 ms.
+
+**Checker com VRR**
+- `rpv-timing-check --exact` com VRR mede o que o olho vê: intervalo entre trocas de quadro a ±1 ms do passo em 99,5 % das trocas, máximo 5 ms; contagem por quadro constante. As réguas de "atualização sem quadro novo" e de vblank não se aplicam com VRR. O CSV não muda.
+
+### Etapas (Rodada 2)
+
+- [ ] F1. Juntar interpolação e ritmo, e deixar a prova verde. Regra de ritmo, modo `steady`, `u` girando, partida, checker com VRR.
+  - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv --lib` (~1 min); 3 rodadas de 60 s no M32Q, Bokurano 18 a partir de 20:00, uma por modo, com `--log-timing` e `RPV_INTERP_PROFILE`: desligada `--fps 23.976 --exact` verde; `steady` o mesmo + 0 pares atrasados; `camera` `--fps 164.847 --interp` verde, 0 pares atrasados, 0 atualizações perdidas depois do 1º segundo.
+  - Custo: ~1 sessão; ~3 min da tela do Pedro; ~2 min de CPU.
+- [ ] F2. O Pedro julga na tela (o I4): 20:05, 18:13 (camada parada) e personagem andando sem câmera, girando com `u`. Pronto = ele escolhe o padrão de `interp` para anime. ~5 min da tela.
+- [ ] F3. Uma rodada de acabamento só no que ele apontar na F2 (reproduzir com `motion_gpu.rs`, corrigir a causa maior, medir antes e depois). Não existe se a F2 sair limpa.
+- [ ] F4. 🔍 `/code-review` de `pacing.rs`, `hypr_vrr.rs`, `content_type.rs`, `gpu.rs`, `interp.rs`, `motion.rs`; merge em `main`; instalar; origem no handoff; reescrever o `handoff.md`. Prova: Bokurano 18 no instalado, 60 s, checker verde no padrão escolhido.
+- [ ] F5. Filme (Videodrome): `camera` contra `all`. Decide o padrão para filme. ~5 min da tela.
+- [ ] N1 continua fechada: só se F2 e F3 não satisfizerem, com orçamento (~US$ 50–150 por rodada) e o sim do Pedro.
+
+### Riscos (Rodada 2)
+
+- A 165 Hz com VRR, um redesenho extra do Hyprland pode derrubar uma atualização; a F1 mede; plano B acima.
+- Girar `u` troca o modo de ritmo e dá um soquinho único na troca (aceito).
+- Camada parada (18:13): nunca vista na tela; borda tremendo vira item da F3.
+- Imagem até ±19 ms fora do tempo do arquivo numa panorâmica desigual: preço do caminho uniforme, aceito no `--interp`.
+- Fonte 4K: uma imagem nova a cada 2 atualizações (já implementado).
+
+### Decisões (Rodada 2)
+
+- Tomadas: o alvo é o clipe 1, não mais ajuste de ritmo (teto 1,83 px); interpolação usa a taxa máxima pelo caminho provado (165 contra 144 imagens/s); entra o "passo igual" sem pixel inventado (pedido de "o mais vanilla possível"; clipe 4 também ficou mais liso); padrão desligado até a F2; uma rodada de acabamento guiada só pelo que ele apontar.
+- Descartadas: mais ajuste de VRR/Hyprland para esta queixa; um present por quadro a 24 Hz (abaixo de 48 Hz); mexer na barra Noctalia ou no cursor; mistura de quadros vizinhos (borra o grão); biblioteca pronta e rede neural agora.
