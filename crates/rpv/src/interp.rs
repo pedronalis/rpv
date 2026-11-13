@@ -236,9 +236,14 @@ impl Interp {
             && last.pair == a
             && (self.mode == Mode::Steady || !self.refreshes.is_multiple_of(stride))
         {
-            // The picture reused shows its own instant, not this refresh's.
+            // The picture reused shows its own instant, not this refresh's; steady shows the
+            // file's own picture (a repeated drawing reuses the first one's).
             self.last_step = last.step;
-            self.last_instant_ns = Some(last.instant);
+            self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                t_ns
+            } else {
+                last.instant
+            });
             return (Some(Frame::Gpu(last.frame.clone())), Kind::Interp);
         }
         let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
@@ -254,7 +259,11 @@ impl Interp {
         ) {
             Ok(frame) => {
                 self.last_step = (alpha, shift);
-                self.last_instant_ns = Some(instant);
+                self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                    t_ns
+                } else {
+                    instant
+                });
                 self.last = Some(Built {
                     pair: a,
                     frame: frame.clone(),

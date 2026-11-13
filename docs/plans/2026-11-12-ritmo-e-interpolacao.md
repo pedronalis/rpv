@@ -214,6 +214,11 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
     - `camera`: 3.564 imagens novas, 0 pares atrasados, mas 13 atualizações perdidas em grupos (6 s, 36 s ×7, 47 s ×3, 54 s) e saltos de A/V acima de 10 ms: checker `--interp` reprovado. Não deu para separar perturbação de fora do risco "redesenho do Hyprland a 165 Hz com VRR" (plano B).
     - Desligada: de novo atrapalhada (VRR desligado pelo Hyprland com a janela em tela cheia e paradas de até 455 ms, sinal de algo por cima no DP-4).
     - Próximo: repetir as 3 rodadas com o Pedro fora do PC; se a `camera` limpa ainda perder atualizações, aplicar o plano B.
+  - **13/11 ~07h50, no Hyprland isolado (165 Hz fixo, sem VRR; `target/f1-iso/`), a pedido do Pedro.** Depois do 1º segundo:
+    - `off`: 0 perdidas, cadência certa. `steady`: 0 perdidas, 0 pares atrasados, 3.287 imagens deslocadas (registro corrigido: grava o tempo do quadro do arquivo, não o do desenho repetido).
+    - `camera`: 3.186 imagens novas, 0 pares atrasados, A/V 6,7 ms; um tropeço aos 6,1 s (início da panorâmica de 20:06): 1 perdida e ~10 instantes até 5 ms fora em 0,15 s. Cada par novo custa ~1 ms de processador ali (classificação); o relógio de escolha se reajusta 4 vezes.
+    - Partida (todos os modos): nos primeiros 0,02 s, 1–2 perdidas e a primeira troca 16–30 ms adiantada; não deu para comparar com a instalada (o guarda cedeu 3 vezes ao Pedro usando o PC).
+    - No M32Q, a `camera` também perdeu em grupos aos 36 e 47 s; com VRR a 165 Hz isso não se repetiu no isolado, que não tem VRR. Fica para a F2 dizer se é visível.
 - [ ] F2. O Pedro julga na tela (o I4): 20:05, 18:13 (camada parada) e personagem andando sem câmera, girando com `u`. Pronto = ele escolhe o padrão de `interp` para anime. ~5 min da tela.
 - [ ] F3. Uma rodada de acabamento só no que ele apontar na F2 (reproduzir com `motion_gpu.rs`, corrigir a causa maior, medir antes e depois). Não existe se a F2 sair limpa.
 - [ ] F4. 🔍 `/code-review` de `pacing.rs`, `hypr_vrr.rs`, `content_type.rs`, `gpu.rs`, `interp.rs`, `motion.rs`; merge em `main`; instalar; origem no handoff; reescrever o `handoff.md`. Prova: Bokurano 18 no instalado, 60 s, checker verde no padrão escolhido.

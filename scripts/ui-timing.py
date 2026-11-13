@@ -79,8 +79,11 @@ def main():
     parser.add_argument('--pacing', choices=['auto', 'nearest', 'exact'],
                         help='passed to the player; exact also runs the exact-pacing check')
     parser.add_argument('--file', type=Path, help='another media file instead of the episode')
-    parser.add_argument('--interp', choices=['off', 'camera', 'all'],
-                        help='in-between pictures on; checks them instead of the source cadence')
+    parser.add_argument('--interp', choices=['off', 'steady', 'camera', 'all'],
+                        help='in-between pictures on; checks them instead of the source cadence '
+                             '(steady builds none: the source cadence and no late pair)')
+    parser.add_argument('--start', type=float, default=0.0,
+                        help='media seconds to start from (1200 is the 20:00 pan)')
     parser.add_argument('--test-pattern', action='store_true',
                         help='the test pattern instead of the episode (with --pacing exact: '
                              'are the driver\'s target times kept?)')
@@ -138,7 +141,7 @@ def main():
         state = folder / 'state'
         (state / 'rpv').mkdir(parents=True)
         (state / 'rpv/posicoes.tsv').write_text(
-            f"{media['path']}\t0.000000\t{media['audio']}\t{media['subtitle']}\n")
+            f"{media['path']}\t{args.start:.6f}\t{media['audio']}\t{media['subtitle']}\n")
         exit_file = folder / 'player-exit.txt'
         wrapper = ('import subprocess,sys,pathlib; r=subprocess.run(sys.argv[2:]); '
                    'p=pathlib.Path(sys.argv[1]); t=p.with_suffix(".tmp"); '
@@ -201,10 +204,22 @@ def main():
             print(json.dumps(t), flush=True)
             return 0 if ok else 1
         # In-between pictures change the shown instant at every refresh: no source cadence.
+        builds = args.interp in ('camera', 'all')
         command = ([str(binary.parent / 'rpv-timing-check'), str(folder / 'timing.csv'),
-                    '--interp', str(folder / 'interp.csv')] if args.interp
+                    '--interp', str(folder / 'interp.csv')] if builds
                    else [str(CHECKER), str(folder / 'timing.csv'), '--fps', str(24000 / 1001)])
         check = subprocess.run(command, capture_output=True, text=True)
+        if args.interp == 'steady':
+            kinds = [line.split(',')[1] for line in (folder / 'interp.csv').read_text().splitlines()[1:]]
+            result['interp_kinds'] = {k: kinds.count(k) for k in sorted(set(kinds))}
+            # As the interpolation checker: a pair counts late once one was in use.
+            started = next((i for i, k in enumerate(kinds)
+                            if k in ('interp', 'source', 'hold_cut', 'hold_gap')), len(kinds))
+            kinds = kinds[started:]
+            if kinds.count('late_pair'):
+                check = subprocess.CompletedProcess(check.args, 1, check.stdout +
+                                                    f"\npares atrasados: {kinds.count('late_pair')}\n",
+                                                    check.stderr)
         (folder / 'timing-check.log').write_text(check.stdout + check.stderr)
         verdict = 'PASSED' if check.returncode == 0 else 'FAILED'
         result.update(state=('COST_ONLY_' + verdict) if args.cost_only else verdict,
