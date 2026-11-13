@@ -37,13 +37,18 @@ impl Mode {
         }
     }
 
-    /// The shortest refresh period to pace against, when this mode paces exactly on `caps`.
+    /// The shortest spacing between presents, when this mode paces exactly on `caps`. Under
+    /// VRR it is two scanouts: a compositor's extra scanout (a panel ticking under the
+    /// fullscreen window) then delays a present by up to its spacing's slack instead of a whole
+    /// refresh, and Hyprland's commit timing, which releases a commit due within one refresh of
+    /// the last flip at once, no longer moves every other present early.
     pub fn exact(self, caps: PresentCaps) -> Option<u64> {
         let usable = caps.absolute && caps.monotonic && caps.min_refresh_ns > 0;
+        let floor = caps.min_refresh_ns * if caps.vrr { 2 } else { 1 };
         match self {
             Mode::Nearest => None,
-            Mode::Auto => (usable && caps.vrr).then_some(caps.min_refresh_ns),
-            Mode::Exact => usable.then_some(caps.min_refresh_ns),
+            Mode::Auto => (usable && caps.vrr).then_some(floor),
+            Mode::Exact => usable.then_some(floor),
         }
     }
 }
@@ -382,7 +387,9 @@ mod tests {
             vrr: true,
             min_refresh_ns: M32Q,
         };
-        assert_eq!(Mode::Auto.exact(caps), Some(M32Q));
+        assert_eq!(Mode::Auto.exact(caps), Some(2 * M32Q));
+        // 23.976 under VRR: 3 presents a frame (71.93 Hz), each a full scanout clear of the next.
+        assert_eq!(slots(41_708_333, 2 * M32Q), 3);
         assert_eq!(Mode::Nearest.exact(caps), None);
         let fixed = PresentCaps { vrr: false, ..caps };
         assert_eq!(Mode::Auto.exact(fixed), None);
