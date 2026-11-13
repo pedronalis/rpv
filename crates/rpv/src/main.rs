@@ -65,6 +65,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     if let Some(mode) = opts.pacing {
         settings.pacing = mode;
     }
+    if let Some(mode) = opts.interp {
+        settings.interp = mode;
+    }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
@@ -135,7 +138,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::interp::Mode::parse)
-                        .ok_or("--interp precisa de off, camera ou all")?,
+                        .ok_or("--interp precisa de off, steady, camera ou all")?,
                 )
             }
             "--dump-frame" => {
@@ -183,6 +186,10 @@ struct App {
     paused: bool,
     preroll: bool,
     preroll_start_id: u64,
+    /// When the first picture of the file was first presented, for the VRR wait.
+    preroll_since: Option<Instant>,
+    /// Whether the panel left its fixed grid since the file opened.
+    vrr_seen: rpv::pacing::VrrSeen,
     selection_clock: rpv::selection::SelectionClock,
     /// Target times of the presents when pacing exactly.
     pace: rpv::pacing::PaceClock,
@@ -861,15 +868,19 @@ impl App {
             }
             KeyAction::ToggleInterp => {
                 use rpv::interp::Mode;
-                self.interp.mode = if self.interp.mode == Mode::Off {
-                    self.opts.interp.filter(|m| *m != Mode::Off).unwrap_or(Mode::Camera)
+                // `all` (live action) when asked for; camera otherwise.
+                let moving = if self.settings.interp == Mode::All {
+                    Mode::All
                 } else {
-                    Mode::Off
+                    Mode::Camera
                 };
+                self.interp.mode = self.interp.mode.cycle(moving);
                 self.interp.reset();
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
-                let on = self.interp.mode != Mode::Off;
-                Some(Notice::Interp((quality || !on).then_some(on)))
+                let mode = self.interp.mode;
+                Some(Notice::Interp(
+                    (quality || mode == Mode::Off).then_some(mode),
+                ))
             }
             KeyAction::Mute => {
                 if let Some(p) = &mut self.playback {
@@ -1040,6 +1051,8 @@ impl App {
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
+        self.preroll_since = None;
+        self.vrr_seen.reset();
         self.ui.next = None;
         self.next_file = None;
         if let Some(g) = &mut self.gpu {
@@ -1283,7 +1296,38 @@ impl App {
             eprintln!("rpv: present caps {caps:?}");
             self.pace_caps = Some(caps);
         }
-        let exact = self.settings.pacing.exact(caps);
+        // In-between pictures take every refresh at the screen's top rate (the nearest path,
+        // proven in I3); everything else paces exactly when the screen allows it.
+        let building =
+            self.interp.mode.between() && !self.interp.unavailable && gpu.image_quality_enabled();
+        let exact = if building {
+            None
+        } else {
+            self.settings.pacing.exact(caps)
+        };
+        // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
+        // waits for the panel, at most 500 ms, so playing starts on the even spacing.
+        #[allow(unused_mut)]
+        let mut vrr_expected = false;
+        #[cfg(unix)]
+        if let Some(watch) = &self.vrr_watch {
+            vrr_expected = watch.expects()
+                && self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.fullscreen().is_some())
+                && !building
+                && self.settings.pacing != rpv::pacing::Mode::Nearest;
+        }
+        if self.preroll {
+            self.preroll_since.get_or_insert_with(Instant::now);
+        }
+        let vrr_settling = self.preroll
+            && vrr_expected
+            && !(caps.vrr && self.vrr_seen.live())
+            && self
+                .preroll_since
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
         if exact.is_some() != self.pace_exact {
             self.pace_exact = exact.is_some();
             self.pace.reset();
@@ -1317,14 +1361,9 @@ impl App {
                     gpu.presentation_target_ns()
                 };
                 self.pace.vrr = caps.vrr;
-                let slot = self.pace.next(
-                    now,
-                    to_ns(clock),
-                    earliest,
-                    frame,
-                    min,
-                    held_exact,
-                );
+                let slot = self
+                    .pace
+                    .next(now, to_ns(clock), earliest, frame, min, held_exact);
                 gpu.aim(slot.target_ns);
                 self.pace_screen = Some(rpv::ui::data::ScreenPace {
                     hz: 1e9 / slot.step_ns.max(1) as f64,
@@ -1389,13 +1428,8 @@ impl App {
                     (None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
-                    self.interp.frame(
-                        ctx.as_ref(),
-                        media,
-                        shown_at,
-                        gpu.refresh_period_ns(),
-                        held,
-                    )
+                    self.interp
+                        .frame(ctx.as_ref(), media, shown_at, gpu.refresh_period_ns(), held)
                 };
                 if let Some(profile) = &mut self.interp_profile
                     && self.interp.mode != rpv::interp::Mode::Off
@@ -1780,11 +1814,23 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
+                for r in &rows {
+                    self.vrr_seen.observe(r.seq, r.actual_ns, r.refresh_ns);
+                }
                 if self.preroll
                     && self.subtitle_ready
+                    && !vrr_settling
                     && rows.iter().any(|r| r.seq >= self.preroll_start_id)
                 {
                     self.preroll = false;
+                    if self.opts.log_timing.is_some() {
+                        eprintln!(
+                            "rpv: playing after {:.0} ms of first picture · vrr seen={}",
+                            self.preroll_since
+                                .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
+                            self.vrr_seen.live()
+                        );
+                    }
                     if let Some(media) = &mut self.playback {
                         if self.paused {
                             media.audio.pause(true);
@@ -2372,6 +2418,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let interp_mode = settings.interp;
     let mut app = App {
         text_renderer: rpv::overlay::OverlayThread::new(
             playback.as_ref().map_or(&[], |p| p.demux.attachments()),
@@ -2412,12 +2459,14 @@ fn main() -> ExitCode {
         paused: false,
         preroll: playback.is_some(),
         preroll_start_id: 1,
+        preroll_since: None,
+        vrr_seen: Default::default(),
         selection_clock: Default::default(),
         pace: Default::default(),
         pace_exact: false,
         pace_screen: None,
         pace_caps: None,
-        interp: rpv::interp::Interp::new(opts.interp.unwrap_or_default()),
+        interp: rpv::interp::Interp::new(interp_mode),
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {

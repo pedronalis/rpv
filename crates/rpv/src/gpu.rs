@@ -43,7 +43,11 @@ fn present_profile(seq: u64, aim: Option<u64>, bias_ns: i64, submit_ns: u64) {
         && let Ok(mut f) = f.lock()
     {
         let queued = rpv_core::clock::monotonic_ns();
-        let _ = writeln!(f, "{seq},{},{bias_ns},{submit_ns},{queued}", aim.unwrap_or(0));
+        let _ = writeln!(
+            f,
+            "{seq},{},{bias_ns},{submit_ns},{queued}",
+            aim.unwrap_or(0)
+        );
     }
 }
 const TIMING_QUEUE: u32 = 64;

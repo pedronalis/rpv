@@ -24,10 +24,9 @@ impl CameraPath {
     /// pixels), `None` after a cut or at the start: a new shot starts its own path.
     pub fn push(&mut self, pts_ns: i64, step: Option<[f32; 2]>) {
         match (step, self.points.back()) {
-            (Some(s), Some(&(t, p))) if pts_ns > t => {
-                self.points
-                    .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64]))
-            }
+            (Some(s), Some(&(t, p))) if pts_ns > t => self
+                .points
+                .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64])),
             _ => {
                 self.points.clear();
                 self.points.push_back((pts_ns, [0.0; 2]));
@@ -49,7 +48,10 @@ impl CameraPath {
         }
         let (pa, pb) = (self.points[ia].1, self.points[ib].1);
         let alpha = ((t_ns - a_pts) as f64 / (b_pts - a_pts) as f64).clamp(0.0, 1.0);
-        let file = [pa[0] + alpha * (pb[0] - pa[0]), pa[1] + alpha * (pb[1] - pa[1])];
+        let file = [
+            pa[0] + alpha * (pb[0] - pa[0]),
+            pa[1] + alpha * (pb[1] - pa[1]),
+        ];
         let reach = REACH_NS.max(1.5 * (b_pts - a_pts) as f64);
         let window: Vec<_> = self
             .points
@@ -133,11 +135,20 @@ mod tests {
         let steps: Vec<f32> = cadence.iter().cycle().take(40).copied().collect();
         let p = shown(&steps);
         // Inside the pan (away from the ends, where the line has one side only).
-        let inner: Vec<f64> = p.windows(2).map(|w| w[1] - w[0]).skip(60).take(p.len() - 160).collect();
+        let inner: Vec<f64> = p
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .skip(60)
+            .take(p.len() - 160)
+            .collect();
         let mean = inner.iter().sum::<f64>() / inner.len() as f64;
         let spread = inner.iter().map(|d| (d - mean).abs()).fold(0.0, f64::max) / mean;
         // File-time in-betweens alone would swing ±34 %.
-        assert!(spread <= 0.05, "per-refresh step varies {:.1} %", spread * 100.0);
+        assert!(
+            spread <= 0.05,
+            "per-refresh step varies {:.1} %",
+            spread * 100.0
+        );
     }
 
     #[test]
@@ -146,7 +157,10 @@ mod tests {
         for k in 0..12 {
             path.push(k * STEP, (k > 0).then_some([0.0, 0.0]));
         }
-        assert_eq!(path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3), [0.0, 0.0]);
+        assert_eq!(
+            path.shift(5 * STEP, 6 * STEP, 5 * STEP + STEP / 3),
+            [0.0, 0.0]
+        );
         let mut path = CameraPath::default();
         for k in 0..12 {
             path.push(k * STEP, (k > 0).then_some([3.0, -1.0]));

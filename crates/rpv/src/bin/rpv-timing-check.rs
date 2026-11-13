@@ -29,6 +29,14 @@ fn main() -> ExitCode {
         r.worst_interval_ns as f64 / 1e6
     );
     let args: Vec<_> = std::env::args().collect();
+    // Exact pacing under VRR has no refresh grid: the grid's rules (refreshes without a new
+    // frame, cadence against the vblank) do not apply; the frame changes are measured instead.
+    let vrr =
+        args.iter().any(|s| s == "--exact") && rpv::timing::variable_refresh(&rows, r.refresh_ns);
+    if vrr {
+        println!("VRR: sim · as réguas da grade fixa não se aplicam");
+    }
+    let mut fps_arg = None;
     let isolated = args.iter().any(|s| s == "--isolated");
     if (isolated || args.iter().any(|s| s == "--source-pts")) && !args.iter().any(|s| s == "--fps")
     {
@@ -44,6 +52,7 @@ fn main() -> ExitCode {
         else {
             return ExitCode::from(2);
         };
+        fps_arg = Some(fps);
         let source = if let Some(i) = args.iter().position(|s| s == "--source-pts") {
             let Some(path) = args.get(i + 1) else {
                 return ExitCode::from(2);
@@ -113,8 +122,9 @@ fn main() -> ExitCode {
                 e.explained()
             );
         }
-        media_ok =
-            media.transitions > 1 && media.bad_cadence == 0 && media.max_av_error_ns <= 10_000_000;
+        media_ok = media.transitions > 1
+            && (vrr || media.bad_cadence == 0)
+            && media.max_av_error_ns <= 10_000_000;
     }
     let mut interp_ok = true;
     if let Some(i) = args.iter().position(|s| s == "--interp") {
@@ -161,8 +171,29 @@ fn main() -> ExitCode {
             e.frames
         );
         exact_ok = e.passed();
+        if vrr {
+            let v = rpv::timing::analyze_vrr(&rows, fps_arg.map(|f| (1e9 / f).round() as u64));
+            println!(
+                "trocas de quadro a ±1 ms do passo ({:.3} ms): {} de {} · pior {:.3} ms (seq={}) · quadros pulados: {} · apresentações por quadro: {}–{}",
+                v.step_ns as f64 / 1e6,
+                v.within,
+                v.changes,
+                v.max_error_ns as f64 / 1e6,
+                v.worst_seq,
+                v.skipped,
+                v.min_presents,
+                v.max_presents
+            );
+            exact_ok = v.passed();
+        }
     }
-    if r.frames < 2 || r.missed > 0 || r.unreported > 0 || !media_ok || !exact_ok || !interp_ok {
+    if r.frames < 2
+        || (r.missed > 0 && !vrr)
+        || r.unreported > 0
+        || !media_ok
+        || !exact_ok
+        || !interp_ok
+    {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

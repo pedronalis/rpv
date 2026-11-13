@@ -215,6 +215,130 @@ pub fn analyze_exact(rows: &[Row]) -> ExactReport {
     report
 }
 
+/// Whether the presents of a run left the fixed refresh grid: the median distance of the
+/// intervals between consecutive presents from a whole number of `refresh_ns` is over 0.5 ms.
+/// On a fixed screen it is the reports' jitter (microseconds); under VRR, exact pacing spaces
+/// presents by the source's step (1.8 ms off the M32Q's grid at 23,976 frames/s).
+pub fn variable_refresh(rows: &[Row], refresh_ns: u64) -> bool {
+    if refresh_ns == 0 || refresh_ns == u64::MAX {
+        return false;
+    }
+    let mut rows: Vec<&Row> = rows.iter().filter(|r| r.actual_ns > 0).collect();
+    rows.sort_by_key(|r| r.seq);
+    median(
+        rows.windows(2)
+            .filter(|w| w[1].seq == w[0].seq + 1)
+            .map(|w| {
+                let d = w[1].actual_ns.saturating_sub(w[0].actual_ns) % refresh_ns;
+                d.min(refresh_ns - d)
+            }),
+    )
+    .is_some_and(|m| m > 500_000)
+}
+
+/// What `--exact` checks under VRR, where the screen has no grid: what the eye sees, the time
+/// between source frame changes against the source's step, and the same number of presents for
+/// every frame.
+#[derive(Debug, Default, PartialEq)]
+pub struct VrrReport {
+    /// Intervals between consecutive frame changes, while playing and fully reported.
+    pub changes: usize,
+    /// Of them, within 1 ms of the step.
+    pub within: usize,
+    pub max_error_ns: u64,
+    pub worst_seq: u64,
+    /// Changes that skipped or repeated a source frame.
+    pub skipped: usize,
+    /// Fewest and most presents of a complete, playing source frame.
+    pub min_presents: usize,
+    pub max_presents: usize,
+    pub step_ns: u64,
+}
+
+impl VrrReport {
+    /// Within 1 ms in 99.5 % of changes, never over 5 ms, no frame skipped, one count per frame.
+    pub fn passed(&self) -> bool {
+        self.changes > 0
+            && self.within * 1000 >= self.changes * 995
+            && self.max_error_ns <= 5_000_000
+            && self.skipped == 0
+            && self.min_presents == self.max_presents
+    }
+}
+
+/// `step_ns`: the source's frame step (`--fps`); `None` takes the median step of the log.
+pub fn analyze_vrr(rows: &[Row], step_ns: Option<u64>) -> VrrReport {
+    let mut rows: Vec<&Row> = rows.iter().filter(|r| r.actual_ns > 0).collect();
+    rows.sort_by_key(|r| r.seq);
+    // Before the audio starts the player only queues the first picture: not measured.
+    let start = rows
+        .windows(2)
+        .position(|w| w[1].audio_clock_ns != w[0].audio_clock_ns)
+        .map_or(0, |i| i + 1);
+    let rows = &rows[start..];
+    // Runs of consecutive presents of one source frame, as in [`analyze_exact`].
+    let mut runs: Vec<&[&Row]> = Vec::new();
+    let mut from = 0;
+    for i in 1..=rows.len() {
+        if i == rows.len()
+            || rows[i].seq != rows[i - 1].seq + 1
+            || rows[i].source_pts_us != rows[i - 1].source_pts_us
+        {
+            runs.push(&rows[from..i]);
+            from = i;
+        }
+    }
+    let playing = |run: &[&Row]| {
+        run.windows(2)
+            .all(|w| w[1].audio_clock_ns > w[0].audio_clock_ns)
+    };
+    // A run starts at a change when it follows the run before it with no report missing.
+    let joined = |a: &[&Row], b: &[&Row]| b[0].seq == a[a.len() - 1].seq + 1;
+    let pts_steps = runs
+        .windows(2)
+        .filter(|w| joined(w[0], w[1]))
+        .map(|w| (w[1][0].source_pts_us - w[0][0].source_pts_us).max(0) as u64 * 1000);
+    let step = step_ns.or_else(|| median(pts_steps)).unwrap_or(0);
+    let mut report = VrrReport {
+        step_ns: step,
+        min_presents: usize::MAX,
+        ..Default::default()
+    };
+    if step == 0 {
+        report.min_presents = 0;
+        return report;
+    }
+    // Each interval starts at a complete run: the first and the last may be cut by the log.
+    for w in runs.windows(3).skip(1) {
+        let (before, run, after) = (w[0], w[1], w[2]);
+        // The frame before must play too: the first picture is held until VRR is seen.
+        if !joined(before, run) || !joined(run, after) || !playing(before) || !playing(run) {
+            continue;
+        }
+        report.min_presents = report.min_presents.min(run.len());
+        report.max_presents = report.max_presents.max(run.len());
+        let frames = (run[0].source_pts_us - before[0].source_pts_us) as f64 * 1000.0 / step as f64;
+        if frames.round() != 1.0 {
+            report.skipped += 1;
+            continue;
+        }
+        let interval = run[0].actual_ns.saturating_sub(before[0].actual_ns);
+        let error = interval.abs_diff(step);
+        report.changes += 1;
+        if error <= 1_000_000 {
+            report.within += 1;
+        }
+        if error > report.max_error_ns {
+            report.max_error_ns = error;
+            report.worst_seq = run[0].seq;
+        }
+    }
+    if report.min_presents == usize::MAX {
+        report.min_presents = 0;
+    }
+    report
+}
+
 /// Refresh cycles that repeated the previous image while playing, counted as presentation
 /// reports arrive, by the rule of [`analyze`]: consecutive present ids `k` refreshes apart
 /// missed `k - 1`. It keeps two numbers and never allocates, for the presentation loop.
@@ -340,11 +464,25 @@ mod tests {
                 audio_clock_ns: (k * R) as i64 + 2_000_000,
             })
             .collect();
-        let kinds = ["late_pair", "interp", "interp", "source", "interp", "interp"];
-        let profile: Vec<_> = kinds.iter().enumerate().map(|(i, k)| (i as u64 + 1, k.to_string())).collect();
+        let kinds = [
+            "late_pair",
+            "interp",
+            "interp",
+            "source",
+            "interp",
+            "interp",
+        ];
+        let profile: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (i as u64 + 1, k.to_string()))
+            .collect();
         let r = analyze_interp(&rows, &profile, R);
         assert_eq!((r.built, r.late), (4, 0));
-        assert!(r.max_av_error_ns <= 2_001_000 && r.max_step_error_ns <= 1_000, "{r:?}");
+        assert!(
+            r.max_av_error_ns <= 2_001_000 && r.max_step_error_ns <= 1_000,
+            "{r:?}"
+        );
         assert!(r.passed());
         let mut late = profile.clone();
         late[3].1 = "late_pair".into();
@@ -802,5 +940,89 @@ mod source_cadence_tests {
                 .bad_cadence
                 > 0
         );
+    }
+}
+
+#[cfg(test)]
+mod vrr_tests {
+    use super::*;
+
+    const STEP: u64 = 41_708_333;
+    const REFRESH: u64 = 6_066_231;
+
+    /// Three presents per 23,976 frame under VRR, the change of frame `k` shown `late(k)` late.
+    fn run(late: impl Fn(u64) -> i64) -> Vec<Row> {
+        (0..900u64)
+            .map(|i| {
+                let k = i / 3;
+                let at = 1_000_000_000 + k * STEP + (i % 3) * (STEP / 3);
+                Row {
+                    seq: i + 1,
+                    // Matroska rounds timestamps to the millisecond.
+                    source_pts_us: ((k * STEP) as f64 / 1e6).round() as i64 * 1000,
+                    target_ns: at,
+                    actual_ns: (at as i64 + if i % 3 == 0 { late(k) } else { 0 }) as u64,
+                    refresh_ns: REFRESH,
+                    audio_clock_ns: (k * STEP + (i % 3) * (STEP / 3)) as i64,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vrr_is_told_from_a_fixed_grid() {
+        assert!(variable_refresh(&run(|_| 0), REFRESH));
+        let fixed: Vec<Row> = (0..600u64)
+            .map(|i| Row {
+                seq: i + 1,
+                source_pts_us: (i / 7) as i64 * 41_708,
+                target_ns: 0,
+                actual_ns: 1_000_000_000 + i * REFRESH + (i % 5) * 20_000,
+                refresh_ns: REFRESH,
+                audio_clock_ns: (i * REFRESH) as i64,
+            })
+            .collect();
+        assert!(!variable_refresh(&fixed, REFRESH));
+    }
+
+    #[test]
+    fn even_changes_pass_and_one_late_change_counts_twice() {
+        let r = analyze_vrr(&run(|_| 0), Some(STEP));
+        assert!(r.passed(), "{r:?}");
+        assert_eq!((r.min_presents, r.max_presents), (3, 3));
+        assert_eq!(r.changes, 297);
+        // The rounded timestamps alone never fail it: the step comes from the frame rate.
+        assert_eq!(analyze_vrr(&run(|_| 0), None).within, 297);
+        // The first picture held 400 ms before playing is not an interval.
+        let mut held = run(|_| 0);
+        for r in &mut held[..12] {
+            r.audio_clock_ns = 0;
+        }
+        for r in &mut held[3..12] {
+            r.source_pts_us = 41_000;
+        }
+        let r = analyze_vrr(&held, Some(STEP));
+        assert!(r.passed(), "{r:?}");
+        // One change 1.5 ms late: the interval before it is long, the one after short.
+        let late = analyze_vrr(&run(|k| if k == 100 { 1_500_000 } else { 0 }), Some(STEP));
+        assert_eq!(late.changes - late.within, 2);
+        assert!(!late.passed(), "2 of 297 is under 99.5 %");
+        let worst = analyze_vrr(&run(|k| if k == 100 { 6_000_000 } else { 0 }), Some(STEP));
+        assert_eq!(worst.max_error_ns, 6_000_000);
+        assert!(!worst.passed());
+    }
+
+    #[test]
+    fn a_skipped_frame_or_a_changed_count_fails() {
+        let mut rows = run(|_| 0);
+        // Frame 100 never shows: frame 99 stays three more presents.
+        let held = rows[297].source_pts_us;
+        for r in &mut rows[300..303] {
+            r.source_pts_us = held;
+        }
+        let r = analyze_vrr(&rows, Some(STEP));
+        assert_eq!(r.skipped, 1);
+        assert_eq!(r.max_presents, 6);
+        assert!(!r.passed());
     }
 }

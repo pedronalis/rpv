@@ -23,10 +23,11 @@ pub enum Key {
     AutoplayNext,
     Resume,
     Pacing,
+    Interp,
 }
 
 impl Key {
-    pub const ALL: [Key; 10] = [
+    pub const ALL: [Key; 11] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -37,6 +38,7 @@ impl Key {
         Key::AutoplayNext,
         Key::Resume,
         Key::Pacing,
+        Key::Interp,
     ];
 
     /// The key as written in the file.
@@ -52,6 +54,7 @@ impl Key {
             Key::AutoplayNext => "autoplay-next",
             Key::Resume => "resume",
             Key::Pacing => "pacing",
+            Key::Interp => "interp",
         }
     }
 
@@ -106,6 +109,8 @@ pub struct Settings {
     pub resume: bool,
     /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
     pub pacing: crate::pacing::Mode,
+    /// In-between pictures (`off`, `steady`, `camera`, `all`); `off` until Pedro chooses.
+    pub interp: crate::interp::Mode,
 }
 
 impl Default for Settings {
@@ -122,9 +127,18 @@ impl Default for Settings {
             autoplay_next: true,
             resume: true,
             pacing: crate::pacing::Mode::Auto,
+            interp: crate::interp::Mode::Off,
         }
     }
 }
+
+/// The interpolation choices in order.
+const INTERP: [crate::interp::Mode; 4] = [
+    crate::interp::Mode::Off,
+    crate::interp::Mode::Steady,
+    crate::interp::Mode::Camera,
+    crate::interp::Mode::All,
+];
 
 /// `yes`/`no` and their usual spellings.
 fn flag(value: &str) -> Option<bool> {
@@ -198,6 +212,10 @@ impl Settings {
                         _ => s.pacing,
                     }
                 }
+                Key::Interp => {
+                    s.interp =
+                        crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
+                }
             }
         }
         s
@@ -239,6 +257,7 @@ impl Settings {
                 crate::pacing::Mode::Exact => "exact",
             }
             .into(),
+            Key::Interp => self.interp.name().into(),
         }
     }
 
@@ -247,6 +266,7 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => 0,
             Key::SubSize => 3,
+            Key::Interp => 4,
             _ => 2,
         }
     }
@@ -265,6 +285,7 @@ impl Settings {
             Key::AutoplayNext => off(self.autoplay_next),
             Key::Resume => off(self.resume),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
+            Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
         }
     }
 
@@ -289,6 +310,7 @@ impl Settings {
             Key::Pacing => {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }
+            Key::Interp => self.interp = INTERP[index],
         }
     }
 

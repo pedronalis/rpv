@@ -211,6 +211,7 @@ impl Screen {
                     autoplay_next: true,
                     resume: true,
                     pacing: Default::default(),
+                    interp: Default::default(),
                 };
                 SettingsView {
                     audio: vec![

@@ -76,6 +76,41 @@ pub fn slots(step_ns: u64, min_refresh_ns: u64, vrr: bool) -> u32 {
     n.min(u32::MAX as u64) as u32
 }
 
+/// Whether the panel really left its fixed grid. Hyprland turns VRR on a few hundred ms before
+/// the panel follows (on the M32Q ~25 presents of a 3-per-frame run still landed on the 165 Hz
+/// grid): three consecutive presents spaced over 0.5 ms off the grid say it did. It stays so until
+/// [`VrrSeen::reset`].
+#[derive(Debug, Default)]
+pub struct VrrSeen {
+    last: Option<(u64, u64)>,
+    off: u32,
+}
+
+impl VrrSeen {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    /// A present's report: its id, when it was shown and the driver's refresh period.
+    pub fn observe(&mut self, seq: u64, actual_ns: u64, refresh_ns: u64) {
+        if actual_ns == 0 {
+            return;
+        }
+        if let Some((s, a)) = self.last
+            && refresh_ns > 0
+            && refresh_ns != u64::MAX
+            && !self.live()
+        {
+            let d = actual_ns.saturating_sub(a) % refresh_ns;
+            let off = seq == s + 1 && actual_ns > a && d.min(refresh_ns - d) > 500_000;
+            self.off = if off { self.off + 1 } else { 0 };
+        }
+        self.last = Some((seq, actual_ns));
+    }
+    pub fn live(&self) -> bool {
+        self.off >= 3
+    }
+}
+
 /// The source frame on screen: its timestamp and the next frame's, when decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -292,7 +327,11 @@ impl PaceClock {
             (None, Some(m)) => m,
             (None, None) => self.step_ns,
         };
-        let step = if self.step_ns > 0 { self.step_ns } else { DEFAULT_STEP_NS };
+        let step = if self.step_ns > 0 {
+            self.step_ns
+        } else {
+            DEFAULT_STEP_NS
+        };
         let start = match self.seen {
             Some((pts, start)) if pts == f.pts_ns => start,
             Some((pts, start)) if f.pts_ns > pts => {
@@ -363,6 +402,40 @@ impl PaceClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vrr_is_seen_once_three_presents_leave_the_grid() {
+        const R: u64 = 6_066_231;
+        let mut seen = VrrSeen::default();
+        let mut at = 1_000_000_000;
+        // The M32Q's first presents of a 13.9 ms run: still 12.1 and 18.2 ms, on the grid.
+        for (seq, d) in [
+            (1, 0),
+            (2, 2 * R),
+            (3, 3 * R),
+            (4, 2 * R),
+            (5, 13_400_000),
+            (6, 14_155_000),
+        ] {
+            at += d;
+            seen.observe(seq, at, R);
+        }
+        assert!(!seen.live());
+        // A missing report breaks the run.
+        seen.observe(8, at + 27_800_000, R);
+        assert!(!seen.live());
+        for seq in 9..11 {
+            seen.observe(seq, at + 27_800_000 + (seq - 8) * 13_900_000, R);
+        }
+        assert!(!seen.live());
+        seen.observe(11, at + 27_800_000 + 3 * 13_900_000, R);
+        assert!(seen.live());
+        // It stays seen through a present that lands on the grid.
+        seen.observe(12, at + 27_800_000 + 3 * 13_900_000 + 2 * R, R);
+        assert!(seen.live());
+        seen.reset();
+        assert!(!seen.live());
+    }
 
     const M32Q: u64 = 6_066_232;
     const XG32V: u64 = 6_945_796;
@@ -518,7 +591,14 @@ mod tests {
         let mut frame = (5_000_000_000f64 / (1001.0 / 24.0 * 1e6)).floor() as i64;
         let mut shown: Vec<(i64, u64)> = Vec::new();
         for _ in 0..1500 {
-            let slot = pace.next(now, now as i64 + offset, now + 2_000_000, Some(span(frame)), M32Q, false);
+            let slot = pace.next(
+                now,
+                now as i64 + offset,
+                now + 2_000_000,
+                Some(span(frame)),
+                M32Q,
+                false,
+            );
             // The player's choice: the newest frame whose timestamp is within half a spacing.
             while pts(frame + 1) <= slot.media_ns + slot.step_ns as i64 / 2 {
                 frame += 1;
@@ -529,7 +609,10 @@ mod tests {
             }
         }
         let inner = &shown[100..1400];
-        let gaps: Vec<i64> = inner.windows(2).map(|w| w[1].1 as i64 - w[0].1 as i64).collect();
+        let gaps: Vec<i64> = inner
+            .windows(2)
+            .map(|w| w[1].1 as i64 - w[0].1 as i64)
+            .collect();
         let (lo, hi) = (gaps.iter().min().unwrap(), gaps.iter().max().unwrap());
         assert!(hi - lo <= 100_000, "spacing {lo}..{hi} ns");
         let mut runs = std::collections::BTreeMap::<i64, u32>::new();
