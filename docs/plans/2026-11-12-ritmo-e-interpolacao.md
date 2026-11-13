@@ -247,3 +247,95 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
 
 - Tomadas: o alvo é o clipe 1, não mais ajuste de ritmo (teto 1,83 px); interpolação usa a taxa máxima pelo caminho provado (165 contra 144 imagens/s); entra o "passo igual" sem pixel inventado (pedido de "o mais vanilla possível"; clipe 4 também ficou mais liso); padrão desligado até a F2; uma rodada de acabamento guiada só pelo que ele apontar.
 - Descartadas: mais ajuste de VRR/Hyprland para esta queixa; um present por quadro a 24 Hz (abaixo de 48 Hz); mexer na barra Noctalia ou no cursor; mistura de quadros vizinhos (borra o grão); biblioteca pronta e rede neural agora.
+
+## Rodada 3 — panorâmica 20:06: personagem e fundo, cada um no seu caminho (13/11)
+
+4ª volta da F3. A rodada 2 (F1 a F5) continua valendo. Aprovada pelo Pedro em 13/11.
+
+**O que ele viu:** na panorâmica (20:06 a 20:13), no modo câmera, a personagem treme contra o fundo liso.
+
+**Causa, medida:** no arquivo, a personagem e o fundo sobem com passos diferentes. Mesma velocidade média, mas a cada imagem um anda até 0,6 px a mais ou a menos que o outro. O player mede um movimento só para a tela inteira (uma média dos dois) e alisa essa média. Sobra um vai e vem de 1,6 a 2,1 px na tela entre a personagem e o fundo, 6 vezes por segundo, com um pulinho no meio de cada par de imagens.
+
+**Correção:** o player separa duas camadas (fundo e personagem), mede o passo de cada uma e alisa cada uma no seu próprio caminho. Nenhuma pose é deformada.
+
+**O que não muda:** modo desligado, modo `all`, cortes, o plano do tremor (20:14) e toda cena sem duas camadas ficam idênticos. A separação só liga quando as duas camadas são claras e a diferença é menor que 1 px por imagem.
+
+**Se a separação não fechar na G1:** plano B de 1 rodada, o caminho passa a seguir a personagem (ela fica lisa, o fundo fica com o vai e vem).
+
+### Contexto técnico (Rodada 3)
+
+- Panorâmica 20:06, passo por imagem em px da fonte (ciclo de 4): global 2,50 · 2,58 · 3,23 · 4,37; cidade 2,58 · 2,64 · 3,25 · 4,41; personagem 2,37 · 2,37 · 3,21 · 4,81.
+- O global é a moda do histograma do fluxo (`pair` em `motion.wgsl`, caixas de 1/8 px): uma mistura das duas camadas.
+- No ramo câmera de `source()` tudo anda por `g` único. Uma camada com passo `g + d` salta `d` na troca de imagem próxima (α = 0,5 em `synth_point`).
+- O caminho da câmera e o ritmo estão limpos na sessão `target/f3-olho.GGCq` (posição mostrada rms 0,062 px; 165 linhas/s; 0 atualização dobrada depois de 20:06).
+- Viabilidade medida fora do player (`target/layers-proto/ref/twolayer.py`, 40 pares): um ajuste de movimento residual por região, com 3 a 4 voltas de reatribuição, separa as duas camadas. Esse teste usou uma dica (caixa no centro) e os rótulos trocaram em 2 pares; o motor não pode depender disso.
+
+### Contratos (Rodada 3)
+
+**Blocos (placa, `crates/rpv-vkvideo`)**
+- Bloco = 16×16 px de fluxo. `cols = ceil(flow_w/16)`, `rows = ceil(flow_h/16)`; 80×45 em 720p.
+- `pub struct Block { pub xx: f32, pub xy: f32, pub yy: f32, pub xt: f32, pub yt: f32 }`: as cinco somas do ajuste de movimento residual do bloco (equações normais), com `b` já puxado de volta pelo global. Pixel sem textura não soma.
+- `Pair` ganha `pub blocks: Vec<Block>` (linha a linha, `cols` por linha) e `pub cols: u32`.
+- Estimador: primeiro tentar as médias por bloco dos vetores de fluxo já lidos no passo `pair` (custo zero em tempo de execução; equivale a `xx = yy = n`, `xy = 0`, `xt = −Σdx`, `yt = −Σdy`). Vale se reproduzir o δ do protótipo a ±0,05 px em 90% dos pares da panorâmica. Senão, passo novo `layers` no shader (um grupo de trabalho por bloco, somas em variáveis de grupo, como `block`/`agree` no `pair`), rodado depois que o global é conhecido.
+- `Motion::set_layers(&mut self, pair: &mut Pair, delta: [f32; 2], mask: &[u8])`: grava a máscara (um byte por bloco, 0 = camada 0, 255 = camada 1) num buffer do próprio `PairFlow` (binding 11, `layer: array<u32>`), uma vez, antes da primeira síntese do par. `delta` = movimento da camada 1 menos o da camada 0, px da fonte.
+- `Motion::synth` ganha `lift: [f32; 2]` = correção de caminho da camada 1 menos a da camada 0. `Params` ganha `delta_x, delta_y, lift_x, lift_y`.
+- Shader, ramo câmera (`pc.local == 0`) de `source()` e `stays_at()`:
+  `m = layer_mix(p)` (máscara interpolada entre centros de bloco, 0 a 1, lida em `p − α·g0 − shift0`);
+  `g = (global_flow() + m·delta_fluxo) · scale`; `shift = shift0 + m·lift`.
+  Com `delta = 0`, `lift = 0` ou máscara zerada a saída é igual, byte a byte, à de hoje. O ramo `local == 1` não muda.
+
+**Camadas (CPU, arquivo novo `crates/rpv/src/layers.rs`, Rust puro)**
+```rust
+pub struct Layers { /* score por bloco, cols, rows, idade */ }
+impl Layers {
+    pub fn reset(&mut self);
+    /// Movimento de cada camada no par (px da fonte). Iguais ao global quando a separação está desligada.
+    pub fn push(&mut self, global: [f32; 2], blocks: &[Block], cols: usize) -> [[f32; 2]; 2];
+    /// Máscara do par recém-empurrado, um byte por bloco; tudo zero quando desligada.
+    pub fn mask(&self) -> &[u8];
+}
+```
+- Por par: desloca o `score` pelo global (bilinear) e o enfraquece; resolve `d0` e `d1` somando as equações dos blocos com peso `1 − m` e `m`; a evidência de cada bloco é a diferença de resíduo entre `d0` e `d1`, calculada só das cinco somas; o `score` soma a evidência com peso proporcional a `|d1 − d0|`. Par com diferença pequena não muda a máscara, só usa.
+- Partida sem dica: solução por bloco bem condicionado, divisão em dois grupos ao longo do eixo principal, 3 voltas de reatribuição. Camada 0 = grupo com mais blocos.
+- Liga só se, por 6 imagens seguidas: cada camada tem 8% ou mais dos blocos com textura, `|d1 − d0| ≤ 1 px` e os rótulos não trocaram. Corte (`push(.., None)` do caminho) chama `reset`.
+- Constantes finais (bloco, decaimento, ganho, limiares) saem da G1 e entram aqui verbatim.
+
+**Caminhos (`crates/rpv/src/interp.rs`)**
+- `path: CameraPath` vira `paths: [CameraPath; 2]`; `CameraPath` não muda. Os dois recebem `push` em todo ponto onde hoje há um (`links` com veredito `Motion`, corte, salto), com o movimento da sua camada.
+- `decide` continua decidindo com o global e o caminho 0. `Choice::Between { alpha, shift, lift }`, `lift = shift1 − shift0`. Vale para `Mode::Camera` e `Mode::Steady`; em `Mode::All`, `lift = 0`.
+- Perfil (`RPV_INTERP_PROFILE`): duas colunas novas no fim, `delta_y` e `lift_y`.
+
+### Etapas (Rodada 3)
+
+Execução: cada etapa é um subagente Opus, esforço alto, no worktree. A sessão principal confere o resultado entre etapas e só então dispara a seguinte.
+
+- [ ] **G1. Protótipo fora do player (só CPU).** Python em `scripts/layers-proto.py`, a partir de `target/layers-proto/ref/twolayer.py`: somas por bloco de `a.pgm`/`b.pgm`, o algoritmo de `Layers` sem dica, e o portão. Entradas: `target/motion-f3` (172 pares, globais em `sweep.log`) e `target/motion-f3-clouds` (101 pares, `gpu-tests9.log`; pares 3 a 73 = plano do tremor, 74 a 99 = nuvens). Saídas em `target/layers-proto/`: `blocks.bin`, `delta.csv`, folha com a máscara em 6 pares.
+  - Portão (medido por correlação de fase, método independente do ajuste): pulo no meio do par ≤ 0,1 px na caixa da personagem e na faixa do fundo (hoje 0,2 a 0,5); posição relativa mostrada pico a pico ≤ 0,2 px (hoje 0,8 a 1,05); ligada em 90% ou mais dos pares depois dos 12 primeiros; nenhuma troca de rótulo; trecho do tremor: desligada em 100% dos pares.
+  - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- python3 scripts/layers-proto.py --gate` sai 0. Custo: ~40 min de relógio, ~5 min de CPU.
+  - Reprovou: corrigir uma vez; reprovou de novo, plano B (caminho segue a personagem) e avisar o Pedro.
+- [ ] **G2. `Layers` em Rust e a fiação no player.** `layers.rs` com as constantes da G1, `paths: [CameraPath; 2]`, `lift` em `Choice`, colunas do perfil. Sem placa: `Pair.blocks` existe mas chega vazio (separação desligada).
+  - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv --lib` verde, com testes novos: duas camadas sintéticas recuperam δ a ±0,02 px; camada única fica desligada; rótulo não troca; `blocks` vazio dá saída igual à de hoje; teste que lê `target/layers-proto/blocks.bin` (pulado se o arquivo faltar) reproduz `delta.csv` a ±0,02 px. Custo: ~40 min, ~3 min de CPU.
+- [ ] **G3. Placa.** Estimador (regra dos Contratos), `set_layers`, binding 11, `layer_mix` no shader, `synth` com `lift`.
+  - Prova, pelo guard de tela (`~/dev/active/rpv/scripts/phase3-screen-guard.py`): `f3_pan_renders` com medida nova, pulo no meio do par por região ≤ 0,1 px na panorâmica; saída byte a byte igual à de hoje no trecho do tremor e com `delta = 0`; `analysis_and_synthesis_fit_the_frame_budget`, `leave_one_out_beats_repeat_and_blend` e `real_cuts_are_held` verdes. Custo: ~1 h, ~10 min de placa fora da tela.
+- [ ] **G4. Player inteiro, depois o Pedro olha.** Hyprland isolado, modo câmera, 20:00 a 20:24 e 18:10 a 18:20: `rpv-timing-check --fps 164.847 --interp` verde, 0 pares atrasados, `delta_y` diferente de zero entre 20:06 e 20:13 e zero no trecho do tremor. Commit, nota no plano e no handoff. Então abrir na tela dele a partir de 19:55.
+  - Custo: ~20 min, ~3 min de placa, ~2 min da tela do Pedro.
+  - Pronto = ele olha a panorâmica e a personagem não treme mais contra o fundo.
+
+### Riscos (Rodada 3)
+
+- **Vetores de fluxo sem precisão para 0,3 px:** aí entra o passo `layers`, que custa uma segunda ida à placa por par. O teste de orçamento da G3 mede; se estourar, o passo roda em meia resolução.
+- **Borda entre camadas:** a máscara é por bloco de 16 px e suave. O erro máximo na borda é a própria diferença (≤ 0,6 px) espalhada em 16 px; não rasga.
+- **Camada falsa numa cena comum:** as travas (8% dos blocos, 6 imagens, ≤ 1 px, sem troca de rótulo) seguram; a G1 prova no trecho do tremor e a G4 em 18:10.
+- **Mais de duas camadas:** fica com as duas maiores; a terceira segue a mais parecida. Aceito.
+- **Protótipo e motor divergirem:** o teste da G2 compara os dois nos mesmos blocos.
+
+### Decisões (Rodada 3)
+
+- Tomadas: duas camadas rígidas, cada uma com um `CameraPath` próprio (reaproveita caminho, corte, tremor e limites, sem código novo de caminho); a lógica fica em Rust puro na CPU, a placa só soma por bloco e lê a máscara; protótipo em Python antes do motor (o algoritmo precisa de experimento e isso custa minutos fora do player, horas dentro); padrão do `interp` continua `off` até a F4.
+- Descartadas: modo `all` para anime (deforma as poses); rede neural (portão N1 fechado); tirar só o pulo do meio do par (o vai e vem de 6 vezes por segundo continua); dica fixa de região (só serve para esta cena).
+
+### Não conferido (Rodada 3)
+
+- Se os vetores de fluxo da placa separam 0,3 px (não há vetores salvos; a G3 mede em ~10 min).
+- A diferença entre os dois métodos de medida do passo por camada (ajuste: −0,36 · −0,43 · +0,18 · +0,60; correlação de fase: −0,21 · −0,27 · −0,04 · +0,40). Por isso o portão da G1 mede o resultado na imagem, não o δ.
+- Quanto da cota semanal as 4 rodadas de Opus consomem.
