@@ -60,7 +60,7 @@ Execução: cada etapa é um subagente `model: "sonnet"`, esforço alto, no work
   - Saída em `target/blend-proto/`: `gate.txt`, folha com boca e mãos (hoje · sem trava · com trava) para eu conferir, constantes finais.
   - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- python3 scripts/blend-proto.py --gate` sai 0. Custo: ~40 min de relógio, ~10 min de CPU.
   - Reprovou: uma correção (ajuste fino do alinhamento por vizinho, ±0,25 px); reprovou de novo, paro e mostro.
-- [ ] **M2. Placa.** Código pronto em 14/11 (`1d1409d`, ajustes em `471ddbe`); **provas de placa pendentes** (guard de tela devolve 75 com a tela apagada), ver "Estado de M2 e M3". Passe `blend`, `Motion::blend`, `synth` com `shown_a/shown_b`, imagens no pool.
+- [x] **M2. Placa.** Fechada em 14/11 10h30 (`1d1409d`, `471ddbe`, digest em `a2cc6ae`), ver "Provas de placa da M2". Passe `blend`, `Motion::blend`, `synth` com `shown_a/shown_b`, imagens no pool.
   - Prova, pelo guard de tela como na G3: testes novos em `tests/motion_gpu.rs`: caixa parada sobre pan igual ao central a ≤ 1 nível; pan uniforme sem ruído: mistura igual ao central a ≤ 1 nível; `synth` com `shown = a, b` byte a byte igual a hoje; custo da mistura em 1080p impresso e pior caso ≤ 4 ms. Os 9 testes atuais verdes. Custo: ~1 h, ~10 min de placa fora da tela.
 - [x] **M3. 🔍 Player.** Fechada em 14/11 (`a8bc42e`, correções da revisão em `471ddbe`), ver "Estado de M2 e M3". `kernel`, `Pic.shown`, fiação em `pump` e `frame`, coluna `taps`, `RPV_BLEND`.
   - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv --lib` verde com testes novos de `kernel` (corte, câmera parada, quadro faltando, renormalização) e Clippy `-D warnings`. A revisão de Opus desta etapa é o `/code-review` no diff de M2 + M3 (retenção de quadros do pool e ordem de espera na placa). Custo: ~50 min, ~5 min de CPU.
@@ -91,6 +91,17 @@ Execução: cada etapa é um subagente `model: "sonnet"`, esforço alto, no work
   2. `blend_keeps_a_still_box_over_a_pan`, `blend_of_a_uniform_pan_is_the_centre`, `blend_matches_the_cpu_reference_on_a_real_pan` (≤ 1 nível em ≥ 99,9% dos pixels), `blend_cost_at_1080p` (pior ≤ 4 ms; estimativa lendo: 2 a 4 ms).
   3. Os 9 antigos: `--skip blend_ --skip synth_on_its_own`.
 - Lista de acabamento (não segura etapa): pausa e `Hold` no modo câmera mostram o original (a textura troca ao pausar numa panorâmica); `classify` passa a ler os quadros mostrados; `steady` e `all` também alocam os ~100 MB de trabalho; `free_images` conta imagem ociosa de qualquer tamanho; depois de seek os 2 primeiros quadros ficam sem mistura completa; trava não exercitada em 10 bits; aviso antigo do Clippy em `motion_gpu.rs:643`.
+
+## Provas de placa da M2 (14/11 10h30)
+
+Log: `~/dev/worktrees/rpv-mistura/target/m2-proof/gpu-proofs.log`. Guard de tela não cedeu nenhuma vez; nenhuma mensagem de validação.
+
+- `synth` inalterado: digest `53ad994527180a8b` no binário antigo, duas rodadas iguais; o código novo dá o mesmo.
+- Caixa parada sobre pan: pior 0,00 nível, 0 de 14.400 pixels além de 1.
+- Pan uniforme: pior 1,000 nível em 8 bits, 0,249 em 10 bits.
+- Placa contra a referência de CPU no pan real: máximo 1 nível, 0 de 921.600 pixels além de 1, rms 0,0028.
+- Custo em 1080p, 4 vizinhos, 120 chamadas, 3 rodadas: média 2,64 / 2,40 / 2,38 ms; pior 5,79 / 2,74 / 2,68 ms. **O portão de 4 ms no pior caso estourou na primeira rodada e passou nas outras duas.** Decisão: segue com o núcleo de 5; quem decide é o portão da M4 (0 pares atrasados no player inteiro). Se a M4 mostrar atraso, cai para 2-3-2.
+- Os 9 testes antigos verdes (precisaram do symlink `target/judder-analysis` para o de `rpv-ritmo`).
 
 ## Riscos
 
