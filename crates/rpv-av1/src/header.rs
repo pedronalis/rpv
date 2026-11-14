@@ -72,6 +72,10 @@ impl Default for Header {
     }
 }
 impl Header {
+    pub fn quantizer(&self, depth: u8) -> Option<rpv_core::Quantizer> {
+        rpv_core::Quantizer::indexed(rpv_core::QuantizerCodec::Av1, self.quant.base_q_idx, depth)
+    }
+
     pub fn with_std<T>(&self, f: impl FnOnce(&n::StdVideoDecodeAV1PictureInfo) -> T) -> T {
         let mut t = self.tiles.data.native();
         t.pMiColStarts = self.tiles.cols.as_ptr();

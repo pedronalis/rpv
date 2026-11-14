@@ -4,6 +4,7 @@ pub mod cover;
 pub mod hdr;
 pub mod md5;
 pub mod video_metadata;
+pub use rpv_image::restore::level::{Codec as QuantizerCodec, Quantizer};
 pub use video_metadata::VideoMetadata;
 pub type Result<T> = std::result::Result<T, Error>;
 

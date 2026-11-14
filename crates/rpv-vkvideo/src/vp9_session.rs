@@ -193,6 +193,7 @@ impl Session {
         };
         let mut metadata = rpv_core::VideoMetadata::decoded(color, c.BitDepth);
         metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+        let metadata = crate::compression::vp9(metadata, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(image, p.pts, p.header.width, p.header.height, color, [0; 2])

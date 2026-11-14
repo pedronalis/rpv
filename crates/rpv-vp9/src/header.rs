@@ -43,6 +43,14 @@ impl Default for Header {
     }
 }
 impl Header {
+    pub fn quantizer(&self) -> Option<rpv_core::Quantizer> {
+        rpv_core::Quantizer::indexed(
+            rpv_core::QuantizerCodec::Vp9,
+            self.data.base_q_idx,
+            self.color.BitDepth,
+        )
+    }
+
     pub fn random_access(&self) -> bool {
         self.data.frame_type == 0
             || self.data.flags.intra_only() != 0

@@ -271,6 +271,7 @@ impl Session {
             a.vui.as_ref().and_then(|v| v.chroma_loc),
             p.hdr,
         );
+        let metadata = crate::compression::h264(metadata, &self.params, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

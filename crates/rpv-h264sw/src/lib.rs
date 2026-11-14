@@ -480,7 +480,9 @@ fn prepare(
             None,
         ));
     }
-    let shape = Decoded::new(sps, metadata_of(sps, pic.hdr), Vec::new());
+    let mut metadata = metadata_of(sps, pic.hdr);
+    metadata.quantizer = pic.quantizer(pps);
+    let shape = Decoded::new(sps, metadata, Vec::new());
     // Reference metadata and pictures of this picture's DPB view, in the
     // order the parser reports the references.
     let meta: Vec<refs::RefMeta> = pic

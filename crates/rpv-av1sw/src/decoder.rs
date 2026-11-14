@@ -392,6 +392,7 @@ fn to_video<R: Rows>(
     })
     .with_metadata({
         let mut m = rpv_core::VideoMetadata::decoded(color, f.bit_depth);
+        m.quantizer = f.header.quantizer(f.bit_depth);
         m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
         m
     })

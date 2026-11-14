@@ -35,3 +35,36 @@ pub enum Event {
 mod state;
 pub use state::Parser;
 mod std_params;
+
+impl Picture {
+    /// Dependent segments inherit the last independent segment's QP.
+    pub fn quantizer(&self, sps: &syntax::Sps, pps: &syntax::Pps) -> Option<rpv_core::Quantizer> {
+        if self.missing {
+            return None;
+        }
+        let mut last = None;
+        let mut sum = 0.0;
+        let mut count = 0;
+        for nal in nal_units(&self.bitstream, 0).ok()? {
+            if nal.len() < 2 || (nal[0] >> 1) & 63 > 31 {
+                continue;
+            }
+            let slice = slice::parse(nal, sps, pps).ok()?;
+            if !slice.dependent {
+                last = Some(
+                    rpv_core::Quantizer::h26x(
+                        rpv_core::QuantizerCodec::Hevc,
+                        26 + i32::from(pps.data.init_qp_minus26) + slice.qp_delta,
+                    )
+                    .step,
+                );
+            }
+            sum += last?;
+            count += 1;
+        }
+        (count > 0).then(|| rpv_core::Quantizer {
+            codec: rpv_core::QuantizerCodec::Hevc,
+            step: sum / f64::from(count),
+        })
+    }
+}

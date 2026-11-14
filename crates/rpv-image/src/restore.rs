@@ -1,5 +1,6 @@
 //! Source-resolution restoration in encoded code units (before chroma reconstruction).
 use crate::{Error, Result};
+pub mod level;
 
 /// Checked against libplacebo v7.360.0, src/shaders/sampling.c:172-255 and
 /// /usr/include/libplacebo/shaders/sampling.h (PL_DEBAND_DEFAULTS).

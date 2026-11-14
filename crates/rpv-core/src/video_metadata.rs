@@ -9,6 +9,8 @@ pub use rpv_image::{
 pub struct VideoMetadata {
     pub decoded: FrameMetadata,
     pub container: Option<FrameMetadata>,
+    /// Luma quantizer step read from this picture, never inferred from bitrate.
+    pub quantizer: Option<rpv_image::restore::level::Quantizer>,
 }
 impl VideoMetadata {
     pub fn decoded(color: ColorInfo, depth: u8) -> Self {
@@ -29,6 +31,7 @@ impl VideoMetadata {
                 Origin::Decoder,
             ),
             container: None,
+            quantizer: None,
         }
     }
     /// Preserve legacy raw codes without claiming that defaults were signaled.

@@ -22,6 +22,7 @@ pub(crate) struct Frame {
     pub height: usize,
     /// Coded bit depth (8, 10 or 12).
     pub depth: u8,
+    pub quantizer: Option<rpv_core::Quantizer>,
     /// Chroma subsampling shifts.
     pub ss_x: u8,
     pub ss_y: u8,
@@ -206,6 +207,7 @@ impl Frame {
             width,
             height,
             depth,
+            quantizer: None,
             ss_x,
             ss_y,
             max,
@@ -370,6 +372,7 @@ impl Frame {
         })
         .with_metadata({
             let mut m = rpv_core::VideoMetadata::decoded(color, self.depth);
+            m.quantizer = self.quantizer;
             m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
             m
         })

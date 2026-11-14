@@ -301,6 +301,7 @@ impl Decoder {
             self.ctx[ctx_idx] = probs.clone();
         }
         let mut frame = self.take_frame(width, height, depth, ss_x, ss_y);
+        frame.quantizer = h.quantizer();
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
         let mut counts = Counts::default();
@@ -695,6 +696,24 @@ fn quant_tables(depth: u8) -> (&'static [i32; 256], &'static [i32; 256]) {
             &crate::tables_q::AC_QLOOKUP_BD_12,
         ),
         _ => (&tables::DC_QLOOKUP, &tables::AC_QLOOKUP),
+    }
+}
+
+#[cfg(test)]
+mod compression_table_tests {
+    #[test]
+    fn picture_step_uses_every_native_ac_dequantizer() {
+        for depth in [8, 10, 12] {
+            let (_, native) = super::quant_tables(depth);
+            for index in 0..=255 {
+                let q = rpv_core::Quantizer::indexed(rpv_core::QuantizerCodec::Vp9, index, depth)
+                    .unwrap();
+                assert_eq!(
+                    q.step * f64::from(8_u32 << (depth - 8)),
+                    f64::from(native[usize::from(index)])
+                );
+            }
+        }
     }
 }
 

@@ -64,3 +64,27 @@ pub use state::Parser;
 pub use state::picture_header;
 
 mod std_params;
+
+impl Picture {
+    /// Mean luma step across every slice of this decoded picture.
+    pub fn quantizer(&self, pps: &syntax::Pps) -> Option<rpv_core::Quantizer> {
+        if self.missing || self.slices.is_empty() {
+            return None;
+        }
+        let sum: f64 = self
+            .slices
+            .iter()
+            .map(|s| {
+                rpv_core::Quantizer::h26x(
+                    rpv_core::QuantizerCodec::H264,
+                    26 + i32::from(pps.init_qp) + s.qp_delta,
+                )
+                .step
+            })
+            .sum();
+        Some(rpv_core::Quantizer {
+            codec: rpv_core::QuantizerCodec::H264,
+            step: sum / self.slices.len() as f64,
+        })
+    }
+}
