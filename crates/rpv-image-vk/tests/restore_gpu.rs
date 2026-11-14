@@ -17,6 +17,47 @@ use std::{
     },
 };
 
+// Match the other GPU proofs' local validation runtime without mutating the
+// multi-threaded Rust test harness environment. The child remains in the
+// screen guardian's owned process group and executes exactly one ignored test.
+fn guarded_device(test: &str) -> Option<Arc<Device>> {
+    if std::env::var_os("RPV_RESTORE_GPU_CHILD").is_some() {
+        return Some(Device::new());
+    }
+    let runtime =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vulkan-validation/usr");
+    let mut libraries = vec![runtime.join("lib64")];
+    if let Some(value) = std::env::var_os("LD_LIBRARY_PATH") {
+        libraries.extend(std::env::split_paths(&value));
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            test,
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("RPV_RESTORE_GPU_CHILD", "1")
+        .env(
+            "VK_LAYER_PATH",
+            runtime.join("share/vulkan/explicit_layer.d"),
+        )
+        .env("LD_LIBRARY_PATH", std::env::join_paths(libraries).unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "guarded GPU child failed: {}",
+        output.status
+    );
+    None
+}
+
 struct Device {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -606,7 +647,11 @@ fn run(
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
-    let ctx = Device::new();
+    let Some(ctx) =
+        guarded_device("shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames")
+    else {
+        return;
+    };
     for depth in [8, 10] {
         for transfer in [1, 16, 18] {
             for extent in [[192u32, 64u32], [193, 65]] {
@@ -668,7 +713,11 @@ fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn disabled_restore_is_byte_exact_across_upload_retention_and_frame_seed() {
-    let ctx = Device::new();
+    let Some(ctx) =
+        guarded_device("disabled_restore_is_byte_exact_across_upload_retention_and_frame_seed")
+    else {
+        return;
+    };
     for depth in [8, 10] {
         let extent = [192, 64];
         let (_, bytes) = fixture(extent, depth);
@@ -686,7 +735,11 @@ fn disabled_restore_is_byte_exact_across_upload_retention_and_frame_seed() {
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn compact_scratch_is_consumed_before_scaling_reuses_its_allocation() {
-    let ctx = Device::new();
+    let Some(ctx) =
+        guarded_device("compact_scratch_is_consumed_before_scaling_reuses_its_allocation")
+    else {
+        return;
+    };
     let extent = [192, 64];
     let (_, bytes) = fixture(extent, 10);
     for output in [[96, 32], [384, 128]] {
@@ -704,7 +757,11 @@ fn compact_scratch_is_consumed_before_scaling_reuses_its_allocation() {
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn disabled_matches_legacy_sdr_bytes_for_every_eight_bit_luma_code() {
-    let ctx = Device::new();
+    let Some(ctx) =
+        guarded_device("disabled_matches_legacy_sdr_bytes_for_every_eight_bit_luma_code")
+    else {
+        return;
+    };
     for depth in [8, 10] {
         let s = settings([16, 16], depth, false);
         // Frozen pre-restore SDR behavior: neutral limited-range BT.1886 gray,
