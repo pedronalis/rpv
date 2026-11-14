@@ -37,12 +37,51 @@ fn source_code(plane:u32,x:u32,y:u32)->f32 {
  let shift=select(1.0,64.0,params[9u]==2u);
  return floor(sampled*multiplier/shift+0.5);
 }
-fn sample_code(plane:u32,x:u32,y:u32)->f32 {
- if params[39u]==0u {return source_code(plane,x,y);}
+fn clean_active()->bool {
+ return (params[835u]&2u)!=0u&&bitcast<f32>(params[832u])>0.0&&bitcast<f32>(params[833u])>0.0&&params[834u]!=0u;
+}
+fn compact_words()->u32 {return params[41u]+params[40u]*((params[1u]+1u)/2u);}
+fn compact_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  let row=params[40u];var word=0u;var lane=0u;
- if plane==0u {word=restored[y*row+x/2u];lane=x%2u;}
- else {word=restored[params[41u]+y*row+x];lane=plane-1u;}
+ if plane==0u {word=restored[base+y*row+x/2u];lane=x%2u;}
+ else {word=restored[base+params[41u]+y*row+x];lane=plane-1u;}
  return unpack2x16unorm(word)[lane]*f32((1u<<params[8u])-1u);
+}
+fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
+ // Reapply the cap after UNORM16 rounding, including tiny steps after a scene cut.
+ let center=source_code(plane,x,y);
+ let limit=bitcast<f32>(params[833u])*0.25*f32(1u<<(params[8u]-8u))*bitcast<f32>(params[832u]);
+ return clamp(compact_code(plane,x,y,base),center-limit,center+limit);
+}
+fn sample_code(plane:u32,x:u32,y:u32)->f32 {
+ if params[39u]==0u||((params[835u]&1u)==0u&&!clean_active()) {return source_code(plane,x,y);}
+ if (params[835u]&1u)==0u {return clean_code(plane,x,y,0u);}
+ return compact_code(plane,x,y,0u);
+}
+fn deband_source(plane:u32,x:u32,y:u32)->f32 {
+ if clean_active() {return clean_code(plane,x,y,compact_words());}
+ return source_code(plane,x,y);
+}
+// Radius-one bilateral in native code units, matching the FP64 CPU oracle.
+fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
+ let center=source_code(plane,at.x,at.y);
+ let maximum=f32((1u<<params[8u])-1u);
+ let sigma=bitcast<f32>(params[833u])*0.25*f32(1u<<(params[8u]-8u));
+ let strength=bitcast<f32>(params[832u]);
+ var sum=0.0;var weights=0.0;
+ for(var dy=-1;dy<=1;dy++) {
+  for(var dx=-1;dx<=1;dx++) {
+   let pos=vec2<u32>(clamp(vec2<i32>(at)+vec2(dx,dy),vec2(0),vec2<i32>(size)-vec2(1)));
+   let neighbor=source_code(plane,pos.x,pos.y);let distance=(neighbor-center)/sigma;
+   if abs(distance)>=3.0 {continue;}
+   let spatial=select(0.5,1.0,dx==0)*select(0.5,1.0,dy==0);
+   let weight=spatial*exp(-0.5*distance*distance);
+   sum+=weight*(neighbor-center);weights+=weight;
+  }
+ }
+ let limit=sigma*strength;
+ let delta=clamp(strength*sum/weights,-limit,limit);
+ return clamp((center+delta)/maximum,0.0,1.0);
 }
 // libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
 // four mirrored offsets, original input at each iteration, grain/1000 at end.
@@ -75,7 +114,7 @@ fn restore_random(state:ptr<function,u32>)->u32 {
 fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  var state=at.x^(at.y*0x9e3779b9u)^params[11u]^(params[12u]*0x85ebca6bu);
  let maximum=f32((1u<<params[8u])-1u);
- var res=source_code(plane,at.x,at.y);
+ var res=deband_source(plane,at.x,at.y);
  let distance=((restore_random(&state)>>16u)*4096u)>>16u;
  let direction=restore_direction(restore_random(&state)&15u);
  let delta=vec2<i32>((distance*direction+vec2(2097152u))>>vec2(22u));
@@ -83,7 +122,7 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  for(var k=0u;k<4u;k++) {
   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
   let pos=vec2<u32>(clamp(vec2<i32>(at)+delta*sign,vec2(0),vec2<i32>(size)-vec2(1)));
-  avg+=source_code(plane,pos.x,pos.y);
+  avg+=deband_source(plane,pos.x,pos.y);
  }
  avg*=0.25;
  if abs(res-avg)<=3.0*maximum/1000.0 {res=avg;}
@@ -93,13 +132,22 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
 }
 fn restore_planes(at:vec2<u32>) {
  let size=vec2(params[0u],params[1u]);let x=at.x*2u;
- let a=restore_deband(0u,vec2(x,at.y),size);
- let b=restore_deband(0u,vec2(min(x+1u,size.x-1u),at.y),size);
- restored[at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
+ var base=0u;var a=0.0;var b=0.0;
+ if dispatch.mode==9u {
+  if (params[835u]&1u)!=0u {base=compact_words();}
+  a=restore_clean(0u,vec2(x,at.y),size);
+  b=restore_clean(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+ } else {
+  a=restore_deband(0u,vec2(x,at.y),size);
+  b=restore_deband(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+ }
+ restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
  if all(at<chroma) {
-  let cb=restore_deband(1u,at,chroma);let cr=restore_deband(2u,at,chroma);
-  restored[params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
+  var cb=0.0;var cr=0.0;
+  if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  else {cb=restore_deband(1u,at,chroma);cr=restore_deband(2u,at,chroma);}
+  restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
 }
 fn uv_horizontal(plane:u32,x:u32,y:u32)->f32 {
@@ -552,7 +600,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
- if dispatch.mode==8u {restore_planes(at);return;}
+ if dispatch.mode==8u||dispatch.mode==9u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];

@@ -71,6 +71,7 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         antiring: 1.0,
         dither: false,
         deband: Default::default(),
+        clean: false,
         measure_peak: false,
     }
 }

@@ -205,6 +205,7 @@ impl Screen {
                     sub_lang: ["por", "pt", "eng", "en"].map(Into::into).into(),
                     image_quality: true,
                     image_deband: true,
+                    image_clean: false,
                     hwdec: true,
                     sub_size: crate::settings::SubSize::Medium,
                     sub_position: crate::settings::SubPosition::Bottom,

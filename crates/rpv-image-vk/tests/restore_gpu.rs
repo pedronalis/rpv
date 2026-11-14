@@ -505,6 +505,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             enabled: on,
             ..Default::default()
         },
+        clean: false,
         measure_peak: false,
     }
 }
@@ -550,6 +551,26 @@ fn run(
     seed: u64,
     native: bool,
 ) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_quantized(
+        ctx,
+        s,
+        bytes,
+        seed,
+        native,
+        Some(restore::level::Quantizer::h26x(
+            restore::level::Codec::Hevc,
+            40,
+        )),
+    )
+}
+fn run_quantized(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
     let images = if native {
         upload(ctx.clone(), bytes, s.source.depth, s.source.extent)
     } else {
@@ -561,10 +582,6 @@ fn run(
         bytes.len() as u64,
     )
     .unwrap();
-    let compact = p
-        .restored_buffer()
-        .filter(|_| s.source.visible == s.output)
-        .map(|(_, size)| Buffer::new(ctx.clone(), size));
     let output = Buffer::new(ctx.clone(), u64::from(s.canvas[0] * s.canvas[1]) * 4);
     unsafe {
         p.prepare(
@@ -582,16 +599,18 @@ fn run(
     }
     assert_eq!(p.compression_strength(), 0.0);
     let allocation = p.allocated_bytes();
-    let quantizer = Some(rpv_image::restore::level::Quantizer::h26x(
-        rpv_image::restore::level::Codec::Hevc,
-        40,
-    ));
     unsafe {
         p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
             .unwrap();
     }
     let strength = p.compression_strength();
-    assert!(strength > 0.0);
+    assert_eq!(strength > 0.0, restore::level::force(quantizer) > 0.0);
+    let compact = p
+        .restored_buffer()
+        .filter(|_| {
+            s.source.visible == s.output && (s.deband.enabled || (s.clean && strength > 0.0))
+        })
+        .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
     assert_eq!(
         p.allocated_bytes(),
@@ -662,6 +681,123 @@ fn run(
         "retained restore must be deterministic"
     );
     (restored, encoded, output.bytes())
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
+    let Some(ctx) =
+        guarded_device("cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact")
+    else {
+        return;
+    };
+    for depth in [8, 10] {
+        for extent in [[192_u32, 64_u32], [193, 65]] {
+            let seed = 0x123456789;
+            let (planes, bytes) = fixture(extent, depth);
+            for native in [false, true] {
+                if native && extent.iter().any(|n| n % 2 != 0) {
+                    continue;
+                }
+                let disabled = settings(extent, depth, false);
+                let (_, legacy, _) = run(ctx.clone(), disabled.clone(), &bytes, seed, native);
+                let mut s = disabled;
+                s.clean = true;
+                for quantizer in [
+                    None,
+                    Some(restore::level::Quantizer::h26x(
+                        restore::level::Codec::Hevc,
+                        0,
+                    )),
+                ] {
+                    let (packed, output, retained) =
+                        run_quantized(ctx.clone(), s.clone(), &bytes, seed, native, quantizer);
+                    assert!(packed.is_none());
+                    assert_eq!(
+                        legacy, output,
+                        "zero force must bypass compact-plane quantization too"
+                    );
+                    assert_eq!(output, retained);
+                }
+                for (qp, step, strength) in [(30, 20.0, 0.625), (40, 64.0, 1.0)] {
+                    for deband in [false, true] {
+                        s.deband.enabled = deband;
+                        let (packed, output, retained) = run_quantized(
+                            ctx.clone(),
+                            s.clone(),
+                            &bytes,
+                            seed,
+                            native,
+                            Some(restore::level::Quantizer::h26x(
+                                restore::level::Codec::Hevc,
+                                qp,
+                            )),
+                        );
+                        assert_eq!(output, retained);
+                        let packed = packed.unwrap();
+                        let max = f64::from((1_u32 << depth) - 1);
+                        for (c, plane) in planes.iter().enumerate() {
+                            let [w, h] = if c == 0 {
+                                extent
+                            } else {
+                                extent.map(|v| v.div_ceil(2))
+                            };
+                            let mut reference =
+                                restore::clean(plane, w, h, depth, step, strength).unwrap();
+                            if deband {
+                                // The second pass reads the compact UNORM16 intermediate.
+                                let limit =
+                                    0.25 * step * strength * f64::from(1_u32 << (depth - 8));
+                                for (i, value) in reference.iter_mut().enumerate() {
+                                    *value = ((*value / max * 65535.0).round() / 65535.0 * max)
+                                        .clamp(plane[i] - limit, plane[i] + limit);
+                                }
+                                reference = restore::deband(
+                                    &reference,
+                                    w,
+                                    h,
+                                    depth,
+                                    seed,
+                                    Deband::for_transfer(s.color.transfer),
+                                )
+                                .unwrap();
+                            }
+                            for (i, &expected) in reference.iter().enumerate() {
+                                let (word, lane) = if c == 0 {
+                                    (
+                                        (i / w as usize) * w.div_ceil(2) as usize
+                                            + (i % w as usize) / 2,
+                                        (i % w as usize) % 2,
+                                    )
+                                } else {
+                                    ((extent[0].div_ceil(2) * extent[1]) as usize + i, c - 1)
+                                };
+                                let actual = f64::from((packed[word] >> (16 * lane)) & 65535)
+                                    / 65535.0
+                                    * max;
+                                let error = (actual - expected).abs() * 1023.0 / max;
+                                assert!(
+                                    error <= 0.0081,
+                                    "depth {depth}, native {native}, deband {deband}, plane {c}, pixel {i}: {error} codes10"
+                                );
+                                if !deband {
+                                    assert!(
+                                        (actual - plane[i]).abs()
+                                            <= 0.25
+                                                * step
+                                                * strength
+                                                * f64::from(1_u32 << (depth - 8))
+                                                + max / 131070.0
+                                                + 0.0002
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

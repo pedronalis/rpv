@@ -10,12 +10,14 @@ use rpv_image_vk::{
 pub struct Options {
     pub target: Target,
     pub deband: bool,
+    pub clean: bool,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             target: Target::sdr(203.0),
             deband: false,
+            clean: false,
         }
     }
 }
@@ -210,6 +212,7 @@ pub fn request_with(
                 enabled: options.deband,
                 ..Default::default()
             },
+            clean: options.clean,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
             measure_peak: false,

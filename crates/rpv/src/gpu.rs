@@ -165,6 +165,7 @@ impl Gpu {
         log_image_caps: bool,
         quality_enabled: bool,
         deband: bool,
+        clean: bool,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -437,6 +438,7 @@ impl Gpu {
             quality_enabled,
             quality_options: rpv::image_quality::Options {
                 deband,
+                clean,
                 ..Default::default()
             },
             quality_fma,

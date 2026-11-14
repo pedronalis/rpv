@@ -99,6 +99,8 @@ pub struct Settings {
     pub image_quality: bool,
     /// Debanding; it works only with image quality on.
     pub image_deband: bool,
+    /// Compression cleanup, file/CLI only; no panel row.
+    pub image_clean: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
     pub sub_size: SubSize,
@@ -121,6 +123,7 @@ impl Default for Settings {
             sub_lang: languages.subtitle,
             image_quality: false,
             image_deband: false,
+            image_clean: false,
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
@@ -175,6 +178,13 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
+            // Hidden restoration flags are intentionally outside the panel's Key list.
+            if let Some((name, value)) = line.split('#').next().unwrap_or("").split_once('=')
+                && name.trim() == "image-clean"
+            {
+                s.image_clean = flag(value.trim()).unwrap_or(s.image_clean);
+                continue;
+            }
             let Some((key, value)) = setting(line) else {
                 continue;
             };
@@ -535,6 +545,19 @@ fn save_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_cleanup_flag_defaults_off_and_preserves_file_syntax() {
+        assert!(!super::Settings::default().image_clean);
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-clean = {value} # opt in\nimage-quality=yes\n");
+            assert!(super::Settings::parse(&text).image_clean);
+            let saved = super::rewrite(&text, &[(super::Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-clean = {value} # opt in\n")));
+            assert!(super::Settings::parse(&saved).image_clean);
+        }
+        let s = super::Settings::parse("image-clean=yes\nimage-clean=no\nimage-clean=invalid");
+        assert!(!s.image_clean);
+    }
     use super::*;
 
     fn folder(name: &str) -> PathBuf {

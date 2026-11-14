@@ -153,7 +153,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 9],
+    pipelines: [vk::Pipeline; 10],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -192,10 +192,10 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 9],
+            pipelines: [vk::Pipeline::null(); 10],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
-            params: vec![0; COMPRESSION_WORD + 3],
+            params: vec![0; COMPRESSION_WORD + 4],
             source: None,
             allocated: 0,
             budget,
@@ -244,6 +244,8 @@ impl Pipeline {
             out.plan.settings.origin[0],
             out.plan.settings.origin[1],
         ]);
+        out.params[835] =
+            u32::from(out.plan.settings.deband.enabled) | (u32::from(out.plan.settings.clean) << 1);
         let restore = out.plan.restore_bytes() != 0;
         let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[
@@ -648,6 +650,7 @@ impl Pipeline {
                 shader!("production-pass-6"),
                 shader!("production-pass-7"),
                 shader!("production-pass-8"),
+                shader!("production-pass-9"),
             ]
             .iter()
             .enumerate()
@@ -684,24 +687,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(54),
+                    .descriptor_count(60),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .descriptor_count(40),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(9),
+                    .descriptor_count(10),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(9)
+                    .max_sets(10)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 9]),
+                    .set_layouts(&[self.descriptor_layout; 10]),
             )?;
         }
         Ok(())
@@ -810,6 +813,12 @@ impl Pipeline {
         self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
         self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
     }
+    fn clean_active(&self) -> bool {
+        self.plan.settings.clean
+            && self.compression.strength() > 0.0
+            && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
+            && self.params[COMPRESSION_WORD + 2] != 0
+    }
     fn descriptors(&self) {
         unsafe {
             let d = self.owner.device();
@@ -818,7 +827,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..9 {
+            for mode in 0..10 {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -925,7 +934,13 @@ impl Pipeline {
                 self.clear_canvas(cb);
             }
             if self.plan.restore_bytes() != 0 {
-                self.stage(cb, 8, [s.extent[0].div_ceil(2), s.extent[1]]);
+                let extent = [s.extent[0].div_ceil(2), s.extent[1]];
+                if self.clean_active() {
+                    self.stage(cb, 9, extent);
+                }
+                if self.plan.settings.deband.enabled {
+                    self.stage(cb, 8, extent);
+                }
             }
             self.stage(cb, 0, s.visible);
             if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
@@ -1346,9 +1361,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 9],
+            pipelines: [vk::Pipeline::null(); 10],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 9],
+            sets: vec![vk::DescriptorSet::null(); 10],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1357,6 +1372,47 @@ mod tests {
             compression: Default::default(),
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn cleanup_dispatch_is_proportional_bypassed_at_zero_and_before_deband() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 836];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        for deband in [false, true] {
+            let mut settings = p.plan.settings.clone();
+            settings.clean = true;
+            settings.deband.enabled = deband;
+            p.plan = Plan::new(settings, 0).unwrap();
+            for q in [
+                None,
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    0,
+                )),
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    40,
+                )),
+            ] {
+                p.prepare_compression(1, q, 0.0);
+                let mut expected = vec![];
+                if p.compression_strength() > 0.0 {
+                    expected.push(vk::Pipeline::from_raw(10));
+                }
+                if deband {
+                    expected.push(vk::Pipeline::from_raw(9));
+                }
+                expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                BINDS.with(|v| v.borrow_mut().clear());
+                unsafe {
+                    p.record_video(vk::CommandBuffer::null()).unwrap();
+                }
+                BINDS.with(|v| assert_eq!(*v.borrow(), expected));
+            }
+        }
     }
     #[test]
     fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
@@ -1520,7 +1576,7 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..9 {
+        for mode in 0..10 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
@@ -1556,7 +1612,7 @@ mod tests {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
-        for mode in 0..9 {
+        for mode in 0..10 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
             }
@@ -1564,7 +1620,7 @@ mod tests {
         BINDS.with(|calls| {
             assert_eq!(
                 *calls.borrow(),
-                (1..=9).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+                (1..=10).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
             )
         });
     }

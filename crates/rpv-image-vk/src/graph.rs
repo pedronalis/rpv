@@ -34,6 +34,7 @@ pub struct Settings {
     pub dither: bool,
     /// Legacy parameter carrier; production uses enabled and restore defaults.
     pub deband: rpv_image::noise::Deband,
+    pub clean: bool,
     pub measure_peak: bool,
 }
 #[derive(Debug)]
@@ -87,7 +88,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.settings.source.visible[0] != self.settings.output[0];
         match mode {
-            0 | 8 => (0, 0),
+            0 | 8 | 9 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -243,7 +244,7 @@ impl Plan {
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
-        let parameter_bytes = 832 * 4
+        let parameter_bytes = 836 * 4
             + 256 * 4
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
@@ -287,7 +288,7 @@ impl Plan {
 }
 fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
-    if !settings.deband.enabled
+    if !(settings.deband.enabled || settings.clean)
         || s.subsampling != [1, 1]
         || !matches!(s.depth, 8 | 10)
         || s.packing == Packing::Gbr
@@ -295,7 +296,13 @@ fn restore_bytes(settings: &Settings) -> u64 {
         return 0;
     }
     let [w, h] = s.extent;
-    4 * u64::from(w.div_ceil(2)) * u64::from(h + h.div_ceil(2))
+    4 * u64::from(w.div_ceil(2))
+        * u64::from(h + h.div_ceil(2))
+        * if settings.clean && settings.deband.enabled {
+            2
+        } else {
+            1
+        }
 }
 pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Result<()> {
     if weights.rows.is_empty() {
@@ -376,6 +383,7 @@ pub(crate) mod tests {
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
+            clean: false,
             measure_peak: false,
         }
     }
@@ -465,6 +473,27 @@ pub(crate) mod tests {
             }
         }
         assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
+    }
+    #[test]
+    fn cleanup_and_deband_share_scratch_with_distinct_compact_plane_regions() {
+        for (source, output, uploads) in [
+            ([3840, 2160], [2560, 1440], 24_883_200),
+            ([1920, 1080], [3840, 2160], 6_220_800),
+            ([3840, 2160], [3840, 2160], 24_883_200),
+        ] {
+            for deband in [false, true] {
+                let mut s = settings(source, output);
+                s.clean = true;
+                s.deband.enabled = deband;
+                let p = Plan::new(s, uploads).unwrap();
+                let single = 4
+                    * u64::from(source[0].div_ceil(2))
+                    * u64::from(source[1] + source[1].div_ceil(2));
+                assert_eq!(p.restore_bytes(), single * if deband { 2 } else { 1 });
+                assert!(p.nominal_bytes() <= BUDGET);
+                assert!(p.float_extents.len() <= 2);
+            }
+        }
     }
     #[test]
     fn restore_is_compact_and_only_allocated_for_supported_enabled_sources() {
