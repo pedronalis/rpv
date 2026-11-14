@@ -1,3 +1,12 @@
+## Restauro — etapa 2 fechada no worktree, 14/11 ~19h45
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais eca5170 (metadados e oito produtores), 816509d (prepare/cache), ad635e6 (sonda/calibração). Nenhuma instalação/publicação; a origem do instalado descrita abaixo continua válida.
+- `VideoMetadata::quantizer` contém passo de luma em códigos de 8 bits ou desconhecido, fornecido pelos quatro parsers e pelos oito produtores CPU/placa. Rampa calibrada 2,5/6,0, EMA de erro 350 ms, degraus 1/8, histerese 0,035; pausa memoizada. `prepare_frame` transporta nível e delta, cache inclui metadado e Settings fica intacto. Ainda não há filtro de limpeza.
+- `cpu.sh python3 scripts/restauro-calibrate.py`: exit 0 (quatro codecs × cinco qualidades, 48 imagens por codificação); `restauro-library.py target/restauro/library-manifest.json`: exit 0 (12 arquivos × 216 amostras). Remux todos zero, Arion/Videodrome todos positivos. Kite é MPEG-2: desconhecido/zero; tabela diferencia seus pacotes de imagens. Números, fontes e comandos em `docs/solutions/restauro-nivel-de-compressao.md`; mídia/CSVs só em `target/restauro/`.
+- Testes: restore_level 8, sonda 2, quatro produtores de software (1/2 threads), quatro snapshots de placa, cache 4 e image-vk 44 passaram; Clippy dos crates afetados `--all-targets -- -D warnings`, fmt e diff: exit 0. `placa.sh run`: quatro provas passaram em 1,52 s, validação limpa, bytes preservados com nível alterado/retido. `placa.sh check`: exit 0, árvore de crates `ccc56c3e18336dfa9f7a602d3d69fd8f126189d3`. Portão completo fica para o motor no encerramento.
+- **Cuidado para a etapa 3:** nível/step/presença ocupam palavras 832/833/834, após tabela PQ. Os índices 13/14/15 já são antiring/dither/profundidade; teste de regressão pegou a colisão e preserva as 832 palavras existentes. O BUDGET de 256 MiB/teste 4K seguem intactos.
+- **Próximo:** etapa 3 do plano `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`, referência CPU/shader de limpeza, limite de mudança ±k·passo e chave image-clean. Não refazer a calibração. Estado e decisões em `RESUMO_RUN.md` / `DECISOES_RUN.md`.
+
 ## Restauro — etapa 1 fechada no worktree, 14/11 ~19h05
 
 - Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; código em a902c59, e794c8a e 0905a3b. Nenhuma instalação ou publicação; a origem do instalado descrita abaixo continua válida.

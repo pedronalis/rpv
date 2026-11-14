@@ -101,7 +101,21 @@ Portão de toda etapa (`gate.txt` + `etapa.sh <N>`): etapa marcada `[x]` aqui, �
 
 - [x] 1. **Estágio restore e deband.** Planos restaurados, estágio antes do modo 0, invariante de identidade, deband do libplacebo em CPU e shader, `image-deband` ligado ao deband novo. Prova: `etapa.sh 1` (`restore_deband`). Prova de placa oportunista: `placa.sh run`. 🔍
   - Evidência (14/11): `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk` e Clippy dos crates com `--all-targets -- -D warnings`: exit 0; seis provas de `restore_deband`, vetores antigos e teste 4K preservados. `placa.sh run`: quatro testes passaram, validação Vulkan limpa, identidade byte a byte e erro ≤0,0081 código de 10 bits; recibo em `target/restauro/placa/`. Código: a902c59, e794c8a, 0905a3b. Portão completo executado pelo motor no encerramento.
-- [ ] 2. **Nível de compressão.** Campo por quadro em todos os produtores H.264/HEVC/AV1/VP9, calibração entre codecs, rampa com histerese, tabela dos arquivos reais. Prova: `etapa.sh 2` (`restore_level` e `docs/solutions/restauro-nivel-de-compressao.md`). Custo extra: ~20 min de codificação de teste pelo guard de CPU. 🔍
+- [x] 2. **Nível de compressão.** Campo por quadro em todos os produtores H.264/HEVC/AV1/VP9, calibração entre codecs, rampa com histerese, tabela dos arquivos reais. Prova: `etapa.sh 2` (`restore_level` e `docs/solutions/restauro-nivel-de-compressao.md`). Custo extra estimado: ~20 min; medido: 10,6 s nas vinte codificações pequenas pelo guard de CPU. 🔍
+  - Evidência (14/11): `cpu.sh cargo test --release -p rpv-image --test restore_level -p rpv-probe --test compression -p rpv-h264sw --test quantizer`: exit 0 (8+2+1 testes); `quantizer` dos outros três produtores de software e `rpv-vkvideo --lib compression`: exit 0 (todos os quadros com 1/2 threads, quatro snapshots de placa). `rpv --lib image_quality`: 4 passaram, nível muda cache sem recriar pipeline. `rpv-image-vk --lib`: 44 passaram, incluindo preservação do ABI e orçamento 4K. Clippy afetado com `--all-targets -- -D warnings` e fmt: exit 0. `cpu.sh python3 scripts/restauro-calibrate.py` e `restauro-library.py target/restauro/library-manifest.json`: exit 0 (20×48 imagens, 12×216 amostras). `placa.sh run`: exit 0, quatro testes em 1,52 s, identidade byte a byte com metadado alterado/retido, validação limpa; `placa.sh check`: exit 0. Código e ferramentas: eca5170, 816509d, ad635e6. Portão completo executado pelo motor no encerramento.
+  - Cobertura por produtor (fixtures reais dos parsers/decodificadores; placa usa o mesmo ponto de anexação de metadados chamado pela sessão):
+
+    | Produtor | Teste |
+    |---|---|
+    | `rpv-h264sw::Decoder::prepare` | `rpv-h264sw/tests/quantizer.rs`, todos os 48 quadros com 1/2 threads |
+    | `rpv-hevcsw::Decoder`, serial e paralelo | `rpv-hevcsw/tests/quantizer.rs`, todos os 48 quadros com 1/2 threads |
+    | `rpv-av1sw::to_video` | `rpv-av1sw/tests/quantizer.rs`, todos os 10 quadros com 1/2 threads |
+    | `rpv-vp9sw::Frame::to_video` | `rpv-vp9sw/tests/quantizer.rs`, todos os 4 quadros com 1/2 threads |
+    | `rpv-vkvideo::Session` (H.264) | `compression::tests::h264_gpu_picture_quantizer`, 48 imagens |
+    | `rpv-vkvideo::HevcSession` | `compression::tests::hevc_gpu_picture_quantizer`, 48 imagens |
+    | `rpv-vkvideo::Av1Session` | `compression::tests::av1_gpu_picture_quantizer`, 48 imagens |
+    | `rpv-vkvideo::Vp9Session` | `compression::tests::vp9_gpu_picture_quantizer`, 48 imagens |
+
 - [ ] 3. **Limpeza.** Filtro em CPU e shader, força por quadro via `prepare`, chave `image-clean`. Prova: `etapa.sh 3` (`restore_clean`). Prova de placa oportunista.
 - [ ] 4. **Medição do grão.** `restore::grain::measure`, varredura em segundo plano, cache por arquivo. Prova: `etapa.sh 4` (`grain_measure`). 🔍 (dado salvo em disco, concorrência com a reprodução)
 - [ ] 5. **Síntese do grão.** Grão do modelo medido somado no fim do estágio, rampa de entrada, chave `image-grain`, sem dobrar grão em AV1 com grão no fluxo. Prova: `etapa.sh 5` (`grain_synth`). Prova de placa oportunista.
@@ -129,6 +143,9 @@ Tomadas:
 - Etapa 1: planos em buffer storage, Y UNORM16 empacotado aos pares e CbCr UNORM16 na resolução de croma; memória transiente compartilhada com a segunda imagem float até o consumo pelo modo 0, com reinicialização explícita da imagem antes da escala. O teste adicional de 4K mostrou que alocação separada ultrapassaria o teto; o teste original e os 256 MiB permanecem intactos. Redução e ampliação passaram na placa com validação Vulkan.
 - Etapa 1: PCG inteiro e direções em Q14/distância Q8 iguais em CPU e shader evitam divergência de seleção de texel por sin/cos; discretização angular máxima de 2,8125°. As provas de borda/textura isolam o filtro com grão zero; o degradê usa perfil médio de linhas para separar a remoção de faixas da variação pseudoaleatória. Grão, semente e HDR têm provas próprias; detalhes e alternativas em `DECISOES_RUN.md`.
 - Etapa 1: `Settings` preserva o portador público `noise::Deband`, mas a produção usa somente `enabled` e os padrões novos conferidos no libplacebo 7.360; nível, semente e modelo continuam fora de `Settings`. A camada Vulkan já existente no checkout principal é carregada pelos filhos dos testes, sem instalação nem mudança de guard.
+- Etapa 2: `VideoMetadata::quantizer` guarda codec e passo físico em códigos de 8 bits; os quatro parsers fornecem o extrator compartilhado pelos oito produtores e pela sonda. Fatias usam média dos passos, não passo do QP médio. AV1/VP9 usam tabela AC por profundidade; QPY com sinal de H26x já cancela a normalização da profundidade.
+- Etapa 2: vinte codificações reais da mesma fonte sintética geraram quatro curvas passo→RMSE em `restore::level`. Nos 12 arquivos (216 amostras cada), o maior erro esperado de remux foi 2,391237; limiares 2,5/6,0 preservam os remux e mantêm Arion/Videodrome positivos. Kite é MPEG-2: desconhecido/zero, com pacotes explicitamente identificados na tabela. Dados e mídia só em `target/restauro/`; números e origem documentados em `docs/solutions/restauro-nivel-de-compressao.md`.
+- Etapa 2: EMA de erro de 350 ms antes da rampa, degraus de 1/8 e histerese 0,035. Um teste reprovou o bypass imediato de I de QP baixo; suavizar antes da rampa removeu a alternância. Abertura/seek reinicia, desconhecido zera, pausa não avança. `prepare_frame` transporta a força sem consumo pelo shader nesta etapa; chave de cache inclui o metadado, `Settings` fica intacto.
 
 Descartadas:
 
