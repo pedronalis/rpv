@@ -99,7 +99,8 @@ Com as quatro frentes ligadas, o estágio restore soma no máximo 3,0 ms por qua
 
 Portão de toda etapa (`gate.txt` + `etapa.sh <N>`): etapa marcada `[x]` aqui, árvore commitada, teste da etapa, `cargo fmt --all --check`, Clippy `-D warnings` e a suíte do workspace, tudo pelo guard de CPU. Custo medido na base: ~6 min de máquina por rodada de portão (4 núcleos, prioridade baixa), sem PC parado.
 
-- [ ] 1. **Estágio restore e deband.** Planos restaurados, estágio antes do modo 0, invariante de identidade, deband do libplacebo em CPU e shader, `image-deband` ligado ao deband novo. Prova: `etapa.sh 1` (`restore_deband`). Prova de placa oportunista: `placa.sh run`. 🔍
+- [x] 1. **Estágio restore e deband.** Planos restaurados, estágio antes do modo 0, invariante de identidade, deband do libplacebo em CPU e shader, `image-deband` ligado ao deband novo. Prova: `etapa.sh 1` (`restore_deband`). Prova de placa oportunista: `placa.sh run`. 🔍
+  - Evidência (14/11): `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk` e Clippy dos crates com `--all-targets -- -D warnings`: exit 0; seis provas de `restore_deband`, vetores antigos e teste 4K preservados. `placa.sh run`: quatro testes passaram, validação Vulkan limpa, identidade byte a byte e erro ≤0,0081 código de 10 bits; recibo em `target/restauro/placa/`. Código: a902c59, e794c8a, 0905a3b. Portão completo executado pelo motor no encerramento.
 - [ ] 2. **Nível de compressão.** Campo por quadro em todos os produtores H.264/HEVC/AV1/VP9, calibração entre codecs, rampa com histerese, tabela dos arquivos reais. Prova: `etapa.sh 2` (`restore_level` e `docs/solutions/restauro-nivel-de-compressao.md`). Custo extra: ~20 min de codificação de teste pelo guard de CPU. 🔍
 - [ ] 3. **Limpeza.** Filtro em CPU e shader, força por quadro via `prepare`, chave `image-clean`. Prova: `etapa.sh 3` (`restore_clean`). Prova de placa oportunista.
 - [ ] 4. **Medição do grão.** `restore::grain::measure`, varredura em segundo plano, cache por arquivo. Prova: `etapa.sh 4` (`grain_measure`). 🔍 (dado salvo em disco, concorrência com a reprodução)
@@ -125,6 +126,9 @@ Tomadas:
 - Nível de compressão lido do próprio fluxo, não o bitrate do arquivo: um anime liso de 3 Mbps pode estar bem codificado; um filme com grão a 3 Mbps não.
 - Chaves novas desligadas por padrão e fora do painel: o Pedro julga a olho, lado a lado, antes de valer.
 - Medição do grão em varredura à parte, sobre quadros-chave, com cache: o modelo fica estável e pronto em segundos, em vez de derivar durante a reprodução.
+- Etapa 1: planos em buffer storage, Y UNORM16 empacotado aos pares e CbCr UNORM16 na resolução de croma; memória transiente compartilhada com a segunda imagem float até o consumo pelo modo 0, com reinicialização explícita da imagem antes da escala. O teste adicional de 4K mostrou que alocação separada ultrapassaria o teto; o teste original e os 256 MiB permanecem intactos. Redução e ampliação passaram na placa com validação Vulkan.
+- Etapa 1: PCG inteiro e direções em Q14/distância Q8 iguais em CPU e shader evitam divergência de seleção de texel por sin/cos; discretização angular máxima de 2,8125°. As provas de borda/textura isolam o filtro com grão zero; o degradê usa perfil médio de linhas para separar a remoção de faixas da variação pseudoaleatória. Grão, semente e HDR têm provas próprias; detalhes e alternativas em `DECISOES_RUN.md`.
+- Etapa 1: `Settings` preserva o portador público `noise::Deband`, mas a produção usa somente `enabled` e os padrões novos conferidos no libplacebo 7.360; nível, semente e modelo continuam fora de `Settings`. A camada Vulkan já existente no checkout principal é carregada pelos filhos dos testes, sem instalação nem mudança de guard.
 
 Descartadas:
 

@@ -1,3 +1,11 @@
+## Restauro — etapa 1 fechada no worktree, 14/11 ~19h05
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; código em a902c59, e794c8a e 0905a3b. Nenhuma instalação ou publicação; a origem do instalado descrita abaixo continua válida.
+- Estágio compacto Y16/CbCr16 antes do modo 0, em códigos da fonte, cobre CPU/placa/retido e ignora formatos fora de 4:2:0 8/10 bits. `image-deband` liga a implementação nova; modo 4 mantém dither/quantização. Desligado não aloca nem grava o restauro e preserva bytes da rota antiga. Scratch compartilha memória com a segunda imagem float depois de consumido, preservando o teste 4K e o teto de 256 MiB.
+- Verificação: `bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo test --release -p rpv-image -p rpv-image-vk` exit 0 (seis provas novas e vetores antigos); Clippy dos dois crates `--all-targets -- -D warnings` exit 0. `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run` exit 0: quatro testes passaram, validação Vulkan limpa, CPU/placa/retido, identidade byte a byte, dimensões ímpares e scratch durante escala. Tolerância da referência: ≤0,0081 código de 10 bits. Recibo em `target/restauro/placa/`; `placa.sh check` exit 0. Portão completo fica para o motor no encerramento.
+- A primeira prova GPU encontrou camada de validação ausente no caminho padrão; corrigido carregando o runtime já existente em `target/vulkan-validation` do checkout principal por symlink local e ambiente dos filhos. Não retirar a validação nem editar guards.
+- **Próximo:** etapa 2 de `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`: nível de compressão em todos os produtores, calibração entre codecs e rampa com histerese. Estado detalhado e decisões em `RESUMO_RUN.md` / `DECISOES_RUN.md`. Nenhuma prova de placa da etapa 1 pendente; recibo precisará ser renovado quando os crates mudarem.
+
 ## Ritmo exato e interpolação — fechado e instalado em 13/11
 
 - **Estado:** ritmo exato com VRR no ar, interpolação disponível e desligada por padrão (`interp=off|steady|camera|all` no `rpv.conf`; tecla `u` gira desligada → passo igual → câmera). Plano: `docs/plans/2026-11-12-ritmo-e-interpolacao.md` (R1, F1–F4 feitas; Rodada 3 encerrada sem entrar no motor).
@@ -836,3 +844,7 @@ desktop-file-validate "$HOME/.local/share/applications/rpv.desktop"
 ```
 
 Os scripts criam uma pasta única em target para cada monitor e estado de retomada vazio, rodam o episódio inteiro sem relógio de teste, recusam erro de áudio, verificam `--fps 23.976` e a frequência medida. Não tirar capturas durante a medição. Vigiar a parada de 3,5 s no M32Q; guardar CSV e log do player mesmo se falhar. Instalação grava origem/branch/hashes em `~/.local/share/rpv/build-info.txt` e cria a entrada “Abrir com”, sem alterar o player padrão.
+
+## Em voo
+
+- [ ] 2026-11-14 18:41 · despacha-codex rpv-restauro · /home/pedro/dev/worktrees/rpv-restauro · em voo · `despacha-codex status rpv-restauro`
