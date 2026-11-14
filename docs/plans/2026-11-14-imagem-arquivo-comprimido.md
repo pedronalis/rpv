@@ -97,7 +97,7 @@ Com as quatro frentes ligadas, o estágio restore soma no máximo 3,0 ms por qua
 
 ## Etapas
 
-Portão de toda etapa (`gate.txt` + `etapa.sh <N>`): etapa marcada `[x]` aqui, árvore commitada, teste da etapa, `cargo fmt --all --check`, Clippy `-D warnings` e a suíte do workspace, tudo pelo guard de CPU. Custo: 15 a 25 min de máquina por rodada de portão (4 núcleos, prioridade baixa), sem PC parado.
+Portão de toda etapa (`gate.txt` + `etapa.sh <N>`): etapa marcada `[x]` aqui, árvore commitada, teste da etapa, `cargo fmt --all --check`, Clippy `-D warnings` e a suíte do workspace, tudo pelo guard de CPU. Custo medido na base: ~6 min de máquina por rodada de portão (4 núcleos, prioridade baixa), sem PC parado.
 
 - [ ] 1. **Estágio restore e deband.** Planos restaurados, estágio antes do modo 0, invariante de identidade, deband do libplacebo em CPU e shader, `image-deband` ligado ao deband novo. Prova: `etapa.sh 1` (`restore_deband`). Prova de placa oportunista: `placa.sh run`. 🔍
 - [ ] 2. **Nível de compressão.** Campo por quadro em todos os produtores H.264/HEVC/AV1/VP9, calibração entre codecs, rampa com histerese, tabela dos arquivos reais. Prova: `etapa.sh 2` (`restore_level` e `docs/solutions/restauro-nivel-de-compressao.md`). Custo extra: ~20 min de codificação de teste pelo guard de CPU. 🔍
