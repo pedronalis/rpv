@@ -1779,6 +1779,9 @@ dependencies = [
 [[package]]
 name = "rpv-image"
 version = "0.1.0"
+dependencies = [
+ "ash",
+]
 
 [[package]]
 name = "rpv-image-vk"

@@ -1,5 +1,6 @@
 //! Source-resolution restoration in encoded code units (before chroma reconstruction).
 use crate::{Error, Result};
+pub mod grain;
 pub mod level;
 
 /// Radius-one bilateral, independent of codec block boundaries. `step` is in
