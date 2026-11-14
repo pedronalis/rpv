@@ -85,6 +85,44 @@ const STILL: f32 = 0.3;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
 const SYNTH_NS_PER_PIXEL: f64 = 1.06;
+/// Blended pictures kept at once (each holds an image of the motion module's pool of 24, beside the
+/// processor copies, at most 8, and the syntheses on their way to the screen).
+const MAX_BLENDS: usize = 6;
+/// The neighbours of a blend, as pictures before (negative) and after the centre, and their base
+/// weights; the centre weighs 3.
+const TAPS: [(isize, f32); 4] = [(-2, 1.0), (-1, 2.0), (1, 2.0), (2, 1.0)];
+
+/// The neighbours that enter the blend of picture `j`: relative picture, its offset onto `j`
+/// (source pixels: the camera motion from `j` to it) and base weight, 0 when it stays out.
+/// `links[i]` is the camera motion from picture `i` to `i + 1`, `None` across a cut or when the
+/// pair is not known; a neighbour is out when a pair between it and `j` is `None` or still, or
+/// when it is not in the slice.
+fn kernel(links: &[Option<[f32; 2]>], j: usize) -> [(isize, [f32; 2], f32); 4] {
+    TAPS.map(|(rel, weight)| {
+        let pairs = if rel > 0 {
+            links.get(j..j + rel as usize)
+        } else {
+            j.checked_sub(rel.unsigned_abs())
+                .and_then(|from| links.get(from..j))
+        };
+        let sum = pairs.and_then(|pairs| {
+            let mut sum = [0.0f32; 2];
+            for pair in pairs {
+                let g = (*pair)?;
+                if g[0].hypot(g[1]) < STILL {
+                    return None;
+                }
+                sum = [sum[0] + g[0], sum[1] + g[1]];
+            }
+            Some(sum)
+        });
+        match sum {
+            Some(s) if rel > 0 => (rel, s, weight),
+            Some(s) => (rel, [-s[0], -s[1]], weight),
+            None => (rel, [0.0; 2], 0.0),
+        }
+    })
+}
 
 struct Built {
     /// Identity of the pair's first picture.
@@ -92,11 +130,29 @@ struct Built {
     frame: GpuFrame,
     instant: i64,
     step: (f32, [f32; 2]),
+    taps: u8,
 }
 
 struct Pic {
     frame: GpuFrame,
     ns: i64,
+    /// The picture blended with its neighbours (camera mode), shown in its place.
+    shown: Option<GpuFrame>,
+    /// Pictures in `shown`, the centre included; 1 without a blend.
+    taps: u8,
+    /// A blend was tried (built, or none to build): not again.
+    tried: bool,
+}
+impl Pic {
+    fn new(frame: GpuFrame, ns: i64) -> Self {
+        Self {
+            frame,
+            ns,
+            shown: None,
+            taps: 1,
+            tried: false,
+        }
+    }
 }
 
 /// What [`Interp::choose`] decided for an instant, before any GPU work.
@@ -141,12 +197,18 @@ pub struct Interp {
     /// The exact instant of the last picture built: its timestamp is rounded to the file's
     /// time base (a millisecond in Matroska).
     pub last_instant_ns: Option<i64>,
+    /// Pictures in the one shown at the last instant built (1: no blend), for the profile.
+    pub last_taps: u8,
+    /// `RPV_BLEND=0`, read at start-up: no blends (for A/B proofs).
+    no_blend: bool,
+    blend_failed: bool,
 }
 
 impl Interp {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            no_blend: std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0"),
             ..Default::default()
         }
     }
@@ -183,6 +245,7 @@ impl Interp {
         interval_ns: u64,
         held: bool,
     ) -> (Option<Frame>, Kind) {
+        self.last_taps = 1;
         if self.mode == Mode::Off || self.unavailable {
             // Its pictures and buffers go back to the device (hundreds of MB at 4K).
             if self.motion.take().is_some() {
@@ -239,6 +302,7 @@ impl Interp {
             // The picture reused shows its own instant, not this refresh's; steady shows the
             // file's own picture (a repeated drawing reuses the first one's).
             self.last_step = last.step;
+            self.last_taps = last.taps;
             self.last_instant_ns = Some(if self.mode == Mode::Steady {
                 t_ns
             } else {
@@ -249,17 +313,28 @@ impl Interp {
         let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
             return (None, Kind::HoldCut);
         };
+        // Camera mode samples the blends; the others, and a picture without one, the picture.
+        let camera = self.mode == Mode::Camera;
+        fn shown(p: &Pic, camera: bool) -> &GpuFrame {
+            match &p.shown {
+                Some(blend) if camera => blend,
+                _ => &p.frame,
+            }
+        }
         match motion.synth(
             pair,
             &self.pics[0].frame,
             &self.pics[1].frame,
-            &self.pics[0].frame,
-            &self.pics[1].frame,
+            shown(&self.pics[0], camera),
+            shown(&self.pics[1], camera),
             alpha,
             shift,
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
+                // The profile counts the picture the camera branch samples: the nearer one.
+                let taps = self.pics[usize::from(alpha > 0.5)].taps;
+                self.last_taps = taps;
                 self.last_step = (alpha, shift);
                 self.last_instant_ns = Some(if self.mode == Mode::Steady {
                     t_ns
@@ -271,6 +346,7 @@ impl Interp {
                     frame: frame.clone(),
                     instant,
                     step: (alpha, shift),
+                    taps,
                 });
                 (Some(Frame::Gpu(frame)), Kind::Interp)
             }
@@ -319,6 +395,67 @@ impl Interp {
         decide(self.mode, &self.path, span, repeats, t_ns)
     }
 
+    /// Builds the blend of one picture, the first waiting for it: camera mode only, when the pair
+    /// (j + 1, j + 2) is known (`last`: it never will be), with at least one neighbour in, up to
+    /// 1080p. The blend is only submitted: the syntheses that sample it wait for it on the device.
+    /// A failure is told once and shows the original.
+    fn blends(&mut self, last: bool) {
+        let (w, h) = self.size;
+        if self.mode != Mode::Camera || self.no_blend || Motion::scale_for(w, h) > 1 {
+            for pic in &mut self.pics {
+                (pic.shown, pic.taps, pic.tried) = (None, 1, false);
+            }
+            return;
+        }
+        let Some(motion) = self.motion.as_mut() else {
+            return;
+        };
+        if self.pics.iter().filter(|p| p.shown.is_some()).count() >= MAX_BLENDS {
+            return;
+        }
+        let known = |l: &Option<Pair>| l.as_ref().map(|p| p.stats.global);
+        let blocks = |g: Option<[f32; 2]>| g.is_none_or(|g| g[0].hypot(g[1]) < STILL);
+        let Some(j) = (0..self.pics.len()).find(|&j| {
+            !self.pics[j].tried
+                && (last
+                    || self.links.len() > j + 1
+                    || self.links.get(j).is_some_and(|l| blocks(known(l))))
+        }) else {
+            return;
+        };
+        self.pics[j].tried = true;
+        // A shot that ended short is shown as drawn.
+        if self.path.brief(self.pics[j].ns) {
+            return;
+        }
+        let links: Vec<_> = self.links.iter().map(known).collect();
+        let mut others = Vec::new();
+        for (rel, offset, weight) in kernel(&links, j) {
+            if weight > 0.0 {
+                others.push((
+                    &self.pics[(j as isize + rel) as usize].frame,
+                    offset,
+                    weight,
+                ));
+            }
+        }
+        if others.is_empty() {
+            return;
+        }
+        let taps = 1 + others.len() as u8;
+        match motion.blend(&self.pics[j].frame, &others) {
+            Ok(frame) => {
+                self.pics[j].taps = taps;
+                self.pics[j].shown = Some(frame);
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.blend_failed, true) {
+                    eprintln!("rpv: mistura desligada neste quadro: {e}");
+                }
+            }
+        }
+    }
+
     /// Collects a finished analysis and starts the next one; never waits.
     fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
         // A new device (image quality or deband changed): nothing of the old one is usable.
@@ -354,6 +491,7 @@ impl Interp {
             }
         }
         self.pumps += 1;
+        self.blends(false);
         // At most one new analysis every other refresh: filling the read-ahead after opening or
         // a seek otherwise loads every refresh at once.
         if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
@@ -365,7 +503,12 @@ impl Interp {
             .iter()
             .chain(media.upcoming())
             .find(|f| self.fed_ns.is_none_or(|fed| to_ns(f) > fed));
-        let Some(next) = next else { return Ok(()) };
+        let Some(next) = next else {
+            // Nothing more will be analysed (the end of the stream, or the decoder behind): the
+            // pictures still waiting for a pair are blended with what is known.
+            self.blends(self.flight.is_none());
+            return Ok(());
+        };
         let ns = to_ns(next);
         self.fed_ns = Some(ns);
         let size = (next.width(), next.height());
@@ -404,7 +547,7 @@ impl Interp {
                 frame
             }
         };
-        let pic = Pic { frame, ns };
+        let pic = Pic::new(frame, ns);
         let Some(a) = self.pics.back() else {
             self.path.push(pic.ns, None);
             self.pics.push_back(pic);
@@ -614,5 +757,89 @@ mod tests {
             panic!()
         };
         assert_eq!(alpha, 1365.0 / 4096.0);
+    }
+
+    /// Relative picture, offset and weight of the neighbours that are in.
+    fn taken(links: &[Option<[f32; 2]>], j: usize) -> Vec<(isize, [f32; 2], f32)> {
+        kernel(links, j).into_iter().filter(|k| k.2 > 0.0).collect()
+    }
+
+    #[test]
+    fn contiguous_motion_blends_four_neighbours_aligned_onto_the_centre() {
+        let g = [[1.0, 0.5], [2.0, -1.0], [3.0, 0.0], [4.0, 2.0], [5.0, 1.0]];
+        let links: Vec<_> = g.iter().map(|&v| Some(v)).collect();
+        // Centre 2: the neighbours before it are where the camera was: minus the motion to it.
+        assert_eq!(
+            kernel(&links, 2),
+            [
+                (-2, [-3.0, 0.5], 1.0),
+                (-1, [-2.0, 1.0], 2.0),
+                (1, [3.0, 0.0], 2.0),
+                (2, [7.0, 2.0], 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cut_next_to_the_centre_drops_that_side() {
+        let mut links = vec![Some([2.0, 0.0]); 5];
+        links[2] = None;
+        // The cut is between 2 and 3: neither 3 nor 4 enter; both on the left do.
+        let k = taken(&links, 2);
+        assert_eq!(
+            k.iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(),
+            [(-2, 1.0), (-1, 2.0)]
+        );
+        // The cut is between 1 and 2: the left side is out.
+        links[2] = Some([2.0, 0.0]);
+        links[1] = None;
+        let k = taken(&links, 2);
+        assert_eq!(
+            k.iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(),
+            [(1, 2.0), (2, 1.0)]
+        );
+    }
+
+    #[test]
+    fn a_still_pair_blocks_like_a_cut() {
+        let mut links = vec![Some([2.0, 0.0]); 5];
+        links[2] = Some([0.2, 0.2]);
+        assert_eq!(taken(&links, 2).len(), 2);
+        // Just above the threshold it enters.
+        links[2] = Some([0.3, 0.0]);
+        assert_eq!(taken(&links, 2).len(), 4);
+        // A pair not analysed yet is as good as a cut.
+        links[3] = None;
+        assert_eq!(
+            taken(&links, 2).iter().map(|k| k.0).collect::<Vec<_>>(),
+            [-2, -1, 1]
+        );
+    }
+
+    #[test]
+    fn the_ends_of_the_slice_leave_neighbours_out() {
+        let links = vec![Some([2.0, 1.0]); 5];
+        let rels = |j| taken(&links, j).iter().map(|k| k.0).collect::<Vec<_>>();
+        assert_eq!(rels(0), [1, 2]);
+        assert_eq!(rels(1), [-1, 1, 2]);
+        assert_eq!(rels(4), [-2, -1, 1]);
+        // The last picture of the slice (5 pairs: pictures 0 to 5), and one past it.
+        assert_eq!(rels(5), [-2, -1]);
+        assert_eq!(rels(6), Vec::<isize>::new());
+        assert_eq!(rels(0).len() + taken(&[], 0).len(), 2);
+    }
+
+    #[test]
+    fn a_cut_two_pairs_away_drops_only_the_far_neighbour() {
+        let mut links = vec![Some([1.0, 0.0]); 6];
+        links[0] = None;
+        links[3] = None;
+        // Centre 2: the pair 0-1 is a cut (picture 0 out), 1-2 is fine; to the right 2-3 is fine
+        // and 3-4 is a cut (picture 4 out).
+        let k = taken(&links, 2);
+        assert_eq!(
+            k.iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(),
+            [(-1, 2.0), (1, 2.0)]
+        );
     }
 }

@@ -1442,13 +1442,14 @@ impl App {
                     let (alpha, shift) = self.interp.last_step;
                     let _ = writeln!(
                         profile,
-                        "{},{},{},{:.3},{:.3},{}",
+                        "{},{},{},{:.3},{:.3},{},{}",
                         gpu.present_id + 1,
                         kind.name(),
                         (alpha * 4096.0).round() as u32,
                         shift[0],
                         shift[1],
                         interp_start.elapsed().as_nanos(),
+                        self.interp.last_taps,
                     );
                 }
                 let frame = between.as_ref().unwrap_or(source);
@@ -2476,7 +2477,7 @@ fn main() -> ExitCode {
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
-            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns").ok()?;
+            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns,taps").ok()?;
             Some(f)
         }),
         playback,
