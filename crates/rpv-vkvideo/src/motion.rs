@@ -290,7 +290,9 @@ fn compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-    unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b)) };
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
 }
 
 impl Motion {
@@ -299,7 +301,12 @@ impl Motion {
         if width * height > 1920 * 1088 { 2 } else { 1 }
     }
     /// `interval_ns`: time between source pictures; the flow quality is chosen to use at most half.
-    pub fn new(ctx: &Arc<DeviceContext>, width: u32, height: u32, interval_ns: u64) -> Result<Self> {
+    pub fn new(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        height: u32,
+        interval_ns: u64,
+    ) -> Result<Self> {
         let Some((flow_family, _)) = ctx.optical_flow else {
             return Err(Error::Unsupported("optical flow unavailable".into()));
         };
@@ -404,7 +411,12 @@ impl Motion {
         }
         let sets = m.allocate_sets(3)?;
         m.analysis_set.copy_from_slice(&sets);
-        m.uploads = m.compute.allocate(4)?.into_iter().map(|c| (c, None, 0)).collect();
+        m.uploads = m
+            .compute
+            .allocate(4)?
+            .into_iter()
+            .map(|c| (c, None, 0))
+            .collect();
         Ok(m)
     }
 
@@ -740,7 +752,11 @@ impl Motion {
         self.begin(a, b)?;
         loop {
             let (_, _, _, value, stats) = self.pending.as_ref().unwrap();
-            let timeline = if stats.is_some() { &self.flow_timeline } else { &self.timeline };
+            let timeline = if stats.is_some() {
+                &self.flow_timeline
+            } else {
+                &self.timeline
+            };
             timeline
                 .wait(*value)
                 .inspect_err(|_| self.uncertain = true)?;
@@ -781,13 +797,13 @@ impl Motion {
             return Ok(None);
         };
         // The flow first (its own counter), then the statistics pass (the compute counter).
-        let timeline = if stats.is_some() { &self.flow_timeline } else { &self.timeline };
-        let reached = unsafe {
-            self.ctx
-                .device
-                .get_semaphore_counter_value(timeline.handle)
-        }
-        .map_err(vk_error)?;
+        let timeline = if stats.is_some() {
+            &self.flow_timeline
+        } else {
+            &self.timeline
+        };
+        let reached = unsafe { self.ctx.device.get_semaphore_counter_value(timeline.handle) }
+            .map_err(vk_error)?;
         if reached < *value {
             return Ok(None);
         }
@@ -866,11 +882,7 @@ impl Motion {
         let cmd = self.analysis[0];
         self.record(cmd)?;
         unsafe {
-            barrier_general(
-                &d,
-                cmd,
-                &[flow.fwd.image, flow.bwd.image],
-            );
+            barrier_general(&d, cmd, &[flow.fwd.image, flow.bwd.image]);
             barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
             d.cmd_push_constants(
@@ -935,8 +947,12 @@ impl Motion {
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let flow_family = self.ctx.optical_flow.unwrap().0;
-        let flowed =
-            self.submit_counted(flow_family, cmd, &[(self.timeline.handle, lumas_done)], true)?;
+        let flowed = self.submit_counted(
+            flow_family,
+            cmd,
+            &[(self.timeline.handle, lumas_done)],
+            true,
+        )?;
 
         // 3. Pair statistics.
         let cmd = self.analysis[2];
@@ -984,7 +1000,8 @@ impl Motion {
         let raw = self.stats.read()?;
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         let textured = word(2).max(1) as f32;
-        let hist = |axis: usize| -> Vec<u32> { (0..BINS).map(|i| word(8 + axis * BINS + i)).collect() };
+        let hist =
+            |axis: usize| -> Vec<u32> { (0..BINS).map(|i| word(8 + axis * BINS + i)).collect() };
         let (hx, hy) = (hist(0), hist(1));
         let s = self.scale as f32;
         let (gx, gy) = (peak(&hx), peak(&hy));
@@ -1042,7 +1059,12 @@ impl Motion {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|w| [i16::from_le_bytes([w[0], w[1]]), i16::from_le_bytes([w[2], w[3]])])
+            .map(|w| {
+                [
+                    i16::from_le_bytes([w[0], w[1]]),
+                    i16::from_le_bytes([w[2], w[3]]),
+                ]
+            })
             .collect())
     }
     fn vectors(&self) -> vk::Extent2D {
@@ -1073,7 +1095,9 @@ impl Motion {
         local: bool,
     ) -> Result<GpuFrame> {
         if pair.a != a.identity() || pair.b != b.identity() {
-            return Err(Error::Invalid("motion pair does not match its pictures".into()));
+            return Err(Error::Invalid(
+                "motion pair does not match its pictures".into(),
+            ));
         }
         for shown in [shown_a, shown_b] {
             self.check(shown)?;
@@ -1238,7 +1262,9 @@ impl Motion {
         }
         // A blend never takes an image a synthesis needs.
         if self.free_images()? < SYNTH_HEADROOM {
-            return Err(Error::Unsupported("blend: motion image pool is nearly full".into()));
+            return Err(Error::Unsupported(
+                "blend: motion image pool is nearly full".into(),
+            ));
         }
         for f in std::iter::once(centre).chain(others.iter().map(|o| o.0)) {
             self.check(f)?;
@@ -1419,13 +1445,7 @@ impl Motion {
                         depth: 1,
                     }),
             ];
-            d.cmd_copy_buffer_to_image(
-                cmd,
-                src,
-                image.handle,
-                vk::ImageLayout::GENERAL,
-                &regions,
-            );
+            d.cmd_copy_buffer_to_image(cmd, src, image.handle, vk::ImageLayout::GENERAL, &regions);
             let done = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1494,7 +1514,11 @@ impl Motion {
                 transfer: 1,
                 full_range: false,
             },
-            planes: vec![plane(w, h), plane(w.div_ceil(2), h.div_ceil(2)), plane(w.div_ceil(2), h.div_ceil(2))],
+            planes: vec![
+                plane(w, h),
+                plane(w.div_ceil(2), h.div_ceil(2)),
+                plane(w.div_ceil(2), h.div_ceil(2)),
+            ],
         });
         let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
         let pair = self.analyze(&a, &b)?;
@@ -1530,7 +1554,11 @@ impl Motion {
         self.timeline
             .wait(self.uploads[i].2)
             .inspect_err(|_| self.uncertain = true)?;
-        if self.uploads[i].1.as_ref().is_none_or(|b| b.size < bytes.len() as u64) {
+        if self.uploads[i]
+            .1
+            .as_ref()
+            .is_none_or(|b| b.size < bytes.len() as u64)
+        {
             self.uploads[i].1 = Some(Buffer::new(
                 &self.ctx,
                 bytes.len() as u64,
@@ -1608,15 +1636,18 @@ impl Motion {
             },
             format,
         )?;
-        if let Some(i) = pool.iter().find(|i| {
-            Arc::strong_count(i) == 1 && i.extent == extent && i.format == format
-        }) {
+        if let Some(i) = pool
+            .iter()
+            .find(|i| Arc::strong_count(i) == 1 && i.extent == extent && i.format == format)
+        {
             return Ok(i.clone());
         }
         reclaim(&mut pool);
         // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
         if pool.len() >= POOL_IMAGES {
-            return Err(Error::Invalid("all motion image leases are still in use".into()));
+            return Err(Error::Invalid(
+                "all motion image leases are still in use".into(),
+            ));
         }
         let i = Image::plain(
             &self.ctx,
@@ -1651,15 +1682,27 @@ impl Drop for Motion {
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_pool(self.descriptors, None);
             d.destroy_descriptor_set_layout(self.layout, None);
-            (self.of.fp().destroy_optical_flow_session_nv)(d.handle(), self.session, std::ptr::null());
+            (self.of.fp().destroy_optical_flow_session_nv)(
+                d.handle(),
+                self.session,
+                std::ptr::null(),
+            );
         }
     }
 }
 /// The dominant motion of a 1/8-pixel histogram: the busiest half-pixel window, refined to the
 /// mean inside it; flow pixels. A large still layer does not drag a pan towards zero.
 fn peak(h: &[u32]) -> f32 {
-    let window = |c: usize| -> u64 { h[c.saturating_sub(4)..(c + 5).min(h.len())].iter().map(|&v| v as u64).sum() };
-    let Some(c) = (0..h.len()).filter(|&c| h[c] > 0).max_by_key(|&c| window(c)) else {
+    let window = |c: usize| -> u64 {
+        h[c.saturating_sub(4)..(c + 5).min(h.len())]
+            .iter()
+            .map(|&v| v as u64)
+            .sum()
+    };
+    let Some(c) = (0..h.len())
+        .filter(|&c| h[c] > 0)
+        .max_by_key(|&c| window(c))
+    else {
         return 0.0;
     };
     let (mut n, mut sum) = (0.0, 0.0);
@@ -1716,7 +1759,12 @@ fn pack(
         if shift == 0 {
             dst.copy_from_slice(src);
         } else {
-            for (d, s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+            for (d, s) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
                 *d = (u16::from_le_bytes(*s) << shift).to_le_bytes();
             }
         }

@@ -32,9 +32,10 @@ impl CameraPath {
     /// pushed, four pictures ahead.
     pub fn push(&mut self, pts_ns: i64, step: Option<[f32; 2]>) {
         match (step, self.points.back()) {
-            (Some(s), Some(&(t, p, shot))) if pts_ns > t => self
-                .points
-                .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64], shot)),
+            (Some(s), Some(&(t, p, shot))) if pts_ns > t => {
+                self.points
+                    .push_back((pts_ns, [p[0] + s[0] as f64, p[1] + s[1] as f64], shot))
+            }
             (_, last) => {
                 if last.is_some_and(|&(t, ..)| pts_ns <= t) {
                     self.points.clear();
@@ -247,8 +248,14 @@ mod tests {
         path.push(10 * STEP, None);
         path.push(11 * STEP, Some([5.0, 0.0]));
         // The cut is known pictures ahead: the shot's last pictures keep their correction.
-        assert_eq!(path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2, true), before);
-        assert_eq!(path.shift(9 * STEP, 10 * STEP, 9 * STEP + 1, true), [0.0, 0.0]);
+        assert_eq!(
+            path.shift(8 * STEP, 9 * STEP, 8 * STEP + STEP / 2, true),
+            before
+        );
+        assert_eq!(
+            path.shift(9 * STEP, 10 * STEP, 9 * STEP + 1, true),
+            [0.0, 0.0]
+        );
         let s = path.shift(10 * STEP, 11 * STEP, 10 * STEP + STEP / 2, true);
         assert!(s[0].abs() < 1e-3, "{s:?}");
     }
@@ -281,7 +288,10 @@ mod tests {
             path.push(k * STEP, Some([0.0, if k < 8 { 2.0 } else { -2.0 }]));
         }
         let t = 7 * STEP + STEP / 4;
-        assert_eq!(path.shift(7 * STEP, 8 * STEP, t, true), path.shift(7 * STEP, 8 * STEP, t, false));
+        assert_eq!(
+            path.shift(7 * STEP, 8 * STEP, t, true),
+            path.shift(7 * STEP, 8 * STEP, t, false)
+        );
     }
 
     #[test]
