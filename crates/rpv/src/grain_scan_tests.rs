@@ -1,0 +1,220 @@
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+fn folder() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "rpv-grain-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+#[test]
+fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
+    let root = folder();
+    let file = root.join("video");
+    fs::write(&file, b"video").unwrap();
+    let cache = Cache::new(root.join("cache"));
+    let key = identity(&file).unwrap();
+    let model = grain::empty();
+    assert!(cache.load(&key).is_none());
+    cache.save(&key, &model).unwrap();
+    assert_eq!(
+        grain::encode(&cache.load(&key).unwrap()),
+        grain::encode(&model)
+    );
+    let good = fs::read(cache.path(&key)).unwrap();
+    for bad in [
+        b"broken".to_vec(),
+        good[..good.len() - 1].to_vec(),
+        {
+            let mut b = good.clone();
+            b[4] ^= 1;
+            b
+        },
+        {
+            let mut b = good.clone();
+            b[30] ^= 1;
+            b
+        },
+    ] {
+        fs::write(cache.path(&key), bad).unwrap();
+        assert!(cache.load(&key).is_none());
+        cache.save(&key, &model).unwrap();
+        assert!(cache.load(&key).is_some());
+    }
+    let other = root.join("other");
+    fs::write(&other, b"video").unwrap();
+    assert_ne!(identity(&other).unwrap(), key);
+    let times =
+        fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(123));
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    assert_ne!(identity(&file).unwrap(), key);
+    fs::write(&file, b"changed size").unwrap();
+    assert_ne!(identity(&file).unwrap(), key);
+    assert!(cache.load(&identity(&file).unwrap()).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn cache_publication_is_atomic_and_concurrent_writers_leave_no_temporary_files() {
+    let root = folder();
+    let cache = Arc::new(Cache::new(root.clone()));
+    let key = [9; 16];
+    cache.save(&key, &grain::empty()).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let cache = cache.clone();
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    cache.save(&key, &grain::empty()).unwrap();
+                }
+            });
+        }
+        for _ in 0..100 {
+            assert!(cache.load(&key).is_some());
+        }
+    });
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn worker_returns_immediately_and_drop_cancels_without_waiting_or_publishing() {
+    let root = folder();
+    let path = root.join("video");
+    fs::write(&path, b"video").unwrap();
+    let (started, ready) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let job = Scan::spawn_with(path, root.join("cache"), move |_, cancel| {
+        #[cfg(target_os = "linux")]
+        // SAFETY: inspect the current test worker, without changing scheduling.
+        unsafe {
+            assert_eq!(libc::getpriority(libc::PRIO_PROCESS, 0), 19);
+            assert_eq!(libc::sched_getscheduler(0), libc::SCHED_IDLE);
+        }
+        started.send(()).unwrap();
+        while !cancel.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        done.send(()).unwrap();
+        Err("cancelled".into())
+    })
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(job.poll().is_none());
+    drop(job);
+    finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!root.join("cache").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn cached_worker_never_decodes_and_invalid_cache_is_remeasured() {
+    let root = folder();
+    let path = root.join("video");
+    fs::write(&path, b"video").unwrap();
+    let cache = root.join("cache");
+    let key = identity(&path).unwrap();
+    Cache::new(cache.clone())
+        .save(&key, &grain::empty())
+        .unwrap();
+    let job = Scan::spawn_with(path.clone(), cache.clone(), |_, _| {
+        panic!("cache hit decoded")
+    })
+    .unwrap();
+    assert!(
+        job.receive
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+            .cached
+    );
+    fs::write(Cache::new(cache.clone()).path(&key), b"corrupt").unwrap();
+    let job = Scan::spawn_with(path, cache.clone(), |_, _| Ok(Report::empty())).unwrap();
+    assert!(
+        !job.receive
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+            .cached
+    );
+    assert!(Cache::new(cache).load(&key).is_some());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_scanner_uses_software_keyframes_and_honors_pre_cancel() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("test-data/matrix-h264-aac.mkv");
+    let cancel = AtomicBool::new(true);
+    assert!(scan(&path, &cancel).is_err());
+    cancel.store(false, Ordering::Release);
+    for relative in [
+        "test-data/matrix-h264-aac.mkv",
+        "test-data/hevc.mkv",
+        "test-data/av1.mkv",
+        "crates/rpv-vp9sw/tests/data/tiny.webm",
+    ] {
+        let report =
+            scan(&root.join(relative), &cancel).unwrap_or_else(|e| panic!("{relative}: {e}"));
+        assert!(!report.timestamps.is_empty(), "{relative}");
+        assert!(report.timestamps.windows(2).all(|w| w[0] < w[1]));
+        assert!(grain::decode(&grain::encode(&report.model)).is_some());
+    }
+}
+
+#[test]
+fn changed_source_is_not_published_and_failed_cache_writes_keep_the_model() {
+    let root = folder();
+    let path = root.join("video");
+    fs::write(&path, b"video").unwrap();
+    let cache = root.join("cache");
+    let job = Scan::spawn_with(path.clone(), cache.clone(), |path, _| {
+        fs::write(path, b"changed video").unwrap();
+        Ok(Report::empty())
+    })
+    .unwrap();
+    assert!(
+        job.receive
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .is_err()
+    );
+    assert!(!cache.exists());
+    fs::write(&cache, b"not a directory").unwrap();
+    let job = Scan::spawn_with(path, cache, |_, _| Ok(Report::empty())).unwrap();
+    assert!(
+        job.receive
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .is_ok()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn playback_polls_a_cached_model_with_an_injected_directory() {
+    let root = folder();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+    let cache = root.join("cache");
+    Cache::new(cache.clone())
+        .save(&identity(&path).unwrap(), &grain::empty())
+        .unwrap();
+    let mut playback = crate::playback::Playback::open(&path).unwrap();
+    playback.start_grain_scan(&path, cache);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(model) = playback.grain_model() {
+            assert_eq!(model.num_y_points, 0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "cached result was not delivered");
+        std::thread::yield_now();
+    }
+    drop(playback);
+    fs::remove_dir_all(root).unwrap();
+}

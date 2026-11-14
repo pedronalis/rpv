@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod controls;
 mod ffmpeg;
+pub mod grain_scan;
 pub mod hdr_output;
 pub mod image_quality;
 pub mod interp;

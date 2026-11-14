@@ -1041,6 +1041,9 @@ impl App {
         self.rate = Default::default();
         self.last_picture = None;
         p.start_buffering().map_err(e)?;
+        if let Some(cache) = rpv::grain_scan::cache_dir() {
+            p.start_grain_scan(&path, cache);
+        }
         self.playback = Some(p);
         self.interp.unavailable = false;
         self.selection_clock.reset();
