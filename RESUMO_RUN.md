@@ -1,30 +1,30 @@
-# Etapa 3 — limpeza proporcional à compressão
+# Etapa 4 — medição de grão concluída
 
-Implementada e verificada na branch `feat/restauro`. Nenhuma instalação, push ou PR.
+Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Commits locais efc7ab1 (referência/modelo) e c178ad5 (varredura/cache). Sem instalação, GPU, push, PR ou subagentes.
 
 ## Feito
 
-- Referência FP64 bilateral 3×3, sigma e limite ±¼·passo·força proporcionais à profundidade; força zero bit a bit. Quatro provas (três do contrato e proporcionalidade/validação adicional).
-- Fonte com traço fino, área lisa e textura realmente comprimida com x265 QP40; cabeçalho confirma 26+0+14=40. Fixture HEVC 2.946 bytes; testes leem Y8 original/decodificado, sem ffmpeg.
-- Shader modo 9 antes do deband modo 8; passa força/passo por quadro e omite o modo 9 em zero/desconhecido. Duas regiões compactas no scratch compartilhado, sem terceira imagem float; orçamento 4K intacto. Limite reaplicado depois de UNORM16.
-- image-clean no arquivo/CLI, padrão no, sem linha/texto novo no painel. Flag CLI ativa image-quality; execuções automatizadas não herdam a chave do arquivo.
-- Medições CPU em Arion (PTS 3181470) e Videodrome (PTS 2364112), conferidos contra timestamps da extração nativa. Luma: 1.546.153 pixels alterados, máximo 2,323182820/limite 3,1875 em Arion; 1.966.726, máximo 3,800967229/limite 5,34375 em Videodrome (códigos de 10 bits). Todos os planos em docs/solutions/restauro-limpeza.md e target/restauro/clean/measurement.json.
+- Modelo é o próprio `StdVideoAV1FilmGrain` dos geradores existentes; persistência sem padding, versionada, todos os campos preservados.
+- `restore::grain::measure`: FP64, escolha dos quadros menos quantizados e blocos lisos por luminosidade, curvas de amplitude, AR causal lag 1 e relação luma/croma. Mediana de energia de inovação por bloco, bins zero preservados, piso conservador sigma 0,75 em códigos de 8 bits.
+- Varredura em thread nice19/SCHED_IDLE/I/O idle, decodificadores nativos de software H264/HEVC/AV1/VP9 com um worker; seis quadros-chave espalhados, cancelamento cooperativo ao trocar/fechar. Apresentação só cria thread/consulta canal, sem I/O, mutex ou join.
+- Cache por caminho canônico/tamanho/mtime, identidade reconferida, checksum/versão, temporário exclusivo+sync+rename. Corrupção/versão antiga refeitas; erro de cache não atinge o player. Diretório de teste sempre injetado.
+- Plano marcado e decisões, método, curvas/AR, seis PTS de cada fonte e comandos em docs/solutions/restauro-grao-medido.md. Handoff atualizado, origem do instalado preservada.
 
 ## Evidências
 
-- `cpu.sh cargo test --release -p rpv-image --test restore_clean -- --nocapture`: exit 0, quatro testes. Traço MSE 112,315049226 → 82,910195700; lisa 0,704545455 → 0,700288253; textura 46,995332792 → 26,123324713. Filtro identidade provisório reprovou a prova do traço antes da implementação.
-- `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk`: exit 0; 46 unitários do grafo, vetores antigos e testes 4K preservados. Provas novas de ordem/bypass e memória reprovaram antes da implementação e passaram depois.
-- `cpu.sh cargo test --release -p rpv`: exit 0, incluindo config/CLI/cache/guard; 122,7 s de máquina no total. `cpu.sh cargo clippy --release -p rpv-image -p rpv-image-vk -p rpv --all-targets -- -D warnings`: exit 0 (44,9 s com espera por build lock). Fmt/check e diff sem erros.
-- `cpu.sh python3 scripts/restauro-clean-fixture.py`: exit 0 (QP verificado, 2.946 bytes). `cpu.sh cargo build --release -p rpv-image --example restore-clean` e `cpu.sh python3 scripts/restauro-clean-measure.py`: exit 0 (medição 1,4 s).
-- Commits locais: b7501c2 (referência/fixture/medição), b1dc8c5 (shader/config/CLI/provas). `placa.sh run`: exit 0, cinco provas em 7,28 s, validação Vulkan limpa, duas forças e identidade em zero, erro ≤0,0081 código de 10 bits. `placa.sh check`: exit 0.
+- `cpu.sh cargo test --release -p rpv-image -p rpv`: exit 0 em 120,9 s. grain_measure: 7 passaram; cache/scanner: 7 passaram; rpv lib: 328 passaram, 17 ignores pré-existentes. Demais testes dos dois crates verdes, nenhum teste existente alterado/desligado.
+- A referência prova amplitude até 15%, primeiro vizinho até 0,1 em 8/10 bits, relação conhecida de croma, vazio/determinismo, escolha dos quadros, validação, campos AV1 sem perda, piso digital e bins zero por brilho. A prova reprovou antes da implementação e os falsos positivos da biblioteca levaram à correção de RMS para mediana.
+- `cpu.sh cargo clippy --release -p rpv-image -p rpv --all-targets -- -D warnings`: exit 0, 9,5 s no código final. `cargo fmt --all --check` e `git diff --check`: exit 0.
+- `cpu.sh cargo build --release -p rpv --example grain-measure`: exit 0. `cpu.sh python3 scripts/restauro-grain-measure.py target/restauro/grain-manifest.json`: exit 0, 6,8 s de máquina, 24 quadros-chave reais. Arion 2,080 s: vazio; Videodrome 1,465 s: Y; The Black Hole 0,851 s: Y/Cb/Cr; ID:INVADED 01 digital 2,319 s: vazio nos três planos. Modelos completos, manifesto privado e logs em target/restauro/grain/.
 
 ## O que ficou
 
-- Nenhum requisito da etapa 3 pendente. A etapa não instala nem publica. O portão completo roda uma vez pelo motor no encerramento; não foi invocado manualmente.
-- As medições de custo das quatro frentes e capturas finais pertencem à etapa 7, como previsto no plano; não foram antecipadas.
+- Nenhum requisito de implementação da etapa 4 pendente. O portão completo fica para o motor no encerramento, uma vez; não foi rodado manualmente.
+- Síntese/rampa/AV1 sem grão duplicado pertencem à etapa 5. Arion não fornece grão mensurável nas áreas selecionadas; não se fabricou grão. Grão abaixo do piso ou de correlação mais longa pode ficar de fora. Candidato Demon Slayer manteve residual de Cr; resultado preservado, sem ser declarado controle vazio.
+- Não houve prova de ritmo do player inteiro nem instalação, conforme o escopo do plano.
 
 ## Próximo pedaço
 
-- Etapa 3 fechada, sem CONTINUA_RUN. Próximo trabalho autorizado: etapa 4 de docs/plans/2026-11-14-imagem-arquivo-comprimido.md, medição do grão (referência, varredura de quadros-chave e cache).
-- Não repetir limpeza, calibração da etapa 2, medições reais ou prova de placa desta árvore. Não mexer em guards/portão, não instalar nem publicar.
-- Palavras 832/833/834 = força/passo/conhecido; 835 = flags fixos deband/clean. Nunca colocar metadados por quadro em Settings nem reutilizar 13/14/15. O recibo de placa perde validade quando crates mudar.
+- Etapa 4 fechada, sem CONTINUA_RUN. Próxima etapa autorizada: 5 do plano, síntese com o gerador AV1 existente.
+- Próximo passo exato: ler os contratos e consumir `Playback::grain_model()` (inclusive modelo vazio) pela preparação por quadro, mantendo Settings intacto. Implementar referência/provas grain_synth, chave image-grain, rampa de 1 s, intensidade que falta e prevenção de grão duplo em AV1.
+- Não repetir etapas 1–4, não rodar portão completo manualmente, não tocar guards/painel/instalado. Não aumentar o piso para esconder residual; controle final ID:INVADED já vazio com mediana. Palavra 835 mantém flags fixos, 832/833/834 seguem força/passo/conhecido; futuros dados por quadro precisam de palavras livres/ABI testado.

@@ -1,3 +1,18 @@
+## Restauro — etapa 4 fechada no worktree, 14/11 ~20h50
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais efc7ab1 (referência/modelo/provas) e c178ad5 (varredura/cache/integração). Nenhuma instalação, GPU ou publicação; origem do instalado abaixo preservada.
+- `restore::grain::Model` é o tipo AV1 nativo já consumido pelos dois geradores. Medição FP64 nos blocos lisos dos quadros menos quantizados, curvas por brilho, AR lag 1 e relação luma/croma. Mediana de energia da inovação por bloco, piso sigma 0,75 em códigos de 8 bits e pontos zero medidos; detalhes/limites em docs/solutions/restauro-grao-medido.md.
+- Dono `Playback`, início no ponto único `App::start` depois do buffering, cancelamento cooperativo ao fechar/trocar sem join na apresentação, canal sem espera. Software de um worker nos quatro codecs, nice19/SCHED_IDLE/I/O idle; seis seeks espalhados, cap de 32 milhões de amostras. Cache injetável por identidade caminho/tamanho/mtime, versão/checksum, temporário+sync+rename e falhas recuperáveis. Testes não usam o cache pessoal.
+- `cpu.sh cargo test --release -p rpv-image -p rpv`: exit 0 em 120,9 s; sete provas grain_measure e sete de varredura/cache, com os quatro codecs nativos e prioridade real conferida. Clippy afetado `--all-targets -- -D warnings`, fmt/check e diff: exit 0. Nenhum teste existente alterado/desligado.
+- `cpu.sh cargo build --release -p rpv --example grain-measure` e `cpu.sh python3 scripts/restauro-grain-measure.py target/restauro/grain-manifest.json`: exit 0; rodada conjunta 6,8 s, seis quadros-chave por arquivo. Arion 2,080 s vazio; Videodrome 1,465 s Y; The Black Hole 0,851 s Y/Cb/Cr; ID:INVADED 01 digital 2,319 s vazio nos três planos. Modelos/logs/manifesto privados em target/restauro/grain/. Não se inventou grão para Arion: o modelo vazio é a medição, não uma afirmação sobre o original.
+- Portão completo será executado uma vez pelo motor no encerramento; não invocado manualmente.
+
+## Próximo
+
+- Etapa 5 de `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`: síntese pelo gerador AV1 existente, referência/prova grain_synth, rampa de entrada de 1 s, intensidade que falta, chave image-grain e prevenção de grão duplo AV1.
+- Consumir `Playback::grain_model()` sem espera. `Some(model)` pode ser vazio: conferir num_y_points/num_cb_points/num_cr_points. Os modelos já carregam seed, shifts, curvas, AR e croma; não criar outro gerador/modelo nem colocar parâmetros por quadro em Settings.
+- Não repetir medição/calibração/limpeza das etapas 1–4 nem instalar. O recibo de placa foi invalidado pela alteração da árvore de crates; a prova final da etapa 7 continua responsável pela árvore completa.
+
 ## Restauro — etapa 3 fechada no worktree, 14/11 ~20h15
 
 - Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais b7501c2 (referência/fixture/medição) e b1dc8c5 (shader/config/CLI/provas). Nenhuma instalação ou publicação; origem do instalado abaixo preservada.
