@@ -7,6 +7,7 @@
 @group(0) @binding(5) var destination:texture_storage_2d<FORMAT,write>;
 @group(0) @binding(6) var<storage,read> tables:array<u32>;
 @group(0) @binding(7) var<storage,read> raw:array<u32>;
+@group(0) @binding(10) var<storage,read_write> restored:array<u32>;
 @group(0) @binding(9) var<storage,read_write> peak_state:array<u32>;
 @group(0) @binding(8) var<storage,read_write> histogram:array<atomic<u32>>;
 var<workgroup> local_histogram:array<atomic<u32>,256>;
@@ -21,7 +22,7 @@ var<private> current:vec3<f32>;
 fn value(i:u32)->f32 {return current[i%3u];}
 COMMON_MATH
 fn byte_at(address:u32)->u32{return (raw[address/4u]>>((address%4u)*8u))&255u;}
-fn sample_code(plane:u32,x:u32,y:u32)->f32 {
+fn source_code(plane:u32,x:u32,y:u32)->f32 {
  if params[10u]!=0u {
   let address=params[20u+plane]+y*params[23u+plane]+x*params[26u+plane];var v=byte_at(address);
   if params[8u]>8u {v|=byte_at(address+1u)<<8u;}
@@ -35,6 +36,71 @@ fn sample_code(plane:u32,x:u32,y:u32)->f32 {
  let multiplier=select(65535.0,255.0,params[8u]==8u);
  let shift=select(1.0,64.0,params[9u]==2u);
  return floor(sampled*multiplier/shift+0.5);
+}
+fn sample_code(plane:u32,x:u32,y:u32)->f32 {
+ if params[39u]==0u {return source_code(plane,x,y);}
+ let row=params[40u];var word=0u;var lane=0u;
+ if plane==0u {word=restored[y*row+x/2u];lane=x%2u;}
+ else {word=restored[params[41u]+y*row+x];lane=plane-1u;}
+ return unpack2x16unorm(word)[lane]*f32((1u<<params[8u])-1u);
+}
+// libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
+// four mirrored offsets, original input at each iteration, grain/1000 at end.
+// Integer PCG, Q14 directions and Q8 radius match restore.rs exactly.
+fn restore_direction(index:u32)->vec2<u32> {
+ switch index {
+  case 0u:{return vec2(16364u,804u);}
+  case 1u:{return vec2(16207u,2404u);}
+  case 2u:{return vec2(15893u,3981u);}
+  case 3u:{return vec2(15426u,5520u);}
+  case 4u:{return vec2(14811u,7005u);}
+  case 5u:{return vec2(14053u,8423u);}
+  case 6u:{return vec2(13160u,9760u);}
+  case 7u:{return vec2(12140u,11003u);}
+  case 8u:{return vec2(11003u,12140u);}
+  case 9u:{return vec2(9760u,13160u);}
+  case 10u:{return vec2(8423u,14053u);}
+  case 11u:{return vec2(7005u,14811u);}
+  case 12u:{return vec2(5520u,15426u);}
+  case 13u:{return vec2(3981u,15893u);}
+  case 14u:{return vec2(2404u,16207u);}
+  default:{return vec2(804u,16364u);}
+ }
+}
+fn restore_random(state:ptr<function,u32>)->u32 {
+ *state=(*state)*747796405u+2891336453u;
+ let word=(((*state)>>(((*state)>>28u)+4u))^(*state))*277803737u;
+ return (word>>22u)^word;
+}
+fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
+ var state=at.x^(at.y*0x9e3779b9u)^params[11u]^(params[12u]*0x85ebca6bu);
+ let maximum=f32((1u<<params[8u])-1u);
+ var res=source_code(plane,at.x,at.y);
+ let distance=((restore_random(&state)>>16u)*4096u)>>16u;
+ let direction=restore_direction(restore_random(&state)&15u);
+ let delta=vec2<i32>((distance*direction+vec2(2097152u))>>vec2(22u));
+ var avg=0.0;
+ for(var k=0u;k<4u;k++) {
+  let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
+  let pos=vec2<u32>(clamp(vec2<i32>(at)+delta*sign,vec2(0),vec2<i32>(size)-vec2(1)));
+  avg+=source_code(plane,pos.x,pos.y);
+ }
+ avg*=0.25;
+ if abs(res-avg)<=3.0*maximum/1000.0 {res=avg;}
+ let grain=bitcast<f32>(params[42u]);
+ if grain>0.0 {let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;res+=min(abs(res),grain*maximum/1000.0)*noise;}
+ return clamp(res/maximum,0.0,1.0);
+}
+fn restore_planes(at:vec2<u32>) {
+ let size=vec2(params[0u],params[1u]);let x=at.x*2u;
+ let a=restore_deband(0u,vec2(x,at.y),size);
+ let b=restore_deband(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+ restored[at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
+ let chroma=(size+vec2(1u))/2u;
+ if all(at<chroma) {
+  let cb=restore_deband(1u,at,chroma);let cr=restore_deband(2u,at,chroma);
+  restored[params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
+ }
 }
 fn uv_horizontal(plane:u32,x:u32,y:u32)->f32 {
  let table=params[30u];let row=table+8u+4u*x;let start=table+tables[row];var sum=0.0;
@@ -470,14 +536,6 @@ fn output_rgb(at:vec2<u32>)->vec3<f32> {
  current=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
  return clamp(vec3<f32>(color_sample(0u,true),color_sample(1u,true),color_sample(2u,true)),vec3(0.0),vec3(1.0));
 }
-fn deband_rgb(at:vec2<u32>)->vec3<f32> {
- let c=output_rgb(at);let r=params[40u];
- if params[39u]==0u||at.x<r||at.y<r||at.x+r>=params[43u]||at.y+r>=params[44u] {return c;}
- let l=output_rgb(at-vec2(r,0u));let right=output_rgb(at+vec2(r,0u));let t=output_rgb(at-vec2(0u,r));let b=output_rgb(at+vec2(0u,r));
- let low=min(c,min(l,min(right,min(t,b))));let high=max(c,max(l,max(right,max(t,b))));
- if any(high-low>vec3(bitcast<f32>(params[41u])))||any(c<min(l,right))||any(c>max(l,right))||any(c<min(t,b))||any(c>max(t,b)) {return c;}
- return c+bitcast<f32>(params[42u])*((c+l+right+t+b)/5.0-c);
-}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) local:u32) {
  if dispatch.mode==7u {if all(gid==vec3(0u)){update_peak();}return;}
@@ -494,6 +552,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
+ if dispatch.mode==8u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
@@ -518,7 +577,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
   }
   case 4u:{
-   result=deband_rgb(at);
+   result=output_rgb(at);
    let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,params[11u],params[12u]));}
    result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
   }

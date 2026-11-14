@@ -117,8 +117,10 @@ struct Image {
     view: vk::ImageView,
     extent: [u32; 2],
     format: vk::Format,
+    memory_type: u32,
 }
 struct Buffer {
+    owns_memory: bool,
     handle: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
@@ -149,7 +151,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 8],
+    pipelines: [vk::Pipeline; 9],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -187,7 +189,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 8],
+            pipelines: [vk::Pipeline::null(); 9],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; 832],
@@ -238,12 +240,13 @@ impl Pipeline {
             out.plan.settings.origin[0],
             out.plan.settings.origin[1],
         ]);
-        let db = out.plan.settings.deband;
+        let restore = out.plan.restore_bytes() != 0;
+        let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[
-            u32::from(db.enabled),
-            u32::from(db.radius),
-            (db.threshold as f32).to_bits(),
-            (db.strength as f32).to_bits(),
+            u32::from(restore),
+            s.extent[0].div_ceil(2),
+            s.extent[0].div_ceil(2) * s.extent[1],
+            (db.grain as f32).to_bits(),
         ]);
         out.params[47..50].copy_from_slice(&out.plan.parameter_words[1][18..21]);
         out.params[320..575].copy_from_slice(&crate::Job::histogram(&[0.0], 256)?.params[3..]);
@@ -354,6 +357,9 @@ impl Pipeline {
         out.buffer(256 * 4)?;
         out.buffer(64 * 4)?;
         out.write(4, &[0; 256])?;
+        if out.plan.restore_bytes() != 0 {
+            out.restore_buffer()?;
+        }
         out.write(0, bytemap(&out.params).as_slice())?;
         out.write(1, bytemap(&tables).as_slice())?;
         out.create_pipelines()?;
@@ -387,6 +393,11 @@ impl Pipeline {
     /// Actual selected memory types for guarded allocation/performance evidence.
     pub fn buffer_memory_types(&self) -> Vec<u32> {
         self.buffers.iter().map(|b| b.memory_type).collect()
+    }
+    /// Compact planes for a guarded oracle. Copy before the first scaling pass:
+    /// that pass may reuse the same allocation. This does not allocate or wait.
+    pub fn restored_buffer(&self) -> Option<(vk::Buffer, u64)> {
+        (self.plan.restore_bytes() != 0).then(|| (self.buffers[5].handle, self.buffers[5].size))
     }
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         let m = self.owner.memory();
@@ -443,11 +454,13 @@ impl Pipeline {
             view: vk::ImageView::null(),
             extent,
             format,
+            memory_type: u32::MAX,
         });
         let req = unsafe { self.owner.device().get_image_memory_requirements(handle) };
         self.reserve(req.size)?;
         let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
         let image = self.images.last_mut().unwrap();
+        image.memory_type = ty;
         let d = self.owner.device();
         unsafe {
             image.memory = d.allocate_memory(
@@ -488,6 +501,7 @@ impl Pipeline {
             )
         }?;
         self.buffers.push(Buffer {
+            owns_memory: true,
             handle,
             memory: vk::DeviceMemory::null(),
             size,
@@ -507,6 +521,50 @@ impl Pipeline {
         }
         Ok(())
     }
+    fn restore_buffer(&mut self) -> Result<()> {
+        let size = self.plan.restore_bytes();
+        if size > u64::from(self.owner.limits().max_storage_buffer_range) {
+            return Err(Error::Invalid("production storage buffer limit"));
+        }
+        // Restore is consumed entirely by mode 0, before the second float image
+        // is used by scaling. Alias its allocation rather than increasing the
+        // 4K peak footprint; barriers between stages order the aliased accesses.
+        if self
+            .plan
+            .float_extents
+            .get(1)
+            .is_none_or(|e| u64::from(e[0]) * u64::from(e[1]) * 16 < size)
+        {
+            return self.buffer(size);
+        }
+        let image = &self.images[1];
+        let d = self.owner.device();
+        let handle = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        self.buffers.push(Buffer {
+            handle,
+            memory: image.memory,
+            size,
+            memory_type: image.memory_type,
+            owns_memory: false,
+        });
+        let req = unsafe { d.get_buffer_memory_requirements(handle) };
+        let capacity = unsafe { d.get_image_memory_requirements(image.handle) }.size;
+        if req.size > capacity || req.memory_type_bits & (1 << image.memory_type) == 0 {
+            return Err(Error::Invalid("restore scratch alias requirements"));
+        }
+        unsafe { d.bind_buffer_memory(handle, image.memory, 0) }?;
+        Ok(())
+    }
     fn write(&self, index: usize, bytes: &[u8]) -> Result<()> {
         let b = &self.buffers[index];
         if bytes.len() as u64 > b.size {
@@ -523,13 +581,13 @@ impl Pipeline {
     }
     fn create_pipelines(&mut self) -> Result<()> {
         let d = self.owner.device();
-        let bindings: Vec<_> = (0..10)
+        let bindings: Vec<_> = (0..11)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
                     .descriptor_count(1)
                     .descriptor_type(match i {
-                        0 | 6 | 7 | 8 | 9 => vk::DescriptorType::STORAGE_BUFFER,
+                        0 | 6 | 7 | 8 | 9 | 10 => vk::DescriptorType::STORAGE_BUFFER,
                         5 => vk::DescriptorType::STORAGE_IMAGE,
                         _ => vk::DescriptorType::SAMPLED_IMAGE,
                     })
@@ -585,6 +643,7 @@ impl Pipeline {
                 shader!("production-pass-5"),
                 shader!("production-pass-6"),
                 shader!("production-pass-7"),
+                shader!("production-pass-8"),
             ]
             .iter()
             .enumerate()
@@ -621,24 +680,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(40),
+                    .descriptor_count(54),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .descriptor_count(40),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(8),
+                    .descriptor_count(9),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(8)
+                    .max_sets(9)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 8]),
+                    .set_layouts(&[self.descriptor_layout; 9]),
             )?;
         }
         Ok(())
@@ -727,7 +786,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..8 {
+            for mode in 0..9 {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -746,7 +805,15 @@ impl Pipeline {
                         .image_view(self.images[output].view)
                         .image_layout(vk::ImageLayout::GENERAL),
                 ];
-                let buffer_infos = [0, 1, 2, 3, 4].map(|i| {
+                let buffer_infos = [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    if self.plan.restore_bytes() != 0 { 5 } else { 2 },
+                ]
+                .map(|i| {
                     vk::DescriptorBufferInfo::default()
                         .buffer(self.buffers[i].handle)
                         .range(self.buffers[i].size)
@@ -765,7 +832,7 @@ impl Pipeline {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                for (i, binding) in [0, 6, 7, 8, 9].iter().enumerate() {
+                for (i, binding) in [0, 6, 7, 8, 9, 10].iter().enumerate() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(self.sets[mode])
@@ -825,7 +892,26 @@ impl Pipeline {
             if s.visible == dst {
                 self.clear_canvas(cb);
             }
+            if self.plan.restore_bytes() != 0 {
+                self.stage(cb, 8, [s.extent[0].div_ceil(2), s.extent[1]]);
+            }
             self.stage(cb, 0, s.visible);
+            if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
+                // A buffer write invalidates the aliased optimal image's contents
+                // and layout. Restore is now consumed; reinitialize the image
+                // before scaling uses it (Vulkan resource memory aliasing rules).
+                image_barrier(
+                    d,
+                    cb,
+                    self.images[1].handle,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                );
+            }
             self.stamp(cb, queries, 1);
             if self.plan.polar_scale {
                 // One 2D pass; the vertical slot stays empty in the timestamps.
@@ -1080,14 +1166,16 @@ impl Drop for Pipeline {
             }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+            for b in self.buffers.drain(..) {
+                d.destroy_buffer(b.handle, None);
+                if b.owns_memory {
+                    d.free_memory(b.memory, None);
+                }
+            }
             for i in self.images.drain(..) {
                 d.destroy_image_view(i.view, None);
                 d.destroy_image(i.handle, None);
                 d.free_memory(i.memory, None);
-            }
-            for b in self.buffers.drain(..) {
-                d.destroy_buffer(b.handle, None);
-                d.free_memory(b.memory, None);
             }
         }
     }
@@ -1216,6 +1304,7 @@ mod tests {
                 view: vk::ImageView::null(),
                 extent: [8, 8],
                 format: vk::Format::R32G32B32A32_SFLOAT,
+                memory_type: 0,
             })
             .collect();
         let pipeline = ManuallyDrop::new(Pipeline {
@@ -1225,9 +1314,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 8],
+            pipelines: [vk::Pipeline::null(); 9],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 8],
+            sets: vec![vk::DescriptorSet::null(); 9],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1374,7 +1463,7 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..8 {
+        for mode in 0..9 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
@@ -1410,7 +1499,7 @@ mod tests {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
-        for mode in 0..8 {
+        for mode in 0..9 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
             }
@@ -1418,7 +1507,42 @@ mod tests {
         BINDS.with(|calls| {
             assert_eq!(
                 *calls.borrow(),
-                (1..=8).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+                (1..=9).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+            )
+        });
+    }
+    #[test]
+    fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                vec![vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
+            )
+        });
+        let mut settings = p.plan.settings.clone();
+        settings.deband.enabled = true;
+        p.plan = Plan::new(settings, 0).unwrap();
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                vec![
+                    vk::Pipeline::from_raw(9),
+                    vk::Pipeline::from_raw(1),
+                    vk::Pipeline::from_raw(4)
+                ]
             )
         });
     }

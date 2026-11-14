@@ -1128,7 +1128,34 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let expected = reference(&s, &codes, flat);
+        let restored_codes;
+        let reference_codes = if Plan::new(s.clone(), 0)?.restore_bytes() != 0 {
+            let src = s.source;
+            restored_codes = std::array::from_fn(|c| {
+                let [w, h] = if c == 0 {
+                    src.extent
+                } else {
+                    src.extent.map(|n| n.div_ceil(2))
+                };
+                let maximum = f64::from((1u32 << src.depth) - 1);
+                rpv_image::restore::deband(
+                    &codes[c],
+                    w,
+                    h,
+                    src.depth,
+                    ID,
+                    rpv_image::restore::Deband::for_transfer(s.color.transfer),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|v| (v / maximum * 65535.0 + 0.5).floor() / 65535.0 * maximum)
+                .collect()
+            });
+            &restored_codes
+        } else {
+            &codes
+        };
+        let expected = reference(&s, reference_codes, flat);
         let [w, h] = s.canvas;
         let positions = if flat {
             (0..17)
@@ -1204,7 +1231,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .map(|rgb| t.encode_rgb(blend(rgb)))
                 .collect::<Vec<_>>();
-            Some(rpv_image::noise::deband(&canvas, w, h, s.deband)?)
+            Some(canvas)
         } else {
             None
         };

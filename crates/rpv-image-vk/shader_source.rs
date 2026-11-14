@@ -126,7 +126,7 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 8);
+    assert!(mode < 9);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
@@ -245,6 +245,7 @@ fn built_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv")).as_slice(),
     ]
@@ -272,6 +273,7 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv")).as_slice(),
     ]
@@ -426,7 +428,7 @@ mod tests {
             include_str!("src/kernels.wgsl"),
             include_str!("src/production.wgsl"),
         );
-        for mode in 0..8 {
+        for mode in 0..9 {
             for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
                 let frozen = specialized(&source, mode, transfer).replace("FORMAT", "rgba32float");
                 assert!(
@@ -453,7 +455,7 @@ mod tests {
             include_str!("src/kernels.wgsl"),
             include_str!("src/production.wgsl"),
         );
-        for mode in 0..8 {
+        for mode in 0..9 {
             let frozen = specialized(&source, mode, 1).replace("FORMAT", "rgba32float");
             let module = naga::front::wgsl::parse_str(&frozen).unwrap();
             if mode == 0 {
