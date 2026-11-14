@@ -138,7 +138,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // Halfway, the background is half a step along and the box stays put.
     let started = std::time::Instant::now();
-    let mid = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], true).unwrap();
+    let mid = motion.synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], true).unwrap();
     let (w, got) = luma(&mid);
     println!("synth queued in {:?}", started.elapsed());
     let (_, la) = luma(a);
@@ -170,7 +170,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     assert!(bg_err < a_err * 0.5 && bg_err < b_err * 0.5, "background not halfway");
 
     // A camera correction of (+0.5, 0): background moves, box stays.
-    let moved = motion.synth(&pair, a, b, 0.0, [1.0, 0.0], true).unwrap();
+    let moved = motion.synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], true).unwrap();
     let (_, got) = luma(&moved);
     let mut box_sum = 0.0;
     let mut bg_sum = (0.0, 0.0);
@@ -190,7 +190,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     assert!(box_sum / 256.0 / full < 0.01, "box followed the camera correction");
 
     // Camera mode: the still box is a whole layer, held as drawn; the background travels.
-    let cam = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], false).unwrap();
+    let cam = motion.synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], false).unwrap();
     let (_, got) = luma(&cam);
     let at = |x0: usize, y0: usize, size: usize, want: &dyn Fn(usize, usize) -> f32| {
         let mut sum = 0.0;
@@ -290,7 +290,7 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
             let pair = motion.analyze(&frames[k], &frames[k + 1]).unwrap();
             analyse.push(t.elapsed().as_secs_f64() * 1e3);
             let t = std::time::Instant::now();
-            let f = motion.synth(&pair, &frames[k], &frames[k + 1], 0.4, [0.3, 0.0], true).unwrap();
+            let f = motion.synth(&pair, &frames[k], &frames[k + 1], &frames[k], &frames[k + 1], 0.4, [0.3, 0.0], true).unwrap();
             unsafe {
                 ctx.device
                     .wait_semaphores(
@@ -404,7 +404,7 @@ fn leave_one_out_beats_repeat_and_blend() {
             if psnr(&la, &lm, full) > 50.0 || psnr(&lm, &lb, full) > 50.0 {
                 continue;
             }
-            let s = motion.synth(&pair, a, b, 0.5, [0.0, 0.0], std::env::var_os("RPV_MOTION_LOCAL").is_some()).unwrap();
+            let s = motion.synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], std::env::var_os("RPV_MOTION_LOCAL").is_some()).unwrap();
             let (_, ls) = luma(&s);
             let blend: Vec<f32> = la.iter().zip(&lb).map(|(x, y)| 0.5 * (x + y)).collect();
             n += 1;
@@ -518,7 +518,7 @@ fn sharpness_does_not_pulse_with_the_instant() {
             }
             let mut d = Vec::new();
             for i in 0..7 {
-                let s = motion.synth(&pair, a, b, i as f32 / 7.0, [0.0, 0.0], local).unwrap();
+                let s = motion.synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], local).unwrap();
                 let (w, l) = luma(&s);
                 d.push(detail(&l, w));
             }
@@ -656,7 +656,7 @@ fn f3_pan_renders() {
         if g[0].hypot(g[1]) >= if all { 0.3 } else { 1.0 } && (all || saved < 6) && k > 10 {
             let (w, la) = luma(&a);
             let (_, lb) = luma(&b);
-            let cam = motion.synth(&pair, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
+            let cam = motion.synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
             let (_, lc) = luma(&cam);
             drop(cam);
             let tag = format!("{saved}-{a_index:03}-{k:03}");
@@ -664,12 +664,12 @@ fn f3_pan_renders() {
             // per refresh at 165 Hz) with that much path correction.
             if let Some(dy) = std::env::var("RPV_F3_SWEEP").ok().and_then(|v| v.parse::<f32>().ok()) {
                 for i in 1..7 {
-                    let f = motion.synth(&pair, &a, &b, i as f32 / 7.0, [0.0, dy], false).unwrap();
+                    let f = motion.synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], false).unwrap();
                     save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
                 }
             }
             // Steady with a 3 px correction: what moved shows in the difference from a.
-            let steady = motion.synth(&pair, &a, &b, 0.0, [0.0, 3.0], false).unwrap();
+            let steady = motion.synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], false).unwrap();
             let (_, ls) = luma(&steady);
             drop(steady);
             let moved: Vec<f32> = ls.iter().zip(&la).map(|(s, a)| ((s - a).abs() * 4.0).min(full)).collect();
@@ -693,21 +693,21 @@ fn f3_pan_renders() {
                 }
                 (cw, out)
             };
-            let cam = motion.synth(&pair, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
+            let cam = motion.synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false).unwrap();
             let (cw, ca) = uv(&a);
             let (_, cc) = uv(&cam);
             drop(cam);
             save(format!("{tag}.uv-a.pgm"), cw, &ca);
             save(format!("{tag}.uv-camera.pgm"), cw, &cc);
             // Nothing moved: the picture must come back as it was.
-            let same = motion.synth(&pair, &a, &b, 0.0, [0.0, 0.0], false).unwrap();
+            let same = motion.synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], false).unwrap();
             let (_, cs) = uv(&same);
             let (_, ys) = luma(&same);
             drop(same);
             save(format!("{tag}.uv-same.pgm"), cw, &cs);
             if saved == 0 {
                 for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
-                    let f = motion.synth(&pair, &a, &b, 0.0, [0.0, dy], false).unwrap();
+                    let f = motion.synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false).unwrap();
                     let (_, c) = uv(&f);
                     let (_, l) = luma(&f);
                     drop(f);
@@ -781,7 +781,7 @@ fn chroma_follows_a_subpixel_correction() {
     };
     let (y0, c0) = column(&a);
     for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
-        let f = motion.synth(&pair, &a, &b, 0.0, [0.0, dy], false).unwrap();
+        let f = motion.synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false).unwrap();
         let (y1, c1) = column(&f);
         drop(f);
         let (ly, lc) = ((y0 - y1) as f32, (c0 - c1) as f32);
@@ -789,4 +789,430 @@ fn chroma_follows_a_subpixel_correction() {
         assert!((ly.abs() - dy).abs() < 0.05, "luma {ly}");
         assert!((lc.abs() - dy).abs() < 0.1, "chroma moved {lc} luma rows for a {dy} correction");
     }
+}
+
+// ---- blend (plan 2026-11-14, step M2) ----
+
+fn grain(x: i64, y: i64, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA6B) ^ seed.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h & 255) as f32
+}
+
+/// Smooth, noise-free picture content, 0..255.
+fn waves(x: f64, y: f64) -> f32 {
+    (128.0 + 40.0 * (x / 17.0 + y / 23.0).sin() + 30.0 * (x / 29.0 - y / 13.0 + 1.0).sin() + 20.0 * ((x + y) / 11.0).sin()) as f32
+}
+
+/// A 4:2:0 picture at 8 or 10 bits from functions in 8-bit levels: luma(x, y), chroma(plane, x, y).
+fn picture(w: usize, h: usize, ten: bool, pts: i64, luma: &dyn Fn(usize, usize) -> f32, chroma: &dyn Fn(usize, usize, usize) -> f32) -> rpv_core::VideoFrame {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let size = if ten { 2 } else { 1 };
+    let plane = |pw: usize, ph: usize, f: &dyn Fn(usize, usize) -> f32| {
+        let mut data = Vec::with_capacity(pw * ph * size);
+        for y in 0..ph {
+            for x in 0..pw {
+                let v = f(x, y).clamp(0.0, 255.0);
+                if ten {
+                    data.extend_from_slice(&((v / 255.0 * 1023.0).round() as u16).to_le_bytes());
+                } else {
+                    data.push(v.round() as u8);
+                }
+            }
+        }
+        Plane { stride: pw * size, data }
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    VideoFrame::new(VideoFrameParts {
+        pts,
+        width: w as u32,
+        height: h as u32,
+        format: if ten { PixelFormat::Yuv420p10 } else { PixelFormat::Yuv420p },
+        color: rpv_core::ColorInfo { matrix: 1, primaries: 1, transfer: 1, full_range: false },
+        planes: vec![plane(w, h, luma), plane(cw, ch, &|x, y| chroma(1, x, y)), plane(cw, ch, &|x, y| chroma(2, x, y))],
+    })
+}
+
+/// The visible samples of a picture, plane by plane, as 8-bit levels (10-bit codes / 1023 * 255).
+fn levels(f: &GpuFrame) -> [Vec<f32>; 3] {
+    let v = f.download();
+    let bytes = if matches!(v.format, rpv_core::PixelFormat::Yuv420p) { 1 } else { 2 };
+    let max = if bytes == 1 { 255.0 } else { 1023.0 };
+    let (w, h) = (v.width as usize, v.height as usize);
+    std::array::from_fn(|k| {
+        let (pw, ph) = if k == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+        let p = &v.planes[k];
+        let mut out = Vec::with_capacity(pw * ph);
+        for y in 0..ph {
+            for x in 0..pw {
+                let at = y * p.stride + x * bytes;
+                let raw = if bytes == 2 { u16::from_le_bytes([p.data[at], p.data[at + 1]]) as f32 } else { p.data[at] as f32 };
+                out.push(raw / max * 255.0);
+            }
+        }
+        out
+    })
+}
+
+fn digest(f: &GpuFrame) -> u64 {
+    let v = f.download();
+    let bytes = if matches!(v.format, rpv_core::PixelFormat::Yuv420p) { 1 } else { 2 };
+    let (w, h) = (v.width as usize, v.height as usize);
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for k in 0..3 {
+        let (pw, ph) = if k == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+        let p = &v.planes[k];
+        for y in 0..ph {
+            for &b in &p.data[y * p.stride..y * p.stride + pw * bytes] {
+                hash = (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+    }
+    hash
+}
+
+fn wait(ctx: &DeviceContext, f: &GpuFrame) {
+    unsafe {
+        ctx.device
+            .wait_semaphores(
+                &ash::vk::SemaphoreWaitInfo::default().semaphores(&[f.ready.0]).values(&[f.ready.1]),
+                5_000_000_000,
+            )
+            .unwrap();
+    }
+}
+
+/// Value noise on a 6 px lattice, 0..255: texture the flow accelerator can follow.
+fn smooth_noise(x: f64, y: f64) -> f32 {
+    let (fx, fy) = ((x / 6.0).floor(), (y / 6.0).floor());
+    let (tx, ty) = (((x / 6.0 - fx) as f32), ((y / 6.0 - fy) as f32));
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let g = |dx: i64, dy: i64| grain(fx as i64 + dx, fy as i64 + dy, 7);
+    let top = g(0, 0) + (g(1, 0) - g(0, 0)) * s(tx);
+    let bottom = g(0, 1) + (g(1, 1) - g(0, 1)) * s(tx);
+    top + (bottom - top) * s(ty)
+}
+
+/// What `synth` wrote before it took `shown_a` and `shown_b` (digest of the pictures below, recorded
+/// from the unchanged code), now with its own pictures shown.
+const SYNTH_BASELINE: u64 = 0;
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn synth_on_its_own_pictures_is_unchanged() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut all = 0xCBF2_9CE4_8422_2325u64;
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        // A pan of smooth noise (3 px per picture along x) under a still box, with coloured chroma.
+        let frame = |i: usize| {
+            picture(
+                w,
+                h,
+                ten,
+                i as i64,
+                &|x, y| {
+                    if (100..340).contains(&x) && (80..200).contains(&y) {
+                        grain(x as i64, y as i64, 3)
+                    } else {
+                        smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                    }
+                },
+                &|p, x, y| 128.0 + 60.0 * ((x as f64 - 1.5 * i as f64 + p as f64 * 9.0) / 31.0).sin() as f32 + (y % 7) as f32,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        println!("ten={ten} camera {:?}", pair.stats.global);
+        for local in [false, true] {
+            for (alpha, shift) in [(0.25f32, [0.3f32, 0.0f32]), (0.75, [0.0, 0.4]), (0.0, [0.0, 0.0])] {
+                let f = motion.synth(&pair, &a, &b, &a, &b, alpha, shift, local).unwrap();
+                let d = digest(&f);
+                println!("ten={ten} local={local} alpha={alpha} shift={shift:?}: {d:016x}");
+                all = (all ^ d).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        // The shown pictures are what it samples: swapped, the output changes.
+        let own = digest(&motion.synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], false).unwrap());
+        let swapped = digest(&motion.synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], false).unwrap());
+        assert_ne!(own, swapped, "ten={ten}: shown pictures are not sampled");
+    }
+    println!("synth digest {all:016x} (baseline {SYNTH_BASELINE:016x})");
+    assert_eq!(all, SYNTH_BASELINE, "synth output changed");
+}
+
+/// A static textured box over a background that pans 3 px per picture: with the offsets the
+/// background moves by, the box (which the offsets move away from itself) stays as the centre has it.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_keeps_a_still_box_over_a_pan() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    let in_box = |x: usize, y: usize| (100..220).contains(&x) && (80..200).contains(&y);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    // Each picture has its own small grain on the background (±4 levels), so that mixing shows.
+    let frames: Vec<GpuFrame> = (0..5usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                false,
+                i as i64,
+                &|x, y| {
+                    if in_box(x, y) {
+                        grain(x as i64, y as i64, 3)
+                    } else {
+                        grain(x as i64 - 3 * i as i64, y as i64, 1) / 2.0 + 64.0 + (grain(x as i64, y as i64, 100 + i as u32) - 128.0) / 32.0
+                    }
+                },
+                &|_, _, _| 128.0,
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+        .iter()
+        .map(|&i| (&frames[i], [3.0 * (i as f32 - 2.0), 0.0], if i.abs_diff(2) == 1 { 2.0 } else { 1.0 }))
+        .collect();
+    let blended = motion.blend(&frames[2], &others).unwrap();
+    let (c, b) = (levels(&frames[2]), levels(&blended));
+    let (c, b) = (&c[0], &b[0]);
+    let (mut worst, mut off_box, mut mixed, mut background) = (0.0f32, 0, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let d = (b[y * w + x] - c[y * w + x]).abs();
+            if in_box(x, y) {
+                worst = worst.max(d);
+                off_box += (d > 1.0) as usize;
+            } else if (30..w - 30).contains(&x) && (30..h - 30).contains(&y) {
+                background += 1;
+                mixed += (d > 0.5) as usize;
+            }
+        }
+    }
+    println!("box: worst {worst:.2} levels, {off_box} of {} pixels beyond 1; background mixed {mixed} of {background}", 120 * 120);
+    assert_eq!(off_box, 0, "box pixels moved by up to {worst} levels");
+    assert!(mixed * 4 > background, "the background was not mixed");
+}
+
+/// The same picture shifted by a fractional pan each time, without noise: the blend is the centre.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_of_a_uniform_pan_is_the_centre() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    let g = [2.6f64, -1.3];
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        let frames: Vec<GpuFrame> = (0..5usize)
+            .map(|i| {
+                let s = i as f64;
+                let f = picture(
+                    w,
+                    h,
+                    ten,
+                    i as i64,
+                    &|x, y| waves(x as f64 - g[0] * s, y as f64 - g[1] * s),
+                    &|p, x, y| waves(2.0 * x as f64 - g[0] * s, 2.0 * y as f64 - g[1] * s) + 20.0 * p as f32,
+                );
+                motion.upload(&f).unwrap()
+            })
+            .collect();
+        let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+            .iter()
+            .map(|&i| {
+                let r = i as f64 - 2.0;
+                (&frames[i], [(g[0] * r) as f32, (g[1] * r) as f32], if i.abs_diff(2) == 1 { 2.0 } else { 1.0 })
+            })
+            .collect();
+        let blended = motion.blend(&frames[2], &others).unwrap();
+        let (c, b) = (levels(&frames[2]), levels(&blended));
+        for (k, margin) in [(0usize, 12usize), (1, 6), (2, 6)] {
+            let pw = if k == 0 { w } else { w / 2 };
+            let ph = c[k].len() / pw;
+            let mut worst = 0.0f32;
+            for y in margin..ph - margin {
+                for x in margin..pw - margin {
+                    worst = worst.max((b[k][y * pw + x] - c[k][y * pw + x]).abs());
+                }
+            }
+            println!("ten={ten} plane {k}: worst {worst:.3} levels from the centre");
+            assert!(worst <= 1.0, "ten={ten} plane {k}: {worst} levels");
+        }
+    }
+}
+
+/// Cost of the blend at 1080p with four neighbours, fractional offsets (the Lanczos path).
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_cost_at_1080p() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    let frames: Vec<GpuFrame> = (0..5usize)
+        .map(|i| {
+            let f = picture(w, h, false, i as i64, &|x, y| smooth_noise(x as f64 - 3.3 * i as f64, y as f64 + 1.7 * i as f64), &|_, x, _| 100.0 + (x % 50) as f32);
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+        .iter()
+        .map(|&i| (&frames[i], [3.3 * (i as f32 - 2.0), -1.7 * (i as f32 - 2.0)], if i.abs_diff(2) == 1 { 2.0 } else { 1.0 }))
+        .collect();
+    let mut times = Vec::new();
+    for _ in 0..121 {
+        let t = std::time::Instant::now();
+        let f = motion.blend(&frames[2], &others).unwrap();
+        wait(&ctx, &f);
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let timed = &times[1..];
+    let mean = timed.iter().sum::<f64>() / timed.len() as f64;
+    let worst = timed.iter().cloned().fold(0.0, f64::max);
+    println!("blend 1080p, 4 neighbours, {} calls: mean {mean:.2} ms, worst {worst:.2} ms (first call {:.2} ms)", timed.len(), times[0]);
+    assert!(worst <= 4.0, "worst {worst} ms");
+}
+
+fn lanczos(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-4 {
+        return 1.0;
+    }
+    if ax >= 4.0 {
+        return 0.0;
+    }
+    let px = std::f32::consts::PI * x;
+    4.0 * px.sin() * (px / 4.0).sin() / (px * px)
+}
+
+/// `out(p) = img(p + off)`, Lanczos-4 clamped to the four nearest samples (scripts/blend-proto.py `shift`).
+fn cpu_shift(img: &[f32], w: usize, h: usize, off: [f32; 2]) -> Vec<f32> {
+    let (bx, by) = (off[0].floor(), off[1].floor());
+    let (fx, fy) = (off[0] - bx, off[1] - by);
+    let weights = |f: f32| {
+        let v: Vec<f32> = (0..8).map(|i| lanczos(i as f32 - 3.0 - f)).collect();
+        let s: f32 = v.iter().sum();
+        v.iter().map(|x| x / s).collect::<Vec<_>>()
+    };
+    let (wx, wy) = (weights(fx), weights(fy));
+    let at = |x: i64, y: i64| img[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize];
+    let mut out = vec![0.0; w * h];
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let (px, py) = (x + bx as i64, y + by as i64);
+            if fx.abs() < 1e-4 && fy.abs() < 1e-4 {
+                out[y as usize * w + x as usize] = at(px, py);
+                continue;
+            }
+            let mut acc = 0.0;
+            for j in 0..8 {
+                let mut row = 0.0;
+                for i in 0..8 {
+                    row += wx[i] * at(px + i as i64 - 3, py + j as i64 - 3);
+                }
+                acc += wy[j] * row;
+            }
+            let n = [at(px, py), at(px + 1, py), at(px, py + 1), at(px + 1, py + 1)];
+            let lo = n.iter().cloned().fold(f32::MAX, f32::min);
+            let hi = n.iter().cloned().fold(f32::MIN, f32::max);
+            out[y as usize * w + x as usize] = acc.clamp(lo, hi);
+        }
+    }
+    out
+}
+
+/// The guard of scripts/blend-proto.py (`box3` mean, 9x9 maximum, smoothstep 16..20), then the mix.
+fn cpu_blend(c: &[f32], w: usize, h: usize, neighbours: &[(Vec<f32>, f32)]) -> Vec<f32> {
+    let mut sum = c.iter().map(|v| 3.0 * v).collect::<Vec<_>>();
+    let mut total = vec![3.0f32; w * h];
+    let at = |v: &[f32], x: i64, y: i64| v[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize];
+    for (n, weight) in neighbours {
+        let e: Vec<f32> = n.iter().zip(c).map(|(a, b)| a - b).collect();
+        let mean: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as i64, (i / w) as i64);
+                let mut s = 0.0;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        s += at(&e, x + dx, y + dy);
+                    }
+                }
+                (s / 9.0).abs()
+            })
+            .collect();
+        let rows: Vec<f32> = (0..w * h)
+            .map(|i| (-4..=4).map(|dx| at(&mean, (i % w) as i64 + dx, (i / w) as i64)).fold(0.0, f32::max))
+            .collect();
+        for i in 0..w * h {
+            let d = (-4..=4).map(|dy| at(&rows, (i % w) as i64, (i / w) as i64 + dy)).fold(0.0, f32::max);
+            let x = ((d - 16.0) / 4.0).clamp(0.0, 1.0);
+            let f = weight * (1.0 - x * x * (3.0 - 2.0 * x));
+            sum[i] += f * n[i];
+            total[i] += f;
+        }
+    }
+    sum.iter().zip(&total).map(|(s, t)| (s / t).round().clamp(0.0, 255.0)).collect()
+}
+
+/// The blend against the CPU reference on one real pan picture (centre 20 of the Bokurano 18 pan,
+/// F3 luma pictures and the engine's own globals from sweep.log). Reported, not gated.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_matches_the_cpu_reference_on_a_real_pan() {
+    let dir = Path::new("/home/pedro/dev/worktrees/rpv-ritmo/target/motion-f3");
+    let log = std::fs::read_to_string(dir.join("sweep.log")).unwrap();
+    // Pair a-b: its tag and the camera motion a -> b.
+    let pair = |a: u32| -> (String, [f32; 2]) {
+        let line = log.lines().find(|l| l.contains(&format!("-{a:03}-{:03}: global", a + 1))).unwrap();
+        let tag = line.split(':').next().unwrap().rsplit('\n').next().unwrap().trim().to_string();
+        let g: Vec<f32> = line.split("global").nth(1).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+        (tag, [g[0], g[1]])
+    };
+    let pgm = |name: String| -> Vec<f32> {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let header = b"P5\n1280 720\n255\n";
+        assert!(bytes.starts_with(header));
+        bytes[header.len()..].iter().map(|&v| v as f32).collect()
+    };
+    let (w, h) = (1280usize, 720usize);
+    let (t18, g18) = pair(18);
+    let (t19, g19) = pair(19);
+    let (t20, g20) = pair(20);
+    let (t21, g21) = pair(21);
+    // Pictures 18 to 22; centre 20.
+    let pics = [pgm(format!("{t18}.a.pgm")), pgm(format!("{t18}.b.pgm")), pgm(format!("{t19}.b.pgm")), pgm(format!("{t20}.b.pgm")), pgm(format!("{t21}.b.pgm"))];
+    let add = |a: [f32; 2], b: [f32; 2]| [a[0] + b[0], a[1] + b[1]];
+    let neg = |a: [f32; 2]| [-a[0], -a[1]];
+    // Offset of each neighbour onto the centre: the camera motion from the centre to it.
+    let offsets = [(0usize, neg(add(g18, g19)), 1.0f32), (1, neg(g19), 2.0), (3, g20, 2.0), (4, add(g20, g21), 1.0)];
+    println!("pairs {t18} {t19} {t20} {t21}; offsets {:?}", offsets.iter().map(|o| o.1).collect::<Vec<_>>());
+    let reference = cpu_blend(&pics[2], w, h, &offsets.iter().map(|&(i, off, wt)| (cpu_shift(&pics[i], w, h, off), wt)).collect::<Vec<_>>());
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    let frames: Vec<GpuFrame> = pics
+        .iter()
+        .enumerate()
+        .map(|(i, p)| motion.upload(&picture(w, h, false, i as i64, &|x, y| p[y * w + x], &|_, _, _| 128.0)).unwrap())
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = offsets.iter().map(|&(i, off, wt)| (&frames[i], off, wt)).collect();
+    let blended = levels(&motion.blend(&frames[2], &others).unwrap())[0].clone();
+    let (mut worst, mut sq, mut beyond, mut changed) = (0.0f32, 0.0f64, 0usize, 0usize);
+    for i in 0..w * h {
+        let d = (blended[i].round() - reference[i]).abs();
+        worst = worst.max(d);
+        sq += (d * d) as f64;
+        beyond += (d > 1.0) as usize;
+        changed += ((reference[i] - pics[2][i]).abs() > 0.5) as usize;
+    }
+    println!(
+        "gpu against cpu: max {worst} levels, rms {:.4} levels, {beyond} of {} pixels beyond 1 level (the blend changes {changed} pixels)",
+        (sq / (w * h) as f64).sqrt(),
+        w * h
+    );
 }

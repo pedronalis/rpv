@@ -253,6 +253,8 @@ impl Interp {
             pair,
             &self.pics[0].frame,
             &self.pics[1].frame,
+            &self.pics[0].frame,
+            &self.pics[1].frame,
             alpha,
             shift,
             self.mode == Mode::All,
