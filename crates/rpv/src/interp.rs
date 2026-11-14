@@ -43,12 +43,13 @@ impl Mode {
     pub fn between(self) -> bool {
         matches!(self, Self::Camera | Self::All)
     }
-    /// The next mode of the `u` key: off, steady, then `moving` (camera or all), then off.
-    pub fn cycle(self, moving: Self) -> Self {
+    /// The next mode of the `u` key: off, steady, camera, all, then off.
+    pub fn cycle(self) -> Self {
         match self {
             Self::Off => Self::Steady,
-            Self::Steady => moving,
-            Self::Camera | Self::All => Self::Off,
+            Self::Steady => Self::Camera,
+            Self::Camera => Self::All,
+            Self::All => Self::Off,
         }
     }
 }
@@ -644,13 +645,11 @@ mod tests {
     }
 
     #[test]
-    fn the_key_turns_off_steady_camera() {
-        let turn = |m: Mode| m.cycle(Mode::Camera);
-        assert_eq!(turn(Mode::Off), Mode::Steady);
-        assert_eq!(turn(Mode::Steady), Mode::Camera);
-        assert_eq!(turn(Mode::Camera), Mode::Off);
-        assert_eq!(Mode::Steady.cycle(Mode::All), Mode::All);
-        assert_eq!(Mode::All.cycle(Mode::All), Mode::Off);
+    fn the_key_turns_off_steady_camera_all() {
+        assert_eq!(Mode::Off.cycle(), Mode::Steady);
+        assert_eq!(Mode::Steady.cycle(), Mode::Camera);
+        assert_eq!(Mode::Camera.cycle(), Mode::All);
+        assert_eq!(Mode::All.cycle(), Mode::Off);
     }
 
     #[test]

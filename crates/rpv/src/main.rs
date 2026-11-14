@@ -868,13 +868,7 @@ impl App {
             }
             KeyAction::ToggleInterp => {
                 use rpv::interp::Mode;
-                // `all` (live action) when asked for; camera otherwise.
-                let moving = if self.settings.interp == Mode::All {
-                    Mode::All
-                } else {
-                    Mode::Camera
-                };
-                self.interp.mode = self.interp.mode.cycle(moving);
+                self.interp.mode = self.interp.mode.cycle();
                 self.interp.reset();
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
                 let mode = self.interp.mode;
