@@ -1877,9 +1877,14 @@ name = "rpv-probe"
 version = "0.1.0"
 dependencies = [
  "rpv-ac3",
+ "rpv-av1",
  "rpv-core",
  "rpv-h264",
  "rpv-hevc",
+ "rpv-image",
+ "rpv-mkv",
+ "rpv-mp4",
+ "rpv-vp9",
 ]
 
 [[package]]
