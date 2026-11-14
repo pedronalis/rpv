@@ -3,6 +3,7 @@ pub mod color;
 pub mod filter;
 pub mod metadata;
 pub mod noise;
+pub mod restore;
 pub mod tone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
