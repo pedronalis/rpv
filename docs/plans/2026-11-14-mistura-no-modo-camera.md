@@ -28,6 +28,7 @@ Aprovado pelo Pedro em 14/11 com a troca de executor: "executa com sonnet e revi
 **Núcleo da mistura (regra única, vale no protótipo e no motor)**
 - Quadro central `j`; vizinhos `k = j−2 … j+2` com pesos base `1, 2, 3, 2, 1`.
 - Um vizinho só entra se todos os pares entre ele e `j` são `Some(Pair)` com `hypot(global) ≥ STILL` (0,3 px, `interp.rs:84`) e o quadro está em `pics`. Fora disso o peso é 0 e os pesos são renormalizados. Sem vizinho: o quadro original, sem passar pela mistura.
+- Plano curto (menos de `BRIEF` = 5 quadros entre cortes, `motion_path.rs:16`) não é misturado: o player já segura esses quadros parados (`interp.rs:444`) e o quadro segurado é sempre o original. É o caso das nuvens (corte a cada 3 quadros).
 - Deslocamento do vizinho = soma dos `global` dos pares entre ele e `j` (px da fonte), com o sinal que leva o vizinho para cima de `j`.
 - Trava por pixel: `d` = diferença absoluta entre o vizinho alinhado e o central, ambos em luma passada por um filtro de ~5 px; peso do vizinho naquele pixel × `1 − smoothstep(T0, T1, d)`. `T0`, `T1` e o filtro saem da M1 e entram aqui verbatim. O croma usa o peso da luma.
 - Mesmo reamostrador do player (`sample`, Lanczos-4 com trava).
@@ -54,7 +55,8 @@ pub fn blend(&mut self, centre: &GpuFrame, others: &[(&GpuFrame, [f32; 2], f32)]
 Execução: cada etapa é um subagente `model: "sonnet"`, esforço alto, no worktree `~/dev/worktrees/rpv-mistura`, branch `feat/mistura` a partir da `main`. Ao fim de cada etapa, uma revisão por um subagente `model: "opus"`, esforço alto, só leitura (diff e prova da etapa); só volta para correção prova que não roda, função quebrada, dado perdido ou falha de segurança, o resto vira lista de acabamento. Sem push.
 
 - [ ] **M1. Protótipo com a trava (só CPU).** `scripts/blend-proto.py`, reaproveitando `scripts/layers-proto.py` (`pairs`, `pgm`, `clip_ticks`) e os globais de `sweep.log` (os do motor, não o alinhamento refinado da investigação). Entradas: `~/dev/worktrees/rpv-ritmo/target/motion-f3` e `motion-f3-clouds`.
-  - Portão: (a) panorâmica: mudança de 2–15 Hz nas mãos sem a boca ≤ 20% da de hoje; (b) boca: diferença para o quadro central ≤ 25% da que a mistura sem trava deixa; (c) caixa parada sobre fundo que corre 3 px por quadro (sintético): pixels da caixa iguais ao central a ≤ 1 nível; (d) nuvens (corte a cada 3 quadros): 100% dos quadros sem mistura; (e) nitidez ≥ 94% nas mãos.
+  - Portão: (a) panorâmica: mudança de 2–15 Hz nas mãos sem a boca ≤ 20% da de hoje; (b) boca: diferença para o quadro central ≤ 25% da que a mistura sem trava deixa; (c) caixa parada sobre fundo que corre 3 px por quadro (sintético): pixels da caixa iguais ao central a ≤ 1 nível; (d) nuvens (pares 74–99 de `motion-f3-clouds`, corte onde falta par): 100% dos quadros sem mistura pela regra do plano curto; (e) nitidez ≥ 94% nas mãos.
+  - Sem portão, só relatado: plano do tremor (pares 3–73 de `motion-f3-clouds`, onde a mistura vai ligar): nitidez, fração de pixels que a trava segura e um recorte na folha.
   - Saída em `target/blend-proto/`: `gate.txt`, folha com boca e mãos (hoje · sem trava · com trava) para eu conferir, constantes finais.
   - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- python3 scripts/blend-proto.py --gate` sai 0. Custo: ~40 min de relógio, ~10 min de CPU.
   - Reprovou: uma correção (ajuste fino do alinhamento por vizinho, ±0,25 px); reprovou de novo, paro e mostro.
