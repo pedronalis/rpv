@@ -2,6 +2,76 @@
 use crate::{Error, Result};
 pub mod level;
 
+/// Radius-one bilateral, independent of codec block boundaries. `step` is in
+/// eight-bit codes; both sigma (step/4) and the hard delta cap scale with depth.
+/// The finite three-sigma support leaves unrelated edges completely untouched.
+pub fn clean(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    step: f64,
+    strength: f64,
+) -> Result<Vec<f64>> {
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || (width as usize)
+            .checked_mul(height as usize)
+            .is_none_or(|n| n != input.len() || n > crate::noise::MAX_PIXELS)
+    {
+        return Err(Error::Limit("restore clean plane"));
+    }
+    if !matches!(depth, 8 | 10)
+        || !step.is_finite()
+        || !(0.0..=65536.0).contains(&step)
+        || !strength.is_finite()
+        || !(0.0..=1.0).contains(&strength)
+    {
+        return Err(Error::Invalid("restore clean parameters"));
+    }
+    let max = f64::from((1_u32 << depth) - 1);
+    if input
+        .iter()
+        .any(|v| !v.is_finite() || !(0.0..=max).contains(v))
+    {
+        return Err(Error::Invalid("restore code"));
+    }
+    let mut out = input.to_vec();
+    if strength == 0.0 || step == 0.0 {
+        return Ok(out);
+    }
+    let sigma = step * 0.25 * f64::from(1_u32 << (depth - 8));
+    let limit = sigma * strength;
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let at = (y as u32 * width + x as u32) as usize;
+            let center = input[at];
+            let mut sum = 0.0;
+            let mut weights = 0.0;
+            for dy in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    let sx = (x + dx).clamp(0, width as i32 - 1) as u32;
+                    let sy = (y + dy).clamp(0, height as i32 - 1) as u32;
+                    let neighbor = input[(sy * width + sx) as usize];
+                    let distance = (neighbor - center) / sigma;
+                    if distance.abs() >= 3.0 {
+                        continue;
+                    }
+                    let spatial = if dx == 0 { 1.0 } else { 0.5 } * if dy == 0 { 1.0 } else { 0.5 };
+                    let weight = spatial * (-0.5 * distance * distance).exp();
+                    sum += weight * (neighbor - center);
+                    weights += weight;
+                }
+            }
+            let delta = (strength * sum / weights).clamp(-limit, limit);
+            out[at] = (center + delta).clamp(0.0, max);
+        }
+    }
+    Ok(out)
+}
+
 /// Checked against libplacebo v7.360.0, src/shaders/sampling.c:172-255 and
 /// /usr/include/libplacebo/shaders/sampling.h (PL_DEBAND_DEFAULTS).
 /// https://github.com/haasn/libplacebo/blob/v7.360.0/src/shaders/sampling.c
