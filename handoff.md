@@ -1,3 +1,12 @@
+## Restauro — etapa 3 fechada no worktree, 14/11 ~20h15
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais b7501c2 (referência/fixture/medição) e b1dc8c5 (shader/config/CLI/provas). Nenhuma instalação ou publicação; origem do instalado abaixo preservada.
+- Bilateral FP64 e shader de raio 1 com sigma e limite ±¼·passo·força em códigos nativos. Modo 9 antes do deband (8), duas regiões compactas no mesmo scratch, limite reaplicado após UNORM16, teto 256 MiB/teste 4K intactos. Força zero/desconhecido não grava limpeza nem passa pela quantização compacta quando deband está desligado. Config `image-clean=yes` e CLI `--image-clean`, padrão no, sem linha/texto novo no painel.
+- `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk` e `cpu.sh cargo test --release -p rpv`: exit 0. Quatro provas de restore_clean, inclusive fixture x265 QP40 real de 2.946 bytes, três MSE menores; 46 unitários do grafo, config/CLI, vetores antigos e cache preservados. Clippy afetado `--all-targets -- -D warnings`, fmt/check e diff: exit 0.
+- `placa.sh run`: exit 0, cinco provas em 7,28 s, duas forças, CPU/placa/retido, identidade byte a byte, limpeza isolada e antes do deband contra referência (≤0,0081 código de 10 bits), validação limpa; `placa.sh check`: exit 0. Sem pendência de GPU nesta etapa.
+- `cpu.sh python3 scripts/restauro-clean-measure.py`: exit 0, 1,4 s, PTS conferido com o quantizador nativo. Luma Arion: 1.546.153 pixels alterados, máximo 2,323182820 ≤3,1875; Videodrome: 1.966.726, máximo 3,800967229 ≤5,34375 (códigos de 10 bits). Três planos e reprodução em docs/solutions/restauro-limpeza.md; mídia/logs/JSON apenas em target/restauro/clean/.
+- **Próximo:** etapa 4 de docs/plans/2026-11-14-imagem-arquivo-comprimido.md, medição do grão e cache. Força/passo/conhecido seguem nas palavras 832/833/834; 835 traz flags fixos. Não repetir calibração/limpeza. Portão completo fica para o motor no encerramento.
+
 ## Restauro — etapa 2 fechada no worktree, 14/11 ~19h45
 
 - Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais eca5170 (metadados e oito produtores), 816509d (prepare/cache), ad635e6 (sonda/calibração). Nenhuma instalação/publicação; a origem do instalado descrita abaixo continua válida.

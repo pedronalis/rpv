@@ -1,33 +1,30 @@
-# Etapa 2 — nível de compressão por quadro
+# Etapa 3 — limpeza proporcional à compressão
 
-Implementada e verificada na branch `feat/restauro`. Sem instalação ou publicação. Portão completo fica para o motor no encerramento.
+Implementada e verificada na branch `feat/restauro`. Nenhuma instalação, push ou PR.
 
 ## Feito
 
-- Campo opcional em VideoMetadata, extratores dos quatro parsers e transporte pelos oito produtores (CPU/placa), inclusive serial/paralelo e quadro retido.
-- Curvas de erro medidas em vinte codificações reais da mesma fonte; 12 arquivos reais com 216 amostras cada. Remux todos zero; Arion/Videodrome todos positivos. Kite é MPEG-2/desconhecido (pacotes explicitamente identificados).
-- Rampa 2,5/6,0, EMA 350 ms antes da rampa, oito degraus e histerese 0,035. Teste de I/P/B atravessando limiar pegou e corrigiu oscilação.
-- prepare_frame recebe nível/delta; chave de cache inclui nível, Settings não muda. Nenhum filtro ou painel novo.
-- Sonda nativa, scripts de reprodução e documento completo com fonte dos números; mídia e amostras só em target/restauro.
+- Referência FP64 bilateral 3×3, sigma e limite ±¼·passo·força proporcionais à profundidade; força zero bit a bit. Quatro provas (três do contrato e proporcionalidade/validação adicional).
+- Fonte com traço fino, área lisa e textura realmente comprimida com x265 QP40; cabeçalho confirma 26+0+14=40. Fixture HEVC 2.946 bytes; testes leem Y8 original/decodificado, sem ffmpeg.
+- Shader modo 9 antes do deband modo 8; passa força/passo por quadro e omite o modo 9 em zero/desconhecido. Duas regiões compactas no scratch compartilhado, sem terceira imagem float; orçamento 4K intacto. Limite reaplicado depois de UNORM16.
+- image-clean no arquivo/CLI, padrão no, sem linha/texto novo no painel. Flag CLI ativa image-quality; execuções automatizadas não herdam a chave do arquivo.
+- Medições CPU em Arion (PTS 3181470) e Videodrome (PTS 2364112), conferidos contra timestamps da extração nativa. Luma: 1.546.153 pixels alterados, máximo 2,323182820/limite 3,1875 em Arion; 1.966.726, máximo 3,800967229/limite 5,34375 em Videodrome (códigos de 10 bits). Todos os planos em docs/solutions/restauro-limpeza.md e target/restauro/clean/measurement.json.
 
 ## Evidências
 
-- `cpu.sh cargo test --release -p rpv-probe --test compression -p rpv-image --test restore_level -p rpv-h264sw -p rpv-hevcsw -p rpv-av1sw -p rpv-vp9sw --test quantizer --no-fail-fast`: exit 0, 8 provas de nível, 2 da sonda, quatro produtores de software em 1/2 threads.
-- `cpu.sh cargo test --release -p rpv-vkvideo --lib compression`: exit 0, quatro produtores de placa (anexação de metadados, sem GPU).
-- Unitários dos 13 crates afetados: exit 0. `cpu.sh cargo test --release -p rpv --lib image_quality`: exit 0, 4 testes, cache sem recriar pipeline.
-- Clippy dos 14 crates afetados com `--all-targets -- -D warnings`: exit 0 (5,1 s após simplificação H.264); última mudança em prepare_compression conferida com Clippy de rpv-image-vk/rpv, exit 0 (3,5 s). Fmt/diff sem erros.
-- `cpu.sh python3 scripts/restauro-calibrate.py`: exit 0, 20×48 imagens; `cpu.sh python3 scripts/restauro-library.py target/restauro/library-manifest.json`: exit 0, 12×216 amostras e asserts de remux/alvos.
-- `cpu.sh cargo test --release -p rpv-image-vk --lib`: 44 passaram. Teste novo detectou colisão de palavras no ABI e passou após mover nível para 832/833/834; preserva todas as 832 palavras antigas. Teto de 256 MiB e teste 4K intactos.
-- `placa.sh run`: exit 0, quatro provas em 1,52 s, validação Vulkan limpa, bytes preservados com nível alterado e quadro retido. `placa.sh check`: exit 0, árvore `ccc56c3e18336dfa9f7a602d3d69fd8f126189d3`.
-- Commits locais: `eca5170` (oito produtores, nível e testes), `816509d` (prepare/cache e ABI), `ad635e6` (sonda e reprodução). Plano marcado, matriz de oito produtores e medições em docs/solutions/restauro-nivel-de-compressao.md. Nenhum teste existente removido/desligado/afrouxado; guards e RUN_GATE intactos.
+- `cpu.sh cargo test --release -p rpv-image --test restore_clean -- --nocapture`: exit 0, quatro testes. Traço MSE 112,315049226 → 82,910195700; lisa 0,704545455 → 0,700288253; textura 46,995332792 → 26,123324713. Filtro identidade provisório reprovou a prova do traço antes da implementação.
+- `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk`: exit 0; 46 unitários do grafo, vetores antigos e testes 4K preservados. Provas novas de ordem/bypass e memória reprovaram antes da implementação e passaram depois.
+- `cpu.sh cargo test --release -p rpv`: exit 0, incluindo config/CLI/cache/guard; 122,7 s de máquina no total. `cpu.sh cargo clippy --release -p rpv-image -p rpv-image-vk -p rpv --all-targets -- -D warnings`: exit 0 (44,9 s com espera por build lock). Fmt/check e diff sem erros.
+- `cpu.sh python3 scripts/restauro-clean-fixture.py`: exit 0 (QP verificado, 2.946 bytes). `cpu.sh cargo build --release -p rpv-image --example restore-clean` e `cpu.sh python3 scripts/restauro-clean-measure.py`: exit 0 (medição 1,4 s).
+- Commits locais: b7501c2 (referência/fixture/medição), b1dc8c5 (shader/config/CLI/provas). `placa.sh run`: exit 0, cinco provas em 7,28 s, validação Vulkan limpa, duas forças e identidade em zero, erro ≤0,0081 código de 10 bits. `placa.sh check`: exit 0.
 
 ## O que ficou
 
-- Nenhum requisito de implementação da etapa 2 aberto. O portão completo roda uma vez pelo motor; não foi invocado manualmente.
-- Kite é MPEG-2: desconhecido/zero pelo contrato; sua linha identifica explicitamente 216 pacotes, sem inventar quantizador ou contagem de imagens decodificadas.
+- Nenhum requisito da etapa 3 pendente. A etapa não instala nem publica. O portão completo roda uma vez pelo motor no encerramento; não foi invocado manualmente.
+- As medições de custo das quatro frentes e capturas finais pertencem à etapa 7, como previsto no plano; não foram antecipadas.
 
 ## Próximo pedaço
 
-- Etapa 2 fechada. Próximo trabalho autorizado do plano: etapa 3, restore::clean (referência CPU, bilateral sem grade de bloco, limite ±k·passo, chave image-clean e shader).
-- Consumir as palavras por quadro 832/833/834 (força, passo e conhecido); não reutilizar 13/14/15, que controlam antiring/dither/profundidade. Pipeline::prepare_frame e VideoMetadata::quantizer já fazem o transporte; não adicionar nível a Settings.
-- Não repetir calibração/biblioteca nem deband; não mudar tabelas/limiares sem medição nova. A próxima mudança de crates invalida o recibo de placa e deve renová-lo pelo wrapper.
+- Etapa 3 fechada, sem CONTINUA_RUN. Próximo trabalho autorizado: etapa 4 de docs/plans/2026-11-14-imagem-arquivo-comprimido.md, medição do grão (referência, varredura de quadros-chave e cache).
+- Não repetir limpeza, calibração da etapa 2, medições reais ou prova de placa desta árvore. Não mexer em guards/portão, não instalar nem publicar.
+- Palavras 832/833/834 = força/passo/conhecido; 835 = flags fixos deband/clean. Nunca colocar metadados por quadro em Settings nem reutilizar 13/14/15. O recibo de placa perde validade quando crates mudar.
