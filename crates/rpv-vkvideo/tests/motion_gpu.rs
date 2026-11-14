@@ -899,7 +899,7 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 
 /// What `synth` wrote before it took `shown_a` and `shown_b` (digest of the pictures below, recorded
 /// from the unchanged code), now with its own pictures shown.
-const SYNTH_BASELINE: u64 = 0;
+const SYNTH_BASELINE: u64 = 0x53ad994527180a8b;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
