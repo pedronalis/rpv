@@ -1111,12 +1111,12 @@ fn cpu_shift(img: &[f32], w: usize, h: usize, off: [f32; 2]) -> Vec<f32> {
                 continue;
             }
             let mut acc = 0.0;
-            for j in 0..8 {
+            for (j, wyj) in wy.iter().enumerate() {
                 let mut row = 0.0;
-                for i in 0..8 {
-                    row += wx[i] * at(px + i as i64 - 3, py + j as i64 - 3);
+                for (i, wxi) in wx.iter().enumerate() {
+                    row += wxi * at(px + i as i64 - 3, py + j as i64 - 3);
                 }
-                acc += wy[j] * row;
+                acc += wyj * row;
             }
             let n = [at(px, py), at(px + 1, py), at(px, py + 1), at(px + 1, py + 1)];
             let lo = n.iter().cloned().fold(f32::MAX, f32::min);
@@ -1213,6 +1213,11 @@ fn blend_matches_the_cpu_reference_on_a_real_pan() {
     println!(
         "gpu against cpu: max {worst} levels, rms {:.4} levels, {beyond} of {} pixels beyond 1 level (the blend changes {changed} pixels)",
         (sq / (w * h) as f64).sqrt(),
+        w * h
+    );
+    assert!(
+        beyond as f64 <= 0.001 * (w * h) as f64,
+        "{beyond} of {} pixels differ from the CPU reference by more than 1 level",
         w * h
     );
 }

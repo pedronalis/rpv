@@ -231,6 +231,7 @@ impl Interp {
         self.last = None;
         self.copies.clear();
         self.flight = None;
+        self.blend_failed = false;
         // An analysis in flight finishes and is dropped: its pictures are no longer known.
     }
 
@@ -395,11 +396,10 @@ impl Interp {
         decide(self.mode, &self.path, span, repeats, t_ns)
     }
 
-    /// Builds the blend of one picture, the first waiting for it: camera mode only, when the pair
-    /// (j + 1, j + 2) is known (`last`: it never will be), with at least one neighbour in, up to
-    /// 1080p. The blend is only submitted: the syntheses that sample it wait for it on the device.
-    /// A failure is told once and shows the original.
-    fn blends(&mut self, last: bool) {
+    /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
+    /// mode only, with at least one neighbour in, up to 1080p. It is only submitted: the syntheses
+    /// that sample it wait for it on the device. A failure shows the original, told once.
+    fn blends(&mut self) {
         let (w, h) = self.size;
         if self.mode != Mode::Camera || self.no_blend || Motion::scale_for(w, h) > 1 {
             for pic in &mut self.pics {
@@ -414,13 +414,9 @@ impl Interp {
             return;
         }
         let known = |l: &Option<Pair>| l.as_ref().map(|p| p.stats.global);
-        let blocks = |g: Option<[f32; 2]>| g.is_none_or(|g| g[0].hypot(g[1]) < STILL);
-        let Some(j) = (0..self.pics.len()).find(|&j| {
-            !self.pics[j].tried
-                && (last
-                    || self.links.len() > j + 1
-                    || self.links.get(j).is_some_and(|l| blocks(known(l))))
-        }) else {
+        let links: Vec<_> = self.links.iter().map(known).collect();
+        let tried: Vec<_> = self.pics.iter().map(|p| p.tried).collect();
+        let Some(j) = blend_target(&tried, &links) else {
             return;
         };
         self.pics[j].tried = true;
@@ -428,7 +424,6 @@ impl Interp {
         if self.path.brief(self.pics[j].ns) {
             return;
         }
-        let links: Vec<_> = self.links.iter().map(known).collect();
         let mut others = Vec::new();
         for (rel, offset, weight) in kernel(&links, j) {
             if weight > 0.0 {
@@ -448,6 +443,8 @@ impl Interp {
                 self.pics[j].taps = taps;
                 self.pics[j].shown = Some(frame);
             }
+            // The pool keeps images for the syntheses: this picture shows as it is.
+            Err(rpv_core::Error::Unsupported(_)) => {}
             Err(e) => {
                 if !std::mem::replace(&mut self.blend_failed, true) {
                     eprintln!("rpv: mistura desligada neste quadro: {e}");
@@ -491,7 +488,7 @@ impl Interp {
             }
         }
         self.pumps += 1;
-        self.blends(false);
+        self.blends();
         // At most one new analysis every other refresh: filling the read-ahead after opening or
         // a seek otherwise loads every refresh at once.
         if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
@@ -503,12 +500,7 @@ impl Interp {
             .iter()
             .chain(media.upcoming())
             .find(|f| self.fed_ns.is_none_or(|fed| to_ns(f) > fed));
-        let Some(next) = next else {
-            // Nothing more will be analysed (the end of the stream, or the decoder behind): the
-            // pictures still waiting for a pair are blended with what is known.
-            self.blends(self.flight.is_none());
-            return Ok(());
-        };
+        let Some(next) = next else { return Ok(()) };
         let ns = to_ns(next);
         self.fed_ns = Some(ns);
         let size = (next.width(), next.height());
@@ -558,6 +550,20 @@ impl Interp {
         self.flight = Some(pic);
         Ok(())
     }
+}
+
+/// The picture to blend next, if any: not tried yet, and either its pair `(j + 1, j + 2)` is
+/// known (`links[j + 1]`), or `links[j]` is a cut or still so no picture after it enters, or it is
+/// the next to be shown (`j == 1`: the deadline; the end of a stream falls under it). Picture 0 is
+/// on screen or about to be, and its texture must not change: never. `tried[i]` and `links[i]` as
+/// in `Interp::pics` and `Interp::links`.
+fn blend_target(tried: &[bool], links: &[Option<[f32; 2]>]) -> Option<usize> {
+    let waits_for_nothing = |j: usize| {
+        links
+            .get(j)
+            .is_some_and(|l| l.is_none_or(|g| g[0].hypot(g[1]) < STILL))
+    };
+    (1..tried.len()).find(|&j| !tried[j] && (j == 1 || links.len() > j + 1 || waits_for_nothing(j)))
 }
 
 /// The decision for the instant `t_ns` between the distinct pictures of `span` (their times and
@@ -841,5 +847,34 @@ mod tests {
             k.iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(),
             [(-1, 2.0), (1, 2.0)]
         );
+    }
+
+    #[test]
+    fn a_picture_is_blended_once_its_right_pairs_are_known_or_at_the_deadline() {
+        let moving = |n| vec![Some([2.0, 0.0]); n];
+        // Seven pictures, the first four built: the newest ones have no pairs after them yet.
+        let mut tried = vec![true, true, true, true, false, false, false];
+        // (a) picture 4 has pairs up to 4-5 only; 5 and 6 have none: nothing is built.
+        assert_eq!(blend_target(&tried, &moving(5)), None);
+        // (b) the pair (5, 6) arrives: picture 4 is next, and only it.
+        assert_eq!(blend_target(&tried, &moving(6)), Some(4));
+        tried[4] = true;
+        assert_eq!(blend_target(&tried, &moving(6)), None);
+        // A cut or a still pair after the picture makes waiting pointless.
+        let tried = [true, true, false, false];
+        let mut links = moving(3);
+        assert_eq!(blend_target(&tried, &links), None);
+        links[2] = None;
+        assert_eq!(blend_target(&tried, &links), Some(2));
+        links[2] = Some([0.1, 0.0]);
+        assert_eq!(blend_target(&tried, &links), Some(2));
+        // (c) the next picture to be shown is built with what is known, even with no pair after
+        // it; the one on screen (0) never is.
+        let tried = [false, false, false];
+        assert_eq!(blend_target(&tried, &moving(2)), Some(1));
+        assert_eq!(blend_target(&[false], &[]), None);
+        assert_eq!(blend_target(&[false, true], &moving(1)), None);
+        // (d) nothing is offered twice: built ones are skipped.
+        assert_eq!(blend_target(&[false, true, false], &moving(2)), None);
     }
 }

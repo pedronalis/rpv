@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 const FLOW: vk::Format = vk::Format::R16G16_SFIXED5_NV;
 const SLOTS: usize = 6;
+/// Images of the module's pool at most.
+const POOL_IMAGES: usize = 24;
+/// Images a blend leaves free in the pool for the syntheses (and the pictures that wait for them).
+const SYNTH_HEADROOM: usize = 4;
 const BINS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1216,7 +1220,7 @@ impl Motion {
     /// either depth) within 4 px of the pixel, 1 where it stays below 16: what moved on its own
     /// does not smear. The weights are renormalised per pixel; chroma takes those of the luma pixel
     /// at its top left. One to four neighbours (a weight of 0 skips one); with none, the caller
-    /// should not call.
+    /// should not call. Refused (`Unsupported`) when fewer than `SYNTH_HEADROOM` pool images are free.
     pub fn blend(
         &mut self,
         centre: &GpuFrame,
@@ -1231,6 +1235,10 @@ impl Motion {
         }
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        // A blend never takes an image a synthesis needs.
+        if self.free_images()? < SYNTH_HEADROOM {
+            return Err(Error::Unsupported("blend: motion image pool is nearly full".into()));
         }
         for f in std::iter::once(centre).chain(others.iter().map(|o| o.0)) {
             self.check(f)?;
@@ -1261,14 +1269,7 @@ impl Motion {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        let pixels = self.width as u64 * self.height as u64;
-        if self.blend_scratch.is_none() {
-            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
-            self.blend_scratch = Some((
-                Buffer::device_local(&self.ctx, 8 * 4 * pixels, storage)?,
-                Buffer::device_local(&self.ctx, 4 * 4 * pixels, storage)?,
-            ));
-        }
+        self.blend_buffers()?;
         let image = self.output_image(centre.format)?;
         let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
         let output = self.slots[i].output.as_ref().unwrap();
@@ -1448,6 +1449,7 @@ impl Motion {
             .map(|_| self.output_image(format))
             .collect::<Result<Vec<_>>>()?;
         drop(held);
+        self.blend_buffers()?;
         let (_, total) = self.packed(if ten { 2 } else { 1 });
         let total = u64::from(total.next_multiple_of(4));
         for slot in &mut self.slots {
@@ -1572,6 +1574,28 @@ impl Motion {
         })
     }
 
+    /// Images of the pool nobody holds, and room for more.
+    fn free_images(&self) -> Result<usize> {
+        let pool = self
+            .pool
+            .lock()
+            .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+        let idle = pool.iter().filter(|i| Arc::strong_count(i) == 1).count();
+        Ok(idle + POOL_IMAGES.saturating_sub(pool.len()))
+    }
+    /// The blend's working buffers (about 48 bytes per pixel), up to 1080p.
+    fn blend_buffers(&mut self) -> Result<()> {
+        if self.scale == 1 && self.blend_scratch.is_none() {
+            let pixels = self.width as u64 * self.height as u64;
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            self.blend_scratch = Some((
+                Buffer::device_local(&self.ctx, 8 * 4 * pixels, storage)?,
+                Buffer::device_local(&self.ctx, 4 * 4 * pixels, storage)?,
+            ));
+        }
+        Ok(())
+    }
+
     fn output_image(&self, format: vk::Format) -> Result<Arc<Image>> {
         let mut pool = self
             .pool
@@ -1591,7 +1615,7 @@ impl Motion {
         }
         reclaim(&mut pool);
         // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
-        if pool.len() >= 24 {
+        if pool.len() >= POOL_IMAGES {
             return Err(Error::Invalid("all motion image leases are still in use".into()));
         }
         let i = Image::plain(
