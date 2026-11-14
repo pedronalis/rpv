@@ -103,6 +103,19 @@ Log: `~/dev/worktrees/rpv-mistura/target/m2-proof/gpu-proofs.log`. Guard de tela
 - Custo em 1080p, 4 vizinhos, 120 chamadas, 3 rodadas: média 2,64 / 2,40 / 2,38 ms; pior 5,79 / 2,74 / 2,68 ms. **O portão de 4 ms no pior caso estourou na primeira rodada e passou nas outras duas.** Decisão: segue com o núcleo de 5; quem decide é o portão da M4 (0 pares atrasados no player inteiro). Se a M4 mostrar atraso, cai para 2-3-2.
 - Os 9 testes antigos verdes (precisaram do symlink `target/judder-analysis` para o de `rpv-ritmo`).
 
+## Estado da M4 (14/11 ~11h40): provas feitas, engasgo na entrada aberto, instalado para o olho do Pedro
+
+Evidência: `~/dev/worktrees/rpv-mistura/target/m4/` (`timing/`, `captures/`, `vp9/`, scripts). Isolado a 166,25 Hz fixos.
+
+- Imagem (capturas conferidas pela sessão principal): boca sem rastro (rms 1,56 contra controle 1,2–2,15), mãos sem fantasma, nitidez da panorâmica 98,0% da de hoje, tremor 20:15 87,9% no quadro e 96,2% na caixa da cidade.
+- `taps = 5` em 99,57% e 99,66% das linhas de 20:06–20:13. Pares atrasados: 0 em todas as rodadas.
+- VP9 (trecho recodificado do próprio episódio, 720p; não havia VP9 em `/media/SSD`): 60 s sem erro de pool.
+- `rpv-timing-check --interp` sai vermelho em todas as rodadas, com e sem mistura, pelas perdas dos primeiros 0,3 s depois de abrir. O portão como escrito não separa a mistura.
+- **Aberto: atualizações perdidas na entrada da panorâmica.** Depois do 1º segundo, rodadas de 26 s: sem mistura 1, 1, 2 perdidas; com mistura 7, 7, 4 (antes 4 e 1 em 20 s). Pior intervalo 10,9–11,8 ms contra 9,3–9,8 ms. Depois da entrada, 0 perdas. Causa medida pelo executor: a placa está em estado de energia baixo quando a panorâmica começa (P3, memória a ~5001 de 9251 MHz) e leva 0,3–0,45 s para subir; nessa janela tudo custa 2–3 vezes mais. Não é aquecimento de primeira chamada (1,2–2,7 ms). Tentado e descartado: mistura depois da síntese (8, 5, 5) e 1 vizinho só (6, 0, 3). Rotas não provadas: começar a mistura só com a placa já acordada; fatiar a mistura entre atualizações; acordar a placa antes. Na tela real o VRR liga em tela cheia (`vrr = 2`), então a perda vira quadro alguns ms atrasado; não medido.
+- Nuvens: a 1ª imagem de um plano curto é misturada (3 quadros) antes de o corte aparecer, porque `brief()` só vale depois que o plano terminou; 42 de 187 linhas. Vai para o acabamento.
+- **Instalado 14/11 ~11h40 a partir de `feat/mistura` b95da7b, sem merge na `main`**, para o Pedro julgar a entrada no olho. Volta: `target/installed-before-mistura/`.
+- **Gasto: estimado em ~US$ 31 (transcrições dos agentes, preço de tabela) contra o teto aprovado de US$ 11.** Agentes parados; nova rodada só com o OK dele.
+
 ## Riscos
 
 - **Trava confunde tremor com movimento:** medido na M1: os dois têm o mesmo tamanho depois do filtro; o limite 16/20 é o joelho (cintilada 19%, boca no piso). Não há folga para apertar a trava sem devolver a cintilada.
