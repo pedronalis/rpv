@@ -580,6 +580,24 @@ fn run(
         )
         .unwrap();
     }
+    assert_eq!(p.compression_strength(), 0.0);
+    let allocation = p.allocated_bytes();
+    let quantizer = Some(rpv_image::restore::level::Quantizer::h26x(
+        rpv_image::restore::level::Codec::Hevc,
+        40,
+    ));
+    unsafe {
+        p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
+            .unwrap();
+    }
+    let strength = p.compression_strength();
+    assert!(strength > 0.0);
+    assert_eq!(p.settings(), &s);
+    assert_eq!(
+        p.allocated_bytes(),
+        allocation,
+        "quantizer changes must not allocate or rebuild the pipeline"
+    );
     let draw = |p: &mut Pipeline| {
         submit(&ctx, |cb| unsafe {
             p.record_video(cb).unwrap();
@@ -633,8 +651,10 @@ fn run(
     let restored = read_compact();
     let encoded = output.bytes();
     unsafe {
-        p.prepare(Input::Retained, seed).unwrap();
+        p.prepare_frame(Input::Retained, seed, quantizer, 10.0)
+            .unwrap();
     }
+    assert_eq!(p.compression_strength(), strength);
     draw(&mut p);
     assert_eq!(
         restored,

@@ -26,6 +26,11 @@ pub struct Key {
     pub settings: Settings,
     pub overlay: u64,
 }
+impl Key {
+    pub fn requires_pipeline(&self, current: &Settings) -> bool {
+        self.settings != *current
+    }
+}
 #[derive(Default)]
 pub struct Cache {
     accepted: Option<Key>,
@@ -331,5 +336,31 @@ mod tests {
         assert!(cache.needs_redraw(&changed));
         cache.invalidate();
         assert!(cache.needs_redraw(&key));
+    }
+
+    #[test]
+    fn changing_quantizer_redraws_retained_picture_without_rebuilding_pipeline() {
+        let original = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let before = request(&original, [1920, 1080], 0).unwrap();
+        let Frame::Cpu(original) = original else {
+            unreachable!()
+        };
+        let mut metadata = original.metadata();
+        metadata.quantizer = Some(rpv_core::Quantizer::h26x(
+            rpv_core::QuantizerCodec::Hevc,
+            30,
+        ));
+        let after = request(
+            &Frame::Cpu(original.with_metadata(metadata)),
+            [1920, 1080],
+            0,
+        )
+        .unwrap();
+        let mut cache = Cache::default();
+        cache.submitted(before.clone());
+        assert_eq!(before.picture, after.picture);
+        assert!(cache.needs_redraw(&after));
+        assert!(!after.requires_pipeline(&before.settings));
+        assert_eq!(after.metadata.quantizer, metadata.quantizer);
     }
 }

@@ -111,7 +111,7 @@ impl Gpu {
         let replace = self
             .quality
             .as_ref()
-            .is_none_or(|q| q.pipeline.settings() != &key.settings);
+            .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
         let redraw = replace
             || self
                 .quality
@@ -172,7 +172,23 @@ impl Gpu {
                     }),
                 }
             };
-            if let Err(e) = unsafe { q.pipeline.prepare(input, key.picture) } {
+            let compression_delta = if reset_peak {
+                0.0
+            } else {
+                source_ns
+                    .zip(q.last_source_ns)
+                    .map_or(1.0 / 24.0, |(now, last)| {
+                        (i128::from(now) - i128::from(last)) as f64 / 1e9
+                    })
+            };
+            if let Err(e) = unsafe {
+                q.pipeline.prepare_frame(
+                    input,
+                    key.picture,
+                    key.metadata.quantizer,
+                    compression_delta,
+                )
+            } {
                 return self.quality_fallback(e, frame, overlay);
             }
             if key.settings.measure_peak {

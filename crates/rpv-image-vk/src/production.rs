@@ -5,6 +5,8 @@ use crate::{
 };
 use ash::vk;
 use std::sync::Arc;
+// Append after the 256-word PQ table; the existing parameter ABI stays intact.
+const COMPRESSION_WORD: usize = 832;
 fn host_buffer_types(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Vec<u32> {
     let mut types = (0..memory.memory_type_count)
         .filter(|&i| {
@@ -159,6 +161,7 @@ pub struct Pipeline {
     allocated: u64,
     budget: u64,
     upload_capacity: u64,
+    compression: rpv_image::restore::level::State,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
@@ -192,11 +195,12 @@ impl Pipeline {
             pipelines: [vk::Pipeline::null(); 9],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
-            params: vec![0; 832],
+            params: vec![0; COMPRESSION_WORD + 3],
             source: None,
             allocated: 0,
             budget,
             upload_capacity,
+            compression: Default::default(),
         };
         for extent in out.plan.float_extents.clone() {
             out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
@@ -709,6 +713,19 @@ impl Pipeline {
     /// concatenated without row/plane padding; u16 samples are little endian
     /// (P010 uses the high ten bits). CPU bytes are copied here.
     pub unsafe fn prepare(&mut self, input: Input<'_>, source_id: u64) -> Result<()> {
+        unsafe { self.prepare_frame(input, source_id, None, 0.0) }
+    }
+
+    /// Per-picture metadata is independent of graph settings and allocations.
+    /// # Safety
+    /// The same source lifetime and completed-reader requirements as `prepare` apply.
+    pub unsafe fn prepare_frame(
+        &mut self,
+        input: Input<'_>,
+        source_id: u64,
+        quantizer: Option<rpv_image::restore::level::Quantizer>,
+        delta_seconds: f64,
+    ) -> Result<()> {
         self.owner.check()?;
         self.params[11] = source_id as u32;
         self.params[12] = (source_id >> 32) as u32;
@@ -774,9 +791,24 @@ impl Pipeline {
                 self.source = None;
             }
         }
+        self.prepare_compression(source_id, quantizer, delta_seconds);
         self.write(0, &bytemap(&self.params))?;
         self.descriptors();
         Ok(())
+    }
+    pub fn compression_strength(&self) -> f64 {
+        self.compression.strength()
+    }
+    fn prepare_compression(
+        &mut self,
+        source_id: u64,
+        quantizer: Option<rpv_image::restore::level::Quantizer>,
+        delta_seconds: f64,
+    ) {
+        let strength = self.compression.update(source_id, quantizer, delta_seconds);
+        self.params[COMPRESSION_WORD] = (strength as f32).to_bits();
+        self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
+        self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
     }
     fn descriptors(&self) {
         unsafe {
@@ -1322,8 +1354,33 @@ mod tests {
             allocated: 0,
             budget: BUDGET,
             upload_capacity: 0,
+            compression: Default::default(),
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
+        let (_, mut pipeline) = fixture();
+        pipeline.params = (0..835).collect();
+        let before = pipeline.params[..832].to_vec();
+        pipeline.prepare_compression(
+            7,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                40,
+            )),
+            0.0,
+        );
+        assert!(pipeline.compression_strength() > 0.0);
+        for (word, expected) in before.iter().enumerate() {
+            assert_eq!(pipeline.params[word], *expected, "legacy word {word}");
+        }
+        assert_eq!(f32::from_bits(pipeline.params[832]), 1.0);
+        assert_eq!(f32::from_bits(pipeline.params[833]), 64.0);
+        assert_eq!(pipeline.params[834], 1);
+        pipeline.prepare_compression(8, None, 0.04);
+        assert_eq!(pipeline.params[..832], before);
+        assert_eq!(pipeline.params[832..], [0; 3]);
     }
     #[test]
     fn external_source_allocation_reduces_every_production_reservation() {
