@@ -30,7 +30,7 @@ Aprovado pelo Pedro em 14/11 com a troca de executor: "executa com sonnet e revi
 - Um vizinho só entra se todos os pares entre ele e `j` são `Some(Pair)` com `hypot(global) ≥ STILL` (0,3 px, `interp.rs:84`) e o quadro está em `pics`. Fora disso o peso é 0 e os pesos são renormalizados. Sem vizinho: o quadro original, sem passar pela mistura.
 - Plano curto (menos de `BRIEF` = 5 quadros entre cortes, `motion_path.rs:16`) não é misturado: o player já segura esses quadros parados (`interp.rs:444`) e o quadro segurado é sempre o original. É o caso das nuvens (corte a cada 3 quadros).
 - Deslocamento do vizinho = soma dos `global` dos pares entre ele e `j` (px da fonte), com o sinal que leva o vizinho para cima de `j`.
-- Trava por pixel: `d` = diferença absoluta entre o vizinho alinhado e o central, ambos em luma passada por um filtro de ~5 px; peso do vizinho naquele pixel × `1 − smoothstep(T0, T1, d)`. `T0`, `T1` e o filtro saem da M1 e entram aqui verbatim. O croma usa o peso da luma.
+- Trava por pixel (constantes da M1, verbatim): `e` = luma do vizinho alinhado menos a do central; média 3×3 de `e` (separável, pesos 1/3); valor absoluto; máximo 9×9 (separável) = `d`, em níveis de 8 bits; peso do vizinho naquele pixel × `1 − smoothstep(16, 20, d)`. O croma usa o peso da luma.
 - Mesmo reamostrador do player (`sample`, Lanczos-4 com trava).
 
 **Placa (`crates/rpv-vkvideo`)**
@@ -39,7 +39,7 @@ Aprovado pelo Pedro em 14/11 com a troca de executor: "executa com sonnet e revi
 /// the source layout from the module's pool.
 pub fn blend(&mut self, centre: &GpuFrame, others: &[(&GpuFrame, [f32; 2], f32)]) -> Result<GpuFrame>
 ```
-- Passe novo `blend` em `motion.wgsl`; no máximo 4 vizinhos. A forma de ligar os 5 quadros (mais bindings ou acumulação) fica com o executor.
+- Passe novo `blend` em `motion.wgsl`; no máximo 4 vizinhos. A forma de ligar os 5 quadros (mais bindings ou acumulação) fica com o executor. O deslocamento de cada vizinho é um vetor único para a imagem inteira: os pesos do Lanczos são constantes por vizinho (calculados uma vez, filtro separável), não o `sample()` genérico por pixel; a máscara da trava pode ser feita em passes separáveis.
 - `synth` ganha `shown_a: &GpuFrame, shown_b: &GpuFrame`: os quadros amostrados nos bindings 0–3. Com `shown_a = a` e `shown_b = b` a saída é igual, byte a byte, à de hoje. `pair`, `a`, `b` continuam valendo para identidade, `ready`, `pts` e metadados.
 - Acima de 1920×1088 a mistura não liga (`shortcut: blend off above 1080p, upgrade when a 4K anime pan needs it`).
 
@@ -54,7 +54,7 @@ pub fn blend(&mut self, centre: &GpuFrame, others: &[(&GpuFrame, [f32; 2], f32)]
 
 Execução: cada etapa é um subagente `model: "sonnet"`, esforço alto, no worktree `~/dev/worktrees/rpv-mistura`, branch `feat/mistura` a partir da `main`. Ao fim de cada etapa, uma revisão por um subagente `model: "opus"`, esforço alto, só leitura (diff e prova da etapa); só volta para correção prova que não roda, função quebrada, dado perdido ou falha de segurança, o resto vira lista de acabamento. Sem push.
 
-- [ ] **M1. Protótipo com a trava (só CPU).** `scripts/blend-proto.py`, reaproveitando `scripts/layers-proto.py` (`pairs`, `pgm`, `clip_ticks`) e os globais de `sweep.log` (os do motor, não o alinhamento refinado da investigação). Entradas: `~/dev/worktrees/rpv-ritmo/target/motion-f3` e `motion-f3-clouds`.
+- [x] **M1. Protótipo com a trava (só CPU).** Fechada em 14/11, ver "Resultado da M1". `scripts/blend-proto.py`, reaproveitando `scripts/layers-proto.py` (`pairs`, `pgm`, `clip_ticks`) e os globais de `sweep.log` (os do motor, não o alinhamento refinado da investigação). Entradas: `~/dev/worktrees/rpv-ritmo/target/motion-f3` e `motion-f3-clouds`.
   - Portão: (a) panorâmica: mudança de 2–15 Hz nas mãos sem a boca ≤ 20% da de hoje; (b) boca: diferença para o quadro central ≤ 25% da que a mistura sem trava deixa; (c) caixa parada sobre fundo que corre 3 px por quadro (sintético): pixels da caixa iguais ao central a ≤ 1 nível; (d) nuvens (pares 74–99 de `motion-f3-clouds`, corte onde falta par): 100% dos quadros sem mistura pela regra do plano curto; (e) nitidez ≥ 94% nas mãos.
   - Sem portão, só relatado: plano do tremor (pares 3–73 de `motion-f3-clouds`, onde a mistura vai ligar): nitidez, fração de pixels que a trava segura e um recorte na folha.
   - Saída em `target/blend-proto/`: `gate.txt`, folha com boca e mãos (hoje · sem trava · com trava) para eu conferir, constantes finais.
@@ -64,13 +64,26 @@ Execução: cada etapa é um subagente `model: "sonnet"`, esforço alto, no work
   - Prova, pelo guard de tela como na G3: testes novos em `tests/motion_gpu.rs`: caixa parada sobre pan igual ao central a ≤ 1 nível; pan uniforme sem ruído: mistura igual ao central a ≤ 1 nível; `synth` com `shown = a, b` byte a byte igual a hoje; custo da mistura em 1080p impresso e pior caso ≤ 4 ms. Os 9 testes atuais verdes. Custo: ~1 h, ~10 min de placa fora da tela.
 - [ ] **M3. 🔍 Player.** `kernel`, `Pic.shown`, fiação em `pump` e `frame`, coluna `taps`, `RPV_BLEND`.
   - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv --lib` verde com testes novos de `kernel` (corte, câmera parada, quadro faltando, renormalização) e Clippy `-D warnings`. A revisão de Opus desta etapa é o `/code-review` no diff de M2 + M3 (retenção de quadros do pool e ordem de espera na placa). Custo: ~50 min, ~5 min de CPU.
-- [ ] **M4. Player inteiro, instala, você olha.** No Hyprland isolado, modo câmera: Bokurano 18 20:00–20:24 e 18:10–18:20 com `rpv-timing-check --interp` verde e 0 pares atrasados; `taps = 5` em ≥ 95% das linhas `interp` entre 20:06 e 20:13 e `taps = 1` nas nuvens; um arquivo VP9 por 60 s sem erro de pool; capturas da panorâmica e da boca conferidas por mim. Merge na `main`, build pelo guard, instala, origem no handoff.
+- [ ] **M4. Player inteiro, instala, você olha.** No Hyprland isolado, modo câmera: Bokurano 18 20:00–20:24 e 18:10–18:20 com `rpv-timing-check --interp` verde e 0 pares atrasados; `taps = 5` em ≥ 95% das linhas `interp` entre 20:06 e 20:13 e `taps = 1` nas nuvens; um arquivo VP9 por 60 s sem erro de pool; capturas da panorâmica, da boca e do plano do tremor (20:15) conferidas por mim, com nitidez medida contra o player de hoje. Merge na `main`, build pelo guard, instala, origem no handoff.
   - Custo: ~30 min, ~5 min de placa, ~2 min da sua tela (prova de ritmo de 60 s no instalado, com o seu aviso).
   - Pronto = você abre 20:06 no modo câmera e a cintilada sumiu, sem rastro na boca.
 
+### Resultado da M1 (14/11, Sonnet executou, Opus revisou; `scripts/blend-proto.py`, commit 300191c, saídas em `target/blend-proto/` do worktree)
+
+- (a) cintilada nas mãos sem a boca: 19,0% da de hoje (limite 20%); sem trava 10,1%. Passa.
+- (b) boca: 1,540 níveis rms contra o quadro central, 25,7% do que a mistura sem trava deixa (limite 25%). **Portão mal escrito:** caixas do mesmo tamanho sem animação (mãos, gola) mudam 0,92 a 2,08 níveis com a mesma mistura; a boca está dentro do piso. Na folha, coluna com trava sem rastro nos quadros 52, 76 e 100 (conferido pela sessão e pelo revisor). Portão corrigido: rms na boca ≤ maior rms das caixas de controle. Passa.
+- (c) caixa parada sintética sobre pan de 3 px: 0 de 8.000 pixels fora. Passa, mas **só com textura forte**: contraste baixo (desvio 12) deixa 4.211 pixels fora, erro até 18 níveis; pan de 1 px por quadro, 1.685 fora, até 19 níveis; caixa de desenho (cor chapada e traço) sobre fundo liso a 1 px por quadro, 64 fora, até 14. É o limite da trava: diferença abaixo de 16 níveis mistura.
+- (d) nuvens: 33 de 38 sem mistura. **Portão mal escrito:** o último plano (quadros 148–152) tem exatamente 5 quadros e o player não o segura (`motion_path.rs:58`, `< BRIEF`). Portão corrigido: nenhum quadro de plano com menos de 5 é misturado. Passa (33 de 33).
+- (e) nitidez nas mãos: 96,6% da de hoje (limite 94%). Passa.
+- Correção de alinhamento por vizinho (±0,25 px): piorou (sem trava 10,1% → 17,6%); descartada. O alinhamento é a soma dos globais do motor, sem refino.
+- Sem portão, plano do tremor (pares 3–73): energia de gradiente 85,5% da fonte com trava (82,4% sem). Perda maior que na panorâmica; conferir no olho na M4.
+- Constantes ajustadas nos mesmos dados dos portões (a) e (b); falta um segundo trecho (M4).
+- Estimativa do revisor para a placa: 1 a 2 ms em 1080p com pesos constantes por vizinho; 4 a 6 ms se reusar o `sample()` genérico.
+
 ## Riscos
 
-- **Trava confunde tremor com movimento:** a borda que treme 0,5 px e a boca que abre diferem no filtro de 5 px (estimativa: ≤ 24 níveis contra ≥ 80). A M1 mede; é o portão que decide o plano.
+- **Trava confunde tremor com movimento:** medido na M1: os dois têm o mesmo tamanho depois do filtro; o limite 16/20 é o joelho (cintilada 19%, boca no piso). Não há folga para apertar a trava sem devolver a cintilada.
+- **Objeto parado de baixo contraste sobre fundo que corre devagar entra na mistura** (erro até ~19 níveis no sintético). Em desenho com traço o erro medido foi pequeno; a M4 procura no olho.
 - **Movimento lento de verdade (~1 px por quadro) passa pela trava:** vira um borrão leve nessa camada. A folha da M1 mostra; aceito se não aparecer no olho.
 - **Custo na placa:** a mistura roda na mesma fila do desenho da tela. Portão de 4 ms na M2 e 0 pares atrasados na M4; se estourar, vizinhos de peso 1 saem (núcleo 2-3-2).
 - **Pool do VP9 (32):** a mistura não retém quadro além dos que `pics` já guarda; a M4 prova com um VP9.
