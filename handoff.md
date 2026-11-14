@@ -1,3 +1,15 @@
+## Imagem para arquivo comprimido (restauro) — run em voo desde 14/11 18h41
+
+- **Pedido do Pedro (14/11):** plano e execução pelo despacha do Codex, `gpt-6.1-sol`/`xhigh`. Ele aprovou o disparo com "dispara".
+- **Plano:** `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`, na branch `feat/restauro` (worktree `~/dev/worktrees/rpv-restauro`, base `feat/mistura` 9390150; o instalado é 9fb546e da mesma branch). Sete etapas: deband no método do mpv, nível de compressão por quadro, limpeza, medição do grão, síntese do grão, croma guiada, fechamento na placa com custo e 18 recortes.
+- **Run:** namespace nativo do Codex (`~/.codex/state/despacha`), nome `rpv-restauro`. Comando: `despacha-codex run rpv-restauro --cwd /home/pedro/dev/worktrees/rpv-restauro --prompt /home/pedro/dev/despachos/rpv-restauro/01.md … 07.md --model gpt-6.1-sol --effort xhigh --revisor gpt-6.1-sol --revisor-effort xhigh --freio 240 --tentativas 2 --gate /home/pedro/dev/despachos/rpv-restauro/gate.txt`. Ver: `despacha-codex status rpv-restauro`; colher: `despacha-codex colhe rpv-restauro`; retomar falha: `despacha-codex retoma rpv-restauro`.
+- **Prompts e portões (fora do worktree, não editar com o run em voo):** `/home/pedro/dev/despachos/rpv-restauro/` (`01.md`–`07.md`, `gate.txt`, `etapa.sh`, `cpu.sh`, `placa.sh`).
+- **Base acertada antes do disparo:** a `feat/mistura` tinha código fora do rustfmt em 5 arquivos e 1 lint do Clippy em `motion_gpu.rs`; corrigidos na `feat/restauro` (d9b79a4, só formatação e um laço). Se a `feat/mistura` mudar esses arquivos, o merge conflita na formatação.
+- **O run não faz:** instalar, push, prova de ritmo do player inteiro, linhas no painel, rede neural. As chaves `image-clean`, `image-grain` e `image-chroma-guided` nascem desligadas.
+- **Etapa 7 depende do guard de tela:** tela acesa, player do Pedro fechado e Hyprland isolado livre (em 14/11 15h42 estava ocupado pelo run `lauda-fidelidade`). Se ceder, o run espera fora da sessão e volta pela sonda.
+- **Na colheita (/retoma):** ler `RESUMO_RUN.md`, `DECISOES_RUN.md` e o placar da revisão; conferir os 18 recortes de `target/restauro/capturas/` um a um e publicar o lado a lado em artifact para o Pedro; ler `target/restauro/custo.json`; só então propor instalar (da `feat/restauro`, com cópia de volta).
+- **Gasto:** custo em US$ não medido (cota do Codex, dividida com `janela-nova-reconf` e `lauda-fidelidade`); previsão dita ao Pedro: 10 a 16 h de trabalho, ~25 sessões de 45 min.
+
 ## Ritmo exato e interpolação — fechado e instalado em 13/11
 
 - **Estado:** ritmo exato com VRR no ar, interpolação disponível e desligada por padrão (`interp=off|steady|camera|all` no `rpv.conf`; tecla `u` gira desligada → passo igual → câmera). Plano: `docs/plans/2026-11-12-ritmo-e-interpolacao.md` (R1, F1–F4 feitas; Rodada 3 encerrada sem entrar no motor).
