@@ -89,5 +89,21 @@ Teto US$ 110. Antes do plano: pesquisa US$ 13,49 (fora do teto, aprovada à part
 - Rodada 1 (etapa 2, Sonnet, com uma devolução por custo de GPU): US$ 6,55 às 17:20 de 15/11, ainda aberta (espera a tela acordar para medir).
 - Rodada 2 (etapa 3 parte A, Sonnet, worktree `~/dev/worktrees/rpv-restauro2-lab`, branch `feat/restauro2-lab`): US$ 5,93 na entrega; devolvida às 17:25 com a revisão (rodada 4).
 - Rodada 3 (revisão Opus alto da guarda e dos dados, só leitura): US$ 4,02. Um bloqueador (o treinador sobrevive à morte da guarda e fica com a placa), nove itens de lista; trava, códigos de saída, retomada, ordem de canais, croma e alinhamento conferidos sem defeito.
-- Rodada 4 (correção da rodada 3 + conjunto de treino novo, mesmo executor Sonnet): iniciada 17:25 de 15/11.
-- Total medido às 17:20 de 15/11: US$ 16,50 de 110.
+- Rodada 4 (correção da rodada 3 + conjunto de treino novo, mesmo executor Sonnet): entregue 17:45 de 15/11; rodadas 2 e 4 somam US$ 10,43. Bloqueador corrigido (o treinador morre com a guarda; SIGTERM 3,8 s e SIGKILL 3,9 s conferidos), conjunto novo com 16 títulos, nenhum acima de 9,4%, 10.803 recortes, 4,05 GB.
+- Rodada 5 (etapa 3 parte B: exportação, avaliação, vetores e a quinta rede `E` = A com 40 canais; Sonnet médio): iniciada 18:00 de 15/11.
+- Total medido às 17:57 de 15/11: US$ 21,15 de 110 (etapa 2 US$ 6,70, laboratório US$ 10,43, revisão US$ 4,02).
+
+## Medidas do piloto (15/11, 500 iterações por rede, sob a guarda, conjunto novo)
+
+| Rede | it/s | 100k iterações |
+|---|---|---|
+| C | 22,851 | 1,22 h |
+| B | 20,748 | 1,34 h |
+| A | 24,107 | 1,15 h |
+| D | 27,153 | 1,02 h |
+
+Soma 4,73 h (aprovado: ~10 h). A folga paga a quinta rede `E` (A com `feature_channels: 40`, ~1,1 h estimada), que a etapa 1 mediu em 6,9 ms contra 10,0 ms da A em inteiro de 8 bits. Piloto iniciado 17:53 de 15/11 por `target/phase9/lab/pilot.sh` na worktree do laboratório (C, B, A, D em sequência; saída 75 espera 2 min e retoma; registro em `target/phase9/lab/pilot.log`).
+
+## Etapa 2: causa do custo e correção (15/11)
+
+O passe novo encareceu o restauro mesmo desligado (pipeline 1,07 → 1,44 ms; `all` +1,95 → +4,50 ms). Causa, achada comparando o SPIR-V otimizado por passe contra a base: `sample_code` tinha dois `return source_code(...)`, o que dobrou as cargas de plano embutidas em cada ponto de amostra do passe de conversão (298.180 → 351.296 bytes). Corrigido em 4aed056 com uma condição única; os passes de conversão voltaram ao tamanho e ao histograma de opcodes da base. O passe 8 ainda tem 8 desvios a mais (53.188 contra 47.852 bytes). Falta a medida na placa (espera a tela acordar). Se `all` passar de ~2,10 ms: variante de compilação (modo 11 = deband depois do contorno), para o texto do modo 8 ficar idêntico ao da base.
