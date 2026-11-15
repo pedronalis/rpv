@@ -508,6 +508,30 @@ mod tests {
         }
     }
     #[test]
+    fn noise_reducer_modes_are_constants_and_no_other_mode_sees_their_code() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let extra = with_denoise(&source);
+        for mode in 0..11 {
+            let frozen = specialized(&source, mode, 1);
+            assert!(!frozen.contains("denoise") && !frozen.contains("restore_extra_planes"));
+        }
+        for mode in [11, 12] {
+            let frozen = specialized(&extra, mode, 1).replace("FORMAT", "rgba32float");
+            assert!(!frozen.contains("dispatch.mode"));
+            assert!(frozen.contains("restore_extra_planes(at)"));
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+    #[test]
     fn conversion_and_histogram_use_128_threads() {
         let source = production(
             include_str!("src/kernels.wgsl"),
