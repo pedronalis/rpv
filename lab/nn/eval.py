@@ -3,24 +3,32 @@
     eval.py [--name N] [--device cpu|cuda] [--clips 2] [--frames 120] [--crops K] [--smoke] [MODEL ...]
 
 MODEL is a `.rpvnn` file or a trainer checkpoint (`[label=]path`; a checkpoint's config is configs/<L>.yml for the
-`rpv-<L>` experiment folder it lives in). Each network is scored in fp32 and, as `<label>-int8`, with weights and the
-input of every convolution fake-quantised to symmetric int8 (per-layer scales calibrated on 32 training tiles).
+`rpv-<L>` experiment folder it lives in). Each network is scored in fp32 and, as `<label>-int8`, with the int8
+simulation of FORMAT.md ("Int8 execution (planned)"; activation scales calibrated on 32 training tiles).
 
 Cases: per held-out episode, `--clips` clips of `--frames` consecutive frames, degraded by x264 and x265 at
 CRF 23/28/32. Kind 1x: the full-size degraded clip. Kind 2x: the clip downscaled to half size (bicubic) before the
-encode. Methods: today (1x: the input; 2x: Catmull-Rom 2x, what the player does), classic (the CPU restore of the
-player at the strength it picks for the quantizer, QP taken as the CRF, then dering; 2x: followed by Catmull-Rom),
-lanczos (2x), each network, the public yardstick (2x only, onnxruntime; lab use, never exported).
+encode. Methods: today (1x: the input), catmull-rom (2x: separable Catmull-Rom in Y'CbCr, no anti-ringing; NOT the
+player's scaler, which is a polar Catmull-Rom with anti-ringing in RGB), classic (the CPU restore of the player at
+the strength it picks for each frame's quantizer, measured on the encoded file with rpv-compression-probe, then
+dering; 2x: followed by that Catmull-Rom), lanczos (2x), each network, the public yardstick (2x only, onnxruntime;
+lab use, never exported).
+The verdict (pass rule for B and C, every A/D/E comparison) uses the `heldout-anime` episodes only; the film has its
+own table. `--crops K` (default 10) cuts K blind crops in total from anime cases at CRF 28-32: lettered panels in
+shuffled order (classic, networks in fp32, yardstick, lanczos), the key in target/phase9/eval/keys/<name>.json.
 Metrics on Y' only (PSNR-Y and SSIM-Y per frame, averaged; PSNR capped at 100 dB per frame), LPIPS (alex, on RGB
 from the BT.709 limited-range matrix, every `--lpips-stride`-th frame) and flicker: the mean absolute temporal
 difference of the Y' error against the clean target over the clip.
-Output: target/phase9/eval/<name>/{report.json,report.md,crops/,key.json,models/}.
+Output: target/phase9/eval/<name>/{report.json,report.md,crops/,models/} and target/phase9/eval/keys/<name>.json.
 """
 import argparse
+import csv
+import io
 import json
 from fractions import Fraction
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -148,13 +156,47 @@ def classic_binary():
     return found[-1]
 
 
-def run_classic(frames420, w, h, codec, crf):
+def probe_binary():
+    found = sorted(ROOT.glob("target/cpu-proof-builds/*/release/rpv-compression-probe"), key=lambda p: p.stat().st_mtime)
+    if not found:
+        raise SystemExit("rpv-compression-probe is not built: python3 scripts/cpu-proof-guard.py --heavy -- "
+                         "cargo build --release -p rpv-probe --bin rpv-compression-probe")
+    return found[-1]
+
+
+def measured_steps(encoded, count):
+    """Quantizer step of each of the first `count` output pictures of the encoded file, read by the player's own
+    parsers (rpv-compression-probe). The probe reports no picture type, so there is one value per picture.
+    Returns (list of floats or None per picture, number of pictures the probe could not read)."""
+    out = subprocess.run([str(probe_binary()), str(encoded), "1", str(count)], check=True, capture_output=True,
+                         text=True).stdout
+    rows = list(csv.DictReader(io.StringIO(out)))
+    steps = [float(r["step"]) if r["step"] != "unknown" else None for r in rows]
+    return (steps + [None] * count)[:count]
+
+
+def run_classic(frames420, w, h, codec, crf, steps=None):
+    """The classic restore of every frame. `steps`: measured quantizer step per frame (None entries and a missing
+    list fall back to the mean of the known ones, or to the CRF taken as the QP when nothing was measured).
+    Returns (frames, record of the strength inputs that were used)."""
+    known = [v for v in (steps or []) if v is not None]
+    if known:
+        mean = sum(known) / len(known)
+        used = [v if v is not None else mean for v in steps]
     with tempfile.TemporaryDirectory(dir=EVAL) as tmp:
-        src, dst = Path(tmp, "in.yuv"), Path(tmp, "out.yuv")
+        src, dst, side = Path(tmp, "in.yuv"), Path(tmp, "out.yuv"), Path(tmp, "steps.txt")
         src.write_bytes(frames420.tobytes())
-        subprocess.run([str(classic_binary()), str(w), str(h), codec, str(crf), str(src), str(dst)], check=True,
-                       capture_output=True)
-        return np.frombuffer(dst.read_bytes(), np.uint8).reshape(frames420.shape)
+        cmd = [str(classic_binary()), str(w), str(h), codec, str(crf), str(src), str(dst)]
+        if known:
+            side.write_text("\n".join(repr(v) for v in used) + "\n")
+            cmd.append(str(side))
+        done = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        pairs = json.loads(done.stderr.strip().splitlines()[-1])   # [[step, strength]] per frame
+        record = {"source": "probe" if known else "crf-as-qp", "frames": len(pairs),
+                  "unmeasured_frames": (len(steps) - len(known)) if steps else len(pairs),
+                  "step_mean": float(np.mean([p[0] for p in pairs])), "step_min": min(p[0] for p in pairs),
+                  "step_max": max(p[0] for p in pairs), "strength_mean": float(np.mean([p[1] for p in pairs]))}
+        return np.frombuffer(dst.read_bytes(), np.uint8).reshape(frames420.shape), record
 
 
 def load_net(spec, out_dir):
@@ -256,14 +298,37 @@ class Lpips:
             return float(self.net(t(a), t(b)))
 
 
+def check_frame_alignment(target, lq, lw, lh, w, h, kind, n, label):
+    """prep.py's test on every frame: the degraded luma must match its own target at least as well as the
+    neighbouring frames' targets (within 0.5 dB). A shifted frame fails the whole case."""
+    def ref(t):
+        return degrade.reference_for(kind, degrade.planes(target[t], w, h)[0])
+    margin = 8
+    crop = lambda a: a[margin:-margin, margin:-margin]  # noqa: E731
+    refs = {}
+    for t in range(n):
+        for k in (t - 1, t, t + 1):
+            if 0 <= k < n and k not in refs:
+                refs[k] = crop(ref(k))
+        own = degrade.psnr(refs[t], crop(degrade.planes(lq[t], lw, lh)[0]))
+        for k in (t - 1, t + 1):
+            if 0 <= k < n and degrade.psnr(refs[k], crop(degrade.planes(lq[t], lw, lh)[0])) > own + 0.5:
+                raise SystemExit(f"{label}: frame {t} of the degraded clip matches the target of frame {k} better "
+                                 f"than its own ({own:.2f} dB): frames are shifted")
+        refs.pop(t - 1, None)
+
+
 def evaluate_case(clip, kind, codec, crf, methods, lp, stride):
-    """Returns (results, crop panels). `methods`: name -> callable(lq444 uint8) -> output 444 uint8."""
+    """Returns (results, crop panels, classic record). `methods`: name -> callable(lq444 uint8) -> 444 uint8."""
     w, h, target = clip["w"], clip["h"], clip["target"]
     recipe = make_recipe(codec, crf, kind)
     vf = degrade.downscale_filter(recipe, w, h) if kind == "2x" else None
-    lq, lw, lh = degrade.encode_decode(target, w, h, clip["fps"], recipe, vf)
-    n = min(len(lq), len(target))
-    classic = run_classic(lq[:n], lw, lh, codec, crf)
+    with tempfile.TemporaryDirectory(dir=EVAL) as keep_dir:
+        encoded = Path(keep_dir, "encoded.mkv")
+        lq, lw, lh = degrade.encode_decode(target, w, h, clip["fps"], recipe, vf, keep=encoded)
+        n = min(len(lq), len(target))
+        check_frame_alignment(target, lq, lw, lh, w, h, kind, n, f"{clip['episode'][:30]} {kind} {codec} crf{crf}")
+        classic, classic_info = run_classic(lq[:n], lw, lh, codec, crf, measured_steps(encoded, n))
     acc = {m: {"psnr": [], "ssim": [], "lpips": [], "flicker": Flicker()} for m in methods}
     mid, panels = n // 2, {}
     for t in range(n):
@@ -271,10 +336,11 @@ def evaluate_case(clip, kind, codec, crf, methods, lp, stride):
         ref444 = degrade.ycc444(target[t], w, h) if (t % stride == 0 or t == mid) else None
         lq444 = degrade.ycc444(lq[t], lw, lh)
         for name, fn in methods.items():
-            out = fn(lq444) if name != "classic" else None
             if name == "classic":
                 c = degrade.ycc444(classic[t], lw, lh)
                 out = enlarge2x(c, "catmull") if kind == "2x" else c
+            else:
+                out = fn(lq444)
             y = out[..., 0]
             a = acc[name]
             a["psnr"].append(min(psnr_y(y, ref_y), 100.0))
@@ -288,12 +354,43 @@ def evaluate_case(clip, kind, codec, crf, methods, lp, stride):
             panels["target"] = ref444
     results = {m: {"psnr_y": float(np.mean(a["psnr"])), "ssim_y": float(np.mean(a["ssim"])),
                    "lpips": float(np.mean(a["lpips"])), "flicker": a["flicker"].value} for m, a in acc.items()}
-    return results, panels
+    return results, panels, classic_info
 
 
-def write_crops(out_dir, case_id, panels, count, rng, key, case_info):
-    """`count` side-by-side crops of the middle frame at the busiest places; panel order shuffled per file."""
-    ref = panels["target"]
+BLIND_SKIP = ("target", "today", "catmull-rom")   # the clean target, the untouched input and the plain enlargement
+
+
+def blind_panels(panels):
+    """The methods a crop may show: classic, each network in fp32, the yardstick, lanczos."""
+    return [m for m in sorted(panels) if m not in BLIND_SKIP and not m.endswith("-int8")]
+
+
+def plan_crops(clips, codecs, crfs, kinds, total, seed=11):
+    """{(clip index, kind, codec, crf): number of crops}: anime cases at CRF 28-32 only, spread over episodes
+    (round robin) and, inside an episode, over cases in a seeded random order."""
+    rng = random.Random(seed)
+    by_episode = {}
+    for i, clip in enumerate(clips):
+        if clip["role"] != "heldout-anime":
+            continue
+        cases = [(i, kind, codec, crf) for kind in kinds for codec in codecs for crf in crfs if crf in (28, 32)]
+        rng.shuffle(cases)
+        by_episode.setdefault(clip["episode"], []).extend(cases)
+    order = []
+    for round_ in range(max((len(v) for v in by_episode.values()), default=0)):
+        order += [v[round_] for v in by_episode.values() if round_ < len(v)]
+    if total and not order:
+        raise SystemExit("no anime case at CRF 28-32 to cut crops from")
+    plan = {}
+    for k in range(total):
+        plan[order[k % len(order)]] = plan.get(order[k % len(order)], 0) + 1
+    return plan
+
+
+def write_crops(out_dir, counter, panels, count, rng, key, case_info):
+    """`count` crops of the middle frame at busy places. Each file is one row of lettered panels in a shuffled
+    order; the letters are the only caption, the key (letter -> method) goes to `key`. Returns the new counter."""
+    ref = panels["target"]   # only used to find busy places; never drawn
     size = 80
     h, w = ref.shape[:2]
     gray = ref[..., 0].astype(np.float32)
@@ -305,49 +402,97 @@ def write_crops(out_dir, case_id, panels, count, rng, key, case_info):
             spots.append((y, x, score))
     spots = sorted(spots, key=lambda s: -s[2])[:count]
     (out_dir / "crops").mkdir(parents=True, exist_ok=True)
-    for k, (y, x, _) in enumerate(spots):
-        order = sorted(panels)
+    for y, x, _ in spots:
+        order = blind_panels(panels)
         rng.shuffle(order)
-        tiles = [cv2.resize((ycc_to_rgb(panels[m][y:y + size, x:x + size]) * 255).astype(np.uint8), None, fx=3, fy=3,
-                            interpolation=cv2.INTER_NEAREST) for m in order]
-        name = f"case{case_id:03d}_crop{k + 1}.png"
+        tiles = []
+        for letter, m in zip("ABCDEFGHIJKL", order):
+            tile = cv2.resize((ycc_to_rgb(panels[m][y:y + size, x:x + size]) * 255).astype(np.uint8), None, fx=3,
+                              fy=3, interpolation=cv2.INTER_NEAREST)
+            tile = np.ascontiguousarray(tile)
+            cv2.rectangle(tile, (0, 0), (26, 28), (0, 0, 0), -1)
+            cv2.putText(tile, letter, (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+            tiles.append(tile)
+        counter += 1
+        name = f"crop{counter:02d}.png"
         cv2.imwrite(str(out_dir / "crops" / name), np.concatenate(tiles, 1)[..., ::-1])
-        key[name] = {"case": case_info, "panels_left_to_right": order, "window_yx": [y, x, size]}
+        key[name] = {"case": case_info, "panels": dict(zip("ABCDEFGHIJKL", order)), "window_yx": [y, x, size]}
+    return counter
 
 
 # ---- report ----------------------------------------------------------------------------------------------------
 
 def summarise(cases):
-    """kind -> method -> metric mean, over all cases and over the CRF 28 and 32 cases."""
+    """role -> label -> kind -> method -> metric mean, over all cases ("all") and over the CRF 28 and 32 cases."""
     out = {}
-    for label, keep in (("all", lambda c: True), ("crf28_32", lambda c: c["crf"] in (28, 32))):
-        for kind in ("1x", "2x"):
-            rows = [c for c in cases if c["kind"] == kind and keep(c)]
-            if rows:
-                out.setdefault(label, {})[kind] = {
-                    m: {k: float(np.mean([c["results"][m][k] for c in rows])) for k in METRICS}
-                    for m in rows[0]["results"]}
+    for role in sorted({c["role"] for c in cases}):
+        for label, keep in (("all", lambda c: True), ("crf28_32", lambda c: c["crf"] in (28, 32))):
+            for kind in ("1x", "2x"):
+                rows = [c for c in cases if c["role"] == role and c["kind"] == kind and keep(c)]
+                if rows:
+                    out.setdefault(role, {}).setdefault(label, {})[kind] = {
+                        m: {k: float(np.mean([c["results"][m][k] for c in rows])) for k in METRICS}
+                        for m in rows[0]["results"]}
     return out
+
+
+def pass_rule(summary, labels):
+    """The pilot rule on heldout-anime at CRF 28-32: a 1x network passes when it is at least +1 dB PSNR-Y and
+    -20% LPIPS against classic. `labels`: the fp32 network labels. Returns a list of (label, dB, LPIPS %, pass)."""
+    rows = summary.get("heldout-anime", {}).get("crf28_32", {}).get("1x", {})
+    base = rows.get("classic")
+    out = []
+    for label in labels:
+        if base is None or label not in rows:
+            continue
+        d = rows[label]["psnr_y"] - base["psnr_y"]
+        p = 100 * (rows[label]["lpips"] / base["lpips"] - 1) if base["lpips"] else float("nan")
+        out.append((label, d, p, bool(d >= 1.0 and p <= -20.0)))
+    return out
+
+
+ROLE_TITLE = {"heldout-anime": "anime (the verdict)", "heldout-film": "film (not part of the verdict)"}
 
 
 def markdown(report):
     lines = [f"# Evaluation {report['name']}", "", f"Frames per clip {report['frames']}, clips per episode "
-             f"{report['clips']}, crop {report['size']}, cases {len(report['cases'])}. Y' metrics; LPIPS alex.", ""]
-    for label, title in (("all", "all CRF"), ("crf28_32", "CRF 28 and 32")):
-        for kind, rows in report["summary"].get(label, {}).items():
-            base = rows.get("classic")
-            lines += [f"## {kind}, {title}", "", "| method | PSNR-Y | SSIM-Y | LPIPS | flicker | dB vs classic | LPIPS vs classic |",
-                      "|---|---|---|---|---|---|---|"]
-            for m, v in rows.items():
-                d = f"{v['psnr_y'] - base['psnr_y']:+.2f}" if base else ""
-                p = f"{100 * (v['lpips'] / base['lpips'] - 1):+.0f}%" if base and base["lpips"] else ""
-                lines.append(f"| {m} | {v['psnr_y']:.2f} | {v['ssim_y']:.4f} | {v['lpips']:.4f} | {v['flicker']:.3f} | {d} | {p} |")
-            lines.append("")
-    lines += ["## Cases", "", "| case | episode | clip | kind | codec | CRF | method | PSNR-Y | SSIM-Y | LPIPS | flicker |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+             f"{report['clips']}, crop {report['size']}, cases {len(report['cases'])}. Y' metrics; LPIPS alex. "
+             "2x enlargement of `catmull-rom` and `classic` is a separable Catmull-Rom in Y'CbCr without anti-ringing; "
+             "it is not the player's scaler.", ""]
+    rule = report.get("pass_rule", [])
+    lines += ["## Pass rule (anime only, CRF 28 and 32, 1x): at least +1 dB PSNR-Y and -20% LPIPS over classic", ""]
+    if rule:
+        lines += ["| network | dB vs classic | LPIPS vs classic | result |", "|---|---|---|---|"]
+        lines += [f"| {m} | {d:+.2f} | {p:+.0f}% | {'PASS' if ok else 'FAIL'} |" for m, d, p, ok in rule]
+        bc = [(m, ok) for m, _, _, ok in rule if m[:1] in ("B", "C")]
+        lines += ["", "B or C passes: " + (("YES (" + ", ".join(m for m, ok in bc if ok) + ")") if any(ok for _, ok in bc)
+                                           else "NO") if bc else "No B or C network was evaluated."]
+    else:
+        lines += ["No 1x network was evaluated."]
+    lines += [""]
+    for role in sorted(report["summary"], key=lambda r: r != "heldout-anime"):
+        for label, title in (("all", "all CRF"), ("crf28_32", "CRF 28 and 32")):
+            for kind, rows in report["summary"][role].get(label, {}).items():
+                base = rows.get("classic")
+                lines += [f"## {ROLE_TITLE.get(role, role)}: {kind}, {title}", "",
+                          "| method | PSNR-Y | SSIM-Y | LPIPS | flicker | dB vs classic | LPIPS vs classic |",
+                          "|---|---|---|---|---|---|---|"]
+                for m, v in rows.items():
+                    d = f"{v['psnr_y'] - base['psnr_y']:+.2f}" if base else ""
+                    p = f"{100 * (v['lpips'] / base['lpips'] - 1):+.0f}%" if base and base["lpips"] else ""
+                    lines.append(f"| {m} | {v['psnr_y']:.2f} | {v['ssim_y']:.4f} | {v['lpips']:.4f} | {v['flicker']:.3f} | {d} | {p} |")
+                lines.append("")
+    lines += ["## Classic strength per case (quantizer step measured on the encoded file)", "",
+              "| case | source | frames unmeasured | step mean (min-max) | strength mean |", "|---|---|---|---|---|"]
+    for c in report["cases"]:
+        k = c["classic"]
+        lines.append(f"| {c['id']} | {k['source']} | {k['unmeasured_frames']} | {k['step_mean']:.2f} "
+                     f"({k['step_min']:.2f}-{k['step_max']:.2f}) | {k['strength_mean']:.3f} |")
+    lines += ["", "## Cases", "", "| case | role | episode | clip | kind | codec | CRF | method | PSNR-Y | SSIM-Y | LPIPS | flicker |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in report["cases"]:
         for m, v in c["results"].items():
-            lines.append(f"| {c['id']} | {c['episode'][:30]} | {c['k']} | {c['kind']} | {c['codec']} | {c['crf']} | {m} | "
+            lines.append(f"| {c['id']} | {c['role']} | {c['episode'][:30]} | {c['k']} | {c['kind']} | {c['codec']} | {c['crf']} | {m} | "
                          f"{v['psnr_y']:.2f} | {v['ssim_y']:.4f} | {v['lpips']:.4f} | {v['flicker']:.3f} |")
     return "\n".join(lines) + "\n"
 
@@ -372,12 +517,11 @@ def main(argv):
     ap.add_argument("--codecs", default="x264,x265")
     ap.add_argument("--episodes", type=int, default=4)
     ap.add_argument("--lpips-stride", type=int, default=6)
-    ap.add_argument("--crops", type=int, default=0)
+    ap.add_argument("--crops", type=int, default=10, help="blind crops in total (0: none)")
     ap.add_argument("--smoke", action="store_true", help="newest C checkpoint, 1 clip of 8 frames, CRF 28")
     a = ap.parse_args(argv)
     if a.smoke:
         a.name, a.clips, a.frames, a.size, a.crfs, a.episodes, a.lpips_stride = "smoke", 1, 8, "640x360", "28", 1, 4
-        a.crops = a.crops or 2
         a.models = a.models or [newest_checkpoint("C")]
     if not a.models:
         raise SystemExit("give at least one model (.rpvnn or checkpoint)")
@@ -385,13 +529,15 @@ def main(argv):
     cv2.setNumThreads(4)
     out_dir = EVAL / a.name
     out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(out_dir / "crops", ignore_errors=True)   # a rerun under the same name leaves no stale crops
+    (out_dir / "key.json").unlink(missing_ok=True)
     device = torch.device(a.device)
     size = tuple(int(v) for v in a.size.split("x"))
     manifest = json.loads(MANIFEST.read_text())
 
     nets = [load_net(spec, out_dir) for spec in a.models]
     methods = {"1x": {"today": lambda x: x, "classic": None}, "2x": {
-        "today": lambda x: enlarge2x(x, "catmull"), "lanczos": lambda x: enlarge2x(x, "lanczos"), "classic": None}}
+        "catmull-rom": lambda x: enlarge2x(x, "catmull"), "lanczos": lambda x: enlarge2x(x, "lanczos"), "classic": None}}
     for label, model in nets:
         kind = f"{model.header['scale']}x"
         methods[kind][label] = net_method(model, device)
@@ -401,27 +547,35 @@ def main(argv):
     lp = Lpips(device)
 
     clips = cut_clips(manifest, a.clips, a.frames, size, a.episodes)
-    cases, key, rng = [], {}, random.Random(11)
-    for clip in clips:
-        for kind in ("1x", "2x"):
+    cases, key, rng, counter = [], {}, random.Random(11), 0
+    kinds = ("1x", "2x")
+    plan = plan_crops(clips, a.codecs.split(","), [int(v) for v in a.crfs.split(",")], kinds, a.crops)
+    for ci, clip in enumerate(clips):
+        for kind in kinds:
             for codec in a.codecs.split(","):
                 for crf in (int(v) for v in a.crfs.split(",")):
                     started = time.time()
-                    results, panels = evaluate_case(clip, kind, codec, crf, methods[kind], lp, a.lpips_stride)
+                    results, panels, classic_info = evaluate_case(clip, kind, codec, crf, methods[kind], lp,
+                                                                  a.lpips_stride)
                     info = {"id": len(cases), "episode": clip["episode"], "role": clip["role"], "k": clip["k"],
-                            "start": clip["start"], "kind": kind, "codec": codec, "crf": crf, "results": results}
+                            "start": clip["start"], "kind": kind, "codec": codec, "crf": crf, "results": results,
+                            "classic": classic_info}
                     cases.append(info)
-                    if a.crops:
-                        write_crops(out_dir, info["id"], panels, a.crops, rng, key,
-                                    {k: info[k] for k in ("episode", "k", "kind", "codec", "crf")})
+                    if plan.get((ci, kind, codec, crf)):
+                        counter = write_crops(out_dir, counter, panels, plan[(ci, kind, codec, crf)], rng, key,
+                                              {k: info[k] for k in ("episode", "k", "kind", "codec", "crf")})
                     print(f"case {info['id']} {kind} {codec} crf{crf} {clip['episode'][:24]}: {time.time() - started:.0f}s",
                           flush=True)
+    summary = summarise(cases)
+    fp32_1x = [label for label, model in nets if model.header["scale"] == 1]
     report = {"name": a.name, "frames": a.frames, "clips": a.clips, "size": a.size, "device": a.device,
-              "models": a.models, "cases": cases, "summary": summarise(cases)}
+              "models": a.models, "cases": cases, "summary": summary,
+              "pass_rule": [list(r) for r in pass_rule(summary, fp32_1x)]}
     (out_dir / "report.json").write_text(json.dumps(report, indent=1))
     (out_dir / "report.md").write_text(markdown(report))
     if key:
-        (out_dir / "key.json").write_text(json.dumps(key, indent=1))
+        (EVAL / "keys").mkdir(exist_ok=True)
+        (EVAL / "keys" / f"{a.name}.json").write_text(json.dumps(key, indent=1))
     print(f"report: {out_dir / 'report.md'}")
     return 0
 

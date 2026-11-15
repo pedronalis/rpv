@@ -15,6 +15,7 @@ the source size) to imitate an upscaled master.
 import hashlib
 import json
 import random
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -100,8 +101,10 @@ def draw_recipe(rng, kind):
     return recipe
 
 
-def encode_decode(frames, w, h, fps, recipe, vf=None):
-    """Encode raw yuv420p frames (optionally filtered), decode them back. Returns (n, size) array."""
+def encode_decode(frames, w, h, fps, recipe, vf=None, keep=None):
+    """Encode raw yuv420p frames (optionally filtered), decode them back. Returns (n, size) array.
+
+    keep: path where a copy of the final encoded file is left (for reading its quantizers)."""
     with tempfile.TemporaryDirectory(dir="/media/SSD/IA/rpv-nn") as tmp:
         data = frames.tobytes()
         src_w, src_h = w, h
@@ -131,6 +134,8 @@ def encode_decode(frames, w, h, fps, recipe, vf=None):
                                     str(out)], capture_output=True, text=True, check=True).stdout
             out_w, out_h = (int(v) for v in probe.strip().split(","))
             src_w, src_h = out_w, out_h
+        if keep:
+            shutil.copyfile(out, keep)
         size = out_w * out_h * 3 // 2
         n = len(data) // size
         return np.frombuffer(data[: n * size], np.uint8).reshape(n, size), out_w, out_h

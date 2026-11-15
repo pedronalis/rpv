@@ -11,18 +11,34 @@ Reference implementation: `lab/nn/rpvnn.py` (writer, reader, interpreter). Test 
 | 12..12+H | UTF-8 JSON header (padded with trailing spaces; `12 + H` is a multiple of 256) |
 | then | weights; every tensor starts at an absolute file offset that is a multiple of 256 |
 
-Reject, before running anything: wrong magic, `12 + H` beyond the file, header not UTF-8 JSON, a missing key,
-`domain` other than `ycbcr444-coded`, `scale` not 1 or 2, a tensor that is not `f32`, whose `len` is not
-`4 * prod(shape)`, whose `offset` is not a multiple of 256, lies inside the header or the previous tensor, or ends
-beyond the file, a duplicate tensor name, an unknown op, an op input that is neither produced earlier nor a tensor,
-a wrong weight shape, an unknown `Act` kind. The SHA-256 of the whole file is checked against `models.sha256`
-before parsing.
+Reject, before running anything (each line has a test in `test_partb.py` and an invalid file in
+`vectors/reject/`, listed with its reason in `index.json`):
+
+- wrong magic, `12 + H` beyond the file, header not UTF-8 JSON, a missing key, `domain` other than
+  `ycbcr444-coded`;
+- `scale` that is not the integer 1 or 2 (a JSON `true` or `1.0` is not an integer);
+- more or fewer than one entry in `inputs` or in `outputs`;
+- a tensor that is not `f32`, whose `len` is not `4 * prod(shape)`, whose `offset` is not a multiple of 256, lies
+  inside the header or the previous tensor, or ends beyond the file; a duplicate tensor name;
+- any byte after the end of the last tensor (the file ends exactly there);
+- an unknown op, an unknown `Act` kind, a wrong weight or bias shape;
+- an op `out` name that is used twice, or equals a tensor name or the input name;
+- an op input that is neither produced earlier nor a tensor; a tensor used as an op input anywhere except as the
+  second operand of `Add` or `Mul`;
+- the model output name read as an input by a later op;
+- a `Conv2d` whose `cin % groups` or `cout % groups` is not 0, or whose `cin` differs from the real channel count
+  of its input (the channel count is followed through every op: the model input has `input_channels`, default 3;
+  `PixelShuffle` needs `C` divisible by `r*r`; `Concat` adds channels; `Add`/`Mul` operands must agree, a constant
+  being `[1]` or `[C]`).
+
+The SHA-256 of the whole file is checked against `models.sha256` before parsing.
 
 ## Header keys
 
 `ops`, `tensors` (`[{name, dtype: "f32", shape, offset, len}]`, `len` in bytes), `inputs` (one name), `outputs`
 (one name), `train_manifest_sha256`, `scale` (1 or 2), `domain` (`"ycbcr444-coded"`), `crop_to_scale` (bool,
-`true` for every trained model; absent means true).
+`true` for every trained model; absent means true), `input_channels` (int; absent means 3, always 3 for a
+trained model; the op-level test vectors use other values).
 
 Domain: the input is `(1, 3, H, W)` with channels Y', Cb, Cr as 4:4:4 coded values divided by 255, in [0, 1]
 (limited range as coded, no range expansion). The output is the same layout at `scale` times the size, unclamped.
@@ -60,3 +76,22 @@ Activations are not clamped between layers.
   input `c`, no bias) followed by `PixelShuffle r=2`, then `Add`. Exact (one term is 1 x value, the others 0 x value).
 - `sigmoid(x) - 0.5` would be `0.5 tanh(x/2)` (`Mul` by constant `[0.5]`, `Act tanh`, `Mul` by `[0.5]`); not needed by
   the current architectures. SiLU is not expressible; an architecture using it cannot be exported.
+
+## Int8 execution (planned)
+
+What the lab's int8 simulation (`rpvnn.run(..., act_scales=...)`, the `-int8` rows of `eval.py`) quantises; the
+engine step implements exactly this and nothing more.
+
+- Only `Conv2d` is quantised. Everything else (`Act`, `Add`, `Mul`, `Concat`, `PixelShuffle`, `PixelUnshuffle`,
+  biases, the graph input and every activation between convolutions) stays float32; a quantised convolution
+  dequantises its result to float32 before the next op.
+- Quantiser: symmetric, zero point 0, `q = clamp(round_half_even(x / s), -127, 127)`, dequantised as `q * s`.
+- Weights: one scale per output channel, `s_c = max |w[c, :, :, :]| / 127` (`1.0` for an all-zero channel).
+- Convolution input: one scale per convolution, `max |input| / 127` over the calibration set (32 training tiles of
+  the matching `lq` folder, picked with seed 7; the maximum is taken before quantisation).
+- Kept in float32, no quantisation of input or weights: the constant residual-copy convolution (1x1, no bias, every
+  weight 0 or 1; the scale 2 Compact exporter emits it), so the nearest-neighbour residual stays exact.
+- Kept in float32 on the input side only: the first `Conv2d` of the graph (its weights are still int8 per output
+  channel), because the graph input is the picture itself and is not bounded the way a ReLU output is.
+- Accumulation is exact (int32 in the engine; the simulation multiplies the dequantised values in float32, which
+  agrees up to float rounding); the bias is added in float32 afterwards.

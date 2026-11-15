@@ -44,7 +44,7 @@ def _align(n):
     return -(-n // ALIGN) * ALIGN
 
 
-def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True):
+def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3):
     """Serialise to bytes. `tensors`: name -> float32 array. Offsets are absolute from the file start."""
     arrays = {k: np.ascontiguousarray(v, dtype="<f4") for k, v in tensors.items()}
     size = ALIGN  # 12 + header length is a multiple of ALIGN; grow until the JSON fits
@@ -55,7 +55,7 @@ def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True)
             offset = _align(offset + a.nbytes)
         header = {"ops": ops, "tensors": entries, "inputs": inputs, "outputs": outputs,
                   "train_manifest_sha256": manifest_sha, "scale": scale, "domain": DOMAIN,
-                  "crop_to_scale": crop_to_scale}
+                  "crop_to_scale": crop_to_scale, "input_channels": input_channels}
         text = json.dumps(header, separators=(",", ":")).encode()
         if 12 + len(text) <= size:
             break
@@ -88,8 +88,11 @@ def parse(data):
             raise FormatError("header keys missing")
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise FormatError(f"header is not UTF-8 JSON: {e}") from None
-    if header["domain"] != DOMAIN or header["scale"] not in (1, 2):
+    scale = header["scale"]
+    if header["domain"] != DOMAIN or type(scale) is not int or scale not in (1, 2):
         raise FormatError("unsupported domain or scale")
+    if len(header["inputs"]) != 1 or len(header["outputs"]) != 1:
+        raise FormatError("a model has exactly one input and one output")
     tensors, end = {}, 12 + hlen
     for t in sorted(header["tensors"], key=lambda t: t["offset"]):
         shape, count = t["shape"], 1
@@ -97,14 +100,18 @@ def parse(data):
             count *= s
         if t["dtype"] != "f32" or t["len"] != 4 * count:
             raise FormatError(f"tensor {t['name']}: dtype or length")
-        if t["offset"] % ALIGN or t["offset"] < end:
-            raise FormatError(f"tensor {t['name']}: offset not aligned or overlapping")
+        if t["offset"] % ALIGN:
+            raise FormatError(f"tensor {t['name']}: offset not a multiple of {ALIGN}")
+        if t["offset"] < end:
+            raise FormatError(f"tensor {t['name']}: overlaps the header or the previous tensor")
         if t["offset"] + t["len"] > len(data):
             raise FormatError(f"tensor {t['name']}: file is truncated")
         if t["name"] in tensors:
             raise FormatError(f"tensor {t['name']}: duplicate")
         tensors[t["name"]] = np.frombuffer(data, "<f4", count, t["offset"]).reshape(shape).astype(np.float32)
         end = t["offset"] + t["len"]
+    if end != len(data):
+        raise FormatError("trailing bytes after the last tensor")
     model = Model(header, tensors)
     _check_graph(model)
     return model
@@ -116,8 +123,12 @@ def read(path):
 
 
 def _check_graph(model):
-    h, known = model.header, set(model.header["inputs"])
-    for op in h["ops"]:
+    h, tensors = model.header, model.tensors
+    (name_in,), (name_out,) = h["inputs"], h["outputs"]
+    if name_in in tensors:
+        raise FormatError("the input name is also a tensor name")
+    channels, seen = {name_in: h.get("input_channels", 3)}, {name_in}   # activation -> channel count
+    for i, op in enumerate(h["ops"]):
         if op.get("op") not in OPS:
             raise FormatError(f"unknown op {op.get('op')}")
         need, arity = OPS[op["op"]]
@@ -125,22 +136,57 @@ def _check_graph(model):
             raise FormatError(f"{op['op']}: missing keys")
         if (len(op["in"]) != arity) if arity else (len(op["in"]) < 2):
             raise FormatError(f"{op['op']}: wrong number of inputs")
-        for name in op["in"]:
-            if name not in known and name not in model.tensors:
+        for j, name in enumerate(op["in"]):
+            if name in tensors and name not in channels:
+                if op["op"] not in ("Add", "Mul") or j != 1:
+                    raise FormatError(f"{op['op']}: a constant may only be the second operand of Add or Mul")
+            elif name not in channels:
                 raise FormatError(f"{op['op']}: input {name} is not defined")
+            if name == name_out:
+                raise FormatError(f"{op['op']}: the model output {name} is consumed by a later op")
+        if op["out"] in seen or op["out"] in tensors:
+            raise FormatError(f"{op['op']}: output name {op['out']} is not unique or is a tensor name")
+        seen.add(op["out"])
+        first = channels.get(op["in"][0])
         if op["op"] == "Conv2d":
-            w = model.tensors.get(op["weight"])
+            w = tensors.get(op["weight"])
             b = op.get("bias")
-            if w is None or w.shape != (op["cout"], op["cin"] // op["groups"], op["k"], op["k"]):
+            g = op["groups"]
+            if g < 1 or op["cin"] % g or op["cout"] % g:
+                raise FormatError("Conv2d: cin and cout must be divisible by groups")
+            if op["cin"] != first:
+                raise FormatError(f"Conv2d: cin {op['cin']} but the input has {first} channels")
+            if w is None or w.shape != (op["cout"], op["cin"] // g, op["k"], op["k"]):
                 raise FormatError("Conv2d: weight shape")
-            if b is not None and (b not in model.tensors or model.tensors[b].shape != (op["cout"],)):
+            if b is not None and (b not in tensors or tensors[b].shape != (op["cout"],)):
                 raise FormatError("Conv2d: bias shape")
-        if op["op"] == "Act" and op["kind"] not in ("relu", "tanh"):
-            raise FormatError("Act: unknown kind")
-        if op["op"] in ("PixelShuffle", "PixelUnshuffle") and op["r"] < 1:
-            raise FormatError("pixel (un)shuffle: r")
-        known.add(op["out"])
-    if any(o not in known for o in h["outputs"]):
+            out_c = op["cout"]
+        elif op["op"] == "Act":
+            if op["kind"] not in ("relu", "tanh"):
+                raise FormatError("Act: unknown kind")
+            out_c = first
+        elif op["op"] in ("PixelShuffle", "PixelUnshuffle"):
+            r = op["r"]
+            if type(r) is not int or r < 1:
+                raise FormatError("pixel (un)shuffle: r")
+            if op["op"] == "PixelShuffle":
+                if first % (r * r):
+                    raise FormatError("PixelShuffle: channels not divisible by r*r")
+                out_c = first // (r * r)
+            else:
+                out_c = first * r * r
+        elif op["op"] == "Concat":
+            out_c = sum(channels[n] for n in op["in"])
+        else:   # Add, Mul
+            other = op["in"][1]
+            if other in tensors and other not in channels:
+                if tensors[other].shape not in ((1,), (first,)):
+                    raise FormatError(f"{op['op']}: constant must be [1] or [C]")
+            elif channels[other] != first:
+                raise FormatError(f"{op['op']}: activations differ in channel count")
+            out_c = first
+        channels[op["out"]] = out_c
+    if name_out not in channels or name_out == name_in:
         raise FormatError("output is not produced")
 
 
@@ -148,15 +194,37 @@ def _fake_quant(x, scale):
     return torch.clamp(torch.round(x / scale), -127, 127) * scale
 
 
+def int8_plan(model):
+    """Conv2d output name -> (quantise the input, quantise the weights) of the int8 simulation (FORMAT.md,
+    "Int8 execution (planned)"). The first convolution keeps its input in fp32; a constant residual-copy
+    convolution (1x1, no bias, every weight 0 or 1) stays entirely in fp32; all the others are fully int8."""
+    plan, first = {}, True
+    for op in model.header["ops"]:
+        if op["op"] != "Conv2d":
+            continue
+        w = model.tensors[op["weight"]]
+        copy = op["k"] == 1 and not op.get("bias") and bool(np.isin(w, (0.0, 1.0)).all())
+        plan[op["out"]] = (False, False) if copy else (not first, True)
+        first = first and copy   # a copy convolution before the first real one does not count as "first"
+    return plan
+
+
+def weight_scales(w):
+    """One symmetric int8 scale per output channel: max |w| over (cin, kh, kw) / 127 (1.0 for an all-zero channel)."""
+    s = w.abs().amax(dim=(1, 2, 3)) / 127
+    return torch.where(s == 0, torch.ones_like(s), s)
+
+
 def run(model, x, act_scales=None, record=None):
     """Interpret the graph on `x` (N, 3, H, W) float32 in [0, 1] and return the output tensor.
 
-    act_scales: conv output name -> activation scale; when given, every Conv2d runs with its input and its
-    weights fake-quantised to symmetric int8 (weight scale per layer: max |w| / 127), the rest stays float.
+    act_scales: conv output name -> activation scale; when given, the Conv2d ops run as int8_plan says: input
+    quantised with that scale and weights with one scale per output channel (max |w| / 127), the rest stays float.
     record: dict that receives conv output name -> max |conv input| (calibration)."""
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     h, consts = model.header, model.on(x.device)
+    plan = int8_plan(model) if act_scales is not None else {}
     h0, w0 = x.shape[-2:]
     last = {}
     for i, op in enumerate(h["ops"]):
@@ -171,9 +239,11 @@ def run(model, x, act_scales=None, record=None):
             b = consts[op["bias"]] if op.get("bias") else None
             if record is not None:
                 record[op["out"]] = max(record.get(op["out"], 0.0), float(args[0].abs().max()))
-            if act_scales is not None:
-                ws = float(w.abs().max()) / 127 or 1.0
-                args[0], w = _fake_quant(args[0], act_scales[op["out"]]), _fake_quant(w, ws)
+            q_in, q_w = plan.get(op["out"], (False, False))
+            if q_in:
+                args[0] = _fake_quant(args[0], act_scales[op["out"]])
+            if q_w:
+                w = _fake_quant(w, weight_scales(w)[:, None, None, None])
             y = F.conv2d(args[0], w, b, op["stride"], op["pad"], op["dilation"], op["groups"])
         elif kind == "PixelShuffle":
             y = F.pixel_shuffle(args[0], op["r"])

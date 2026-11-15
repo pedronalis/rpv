@@ -9,6 +9,7 @@ for the networks), never from the interpreter in rpvnn.py, which only has to rep
 """
 import hashlib
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -58,6 +59,9 @@ def op_cases():
     conv_case("conv3x3_nobias_7x5", (1, 3, 7, 5), 4, 3, bias=False, pad=1)
     conv_case("conv3x3_bias_1x1", (1, 3, 1, 1), 4, 3, pad=1)
     conv_case("conv3x3_bias_1x6", (1, 3, 1, 6), 2, 3, pad=1)
+    conv_case("conv3x3_32to32_67x131", (1, 32, 67, 131), 32, 3, pad=1)   # H x W; wider than any SIMD block
+    conv_case("conv5x5_bias_11x9", (1, 3, 11, 9), 4, 5, pad=2)
+    conv_case("conv1x1_pad1_7x5", (1, 3, 7, 5), 4, 1, pad=1)
     conv_case("conv3x3_stride2_9x7", (1, 3, 9, 7), 4, 3, stride=2, pad=1)
     conv_case("conv3x3_dilation2_8x11", (1, 3, 8, 11), 4, 3, pad=2, dilation=2)
     conv_case("conv3x3_groups2_6x5", (1, 4, 6, 5), 6, 3, pad=1, groups=2)
@@ -98,6 +102,17 @@ def op_cases():
         add(f"unshuffle_shuffle_crop_r{r}_{shape[2]}x{shape[3]}",
             [{"op": "PixelUnshuffle", "in": ["input"], "out": "u", "r": r},
              {"op": "PixelShuffle", "in": ["u"], "out": "y", "r": r}], {}, shape, lambda x: x, 1, True)
+    # scale 2 as the trained SPANF3 does it: unshuffle r=2 (padded on odd sizes), a body, shuffle r=4, crop to 2H x 2W
+    body = rand("u2body", 48, 12, 1, 1, scale=0.3)
+    for shape in ((1, 3, 7, 5), (1, 3, 8, 6)):
+        def ref(x, body=body):
+            p = F.pad(x, (0, -x.shape[3] % 2, 0, -x.shape[2] % 2), mode="reflect")
+            y = F.pixel_shuffle(F.conv2d(F.pixel_unshuffle(p, 2), body), 4)
+            return y[..., :2 * x.shape[2], :2 * x.shape[3]]
+        add(f"unshuffle2_conv_shuffle4_crop_scale2_{shape[2]}x{shape[3]}",
+            [{"op": "PixelUnshuffle", "in": ["input"], "out": "u", "r": 2},
+             conv_op("u", "v", 12, 48, 1, bias=False), {"op": "PixelShuffle", "in": ["v"], "out": "y", "r": 4}],
+            {"v.w": body}, shape, ref, 2, True)
     return cases
 
 
@@ -115,6 +130,72 @@ def net_cases():
                 if isinstance(m, torch.nn.Conv2d) and key.endswith("att_conv"):
                     m.weight.copy_(rand(f"att{letter}{key}", *m.weight.shape, scale=0.1))
         cases.append((f"net_{letter}_64x48", net, config))
+    return cases
+
+
+def _valid_base(**changes):
+    """ops, tensors, header fields of a small valid model: Conv 3->4 3x3, relu, Conv 4->3 3x3."""
+    ops = [conv_op("input", "c1", 3, 4, 3, pad=1), {"op": "Act", "in": ["c1"], "out": "a1", "kind": "relu"},
+           conv_op("a1", "output", 4, 3, 3, pad=1)]
+    tensors = {"c1.w": rand("rj1w", 4, 3, 3, 3), "c1.b": rand("rj1b", 4), "output.w": rand("rj2w", 3, 4, 3, 3),
+               "output.b": rand("rj2b", 3), "k": rand("rjk", 3)}
+    return ops, tensors, {"inputs": ["input"], "outputs": ["output"], "scale": 1} | changes
+
+
+def _pack(ops, tensors, inputs, outputs, scale):
+    return rpvnn.pack(ops, {k: v.numpy() for k, v in tensors.items()}, inputs, outputs, scale, NO_MANIFEST)
+
+
+def _rewrite_header(data, mutate):
+    """Apply `mutate(header)` to the JSON header of a packed file, keeping its size (the header has slack)."""
+    (hlen,) = struct.unpack_from("<I", data, 8)
+    header = json.loads(data[12:12 + hlen])
+    mutate(header)
+    text = json.dumps(header, separators=(",", ":")).encode()
+    assert len(text) <= hlen, "header grew"
+    return data[:12] + text.ljust(hlen, b" ") + data[12 + hlen:]
+
+
+def reject_cases():
+    """(name, reason, file bytes): one invalid model per parse-time check; every one must be refused."""
+    cases = []
+
+    def graph(name, reason, edit, **changes):
+        ops, tensors, head = _valid_base(**changes)
+        edit(ops, tensors, head)
+        cases.append((name, reason, _pack(ops, tensors, head["inputs"], head["outputs"], head["scale"])))
+
+    graph("duplicate_output_name", "two ops produce the same output name", lambda o, t, h: o[1].update(out="c1"))
+    graph("output_name_is_tensor", "an op output has the name of a constant tensor",
+          lambda o, t, h: o[1].update(out="k"))
+    graph("output_consumed", "the model output is read by a later op",
+          lambda o, t, h: o.append({"op": "Act", "in": ["output"], "out": "after", "kind": "relu"}))
+    graph("constant_first_operand", "Add with a constant as its first operand",
+          lambda o, t, h: o.insert(2, {"op": "Add", "in": ["k", "a1"], "out": "bad"}))
+    graph("constant_in_act", "a constant used as the input of Act",
+          lambda o, t, h: o.insert(2, {"op": "Act", "in": ["k"], "out": "bad", "kind": "relu"}))
+    graph("groups_not_dividing_cin", "cin % groups != 0",
+          lambda o, t, h: (o[0].update(groups=2), t.update({"c1.w": rand("rjg", 4, 2, 3, 3)})))
+    graph("groups_not_dividing_cout", "cout % groups != 0",
+          lambda o, t, h: (o[0].update(groups=3, cout=4), t.update({"c1.w": rand("rjg", 4, 1, 3, 3)})))
+    graph("cin_is_not_the_input_channels", "cin differs from the channel count of the input",
+          lambda o, t, h: (o[2].update(cin=2), t.update({"output.w": rand("rjc", 3, 2, 3, 3)})))
+    graph("two_inputs", "two model inputs", lambda o, t, h: h.update(inputs=["input", "second"]))
+    graph("two_outputs", "two model outputs", lambda o, t, h: h.update(outputs=["output", "a1"]))
+    graph("scale_3", "scale is neither 1 nor 2", lambda o, t, h: None, scale=3)
+    graph("scale_true", "scale is the JSON boolean true, not the integer 1", lambda o, t, h: None, scale=True)
+    graph("scale_float", "scale is the JSON number 1.0, not the integer 1", lambda o, t, h: None, scale=1.0)
+    ops, tensors, head = _valid_base()
+    good = _pack(ops, tensors, head["inputs"], head["outputs"], head["scale"])
+    cases.append(("trailing_bytes", "bytes after the last tensor", good + b"\0"))
+
+    def tensor_offset(h, value):
+        h["tensors"][-1]["offset"] = value
+    last = json.loads(good[12:12 + struct.unpack_from("<I", good, 8)[0]])["tensors"][-1]["offset"]
+    cases.append(("offset_not_aligned", "a tensor offset that is not a multiple of 256",
+                  _rewrite_header(good, lambda h: tensor_offset(h, last + 4))))
+    cases.append(("offset_beyond_file", "a tensor that ends beyond the file",
+                  _rewrite_header(good, lambda h: tensor_offset(h, (len(good) // 256 + 4) * 256))))
     return cases
 
 
@@ -138,13 +219,22 @@ def generate(out):
         for name, ops, consts, shape, ref, scale, crop in op_cases():
             x = rand(name + "x", *shape, scale=2.0 if name.startswith("act_") else 1.0)
             data = rpvnn.pack(ops, {k: v.numpy() for k, v in consts.items()}, ["input"], [ops[-1]["out"]], scale,
-                              NO_MANIFEST, crop)
+                              NO_MANIFEST, crop, input_channels=shape[1])
             index.append(write_case(root, name, data, x, ref(x), {"kind": "op"}))
         for name, net, config in net_cases():
             data = export.pack_net(net, config, NO_MANIFEST)
-            x = torch.rand(1, 3, 48, 64, generator=gen(name))
-            index.append(write_case(root, name, data, x, net(x), {"kind": "network"}))
-    (root / "index.json").write_text(json.dumps({"format": "lab/nn/FORMAT.md", "vectors": index}, indent=1))
+            for w_, h_ in ((64, 48), (37, 53)):   # even, and odd sizes that run the reflection padding and the crop
+                vname = name.replace("64x48", f"{w_}x{h_}")
+                x = torch.rand(1, 3, h_, w_, generator=gen(vname))
+                index.append(write_case(root, vname, data, x, net(x), {"kind": "network"}))
+        rejects = []
+        for name, reason, data in reject_cases():
+            (root / "reject").mkdir(exist_ok=True)
+            (root / "reject" / f"{name}.rpvnn").write_bytes(data)
+            rejects.append({"name": name, "file": f"reject/{name}.rpvnn", "reason": reason,
+                            "model_sha256": hashlib.sha256(data).hexdigest()})
+    (root / "index.json").write_text(json.dumps({"format": "lab/nn/FORMAT.md", "vectors": index, "reject": rejects},
+                                                indent=1))
     return index
 
 
@@ -161,12 +251,26 @@ def check(out):
     return result
 
 
+def check_rejects(out):
+    """Every file in reject/ must be refused by the parser; returns {name: error text}."""
+    root, result = Path(out), {}
+    for r in json.loads((root / "index.json").read_text())["reject"]:
+        try:
+            rpvnn.read(root / r["file"])
+        except rpvnn.FormatError as e:
+            result[r["name"]] = str(e)
+        else:
+            raise AssertionError(f"{r['name']} was accepted")
+    return result
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     index = generate(sys.argv[1])
     size = sum(f.stat().st_size for f in Path(sys.argv[1]).rglob("*") if f.is_file())
     worst = check(sys.argv[1])
+    refused = check_rejects(sys.argv[1])
     print(f"{len(index)} vectors, {size / 1e6:.2f} MB, worst relative error through the interpreter "
-          f"{max(worst.values()):.2e} ({max(worst, key=worst.get)})")
+          f"{max(worst.values()):.2e} ({max(worst, key=worst.get)}); {len(refused)} invalid files all refused")
     raise SystemExit(0 if max(worst.values()) <= 1e-5 else 1)
