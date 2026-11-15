@@ -2,6 +2,8 @@
 use crate::{Error, Result};
 mod chroma;
 pub use chroma::chroma_guided;
+mod dering;
+pub use dering::dering;
 pub mod grain;
 pub mod level;
 
