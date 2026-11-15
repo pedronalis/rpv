@@ -102,16 +102,6 @@ impl ChunkedPlane {
     pub fn at(&self, x: usize, y: usize) -> u16 {
         self.row(y)[x]
     }
-
-    /// A flat copy of the plane (used by film grain synthesis).
-    pub fn to_plane(&self) -> Plane {
-        let mut p = Plane::new(self.width, self.height);
-        for y in 0..self.height {
-            p.data[y * self.width..(y + 1) * self.width]
-                .copy_from_slice(&self.row(y)[..self.width]);
-        }
-        p
-    }
 }
 
 impl Rows for ChunkedPlane {

@@ -1657,6 +1657,7 @@ dependencies = [
  "rpv-av1",
  "rpv-bridge",
  "rpv-core",
+ "rpv-image",
 ]
 
 [[package]]
@@ -1996,6 +1997,7 @@ dependencies = [
  "rpv-core",
  "rpv-h264",
  "rpv-hevc",
+ "rpv-image",
  "rpv-mkv",
  "rpv-mp4",
  "rpv-ts",
