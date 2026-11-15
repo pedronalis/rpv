@@ -47,8 +47,10 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                         );
                         assert_eq!(output, retained);
                         let packed = packed.unwrap();
-                        // Cleanup feeds the later stages through UNORM16 and its own cap.
-                        let tolerance = if clean { 0.1 } else { 0.012 };
+                        // Cleanup feeds the later stages through UNORM16 and its own cap. Without
+                        // it the budget is one UNORM16 step (0.0156 codes10): the GPU's f32 result
+                        // can land one step from the f64 reference before a later stage reads it.
+                        let tolerance = if clean { 0.1 } else { 0.02 };
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
