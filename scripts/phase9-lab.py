@@ -69,6 +69,9 @@ class TrainerFailed(RuntimeError):
     pass
 
 
+CANCELLED = []  # signal numbers received; set by the handlers installed in main()
+
+
 # ---- checkpoints -----------------------------------------------------------------------------------------
 
 def valid_state(path):
@@ -168,6 +171,9 @@ class RealEnv:
     def paused(self):
         return PAUSE.exists()
 
+    def cancelled(self):
+        return CANCELLED
+
     def acquire_lock(self):
         lock = LOCK.open('a+')
         try:
@@ -184,7 +190,19 @@ class RealEnv:
     sleep = staticmethod(time.sleep)
 
     def start_trainer(self, config, lock, log):
-        return Trainer(config, lock, log)
+        return Trainer(chunk_config(config), lock, log)
+
+
+def chunk_config(config):
+    """The pinned trainer reseeds the epoch identically on every resume; a seed tied to the resume point
+    gives each chunk its own data order."""
+    text = config.read_text()
+    experiment = RUNS / re.search(r'^name:\s*(\S+)', text, re.M).group(1)
+    resume = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
+    seeded = re.sub(r'^manual_seed:.*$', f'manual_seed: {1024 + resume}', text, flags=re.M)
+    path = RUNS / f'{experiment.name}.chunk.yml'
+    path.write_text(seeded)
+    return path
 
 
 def unavailable(env):
@@ -192,6 +210,8 @@ def unavailable(env):
     latches = env.latched()
     if latches:
         raise GpuFault('latch present: ' + ', '.join(map(str, latches)))
+    if env.cancelled():
+        return f'signal {env.cancelled()[0]} received'
     if env.paused():
         return 'pause requested'
     try:
@@ -211,6 +231,14 @@ def unavailable(env):
 
 # ---- the trainer process ---------------------------------------------------------------------------------
 
+def die_with_parent():
+    """Runs in the child before exec: the kernel SIGKILLs the trainer if the guard dies, even by SIGKILL."""
+    import ctypes
+    ctypes.CDLL('libc.so.6', use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+    if os.getppid() == 1:
+        os._exit(1)
+
+
 class Trainer:
     """The trainer inside its own scope: nice 19, four CPUs, a memory limit. The lock descriptor is inherited
     so the lock outlives this guard if it is killed."""
@@ -220,11 +248,13 @@ class Trainer:
         python = LAB / '.venv/bin/python'
         command = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit=' + self.unit,
                    '--property=CPUQuota=400%', '--property=MemoryMax=10G', '--property=MemorySwapMax=0',
+                   f'--property=RuntimeMaxSec={int(CHUNK_SECONDS + 60)}',
                    'nice', '-n', '19', 'taskset', '-c', '0-3',
                    str(python), str(LAB / 'run_trainer.py'), '-opt', str(config), '--auto_resume']
         self.log = open(log, 'ab')
         self.child = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
-                                      pass_fds=(lock.fileno(),), cwd=LAB / 'trainer')
+                                      preexec_fn=die_with_parent, pass_fds=(lock.fileno(),),
+                                      cwd=LAB / 'trainer')
 
     def poll(self):
         return self.child.poll()
@@ -236,13 +266,36 @@ class Trainer:
             pass
 
     def kill(self):
-        subprocess.run(['systemctl', '--user', 'kill', '--signal=SIGKILL', '--kill-whom=all', self.unit],
-                       capture_output=True, timeout=5)
+        """SIGKILL the whole scope (workers included). A systemctl that hangs must not leave the child alive."""
+        try:
+            subprocess.run(['systemctl', '--user', 'kill', '--signal=SIGKILL', '--kill-whom=all', self.unit],
+                           capture_output=True, timeout=5)
+        except (subprocess.SubprocessError, OSError):
+            pass
         try:
             self.child.kill()
         except ProcessLookupError:
             pass
-        self.child.wait(timeout=5)
+        try:
+            self.child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def cleanup(self):
+        """Runs on every exit path: kill what is left and confirm the scope is empty before the lock is released."""
+        self.kill()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                populated = offscreen.scope_populated(self.unit)
+            except (subprocess.SubprocessError, OSError, RuntimeError):
+                populated = True
+            if not populated:
+                return
+            if time.monotonic() > deadline:
+                raise RuntimeError('trainer scope still populated: ' + self.unit)
+            self.kill()
+            time.sleep(0.1)
 
     def wait(self, timeout):
         try:
@@ -289,18 +342,19 @@ def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUN
                 break
             try:
                 watch.check()
+                reason = unavailable(env)
+                if not reason and env.now() - started >= chunk_seconds:
+                    reason, state = 'time slice used', 'chunk'
+                else:
+                    state = 'yield'
             except GpuFault:
-                child.kill()
                 raise
-            reason = unavailable_or_kill(env, child)
+            except Exception as error:  # a check that cannot run is a stop, never a trainer left alive
+                reason, state = f'check failed: {error!r}', 'yield'
             if reason:
                 stop_trainer(env, child)
                 prepare_resume(experiment)
-                return 'yield', reason
-            if env.now() - started >= chunk_seconds:
-                stop_trainer(env, child)
-                prepare_resume(experiment)
-                return 'chunk', 'time slice used'
+                return state, reason
         watch.check()
         prepare_resume(experiment)
         latest = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
@@ -310,16 +364,14 @@ def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUN
             raise TrainerFailed(f'trainer ended by itself at {latest} of {total_iterations}')
         raise TrainerFailed(f'trainer exited with {code}; last complete checkpoint {latest}')
     finally:
-        prune(experiment)
-        lock.close()
-
-
-def unavailable_or_kill(env, child):
-    try:
-        return unavailable(env)
-    except GpuFault:
-        child.kill()
-        raise
+        try:
+            if child is not None:
+                child.cleanup()
+        finally:
+            try:
+                prune(experiment)
+            finally:
+                lock.close()
 
 
 # ---- commands --------------------------------------------------------------------------------------------
@@ -356,6 +408,7 @@ def train(model, env=None, chunk_seconds=CHUNK_SECONDS):
     log = RUNS / f'rpv-{model}.guard.log'
     while True:
         if max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0]) >= total:
+            report('done', model, 'all iterations saved')
             print(f'{model}: done', flush=True)
             return 0
         try:
@@ -367,6 +420,10 @@ def train(model, env=None, chunk_seconds=CHUNK_SECONDS):
         except TrainerFailed as error:
             print(error, file=sys.stderr)
             report('failed', model, str(error))
+            return 1
+        except Exception as error:
+            print('guard error:', repr(error), file=sys.stderr)
+            report('error', model, repr(error))
             return 1
         report(state, model, detail)
         print(f'{model}: {state} ({detail})', flush=True)
@@ -418,6 +475,9 @@ def measure(model, iterations, env=None):
     except (GpuFault, TrainerFailed) as error:
         print('measurement failed:', error, file=sys.stderr)
         return EXIT_FAULT if isinstance(error, GpuFault) else 1
+    except Exception as error:
+        print('measurement failed:', repr(error), file=sys.stderr)
+        return 1
     if state != 'done':
         print(f'measurement pending: {detail}')
         return EXIT_YIELD
@@ -455,6 +515,8 @@ def main(argv):
         return status()
     if len(argv) < 2 or argv[1] not in MODELS:
         raise SystemExit('model must be one of A B C D')
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
     if argv[0] == 'train':
         return train(argv[1])
     iterations = int(argv[argv.index('--iterations') + 1]) if '--iterations' in argv else 500

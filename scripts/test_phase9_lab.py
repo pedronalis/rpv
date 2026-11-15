@@ -2,7 +2,9 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
+from unittest import mock
 import zipfile
 
 spec = importlib.util.spec_from_file_location('lab', Path(__file__).with_name('phase9-lab.py'))
@@ -41,14 +43,9 @@ class FakeLock:
         return -1
 
 
-class FakeWatch:
-    def __init__(self, env):
-        self.env = env
-
-    def check(self):
-        if self.env.xid:
-            self.env.latched_by_watch = True
-            raise lab.GpuFault('Xid 79 test')
+def offscreen_watch(env):
+    """The real KernelWatch; its journal is the fake one patched in by Base."""
+    return lab.offscreen.KernelWatch()
 
 
 class FakeTrainer:
@@ -59,6 +56,7 @@ class FakeTrainer:
         self.code = None
         self.interrupted = False
         self.killed = False
+        self.cleaned = False
         self.iteration = max([i for i in lab.saved_iterations(experiment)] or [0])
         self.ticks = 0
 
@@ -86,6 +84,13 @@ class FakeTrainer:
         self.killed = True
         self.code = -9
 
+    def cleanup(self):
+        self.cleaned = True
+        if self.env.scope_stuck:
+            raise RuntimeError('trainer scope still populated')
+        if self.code is None:
+            self.kill()
+
 
 class FakeEnv:
     def __init__(self, experiment, total=3000):
@@ -103,6 +108,10 @@ class FakeEnv:
         self.every = 3
         self.ignore_interrupt = False
         self.clock = 0.0
+        self.signals = []
+        self.scope_stuck = False
+        self.raises = None       # exception raised by the next player_active() call
+        self.latch_paths = []
         self.hooks = []          # callables run on every sleep: hook(clock)
         self.locks, self.trainers = [], []
 
@@ -115,13 +124,18 @@ class FakeEnv:
         return self.isolated
 
     def player_active(self):
+        if self.raises:
+            raise self.raises
         return self.player
+
+    def cancelled(self):
+        return self.signals
 
     def timing_pending(self):
         return self.timing
 
     def latched(self):
-        return self.latches
+        return self.latches + [p for p in self.latch_paths if p.exists()]
 
     def paused(self):
         return self.pause
@@ -133,7 +147,7 @@ class FakeEnv:
         return self.locks[-1]
 
     def kernel_watch(self):
-        return FakeWatch(self)
+        return offscreen_watch(self)
 
     def now(self):
         return self.clock
@@ -148,16 +162,43 @@ class FakeEnv:
         return self.trainers[-1]
 
 
+XID = 'NVRM: Xid (PCI:0000:01:00): 79, pid=1, GPU has fallen off the bus.'
+
+
 class Base(unittest.TestCase):
+    """Every path the guard writes is a temporary one: nothing here touches lab/nn/trainer or target/phase9."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.experiment = Path(self.tmp.name) / 'rpv-C'
-        self.env = FakeEnv(self.experiment)
         self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.runs = root / 'runs'
+        self.runs.mkdir()
+        (root / 'C.yml').write_text('name: rpv-C\nmanual_seed: 1024\ntotal_iter: 3000\nsave_checkpoint_freq: 1000\n')
+        self.experiment = self.runs / 'rpv-C'
+        self.env = FakeEnv(self.experiment)
+        self.env.latch_paths = [root / 'main/target/GPU-XID-STOP', root / 'hypr/run/XID-ALERT']
+        self.rows = [dict(MESSAGE='boot', __CURSOR='c1')]
+        self.journal_error = None
+        for target, value in ((lab, dict(RUNS=self.runs, OUT=root / 'out', PAUSE=root / 'PAUSE',
+                                         config_path=lambda model: root / 'C.yml')),
+                              (lab.offscreen, dict(LOCK=root / 'hypr/.gpu.lock', ROOT=root / 'main',
+                                                   journal_records=self.journal))):
+            for name, new in value.items():
+                patcher = mock.patch.object(target, name, new)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        self.assertNotIn('lab/nn/trainer', str(lab.RUNS.parent.parent))
+        self.assertTrue(str(lab.OUT).startswith(self.tmp.name))
+
+    def journal(self, cursor=None):
+        if self.journal_error:
+            raise self.journal_error
+        return self.rows[int(cursor[1:]) if cursor else 0:]
 
     def chunk(self, **kwargs):
-        return lab.run_chunk(self.env, Path('cfg.yml'), self.experiment, self.env.total, Path(self.tmp.name) / 'log',
-                             **kwargs)
+        return lab.run_chunk(self.env, self.runs / 'rpv-C.chunk.yml', self.experiment, self.env.total,
+                             Path(self.tmp.name) / 'log', **kwargs)
 
 
 class Admission(Base):
@@ -193,6 +234,9 @@ class Admission(Base):
         self.assertEqual(self.chunk()[0], 'yield')
         self.assertEqual(self.env.trainers, [])
 
+
+
+class MainCheckout(unittest.TestCase):
     def test_guards_resolve_the_main_checkout_through_git(self):
         self.assertEqual(lab.phase3.ROOT, lab.MAIN)
         self.assertEqual(lab.offscreen.ROOT, lab.MAIN)
@@ -260,59 +304,138 @@ class Chunks(Base):
         self.assertTrue(self.env.locks[0].closed)
 
     def test_train_runs_chunk_after_chunk_until_done(self):
-        self.env.total, self.env.every = 600, 400   # one 15-minute chunk cannot finish 600 iterations... see below
-        calls = []
+        self.env.total, self.env.every = 3000, 100
         original = lab.run_chunk
+        calls = []
 
-        def chunked(env, config, experiment, total, log, chunk_seconds=lab.CHUNK_SECONDS):
+        def short(env, config, experiment, total, log, chunk_seconds=lab.CHUNK_SECONDS):
             calls.append(chunk_seconds)
             return original(env, config, experiment, total, log, chunk_seconds=10)
 
-        lab.run_chunk = chunked
-        self.addCleanup(setattr, lab, 'run_chunk', original)
-        original_report = lab.report
-        lab.report = lambda *a: None
-        self.addCleanup(setattr, lab, 'report', original_report)
-        original_config, original_runs = lab.config_path, lab.RUNS
-        lab.config_path = lambda model: Path(self.tmp.name) / 'C.yml'
-        (Path(self.tmp.name) / 'C.yml').write_text('total_iter: 3000\n')
-        lab.RUNS = Path(self.tmp.name)
-        self.addCleanup(setattr, lab, 'config_path', original_config)
-        self.addCleanup(setattr, lab, 'RUNS', original_runs)
-        self.env.total, self.env.every = 3000, 100
-        self.assertEqual(lab.train('C', self.env), 0)
+        with mock.patch.object(lab, 'run_chunk', short):
+            self.assertEqual(lab.train('C', self.env), 0)
         self.assertGreaterEqual(len(calls), 2)
         self.assertEqual(len(self.env.locks), len(calls))
         self.assertTrue(all(lock.closed for lock in self.env.locks))
+        self.assertEqual(json.loads((lab.OUT / 'C-last.json').read_text())['state'], 'done')
 
 
 class Faults(Base):
-    def test_new_xid_latches_kills_and_is_not_75(self):
+    def test_new_xid_goes_through_the_real_watch_and_latches(self):
         def hook(env):
-            if env.clock >= 6:
-                env.xid = True
+            if env.clock >= 6 and len(self.rows) == 1:
+                self.rows.append(dict(MESSAGE=XID, __CURSOR='c2'))
         self.env.hooks.append(hook)
         with self.assertRaises(lab.GpuFault):
             self.chunk()
-        self.assertTrue(self.env.trainers[0].killed)
-        self.assertTrue(self.env.latched_by_watch)
+        trainer = self.env.trainers[0]
+        self.assertTrue(trainer.killed and trainer.cleaned)
         self.assertTrue(self.env.locks[0].closed)
-
-    def test_xid_through_train_exits_3(self):
-        self.env.xid = True
-        original = (lab.config_path, lab.RUNS, lab.report)
-        lab.config_path = lambda model: Path(self.tmp.name) / 'C.yml'
-        (Path(self.tmp.name) / 'C.yml').write_text('total_iter: 3000\n')
-        lab.RUNS, lab.report = Path(self.tmp.name), lambda *a: None
-        self.addCleanup(lambda: (setattr(lab, 'config_path', original[0]), setattr(lab, 'RUNS', original[1]),
-                                 setattr(lab, 'report', original[2])))
+        for latch in self.env.latch_paths:                  # written by the real latch_fault
+            self.assertIn('Xid', latch.read_text())
+        with self.assertRaises(lab.GpuFault):               # and every later call refuses, it is not a yield
+            lab.unavailable(self.env)
         self.assertEqual(lab.train('C', self.env), lab.EXIT_FAULT)
+        self.assertEqual(json.loads((lab.OUT / 'C-last.json').read_text())['state'], 'fault')
 
     def test_a_crash_is_reported_not_swallowed(self):
         self.env.die_after = 2
         with self.assertRaises(lab.TrainerFailed):
             self.chunk()
         self.assertTrue(self.env.locks[0].closed)
+
+
+class Containment(Base):
+    """The trainer never outlives the guard: signal, a failing check, a stuck kill, a scope that will not empty."""
+
+    def test_each_signal_stops_on_a_checkpoint_and_exits_75(self):
+        for number in (signal_number('SIGINT'), signal_number('SIGTERM'), signal_number('SIGHUP')):
+            with self.subTest(number):
+                self.setUp()
+                self.env.hooks.append(lambda env, n=number: env.clock >= 6 and not env.signals and env.signals.append(n))
+                self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+                trainer = self.env.trainers[0]
+                self.assertTrue(trainer.interrupted and trainer.cleaned)
+                self.assertTrue(self.env.locks[0].closed)
+                self.assertTrue(lab.checkpoint_ok(self.experiment, max(lab.saved_iterations(self.experiment))))
+                state = json.loads((lab.OUT / 'C-last.json').read_text())
+                self.assertEqual((state['state'], number in (2, 15, 1)), ('yield', True))
+                self.assertIn('signal', state['detail'])
+
+    def test_signal_before_the_trainer_starts_never_starts_it(self):
+        self.env.signals.append(15)
+        self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+        self.assertEqual(self.env.trainers, [])
+
+    def test_a_check_that_raises_stops_the_trainer_and_exits_75(self):
+        for error in (KeyError('pid'), ValueError('bad json'), subprocess.TimeoutExpired('journalctl', 2),
+                      RuntimeError('kernel journal unavailable')):
+            with self.subTest(error):
+                self.setUp()
+                self.env.hooks.append(lambda env, e=error: env.clock >= 6 and setattr(env, 'raises', e))
+                self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+                self.assertTrue(self.env.trainers[0].interrupted and self.env.trainers[0].cleaned)
+                self.assertTrue(self.env.locks[0].closed)
+                state = json.loads((lab.OUT / 'C-last.json').read_text())
+                self.assertIn(type(error).__name__, state['detail'])
+
+    def test_a_failing_journal_is_a_stop_too(self):
+        self.env.hooks.append(lambda env: env.clock >= 6 and setattr(self, 'journal_error', OSError('journalctl')))
+        self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+        self.assertTrue(self.env.trainers[0].cleaned and self.env.locks[0].closed)
+
+    def test_scope_that_will_not_empty_is_reported_and_state_written(self):
+        self.env.scope_stuck = True
+        self.env.hooks.append(lambda env: env.clock >= 6 and env.signals.append(15))
+        self.assertEqual(lab.train('C', self.env), 1)
+        self.assertTrue(self.env.locks[0].closed)
+        state = json.loads((lab.OUT / 'C-last.json').read_text())
+        self.assertEqual(state['state'], 'error')
+        self.assertIn('scope', state['detail'])
+
+    def trainer_with(self, child, populated):
+        trainer = lab.Trainer.__new__(lab.Trainer)
+        trainer.unit, trainer.child = 'rpv-test.scope', child
+        return trainer
+
+    def test_kill_that_times_out_still_kills_the_child(self):
+        child = mock.Mock()
+        child.wait.side_effect = [subprocess.TimeoutExpired('x', 5), 0]
+        trainer = self.trainer_with(child, None)
+        with mock.patch.object(lab.subprocess, 'run', side_effect=subprocess.TimeoutExpired('systemctl', 5)):
+            trainer.kill()                                   # neither the hung systemctl nor a slow wait raises
+        child.kill.assert_called()
+
+    def test_cleanup_waits_for_the_scope_to_empty_and_fails_when_it_does_not(self):
+        trainer = self.trainer_with(mock.Mock(), None)
+        answers = iter([True, True, False])
+        with mock.patch.object(lab.subprocess, 'run'), \
+                mock.patch.object(lab.offscreen, 'scope_populated', lambda unit: next(answers)):
+            trainer.cleanup()
+        with mock.patch.object(lab.subprocess, 'run'), mock.patch.object(lab.time, 'sleep'), \
+                mock.patch.object(lab.offscreen, 'scope_populated', lambda unit: True), \
+                mock.patch.object(lab.time, 'monotonic', side_effect=[0, 1, 99, 100, 101]):
+            with self.assertRaises(RuntimeError):
+                trainer.cleanup()
+
+    def test_scope_properties_and_parent_death(self):
+        source = (Path(__file__).with_name('phase9-lab.py')).read_text()
+        self.assertIn('RuntimeMaxSec={int(CHUNK_SECONDS + 60)}', source)
+        self.assertIn('preexec_fn=die_with_parent', source)
+
+    def test_every_chunk_gets_its_own_seed(self):
+        write_checkpoint(self.experiment, 1000)
+        write_checkpoint(self.experiment, 2000)
+        config = lab.chunk_config(Path(self.tmp.name) / 'C.yml')
+        self.assertIn('manual_seed: 3024', config.read_text())
+        self.assertEqual(config.parent, self.runs)
+        write_checkpoint(self.experiment, 3000)
+        self.assertIn('manual_seed: 4024', lab.chunk_config(Path(self.tmp.name) / 'C.yml').read_text())
+
+
+def signal_number(name):
+    import signal
+    return int(getattr(signal, name))
 
 
 class Checkpoints(Base):
