@@ -122,7 +122,7 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
     let title = fit(title, &style, room, measure);
     p.text(style, &title, x, baseline, p.v(-0.012 * 124.0));
 
-    // `.go`: play, the 600 px line with its dot, "01:04 / 23:17".
+    // `.go`: play, the 600 px line (no position dot), "01:04 / 23:17".
     let center = y(p, 1342.0);
     p.icon(icons::PLAY, p.v(86.0), center, 76.0, 3.0);
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
@@ -132,13 +132,6 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, measure: &mut Measure) {
         p.fill(left, top, left + line, bottom, rgba(132, 132, 132, 0.58));
         let at = left + line * (recent.position / duration).clamp(0.0, 1.0) as f32;
         p.fill(left, top, at, bottom, white(1.0));
-        let dot = p.v(24.0).round() as u32;
-        p.shape(Shape::circle(
-            at.round() as i32,
-            center.round() as i32,
-            dot,
-            white(1.0),
-        ));
         let style = p.style(60.0, 380.0, white(1.0)).opsz(72.0);
         let elapsed = time_text(recent.position, Some(duration));
         let x = p.v(828.0);
