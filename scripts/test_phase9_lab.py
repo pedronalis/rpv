@@ -17,7 +17,7 @@ def write_checkpoint(experiment, iteration, torn=None):
     header = json.dumps({'w': {'dtype': 'F32', 'shape': [4], 'data_offsets': [0, 16]}}).encode()
     safetensors = len(header).to_bytes(8, 'little') + header + bytes(16)
     for folder, name, body in (('models', f'net_g_ema_{iteration}.safetensors', safetensors),
-                               ('resume_models', f'net_g_{iteration}.safetensors', safetensors),
+                               ('models/resume_models', f'net_g_{iteration}.safetensors', safetensors),
                                ('training_states', f'{iteration}.state', None)):
         path = experiment / folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +327,7 @@ class Checkpoints(Base):
         self.assertEqual(len(list((self.experiment / 'quarantine').iterdir())), 3)
 
     def test_every_part_of_the_triple_is_checked(self):
-        for torn in ('models', 'resume_models', 'training_states'):
+        for torn in ('models', 'models/resume_models', 'training_states'):
             with self.subTest(torn):
                 self.setUp()
                 write_checkpoint(self.experiment, 1000)
@@ -339,7 +339,7 @@ class Checkpoints(Base):
         write_checkpoint(self.experiment, 2000)
         (self.experiment / 'training_states/2000.state').unlink()
         self.assertEqual(lab.prepare_resume(self.experiment), 1000)
-        self.assertFalse((self.experiment / 'resume_models/net_g_2000.safetensors').exists())
+        self.assertFalse((self.experiment / 'models/resume_models/net_g_2000.safetensors').exists())
 
     def test_kill_during_the_chunk_then_next_chunk_resumes_from_the_valid_one(self):
         write_checkpoint(self.experiment, 1000)

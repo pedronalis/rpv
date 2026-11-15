@@ -55,9 +55,6 @@ train:
       loss_weight: 0.1
       test_y_channel: false
 
-val:
-  val_enabled: false
-
 logger:
   print_freq: 50
   save_checkpoint_freq: 1000

@@ -100,7 +100,7 @@ def valid_safetensors(path):
 
 def checkpoint_files(experiment, iteration):
     return [(experiment / 'models' / f'net_g_ema_{iteration}.safetensors', valid_safetensors),
-            (experiment / 'resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
+            (experiment / 'models/resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
             (experiment / 'training_states' / f'{iteration}.state', valid_state)]
 
 
@@ -108,7 +108,7 @@ def saved_iterations(experiment):
     """Iterations with any checkpoint file on disk (a kill can leave only some of the three)."""
     found = set()
     for folder, pattern in (('training_states', r'(\d+)\.state'), ('models', r'net_g_ema_(\d+)\.safetensors'),
-                            ('resume_models', r'net_g_(\d+)\.safetensors')):
+                            ('models/resume_models', r'net_g_(\d+)\.safetensors')):
         path = experiment / folder
         if path.is_dir():
             found.update(int(m.group(1)) for p in path.iterdir() if (m := re.fullmatch(pattern, p.name)))
@@ -307,7 +307,7 @@ def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUN
         if code == 0 and latest >= total_iterations:
             return 'done', f'iteration {latest}'
         if code == 0:
-            return 'chunk', f'trainer ended at {latest}'
+            raise TrainerFailed(f'trainer ended by itself at {latest} of {total_iterations}')
         raise TrainerFailed(f'trainer exited with {code}; last complete checkpoint {latest}')
     finally:
         prune(experiment)
