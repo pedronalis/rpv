@@ -1,3 +1,13 @@
+## Restauração nível 2 — em andamento (15/11)
+
+- **Plano:** `docs/plans/2026-11-15-restauro-nivel-2.md`, na branch `feat/restauro2` (worktree `~/dev/worktrees/rpv-restauro2`, base `main` 6411394; o instalado é `main` 1e50449 e a diferença é só este arquivo). Pesquisa: `docs/solutions/restauro2-pesquisa.md` na mesma branch; scripts e fontes da pesquisa em `target/restauro2/pesquisa/` do worktree.
+- **Aprovado pelo Pedro em 15/11:** as 11 etapas, treino nesta máquina com os Blu-rays dele (vale só para este plano), ~10 h de placa para o piloto, teto de agentes US$ 110. O treino longo (etapa 10) pede novo sim com o número medido no piloto.
+- **Etapa 1 (custo de camada na placa):** banco pronto e commitado (`crates/rpv-image-vk/examples/conv-bench.rs`, ee37f97): cada convolução das quatro redes do piloto como passe WGSL, fp32 e inteiro de 8 bits, um timestamp por camada. **Falta rodar:** as telas estavam apagadas e o guarda de tela devolve 75. Um job em segundo plano (`target/restauro2/run-conv-bench.sh`, espera até 6 h) roda a passada de validação e a medida quando o guarda liberar; resultado em `target/restauro2/conv-bench.json`, fim marcado em `conv-bench-done.txt`. Se a sessão cair, rodar o script de novo.
+- **Etapa 2 (contorno, `image-dering`):** entregue a um executor Sonnet (briefing: referência de CPU, passe no shader, chave, prova de placa escrita). A prova de placa, as 3 capturas e a instalação dependem das telas acordadas e ficam para depois da volta dele.
+- **Conferido para a etapa 3:** o `python3` do sistema já tem torch 2.10.0+cu128 com CUDA; `x264`, `x265` e `ffmpeg` do linuxbrew têm os dois codificadores; `/media/SSD` tem 82 GB livres (teto do laboratório: 25 GB); `/media/SSD/IA/rpv-nn/` ainda não existe.
+- **Gasto de agentes deste plano:** nenhuma rodada fechada ainda (teto US$ 110). Somar os transcritos antes de cada rodada nova.
+- **Próximo:** plano acima, etapa 1 (colher o `conv-bench.json` e aplicar a regra dos 10/14 ms) e etapa 2 (conferir a volta do executor, `placa.sh run`, capturas, instalar com a chave ligada).
+
 ## Imagem para arquivo comprimido (restauro) — fechado e juntado na `main` em 15/11
 
 - **Estado:** as sete etapas e a revisão independente passaram (2 achados, 2 corrigidos, 0 descartados); o portão final do despacho passou em 15/11 10:35. Colhido em 15/11 ~12h: recibo da placa (`etapa.sh 7`) e as 18 capturas (`restauro-captures-verify.py`) reconferidos verdes, regressão de seek da revisão verde. Merge local de `feat/restauro` na `main`, sem push. A árvore de crates da `main` é a mesma provada na placa (`378dd219…`). Worktree `rpv-restauro` removida; branch `feat/restauro` mantida.
