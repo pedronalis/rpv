@@ -140,7 +140,12 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
-        key.grain_model = model.is_some();
+        // The file's own grain, whatever the resynthesis key says: a scan that measured no
+        // grain has nothing to protect, so the contour cleanup keeps its full limits.
+        key.grain_model = self
+            .quality_grain_model
+            .as_ref()
+            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
         let replace = self
             .quality
             .as_ref()
