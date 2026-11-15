@@ -7,7 +7,7 @@ Branch `feat/restauro2`, worktree `~/dev/worktrees/rpv-restauro2`, base `main` 6
 
 ## Contratos
 
-**Ordem no estágio restore** (resolução da fonte, domínio codificado; `restore_planes` em `crates/rpv-image-vk/src/production.wgsl`): limpeza → contorno → rede 1× → chuvisco → deband → croma guiada → grão. A rede 2× é estágio próprio depois do restore e antes do modo 0; com ela o grão é somado por último, na resolução de saída.
+**Ordem no estágio restore** (resolução da fonte, domínio codificado; `restore_planes` em `crates/rpv-image-vk/src/production.wgsl`): limpeza → contorno → rede 1× → chuvisco → deband → croma guiada → grão. A rede 2× é estágio próprio depois do restore e antes do modo 0; com ela o grão é somado por último, na resolução de saída. Com a rede ligada (1× ou 2×), ela substitui a limpeza e o contorno: a rede é treinada e avaliada na imagem decodificada crua (decidido em 15/11 depois da revisão do laboratório).
 
 **Invariantes herdados** (plano `2026-11-14-imagem-arquivo-comprimido.md`): chaves desligadas = saída byte a byte igual à de hoje; parâmetro por quadro nunca em `graph::Settings`, chega por `prepare_frame` e entra em `image_quality::Key`; `BUDGET` de 256 MiB e o teste 4K intactos; toda frente tem referência de CPU em `crates/rpv-image/src/restore/` e teste em `crates/rpv-image/tests/`; prova de placa no alvo `crates/rpv-image-vk/tests/restore_gpu.rs` por `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`.
 
@@ -90,8 +90,13 @@ Teto US$ 110. Antes do plano: pesquisa US$ 13,49 (fora do teto, aprovada à part
 - Rodada 2 (etapa 3 parte A, Sonnet, worktree `~/dev/worktrees/rpv-restauro2-lab`, branch `feat/restauro2-lab`): US$ 5,93 na entrega; devolvida às 17:25 com a revisão (rodada 4).
 - Rodada 3 (revisão Opus alto da guarda e dos dados, só leitura): US$ 4,02. Um bloqueador (o treinador sobrevive à morte da guarda e fica com a placa), nove itens de lista; trava, códigos de saída, retomada, ordem de canais, croma e alinhamento conferidos sem defeito.
 - Rodada 4 (correção da rodada 3 + conjunto de treino novo, mesmo executor Sonnet): entregue 17:45 de 15/11; rodadas 2 e 4 somam US$ 10,43. Bloqueador corrigido (o treinador morre com a guarda; SIGTERM 3,8 s e SIGKILL 3,9 s conferidos), conjunto novo com 16 títulos, nenhum acima de 9,4%, 10.803 recortes, 4,05 GB.
-- Rodada 5 (etapa 3 parte B: exportação, avaliação, vetores e a quinta rede `E` = A com 40 canais; Sonnet médio): iniciada 18:00 de 15/11.
-- Total medido às 17:57 de 15/11: US$ 21,15 de 110 (etapa 2 US$ 6,70, laboratório US$ 10,43, revisão US$ 4,02).
+- Rodada 5 (etapa 3 parte B: exportação, avaliação, vetores e a quinta rede `E` = A com 40 canais; Sonnet médio): US$ 2,97, entregue 18:12 de 15/11 com os testes verdes.
+- Rodada 6 (revisão Opus alto da parte B, só leitura): US$ 3,55. Um bloqueador (o veredito do piloto misturava o filme de fora com os animes) e nove itens; o mais sério: a redução 2× dos dados de treino deslocava a croma em 1/4 de pixel, o que ensinaria as redes 2× a deslocar a cor. As redes 1× não passam por esse caminho.
+- Rodada 7 (ensaio da etapa 6, Sonnet médio, CPU): iniciada 18:20 de 15/11.
+- Rodada 8 (correções da rodada 6, Sonnet médio: croma dos dados 2× e só o `lq2x` refeito; veredito por tipo, recortes cegos, força real do clássico, simulação de 8 bits, checagens do formato, vetores maiores): iniciada 18:40 de 15/11. As redes 2× (A, D, E) só treinam depois dela; C e B seguem.
+- Total medido às 18:38 de 15/11: US$ 29,04 de 110.
+
+Correções de contrato vindas da revisão (15/11): o "caso 720p" da etapa 4 sai (o caso 540p → 1080p é o de baixa resolução); os recortes cegos mostram só clássico, redes e réguas, sem o original nem a entrada.
 
 ## Medidas do piloto (15/11, 500 iterações por rede, sob a guarda, conjunto novo)
 
