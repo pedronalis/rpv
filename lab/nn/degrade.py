@@ -136,14 +136,19 @@ def encode_decode(frames, w, h, fps, recipe, vf=None):
         return np.frombuffer(data[: n * size], np.uint8).reshape(n, size), out_w, out_h
 
 
+# Left siting (horizontal co-sited with the even luma column, vertical centred), spelled out for swscale: without
+# it a scale filter on yuv420p treats horizontal chroma as centred and shifts it by 1/4 luma pixel.
+CHROMA_POS = "in_h_chr_pos=0:out_h_chr_pos=0:in_v_chr_pos=128:out_v_chr_pos=128"
+
+
 def downscale_filter(recipe, w, h):
     filters = []
     if recipe["fake_hd"]:
         fh = recipe["fake_hd_height"]
         fw = (int(w * fh / h) // 2) * 2
-        filters.append(f"scale={fw}:{fh}:flags={recipe['fake_hd_filter']}")
-        filters.append(f"scale={w}:{h}:flags=bicubic")
-    filters.append(f"scale={w // 2}:{h // 2}:flags={recipe['down_filter']}")
+        filters.append(f"scale={fw}:{fh}:flags={recipe['fake_hd_filter']}:{CHROMA_POS}")
+        filters.append(f"scale={w}:{h}:flags=bicubic:{CHROMA_POS}")
+    filters.append(f"scale={w // 2}:{h // 2}:flags={recipe['down_filter']}:{CHROMA_POS}")
     return ",".join(filters)
 
 
@@ -185,8 +190,13 @@ def tile_score(y):
     return float(np.mean(np.abs(gx) + np.abs(gy)))
 
 
-def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_frame=4, max_tiles=110, bit_depth=8):
-    """Cut tiles for one clip. Returns the clip record, or a rejection record (tiles == [])."""
+def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_frame=4, max_tiles=110, bit_depth=8,
+                 only=None):
+    """Cut tiles for one clip. Returns the clip record, or a rejection record (tiles == []).
+
+    only="lq2x" re-cuts just the 2x degraded tiles into out_root/lq2x (same random stream, so the same tiles):
+    hr and lq1x are neither encoded nor written."""
+    kinds = ("2x",) if only == "lq2x" else ("1x", "2x")
     rng = random.Random(seed)
     target = read_clip(src, start, frames, w, h, fps, bit_depth)
     n = len(target)
@@ -196,7 +206,9 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
         return record
     lq = {}
     for kind in ("1x", "2x"):
-        recipe = draw_recipe(rng, kind)
+        recipe = draw_recipe(rng, kind)   # always drawn: keeps the random stream identical to a full run
+        if kind not in kinds:
+            continue
         vf = downscale_filter(recipe, w, h) if kind == "2x" else None
         data, lw, lh = encode_decode(target, w, h, fps, recipe, vf)
         record["recipes"][kind] = recipe
@@ -205,7 +217,7 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
             return record
         lq[kind] = (data, lw, lh)
     # Alignment: three frames spread over the clip, compared against the target.
-    for kind in ("1x", "2x"):
+    for kind in kinds:
         data, lw, lh = lq[kind]
         for i in (n // 6, n // 2, 5 * n // 6):
             ref = reference_for(kind, planes(target[i], w, h)[0])
@@ -247,31 +259,35 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
         picks += [(i, x, y) for x, y in chosen]
     if len(picks) > max_tiles:
         picks = sorted(rng.sample(picks, max_tiles))
-    outdir = {k: Path(out_root) / k for k in ("hr", "lq1x", "lq2x")}
+    outdir = {k: Path(out_root) / k for k in (("lq2x",) if only == "lq2x" else ("hr", "lq1x", "lq2x"))}
     for d in outdir.values():
         d.mkdir(parents=True, exist_ok=True)
     cache = {}
     for i, x, y in picks:
         if i not in cache:
-            cache = {i: (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h),
-                         ycc444(lq["2x"][0][i], w // 2, h // 2))}
+            cache = {i: (None, None, ycc444(lq["2x"][0][i], w // 2, h // 2)) if only == "lq2x" else
+                     (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h), ycc444(lq["2x"][0][i], w // 2, h // 2))}
         hr, lq1, lq2 = cache[i]
         name = f"{clip_id}_f{i:04d}_{x:04d}_{y:04d}.png"
-        save_png(outdir["hr"] / name, hr[y:y + TILE, x:x + TILE])
-        save_png(outdir["lq1x"] / name, lq1[y:y + TILE, x:x + TILE])
+        if only != "lq2x":
+            save_png(outdir["hr"] / name, hr[y:y + TILE, x:x + TILE])
+            save_png(outdir["lq1x"] / name, lq1[y:y + TILE, x:x + TILE])
         save_png(outdir["lq2x"] / name, lq2[y // 2:y // 2 + TILE // 2, x // 2:x // 2 + TILE // 2])
         record["tiles"].append(name)
     record["bytes"] = sum((outdir[k] / t).stat().st_size for k in outdir for t in record["tiles"])
-    record["sha256"] = clip_digest(out_root, record["tiles"])
+    if only != "lq2x":
+        record["sha256"] = clip_digest(out_root, record["tiles"])
     return record
 
 
-def clip_digest(out_root, tiles):
-    """SHA-256 over the clip's tile files (hr, lq1x, lq2x of every tile, in name order)."""
+def clip_digest(out_root, tiles, roots=None):
+    """SHA-256 over the clip's tile files (hr, lq1x, lq2x of every tile, in name order).
+
+    roots maps a kind to the folder holding it when the kinds do not share out_root / kind."""
     digest = hashlib.sha256()
     for name in sorted(tiles):
         for kind in ("hr", "lq1x", "lq2x"):
-            digest.update((Path(out_root) / kind / name).read_bytes())
+            digest.update(((roots or {}).get(kind) or Path(out_root) / kind).joinpath(name).read_bytes())
     return digest.hexdigest()
 
 

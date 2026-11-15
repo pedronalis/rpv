@@ -2,6 +2,8 @@
 
   prep.py                 select sources, cut clips, write tiles (resumable per clip)
   prep.py --verify-manifest   re-check sources, files, counts and the disk ceiling
+  prep.py --only lq2x     re-cut only the 2x degraded tiles (same clips, seeds and recipes) into a folder beside the
+                          set, then swap it in by rename; hr, lq1x and clips/ are only read
 
 Run it through: python3 scripts/cpu-proof-guard.py --heavy -- uv run --project lab/nn lab/nn/prep.py
 The library is read-only: nothing is written, renamed or deleted there.
@@ -276,6 +278,71 @@ def directory_bytes():
     return total
 
 
+def jobs_from_selection():
+    sources, _ = json.loads((OUT / "selection.json").read_text())
+    jobs = []
+    for si, source in enumerate(sources):
+        num, den = (int(v) for v in source["fps"].split("/"))
+        frames = int(CLIP_SECONDS * num / den)
+        w, h = source["width"] // 4 * 4, source["height"] // 4 * 4
+        for ci, start in enumerate(clip_starts(source, si)):
+            jobs.append((f"s{si:02d}c{ci:02d}", source, start, frames, w, h, source["fps"]))
+    return jobs
+
+
+def rebuild_lq2x():
+    """Re-cut the lq2x tiles of every kept clip into OUT/lq2x-new/lq2x, then swap and update the manifest.
+
+    The old folder moves to OUT/old-v1-lq2x (never deleted) and the old manifest to manifest.v1.json. A clip whose
+    tiles change or whose alignment fails is reported and nothing is swapped."""
+    work = OUT / "lq2x-new"
+    (work / "records").mkdir(parents=True, exist_ok=True)
+    problems = []
+    for clip_id, source, start, frames, w, h, fps in jobs_from_selection():
+        old = json.loads((OUT / "clips" / f"{clip_id}.json").read_text())
+        if not old["tiles"]:
+            continue
+        done = work / "records" / f"{clip_id}.json"
+        if done.exists():
+            record = json.loads(done.read_text())
+        else:
+            attempt = old["attempt"]
+            record = degrade.process_clip(clip_id, source["path"], start + attempt * 7.0, frames, w, h, fps, work,
+                                          degrade.clip_seed(clip_id, attempt), bit_depth=source["bit_depth"],
+                                          only="lq2x")
+            done.write_text(json.dumps(record))
+        status = record.get("rejected") or ("tiles differ from the set" if record["tiles"] != old["tiles"] else "ok")
+        print(clip_id, len(record["tiles"]), status, flush=True)
+        if status != "ok":
+            problems.append(f"{clip_id}: {status}")
+    if problems:
+        print("NOT SWAPPED:", *problems, sep="\n  ")
+        return 1
+    manifest = json.loads((OUT / "manifest.json").read_text())
+    have, want = len(os.listdir(work / "lq2x")), len(os.listdir(SET / "hr"))
+    if have != want:
+        print(f"NOT SWAPPED: {have} lq2x tiles against {want} hr tiles")
+        return 1
+    old_dir = OUT / "old-v1-lq2x"
+    assert not old_dir.exists(), "old-v1-lq2x already exists"
+    os.rename(SET / "lq2x", old_dir)
+    os.rename(work / "lq2x", SET / "lq2x")
+    if not (OUT / "manifest.v1.json").exists():
+        (OUT / "manifest.v1.json").write_text((OUT / "manifest.json").read_text())
+    for rec in manifest["clips"]:
+        if not rec["tiles"]:
+            continue
+        new = json.loads((work / "records" / f"{rec['clip']}.json").read_text())
+        rec["align_psnr"]["2x"] = new["align_psnr"]["2x"]
+        rec["bytes"] = sum((SET / k / t).stat().st_size for k in ("hr", "lq1x", "lq2x") for t in rec["tiles"])
+        rec["sha256"] = degrade.clip_digest(SET, rec["tiles"])
+    manifest["lq2x_chroma"] = "v2: every scale filter of the 2x recipe carries explicit left chroma siting"
+    manifest["total_bytes"] = directory_bytes()
+    (OUT / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print("swapped; tiles", manifest["tiles"], "bytes", manifest["total_bytes"])
+    return 0
+
+
 def verify():
     problems = []
     manifest = json.loads((OUT / "manifest.json").read_text())
@@ -322,7 +389,10 @@ def verify():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify-manifest", action="store_true")
+    parser.add_argument("--only", choices=["lq2x"])
     args = parser.parse_args()
+    if args.only:
+        raise SystemExit(rebuild_lq2x())
     if args.verify_manifest:
         raise SystemExit(verify())
     build()
