@@ -6,6 +6,7 @@ use crate::{
     production::{Input, Pipeline},
 };
 use ash::vk;
+use rpv_image::restore::level::Quantizer;
 use std::sync::Arc;
 #[derive(Debug)]
 pub struct Readback {
@@ -40,6 +41,7 @@ impl Drop for Commands {
 pub struct HistoryFrame<'a> {
     pub bytes: &'a [u8],
     pub source_id: u64,
+    pub quantizer: Option<Quantizer>,
     pub delta_seconds: f64,
     pub reset: bool,
     pub overlay: Option<[f32; 4]>,
@@ -49,6 +51,7 @@ pub fn run(
     plan: Plan,
     bytes: &[u8],
     source_id: u64,
+    quantizer: Option<Quantizer>,
     positions: &[[u32; 2]],
 ) -> Result<Readback> {
     run_impl(
@@ -57,6 +60,7 @@ pub fn run(
         &[HistoryFrame {
             bytes,
             source_id,
+            quantizer,
             delta_seconds: 0.0,
             reset: true,
             overlay: None,
@@ -71,6 +75,7 @@ pub fn run_native(
     plan: Plan,
     bytes: &[u8],
     source_id: u64,
+    quantizer: Option<Quantizer>,
     positions: &[[u32; 2]],
 ) -> Result<Readback> {
     run_impl(
@@ -79,6 +84,7 @@ pub fn run_native(
         &[HistoryFrame {
             bytes,
             source_id,
+            quantizer,
             delta_seconds: 0.0,
             reset: true,
             overlay: None,
@@ -93,6 +99,7 @@ pub fn run_overlay(
     plan: Plan,
     bytes: &[u8],
     source_id: u64,
+    quantizer: Option<Quantizer>,
     positions: &[[u32; 2]],
     overlay: [f32; 4],
 ) -> Result<Readback> {
@@ -102,6 +109,7 @@ pub fn run_overlay(
         &[HistoryFrame {
             bytes,
             source_id,
+            quantizer,
             delta_seconds: 0.0,
             reset: true,
             overlay: Some(overlay),
@@ -282,13 +290,19 @@ fn run_impl(
     let mut results = vec![];
     for frame in frames {
         unsafe {
-            pipeline.prepare(
+            pipeline.prepare_frame(
                 if let Some(n) = &native {
                     Input::Gpu(n.views())
                 } else {
                     Input::Cpu(frame.bytes)
                 },
                 frame.source_id,
+                frame.quantizer,
+                if frame.reset {
+                    0.0
+                } else {
+                    frame.delta_seconds
+                },
             )?;
             pipeline.set_timing(frame.delta_seconds, frame.reset)?;
             if let Some(overlay) = frame.overlay {
@@ -463,6 +477,7 @@ mod native_history_tests {
         let frame = |bytes| HistoryFrame {
             bytes,
             source_id: 1,
+            quantizer: None,
             delta_seconds: 0.04,
             reset: false,
             overlay: None,
