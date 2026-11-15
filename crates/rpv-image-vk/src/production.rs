@@ -807,6 +807,7 @@ impl Pipeline {
             }
         }
         self.prepare_compression(source_id, quantizer, delta_seconds);
+        self.restore_flags();
         self.write(0, &bytemap(&self.params))?;
         self.descriptors();
         Ok(())
@@ -863,6 +864,7 @@ impl Pipeline {
                 self.params[836] = 1;
             }
         }
+        self.restore_flags();
         self.write(0, &bytemap(&self.params))
     }
     pub fn compression_strength(&self) -> f64 {
@@ -884,6 +886,22 @@ impl Pipeline {
             && self.compression.strength() > 0.0
             && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
             && self.params[COMPRESSION_WORD + 2] != 0
+    }
+    fn restore_active(&self) -> bool {
+        self.compression.strength() > 0.0 || self.params.get(836).is_some_and(|v| *v != 0)
+    }
+    fn restore_flags(&mut self) {
+        let active = self.restore_active();
+        let s = self.plan.settings.source;
+        self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
+            | (u32::from(self.plan.settings.clean) << 1);
+        self.params[837] = u32::from(
+            active
+                && self.plan.settings.chroma_guided
+                && s.subsampling == [1, 1]
+                && matches!(s.depth, 8 | 10)
+                && s.packing != Packing::Gbr,
+        );
     }
     fn descriptors(&self) {
         unsafe {
@@ -1004,7 +1022,7 @@ impl Pipeline {
                 if self.clean_active() {
                     self.stage(cb, 9, extent);
                 }
-                if self.plan.settings.deband.enabled {
+                if self.plan.settings.deband.enabled && self.restore_active() {
                     self.stage(cb, 8, extent);
                 }
             }
@@ -1468,7 +1486,7 @@ mod tests {
                 if p.compression_strength() > 0.0 {
                     expected.push(vk::Pipeline::from_raw(10));
                 }
-                if deband {
+                if deband && p.restore_active() {
                     expected.push(vk::Pipeline::from_raw(9));
                 }
                 expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
@@ -1710,6 +1728,15 @@ mod tests {
         let mut settings = p.plan.settings.clone();
         settings.deband.enabled = true;
         p.plan = Plan::new(settings, 0).unwrap();
+        p.params = vec![0; 840];
+        p.prepare_compression(
+            1,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                40,
+            )),
+            0.0,
+        );
         BINDS.with(|v| v.borrow_mut().clear());
         unsafe {
             p.record_video(vk::CommandBuffer::null()).unwrap();
