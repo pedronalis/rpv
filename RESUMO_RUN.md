@@ -1,4 +1,4 @@
-# Revisão independente — A1/A2 corrigidos; recibo final renovado; janela offscreen pendente
+# Revisão independente — A1/A2 corrigidos; regressões atuais verdes; pronto para o portão do motor
 
 Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem push, PR, instalação ou subagentes.
 
@@ -23,8 +23,8 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 
 ## Falta
 
-- Recibo final renovado nesta retomada: `placa.sh run` e `placa.sh check`, exit 0. Não repetir a prova de placa enquanto a árvore de crates continuar a mesma.
-- Aguardar a janela admitida pelo guard offscreen; depois encerrar para o motor executar RUN_GATE completo uma vez. O portão não foi invocado manualmente nesta correção.
+- O motor executar RUN_GATE completo uma vez neste encerramento, incluindo as regressões atuais e contra o commit pré-revisão `4448afe`. O portão não foi invocado manualmente nesta correção.
+- Recibo final válido e janela offscreen admitida na retomada das 10:05; os dois testes isolados passaram novamente. Não há espera externa pendente neste encerramento.
 
 ## Retomada 15/11 05:36 -03
 
@@ -52,9 +52,17 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 - Nenhuma mudança em código, testes, vereditos, guards ou RUN_GATE. Nenhuma instalação/publicação ou alteração de monitores. Os ciclos vermelho→verde anteriores não foram repetidos. Os dois comandos próprios iniciados nesta sessão terminaram (GPU e verificador de capturas, ambos exit 0).
 - Nova ESPERA_RUN com prazo de três horas e a sonda **offscreen**, pois o recibo de placa já está resolvido. RUN_GATE completo continua reservado ao motor no encerramento definitivo.
 
+## Retomada 15/11 10:05 -0300
+
+- `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`: exit 0; recibo continua válido para `git rev-parse HEAD:crates` = `378dd219fc08b7be611a2944814d37d121cfce7f`. Não se repetiu a prova de placa.
+- `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`: exit 0; a janela offscreen foi admitida pelo guard canônico, sem mudar monitores nem guards.
+- `python3 scripts/test_restauro_review.py deband`: exit 0; build guardado em 0,2 s, três comparações reais de produção passaram. A execução da GPU ficou sob o guard offscreen e terminou sem processo pendente.
+- `python3 scripts/test_restauro_review.py seek`: exit 0; compilação/execução pelo guard de CPU em 0,9 s. EMA contínua preservada, seek reinicia compressão e grão residual.
+- Commits A1/A2, achados e vereditos conferidos; `scripts/test_restauro_review.py` é novo desde `4448afe`, conforme exigido pelo portão. Nenhuma mudança em código, testes, tolerâncias, guards ou RUN_GATE nesta retomada. Os vermelhos anteriores não foram repetidos nem apresentados como nova execução contra a base.
+- Sem ESPERA_RUN, CONTINUA_RUN ou IMPOSSIVEL_RUN. Encerramento definitivo para o motor rodar RUN_GATE uma vez; a comparação automática contra a base e as suítes finais ainda não foram executadas nesta sessão.
+
 ## Próximo pedaço
 
-- Feito: A1 `47d7780`, A2 `e2fbc02`, ciclos vermelho→verde documentados e vereditos preenchidos. Recibo final de placa renovado e válido para `378dd219fc08b7be611a2944814d37d121cfce7f`; 12 testes e verificação das 18 capturas passaram nesta retomada.
-- Próximo passo exato: conferir `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check` e sondar `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`. Se a sonda sair 0, atualizar os registros/commit local e encerrar definitivamente para o motor executar RUN_GATE completo uma vez (inclui os dois testes atuais e contra 4448afe pelo vereditos.py).
-- Se o offscreen continuar 75, renovar ESPERA_RUN com essa mesma sonda e prazo máximo de três horas. Não desligar telas nem trocar guards para conseguir a janela. Nesta retomada a própria sonda e a implementação real confirmaram o bloqueio pela DP-4 ativa.
-- **Não repetir placa.sh run, calibração, capturas, benchmark ou etapas 1–6.** A prova final já passou e o código não mudou. Aguardar só a janela do teste A2/portão; nenhum processo próprio fica pendente. Não criar CONTINUA_RUN.
+- Feito: A1 `47d7780`, A2 `e2fbc02`, ciclos vermelho→verde documentados e vereditos preenchidos. Recibo final de placa válido para `378dd219fc08b7be611a2944814d37d121cfce7f`; duas regressões isoladas novamente verdes às 10:05, sem espera ou processo próprio pendente.
+- Próximo passo exato: o motor executar RUN_GATE no encerramento, incluindo `vereditos.py` para provar ambos os testes agora e contra `4448afe`, copiando somente testes. O portão completo permanece reservado ao motor e seu resultado não é antecipado.
+- **Não repetir placa.sh run, calibração, capturas, benchmark ou etapas 1–6.** O código não mudou. Se o motor devolver falha real, tratar somente a evidência devolvida; exit 75 de guard exige espera externa com a sonda correspondente. Não criar CONTINUA_RUN neste fechamento.
