@@ -120,11 +120,17 @@ impl Gpu {
             .metadata
             .get(&(self.present_id + 1))
             .map(|m| m.0.saturating_mul(1000));
-        let delta = source_ns
-            .zip(self.quality.as_ref().and_then(|q| q.last_source_ns))
-            .map_or(0.0, |(now, last)| {
-                (i128::from(now) - i128::from(last)) as f64 / 1e9
-            });
+        let reset_peak = self.video_pts.is_none();
+        // Grain and cleanup must reset the same compression history on seek/open.
+        let delta = if reset_peak {
+            0.0
+        } else {
+            source_ns
+                .zip(self.quality.as_ref().and_then(|q| q.last_source_ns))
+                .map_or(1.0 / 24.0, |(now, last)| {
+                    (i128::from(now) - i128::from(last)) as f64 / 1e9
+                })
+        };
         let model = self
             .quality_grain_model
             .as_ref()
@@ -143,7 +149,6 @@ impl Gpu {
                 .quality
                 .as_ref()
                 .is_some_and(|q| q.cache.needs_redraw(&key));
-        let reset_peak = self.video_pts.is_none();
         if redraw {
             let same_picture = !replace
                 && self
@@ -194,22 +199,9 @@ impl Gpu {
                     }),
                 }
             };
-            let compression_delta = if reset_peak {
-                0.0
-            } else {
-                source_ns
-                    .zip(q.last_source_ns)
-                    .map_or(1.0 / 24.0, |(now, last)| {
-                        (i128::from(now) - i128::from(last)) as f64 / 1e9
-                    })
-            };
             if let Err(e) = unsafe {
-                q.pipeline.prepare_frame(
-                    input,
-                    key.picture,
-                    key.metadata.quantizer,
-                    compression_delta,
-                )
+                q.pipeline
+                    .prepare_frame(input, key.picture, key.metadata.quantizer, delta)
             } {
                 return self.quality_fallback(e, frame, overlay);
             }
