@@ -950,4 +950,4 @@ Os scripts criam uma pasta única em target para cada monitor e estado de retoma
 
 ## Em voo
 
-- [ ] 2026-11-14 18:41 · despacha-codex rpv-restauro · /home/pedro/dev/worktrees/rpv-restauro · em voo · `despacha-codex status rpv-restauro`
+- [ ] 2026-11-15 10:35 · despacha-codex rpv-restauro · /home/pedro/dev/worktrees/rpv-restauro · PASSOU · `despacha-codex colhe rpv-restauro`
