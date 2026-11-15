@@ -1,0 +1,81 @@
+# Restauração nível 2 — limpeza que age nos animes do Pedro + rede neural leve
+
+Objetivo: a restauração "Completa" passa a agir nos arquivos que o Pedro abre (contorno do traço, chuvisco, ampliação dirigida por borda) e ganha uma rede leve, treinada aqui, que limpa (1×) e amplia (2× em 720p).
+Aprovado pelo Pedro em 15/11/2026, com teto de agentes de US$ 110 para o plano inteiro. A aprovação inclui treinar nesta máquina com os Blu-rays dele (substitui o "Não treinar aqui" de 10/11 da fase 9, só para este plano). O treino longo (etapa 10) pede novo sim com o número medido no piloto.
+
+Branch `feat/restauro2`, worktree `~/dev/worktrees/rpv-restauro2`, base `main` 6411394 (instalado = `main` 1e50449; a diferença é só `handoff.md`). Regras de `AGENTS.md` valem inteiras. Pesquisa: `docs/solutions/restauro2-pesquisa.md`.
+
+## Contratos
+
+**Ordem no estágio restore** (resolução da fonte, domínio codificado; `restore_planes` em `crates/rpv-image-vk/src/production.wgsl`): limpeza → contorno → rede 1× → chuvisco → deband → croma guiada → grão. A rede 2× é estágio próprio depois do restore e antes do modo 0; com ela o grão é somado por último, na resolução de saída.
+
+**Invariantes herdados** (plano `2026-11-14-imagem-arquivo-comprimido.md`): chaves desligadas = saída byte a byte igual à de hoje; parâmetro por quadro nunca em `graph::Settings`, chega por `prepare_frame` e entra em `image_quality::Key`; `BUDGET` de 256 MiB e o teste 4K intactos; toda frente tem referência de CPU em `crates/rpv-image/src/restore/` e teste em `crates/rpv-image/tests/`; prova de placa no alvo `crates/rpv-image-vk/tests/restore_gpu.rs` por `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`.
+
+**Chaves novas** (`crates/rpv/src/settings.rs`, mesma sintaxe de `image-clean`; todas dependem de `image-quality=yes`, nascem `no`/`off`, fora do painel):
+
+| Chave | Efeito |
+|---|---|
+| `image-dering` | limpeza do contorno |
+| `image-denoise` | redutor de chuvisco |
+| `image-edge-upscale` | pré-ampliação 2× dirigida por borda |
+| `image-neural=off\|auto\|anime\|film` | rede; `auto` decide pelo conteúdo |
+
+**Contorno** (`restore::dering`, teste `restore_dering.rs`): só Y. Máscara de borda Prewitt (limiar 60 em códigos de 8 bits), expandida 1 px, menos o interior do traço; suavização 3×3 dentro da máscara; mudança limitada a −12/+3 códigos de 8 bits, e −6/+2 quando o arquivo tem modelo de grão medido. Não lê o quantizador. Referência de parâmetros: `hq_dering` do vs-jetpack (MIT). Provas: fora da máscara e no interior do traço, bit a bit igual; limite respeitado em entrada aleatória; em fixture comprimida de verdade (reusar `tests/fixtures/clean/`), erro contra a fonte cai na faixa do traço.
+
+**Chuvisco** (`restore::denoise`, teste `restore_denoise.rs`): NLM só no Y, janela 3×3, busca 5×5, força fixa baixa, mudança limitada em códigos. Implementação própria do algoritmo publicado (Buades 2005); o `nlmeans.glsl` do AN3223 (LGPL) é só referência de parâmetros, sem copiar código. Roda antes do deband; o grão medido volta depois.
+
+**Pré-ampliação dirigida por borda** (`rpv_image::edi`, teste `edi_reference.rs`): só Y, 2×, filtros lineares por balde (ângulo, força e coerência do gradiente, método RAISR), pesos próprios gerados por mínimos quadrados no laboratório e versionados com hash. Liga com razão saída/fonte ≥ 1,5 ou quando a varredura de fundo marcar "master ampliado": queda do espectro no topo abaixo de um limiar calibrado em ≥ 12 arquivos (medido: Bokurano −20,1 dB, Black Clover −17,8, GNOSIA −11,5, The Third Man −11,3). A marca viaja no `Report` de `crates/rpv/src/grain_scan.rs` e no mesmo cache. Em 1080p→1440p: 2× e redução pelo filtro atual.
+
+**Rede.** Reaproveitar de `docs/plans/2026-11-10-fase9-motor-neural.md`, verbatim: crate `rpv-nn`, assinaturas `Model::parse`, `Plan::new`, `Plan::record`, `probe`, `self_test`, formato `.rpvnn`, `NN_BUDGET = 768 MiB`, laboratório `lab/nn/` e guarda `scripts/phase9-lab.py`. Fora: tudo de interpolação (`Warp`, `par`/`passo`, escada R0–R6).
+
+- Ops usadas: `Conv2d`, `PixelShuffle`, `Act(Relu|Tanh)`, `Add`, `Mul`, `Concat`. Op nova: `PixelUnshuffle { r: u8 }`, com a ordem de canais do `PixelUnshuffle` do traiNNer-redux e preenchimento por reflexo até múltiplo de `r`.
+- Arquiteturas do piloto (configs do traiNNer-redux, Apache-2.0):
+
+| Modelo | Uso | Config |
+|---|---|---|
+| A | 2× | `spanf3`, `scale: 2, feature_channels: 48, num_blocks: 5, unshuffle_mod: true` |
+| D | 2×, rival plana | `compact`, `scale: 2, num_feat: 32, num_conv: 8` |
+| B | 1× | `spanf3`, `scale: 1, feature_channels: 32, num_blocks: 4, unshuffle_mod: true` |
+| C | 1×, rival plana | `compact`, `scale: 1, num_feat: 16, num_conv: 6` |
+
+- Treino: L1 ou Charbonnier + MS-SSIM, sem GAN. Degradação: x264 CRF 20–32 e x265 CRF 22–34 em 4:2:0 8 bits, 30% recodificado duas vezes, redução com filtro sorteado (parte sem antialias, parte "falso HD"), alinhamento conferido por PSNR.
+- Dados: alvos = Blu-rays da biblioteca com passo médio ≤ 3 pela `rpv-compression-probe`; 3 episódios de anime e 1 filme ficam fora do treino para avaliar. Tudo em `/media/SSD/IA/rpv-nn/` com `manifest.json`, teto de 25 GB. Só leitura na biblioteca.
+- Pesos instalados: `$PREFIX/share/rpv/models/rpv-restore{2x,1x}-anime-v1.rpvnn` (depois `rpv-restore1x-film-v1.rpvnn`), hashes em `crates/rpv-nn/models.sha256`.
+- Execução no player: uma vez por quadro da fonte, com um quadro de antecedência, em fatias de camadas que somam ≤ 2 ms por atualização da tela (custo por camada medido no arranque). Quadro cuja rede não fechou a tempo mostra o resultado clássico e conta em `nn_late`; nunca bloqueia a apresentação. Saída guardada por identidade do quadro (pausa e quadro retido iguais).
+- Quando liga (`auto`): 2× só com fonte ≤ 800 linhas, razão ≥ 1,5 e conteúdo anime; 1× em anime sempre, em filme só com força de compressão > 0 (remux intocado); HDR e memória de vídeo insuficiente caem no clássico. Conteúdo anime/filme decidido na varredura de fundo, calibrado em ≥ 20 arquivos com cada erro conferido; as chaves `anime`/`film` forçam.
+- Grão com rede ligada: o "que sobrou" é medido na saída da rede com a mesma conta de `restore::grain::measure`.
+
+## Etapas
+
+Portão de toda etapa de código: etapa `[x]`, árvore commitada, teste da etapa, `cargo fmt --all --check`, Clippy `-D warnings`, suíte do workspace, tudo por `python3 scripts/cpu-proof-guard.py --heavy -- …` (~6 min de máquina, sem PC parado).
+
+- [ ] 1. **Custo de camada nesta placa.** Banco descartável (bin `rpv-nn-check conv-bench` ou crate fora do repo, naga 29): conv 3×3 em WGSL, consultas de timestamp, 50 de aquecimento + 200 medidas, fp32 e inteiro de 8 bits; casos 48→48 em 640×360, 32→32 em 480×270, 16→16 em 1920×1080, 32→32 em 1280×720. Somar pela lista real de camadas (23 convoluções no A). Regra: A ≤ 10 ms em fp32 segue em fp32; 10–14 ms exige o caminho de 8 bits antes de ligar; > 14 ms, cooperative matrix ou descer para `feature_channels: 40`. Prova: `target/restauro2/conv-bench.json` com os números e a regra aplicada. Custo: ~15 min de placa pelo guard de tela.
+- [ ] 2. **Contorno.** Referência, shader, chave `image-dering`. Prova: `restore_dering` + `placa.sh run`; 3 pares de captura dos arquivos do Pedro (Ao Ashi 01, Black Clover 03, Bokurano 18) por dump do motor; instalar com a chave ligada no `rpv.conf` dele. Custo: portão + ~2 min de placa.
+- [ ] 3. 🔍 **Laboratório.** `lab/nn/` (uv, torch 2.10+cu128 já instalado, traiNNer-redux fixado por commit), `prep.py`, `degrade.py`, `export.py`, `eval.py`, `vectors.py`, guarda `phase9-lab.py` (trava de GPU compartilhada, latch de Xid, pedaços ≤ 15 min com checkpoint, saída 75 retoma). Prova: testes da guarda (ceder, retomar, morte no meio do checkpoint) verdes; `prep.py --verify-manifest`; 500 iterações do modelo C medindo iterações/s e **recalculando as horas do piloto**. Custo: ~30 min de CPU, ~10 min de placa.
+- [ ] 4. **Piloto.** A, B, C, D por 100k iterações cada. Prova: `eval.py` nos episódios de fora (CRF 23/28/32, x264 e x265, mais um caso 720p) com PSNR-Y, SSIM-Y e LPIPS contra o restauro clássico, lanczos e AnimeJaNai Performance (só no laboratório, via onnxruntime); medida de cintilação em 120 quadros; artifact com 10 recortes reais lado a lado, sem rótulo. Passa: B ou C ≥ +1 dB PSNR-Y e −20% LPIPS sobre o clássico em CRF 28–32, e o Pedro prefere a rede. A contra D decide por ms (etapa 1): a plana ganha se custar 30% menos com no máximo 0,1 dB a menos. Custo: ~10 h de placa com telas apagadas (número da etapa 3 vale).
+- [ ] 5. **Chuvisco.** Referência, shader, chave `image-denoise`. Prova: `restore_denoise` + `placa.sh run`; capturas de área lisa e de textura fina; instalar com a chave desligada e dizer ao Pedro como ligar. Custo: portão + ~2 min de placa.
+- [ ] 6. 🔍 **Pré-ampliação dirigida por borda.** Começa por um ensaio de 1 h de CPU: gerar os pesos e medir contra o ampliador atual em quadros de fora; abaixo de +0,5 dB a etapa fecha como "não entra", registrada. Senão: referência, shader, marca de master ampliado na varredura e no cache, chave `image-edge-upscale`. Prova: `edi_reference`, teste do cache da varredura, `placa.sh run`, capturas de traço diagonal.
+- [ ] 7. 🔍 **Motor `rpv-nn` em fp32.** Ops da lista, parser `.rpvnn`, orçamento, `self_test`. Prova: `rpv-nn-check ops --precision fp32` contra vetores do `vectors.py` (relativo ≤ 1e-4), `rpv-nn-check model` com o vencedor do piloto (motor × PyTorch ≥ 60 dB), validação Vulkan limpa. ~2 sessões. Custo: portão + ~10 min de placa.
+- [ ] 8. **Aceleração.** Só se a etapa 1 mandar: inteiro de 8 bits (`dot4I8Packed`) ou cooperative matrix, com queda para fp32 pelo `self_test`. Prova: mesma paridade com tolerância 2e-3 e o tempo medido abaixo da regra.
+- [ ] 9. 🔍 **Rede no player.** Estágio 2× e rede 1× no restore, fatias, antecedência, `nn_late`, grão medido depois da rede, decisão de conteúdo, chave `image-neural`. Prova: testes de CPU (fatias, atraso, pausa, busca, memória insuficiente); `placa.sh run` com identidade desligada; no Hyprland isolado (`target/f5-isolado/README.txt`), 120 s de anime 720p e 120 s de 1080p com `rpv-timing-check` verde e `nn_late = 0` aquecido. ~2–3 sessões. Custo: portão + ~15 min de placa.
+- [ ] 10. **Treino longo.** O vencedor de cada uso, pelas horas que o Pedro aprovar depois do piloto; depois o 1× de filme. Prova: `eval.py` final e artifact de capturas.
+- [ ] 11. **Fechamento.** Ritmo do player inteiro na tela real com a rede ligada, incluindo a partida depois de ociosidade, com o Pedro presente (~30 min); instalar com cópia de volta; handoff. Linha no painel é mudança de tela: desenho aprovado antes, fora deste plano.
+
+## Riscos
+
+- Meia precisão comum não acelera nesta placa; só inteiro de 8 bits e cooperative matrix. O suporte de cooperative matrix no naga 29 é experimental e tem defeitos abertos de SPIR-V: por isso fp32 primeiro e fatias.
+- A âncora de ~10 ms vem de outro motor em outras placas. A etapa 1 mede antes de qualquer treino.
+- Blu-ray recodificado não é alvo perfeitamente limpo: a rede pode aprender a deixar um resto de sujeira. Mitigação: só fontes com passo ≤ 3.
+- Rede treinada em anime estraga filme: pesos separados e decisão de conteúdo com chave para forçar.
+- Placa em energia baixa fica 2–3× mais lenta por 0,3–0,45 s: as fatias têm margem e o quadro atrasado cai no clássico.
+- Gerar pesos próprios para a ampliação por borda não foi conferido: a etapa 6 começa pelo ensaio que decide.
+
+## Decisões
+
+Tomadas: três frentes clássicas entram mesmo com ganho pequeno; rede só com pesos de treino próprio local; família SPANF3 com unshuffle contra rival plana, decidido no piloto; 2× só até ~800 linhas; rede 1× dentro do restore; execução em fatias, sem depender de fila assíncrona; régua pública só no laboratório; Sonnet executa, Opus revisa onde há dado salvo, concorrência ou processo.
+
+Descartadas: média dos quadros repetidos (59–94% dos pixels idênticos entre repetições); medidor de dano como gatilho (remux limpo recebe nota pior); SMAA/FXAA (borra o traço); Anime4K Thin/Darken (muda o desenho); descale em tempo real (não existe em GPU); 2× a partir de 1080p (~21 ms); aluno treinado pelo AnimeJaNai (traria peso público); crates de inferência prontas (perdem o dispositivo Vulkan próprio); média temporal com vetores para filme (difícil e com risco de fantasma; volta só se o Pedro pedir depois da rede).
+
+## Gasto de agentes
+
+Teto US$ 110. Antes do plano: pesquisa US$ 13,49 (fora do teto, aprovada à parte com US$ 16). Somar aqui cada rodada.
