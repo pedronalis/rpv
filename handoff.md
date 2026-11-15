@@ -4,6 +4,7 @@
 - A2 em `e2fbc02`: quantizador percorre o executor real de prova; fixture deband HEVC QP40/força 1, demais casos None. `python3 scripts/test_restauro_review.py deband`: vermelho 42.759 divergências→verde zero nos três casos. Referência/tolerâncias intactas.
 - Checks afetados: 47 testes da biblioteca + sete do verificador, Clippy, fmt/check e diff/check, exit 0. Vereditos A1/A2 preenchidos fora do repo; portão automático final ainda não rodou.
 - Recibo da árvore final de crates `378dd219fc08b7be611a2944814d37d121cfce7f` pendente: placa.sh run compilou e saiu 75 no guard de tela, antes da GPU. ESPERA_RUN sonda o guard principal; não acordar displays. Depois do recibo, aguardar janela admitida pelo guard offscreen antes do portão final.
+- Retomada 15/11 08:37 -03: sonda de tela 75 por DP-4 adormecida/HDMI-A-4 desabilitada, check do recibo 1, sonda offscreen 0. Sem alteração de código; espera externa renovada com SONDA e sem processos próprios pendentes.
 - Nenhuma instalação/publicação; origem do instalado abaixo preservada. Estado exato/comandos em RESUMO_RUN.md e decisões em DECISOES_RUN.md.
 
 ## Restauro — etapa 7 fechada na placa, 14/11 ~22h30
