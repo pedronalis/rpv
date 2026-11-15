@@ -53,7 +53,8 @@ fn compact(name: &'static str, grid: [u32; 2], f: u32, convs: usize, cout: u32) 
     Net { name, grid, layers }
 }
 
-fn wgsl(l: Layer, [w, h]: [u32; 2], int8: bool) -> String {
+/// `px` output pixels along x per invocation: each weight is loaded once and used `px` times.
+fn wgsl(l: Layer, [w, h]: [u32; 2], int8: bool, px: u32) -> String {
     let (cq, oq, k, p) = (l.cin / 4, l.cout / 4, l.k, l.k / 2);
     let (ty, acc, wty) = if int8 {
         ("u32", "vec4<i32>", "u32")
@@ -66,52 +67,70 @@ fn wgsl(l: Layer, [w, h]: [u32; 2], int8: bool) -> String {
 @group(0) @binding(2) var<storage, read> wts: array<{wty}>;
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-if (id.x >= {w}u || id.y >= {h}u) {{ return; }}
+if (id.x * {px}u >= {w}u || id.y >= {h}u) {{ return; }}
 "
     );
     for j in 0..oq {
-        s += &format!("var a{j} = {acc}();\n");
+        for n in 0..px {
+            s += &format!("var a{j}_{n} = {acc}();\n");
+        }
     }
     s += &format!(
         "var wi = 0u;
 for (var ky = 0; ky < {k}; ky++) {{
 let y = clamp(i32(id.y) + ky - {p}, 0, {});
 for (var kx = 0; kx < {k}; kx++) {{
-let x = clamp(i32(id.x) + kx - {p}, 0, {});
-let base = u32(y * {w} + x) * {cq}u;
-for (var q = 0u; q < {cq}u; q++) {{
-let v = src[base + q];
 ",
-        h - 1,
-        w - 1
+        h - 1
     );
+    for n in 0..px {
+        s += &format!(
+            "let b{n} = u32(y * {w} + clamp(i32(id.x * {px}u) + {n} + kx - {p}, 0, {})) * {cq}u;\n",
+            w - 1
+        );
+    }
+    s += &format!("for (var q = 0u; q < {cq}u; q++) {{\n");
+    for n in 0..px {
+        s += &format!("let v{n} = src[b{n} + q];\n");
+    }
     for j in 0..oq {
-        s += &if int8 {
-            let dot = |i| format!("dot4I8Packed(wts[wi + {}u], v)", 4 * j + i);
-            format!(
-                "a{j} += vec4<i32>({}, {}, {}, {});\n",
-                dot(0),
-                dot(1),
-                dot(2),
-                dot(3)
-            )
+        if int8 {
+            for i in 0..4 {
+                s += &format!("let w{j}_{i} = wts[wi + {}u];\n", 4 * j + i);
+            }
+            for n in 0..px {
+                let dot = |i| format!("dot4I8Packed(w{j}_{i}, v{n})");
+                s += &format!(
+                    "a{j}_{n} += vec4<i32>({}, {}, {}, {});\n",
+                    dot(0),
+                    dot(1),
+                    dot(2),
+                    dot(3)
+                );
+            }
         } else {
-            format!("a{j} += wts[wi + {j}u] * v;\n")
-        };
+            s += &format!("let m{j} = wts[wi + {j}u];\n");
+            for n in 0..px {
+                s += &format!("a{j}_{n} += m{j} * v{n};\n");
+            }
+        }
     }
     s += &format!(
-        "wi += {}u;\n}}\n}}\n}}\nlet o = (id.y * {w}u + id.x) * {oq}u;\n",
+        "wi += {}u;\n}}\n}}\n}}\nlet o = (id.y * {w}u + id.x * {px}u) * {oq}u;\n",
         if int8 { l.cout } else { oq }
     );
     for j in 0..oq {
-        s += &if int8 {
-            // No tanh here: an int8 engine would use a table; the cost is the convolution.
-            format!("dst[o + {j}u] = pack4xI8Clamp(max(a{j} >> vec4<u32>(7u), vec4<i32>()));\n")
-        } else if l.att {
-            format!("dst[o + {j}u] = (src[o + {j}u] + src[o + {j}u]) * tanh(a{j});\n")
-        } else {
-            format!("dst[o + {j}u] = max(a{j}, vec4<f32>());\n")
-        };
+        for n in 0..px {
+            let at = format!("o + {}u", n * oq + j);
+            s += &if int8 {
+                // No tanh here: an int8 engine would use a table; the cost is the convolution.
+                format!("dst[{at}] = pack4xI8Clamp(max(a{j}_{n} >> vec4<u32>(7u), vec4<i32>()));\n")
+            } else if l.att {
+                format!("dst[{at}] = (src[{at}] + src[{at}]) * tanh(a{j}_{n});\n")
+            } else {
+                format!("dst[{at}] = max(a{j}_{n}, vec4<f32>());\n")
+            };
+        }
     }
     s + "}\n"
 }
@@ -252,9 +271,18 @@ fn stats(mut v: Vec<f64>) -> [f64; 3] {
     [v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]]
 }
 
-fn bench(gpu: &Gpu, net: &Net, int8: bool, ms_per_tick: f64, mask: u64, short: bool) -> Timing {
+fn bench(
+    gpu: &Gpu,
+    net: &Net,
+    int8: bool,
+    px: u32,
+    ms_per_tick: f64,
+    mask: u64,
+    short: bool,
+) -> Timing {
     let d = &gpu.device;
     let [w, h] = net.grid;
+    assert_eq!(w % px, 0);
     let quad = if int8 { 4 } else { 16 };
     let widest = net.layers.iter().map(|l| l.cin.max(l.cout)).max().unwrap();
     let feature_bytes = u64::from(w * h * (widest / 4) * quad);
@@ -327,7 +355,8 @@ fn bench(gpu: &Gpu, net: &Net, int8: bool, ms_per_tick: f64, mask: u64, short: b
             d.cmd_fill_buffer(init, weights.0, 0, vk::WHOLE_SIZE, fill);
             let module = d
                 .create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&spirv(&wgsl(*l, net.grid, int8))),
+                    &vk::ShaderModuleCreateInfo::default()
+                        .code(&spirv(&wgsl(*l, net.grid, int8, px))),
                     None,
                 )
                 .unwrap();
@@ -375,7 +404,7 @@ fn bench(gpu: &Gpu, net: &Net, int8: bool, ms_per_tick: f64, mask: u64, short: b
         let dispatch = |cb, (pipeline, set, _): &(vk::Pipeline, vk::DescriptorSet, _)| {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[*set], &[]);
-            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_dispatch(cb, w.div_ceil(8 * px), h.div_ceil(8), 1);
             gpu.barrier(cb);
         };
 
@@ -483,6 +512,13 @@ fn main() {
             48,
             5,
         ),
+        span(
+            "A40 spanf3 2x f40 b5 (1280x720 source)",
+            [640, 360],
+            12,
+            40,
+            5,
+        ),
         compact(
             "D compact 2x f32 c8 (1280x720 source)",
             [1280, 720],
@@ -538,6 +574,8 @@ fn main() {
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .shader_integer_dot_product(true);
+        // naga declares the Int8 capability for the packed dot product.
+        let mut int8_feature = vk::PhysicalDeviceVulkan12Features::default().shader_int8(true);
         let device = instance
             .create_device(
                 physical,
@@ -545,7 +583,8 @@ fn main() {
                     .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(family as u32)
                         .queue_priorities(&[1.0])])
-                    .push(&mut features),
+                    .push(&mut features)
+                    .push(&mut int8_feature),
                 None,
             )
             .unwrap();
@@ -567,17 +606,19 @@ fn main() {
         let mask = u64::MAX >> (64 - families[family].timestamp_valid_bits);
 
         let mut rows = Vec::new();
-        let mut a_fp32 = 0.0;
+        // Best median of network A per precision, over the pixels-per-invocation variants.
+        let mut a_best = [f64::INFINITY; 2];
         for net in &nets {
-            for int8 in [false, true] {
-                let t = bench(&gpu, net, int8, ms_per_tick, mask, validate);
+            for (int8, px) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+                let t = bench(&gpu, net, int8, px, ms_per_tick, mask, validate);
                 let precision = if int8 { "int8" } else { "fp32" };
                 eprintln!(
-                    "{} {precision}: median {:.3} ms, p95 {:.3}, max {:.3}, after 2 s idle {:.3}",
+                    "{} {precision} x{px}: median {:.3} ms, p95 {:.3}, max {:.3}, after 2 s idle {:.3}",
                     net.name, t.total[0], t.total[1], t.total[2], t.after_idle
                 );
-                if net.name.starts_with('A') && !int8 {
-                    a_fp32 = t.total[0];
+                if net.name.starts_with("A ") {
+                    let best = &mut a_best[usize::from(int8)];
+                    *best = best.min(t.total[0]);
                 }
                 let layers: Vec<_> = net
                     .layers
@@ -590,12 +631,14 @@ fn main() {
                     .collect();
                 rows.push(serde_json::json!({
                     "net": net.name, "grid": net.grid, "precision": precision,
+                    "pixels_per_invocation": px,
                     "convolutions": net.layers.len(),
                     "total_ms": {"median": t.total[0], "p95": t.total[1], "max": t.total[2]},
                     "after_2s_idle_ms": t.after_idle, "layers": layers,
                 }));
             }
         }
+        let [a_fp32, a_int8] = a_best;
         let decision = match a_fp32 {
             ms if ms <= 10.0 => "fp32",
             ms if ms <= 14.0 => "int8 path required before enabling",
@@ -608,7 +651,7 @@ fn main() {
             "warmup": if validate { 2 } else { WARMUP },
             "runs": if validate { 3 } else { RUNS },
             "not_measured": "pixel (un)shuffle and the block's add; int8 attention has no tanh",
-            "rule": {"a_fp32_median_ms": a_fp32, "decision": decision},
+            "rule": {"a_fp32_median_ms": a_fp32, "a_int8_median_ms": a_int8, "decision": decision},
             "nets": rows,
         });
         std::fs::write(report, serde_json::to_string_pretty(&json).unwrap()).unwrap();
