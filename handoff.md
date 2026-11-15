@@ -1,3 +1,9 @@
+## Restauro — revisão em correção, 14/11 ~23h
+
+- A1 corrigido em `47d7780`: grão e limpeza agora reiniciam a compressão juntos no seek/abertura. Regressão `python3 scripts/test_restauro_review.py seek`: vermelho 0,125→verde zero; reprodução contínua preserva EMA. Seis testes de image_quality, um do renderizador e fmt/check passaram.
+- A2 pendente: `python3 scripts/test_restauro_review.py deband` compilou o verificador, mas o guard offscreen principal saiu 75 antes do Vulkan. Ainda precisa reproduzir o defeito, transportar quantizador pela prova, conferir verde e preencher vereditos. Não modificar A2 antes do vermelho real. Estado exato em `RESUMO_RUN.md` e decisões em `DECISOES_RUN.md`.
+- Nenhuma instalação/publicação; o recibo da etapa 7 abaixo é histórico e precisa ser renovado na árvore final corrigida por `placa.sh run`.
+
 ## Restauro — etapa 7 fechada na placa, 14/11 ~22h30
 
 - **Estado:** sete etapas do plano fechadas no worktree `/home/pedro/dev/worktrees/rpv-restauro`, branch `feat/restauro`. Código final 41ec652, árvore de crates `a04d428f506a4d85c24ac77f99cb3506380145af`. Nenhuma instalação/publicação, mudança de painel ou prova de ritmo do player; a origem do instalado registrada abaixo permanece válida.
