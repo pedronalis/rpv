@@ -4,6 +4,7 @@
 Run through cpu.sh after placa.sh run. No library file is modified or exported.
 """
 import hashlib
+import html
 import json
 from pathlib import Path
 import re
@@ -97,6 +98,25 @@ def main():
         assert row['fronts']['all']['after_idle_2s']['added_restore_ms'] > 0
     assert cost['measurements'][0]['fronts']['all']['added_restore_ms'] <= 3.0
     (root / 'verification.json').write_text(json.dumps(report,indent=2)+'\n')
+    pairs = []
+    for row in scenes:
+        stem = f"{row['slug']}-{row['scene']}"
+        label = html.escape(f"{row['film']} · {row['scene']} · {row['seconds']:.3f} s")
+        pairs.append(f'<section><h2>{label}</h2><div class="pair">'
+                     f'<img src="{stem}-desligado.png" width="640" height="360" alt="Desligado">'
+                     f'<img src="{stem}-ligado.png" width="640" height="360" alt="Ligado">'
+                     '</div></section>')
+    gallery = ('<!doctype html><html lang="pt-BR"><meta charset="utf-8">'
+               '<meta name="viewport" content="width=device-width, initial-scale=1">'
+               '<title>Restauro — comparação</title><style>'
+               'body{margin:24px;background:#181818;color:#eee;font:16px system-ui}'
+               'main{width:1280px;margin:auto}h1{font-size:24px}h2{font-size:16px;margin:24px 0 8px}'
+               '.pair,.labels{display:grid;grid-template-columns:640px 640px}'
+               'img{display:block}header{position:sticky;top:0;background:#181818;padding:8px 0}'
+               '</style><main><header><h1>Restauro · 1440p · recortes 1:1</h1>'
+               '<div class="labels"><span>Desligado</span><span>Ligado</span></div></header>'
+               + ''.join(pairs) + '</main></html>')
+    (folder / 'comparar.html').write_text(gallery)
     for row in report:
         print(row['film'],row['scene'],'changed',row['changed_pixels'],'max',row['max_code_difference'],'force',row['force'])
     print('PASS: 18 exact 640x360 PNG shader crops; 9 software PTS; all models/cost cases present; remux clean=0')
