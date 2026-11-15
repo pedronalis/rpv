@@ -1,10 +1,11 @@
-## Restauro — regressões atuais verdes; portão do motor pendente, 15/11 10:05 -0300
+## Restauro — A1 confirmado; A2 bloqueado por DP-4 ativa, 15/11 10:18 -0300
 
 - Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. A1 `47d7780` e A2 `e2fbc02` preservados; nenhuma mudança de código nesta retomada.
 - `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: exit 0, 12 testes/36,74 s, validação limpa. `placa.sh check`: exit 0; recibo válido para a árvore final `378dd219fc08b7be611a2944814d37d121cfce7f`.
 - `python3 scripts/cpu-proof-guard.py --heavy -- python3 scripts/restauro-captures-verify.py`: exit 0; 18 PNG exatos/nove PTS/modelos/remux zero. Custo aquecido atualizado: incremento 1,954176/8,173152 ms em 1080p/4K; após 2 s ociosos 8,572512/37,248032 ms. Não é prova de ritmo do player inteiro. Log/custo desta rodada preservados em `target/restauro/placa/placa-review-final.log` e `custo-review-final.json`.
 - Retomada 10:05: `placa.sh check` exit 0 e `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true` exit 0. `python3 scripts/test_restauro_review.py deband` exit 0 (três comparações reais de produção) e `python3 scripts/test_restauro_review.py seek` exit 0 (EMA contínua/seek), com os guards normais e sem mudança de código.
-- Próximo: o motor rodar RUN_GATE uma vez neste encerramento, incluindo ambos os testes agora e contra 4448afe. Não foi invocado manualmente e seu resultado não é antecipado. Sem ESPERA_RUN/CONTINUA_RUN, processo próprio pendente, instalação ou publicação. Não repetir a prova de placa já verde nem mudar monitores/guards. Run/namespace `despacha-codex rpv-restauro`, comando `despacha-codex status rpv-restauro`.
+- Retorno do motor: `vereditos.py` confirmou A1 agora/contra 4448afe. A2: build 0/0,1 s, guard rc=75 antes da comparação. Retomada 10:18: sonda offscreen 75, implementação real confirmou DP-4 ativa e require_available 75; recibo de placa check 0. Nenhuma mudança em teste/guard/código/monitores.
+- Próximo: ESPERA_RUN com prazo máximo de três horas e SONDA `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`. Quando admitida, verificar a linha reprovada do portão (`vereditos.py`, comando em RESUMO_RUN.md) antes de novo encerramento definitivo. Nenhum processo próprio pendente, CONTINUA_RUN, instalação ou publicação. Não repetir a prova de placa já verde nem mudar monitores/guards. Run/namespace `despacha-codex rpv-restauro`, comando `despacha-codex status rpv-restauro`.
 
 ## Restauro — A1/A2 corrigidos, recibo final pendente, 14/11 ~23h35
 
