@@ -4,7 +4,8 @@ vector per pilot architecture (random weights, input 64x48).
     vectors.py <out_dir>        # e.g. target/phase9/vectors; generated, not committed
 
 Each vector is a directory with `model.rpvnn`, `input.f32` and `output.f32` (raw little-endian float32, NCHW);
-`index.json` lists them. The references come from torch directly (functional ops, or the trainer's own forward
+`index.json` lists them. A vector whose model has the header key `int8` (FORMAT.md, "Int8 execution") also has
+`output-int8.f32`, the output of `rpvnn.run(model, x, act_scales=header int8)`, and an `output_int8` entry. The references come from torch directly (functional ops, or the trainer's own forward
 for the networks), never from the interpreter in rpvnn.py, which only has to reproduce them.
 """
 import hashlib
@@ -149,8 +150,8 @@ def _valid_base(**changes):
     return ops, tensors, {"inputs": ["input"], "outputs": ["output"], "scale": 1} | changes
 
 
-def _pack(ops, tensors, inputs, outputs, scale):
-    return rpvnn.pack(ops, {k: v.numpy() for k, v in tensors.items()}, inputs, outputs, scale, NO_MANIFEST)
+def _pack(ops, tensors, inputs, outputs, scale, int8=None):
+    return rpvnn.pack(ops, {k: v.numpy() for k, v in tensors.items()}, inputs, outputs, scale, NO_MANIFEST, int8=int8)
 
 
 def _rewrite_header(data, mutate):
@@ -192,6 +193,15 @@ def reject_cases():
     graph("scale_3", "scale is neither 1 nor 2", lambda o, t, h: None, scale=3)
     graph("scale_true", "scale is the JSON boolean true, not the integer 1", lambda o, t, h: None, scale=True)
     graph("scale_float", "scale is the JSON number 1.0, not the integer 1", lambda o, t, h: None, scale=1.0)
+    def int8(name, reason, scales):
+        ops, tensors, head = _valid_base()
+        cases.append((name, reason, _pack(ops, tensors, head["inputs"], head["outputs"], head["scale"], scales)))
+
+    int8("int8_names_no_conv", "an int8 key that is not the output of a Conv2d", {"a1": 0.01, "output": 0.01})
+    int8("int8_missing_scale", "a convolution with a quantised input has no int8 scale", {})
+    int8("int8_scale_zero", "an int8 scale of 0", {"output": 0})
+    int8("int8_scale_nan", "an int8 scale that is NaN", {"output": float("nan")})
+    int8("int8_scale_string", "an int8 scale that is not a number", {"output": "0.01"})
     ops, tensors, head = _valid_base()
     good = _pack(ops, tensors, head["inputs"], head["outputs"], head["scale"])
     cases.append(("trailing_bytes", "bytes after the last tensor", good + b"\0"))
@@ -206,9 +216,22 @@ def reject_cases():
     return cases
 
 
-def write_case(root, name, data, x, y, extra):
+def int8_form(pack, x):
+    """(file bytes, int8 expectation) of a model whose header carries the scales calibrated on `x` alone
+    (max |input of each quantised convolution| / 127, through `record`). `pack(int8)` serialises the model."""
+    record = {}
+    rpvnn.run(rpvnn.parse(pack(None)), x, record=record)
+    data = pack(rpvnn.int8_scales(rpvnn.parse(pack(None)), record))
+    model = rpvnn.parse(data)
+    return data, rpvnn.run(model, x, act_scales=model.header["int8"])
+
+
+def write_case(root, name, data, x, y, extra, y_int8=None):
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
+    if y_int8 is not None:
+        (d / "output-int8.f32").write_bytes(y_int8.numpy().astype("<f4").tobytes())
+        extra = extra | {"output_int8": f"{name}/output-int8.f32"}
     (d / "model.rpvnn").write_bytes(data)
     (d / "input.f32").write_bytes(x.numpy().astype("<f4").tobytes())
     (d / "output.f32").write_bytes(y.numpy().astype("<f4").tobytes())
@@ -217,23 +240,44 @@ def write_case(root, name, data, x, y, extra):
             "rel_tolerance": 1e-4, "model_sha256": hashlib.sha256(data).hexdigest(), **extra}
 
 
+# single-convolution vectors that also get an int8 form (3x3 32 to 32, 1x1, 5x5)
+INT8_OPS = ("conv3x3_32to32_67x131", "conv1x1_bias_7x5", "conv5x5_bias_11x9")
+
+
 def generate(out):
     root = Path(out)
     root.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(1)
     index = []
     with torch.no_grad():
-        for name, ops, consts, shape, ref, scale, crop in op_cases():
+        cases = op_cases()
+        for name, ops, consts, shape, ref, scale, crop in cases:
             x = rand(name + "x", *shape, scale=2.0 if name.startswith("act_") else 1.0)
-            data = rpvnn.pack(ops, {k: v.numpy() for k, v in consts.items()}, ["input"], [ops[-1]["out"]], scale,
-                              NO_MANIFEST, crop, input_channels=shape[1])
-            index.append(write_case(root, name, data, x, ref(x), {"kind": "op"}))
+            pack = lambda int8, ops=ops, consts=consts, shape=shape, scale=scale, crop=crop: rpvnn.pack(  # noqa: E731
+                ops, {k: v.numpy() for k, v in consts.items()}, ["input"], [ops[-1]["out"]], scale, NO_MANIFEST,
+                crop, input_channels=shape[1], int8=int8)
+            data, y8 = int8_form(pack, x) if name in INT8_OPS else (pack(None), None)
+            index.append(write_case(root, name, data, x, ref(x), {"kind": "op"}, y8))
+        for name in INT8_OPS:   # the same convolutions behind a first one, so the quantised input is exercised
+            name, ops, consts, shape, ref, scale, crop = next(c for c in cases if c[0] == name)
+            cin, first = shape[1], {"conv1x1_bias_7x5": 1}.get(name, 3)
+            pw, pb = rand(name + "pw", cin, cin, first, first, scale=0.5), rand(name + "pb", cin)
+            head = conv_op("input", "p", cin, cin, first, pad=first // 2)
+            head |= {"weight": "p.w", "bias": "p.b"}
+            ops2 = [head, {"op": "Act", "in": ["p"], "out": "pa", "kind": "relu"}, ops[0] | {"in": ["pa"]}]
+            consts2 = {"p.w": pw, "p.b": pb} | consts
+            x = rand("int8_" + name + "x", *shape)
+            pack = lambda int8: rpvnn.pack(ops2, {k: v.numpy() for k, v in consts2.items()}, ["input"], ["y"], scale,  # noqa: E731
+                                           NO_MANIFEST, crop, input_channels=cin, int8=int8)
+            data, y8 = int8_form(pack, x)
+            want = ref(torch.relu(F.conv2d(x, pw, pb, 1, first // 2)))
+            index.append(write_case(root, "int8_" + name, data, x, want, {"kind": "op"}, y8))
         for name, net, config in net_cases():
-            data = export.pack_net(net, config, NO_MANIFEST)
             for w_, h_ in ((64, 48), (37, 53)):   # even, and odd sizes that run the reflection padding and the crop
                 vname = name.replace("64x48", f"{w_}x{h_}")
                 x = torch.rand(1, 3, h_, w_, generator=gen(vname))
-                index.append(write_case(root, vname, data, x, net(x), {"kind": "network"}))
+                data, y8 = int8_form(lambda int8: export.pack_net(net, config, NO_MANIFEST, int8), x)
+                index.append(write_case(root, vname, data, x, net(x), {"kind": "network"}, y8))
         rejects = []
         for name, reason, data in reject_cases():
             (root / "reject").mkdir(exist_ok=True)
@@ -255,6 +299,10 @@ def check(out):
         got = rpvnn.run(model, x)
         assert got.shape == want.shape, (v["name"], got.shape, want.shape)
         result[v["name"]] = float((got - want).abs().max() / max(float(want.abs().max()), 1e-12))
+        if "output_int8" in v:   # the int8 expectation is the simulation's own output: it must reproduce exactly
+            want = torch.from_numpy(np.fromfile(root / v["output_int8"], "<f4").reshape(v["output_shape"]).copy())
+            got = rpvnn.run(model, x, act_scales=model.header["int8"])
+            assert torch.equal(got, want), (v["name"], "int8")
     return result
 
 

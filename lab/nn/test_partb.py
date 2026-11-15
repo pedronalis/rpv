@@ -79,7 +79,10 @@ class ParseChecks(unittest.TestCase):
         "groups_not_dividing_cout": "divisible by groups", "cin_is_not_the_input_channels": "input has",
         "two_inputs": "exactly one input", "two_outputs": "exactly one input", "scale_3": "scale",
         "scale_true": "scale", "scale_float": "scale", "trailing_bytes": "trailing bytes",
-        "offset_not_aligned": "multiple of 256", "offset_beyond_file": "truncated"}
+        "offset_not_aligned": "multiple of 256", "offset_beyond_file": "truncated",
+        "int8_names_no_conv": "not the output of a Conv2d", "int8_missing_scale": "no scale for",
+        "int8_scale_zero": "finite number above 0", "int8_scale_nan": "finite number above 0",
+        "int8_scale_string": "finite number above 0"}
 
     def test_every_invalid_file_is_refused_for_its_reason(self):
         cases = vectors.reject_cases()
@@ -162,6 +165,37 @@ class Int8Simulation(unittest.TestCase):
         self.assertLessEqual(float((rpvnn.run(model, x, act_scales=scales) - rpvnn.run(model, x)).abs().max()), 0.5)
 
 
+class Int8Header(unittest.TestCase):
+    def test_scales_are_the_input_max_over_127_for_the_quantised_inputs_only(self):
+        name, net, config = vectors.net_cases()[0]
+        model = rpvnn.parse(export.pack_net(net, config, "0" * 64))
+        self.assertNotIn("int8", model.header)   # absent key: no int8 form
+        x = torch.rand(1, 3, 40, 48, generator=torch.Generator().manual_seed(5))
+        record = {}
+        rpvnn.run(model, x, record=record)
+        scales = rpvnn.int8_scales(model, record)
+        want = {k for k, (q_in, _) in rpvnn.int8_plan(model).items() if q_in}
+        self.assertEqual(set(scales), want)
+        self.assertNotIn(next(o["out"] for o in model.header["ops"] if o["op"] == "Conv2d"), scales)   # first conv
+        for k, s in scales.items():
+            self.assertEqual(s, float(np.float32(record[k] / 127)))
+        packed = rpvnn.parse(export.pack_net(net, config, "0" * 64, scales))
+        self.assertEqual(packed.header["int8"], scales)   # the stored decimals read back exactly
+        with torch.no_grad():
+            self.assertTrue(torch.equal(rpvnn.run(packed, x, act_scales=packed.header["int8"]),
+                                        rpvnn.run(model, x, act_scales=scales)))
+
+    def test_an_all_zero_input_gets_scale_one(self):
+        name, net, config = vectors.net_cases()[0]
+        model = rpvnn.parse(export.pack_net(net, config, "0" * 64))
+        self.assertTrue(all(s == 1.0 for s in rpvnn.int8_scales(model, {k: 0.0 for k in rpvnn.int8_plan(model)}).values()))
+
+    def test_a_scale_for_a_convolution_with_an_fp32_input_is_accepted_but_not_required(self):
+        ops, tensors, head = vectors._valid_base()
+        data = vectors._pack(ops, tensors, head["inputs"], head["outputs"], head["scale"], {"c1": 0.5, "output": 0.5})
+        rpvnn.parse(data)
+
+
 class Vectors(unittest.TestCase):
     def test_every_vector_reproduces_through_the_interpreter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +215,13 @@ class Vectors(unittest.TestCase):
             self.assertEqual(len(listing["vectors"]), len(names))
             self.assertEqual(len(vectors.check_rejects(tmp)), len(listing["reject"]))
             self.assertTrue(all(r["reason"] for r in listing["reject"]))
+            with_int8 = {v["name"] for v in listing["vectors"] if "output_int8" in v}
+            self.assertTrue({f"net_{c}_{s}" for c in "ABCDE" for s in ("64x48", "37x53")} <= with_int8)
+            self.assertTrue({"conv3x3_32to32_67x131", "conv1x1_bias_7x5", "conv5x5_bias_11x9"} <= with_int8)
+            for v in listing["vectors"]:   # the file and the index agree on which vectors have int8
+                model = rpvnn.read(Path(tmp) / v["model"])
+                self.assertEqual("int8" in model.header, v["name"] in with_int8, v["name"])
+                self.assertEqual((Path(tmp) / v["dir"] / "output-int8.f32").exists(), v["name"] in with_int8)
 
     def test_vectors_are_deterministic(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

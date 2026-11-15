@@ -4,7 +4,8 @@
 
 MODEL is a `.rpvnn` file or a trainer checkpoint (`[label=]path`; a checkpoint's config is configs/<L>.yml for the
 `rpv-<L>` experiment folder it lives in). Each network is scored in fp32 and, as `<label>-int8`, with the int8
-simulation of FORMAT.md ("Int8 execution (planned)"; activation scales calibrated on 32 training tiles).
+simulation of FORMAT.md ("Int8 execution"; the activation scales come from the model header, calibrated on 32
+training tiles when the file has none).
 
 Cases: per held-out episode, `--clips` clips of `--frames` consecutive frames, degraded by x264 and x265 at
 CRF 23/28/32. Kind 1x: the full-size degraded clip. Kind 2x: the clip downscaled to half size (bicubic) before the
@@ -199,7 +200,7 @@ def run_classic(frames420, w, h, codec, crf, steps=None):
         return np.frombuffer(dst.read_bytes(), np.uint8).reshape(frames420.shape), record
 
 
-def load_net(spec, out_dir):
+def load_net(spec, out_dir, device="cpu"):
     """spec `[label=]path` -> (label, rpvnn.Model). A checkpoint is exported first (the file is kept in out_dir)."""
     label, _, path = spec.rpartition("=")
     path = Path(path)
@@ -212,27 +213,9 @@ def load_net(spec, out_dir):
     net = export.load_checkpoint(export.build_net(config), path)
     label = label or f"{m.group(1)}@{re.search(r'(\d+)\.safetensors$', path.name).group(1)}"
     (out_dir / "models").mkdir(parents=True, exist_ok=True)
-    data = export.pack_net(net, config)
+    data = export.pack_calibrated(net, config, device)
     (out_dir / "models" / f"{label}.rpvnn").write_bytes(data)
     return label, rpvnn.parse(data)
-
-
-def calibration_tiles(scale, count=32):
-    names = sorted(t for c in json.loads(MANIFEST.read_text())["clips"] for t in c["tiles"])
-    folder = DATASET / ("lq1x" if scale == 1 else "lq2x")
-    tiles = []
-    for name in random.Random(7).sample(names, count):
-        img = cv2.imread(str(folder / name))[..., ::-1]
-        tiles.append(torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).float() / 255)
-    return tiles
-
-
-def calibrate(model, scale, device):
-    record = {}
-    with torch.no_grad():
-        for tile in calibration_tiles(scale):
-            rpvnn.run(model, tile[None].to(device), record=record)
-    return {k: (v / 127 or 1.0) for k, v in record.items()}
 
 
 def net_method(model, device, scales=None):
@@ -535,13 +518,13 @@ def main(argv):
     size = tuple(int(v) for v in a.size.split("x"))
     manifest = json.loads(MANIFEST.read_text())
 
-    nets = [load_net(spec, out_dir) for spec in a.models]
+    nets = [load_net(spec, out_dir, device) for spec in a.models]
     methods = {"1x": {"today": lambda x: x, "classic": None}, "2x": {
         "catmull-rom": lambda x: enlarge2x(x, "catmull"), "lanczos": lambda x: enlarge2x(x, "lanczos"), "classic": None}}
     for label, model in nets:
         kind = f"{model.header['scale']}x"
         methods[kind][label] = net_method(model, device)
-        methods[kind][label + "-int8"] = net_method(model, device, calibrate(model, model.header["scale"], device))
+        methods[kind][label + "-int8"] = net_method(model, device, model.header.get("int8") or export.calibrate(model, model.header["scale"], device))
     if YARDSTICK.exists():
         methods["2x"]["yardstick"] = yardstick_method()
     lp = Lpips(device)
