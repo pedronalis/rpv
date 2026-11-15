@@ -1,4 +1,4 @@
-# Revisão independente — A1 confirmado pelo portão; A2 bloqueado por DP-4 ativa; espera externa
+# Revisão independente — A1/A2 confirmados contra a base; portão completo entregue ao motor
 
 Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem push, PR, instalação ou subagentes.
 
@@ -10,7 +10,7 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 - `python3 scripts/test_restauro_review.py seek`: exit 0 na árvore final.
 - `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv-image-vk --lib`: exit 0, 47 testes.
 - Mesmo guard, `cargo test --release -p rpv-image-vk --bin rpv-image-production-check`: exit 0, sete testes. Clippy do crate --all-targets -D warnings: exit 0. fmt/check: exit 0 após corrigir a quebra de linhas indicada; diff/check: exit 0.
-- `/home/pedro/.codex/runs/despacha-revisao/rpv-restauro/vereditos.json`: A1/A2 corrigidos, com os comandos isolados acima. O portão automático ainda precisa comprovar ambos contra 4448afe, copiando somente os testes.
+- `/home/pedro/.codex/runs/despacha-revisao/rpv-restauro/vereditos.json`: A1/A2 corrigidos, com os comandos isolados acima. `vereditos.py` confirmou ambos agora e contra 4448afe às 10:26 de 15/11, copiando somente os testes; exit 0.
 - `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: compilação exit 0 em 3,5 s; execução da GPU exit 75 antes de iniciar. Não há recibo para a árvore final `378dd219fc08b7be611a2944814d37d121cfce7f`.
 
 ## Retomada 15/11 02:35 -03
@@ -23,8 +23,8 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 
 ## Falta
 
-- O portão confirmar A2 agora e contra o commit pré-revisão `4448afe` quando o guard offscreen admitir a execução. A1 já foi confirmado pelo `vereditos.py` no retorno do motor.
-- Recibo final válido. A janela offscreen abriu às 10:05, mas fechou antes de o portão alcançar A2: rc=75. A espera externa está registrada em ESPERA_RUN com sonda real; não repetir o portão enquanto essa sonda estiver bloqueada.
+- O motor executar RUN_GATE completo no encerramento. A linha anteriormente vermelha, `vereditos.py`, passou nesta retomada; não declarar antecipadamente que as demais linhas foram reexecutadas.
+- Recibo final já válido para a árvore atual. Não há espera externa pendente neste encerramento.
 
 ## Retomada 15/11 05:36 -03
 
@@ -68,9 +68,17 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 - `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`: exit 0; árvore `378dd219fc08b7be611a2944814d37d121cfce7f` preservada. Nenhum build, teste, GPU ou calibração foi repetido nesta retomada; os probes concluíram e não deixaram processo próprio pendente.
 - Decisão: ESPERA_RUN com limite máximo de três horas e SONDA do guard offscreen canônico, para o motor esperar fora da sessão e retomar assim que a janela abrir. Nenhuma mudança em código, testes, portão, vereditos, tolerâncias, guards ou monitores. Não afirmar portão verde nem encerrar definitivamente com o bloqueio ativo.
 
+## Retomada 15/11 10:23–10:27 -0300
+
+- `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`: exit 0, concluído sem alterar monitores ou guards.
+- `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`: exit 0. Recibo `ok 378dd219fc08b7be611a2944814d37d121cfce7f`, idêntico a `git rev-parse HEAD:crates`. Não se repetiu a prova de placa.
+- `quiet-run python3 /home/pedro/.codex/despacha/releases/f0f193fcde223b14/vereditos.py /home/pedro/.codex/runs/despacha-revisao/rpv-restauro 4448afeacc86248f01adcb8e3c197568d4f9c2f5`: **exit 0 em 161,8 s**, `ok A1 corrigido`, `ok A2 corrigido`, `VERDE: 2 achados · 2 corrigidos · 0 descartados`. Ambos passaram na árvore atual e falharam na base com somente os arquivos de teste transferidos pelo verificador real. Builds sob guard de CPU e GPU sob guard offscreen.
+- Saída integral preservada em `target/restauro/review-vereditos-final.log`, copiada de `/tmp/quiet-run-s4cyeoyb.log`. Não houve mudança em código, testes, vereditos, tolerâncias, guards ou RUN_GATE; os dois commits corretivos anteriores foram preservados.
+- Todos os comandos próprios concluíram; o verificador removeu os worktrees temporários. Sem ESPERA_RUN, CONTINUA_RUN, IMPOSSIVEL_RUN, instalação, publicação ou subagentes. `git diff --check`: exit 0 antes dos registros.
+
 ## Próximo pedaço
 
-- Feito: A1 `47d7780` confirmado pelo portão contra a base; A2 `e2fbc02` com vermelho→verde anterior e verde real nas três comparações às 10:05. Vereditos preenchidos e recibo final válido para `378dd219fc08b7be611a2944814d37d121cfce7f`.
-- Próximo passo exato: conferir `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`. Se 0, verificar a linha reprovada `python3 /home/pedro/.codex/despacha/releases/f0f193fcde223b14/vereditos.py /home/pedro/.codex/runs/despacha-revisao/rpv-restauro 4448afeacc86248f01adcb8e3c197568d4f9c2f5` e guardar o resultado completo antes de encerrar. O retorno do motor autoriza repetir somente a checagem que ficou vermelha, sem antecipar sucesso.
-- Se 75, renovar ESPERA_RUN com a mesma sonda e prazo máximo de três horas. Não gastar tentativa repetindo portão quando o guard já recusa. Não criar CONTINUA_RUN nem marcar impossível: a condição externa já foi admitida antes.
-- **Não repetir placa.sh run, calibração, capturas, benchmark ou etapas 1–6.** Não alterar monitores/guards para obter a janela e não afrouxar teste ou portão. Nenhum processo próprio pendente neste fechamento de espera.
+- Feito: A1 `47d7780` e A2 `e2fbc02` confirmados agora/contra 4448afe pelo verificador real, exit 0. Vereditos preenchidos; recibo final válido para `378dd219fc08b7be611a2944814d37d121cfce7f`.
+- Próximo passo exato: encerramento definitivo para o motor executar RUN_GATE completo uma vez. Não antecipar o resultado das demais linhas; a linha reprovada anterior já foi comprovada nesta sessão.
+- Se o motor devolver novo exit 75, conferir o guard correspondente e usar ESPERA_RUN/SONDA se a condição externa continuar bloqueada. Preservar a prova verde atual; indisponibilidade posterior não é divergência de pixels.
+- **Não repetir placa.sh run, calibração, capturas, benchmark ou etapas 1–6.** Não alterar monitores/guards para obter a janela e não afrouxar teste ou portão. Nenhum processo próprio pendente.
