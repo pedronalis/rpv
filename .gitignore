@@ -1,2 +1,7 @@
 /target
 /test-data
+
+# Lab environment and pinned trainer checkout (not our code)
+/lab/nn/.venv/
+/lab/nn/trainer/
+__pycache__/

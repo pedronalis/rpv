@@ -1,0 +1,61 @@
+# C: 1x, plain compact 16 features x 6 convs. Generated shape, edited by hand afterwards; keep the four files in step.
+name: rpv-C
+scale: 1
+use_amp: true
+amp_bf16: false
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-pilot
+    type: pairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/hr]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/lq1x]
+    lq_size: 192
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact
+  num_feat: 16
+  num_conv: 6
+
+path:
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: false
+  optim_g:
+    type: AdamW
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [60000, 85000]
+    gamma: 0.5
+  total_iter: 100000
+  warmup_iter: -1
+  losses:
+    - type: charbonnierloss
+      loss_weight: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true
