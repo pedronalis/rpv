@@ -1,18 +1,474 @@
-// SDR oracle only. deband_rgb is frozen from 9390150 production.wgsl.
-// The three capture sources target SDR BT.1886; no HDR approximation is used.
+// The scalar color/tone/noise functions below are extracted from kernels.wgsl.
 @group(0) @binding(0) var<storage,read> params:array<u32>;
-@group(0) @binding(1) var rgb_input:texture_2d<f32>;
-@group(0) @binding(2) var destination:texture_storage_2d<rgba8unorm,write>;
-fn pcg(input:u32)->u32 {
- let state=input*747796405u+2891336453u;
- let word=((state>>((state>>28u)+4u))^state)*277803737u;
- return (word>>22u)^word;
+@group(0) @binding(1) var plane_y:texture_2d<f32>;
+@group(0) @binding(2) var plane_u:texture_2d<f32>;
+@group(0) @binding(3) var plane_v:texture_2d<f32>;
+@group(0) @binding(4) var rgb_input:texture_2d<f32>;
+@group(0) @binding(5) var destination:texture_storage_2d<FORMAT,write>;
+@group(0) @binding(6) var<storage,read> tables:array<u32>;
+@group(0) @binding(7) var<storage,read> raw:array<u32>;
+@group(0) @binding(9) var<storage,read_write> peak_state:array<u32>;
+@group(0) @binding(8) var<storage,read_write> histogram:array<atomic<u32>>;
+var<workgroup> local_histogram:array<atomic<u32>,256>;
+var<workgroup> tile_u:array<vec2<f32>,128>;
+var<workgroup> tile_v:array<vec2<f32>,128>;
+var<workgroup> tile_bounds:vec2<u32>;
+var<private> tile_row_base:u32;
+struct Push {mode:u32,width:u32,height:u32,pad:u32}
+var<immediate> dispatch:Push;
+var<private> parameter_base:u32;
+var<private> current:vec3<f32>;
+fn value(i:u32)->f32 {return current[i%3u];}
+COMMON_MATH
+fn byte_at(address:u32)->u32{return (raw[address/4u]>>((address%4u)*8u))&255u;}
+fn sample_code(plane:u32,x:u32,y:u32)->f32 {
+ if params[10u]!=0u {
+  let address=params[20u+plane]+y*params[23u+plane]+x*params[26u+plane];var v=byte_at(address);
+  if params[8u]>8u {v|=byte_at(address+1u)<<8u;}
+  return f32(v>>params[29u]);
+ }
+ var sampled=0.0;
+ if plane==0u {sampled=textureLoad(plane_y,vec2<i32>(i32(x),i32(y)),0).r;}
+ else if params[9u]==1u||params[9u]==2u {sampled=textureLoad(plane_u,vec2<i32>(i32(x),i32(y)),0)[plane-1u];}
+ else if plane==1u {sampled=textureLoad(plane_u,vec2<i32>(i32(x),i32(y)),0).r;}
+ else {sampled=textureLoad(plane_v,vec2<i32>(i32(x),i32(y)),0).r;}
+ let multiplier=select(65535.0,255.0,params[8u]==8u);
+ let shift=select(1.0,64.0,params[9u]==2u);
+ return floor(sampled*multiplier/shift+0.5);
+}
+fn uv_horizontal(plane:u32,x:u32,y:u32)->f32 {
+ let table=params[30u];let row=table+8u+4u*x;let start=table+tables[row];var sum=0.0;
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum+=sample_code(plane,tables[t],y)*bitcast<f32>(tables[t+1u]);}
+ let a=sample_code(plane,tables[row+2u],y);let b=sample_code(plane,tables[row+3u],y);let strength=bitcast<f32>(tables[table+6u]);
+ return mix(sum,clamp(sum,min(a,b),max(a,b)),strength);
+}
+fn uv(plane:u32,x:u32,y:u32)->f32 {
+ let table=params[31u];let row=table+8u+4u*y;let start=table+tables[row];var sum=0.0;
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum+=uv_horizontal(plane,x,tables[t])*bitcast<f32>(tables[t+1u]);}
+ let a=uv_horizontal(plane,x,tables[row+2u]);let b=uv_horizontal(plane,x,tables[row+3u]);let strength=bitcast<f32>(tables[table+6u]);
+ return mix(sum,clamp(sum,min(a,b),max(a,b)),strength);
+}
+fn scaled(at:vec2<u32>,vertical:bool)->vec3<f32> {
+ let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=vec3<f32>(0.0);
+ for(var k=0u;k<tables[row+1u];k++) {let t=start+k*2u;let xy=select(vec2<u32>(tables[t],at.y),vec2<u32>(at.x,tables[t]),vertical);sum+=textureLoad(rgb_input,vec2<i32>(xy),0).rgb*bitcast<f32>(tables[t+1u]);}
+ let ia=tables[row+2u];let ib=tables[row+3u];
+ let a=textureLoad(rgb_input,vec2<i32>(select(vec2<u32>(ia,at.y),vec2<u32>(at.x,ia),vertical)),0).rgb;
+ let b=textureLoad(rgb_input,vec2<i32>(select(vec2<u32>(ib,at.y),vec2<u32>(at.x,ib),vertical)),0).rgb;
+ return mix(sum,clamp(sum,min(a,b),max(a,b)),bitcast<f32>(tables[table+6u]));
+}
+// Retain about ten additional mantissa bits per channel in the spare alpha
+// word between conversion/scale passes. The carrier is always finite/normal;
+// tone/overlay restore ordinary alpha one before any public image is consumed.
+fn wide_less(a:vec2<f32>,b:vec2<f32>)->bool {return a.x<b.x||(a.x==b.x&&a.y<b.y);}
+fn wide_min(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{if wide_less(a,b){return a;}return b;}
+fn wide_max(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{if wide_less(a,b){return b;}return a;}
+fn wide_antiring(sum:vec2<f32>,a:vec2<f32>,b:vec2<f32>,strength:f32)->vec2<f32>{
+ let clamped=wide_min(wide_max(sum,wide_min(a,b)),wide_max(a,b));
+ return wide_add(sum,wide_mul(wide(strength),wide_add(clamped,-sum)));
+}
+fn wide_weight(table:u32,at:u32)->vec2<f32>{return vec2(bitcast<f32>(tables[at+1u]),bitcast<f32>(tables[at+1u+tables[table+7u]]));}
+fn wide_uv_horizontal(plane:u32,x:u32,y:u32)->vec2<f32>{
+ let table=params[30u];let row=table+8u+4u*x;let start=table+tables[row];var sum=wide(0.0);
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum=wide_add(sum,wide_mul(wide(sample_code(plane,tables[t],y)),wide_weight(table,t)));}
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ return wide_antiring(sum,wide(sample_code(plane,tables[row+2u],y)),wide(sample_code(plane,tables[row+3u],y)),bitcast<f32>(tables[table+6u]));
+}
+// Every invocation, including the partial edge group, reaches the barrier.
+// Plan construction proves that all vertical taps/antiring centers fit16rows.
+fn wide_preload_uv(gid:vec2<u32>,local:u32) {
+ let table=params[31u];let first=(gid.y/8u)*8u+params[3u];let last=min(first+7u,params[3u]+params[5u]-1u);
+ if local==0u&&params[17u]==0u {
+  var low=0xffffffffu;var high=0u;
+  for(var y=first;y<=last;y++) {
+   let row=table+8u+4u*y;let start=table+tables[row];
+   low=min(low,min(tables[row+2u],tables[row+3u]));high=max(high,max(tables[row+2u],tables[row+3u]));
+   for(var k=0u;k<tables[row+1u];k++){let source_y=tables[start+2u*k];low=min(low,source_y);high=max(high,source_y);}
+  }
+  tile_bounds=vec2(low,high);
+ }
+ workgroupBarrier();
+ let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
+ if params[17u]!=0u {polar_preload_uv(gid,local);}
+ if params[9u]!=3u&&params[17u]==0u {
+  for(var i=local;i<8u*(high-low+1u);i+=64u) {
+   let x=min((gid.x/8u)*8u+i%8u+params[2u],params[2u]+params[4u]-1u);let y=low+i/8u;
+   tile_u[i]=wide_uv_horizontal(1u,x,y);tile_v[i]=wide_uv_horizontal(2u,x,y);
+  }
+ }
+ workgroupBarrier();
+}
+fn wide_cached_uv(plane:u32,x:u32,y:u32)->vec2<f32> {
+ let index=(y-tile_row_base)*8u+(x-params[2u])%8u;
+ if plane==1u{return tile_u[index];}return tile_v[index];
+}
+fn wide_uv(plane:u32,x:u32,y:u32)->vec2<f32>{
+ let table=params[31u];let row=table+8u+4u*y;let start=table+tables[row];var sum=wide(0.0);
+ for(var k=0u;k<tables[row+1u];k++){let t=start+2u*k;sum=wide_add(sum,wide_mul(wide_cached_uv(plane,x,tables[t]),wide_weight(table,t)));}
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ return wide_antiring(sum,wide_cached_uv(plane,x,tables[row+2u]),wide_cached_uv(plane,x,tables[row+3u]),bitcast<f32>(tables[table+6u]));
+}
+fn wide_scaled(at:vec2<u32>,vertical:bool)->mat3x2<f32>{
+ let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=mat3x2<f32>();
+ for(var k=0u;k<tables[row+1u];k++) {
+  let t=start+2u*k;let xy=select(vec2(tables[t],at.y),vec2(at.x,tables[t]),vertical);
+  let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));let weight=wide_weight(table,t);
+  for(var c=0u;c<3u;c++){sum[c]=wide_add(sum[c],wide_mul(pixel[c],weight));}
+ }
+ if bitcast<f32>(tables[table+6u])==0.0{return sum;}
+ let ia=tables[row+2u];let ib=tables[row+3u];
+ let a=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ia,at.y),vec2(at.x,ia),vertical)),0));
+ let b=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ib,at.y),vec2(at.x,ib),vertical)),0));
+ for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
+ return sum;
+}
+fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
+ let shift=f32(1u<<(params[68u]-8u));let full=params[67u]!=0u;let offset=wide(select(-16.0*shift,0.0,full));
+ let y_factor=vec2(bitcast<f32>(params[73u]),bitcast<f32>(params[74u]));
+ let uv_factor=vec2(bitcast<f32>(params[75u]),bitcast<f32>(params[76u]));
+ var rgb=mat3x2<f32>();
+ if params[66u]==0u {for(var c=0u;c<3u;c++){rgb[c]=wide_mul(wide_add(samples[c],offset),y_factor);}return rgb;}
+ let y=wide_mul(wide_add(samples[0u],offset),y_factor);
+ let cb=wide_mul(wide_add(samples[1u],wide(-128.0*shift)),uv_factor);
+ let cr=wide_mul(wide_add(samples[2u],wide(-128.0*shift)),uv_factor);
+ let red=vec2(bitcast<f32>(params[77u]),bitcast<f32>(params[78u]));let blue=vec2(bitcast<f32>(params[79u]),bitcast<f32>(params[80u]));
+ let green_cb=vec2(bitcast<f32>(params[81u]),bitcast<f32>(params[82u]));let green_cr=vec2(bitcast<f32>(params[83u]),bitcast<f32>(params[84u]));
+ rgb[0u]=wide_add(y,wide_mul(red,cr));rgb[2u]=wide_add(y,wide_mul(blue,cb));
+ rgb[1u]=wide_add(wide_add(y,wide_mul(green_cb,cb)),wide_mul(green_cr,cr));
+ return rgb;
+}
+fn wide_pq_lut(signal:vec2<f32>)->vec2<f32>{
+ if !wide_less(wide(0.0),signal){return wide(0.0);}
+ if signal.x>1.0||(signal.x==1.0&&signal.y>=0.0){return wide(10000.0);}
+ let count=params[59u];let dark=signal.x<0.01;
+ let scaled=wide_mul(signal,wide(f32(count*select(1u,100u,dark))));
+ var index=min(u32(floor(scaled.x)),count-1u);
+ if index>0u&&wide_less(scaled,wide(f32(index))){index--;}
+ let t=wide_add(scaled,wide(-f32(index)));let base=params[58u]+8u*(index+select(0u,count,dark));
+ // Curvature is at most a tiny fraction of the first derivative over1/8192.
+ // Error stays below1e-10*max(1,nits); keep the intercept/slope as pairs.
+ let tail=bitcast<f32>(tables[base+3u])+t.x*(bitcast<f32>(tables[base+4u])+t.x*bitcast<f32>(tables[base+6u]));
+ return wide_add(vec2(bitcast<f32>(tables[base]),bitcast<f32>(tables[base+1u])),wide_mul(t,vec2(bitcast<f32>(tables[base+2u]),tail)));
+}
+// Final tone values have no later signed filtering/gamut cancellation. Their
+// scalar PQ lookup may round once to FP32; source conversion keeps both limbs.
+fn tone_pq_decode(v:f32)->f32 {
+ let signal=clamp(v,0.0,1.0);let dark=signal<0.01;
+ let count=params[59u];let scaled=signal*f32(count*select(1u,100u,dark));
+ let index=min(u32(floor(scaled)),count-1u);let t=scaled-f32(index);let base=params[58u]+8u*(index+select(0u,count,dark));
+ return bitcast<f32>(tables[base])+t*(bitcast<f32>(tables[base+2u])+t*(bitcast<f32>(tables[base+4u])+t*bitcast<f32>(tables[base+6u])));
+}
+fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{
+ if value.x<=0.0{return wide(0.0);}
+ // Source gamma is immutable per pipeline. Signed sYCC/superwhite outside
+ // the table domain keeps the analytic path and its existing behavior.
+ if params[61u]!=0u&&!wide_less(wide(1.0),value){
+  let count=params[61u];let scaled=wide_mul(value,wide(f32(count)));
+  var index=min(u32(floor(scaled.x)),count-1u);
+  if index>0u&&wide_less(scaled,wide(f32(index))){index--;}
+  let t=wide_add(scaled,wide(-f32(index)));let base=params[60u]+8u*index;
+  let tail=bitcast<f32>(tables[base+3u])+t.x*(bitcast<f32>(tables[base+4u])+t.x*bitcast<f32>(tables[base+6u]));
+  return wide_add(vec2(bitcast<f32>(tables[base]),bitcast<f32>(tables[base+1u])),wide_mul(t,vec2(bitcast<f32>(tables[base+2u]),tail)));
+ }
+ return wide_exp(wide_mul(wide_log(value),power));
+}
+fn wide_transfer(value:vec2<f32>)->vec2<f32>{
+ let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
+ // Power curves and linear keep super-whites (libplacebo clamps only at 0).
+ if code==1u||code==4u||code==5u||code==6u||code==8u||code==14u||code==15u {v=wide_max(value,wide(0.0));}
+ var result=v;
+ switch code {
+  // BT.1886 with zero black, as the CPU reference.
+  case 1u,6u,14u,15u:{result=wide_power(v,vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
+  case 4u:{result=wide_power(v,vec2<f32>(2.2000000476837158,-4.7683715642676816e-08));}
+  case 5u:{result=wide_power(v,vec2<f32>(2.7999999523162842,4.7683715642676816e-08));}
+  case 13u:{
+   if params[131u]!=0u {v=value;}
+   var negative=false;if wide_less(v,wide(0.0)){v=-v;negative=true;}
+   if !wide_less(vec2<f32>(0.039293371140956879,-4.6410934123608527e-10),v){result=wide_div(v,vec2<f32>(12.920000076293945,-7.6293945383554274e-08));}
+   else{result=wide_power(wide_div(wide_add(v,wide_add(vec2<f32>(1.0550106763839722,4.2563614410795481e-08),wide(-1.0))),vec2<f32>(1.0550106763839722,4.2563614410795481e-08)),vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
+   if negative{result=-result;}
+  }
+  default:{}
+ }
+ return wide_mul(result,vec2(bitcast<f32>(params[132u]),bitcast<f32>(params[166u])));
+}
+fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
+ var linear=mat3x2<f32>();
+ if params[130u]==16u {
+  // Super-whites extend the curve (rpv_image::color::pq_decode_signal).
+  for(var c=0u;c<3u;c++){
+   if rgb[c].x>1.0 {linear[c]=wide_pq_signal(rgb[c]);}else{linear[c]=wide_pq_lut(rgb[c]);}
+  }
+ }else if params[130u]==18u {
+  for(var c=0u;c<3u;c++){
+   let v=wide_max(rgb[c],wide(0.0));
+   if !wide_less(wide(0.5),v){linear[c]=wide_div(wide_mul(v,v),wide(3.0));}
+   else{linear[c]=wide_div(wide_add(wide_exp(wide_div(wide_add(v,-vec2<f32>(0.55991071462631226,1.537368776727277e-08)),vec2<f32>(0.1788327693939209,6.0607910357113326e-10))),vec2<f32>(0.28466892242431641,-2.424316414284533e-09)),wide(12.0));}
+  }
+  var y=wide(0.0);
+  for(var c=0u;c<3u;c++){let weight=vec2(bitcast<f32>(params[143u+c]),bitcast<f32>(params[161u+c]));y=wide_add(y,wide_mul(linear[c],weight));}
+  if y.x<=0.0{return mat3x2<f32>();}
+  let gamma=vec2(bitcast<f32>(params[164u]),bitcast<f32>(params[165u]));
+  let factor=wide_mul(vec2(bitcast<f32>(params[133u]),bitcast<f32>(params[167u])),wide_exp(wide_mul(wide_log(y),gamma)));
+  for(var c=0u;c<3u;c++){linear[c]=wide_mul(linear[c],factor);}
+ }else{
+  for(var c=0u;c<3u;c++){linear[c]=wide_transfer(rgb[c]);}
+ }
+ var converted=mat3x2<f32>();
+ for(var row=0u;row<3u;row++){
+  for(var c=0u;c<3u;c++){let at=3u*row+c;let coefficient=vec2(bitcast<f32>(params[134u+at]),bitcast<f32>(params[152u+at]));converted[row]=wide_add(converted[row],wide_mul(linear[c],coefficient));}
+ }
+ return converted;
+}
+// Polar kernel: knots over squared radius in the tables buffer,
+// linearly interpolated exactly as rpv_image::filter::Polar::weight.
+// Antiringing clamps around the positive-lobe mean, widened by each nearby
+// tap's deviation times rpv_image::filter::antiring_fade (word 234 = the
+// fade's outer radius ANTIRING_RADIUS, 235 = its inner ANTIRING_FULL).
+struct PolarTable {r2:f32,n:u32,base:u32}
+fn polar_table()->PolarTable {return PolarTable(bitcast<f32>(params[34u]),params[63u],params[62u]);}
+fn polar_weight(k:PolarTable,s:f32)->f32 {
+ if s>=k.r2 {return 0.0;}
+ let u=max(s,0.0)*f32(k.n)/k.r2;let i=min(u32(u),k.n-1u);let t=u-f32(i);
+ let a=bitcast<f32>(tables[k.base+i]);let b=bitcast<f32>(tables[k.base+i+1u]);
+ return a+t*(b-a);
+}
+fn antiring_fade(s:f32)->f32 {
+ let outer=bitcast<f32>(params[234u]);let inner=bitcast<f32>(params[235u]);
+ let t=clamp((outer-sqrt(max(s,0.0)))/(outer-inner),0.0,1.0);
+ return t*t*(3.0-2.0*t);
+}
+// Floor of the exact rational center (out+.5)*source/target-.5 and its fraction.
+fn polar_axis(o:u32,source:u32,goal:u32)->vec2<f32> {
+ let num=i32((2u*o+1u)*source)-i32(goal);let den=i32(2u*goal);
+ var base=num/den;if num<0&&base*den!=num {base-=1;}
+ return vec2(f32(base),f32(num-base*den)/f32(den));
+}
+// Upscaling on both axes keeps an 8x8 output group within 16x16 input samples
+// (taps -3..+4 around bases that advance at most 7). Edge-clamped once here.
+var<workgroup> polar_tile:array<vec4<f32>,256>;
+fn polar_rgb_origin(gid:vec2<u32>)->vec2<i32> {
+ let x=polar_axis((gid.x/8u)*8u,params[4u],params[6u]);let y=polar_axis((gid.y/8u)*8u,params[5u],params[7u]);
+ return vec2(i32(x.x)-3,i32(y.x)-3);
+}
+// FP32 pq_encode loses ~5e-6 of the signal to its 78.8th power; decoding
+// amplifies that twentyfold, and LMS->RGB amplifies cone differences again.
+// One Newton step against the accurate two-limb PQ table restores it.
+fn pq_encode_fine(n:f32)->f32 {
+ let v=pq_encode(n);
+ if !(n>0.0)||!(v>0.0)||v>=1.0 {return v;}
+ let d=wide_pq_lut(wide(v));
+ let q=pow(v,32.0/2523.0);
+ let dlog=(16384.0/2610.0)*(1.0/(q-3424.0/4096.0)+(2392.0/128.0)/(2413.0/128.0-(2392.0/128.0)*q))*q/((2523.0/32.0)*v);
+ let slope=d.x*dlog;
+ if !(slope>0.0) {return v;}
+ return v+((n-d.x)-d.y)/slope;
+}
+// Two-limb PQ EOTF past signal 1 (capped at 1.9, below the pole) for the
+// source decode, whose gamut matrix can cancel super-white channels down to
+// a few nits. One call site (convert-16 only): keep it out of scaling/tone.
+fn wide_pq_signal(signal:vec2<f32>)->vec2<f32>{
+ let s=select(signal,wide(1.9),signal.x>1.9);
+ let power=wide_exp(wide_mul(wide_log(s),vec2(0.012683313339948654,1.7570731154770147e-10)));
+ let ratio=wide_div(wide_add(power,wide(-3424.0/4096.0)),wide_add(wide(2413.0/128.0),-wide_mul(wide(2392.0/128.0),power)));
+ return wide_mul(wide(10000.0),wide_exp(wide_mul(wide_log(ratio),vec2(6.277394771575928,-1.355606018549338e-7))));
+}
+// PQ past signal 1 / 10000 nits (rpv_image::color::pq_*_signal) in FP32,
+// kept accurate by carrying p-1 (expm1/log1p series) instead of p: the
+// curve's c2-c3*p cancels near the pole. No two-limb exp/log here: inlined
+// at every scaling and tone call site, those loops multiplied shader
+// compile time (first frame past the 20 s capture window).
+fn pq_signal_nits(signal:f32)->f32 {
+ let x=log(min(signal,1.9))*(32.0/2523.0);
+ let pm1=x*(1.0+x*(0.5+x*(1.0/6.0)));
+ return 10000.0*pow((0.1640625+pm1)/(0.1640625-18.6875*pm1),16384.0/2610.0);
+}
+fn pq_nits_signal(nits:f32)->f32 {
+ let x=log(nits/10000.0)*(2610.0/16384.0);
+ let pm1=select(x*(1.0+x*(0.5+x*(1.0/6.0+x*(1.0/24.0)))),exp(x)-1.0,x>0.1);
+ let r=0.1640625*pm1/(19.6875+18.6875*pm1);
+ return exp((2523.0/32.0)*r*(1.0-r*(0.5-r*(1.0/3.0-r*0.25))));
+}
+// PQ without the 10000-nit ceiling (rpv_image::color::pq_*_signal):
+// super-white channels keep their share of the hue through scaling and IPT.
+fn pq_encode_wide(n:f32)->f32 {
+ if n<=10000.0 {return pq_encode_fine(n);}
+ return pq_nits_signal(n);
+}
+fn pq_decode_wide(s:f32)->f32 {
+ // The two-limb table, not pq_decode's exp/log loops (compile time).
+ if s<=1.0 {return wide_pq_lut(wide(s)).x;}
+ return pq_signal_nits(s);
+}
+// Light domain of the polar RGB pass (rpv_image::filter::Domain): 0 linear,
+// 1 sigmoid of linear/white clamped to [0,1], 2 sign-preserving PQ,
+// 3 sign-preserving gamma 1/2.4 of linear/white (unclamped). Non-linear
+// domains encode the source primaries (words 241.. = inverse gamut matrix),
+// as mpv scales R'G'B' before converting: target-gamut negatives of a wide
+// source would otherwise bend through the signed curve.
+fn domain_forward(rgb:vec3<f32>)->vec3<f32> {
+ if params[232u]==0u {return rgb;}
+ let v=ipt_matrix(241u)*rgb;
+ if params[232u]==1u {
+  let x=clamp(v/bitcast<f32>(params[233u]),vec3(0.0),vec3(1.0));
+  return vec3(0.75)-log(vec3(1.0)/(x*0.8279062958355761+vec3(0.007577241267860811))-vec3(1.0))/6.5;
+ }
+ if params[232u]==2u {return sign(v)*vec3(pq_encode_wide(abs(v.x)),pq_encode_wide(abs(v.y)),pq_encode_wide(abs(v.z)));}
+ if params[232u]==3u {return sign(v)*pow(abs(v)/bitcast<f32>(params[233u]),vec3(1.0/2.4));}
+ return v;
+}
+fn domain_decode(v:vec3<f32>)->vec3<f32> {
+ if params[232u]==1u {
+  let y=clamp(v,vec3(0.0),vec3(1.0));
+  return bitcast<f32>(params[233u])*(vec3(1.0)/(vec3(1.0)+exp(6.5*(vec3(0.75)-y)))-vec3(0.007577241267860811))/0.8279062958355761;
+ }
+ if params[232u]==2u {return sign(v)*vec3(pq_decode_wide(abs(v.x)),pq_decode_wide(abs(v.y)),pq_decode_wide(abs(v.z)));}
+ return sign(v)*bitcast<f32>(params[233u])*pow(abs(v),vec3(2.4));
+}
+// Back to target primaries through the gamut matrix (words 134.., high limbs).
+fn domain_inverse(v:vec3<f32>)->vec3<f32> {
+ if params[232u]==0u {return v;}
+ return ipt_matrix(134u)*domain_decode(v);
+}
+// Every invocation reaches the barrier; only polar groups load.
+fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
+ if params[16u]!=0u {
+  let origin=polar_rgb_origin(gid);
+  for(var i=local;i<256u;i+=64u) {
+   let at=vec2<i32>(clamp(origin.x+i32(i%16u),0,i32(params[4u])-1),clamp(origin.y+i32(i/16u),0,i32(params[5u])-1));
+   polar_tile[i]=vec4(domain_forward(textureLoad(rgb_input,at,0).rgb),0.0);
+  }
+ }
+ workgroupBarrier();
+}
+fn polar_rgb_at(origin:vec2<i32>,x:i32,y:i32)->vec3<f32> {return polar_tile[(y-origin.y)*16+(x-origin.x)].rgb;}
+fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
+ let k=polar_table();let origin=polar_rgb_origin(gid);
+ let cx=polar_axis(gid.x,params[4u],params[6u]);let cy=polar_axis(gid.y,params[5u],params[7u]);
+ let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
+ var sum=vec3<f32>(0.0);var total=0.0;var lobe_sum=vec3<f32>(0.0);var lobe_total=0.0;
+ for(var j=0;j<8;j++) {
+  let dy=f32(j-3)-cy.y;if dy*dy>=k.r2 {continue;}
+  for(var i=0;i<8;i++) {
+   let dx=f32(i-3)-cx.y;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
+   if w!=0.0 {
+    let v=polar_rgb_at(origin,bx+i-3,by+j-3);
+    if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
+    sum+=w*(v-reference);total+=w;
+   }
+  }
+ }
+ let result=reference+sum/total;
+ // Only offsets -1..=2 lie within the fade's outer radius (< 2).
+ let mean=reference+lobe_sum/lobe_total;var below=vec3<f32>(0.0);var above=vec3<f32>(0.0);
+ for(var j=2;j<6;j++) {
+  let dy=f32(j-3)-cy.y;
+  for(var i=2;i<6;i++) {
+   let dx=f32(i-3)-cx.y;let fade=antiring_fade(dx*dx+dy*dy);
+   let d=polar_rgb_at(origin,bx+i-3,by+j-3)-mean;
+   below=max(below,-d*fade);above=max(above,d*fade);
+  }
+ }
+ return domain_inverse(mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u])));
+}
+// 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
+// after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.
+fn polar_uv_origin(gid:vec2<u32>)->vec2<i32> {
+ let x=(gid.x/8u)*8u+params[2u];let y=(gid.y/8u)*8u+params[3u];
+ return vec2(i32(floor((f32(x)-bitcast<f32>(params[18u]))*0.5))-3,i32(floor((f32(y)-bitcast<f32>(params[19u]))*0.5))-3);
+}
+fn polar_preload_uv(gid:vec2<u32>,local:u32) {
+ let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
+ for(var i=local;i<256u;i+=64u) {
+  let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
+  tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
+ }
+}
+fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {return tile_u[(y-origin.y)*16+(x-origin.x)];}
+fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
+ let k=polar_table();let origin=polar_uv_origin(gid);
+ let cx=(f32(pos.x)-bitcast<f32>(params[18u]))*0.5;let cy=(f32(pos.y)-bitcast<f32>(params[19u]))*0.5;
+ let fx=floor(cx);let fy=floor(cy);let tx=cx-fx;let ty=cy-fy;let bx=i32(fx);let by=i32(fy);
+ let reference=polar_uv_at(origin,bx,by);
+ var sum=vec2<f32>(0.0);var total=0.0;var lobe_sum=vec2<f32>(0.0);var lobe_total=0.0;
+ for(var j=0;j<8;j++) {
+  let dy=f32(j-3)-ty;if dy*dy>=k.r2 {continue;}
+  for(var i=0;i<8;i++) {
+   let dx=f32(i-3)-tx;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
+   if w!=0.0 {
+    let v=polar_uv_at(origin,bx+i-3,by+j-3);
+    if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
+    sum+=w*(v-reference);total+=w;
+   }
+  }
+ }
+ let result=reference+sum/total;
+ let mean=reference+lobe_sum/lobe_total;var below=vec2<f32>(0.0);var above=vec2<f32>(0.0);
+ for(var j=2;j<6;j++) {
+  let dy=f32(j-3)-ty;
+  for(var i=2;i<6;i++) {
+   let dx=f32(i-3)-tx;let fade=antiring_fade(dx*dx+dy*dy);
+   let d=polar_uv_at(origin,bx+i-3,by+j-3)-mean;
+   below=max(below,-d*fade);above=max(above,d*fade);
+  }
+ }
+ return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
+}
+// IPT intensity tone mapping with libplacebo's chroma hull gain
+// (rpv_image::tone::Curve::map_ipt). Words 214.. hold RGB<->LMS row-major.
+fn ipt_word(i:u32)->f32 {return bitcast<f32>(params[i]);}
+fn ipt_matrix(b:u32)->mat3x3<f32> {
+ // Rows from the row-major words, as columns of the transpose (WGSL is
+ // column-major); no local array, so no explicit-layout array type.
+ return transpose(mat3x3<f32>(ipt_word(b),ipt_word(b+1u),ipt_word(b+2u),ipt_word(b+3u),ipt_word(b+4u),
+  ipt_word(b+5u),ipt_word(b+6u),ipt_word(b+7u),ipt_word(b+8u)));
+}
+// Inverse of the Ebner-Fairchild LMS->IPT matrix, column-major.
+const IPT_TO_LMS=mat3x3<f32>(0.9999999999999999,0.9999999999999999,1.0,0.09756893051461393,-0.11387648547314712,0.0326151099170664,0.20522643316459166,0.1332171583699981,-0.6768871830691793);
+fn hull(x:f32)->f32 {return ((x-6.0)*x+9.0)*x;}
+fn tone_ipt(input:vec3<f32>)->vec3<f32> {
+ let black=pf(4u);let white=pf(5u);
+ if black==0.0&&white==pf(3u) {return clamp(input,vec3(black),vec3(white));}
+ let l=ipt_matrix(214u)*input;
+ let lms=vec3(pq_encode_wide(l.x),pq_encode_wide(l.y),pq_encode_wide(l.z));
+ let i0=dot(vec3(0.4,0.4,0.2),lms);let p=dot(vec3(4.455,-4.851,0.396),lms);let t=dot(vec3(0.8056,0.3572,-1.1628),lms);
+ if !(i0>0.0) {return vec3(black);}
+ current=vec3(pq_decode(i0));let i1=pq_encode_fine(tone_sample(0u));
+ if !(i1>0.0) {return vec3(black);}
+ let k=min(i0/i1,hull(i1)/hull(i0));
+ let q=IPT_TO_LMS*vec3(i1,p*k,t*k);
+ let out=ipt_matrix(223u)*vec3(pq_decode_wide(q.x),pq_decode_wide(q.y),pq_decode_wide(q.z));
+ return clamp(out,vec3(black),vec3(white));
+}
+fn endpoint(h0:f32,h1:f32,d0:f32,d1:f32)->f32 {return clamp(((2.0*h0+h1)*d0-h0*d1)/(h0+h1),0.0,3.0*d0);}
+fn update_peak() {
+ if peak_state[0u]!=0u&&peak_state[1u]==params[11u]&&peak_state[2u]==params[12u]&&params[51u]==0u {return;}
+ if peak_state[0u]!=0u&&params[51u]==0u&&bitcast<f32>(params[52u])==0.0 {peak_state[1u]=params[11u];peak_state[2u]=params[12u];return;}
+ var total=0u;for(var i=0u;i<256u;i++){total+=atomicLoad(&histogram[i]);}
+ let rank=(total/1000u)*998u+((total%1000u)*998u+999u)/1000u;var count=0u;var chosen=255u;
+ for(var i=0u;i<256u;i++){count+=atomicLoad(&histogram[i]);if count>=rank {chosen=i;break;}}
+ let measured=clamp(bitcast<f32>(params[576u+chosen]),1.0,10000.0);var source=measured;
+ let previous=bitcast<f32>(peak_state[3u]);let previous_measured=bitcast<f32>(peak_state[4u]);
+ if peak_state[0u]!=0u&&params[51u]==0u {
+  let ratio=max(measured/previous_measured,previous_measured/measured);
+  if ratio<bitcast<f32>(params[55u]) {let tau=select(bitcast<f32>(params[54u]),bitcast<f32>(params[53u]),measured>previous);source=measured+(previous-measured)*exp(-bitcast<f32>(params[52u])/tau);}
+ }
+ peak_state[0u]=1u;peak_state[1u]=params[11u];peak_state[2u]=params[12u];peak_state[3u]=bitcast<u32>(source);peak_state[4u]=bitcast<u32>(measured);
+ for(var i=0u;i<21u;i++){peak_state[16u+i]=params[192u+i];}
+ let black=bitcast<f32>(params[196u]);let white=min(source,bitcast<f32>(params[279u]));
+ peak_state[19u]=bitcast<u32>(source);peak_state[21u]=bitcast<u32>(white);
+ let h0=0.75*white;let h1=source-h0;let v0=black;let v1=black+0.75*(white-black);let v2=white;
+ let d0=(v1-v0)/h0;let d1=(v2-v1)/h1;
+ let slopes=vec3(endpoint(h0,h1,d0,d1),3.0*(h0+h1)/((2.0*h1+h0)/d0+(h1+2.0*h0)/d1),endpoint(h1,h0,d1,d0));
+ peak_state[22u]=bitcast<u32>(0.0);peak_state[23u]=bitcast<u32>(h0);peak_state[24u]=bitcast<u32>(source);
+ peak_state[25u]=bitcast<u32>(v0);peak_state[26u]=bitcast<u32>(v1);peak_state[27u]=bitcast<u32>(v2);
+ peak_state[28u]=bitcast<u32>(slopes.x);peak_state[29u]=bitcast<u32>(slopes.y);peak_state[30u]=bitcast<u32>(slopes.z);
+ let lo=pq_encode(0.0);let span=pq_encode(source)-lo;let minimum=(pq_encode(black)-lo)/span;let maximum=(pq_encode(white)-lo)/span;
+ peak_state[31u]=bitcast<u32>(lo);peak_state[32u]=bitcast<u32>(span);peak_state[33u]=bitcast<u32>(minimum);peak_state[34u]=bitcast<u32>(maximum);peak_state[35u]=bitcast<u32>(1.5*maximum-0.5);peak_state[36u]=bitcast<u32>(select(4.0,min(4.0,1.0/minimum),minimum>0.0));
 }
 fn output_rgb(at:vec2<u32>)->vec3<f32> {
- let rgb=textureLoad(rgb_input,vec2<i32>(at),0).rgb;
- let low=pow(bitcast<f32>(params[4u]),1.0/2.4);
- let span=pow(bitcast<f32>(params[5u]),1.0/2.4)-low;
- return clamp((pow(max(rgb,vec3(0.0)),vec3(1.0/2.4))-vec3(low))/span,vec3(0.0),vec3(1.0));
+ current=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
+ return clamp(vec3<f32>(color_sample(0u,true),color_sample(1u,true),color_sample(2u,true)),vec3(0.0),vec3(1.0));
 }
 fn deband_rgb(at:vec2<u32>)->vec3<f32> {
  let c=output_rgb(at);let r=params[40u];
@@ -23,16 +479,51 @@ fn deband_rgb(at:vec2<u32>)->vec3<f32> {
  return c+bitcast<f32>(params[42u])*((c+l+right+t+b)/5.0-c);
 }
 @compute @workgroup_size(8,8)
-fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
- if gid.x>=params[43u]||gid.y>=params[44u] {return;}
- let at=gid.xy;
- let result=deband_rgb(at);
- var noise=0.0;
- if params[6u]!=0u {
-  let hash=pcg(pcg(pcg(at.x^(at.y*0x9e3779b9u))^params[2u])^(params[3u]*0x85ebca6bu));
-  // Same open-interval rectangular dither as the production encode pass.
-  noise=(f32(hash>>9u)+0.5)/8388608.0-0.5;
+fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) local:u32) {
+ if dispatch.mode==7u {if all(gid==vec3(0u)){update_peak();}return;}
+ if dispatch.mode==6u {
+  for(var bin=local;bin<256u;bin+=64u){atomicStore(&local_histogram[bin],0u);}workgroupBarrier();
+  if gid.x<dispatch.width&&gid.y<dispatch.height {
+   let n=clamp(dot(textureLoad(rgb_input,vec2<i32>(gid.xy+vec2(params[45u],params[46u])),0).rgb,vec3(bitcast<f32>(params[47u]),bitcast<f32>(params[48u]),bitcast<f32>(params[49u]))),0.0,10000.0);
+   var low=0u;var high=255u;
+   while low<high {let mid=(low+high)/2u;if n>=bitcast<f32>(params[320u+mid]){low=mid+1u;}else{high=mid;}}
+   atomicAdd(&local_histogram[low],1u);
+  }
+  workgroupBarrier();for(var bin=local;bin<256u;bin+=64u){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}return;
  }
- let encoded=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*255.0+noise+0.5),vec3(0.0),vec3(255.0))/255.0;
- textureStore(destination,vec2<i32>(at),vec4(encoded,1.0));
+ if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
+ if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
+ let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
+ var result=vec3<f32>(0.0);var destination_at=at;
+ let origin=vec2<u32>(params[45u],params[46u]);
+ let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
+ if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u {destination_at+=origin;}
+ switch dispatch.mode {
+  case 0u:{
+   let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
+   if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
+   else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
+   else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
+  }
+  case 1u:{
+   if params[16u]!=0u {let rgb=polar_rgb(at);textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;}
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;
+  }
+  case 2u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,true)));return;}
+  case 3u:{
+   current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
+   if params[240u]!=0u {result=tone_ipt(current);}
+   else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+  }
+  case 4u:{
+   result=deband_rgb(at);
+   let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,params[11u],params[12u]));}
+   result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
+  }
+  case 5u:{let overlay=vec3<f32>(bitcast<f32>(params[35u]),bitcast<f32>(params[36u]),bitcast<f32>(params[37u]));result=mix(textureLoad(rgb_input,vec2<i32>(at),0).rgb,overlay,bitcast<f32>(params[38u]));}
+  default:{return;}
+ }
+ textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
 }

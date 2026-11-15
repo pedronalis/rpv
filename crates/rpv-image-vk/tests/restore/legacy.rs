@@ -1,6 +1,7 @@
 use super::*;
 
-// Test-owned final pass: the production API and shader stay free of legacy paths.
+// Frozen 9390150 encode pass/ABI, including runtime transfer branches and precision.
+// Test-owned: production stays free of legacy paths.
 pub(super) struct Legacy {
     ctx: Arc<Device>,
     _params: Buffer,
@@ -17,12 +18,14 @@ impl Legacy {
         let s = p.settings();
         assert_eq!(s.target.transfer, rpv_image::OutputTransfer::Bt1886);
         assert_eq!(s.target.bit_depth, 8);
-        let mut words = [0_u32; 45];
-        words[2] = seed as u32;
-        words[3] = (seed >> 32) as u32;
-        words[4] = (s.target.black_nits as f32).to_bits();
-        words[5] = (s.target.peak_nits as f32).to_bits();
-        words[6] = u32::from(s.dither);
+        let mut words = [0_u32; 320];
+        words[11] = seed as u32;
+        words[12] = (seed >> 32) as u32;
+        words[256 + 22] = (s.target.black_nits as f32).to_bits();
+        words[256 + 23] = (s.target.peak_nits as f32).to_bits();
+        words[256 + 21] = 1886;
+        words[15] = 8;
+        words[14] = u32::from(s.dither);
         words[39] = u32::from(enabled);
         words[40] = 1;
         words[41] = (2.0_f32 / 255.0).to_bits();
@@ -38,21 +41,19 @@ impl Legacy {
         let image = Image::new(ctx.clone(), s.canvas, vk::Format::R8G8B8A8_UNORM);
         unsafe {
             let d = &ctx.device;
-            let bindings: Vec<_> = [
-                vk::DescriptorType::STORAGE_BUFFER,
-                vk::DescriptorType::SAMPLED_IMAGE,
-                vk::DescriptorType::STORAGE_IMAGE,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(i as u32)
-                    .descriptor_type(t)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            })
-            .collect();
+            let bindings: Vec<_> = (0..10)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_count(1)
+                        .descriptor_type(match i {
+                            0 | 6..=9 => vk::DescriptorType::STORAGE_BUFFER,
+                            5 => vk::DescriptorType::STORAGE_IMAGE,
+                            _ => vk::DescriptorType::SAMPLED_IMAGE,
+                        })
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
             let descriptor = d
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -61,18 +62,25 @@ impl Legacy {
                 .unwrap();
             let layout = d
                 .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&[descriptor]),
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&[descriptor])
+                        .push_constant_ranges(&[vk::PushConstantRange::default()
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                            .size(16)]),
                     None,
                 )
                 .unwrap();
-            let sizes: Vec<_> = bindings
-                .iter()
-                .map(|b| {
-                    vk::DescriptorPoolSize::default()
-                        .ty(b.descriptor_type)
-                        .descriptor_count(1)
-                })
-                .collect();
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(5),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(4),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1),
+            ];
             let pool = d
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -88,33 +96,36 @@ impl Legacy {
                         .set_layouts(&[descriptor]),
                 )
                 .unwrap()[0];
-            d.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&[vk::DescriptorBufferInfo::default()
+            for binding in &bindings {
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding.binding)
+                    .descriptor_type(binding.descriptor_type);
+                if binding.descriptor_type == vk::DescriptorType::STORAGE_BUFFER {
+                    d.update_descriptor_sets(
+                        &[write.buffer_info(&[vk::DescriptorBufferInfo::default()
                             .buffer(params.handle)
-                            .range(params.size)]),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&[vk::DescriptorImageInfo::default()
-                            .image_view(p.linear().1)
-                            .image_layout(vk::ImageLayout::GENERAL)]),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(2)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&[vk::DescriptorImageInfo::default()
-                            .image_view(image.view)
-                            .image_layout(vk::ImageLayout::GENERAL)]),
-                ],
-                &[],
-            );
-            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/legacy-restore-oracle.spv"));
+                            .range(params.size)])],
+                        &[],
+                    );
+                } else {
+                    let view = if binding.binding == 5 {
+                        image.view
+                    } else {
+                        p.linear().1
+                    };
+                    d.update_descriptor_sets(
+                        &[write.image_info(&[vk::DescriptorImageInfo::default()
+                            .image_view(view)
+                            .image_layout(vk::ImageLayout::GENERAL)])],
+                        &[],
+                    );
+                }
+            }
+            let bytes = include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-legacy-restore-oracle.spv"
+            ));
             let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
@@ -178,6 +189,16 @@ impl Legacy {
                 0,
                 &[self.set],
                 &[],
+            );
+            d.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &[4, self.extent[0], self.extent[1], 0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
             );
             d.cmd_dispatch(
                 cb,
