@@ -84,6 +84,8 @@ pub(crate) struct Node {
     /// Constant indices of a `Conv2d` weight (OIHW) and optional bias.
     pub weight: Option<usize>,
     pub bias: Option<usize>,
+    /// Activation scale of a `Conv2d` from the header's `int8` object.
+    pub int8: Option<f32>,
 }
 
 pub(crate) struct Tensor {
@@ -99,6 +101,19 @@ pub struct Model {
     pub(crate) input_channels: u32,
     /// Value index of the model output.
     pub(crate) output: usize,
+    /// The header has an `int8` key (the file has an int8 form).
+    pub(crate) has_int8: bool,
+}
+
+/// How the int8 simulation treats a `Conv2d` (`int8_plan` in `lab/nn/rpvnn.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvRole {
+    /// The constant residual-copy convolution: fully float32.
+    Copy,
+    /// The first other convolution: float input, quantised weights.
+    FirstFloat,
+    /// Quantised input (the header's scale) and weights.
+    Quantised,
 }
 
 fn field<'a>(o: &'a Value, key: &str) -> Result<&'a Value> {
@@ -120,6 +135,19 @@ fn text<'a>(o: &'a Value, key: &str) -> Result<&'a str> {
     field(o, key)?
         .as_str()
         .ok_or_else(|| inv(format!("{key} is not a string")))
+}
+/// An `int8` scale: a finite number above 0 (as float32).
+fn int8_scale(out: &str, v: &Value) -> Result<f32> {
+    let x = v
+        .as_f64()
+        .ok_or_else(|| inv(format!("int8 scale of {out} is not a number")))?;
+    let f = x as f32;
+    if !(f.is_finite() && f > 0.0) {
+        return Err(inv(format!(
+            "int8 scale of {out} is not finite and above 0"
+        )));
+    }
+    Ok(f)
 }
 fn names(o: &Value, key: &str) -> Result<Vec<String>> {
     let a = field(o, key)?
@@ -179,6 +207,12 @@ impl Model {
         let input_channels = match h.get("input_channels") {
             None => 3,
             Some(_) => small::<u32>(&h, "input_channels", 1)?,
+        };
+
+        let int8 = match h.get("int8") {
+            None => None,
+            Some(Value::Object(o)) => Some(o),
+            Some(_) => return Err(inv("int8 is not an object")),
         };
 
         // Constant tensors, in file order.
@@ -400,11 +434,18 @@ impl Model {
                     (if kind == "Add" { Op::Add } else { Op::Mul }, first)
                 }
             };
+            let mut scale = None;
+            if kind == "Conv2d"
+                && let Some(v) = int8.and_then(|o| o.get(out))
+            {
+                scale = Some(int8_scale(out, v)?);
+            }
             nodes.push(Node {
                 op: parsed,
                 inputs,
                 weight,
                 bias,
+                int8: scale,
             });
             values.insert(out.to_owned(), chan.len());
             chan.push(out_c);
@@ -413,14 +454,68 @@ impl Model {
             Some(&v) if v != 0 => v,
             _ => return Err(inv("output is not produced")),
         };
-        Ok(Model {
+        let model = Model {
             nodes,
             consts,
             scale: scale as u32,
             crop_to_scale,
             input_channels,
             output,
-        })
+            has_int8: int8.is_some(),
+        };
+        if let Some(keys) = int8 {
+            let conv_outs: Vec<&str> = h["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| o["op"] == "Conv2d")
+                .filter_map(|o| o["out"].as_str())
+                .collect();
+            if let Some(k) = keys.keys().find(|k| !conv_outs.contains(&k.as_str())) {
+                return Err(inv(format!("int8 key {k} is not the out of a Conv2d")));
+            }
+            if model
+                .conv_roles()
+                .iter()
+                .any(|(i, r)| *r == ConvRole::Quantised && model.nodes[*i].int8.is_none())
+            {
+                return Err(inv("a Conv2d with a quantised input has no int8 scale"));
+            }
+        }
+        Ok(model)
+    }
+
+    /// Role of every `Conv2d` (node index, role) in graph order.
+    pub(crate) fn conv_roles(&self) -> Vec<(usize, ConvRole)> {
+        let mut first = true;
+        let mut roles = Vec::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let Op::Conv2d { k, .. } = n.op else { continue };
+            let w = &self.consts[n.weight.expect("conv weight")].data;
+            let copy = k == 1 && n.bias.is_none() && w.iter().all(|&x| x == 0.0 || x == 1.0);
+            roles.push((
+                i,
+                if copy {
+                    ConvRole::Copy
+                } else if first {
+                    ConvRole::FirstFloat
+                } else {
+                    ConvRole::Quantised
+                },
+            ));
+            first = first && copy;
+        }
+        roles
+    }
+
+    /// Whether the file has an int8 form (an `int8` header key).
+    pub fn has_int8(&self) -> bool {
+        self.has_int8
+    }
+
+    /// Activation scale of the `Conv2d` at node `node`, when the header gives one.
+    pub fn int8_scale(&self, node: usize) -> Option<f32> {
+        self.nodes.get(node).and_then(|n| n.int8)
     }
 
     #[cfg(test)]

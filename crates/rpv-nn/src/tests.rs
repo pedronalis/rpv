@@ -276,6 +276,57 @@ fn op_rules() {
     );
 }
 
+/// The base model plus a second convolution `z` (reads `x`, so its input is quantised).
+fn int8_header(keys: Value) -> Value {
+    let mut h = base_header();
+    h["ops"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, conv("x", "z", 3, 4, 1, "w", json!("b")));
+    h["int8"] = keys;
+    h
+}
+
+#[test]
+fn int8_header_rules() {
+    // No key: no int8 form, and nothing to check.
+    let m = parse(&build(&base_header())).unwrap();
+    assert!(!m.has_int8());
+    // Keys are exposed per node; a key on the first convolution is allowed and unused.
+    let m = parse(&build(&int8_header(json!({"z": 0.0625})))).unwrap();
+    assert!(m.has_int8());
+    assert_eq!((m.int8_scale(0), m.int8_scale(1)), (None, Some(0.0625)));
+    assert_eq!(
+        m.conv_roles(),
+        [
+            (0, super::ConvRole::FirstFloat),
+            (1, super::ConvRole::Quantised)
+        ]
+    );
+    let m = parse(&build(&int8_header(json!({"y1": 0.5, "z": 0.01})))).unwrap();
+    assert_eq!(m.int8_scale(1), Some(0.01f32));
+    // The three checks of FORMAT.md.
+    let bad = |keys: Value, fragment: &str| reject_bytes(&build(&int8_header(keys)), fragment);
+    bad(json!({}), "no int8 scale");
+    bad(json!({"y1": 0.5}), "no int8 scale");
+    bad(json!({"z": 0.5, "y2": 0.5}), "not the out of a Conv2d");
+    bad(json!({"z": 0.5, "x": 0.5}), "not the out of a Conv2d");
+    bad(json!({"z": 0.5, "nope": 0.5}), "not the out of a Conv2d");
+    for scale in [
+        json!(0),
+        json!(-0.5),
+        json!("0.01"),
+        json!(1e-50),
+        json!(1e50),
+        json!(null),
+    ] {
+        bad(json!({"z": scale}), "int8 scale");
+    }
+    let mut h = int8_header(json!({"z": 0.5}));
+    h["int8"] = json!([0.5]);
+    reject_bytes(&build(&h), "not an object");
+}
+
 #[test]
 fn name_rules() {
     reject("not unique", |h| h["ops"][1]["out"] = json!("y1"));
@@ -563,6 +614,18 @@ fn every_vector_parses_and_shapes_match() {
             "{name}: output.f32 length"
         );
         assert_plan_sane(&m, &p);
+        // The vectors that carry an int8 expectation are exactly the models with an int8 form, and each
+        // quantised convolution has its scale.
+        assert_eq!(m.has_int8(), v.get("output_int8").is_some(), "{name}: int8");
+        if m.has_int8() {
+            for (n, role) in m.conv_roles() {
+                assert_eq!(
+                    m.int8_scale(n).is_some(),
+                    role == super::ConvRole::Quantised,
+                    "{name}: node {n}"
+                );
+            }
+        }
     }
 }
 
@@ -580,9 +643,6 @@ fn every_reject_file_is_refused() {
             r["model_sha256"].as_str().unwrap(),
             "{name}: sha256"
         );
-        if name.starts_with("int8_") {
-            continue; // the `int8` header key is checked by the int8 step; the parser ignores it today
-        }
         match parse(&bytes) {
             Err(Error::Invalid(_)) => {}
             other => panic!("{name} ({}): {:?}", r["reason"], other.map(|_| "accepted")),
