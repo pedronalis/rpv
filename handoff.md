@@ -1,3 +1,17 @@
+## Restauro — etapa 6 fechada no worktree, 14/11 ~21h50
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais 9b20546 (referência/provas), fd1b47b (shader/config/CLI/cache) e 26e3334 (auxiliar de upload ímpar). Nenhuma instalação/publicação/subagente; origem do instalado abaixo preservada.
+- `restore::chroma_guided`: bilateral conjunto em códigos nativos; alvo polar antiringed reexpresso por pesos não negativos que somam 1, depois ponderados por diferença de brilho. σ=4 códigos de 8 bits, suporte radial atual e ChromaLocation respeitados. Convexidade em entradas aleatórias, borda alinhada com transição menor, área lisa exatamente polar inclusive croma aleatória; sem sharpen adicional.
+- Modo 0 lê guia limpo/debandado por sample_code antes de qualquer nova síntese. Grão genérico do deband adiado para depois da croma quando a chave está ligada; mesmo PCG/malha 4:2:0, grão medido permanece depois. Sem novo buffer/despacho, chave image-chroma-guided=no oculta em arquivo/CLI e cache. Palavra fixa 837; grão 836 e blocos a partir de 840/1020 preservados. Fora de 4:2:0 8/10 bits, bypass.
+- `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk -p rpv`: exit 0 em 65,2 s (332 unitários do player + 37 CLI; quatro provas de croma + pesos, integrações, 4K e vetores). Referência final --lib --test chroma_guided: exit 0 em 0,6 s; transição 0,389797–1,0→0,000214–0,001973 pixel e erro zero em brilho constante nas seis posições. Clippy afetado --all-targets -D warnings: exit 0 em 7,8 s; Clippy final restore_gpu: exit 0 em 4,3 s; fmt/check e diff/check: exit 0.
+- `placa.sh run`: exit 0, sete provas em 9,88 s; erro final RGBA zero, seis posições/recorte ímpar, 8/10 bits, polar/separável, limpeza/deband, grão genérico/medido, CPU/placa/retido, identidade de legado e validação limpa. `placa.sh check`: exit 0; recibo da árvore fed528777ce21d0a82f4d4f82813bb5f4834a07a em target/restauro/placa/. Primeira prova reprovou auxiliar de upload (offset RG8 825/dimensão floor); corrigido alinhamento/ceil, caso mantido e log vermelho preservado em placa-odd-upload-failed.log. Nenhum guard alterado.
+- Portão completo será executado uma vez pelo motor no encerramento; não invocado manualmente. Etapa 6 marcada no plano, sem pendência de placa.
+
+## Próximo
+
+- Etapa 7 de `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`: custo conjunto das quatro frentes (1080p aquecida ≤3 ms, 4K e energia baixa registrados), target/restauro/custo.json, 18 recortes dos arquivos reais e fechamento do plano/handoff. Recibo atual é verde, mas mudança posterior em crates exige nova prova final.
+- Não repetir etapas 1–6 nem instalar. Preservar guia sem grão, parâmetro por quadro fora de Settings, orçamento 4K/256 MiB e painel sem linhas novas. Publicação/instalação/prova de ritmo do player inteiro continuam fora do run.
+
 ## Restauro — etapa 5 fechada no worktree, 14/11 ~21h20
 
 - Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais 599b1be (gerador AV1 compartilhado) e e61362a (referência/síntese/integração/provas). Nenhuma instalação/publicação; origem do instalado abaixo preservada.
