@@ -466,7 +466,7 @@ fn add_and_concat_need_equal_spatial_sizes() {
 }
 
 /// No two values whose lifetimes overlap share a buffer, and every buffer is large enough.
-fn assert_plan_sane(m: &Model, p: &super::plan::Plan) {
+fn assert_plan_sane(m: &Model, p: &super::plan::Layout) {
     let death = m.death_steps();
     let n = p.shapes.len();
     for (a, &death_a) in death.iter().enumerate() {
@@ -614,4 +614,155 @@ fn network_plans_fit_the_budget() {
     }
     println!("{}", rows.join("\n"));
     assert_eq!(rows.len(), 5);
+}
+
+// ---- GPU executor, parts that need no GPU ----
+
+const SHADER_SOURCES: [(&str, &str, &[u8]); 5] = [
+    (
+        "conv",
+        include_str!("shaders/conv.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
+    ),
+    (
+        "shuffle",
+        include_str!("shaders/shuffle.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
+    ),
+    (
+        "unshuffle",
+        include_str!("shaders/unshuffle.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
+    ),
+    (
+        "elementwise",
+        include_str!("shaders/elementwise.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
+    ),
+    (
+        "concat",
+        include_str!("shaders/concat.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
+    ),
+];
+
+#[test]
+fn every_shader_compiles_and_its_spirv_validates() {
+    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
+    for (name, source, spv) in SHADER_SOURCES {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes(),
+            "{name}: header"
+        );
+        // The Vulkan rules of the reference validator, when it is installed.
+        if let Ok(out) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(dir.join(format!("nn-{name}.spv")))
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn activation_layout_round_trips_on_odd_channel_counts() {
+    for c in 1..=9u32 {
+        let (h, w) = (3u32, 5u32);
+        let data: Vec<f32> = (0..c * h * w).map(|i| i as f32 + 0.5).collect();
+        let packed = super::pack::pack_quads(&data, [c, h, w]);
+        assert_eq!(packed.len(), (h * w * c.div_ceil(4) * 4) as usize);
+        assert_eq!(
+            super::pack::unpack_quads(&packed, [c, h, w]),
+            data,
+            "c = {c}"
+        );
+        // Padding channels stay zero and every real value lands where the shaders index it.
+        let q = c.div_ceil(4) as usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                for ch in 0..q * 4 {
+                    let v = packed[((y * w as usize + x) * q + ch / 4) * 4 + ch % 4];
+                    if ch >= c as usize {
+                        assert_eq!(v, 0.0);
+                    } else {
+                        assert_eq!(v, data[(ch * h as usize + y) * w as usize + x]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conv_weight_repacking_is_a_bijection_with_zero_padding() {
+    for (cout, cinpg, k) in [(5usize, 3usize, 3usize), (4, 4, 1), (1, 1, 5), (7, 2, 3)] {
+        let w: Vec<f32> = (0..cout * cinpg * k * k).map(|i| i as f32 + 1.0).collect();
+        let packed = super::pack::repack_conv(&w, cout, cinpg, k);
+        let oq = cout.div_ceil(4);
+        assert_eq!(packed.len(), k * k * cinpg * oq * 4);
+        let mut back = vec![0.0; w.len()];
+        let mut seen = 0;
+        for tap in 0..k * k {
+            for ci in 0..cinpg {
+                for o in 0..oq * 4 {
+                    let v = packed[((tap * cinpg + ci) * oq + o / 4) * 4 + o % 4];
+                    if o >= cout {
+                        assert_eq!(v, 0.0);
+                    } else {
+                        back[((o * cinpg + ci) * k + tap / k) * k + tap % k] = v;
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, w.len());
+        assert_eq!(back, w);
+    }
+}
+
+#[test]
+fn weight_blob_offsets_point_at_the_right_pieces() {
+    let m = parse(&build(&base_header())).unwrap();
+    let (blob, offsets) = super::pack::weight_blob(&m).unwrap();
+    assert_eq!(offsets.len(), m.nodes.len());
+    for (n, off) in m.nodes.iter().zip(&offsets) {
+        assert!(
+            off.iter()
+                .all(|&o| o % 4 == 0 && (o as usize) <= blob.len())
+        );
+        if let (
+            super::Op::Conv2d {
+                cin,
+                cout,
+                k,
+                groups,
+                ..
+            },
+            Some(w),
+        ) = (&n.op, n.weight)
+        {
+            let packed = super::pack::repack_conv(
+                &m.consts[w].data,
+                *cout as usize,
+                (cin / groups) as usize,
+                usize::from(*k),
+            );
+            assert_eq!(
+                &blob[off[0] as usize..off[0] as usize + packed.len()],
+                &packed[..]
+            );
+        }
+    }
 }

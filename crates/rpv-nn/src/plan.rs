@@ -3,7 +3,7 @@
 //! of 4 channels, index `(y * width + x) * ceil(C / 4) + c / 4`.
 use crate::{Error, Model, Op, Operand, Result, inv};
 
-pub(crate) struct Plan {
+pub(crate) struct Layout {
     /// `[channels, height, width]` of every value (`0` is the input, `i + 1` the output of op `i`), before the
     /// final crop.
     pub shapes: Vec<[u32; 3]>,
@@ -46,7 +46,7 @@ impl Model {
 
     /// Shapes and buffer plan for an input of `[width, height]`; an input the model cannot take or a total above
     /// `budget` is an error.
-    pub(crate) fn plan(&self, [width, height]: [u32; 2], budget: u64) -> Result<Plan> {
+    pub(crate) fn plan(&self, [width, height]: [u32; 2], budget: u64) -> Result<Layout> {
         if width == 0 || height == 0 {
             return Err(inv("empty input"));
         }
@@ -163,7 +163,7 @@ impl Model {
                 budget,
             });
         }
-        Ok(Plan {
+        Ok(Layout {
             shapes,
             output_shape,
             buffer_of,

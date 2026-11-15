@@ -1843,6 +1843,9 @@ dependencies = [
 name = "rpv-nn"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "naga",
+ "rpv-image-vk",
  "serde_json",
 ]
 

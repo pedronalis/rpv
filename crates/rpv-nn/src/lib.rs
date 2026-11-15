@@ -1,13 +1,15 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
-//! Part A (CPU only): no execution lives here.
-// The `pub(crate)` surface is consumed by the GPU executor (part B).
-#![allow(dead_code)]
+//! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
+mod exec;
+mod pack;
 mod plan;
 mod sha256;
 #[cfg(test)]
 mod tests;
 
+pub use exec::{Plan, Precision};
 use serde_json::Value;
+pub use sha256::sha256;
 use std::collections::HashMap;
 
 /// Largest total activation memory a plan may use.
@@ -21,6 +23,7 @@ pub enum Error {
     Sha256Mismatch,
     Invalid(String),
     TooLarge { needed: u64, budget: u64 },
+    Vulkan(ash::vk::Result),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,6 +31,11 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<ash::vk::Result> for Error {
+    fn from(e: ash::vk::Result) -> Self {
+        Self::Vulkan(e)
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn inv(m: impl Into<String>) -> Error {
@@ -412,13 +420,15 @@ impl Model {
         })
     }
 
-    /// The final output shape is the model output cropped to `scale` times the input when `crop_to_scale`.
+    #[cfg(test)]
     pub(crate) fn scale(&self) -> u32 {
         self.scale
     }
+    #[cfg(test)]
     pub(crate) fn crop_to_scale(&self) -> bool {
         self.crop_to_scale
     }
+    #[cfg(test)]
     pub(crate) fn input_channels(&self) -> u32 {
         self.input_channels
     }
