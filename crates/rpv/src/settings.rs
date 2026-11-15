@@ -1,7 +1,7 @@
 //! The player's settings in `rpv.conf`: read at start, changed from the settings panel and
 //! written back without touching anything else in the file.
 //!
-//! The file is `key=value` lines; `#` starts a comment. Only the ten keys of [`Key`] belong
+//! The file is `key=value` lines; `#` starts a comment. Only the keys of [`Key`] belong
 //! to the player's settings. A save rewrites the line that sets each changed key (the last
 //! one, which is the one that counts), appends keys the file lacked, and keeps every other
 //! byte: comments, blank lines, order, unknown keys and earlier repeats.
@@ -17,6 +17,9 @@ pub enum Key {
     SubLang,
     ImageQuality,
     ImageDeband,
+    ImageClean,
+    ImageGrain,
+    ImageChromaGuided,
     Hwdec,
     SubSize,
     SubPosition,
@@ -27,11 +30,14 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 11] = [
+    pub const ALL: [Key; 14] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
         Key::ImageDeband,
+        Key::ImageClean,
+        Key::ImageGrain,
+        Key::ImageChromaGuided,
         Key::Hwdec,
         Key::SubSize,
         Key::SubPosition,
@@ -48,6 +54,9 @@ impl Key {
             Key::SubLang => "sub-lang",
             Key::ImageQuality => "image-quality",
             Key::ImageDeband => "image-deband",
+            Key::ImageClean => "image-clean",
+            Key::ImageGrain => "image-grain",
+            Key::ImageChromaGuided => "image-chroma-guided",
             Key::Hwdec => "hwdec",
             Key::SubSize => "sub-size",
             Key::SubPosition => "sub-position",
@@ -97,13 +106,14 @@ pub struct Settings {
     pub audio_lang: Vec<String>,
     pub sub_lang: Vec<String>,
     pub image_quality: bool,
-    /// Debanding; it works only with image quality on.
+    /// Debanding; it works only with image quality on. The panel's restoration row sets it
+    /// together with the three below.
     pub image_deband: bool,
-    /// Compression cleanup, file/CLI only; no panel row.
+    /// Compression cleanup.
     pub image_clean: bool,
-    /// Measured grain, file/CLI only; no panel row.
+    /// Measured grain.
     pub image_grain: bool,
-    /// Luma-guided chroma, file/CLI only; no panel row.
+    /// Luma-guided chroma.
     pub image_chroma_guided: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
@@ -184,23 +194,6 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
-            // Hidden restoration flags are intentionally outside the panel's Key list.
-            if let Some((name, value)) = line.split('#').next().unwrap_or("").split_once('=')
-                && matches!(
-                    name.trim(),
-                    "image-clean" | "image-grain" | "image-chroma-guided"
-                )
-            {
-                let field = if name.trim() == "image-clean" {
-                    &mut s.image_clean
-                } else if name.trim() == "image-grain" {
-                    &mut s.image_grain
-                } else {
-                    &mut s.image_chroma_guided
-                };
-                *field = flag(value.trim()).unwrap_or(*field);
-                continue;
-            }
             let Some((key, value)) = setting(line) else {
                 continue;
             };
@@ -209,6 +202,11 @@ impl Settings {
                 Key::SubLang => s.sub_lang = language_list(value),
                 Key::ImageQuality => s.image_quality = flag(value).unwrap_or(s.image_quality),
                 Key::ImageDeband => s.image_deband = flag(value).unwrap_or(s.image_deband),
+                Key::ImageClean => s.image_clean = flag(value).unwrap_or(s.image_clean),
+                Key::ImageGrain => s.image_grain = flag(value).unwrap_or(s.image_grain),
+                Key::ImageChromaGuided => {
+                    s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
+                }
                 Key::Hwdec => {
                     s.hwdec = match value.to_ascii_lowercase().as_str() {
                         "auto" => true,
@@ -263,6 +261,9 @@ impl Settings {
             Key::SubLang => self.sub_lang.join(","),
             Key::ImageQuality => flag_text(self.image_quality).into(),
             Key::ImageDeband => flag_text(self.image_deband).into(),
+            Key::ImageClean => flag_text(self.image_clean).into(),
+            Key::ImageGrain => flag_text(self.image_grain).into(),
+            Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
             Key::SubSize => match self.sub_size {
                 SubSize::Small => "small",
@@ -291,7 +292,7 @@ impl Settings {
     pub fn choices(key: Key) -> usize {
         match key {
             Key::AudioLang | Key::SubLang => 0,
-            Key::SubSize => 3,
+            Key::SubSize | Key::ImageDeband => 3,
             Key::Interp => 4,
             _ => 2,
         }
@@ -304,7 +305,16 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => 0,
             Key::ImageQuality => off(self.image_quality),
-            Key::ImageDeband => off(self.image_deband),
+            // Complete, bands only, off. shortcut: a hand-edited mix shows as bands only (with
+            // debanding) or off (without), until the panel sets the row again.
+            Key::ImageDeband => match (self.image_deband, self.restore_extras()) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, _) => 2,
+            },
+            Key::ImageClean => off(self.image_clean),
+            Key::ImageGrain => off(self.image_grain),
+            Key::ImageChromaGuided => off(self.image_chroma_guided),
             Key::Hwdec => off(self.hwdec),
             Key::SubSize => self.sub_size as usize,
             Key::SubPosition => self.sub_position as usize,
@@ -325,7 +335,15 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => {}
             Key::ImageQuality => self.image_quality = on,
-            Key::ImageDeband => self.image_deband = on,
+            Key::ImageDeband => {
+                self.image_deband = index < 2;
+                self.image_clean = index == 0;
+                self.image_grain = index == 0;
+                self.image_chroma_guided = index == 0;
+            }
+            Key::ImageClean => self.image_clean = on,
+            Key::ImageGrain => self.image_grain = on,
+            Key::ImageChromaGuided => self.image_chroma_guided = on,
             Key::Hwdec => self.hwdec = on,
             Key::SubSize => {
                 self.sub_size = [SubSize::Small, SubSize::Medium, SubSize::Large][index]
@@ -337,6 +355,24 @@ impl Settings {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }
             Key::Interp => self.interp = INTERP[index],
+        }
+    }
+
+    /// Cleanup, grain and guided chroma all on: the complete restoration.
+    fn restore_extras(&self) -> bool {
+        self.image_clean && self.image_grain && self.image_chroma_guided
+    }
+
+    /// The keys a change of `key` in the panel writes: the restoration row writes all four.
+    pub fn written(key: Key) -> Vec<Key> {
+        match key {
+            Key::ImageDeband => vec![
+                Key::ImageDeband,
+                Key::ImageClean,
+                Key::ImageGrain,
+                Key::ImageChromaGuided,
+            ],
+            _ => vec![key],
         }
     }
 
@@ -562,7 +598,7 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hidden_cleanup_flag_defaults_off_and_preserves_file_syntax() {
+    fn cleanup_flag_defaults_off_and_preserves_file_syntax() {
         assert!(!super::Settings::default().image_clean);
         for value in ["yes", "true", "on", "1"] {
             let text = format!("image-clean = {value} # opt in\nimage-quality=yes\n");
@@ -575,7 +611,7 @@ mod tests {
         assert!(!s.image_clean);
     }
     #[test]
-    fn hidden_grain_flag_is_opt_in_and_has_no_panel_key() {
+    fn grain_flag_is_opt_in_and_preserves_file_syntax() {
         assert!(!super::Settings::default().image_grain);
         for value in ["yes", "true", "on", "1"] {
             let text = format!("image-grain={value} # opt in\n");
@@ -589,12 +625,18 @@ mod tests {
             );
         }
         assert!(!super::Settings::parse("image-grain=yes\nimage-grain=no").image_grain);
-        assert!(super::Key::from_name("image-grain").is_none());
+        assert_eq!(
+            super::Key::from_name("image-grain"),
+            Some(super::Key::ImageGrain)
+        );
     }
     #[test]
-    fn hidden_guided_chroma_is_opt_in_and_preserves_file_syntax() {
+    fn guided_chroma_is_opt_in_and_preserves_file_syntax() {
         assert!(!super::Settings::default().image_chroma_guided);
-        assert!(super::Key::from_name("image-chroma-guided").is_none());
+        assert_eq!(
+            super::Key::from_name("image-chroma-guided"),
+            Some(super::Key::ImageChromaGuided)
+        );
         for value in ["yes", "true", "on", "1"] {
             let text = format!("image-chroma-guided = {value} # opt in\n");
             assert!(super::Settings::parse(&text).image_chroma_guided);
@@ -608,6 +650,25 @@ mod tests {
             )
             .image_chroma_guided
         );
+    }
+    #[test]
+    fn restoration_row_sets_and_writes_all_four_keys() {
+        use super::{Key, Settings};
+        let mut s = Settings::parse("image-quality=yes\nimage-deband=yes\n");
+        assert_eq!(s.active(Key::ImageDeband), 1);
+        s.choose(Key::ImageDeband, 0);
+        assert!(s.image_deband && s.image_clean && s.image_grain && s.image_chroma_guided);
+        assert_eq!(s.active(Key::ImageDeband), 0);
+        let changes: Vec<_> = Settings::written(Key::ImageDeband)
+            .into_iter()
+            .map(|k| (k, s.value(k)))
+            .collect();
+        let saved = super::rewrite("image-quality=yes\nimage-deband=yes\n", &changes);
+        assert_eq!(Settings::parse(&saved), s);
+        s.choose(Key::ImageDeband, 2);
+        assert!(!s.image_deband && !s.image_clean && !s.image_grain && !s.image_chroma_guided);
+        assert_eq!(s.active(Key::ImageDeband), 2);
+        assert_eq!(Settings::written(Key::Resume), [Key::Resume]);
     }
     use super::*;
 

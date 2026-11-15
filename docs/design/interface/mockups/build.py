@@ -46,13 +46,12 @@ def time(t, clock=None):
 def prog(t, hover=None):
     p = secs(t)/TOTAL*100
     cuts = ''.join(f'<i class="cut" style="left:{c/TOTAL*100:.3f}%"></i>' for c, _ in CHAPTERS[1:])
-    dot = f'<div class="dot" style="left:{p:.3f}%"></div>'
     if hover is None:
-        return f'<div class="prog"><div class="played" style="width:{p:.3f}%"></div>{cuts}{dot}</div>'
+        return f'<div class="prog"><div class="played" style="width:{p:.3f}%"></div>{cuts}</div>'
     h = secs(hover)/TOTAL*100
     x = secs(hover)/TOTAL*2560
     return (f'<div class="prog hover"><div class="played" style="width:{p:.3f}%"></div>'
-            f'<div class="ahead" style="left:{p:.3f}%;width:{h-p:.3f}%"></div>{cuts}{dot}</div>'
+            f'<div class="ahead" style="left:{p:.3f}%;width:{h-p:.3f}%"></div>{cuts}</div>'
             f'<div class="hov" style="left:{x:.1f}px"><b>{hover} <em>· {chapter(secs(hover))}</em></b><i></i></div>')
 
 def page(name, frame, body, css=''):
@@ -182,7 +181,7 @@ CFG = ('<div class="cfg">'
   + op('Legenda preferida', order('Português', 'Inglês'))
   + '<h2>Imagem</h2>'
   + op('Qualidade de imagem', choice('Ligada', 'Desligada'))
-  + op('Remover faixas de cor', choice('Ligado', 'Desligado'))
+  + op('Restauração', choice('Completa', 'Só faixas', 'Desligada'))
   + op('Decodificar pela placa', choice('Automático', 'Nunca'))
   + '</div><div class="col"><h2>Legenda</h2>'
   + op('Tamanho<small>SRT</small>', choice('Pequeno', 'Médio', 'Grande', act=1))

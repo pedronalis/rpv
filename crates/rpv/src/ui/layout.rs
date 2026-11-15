@@ -655,7 +655,7 @@ fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) ->
     x
 }
 
-/// `.prog`: the line along the bottom edge with chapter cuts and the position dot; under the
+/// `.prog`: the line along the bottom edge with chapter cuts, no position dot; under the
 /// cursor it thickens and `.hov` names the time and chapter there.
 /// `time_left` is where the time drawn over the line begins: the label stops short of it.
 fn progress(
@@ -691,9 +691,6 @@ fn progress(
             }
         }
     }
-    let dot = p.v(if hover.is_some() { 30.0 } else { 22.0 });
-    let rect = p.rect(played - dot / 2.0, h - dot, played + dot / 2.0, h);
-    p.shape(Shape::solid(rect, rect.h as f32 / 2.0, white(1.0)));
 
     let (Some((x, _)), Some(duration)) = (hover, duration) else {
         return;
@@ -1169,7 +1166,7 @@ const CFG_COLUMNS: [[(&str, &[SettingRow]); 2]; 2] = [
             "Imagem",
             &[
                 row(Key::ImageQuality, "Qualidade de imagem"),
-                row(Key::ImageDeband, "Remover faixas de cor"),
+                row(Key::ImageDeband, "Restauração"),
                 row(Key::Hwdec, "Decodificar pela placa"),
             ],
         ),
@@ -1201,7 +1198,10 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
     match key {
         Key::AudioLang | Key::SubLang => &[],
         Key::ImageQuality => &["Ligada", "Desligada"],
-        Key::ImageDeband | Key::Resume => &["Ligado", "Desligado"],
+        Key::ImageDeband => &["Completa", "Só faixas", "Desligada"],
+        Key::ImageClean | Key::ImageGrain | Key::ImageChromaGuided | Key::Resume => {
+            &["Ligado", "Desligado"]
+        }
         Key::Hwdec => &["Automático", "Nunca"],
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
         Key::SubPosition => &["Embaixo", "Em cima"],

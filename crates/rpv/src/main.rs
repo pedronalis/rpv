@@ -1225,7 +1225,11 @@ impl App {
             self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
             return;
         }
-        match rpv::settings::save(&self.settings_path, &[(key, value.clone())]) {
+        let changes: Vec<_> = Settings::written(key)
+            .into_iter()
+            .map(|k| (k, self.settings.value(k)))
+            .collect();
+        match rpv::settings::save(&self.settings_path, &changes) {
             Ok(()) => eprintln!("rpv: configuração {}={value}", key.name()),
             Err(e) => {
                 // The change still holds until the player closes.
