@@ -1840,6 +1840,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-nn"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "rpv-ogg"
 version = "0.1.0"
 dependencies = [
