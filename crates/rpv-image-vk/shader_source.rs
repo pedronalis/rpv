@@ -47,7 +47,47 @@ pub fn production(kernels: &str, template: &str) -> String {
         &function(kernels, "pq_decode"),
         "fn pq_decode(v:f32)->f32 {return tone_pq_decode(v); }",
     );
-    template.replace("COMMON_MATH", &common)
+    let grain = include_str!("../rpv-vkvideo/src/grain.wgsl");
+    let mut grain_math = [
+        "round2",
+        "clipgrain",
+        "base",
+        "gw",
+        "templ",
+        "blockgrain",
+        "stripe",
+        "noise",
+        "scale",
+    ]
+    .map(|name| function(grain, name))
+    .join("\n");
+    for name in [
+        "round2",
+        "clipgrain",
+        "base",
+        "gw",
+        "templ",
+        "blockgrain",
+        "stripe",
+        "noise",
+        "scale",
+    ] {
+        grain_math = grain_math.replace(&format!("{name}("), &format!("grain_{name}("));
+    }
+    // Both arrays use the original AV1 integer ABI; they now live in params.
+    while let Some(at) = grain_math.find("p[") {
+        let end = at + grain_math[at..].find(']').unwrap();
+        let index = grain_math[at + 2..end].to_owned();
+        grain_math.replace_range(at..=end, &format!("grain_param({index})"));
+    }
+    while let Some(at) = grain_math.find("s[") {
+        let end = at + grain_math[at..].find(']').unwrap();
+        let index = grain_math[at + 2..end].to_owned();
+        grain_math.replace_range(at..=end, &format!("grain_scratch({index})"));
+    }
+    template
+        .replace("COMMON_MATH", &common)
+        .replace("GRAIN_MATH", &grain_math)
 }
 /// Only loaded on a device with VK_KHR_shader_fma/float32 explicitly enabled.
 pub fn native_source(source: &str) -> String {

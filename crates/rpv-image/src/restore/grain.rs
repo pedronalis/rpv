@@ -349,7 +349,7 @@ fn estimate(patches: Vec<Patch>) -> Estimate {
 /// Select smooth blocks from the least quantized decoded pictures, remove their
 /// fitted low-frequency plane, then fit a causal lag-one AV1 autoregression.
 /// Values are native code units; all estimation and reduction use FP64.
-pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
+fn validate_frames(frames: &[Frame<'_>]) -> Result<()> {
     if frames.len() > 16 {
         return Err(Error::Limit("grain frames"));
     }
@@ -385,6 +385,11 @@ pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
             }
         }
     }
+    Ok(())
+}
+
+pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
+    validate_frames(frames)?;
     let best = frames
         .iter()
         .filter_map(|f| f.quantizer_step)
@@ -442,4 +447,97 @@ pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
         }
     }
     Ok(g)
+}
+
+/// Restore only the estimated missing amplitude. Remaining = measured*(1-loss).
+pub fn missing(model: &Model, loss: f64, ramp: f64) -> Model {
+    let mut out = *model;
+    let amount = if loss.is_finite() && ramp.is_finite() {
+        loss.clamp(0.0, 1.0) * ramp.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    for points in [
+        &mut out.point_y_scaling[..],
+        &mut out.point_cb_scaling[..],
+        &mut out.point_cr_scaling[..],
+    ] {
+        for v in points {
+            *v = (f64::from(*v) * amount).round() as u8;
+        }
+    }
+    out
+}
+pub fn is_empty(model: &Model) -> bool {
+    model.point_y_scaling[..usize::from(model.num_y_points).min(14)]
+        .iter()
+        .all(|v| *v == 0)
+        && (model.flags.chroma_scaling_from_luma() != 0
+            || (model.point_cb_scaling[..usize::from(model.num_cb_points).min(10)]
+                .iter()
+                .all(|v| *v == 0)
+                && model.point_cr_scaling[..usize::from(model.num_cr_points).min(10)]
+                    .iter()
+                    .all(|v| *v == 0)))
+}
+/// AV1 integer synthesis adds its code delta to the FP64 restored picture.
+pub fn synthesize(frame: &Frame<'_>, model: &Model, seed: u16) -> Result<[Vec<f64>; 3]> {
+    validate_frames(std::slice::from_ref(frame))?;
+    let mut model = decode(&encode(model)).ok_or(Error::Invalid("grain model"))?;
+    if is_empty(&model) {
+        return Ok(frame.planes.map(|p| p.data.to_vec()));
+    }
+    model.grain_seed = seed;
+    let w = frame.planes[0].width;
+    let h = frame.planes[0].height;
+    // AV1's final 8-bit rounding overstates weak grain (sigma .75 -> .875).
+    // Use the same generator at 12 bits, then retain its sub-code delta.
+    let factor = f64::from(1u32 << (12 - frame.depth));
+    let output = crate::av1_grain::apply(&model, 12, [w, h], [1, 1], 3, false, |p, x, y| {
+        (frame.planes[p].data[y * frame.planes[p].width + x] * factor).round() as u16
+    });
+    let maximum = f64::from((1u32 << frame.depth) - 1);
+    Ok(std::array::from_fn(|p| {
+        output[p]
+            .iter()
+            .zip(frame.planes[p].data)
+            .map(|(&a, &b)| {
+                (b + (f64::from(a) - (b * factor).round()) / factor).clamp(0.0, maximum)
+            })
+            .collect()
+    }))
+}
+
+/// Source-time ramp: presenting the same picture again never advances it.
+#[derive(Default)]
+pub struct Ramp {
+    model: Vec<u8>,
+    picture: Option<u64>,
+    seconds: f64,
+}
+impl Ramp {
+    pub fn update(&mut self, model: Option<&Model>, picture: u64, delta: f64) -> f64 {
+        let wire = model
+            .filter(|g| !is_empty(g))
+            .map(encode)
+            .unwrap_or_default();
+        if wire != self.model {
+            self.model = wire;
+            self.picture = Some(picture);
+            self.seconds = 0.0;
+        } else if self.picture != Some(picture) {
+            if delta.is_finite() && (0.0..=1.0).contains(&delta) {
+                self.seconds = (self.seconds + delta).min(1.0);
+            }
+            self.picture = Some(picture);
+        }
+        if self.model.is_empty() {
+            0.0
+        } else {
+            self.seconds
+        }
+    }
+}
+pub fn seed(picture: u64) -> u16 {
+    ((picture ^ (picture >> 32)) as u16).max(1)
 }

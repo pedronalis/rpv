@@ -244,7 +244,7 @@ impl Plan {
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
-        let parameter_bytes = 836 * 4
+        let parameter_bytes = crate::production::parameter_count(s.extent) * 4
             + 256 * 4
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())

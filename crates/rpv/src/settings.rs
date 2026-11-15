@@ -101,6 +101,8 @@ pub struct Settings {
     pub image_deband: bool,
     /// Compression cleanup, file/CLI only; no panel row.
     pub image_clean: bool,
+    /// Measured grain, file/CLI only; no panel row.
+    pub image_grain: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
     pub sub_size: SubSize,
@@ -124,6 +126,7 @@ impl Default for Settings {
             image_quality: false,
             image_deband: false,
             image_clean: false,
+            image_grain: false,
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
@@ -180,9 +183,14 @@ impl Settings {
         for line in text.lines() {
             // Hidden restoration flags are intentionally outside the panel's Key list.
             if let Some((name, value)) = line.split('#').next().unwrap_or("").split_once('=')
-                && name.trim() == "image-clean"
+                && matches!(name.trim(), "image-clean" | "image-grain")
             {
-                s.image_clean = flag(value.trim()).unwrap_or(s.image_clean);
+                let field = if name.trim() == "image-clean" {
+                    &mut s.image_clean
+                } else {
+                    &mut s.image_grain
+                };
+                *field = flag(value.trim()).unwrap_or(*field);
                 continue;
             }
             let Some((key, value)) = setting(line) else {
@@ -557,6 +565,23 @@ mod tests {
         }
         let s = super::Settings::parse("image-clean=yes\nimage-clean=no\nimage-clean=invalid");
         assert!(!s.image_clean);
+    }
+    #[test]
+    fn hidden_grain_flag_is_opt_in_and_has_no_panel_key() {
+        assert!(!super::Settings::default().image_grain);
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-grain={value} # opt in\n");
+            assert!(super::Settings::parse(&text).image_grain);
+            assert!(
+                super::Settings::parse(&super::rewrite(
+                    &text,
+                    &[(super::Key::ImageQuality, "yes".into())]
+                ))
+                .image_grain
+            );
+        }
+        assert!(!super::Settings::parse("image-grain=yes\nimage-grain=no").image_grain);
+        assert!(super::Key::from_name("image-grain").is_none());
     }
     use super::*;
 

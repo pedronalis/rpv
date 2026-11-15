@@ -7,6 +7,11 @@ use ash::vk;
 use std::sync::Arc;
 // Append after the 256-word PQ table; the existing parameter ABI stays intact.
 const COMPRESSION_WORD: usize = 832;
+const GRAIN_PARAMS: usize = 840;
+const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
+pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
+    GRAIN_SCRATCH + 10200 + extent[0].div_ceil(32) as usize * extent[1].div_ceil(32) as usize
+}
 fn host_buffer_types(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Vec<u32> {
     let mut types = (0..memory.memory_type_count)
         .filter(|&i| {
@@ -185,6 +190,7 @@ impl Pipeline {
         if upload_capacity > budget || plan.nominal_bytes > budget {
             return Err(Error::Invalid("production allocation budget"));
         }
+        let parameter_count = parameter_count(plan.settings.source.extent);
         let mut out = Self {
             owner,
             plan,
@@ -195,7 +201,7 @@ impl Pipeline {
             pipelines: [vk::Pipeline::null(); 10],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
-            params: vec![0; COMPRESSION_WORD + 4],
+            params: vec![0; parameter_count],
             source: None,
             allocated: 0,
             budget,
@@ -798,6 +804,60 @@ impl Pipeline {
         self.write(0, &bytemap(&self.params))?;
         self.descriptors();
         Ok(())
+    }
+    /// Add measured grain after reconstruction; no model/seed enters graph Settings.
+    /// # Safety
+    /// Previous readers of the parameter buffer must have completed, as for prepare.
+    pub unsafe fn set_grain(
+        &mut self,
+        enabled: bool,
+        model: Option<&rpv_image::restore::grain::Model>,
+        stream_grain: bool,
+    ) -> Result<()> {
+        self.owner.check()?;
+        self.params[836] = 0;
+        // Measured/bitstream grain replaces deband's optional generic grain.
+        self.params[42] = if enabled || stream_grain {
+            0f32.to_bits()
+        } else {
+            (rpv_image::restore::Deband::for_transfer(self.plan.settings.color.transfer).grain
+                as f32)
+                .to_bits()
+        };
+        let s = self.plan.settings.source;
+        if enabled
+            && !stream_grain
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+            && !matches!(self.plan.settings.color.transfer, 16 | 18)
+            && let Some(model) = model
+        {
+            let mut g =
+                rpv_image::restore::grain::decode(&rpv_image::restore::grain::encode(model))
+                    .ok_or(Error::Invalid("measured grain model"))?;
+            if !rpv_image::restore::grain::is_empty(&g) {
+                g.grain_seed = rpv_image::restore::grain::seed(
+                    u64::from(self.params[11]) | (u64::from(self.params[12]) << 32),
+                );
+                let p = rpv_image::av1_grain::parameters(
+                    s.extent[0],
+                    s.extent[1],
+                    12,
+                    self.plan.settings.color.matrix as u8,
+                    &g,
+                );
+                let scratch = rpv_image::av1_grain::Templates::new(&g, 12, [1, 1], 3).words420(
+                    &g,
+                    s.extent[0] as usize,
+                    s.extent[1] as usize,
+                );
+                self.params[GRAIN_PARAMS..GRAIN_SCRATCH].copy_from_slice(&p);
+                self.params[GRAIN_SCRATCH..].copy_from_slice(&scratch);
+                self.params[836] = 1;
+            }
+        }
+        self.write(0, &bytemap(&self.params))
     }
     pub fn compression_strength(&self) -> f64 {
         self.compression.strength()

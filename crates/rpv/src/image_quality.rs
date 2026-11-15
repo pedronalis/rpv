@@ -11,6 +11,7 @@ pub struct Options {
     pub target: Target,
     pub deband: bool,
     pub clean: bool,
+    pub grain: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -18,6 +19,7 @@ impl Default for Options {
             target: Target::sdr(203.0),
             deband: false,
             clean: false,
+            grain: false,
         }
     }
 }
@@ -27,8 +29,34 @@ pub struct Key {
     pub metadata: VideoMetadata,
     pub settings: Settings,
     pub overlay: u64,
+    pub grain: Vec<u8>,
 }
 impl Key {
+    pub fn set_grain(
+        &mut self,
+        model: Option<&rpv_image::restore::grain::Model>,
+        loss: f64,
+        ramp: f64,
+    ) {
+        use rpv_image::restore::grain;
+        self.grain.clear();
+        let s = self.settings.source;
+        if self.metadata.stream_grain
+            || matches!(self.settings.color.transfer, 16 | 18)
+            || s.subsampling != [1, 1]
+            || !matches!(s.depth, 8 | 10)
+            || s.packing == Packing::Gbr
+        {
+            return;
+        }
+        if let Some(model) = model {
+            let missing = grain::missing(model, loss, ramp);
+            if !grain::is_empty(&missing) {
+                self.grain = grain::encode(&missing);
+            }
+        }
+    }
+
     pub fn requires_pipeline(&self, current: &Settings) -> bool {
         self.settings != *current
     }
@@ -191,6 +219,7 @@ pub fn request_with(
         picture: frame.identity(),
         metadata,
         overlay,
+        grain: Vec::new(),
         settings: Settings {
             source,
             output,
@@ -237,6 +266,47 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn measured_grain_changes_cache_without_rebuilding_and_respects_stream_hdr_and_formats() {
+        use rpv_image::restore::grain;
+        assert!(!Options::default().grain);
+        let mut g = grain::empty();
+        g.num_y_points = 1;
+        g.point_y_scaling[0] = 24;
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let mut key = request(&f, [128, 128], 0).unwrap();
+        let settings = key.settings.clone();
+        let mut cache = Cache::default();
+        cache.submitted(key.clone());
+        key.set_grain(Some(&g), 1.0, 1.0);
+        assert!(!key.grain.is_empty());
+        assert!(cache.needs_redraw(&key));
+        assert!(!key.requires_pipeline(&settings));
+        cache.submitted(key.clone());
+        key.set_grain(Some(&g), 1.0, 1.0);
+        assert!(!cache.needs_redraw(&key));
+        key.metadata.stream_grain = true;
+        key.set_grain(Some(&g), 1.0, 1.0);
+        assert!(key.grain.is_empty());
+        key.metadata.stream_grain = false;
+        for transfer in [16, 18] {
+            key.settings.color.transfer = transfer;
+            key.set_grain(Some(&g), 1.0, 1.0);
+            assert!(key.grain.is_empty());
+        }
+        key.settings = settings;
+        key.set_grain(Some(&g), 0.0, 1.0);
+        assert!(key.grain.is_empty());
+        for format in [
+            PixelFormat::Yuv420p12,
+            PixelFormat::Yuv422p,
+            PixelFormat::Yuv444p,
+        ] {
+            let mut key = request(&Frame::Cpu(frame(format)), [128, 128], 0).unwrap();
+            key.set_grain(Some(&g), 1.0, 1.0);
+            assert!(key.grain.is_empty());
+        }
     }
     #[test]
     fn image_options_reach_the_graph_and_invalidate_cached_pixels() {

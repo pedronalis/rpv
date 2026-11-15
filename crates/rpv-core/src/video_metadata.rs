@@ -10,6 +10,8 @@ pub struct VideoMetadata {
     pub decoded: FrameMetadata,
     pub container: Option<FrameMetadata>,
     /// Luma quantizer step read from this picture, never inferred from bitrate.
+    /// This decoded picture already carries the AV1 bitstream grain.
+    pub stream_grain: bool,
     pub quantizer: Option<rpv_image::restore::level::Quantizer>,
 }
 impl VideoMetadata {
@@ -32,6 +34,7 @@ impl VideoMetadata {
             ),
             container: None,
             quantizer: None,
+            stream_grain: false,
         }
     }
     /// Preserve legacy raw codes without claiming that defaults were signaled.

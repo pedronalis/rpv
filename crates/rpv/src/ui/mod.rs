@@ -206,6 +206,7 @@ impl Screen {
                     image_quality: true,
                     image_deband: true,
                     image_clean: false,
+                    image_grain: false,
                     hwdec: true,
                     sub_size: crate::settings::SubSize::Medium,
                     sub_position: crate::settings::SubPosition::Bottom,

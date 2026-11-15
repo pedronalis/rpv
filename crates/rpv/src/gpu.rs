@@ -92,6 +92,9 @@ pub struct Gpu {
     quality_enabled: bool,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
+    quality_grain_model: Option<rpv_image::restore::grain::Model>,
+    quality_grain_ramp: rpv_image::restore::grain::Ramp,
+    quality_grain_level: rpv_image::restore::level::State,
     hdr_state: rpv::hdr_output::HdrOutput,
     hdr_metadata: Option<ext::hdr_metadata::Device>,
     surface_state: rpv::hdr_output::SurfaceState,
@@ -166,6 +169,7 @@ impl Gpu {
         quality_enabled: bool,
         deband: bool,
         clean: bool,
+        grain: bool,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -439,9 +443,13 @@ impl Gpu {
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
+                grain,
                 ..Default::default()
             },
             quality_fma,
+            quality_grain_model: None,
+            quality_grain_ramp: Default::default(),
+            quality_grain_level: Default::default(),
             hdr_state: Default::default(),
             hdr_metadata,
             surface_state: rpv::hdr_output::SurfaceState {

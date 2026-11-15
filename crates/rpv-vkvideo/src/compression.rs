@@ -23,6 +23,7 @@ pub(crate) fn av1(
     picture: &rpv_av1::Picture,
 ) -> VideoMetadata {
     metadata.quantizer = picture.header.quantizer(params.depth);
+    metadata.stream_grain = picture.header.data.flags.apply_grain() != 0;
     metadata
 }
 pub(crate) fn vp9(mut metadata: VideoMetadata, picture: &rpv_vp9::Picture) -> VideoMetadata {
@@ -35,6 +36,58 @@ mod tests {
     use super::*;
     use rpv_core::{Demuxer, QuantizerCodec, StreamKind};
 
+    #[test]
+    fn av1_bitstream_grain_is_carried_by_gpu_picture_metadata() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/conformance/av1/libaom/av1-1-b8-23-film_grain-50.ivf");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = rpv_av1::Parser::new(&info).unwrap();
+        let mut params = parser.initial_params();
+        let mut count = 0;
+        let mut slots = [None; 8];
+        while let Some(packet) = demux.read_packet().unwrap() {
+            if packet.stream != info.index {
+                continue;
+            }
+            for event in parser.push(&packet).unwrap() {
+                match event {
+                    rpv_av1::Event::Params(p) => params = Some(p),
+                    rpv_av1::Event::Decode(p) if !p.missing => {
+                        let metadata = av1(
+                            VideoMetadata::legacy(
+                                rpv_core::ColorInfo {
+                                    matrix: 1,
+                                    primaries: 1,
+                                    transfer: 1,
+                                    full_range: false,
+                                },
+                                8,
+                            ),
+                            params.as_ref().unwrap(),
+                            &p,
+                        );
+                        assert_eq!(
+                            metadata.stream_grain,
+                            p.header.data.flags.apply_grain() != 0
+                        );
+                        slots[p.slot as usize] = Some(metadata.stream_grain);
+                    }
+                    rpv_av1::Event::Output { slot, .. } => {
+                        assert_eq!(slots[slot as usize], Some(true), "displayed AV1 grain");
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(count, 10);
+    }
     macro_rules! session_test {
         ($name:ident, $parser:path, $event:path, $codec:ident, $file:literal, $attach:expr) => {
             #[test]

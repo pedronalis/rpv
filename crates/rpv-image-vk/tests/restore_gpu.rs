@@ -571,6 +571,18 @@ fn run_quantized(
     native: bool,
     quantizer: Option<restore::level::Quantizer>,
 ) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_grained(ctx, s, bytes, seed, native, quantizer, (None, false))
+}
+fn run_grained(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+    grain: (Option<&restore::grain::Model>, bool),
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    let (model, stream_grain) = grain;
     let images = if native {
         upload(ctx.clone(), bytes, s.source.depth, s.source.extent)
     } else {
@@ -602,6 +614,9 @@ fn run_quantized(
     unsafe {
         p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
             .unwrap();
+    }
+    unsafe {
+        p.set_grain(model.is_some(), model, stream_grain).unwrap();
     }
     let strength = p.compression_strength();
     assert_eq!(strength > 0.0, restore::level::force(quantizer) > 0.0);
@@ -674,6 +689,9 @@ fn run_quantized(
             .unwrap();
     }
     assert_eq!(p.compression_strength(), strength);
+    unsafe {
+        p.set_grain(model.is_some(), model, stream_grain).unwrap();
+    }
     draw(&mut p);
     assert_eq!(
         restored,
@@ -948,6 +966,152 @@ fn disabled_matches_legacy_sdr_bytes_for_every_eight_bit_luma_code() {
             assert!(restored.is_none());
             assert_eq!(actual, expected);
             assert_eq!(retained, expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn measured_grain_matches_av1_reference_after_chroma_and_empty_is_identity() {
+    let Some(ctx) =
+        guarded_device("measured_grain_matches_av1_reference_after_chroma_and_empty_is_identity")
+    else {
+        return;
+    };
+    use restore::grain::{self, Frame, Plane};
+    let extent = [96u32, 64u32];
+    let seed = 0x123456789;
+    for depth in [8, 10] {
+        let scale = f64::from(1u32 << (depth - 8));
+        let planes: [Vec<f64>; 3] =
+            std::array::from_fn(|p| vec![128.0 * scale; if p == 0 { 96 * 64 } else { 48 * 32 }]);
+        let f = Frame {
+            planes: std::array::from_fn(|p| Plane {
+                data: &planes[p],
+                width: if p == 0 { 96 } else { 48 },
+                height: if p == 0 { 64 } else { 32 },
+            }),
+            depth,
+            quantizer_step: None,
+        };
+        let mut model = grain::empty();
+        model.num_y_points = 2;
+        model.point_y_value[..2].copy_from_slice(&[0, 255]);
+        model.point_y_scaling[..2].copy_from_slice(&[24, 24]);
+        model.num_cb_points = 2;
+        model.point_cb_value[..2].copy_from_slice(&[0, 255]);
+        model.point_cb_scaling[..2].copy_from_slice(&[16, 16]);
+        model.num_cr_points = 2;
+        model.point_cr_value[..2].copy_from_slice(&[0, 255]);
+        model.point_cr_scaling[..2].copy_from_slice(&[20, 20]);
+        model.ar_coeffs_y_plus_128[3] = 160u8 as i8;
+        model.ar_coeffs_cb_plus_128[3] = 144u8 as i8;
+        model.ar_coeffs_cb_plus_128[4] = 144u8 as i8;
+        model.flags.set_overlap_flag(1);
+        let expected = grain::synthesize(&f, &model, grain::seed(seed)).unwrap();
+        // The original constant chroma reconstructs to itself. Grain is added
+        // afterwards on its native 4:2:0 lattice, never filtered by polar_uv.
+        let expanded: [Vec<f64>; 3] = std::array::from_fn(|p| {
+            (0..64)
+                .flat_map(|y| {
+                    let expected = &expected;
+                    (0..96).map(move |x| {
+                        if p == 0 {
+                            expected[0][y * 96 + x]
+                        } else {
+                            expected[p][(y / 2) * 48 + x / 2]
+                        }
+                    })
+                })
+                .collect()
+        });
+        let s = settings(extent, depth, false);
+        let transform = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+        let curve = rpv_image::tone::Curve::new(s.tone, s.source_peak_nits, s.target).unwrap();
+        let reference: Vec<u8> = (0..96 * 64)
+            .flat_map(|i| {
+                let signal = transform.ycbcr_to_rgb(std::array::from_fn(|p| expanded[p][i]));
+                let linear = transform.decode_rgb(signal).map(|n| curve.map_nits(n));
+                let rgb = transform
+                    .encode_rgb(linear)
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [rgb[0], rgb[1], rgb[2], 255]
+            })
+            .collect();
+        let bytes: Vec<u8> = if depth == 8 {
+            vec![128; 96 * 64 * 3 / 2]
+        } else {
+            (0..96 * 64 * 3 / 2)
+                .flat_map(|_| (512u16 << 6).to_le_bytes())
+                .collect()
+        };
+        for native in [false, true] {
+            let s = settings(extent, depth, false);
+            let (_, actual, retained) = run_grained(
+                ctx.clone(),
+                s.clone(),
+                &bytes,
+                seed,
+                native,
+                None,
+                (Some(&model), false),
+            );
+            let maximum = actual
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                maximum <= 1,
+                "AV1 synthesis depth={depth}, native={native}, max RGBA error={maximum}"
+            );
+            assert_eq!(actual, retained, "paused grain must not scintillate");
+            let (_, off, _) = run_grained(
+                ctx.clone(),
+                s.clone(),
+                &bytes,
+                seed,
+                native,
+                None,
+                (None, false),
+            );
+            assert_ne!(actual, off);
+            for (g, stream) in [(&grain::empty(), false), (&model, true)] {
+                let (_, identity, _) = run_grained(
+                    ctx.clone(),
+                    s.clone(),
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (Some(g), stream),
+                );
+                assert_eq!(identity, off, "empty/stream-grain identity");
+            }
+            for transfer in [16, 18] {
+                let mut hdr = s.clone();
+                hdr.color.transfer = transfer;
+                let (_, off, _) = run_grained(
+                    ctx.clone(),
+                    hdr.clone(),
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (None, false),
+                );
+                let (_, on, _) = run_grained(
+                    ctx.clone(),
+                    hdr,
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (Some(&model), false),
+                );
+                assert_eq!(on, off, "HDR bypass");
+            }
         }
     }
 }

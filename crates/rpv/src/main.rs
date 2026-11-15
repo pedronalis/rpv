@@ -18,6 +18,7 @@ struct Opts {
     image_quality: Option<bool>,
     image_deband: Option<bool>,
     image_clean: Option<bool>,
+    image_grain: Option<bool>,
     hdr: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
@@ -73,6 +74,7 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
         settings.image_clean = opts.image_clean.unwrap_or(false);
+        settings.image_grain = opts.image_grain.unwrap_or(false);
     }
     settings
 }
@@ -86,6 +88,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_quality: None,
         image_deband: None,
         image_clean: None,
+        image_grain: None,
         hdr: false,
         log_timing: None,
         duration: None,
@@ -110,6 +113,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-deband" => {
                 opts.image_quality = Some(true);
                 opts.image_deband = Some(true);
+            }
+            "--image-grain" => {
+                opts.image_quality = Some(true);
+                opts.image_grain = Some(true);
             }
             "--image-clean" => {
                 opts.image_quality = Some(true);
@@ -956,6 +963,9 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_grain_model(None);
+        }
         let Some(p) = self.playback.take() else {
             return;
         };
@@ -1087,6 +1097,7 @@ impl App {
                     self.settings.image_quality,
                     self.settings.image_deband,
                     self.settings.image_clean,
+                    self.settings.image_grain,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -1348,6 +1359,7 @@ impl App {
         }
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
+            gpu.set_grain_model(media.grain_model().copied());
             let held = self.paused || self.preroll;
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
@@ -2211,6 +2223,7 @@ impl ApplicationHandler for App {
             self.settings.image_quality,
             self.settings.image_deband,
             self.settings.image_clean,
+            self.settings.image_grain,
         ) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -2567,6 +2580,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn measured_grain_cli_opts_in_and_automated_quality_does_not_inherit_it() {
+        let opts = parse_args_from(["--image-grain".to_owned()].into_iter()).unwrap();
+        let settings = run_settings(rpv::settings::Settings::default(), &opts);
+        assert!(settings.image_grain && settings.image_quality);
+        let file = rpv::settings::Settings::parse("image-grain=yes\nimage-quality=yes");
+        let quality = parse_args_from(["--image-quality".to_owned()].into_iter()).unwrap();
+        assert!(!run_settings(file, &quality).image_grain);
+    }
     #[test]
     fn cleanup_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {
         let opts =

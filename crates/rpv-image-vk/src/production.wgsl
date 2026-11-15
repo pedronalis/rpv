@@ -21,6 +21,27 @@ var<private> parameter_base:u32;
 var<private> current:vec3<f32>;
 fn value(i:u32)->f32 {return current[i%3u];}
 COMMON_MATH
+fn grain_param(i:i32)->i32 {return bitcast<i32>(params[840u+u32(i)]);}
+fn grain_scratch(i:u32)->i32 {return bitcast<i32>(params[1020u+i]);}
+GRAIN_MATH
+// Only called after the pre-grain chroma reconstruction has completed.
+fn measured_grain(plane:i32,pos:vec2<u32>,original:f32)->f32 {
+ if grain_param(12+plane)==0 && (plane==0 || grain_param(10)==0) {return 0.0;}
+ let shift=grain_param(2)-8;let maximum=(256<<u32(shift))-1;
+ let factor=f32(1u<<(12u-params[8u]));let orig=i32(round(original*factor));var merged=orig;
+ let xy=select(pos/2u,pos,plane==0);
+ if plane>0 {
+  let lx=xy.x*2u;let ly=xy.y*2u;
+  let avg=grain_round2(i32(round(sample_code(0u,lx,ly)*factor))+i32(round(sample_code(0u,min(lx+1u,params[0u]-1u),ly)*factor)),1);
+  if grain_param(10)!=0 {merged=avg;}
+  else {let at=select(18,15,plane==1);let combined=avg*(grain_param(at+1)-128)+orig*(grain_param(at)-128);merged=clamp((combined>>6)+((grain_param(at+2)-256)<<u32(shift)),0,maximum);}
+ }
+ var lo=0;var hi=maximum;
+ if grain_param(9)!=0 {lo=16<<u32(shift);hi=select(240,235,plane==0 || grain_param(11)==0)<<u32(shift);}
+ let delta=grain_round2(grain_scale(plane,clamp(merged,0,maximum))*grain_noise(plane,i32(xy.x),i32(xy.y)),grain_param(7));
+ let value=original+f32(clamp(orig+delta,lo,hi)-orig)/factor;
+ return clamp(value,0.0,f32((1u<<params[8u])-1u))-original;
+}
 fn byte_at(address:u32)->u32{return (raw[address/4u]>>((address%4u)*8u))&255u;}
 fn source_code(plane:u32,x:u32,y:u32)->f32 {
  if params[10u]!=0u {
@@ -611,6 +632,12 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
    else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   if params[836u]!=0u {
+    for(var plane=0;plane<3;plane++) {
+     let original=samples[plane].x+samples[plane].y;
+     samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
+    }
+   }
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }

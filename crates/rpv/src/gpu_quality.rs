@@ -67,6 +67,14 @@ impl Quality {
     }
 }
 impl Gpu {
+    pub fn set_grain_model(&mut self, model: Option<rpv_image::restore::grain::Model>) {
+        if model.is_none() && self.quality_grain_model.is_some() {
+            self.quality_grain_ramp = Default::default();
+            self.quality_grain_level = Default::default();
+        }
+        self.quality_grain_model = model;
+    }
+
     fn quality_fallback(
         &mut self,
         error: rpv_image_vk::Error,
@@ -99,7 +107,7 @@ impl Gpu {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
         }
         self.prepare_subtitles();
-        let key = match image_quality::request_with(
+        let mut key = match image_quality::request_with(
             frame,
             [self.sc.extent.width, self.sc.extent.height],
             self.quality_overlay_epoch.wrapping_mul(2) | u64::from(overlay.is_some()),
@@ -108,6 +116,24 @@ impl Gpu {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
         };
+        let source_ns = self
+            .metadata
+            .get(&(self.present_id + 1))
+            .map(|m| m.0.saturating_mul(1000));
+        let delta = source_ns
+            .zip(self.quality.as_ref().and_then(|q| q.last_source_ns))
+            .map_or(0.0, |(now, last)| {
+                (i128::from(now) - i128::from(last)) as f64 / 1e9
+            });
+        let model = self
+            .quality_grain_model
+            .as_ref()
+            .filter(|_| self.quality_options.grain);
+        let ramp = self.quality_grain_ramp.update(model, key.picture, delta);
+        let loss = self
+            .quality_grain_level
+            .update(key.picture, key.metadata.quantizer, delta);
+        key.set_grain(model, loss, ramp);
         let replace = self
             .quality
             .as_ref()
@@ -117,10 +143,6 @@ impl Gpu {
                 .quality
                 .as_ref()
                 .is_some_and(|q| q.cache.needs_redraw(&key));
-        let source_ns = self
-            .metadata
-            .get(&(self.present_id + 1))
-            .map(|m| m.0.saturating_mul(1000));
         let reset_peak = self.video_pts.is_none();
         if redraw {
             let same_picture = !replace
@@ -187,6 +209,16 @@ impl Gpu {
                     key.picture,
                     key.metadata.quantizer,
                     compression_delta,
+                )
+            } {
+                return self.quality_fallback(e, frame, overlay);
+            }
+            let grain = rpv_image::restore::grain::decode(&key.grain);
+            if let Err(e) = unsafe {
+                q.pipeline.set_grain(
+                    self.quality_options.grain,
+                    grain.as_ref(),
+                    key.metadata.stream_grain,
                 )
             } {
                 return self.quality_fallback(e, frame, overlay);
