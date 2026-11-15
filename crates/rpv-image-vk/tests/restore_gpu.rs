@@ -17,6 +17,9 @@ use std::{
     },
 };
 
+#[path = "restore/proofs.rs"]
+mod proofs;
+
 // Match the other GPU proofs' local validation runtime without mutating the
 // multi-threaded Rust test harness environment. The child remains in the
 // screen guardian's owned process group and executes exactly one ignored test.
