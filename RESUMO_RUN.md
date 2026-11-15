@@ -13,6 +13,14 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 - `/home/pedro/.codex/runs/despacha-revisao/rpv-restauro/vereditos.json`: A1/A2 corrigidos, com os comandos isolados acima. O portão automático ainda precisa comprovar ambos contra 4448afe, copiando somente os testes.
 - `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: compilação exit 0 em 3,5 s; execução da GPU exit 75 antes de iniciar. Não há recibo para a árvore final `378dd219fc08b7be611a2944814d37d121cfce7f`.
 
+## Retomada 15/11 02:35 -03
+
+- `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: exit 75; a compilação guardada terminou exit 0 em 0,2 s e a guarda impediu iniciar a GPU.
+- `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh sonda`: exit 75. Diagnóstico da mesma implementação: `GPU unavailable: supervisor active, displays dark, stale state or Xid`; player do desktop inativo e isolado livre. Monitor DP-4 com DPMS off; HDMI-A-4 desabilitada. Nenhuma tela foi acordada.
+- `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`: exit 1, sem recibo para a árvore final `378dd219fc08b7be611a2944814d37d121cfce7f`.
+- `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`: exit 0. Esta janela admite a regressão A2, mas ainda não admite a prova final de placa.
+- Nenhuma mudança de código nesta retomada; os commits A1/A2 e os vereditos foram conferidos. Não repetir os ciclos vermelho→verde já documentados. RUN_GATE completo segue reservado ao encerramento definitivo pelo motor.
+
 ## Falta
 
 - Renovar recibo final por placa.sh run quando o guard de tela admitir. Não escrever recibo manualmente.
@@ -21,7 +29,7 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 ## Próximo pedaço
 
 - Feito: duas correções locais, dois ciclos vermelho→verde, checks afetados e vereditos preenchidos. Nenhum processo próprio fica pendente ao encerrar.
-- Próximo passo exato: `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`; em sucesso, `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`.
-- Se guard de tela sair 75, registrar ESPERA_RUN com sonda do guard principal; não acordar a tela nem mudar guards. A sonda já foi provada: exit 75, estado WAITING sem filho, DP-4 em DPMS off e HDMI-A-4 desabilitada; isolate livre.
+- Próximo passo exato, após a SONDA admitir trabalho: `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`; em sucesso, `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`.
+- Se guard de tela sair 75, registrar ESPERA_RUN com sonda do guard principal; não acordar a tela nem mudar guards. A sonda foi provada nesta retomada: exit 75, DP-4 em DPMS off e HDMI-A-4 desabilitada; isolado livre. Estados atuais sem filho: startup STOPPED/exit 0, sequência PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE e fase 2 ACCEPTED.
 - A regressão A2 exige guard offscreen, que só admite a janela escura atual; placa.sh exige guard de tela, que exige saída física ativa. Após renovar o recibo, sondar `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true` antes do encerramento final. Se sair 75, nova ESPERA_RUN para essa sonda; evitar consumir tentativa do portão por janela ocupada.
 - Não repetir calibração, captura, benchmark ou etapas 1–6. Nenhuma mudança no player instalado. RUN_GATE fica intacto. Sem CONTINUA_RUN.
