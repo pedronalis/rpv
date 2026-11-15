@@ -110,10 +110,13 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             ("chroma_guided", 4),
             ("grain", 8),
             ("all", 15),
+            ("contour", 16),
+            ("all_contour", 31),
         ] {
             let mut s = settings(extent, 10, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
+            s.dering = mask & 16 != 0;
             let mut p = Pipeline::new(
                 ctx.clone(),
                 Plan::new(s, bytes.len() as u64).unwrap(),
@@ -200,6 +203,13 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             .unwrap()
             <= 3.0,
         "1080p warmed restore exceeds 3.0 ms; see custo.json"
+    );
+    assert!(
+        rows[0]["fronts"]["all_contour"]["added_restore_ms"]
+            .as_f64()
+            .unwrap()
+            <= 3.0,
+        "1080p warmed restore with the contour exceeds 3.0 ms; see custo.json"
     );
 }
 

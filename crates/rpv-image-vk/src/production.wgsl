@@ -79,9 +79,9 @@ fn dering_active()->bool {return (params[838u]&1u)!=0u;}
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
  if params[39u]==0u {return source_code(plane,x,y);}
- if (params[835u]&1u)!=0u||dering_active() {return compact_code(plane,x,y,0u);}
- if clean_active() {return clean_code(plane,x,y,0u);}
- return source_code(plane,x,y);
+ if (params[835u]&4u)==0u&&!clean_active() {return source_code(plane,x,y);}
+ if (params[835u]&4u)==0u {return clean_code(plane,x,y,0u);}
+ return compact_code(plane,x,y,0u);
 }
 fn dering_source(plane:u32,x:u32,y:u32)->f32 {
  if clean_active() {return clean_code(plane,x,y,region_base(8u));}
@@ -114,52 +114,87 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
 }
 // Stroke-contour cleanup, matching restore/dering.rs: Prewitt edges (60 codes),
 // a one-pixel band beside them, MinBlur of the 3x3 median and mean, elastic cap.
-// The 5x5 window lives in matrices: the shader contract keeps every array out of
-// function scope (Naga would stride-decorate them).
-var<private> window_a:mat4x4<f32>;
-var<private> window_b:mat3x3<f32>;
-fn window_at(k:i32)->f32 {
- if k<16 {return window_a[k/4][k%4];}
- return window_b[(k-16)/3][(k-16)%3];
+// The window is plain scalars: no private globals, no indexed storage.
+fn dering_tap(origin:vec2<i32>,high:vec2<i32>,i:i32,j:i32)->f32 {
+ let pos=vec2<u32>(clamp(origin+vec2(i-2,j-2),vec2(0),high));
+ return dering_source(0u,pos.x,pos.y);
 }
-fn window_set(k:i32,v:f32) {
- if k<16 {window_a[k/4][k%4]=v;} else {window_b[(k-16)/3][(k-16)%3]=v;}
+fn strong(a:f32,b:f32,c:f32,d:f32,f:f32,g:f32,h:f32,i:f32,limit:f32)->bool {
+ let gx=(a+d+g)-(c+f+i);let gy=(a+b+c)-(g+h+i);
+ return gx*gx+gy*gy>limit;
 }
 fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
  let maximum=f32((1u<<params[8u])-1u);
  let scale=f32(1u<<(params[8u]-8u));
  let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
- for(var j=0;j<5;j++) {
-  for(var i=0;i<5;i++) {
-   let pos=vec2<u32>(clamp(origin+vec2(i-2,j-2),vec2(0),high));
-   window_set(j*5+i,dering_source(0u,pos.x,pos.y));
-  }
- }
- var band=false;var own=false;
- for(var dy=-1;dy<=1;dy++) {
-  for(var dx=-1;dx<=1;dx++) {
-   let pos=origin+vec2(dx,dy);
-   if any(pos<vec2(0))||any(pos>high) {continue;}
-   let c=(dy+2)*5+dx+2;
-   let gx=(window_at(c-6)+window_at(c-1)+window_at(c+4))-(window_at(c-4)+window_at(c+1)+window_at(c+6));
-   let gy=(window_at(c-6)+window_at(c-5)+window_at(c-4))-(window_at(c+4)+window_at(c+5)+window_at(c+6));
-   if gx*gx+gy*gy>3600.0*scale*scale {if dx==0&&dy==0 {own=true;} else {band=true;}}
-  }
- }
- let centre=window_at(12);
+ let limit=3600.0*scale*scale;
+ let w00=dering_tap(origin,high,0,0);
+ let w01=dering_tap(origin,high,1,0);
+ let w02=dering_tap(origin,high,2,0);
+ let w03=dering_tap(origin,high,3,0);
+ let w04=dering_tap(origin,high,4,0);
+ let w10=dering_tap(origin,high,0,1);
+ let w11=dering_tap(origin,high,1,1);
+ let w12=dering_tap(origin,high,2,1);
+ let w13=dering_tap(origin,high,3,1);
+ let w14=dering_tap(origin,high,4,1);
+ let w20=dering_tap(origin,high,0,2);
+ let w21=dering_tap(origin,high,1,2);
+ let w22=dering_tap(origin,high,2,2);
+ let w23=dering_tap(origin,high,3,2);
+ let w24=dering_tap(origin,high,4,2);
+ let w30=dering_tap(origin,high,0,3);
+ let w31=dering_tap(origin,high,1,3);
+ let w32=dering_tap(origin,high,2,3);
+ let w33=dering_tap(origin,high,3,3);
+ let w34=dering_tap(origin,high,4,3);
+ let w40=dering_tap(origin,high,0,4);
+ let w41=dering_tap(origin,high,1,4);
+ let w42=dering_tap(origin,high,2,4);
+ let w43=dering_tap(origin,high,3,4);
+ let w44=dering_tap(origin,high,4,4);
+ let centre=w22;
+ var band=false;
+ band=band||(origin.x>0 && origin.y>0 && strong(w00,w01,w02,w10,w12,w20,w21,w22,limit));
+ band=band||(origin.y>0 && strong(w01,w02,w03,w11,w13,w21,w22,w23,limit));
+ band=band||(origin.x<high.x && origin.y>0 && strong(w02,w03,w04,w12,w14,w22,w23,w24,limit));
+ band=band||(origin.x>0 && strong(w10,w11,w12,w20,w22,w30,w31,w32,limit));
+ let own=strong(w11,w12,w13,w21,w23,w31,w32,w33,limit);
+ band=band||(origin.x<high.x && strong(w12,w13,w14,w22,w24,w32,w33,w34,limit));
+ band=band||(origin.x>0 && origin.y<high.y && strong(w20,w21,w22,w30,w32,w40,w41,w42,limit));
+ band=band||(origin.y<high.y && strong(w21,w22,w23,w31,w33,w41,w42,w43,limit));
+ band=band||(origin.x<high.x && origin.y<high.y && strong(w22,w23,w24,w32,w34,w42,w43,w44,limit));
  if own||!band {return centre/maximum;}
- var sum=0.0;
- for(var k=0;k<9;k++) {sum+=window_at((k/3+1)*5+k%3+1);}
- // The median is the value with at most four below and at least five at or below.
- var median=centre;
- for(var k=0;k<9;k++) {
-  let v=window_at((k/3+1)*5+k%3+1);var below=0;var equal_or_below=0;
-  for(var m=0;m<9;m++) {
-   let u=window_at((m/3+1)*5+m%3+1);
-   below+=select(0,1,u<v);equal_or_below+=select(0,1,u<=v);
-  }
-  if below<=4&&equal_or_below>=5 {median=v;}
- }
+ let sum=w11+w12+w13+w21+w22+w23+w31+w32+w33;
+ let m0_0=w11;
+ let m0_1=w12;
+ let m0_2=w13;
+ let m0_3=w21;
+ let m0_4=w22;
+ let m0_5=w23;
+ let m0_6=w31;
+ let m0_7=w32;
+ let m0_8=w33;
+ let lo1=min(m0_1,m0_2);let hi1=max(m0_1,m0_2);
+ let lo2=min(m0_4,m0_5);let hi2=max(m0_4,m0_5);
+ let lo3=min(m0_7,m0_8);let hi3=max(m0_7,m0_8);
+ let lo4=min(m0_0,lo1);let hi4=max(m0_0,lo1);
+ let lo5=min(m0_3,lo2);let hi5=max(m0_3,lo2);
+ let lo6=min(m0_6,lo3);let hi6=max(m0_6,lo3);
+ let lo7=min(hi4,hi1);let hi7=max(hi4,hi1);
+ let lo8=min(hi5,hi2);let hi8=max(hi5,hi2);
+ let lo9=min(hi6,hi3);let hi9=max(hi6,hi3);
+ let lo10=min(lo4,lo5);let hi10=max(lo4,lo5);
+ let lo11=min(hi8,hi9);let hi11=max(hi8,hi9);
+ let lo12=min(lo8,lo9);let hi12=max(lo8,lo9);
+ let lo13=min(hi10,lo6);let hi13=max(hi10,lo6);
+ let lo14=min(lo7,lo12);let hi14=max(lo7,lo12);
+ let lo15=min(hi7,lo11);let hi15=max(hi7,lo11);
+ let lo16=min(hi14,hi12);let hi16=max(hi14,hi12);
+ let lo17=min(lo16,lo15);let hi17=max(lo16,lo15);
+ let lo18=min(hi13,lo17);let hi18=max(hi13,lo17);
+ let lo19=min(hi18,hi17);let hi19=max(hi18,hi17);
+ let median=lo19;
  let dm=median-centre;let db=(sum-9.0*centre)/9.0;
  var d=0.0;
  if dm*db>0.0 {d=select(db,dm,abs(dm)<abs(db));}
@@ -169,6 +204,7 @@ fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
  let f=clamp((2.0*t-abs(d))/t,0.0,1.0);
  return clamp(centre+d*f,0.0,maximum)/maximum;
 }
+
 // libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
 // four mirrored offsets, original input at each iteration, grain/1000 at end.
 // Integer PCG, Q14 directions and Q8 radius match restore.rs exactly.
@@ -758,7 +794,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
- if dispatch.mode>=8u&&dispatch.mode<=10u {restore_planes(at);return;}
+ if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];

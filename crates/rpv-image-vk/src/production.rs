@@ -906,6 +906,8 @@ impl Pipeline {
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
             | (u32::from(self.plan.settings.clean) << 1);
+        // Bit 2: the restored luma sits in compact region 0 (deband or contour last).
+        self.params[835] |= u32::from(self.params[835] & 1 != 0 || self.dering_active()) << 2;
         self.params[837] = u32::from(
             active
                 && self.plan.settings.chroma_guided
