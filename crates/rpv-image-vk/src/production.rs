@@ -1499,6 +1499,43 @@ mod tests {
         }
     }
     #[test]
+    fn zero_compression_and_no_model_omit_both_restore_dispatches_and_guidance() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        let mut s = p.plan.settings.clone();
+        s.deband.enabled = true;
+        s.clean = true;
+        s.chroma_guided = true;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        for q in [
+            None,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                0,
+            )),
+        ] {
+            p.prepare_compression(1, q, 0.0);
+            p.restore_flags();
+            assert_eq!(p.params[835] & 1, 0);
+            assert_eq!(p.params[836], 0);
+            assert_eq!(p.params[837], 0);
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| {
+                assert_eq!(
+                    *v.borrow(),
+                    [vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
+                )
+            });
+        }
+    }
+    #[test]
     fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
         let (_, mut pipeline) = fixture();
         pipeline.params = (0..835).collect();

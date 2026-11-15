@@ -6,6 +6,14 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn grain_description(g: &restore::grain::Model) -> Value {
+    json!({"format":"rpv measured AV1 model v1", "empty":restore::grain::is_empty(g),
+        "canonical_bytes":restore::grain::encode(g),
+        "y_points":g.point_y_value.iter().zip(&g.point_y_scaling).take(g.num_y_points as usize).map(|(x,y)|[*x,*y]).collect::<Vec<_>>(),
+        "cb_points":g.point_cb_value.iter().zip(&g.point_cb_scaling).take(g.num_cb_points as usize).map(|(x,y)|[*x,*y]).collect::<Vec<_>>(),
+        "cr_points":g.point_cr_value.iter().zip(&g.point_cr_scaling).take(g.num_cr_points as usize).map(|(x,y)|[*x,*y]).collect::<Vec<_>>()})
+}
+
 fn png(path: &Path, rgba: &[u8], width: u32, height: u32) {
     assert_eq!(rgba.len(), (width * height * 4) as usize);
     let mut scanlines = Vec::new();
@@ -292,7 +300,7 @@ fn real_software_frames_produce_eighteen_shader_crops() {
                 scene["scene"].as_str().unwrap()
             );
             png(&out.join(&name), &crop, 640, 360);
-            outputs.push(json!({"file":name,"on":on,"clean_strength":if on{strength}else{0.0},"grain_effective":effective.as_ref().map(|g|json!({"y_points":g.num_y_points,"y_scaling":g.point_y_scaling[..g.num_y_points as usize]}))}));
+            outputs.push(json!({"file":name,"on":on,"clean_strength":if on{strength}else{0.0},"grain_enabled":on,"grain_effective":if on {effective.as_ref().map(grain_description)} else {None}}));
             // Full output retained for choosing/rechecking the crop; excluded from the 18 PNG folder.
             let full = root().join("target/restauro/full");
             std::fs::create_dir_all(&full).unwrap();
@@ -310,6 +318,8 @@ fn real_software_frames_produce_eighteen_shader_crops() {
         row["output"] = json!([2560, 1440]);
         row["crop_size"] = json!([640, 360]);
         row["scale"] = json!("1:1 output pixels");
+        row["grain_measured"] = json!(measured.as_ref().map(grain_description));
+        row["grain_ramp"] = json!(1.0);
         row["versions"] = json!(outputs);
         row["renderer"] = json!(
             "restore_gpu production Vulkan shader; off = frozen legacy SDR image-deband encode pass"

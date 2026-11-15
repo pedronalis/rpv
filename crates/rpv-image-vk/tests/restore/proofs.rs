@@ -135,7 +135,17 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             let legacy = (mask == 0).then(|| super::legacy::Legacy::new(ctx.clone(), &p, true, 42));
             let start = std::time::Instant::now();
             while start.elapsed().as_secs_f64() < 0.6 {
-                timed(&ctx, &mut p, queries, legacy.as_ref());
+                // A continuous batch avoids cooling/clock changes between short host submits.
+                submit(&ctx, |cb| unsafe {
+                    for _ in 0..16 {
+                        p.record_video(cb).unwrap();
+                        if let Some(legacy) = legacy.as_ref() {
+                            legacy.record(cb);
+                        } else {
+                            p.record_encode(cb).unwrap();
+                        }
+                    }
+                });
             }
             let mut samples: Vec<_> = (0..40)
                 .map(|_| timed(&ctx, &mut p, queries, legacy.as_ref()))
@@ -147,10 +157,11 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             }
             let added = (median[0] - base).max(0.0);
             let mut row = serde_json::json!({"conversion_restore_ms": median[0], "pipeline_ms":median[1], "encode_ms":median[2], "added_restore_ms":added, "samples":samples});
-            if mask == 15 {
+            if mask == 0 || mask == 15 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let idle = timed(&ctx, &mut p, queries, None);
-                row["after_idle_2s"] = serde_json::json!({"conversion_restore_ms":idle[0], "pipeline_ms":idle[1], "conservative_restore_ms":(idle[0]-base).max(0.0)});
+                let idle = timed(&ctx, &mut p, queries, legacy.as_ref());
+                row["after_idle_2s"] =
+                    serde_json::json!({"conversion_restore_ms":idle[0], "pipeline_ms":idle[1]});
             }
             println!(
                 "restore cost {extent:?}, {label}: added={added:.6} ms, pipeline={:.6} ms",
@@ -158,9 +169,21 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             );
             front.insert(label.into(), row);
         }
+        let cold_base = front["baseline"]["after_idle_2s"]["conversion_restore_ms"]
+            .as_f64()
+            .unwrap();
+        let cold_all = front["all"]["after_idle_2s"]["conversion_restore_ms"]
+            .as_f64()
+            .unwrap();
+        front.get_mut("all").unwrap()["after_idle_2s"]["added_restore_ms"] =
+            serde_json::json!((cold_all - cold_base).max(0.0));
         rows.push(serde_json::json!({"source":extent,"depth":10,"warmup_seconds":0.6,"warm_samples":40,"fronts":front}));
     }
-    let report = serde_json::json!({"schema":1,"units":"ms","method":"Vulkan timestamps, source-size conversion+restore difference against disabled source path; median of 40, 0.6s warmup per case; idle includes cold conversion cost conservatively", "measurements":rows});
+    let properties = unsafe { ctx.instance.get_physical_device_properties(ctx.physical) };
+    let gpu = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+        .to_str()
+        .unwrap();
+    let report = serde_json::json!({"schema":1,"units":"ms","gpu":gpu,"timestamp_period_ns":properties.limits.timestamp_period,"method":"Vulkan timestamps; source-size conversion+restore increment against disabled source path; median of 40 after >=0.6s of continuous 16-frame batches. Full legacy pipeline includes frozen old image-deband. Idle increments compare first submissions after separate 2s queue idle stretches. Decode, presentation and host grain preparation excluded.", "measurements":rows});
     std::fs::write(
         root.join("custo.json"),
         serde_json::to_string_pretty(&report).unwrap() + "\n",
@@ -203,20 +226,22 @@ fn all_switches_at_zero_compression_without_a_model_are_byte_exact() {
                     0,
                 )),
             ] {
-                let (_, actual, retained) = run_grained(
-                    ctx.clone(),
-                    on.clone(),
-                    &bytes,
-                    42,
-                    native,
-                    quantizer,
-                    (Some(&restore::grain::empty()), false),
-                );
-                assert_eq!(
-                    actual, expected,
-                    "depth={depth}, native={native}, quantizer={quantizer:?}"
-                );
-                assert_eq!(actual, retained);
+                for model in [None, Some(&restore::grain::empty())] {
+                    let (_, actual, retained) = run_grained(
+                        ctx.clone(),
+                        on.clone(),
+                        &bytes,
+                        42,
+                        native,
+                        quantizer,
+                        (model, false),
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "depth={depth}, native={native}, quantizer={quantizer:?}"
+                    );
+                    assert_eq!(actual, retained);
+                }
             }
         }
     }
