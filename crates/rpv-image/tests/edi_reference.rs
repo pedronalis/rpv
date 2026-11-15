@@ -26,10 +26,10 @@ fn sha256(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend((data.len() as u64 * 8).to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0.iter() {
         let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(c.try_into().unwrap());
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -99,8 +99,10 @@ fn matches_the_python_trial_on_the_fixtures() {
     for (name, w, h) in [("lines", 61, 47), ("curves", 59, 45), ("ramp", 63, 49)] {
         let input: Vec<f64> = fixture(name, "in").iter().map(|&v| f64::from(v)).collect();
         let want: Vec<f64> = fixture(name, "out")
-            .chunks_exact(4)
-            .map(|c| f64::from(f32::from_le_bytes(c.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f64::from(f32::from_le_bytes(*c)))
             .collect();
         let got = edi_2x(&input, w, h).unwrap();
         assert_eq!(got.len(), want.len());
