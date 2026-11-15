@@ -496,7 +496,7 @@ class Measure(unittest.TestCase):
         self.assertIsNone(lab.performance('nothing'))
 
     def test_projection_is_measured_for_the_model_and_flagged_estimate_for_the_rest(self):
-        hours, basis = lab.project('C', 10.0, dict(A=100, B=50, C=10, D=20))
+        hours, basis = lab.project('C', 10.0, dict(A=100, B=50, C=10, D=20, E=80))
         self.assertEqual(hours['C'], round(100000 / 10.0 / 3600, 2))
         self.assertEqual(basis['C'], 'measured')
         self.assertTrue(basis['A'].startswith('estimate'))

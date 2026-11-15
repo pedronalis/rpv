@@ -1,6 +1,6 @@
 # rpv restoration lab (pilot)
 
-Trains the four small restoration networks (A, B, C, D) of `docs/plans/2026-11-15-restauro-nivel-2.md`.
+Trains the five small restoration networks (A, B, C, D, E) of `docs/plans/2026-11-15-restauro-nivel-2.md`.
 Code and configs only. No frame from the media library is ever committed or leaves the machine.
 
 Trainer: traiNNer-redux (Apache-2.0), pinned at `686293190aca3e432a42b6155dbc94ea51c4bf9f`, cloned into the
@@ -15,7 +15,7 @@ disables them and caps GPU memory at 6 GiB).
     python3 scripts/cpu-proof-guard.py --heavy -- uv run --project lab/nn lab/nn/prep.py --verify-manifest
     python3 scripts/phase9-lab.py status
     python3 scripts/phase9-lab.py measure C --iterations 500   # writes target/phase9/lab/measure-C.json
-    python3 scripts/phase9-lab.py train C                      # A, B, D likewise
+    python3 scripts/phase9-lab.py train C                      # A, B, D, E likewise
 
 Exit 75 from `phase9-lab.py` means it yielded (a display is lit, the player runs, a timing proof is pending,
 the isolated Hyprland is busy, or `target/phase9/lab/PAUSE` exists in the main checkout). Run it again later;
@@ -41,8 +41,8 @@ Held-out for evaluation, never in training: three streaming anime episodes and o
 
 ## Training
 
-Configs `configs/{A,B,C,D}.yml`: 100k iterations, checkpoint every 1000 (model, EMA model and training state,
-safetensors). The 1x set pairs with models B and C, the 2x set with A and D (the 2x configs point at `lq2x`).
+Configs `configs/{A,B,C,D,E}.yml`: 100k iterations, checkpoint every 1000 (model, EMA model and training state,
+safetensors). The 1x set pairs with models B and C, the 2x set with A, D and E (the 2x configs point at `lq2x`).
 Losses: Charbonnier + MS-SSIM only. The guard runs the trainer in a user scope at nice 19, 4 CPUs, 10 GB memory,
 in 15 minute chunks; a stop sends SIGINT (the trainer finishes the iteration and saves), SIGKILL after 10 s.
 Each chunk gets its own data order (the seed is 1024 plus the iteration it resumes from; the pinned trainer

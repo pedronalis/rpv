@@ -1,4 +1,4 @@
-"""Forward FLOPs of the four pilot networks for one training crop (CPU, batch 1). Prints JSON."""
+"""Forward FLOPs of the pilot networks for one training crop (CPU, batch 1). Prints JSON."""
 import json
 import sys
 from pathlib import Path
@@ -12,6 +12,7 @@ from traiNNer.archs.srvgg_arch import compact  # noqa: E402
 
 MODELS = {
     "A": (lambda: spanf3(scale=2, feature_channels=48, num_blocks=5, unshuffle_mod=True), 96),
+    "E": (lambda: spanf3(scale=2, feature_channels=40, num_blocks=5, unshuffle_mod=True), 96),
     "D": (lambda: compact(scale=2, num_feat=32, num_conv=8), 96),
     "B": (lambda: spanf3(scale=1, feature_channels=32, num_blocks=4, unshuffle_mod=True), 192),
     "C": (lambda: compact(scale=1, num_feat=16, num_conv=6), 192),

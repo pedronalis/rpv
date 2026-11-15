@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D>                 chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|C|D|E>                 chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py status
 
@@ -33,7 +33,7 @@ EXIT_YIELD = 75
 EXIT_FAULT = 3
 LAB = ROOT / 'lab/nn'
 RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
-MODELS = ('A', 'B', 'C', 'D')
+MODELS = ('A', 'B', 'C', 'D', 'E')
 
 
 def main_checkout():
@@ -514,7 +514,7 @@ def main(argv):
     if argv[0] == 'status':
         return status()
     if len(argv) < 2 or argv[1] not in MODELS:
-        raise SystemExit('model must be one of A B C D')
+        raise SystemExit('model must be one of A B C D E')
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
     if argv[0] == 'train':
