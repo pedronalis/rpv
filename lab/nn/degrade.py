@@ -27,15 +27,27 @@ TILE = 512
 ALIGN_PSNR = {"1x": 30.0, "2x": 22.0}
 
 
-def read_clip(path, start, frames, w, h, fps):
-    """Decode `frames` frames from `start` seconds as a (n, h*3/2*w) uint8 yuv420p array."""
+def read_clip(path, start, frames, w, h, fps, bit_depth=8):
+    """Decode `frames` frames from `start` seconds as a (n, h*3/2*w) uint8 yuv420p array.
+
+    10-bit sources are decoded at 10 bits and reduced here: code8 = (code10 + 2) >> 2, clipped to 0..255. That is
+    plain rounding of code10 / 4 (error <= 0.5 code of 8 bits, ties up), no dither, and the limited range stays
+    as coded (64..940 becomes 16..235). The target and every degraded variant share this one 8-bit picture."""
+    ten = bit_depth > 8
     cmd = [FFMPEG, "-v", "error", "-ss", f"{start:.3f}", "-i", str(path), "-map", "0:v:0",
            "-frames:v", str(frames), "-vf", f"crop={w}:{h}:(iw-{w})/2:(ih-{h})/2",
-           "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+           "-pix_fmt", "yuv420p10le" if ten else "yuv420p", "-f", "rawvideo", "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
     size = w * h * 3 // 2
-    n = len(raw) // size
-    return np.frombuffer(raw[: n * size], np.uint8).reshape(n, size)
+    step = size * (2 if ten else 1)
+    n = len(raw) // step
+    if not ten:
+        return np.frombuffer(raw[: n * step], np.uint8).reshape(n, size)
+    wide = np.frombuffer(raw[: n * step], "<u2").reshape(n, size)
+    out = np.empty((n, size), np.uint8)
+    for k in range(n):   # frame by frame: keeps the transient memory small
+        out[k] = np.minimum((wide[k] + 2) >> 2, 255)
+    return out
 
 
 def planes(frame, w, h):
@@ -173,10 +185,10 @@ def tile_score(y):
     return float(np.mean(np.abs(gx) + np.abs(gy)))
 
 
-def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_frame=8):
+def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_frame=4, max_tiles=110, bit_depth=8):
     """Cut tiles for one clip. Returns the clip record, or a rejection record (tiles == [])."""
     rng = random.Random(seed)
-    target = read_clip(src, start, frames, w, h, fps)
+    target = read_clip(src, start, frames, w, h, fps, bit_depth)
     n = len(target)
     record = {"clip": clip_id, "source": str(src), "start": start, "frames": n, "tiles": [], "recipes": {}}
     if n < frames // 2:
@@ -204,29 +216,25 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
             if not ok:
                 record["rejected"] = f"{kind}: alignment failed at frame {i} (psnr {value:.2f})"
                 return record
-    # Frame choice: spread over the clip, skip near-black and near-duplicate frames.
-    kept, last = [], None
+    # Frame choice: spread over the clip, skip near-black frames and frames close to ANY frame already kept.
+    kept, smalls = [], []
     for i in range(2, n - 2, 3):
         y = planes(target[i], w, h)[0]
         small = cv2.resize(y, (w // 8, h // 8), interpolation=cv2.INTER_AREA).astype(np.float32)
         if small.mean() < 24 or small.std() < 6:
             continue
-        if last is not None and np.abs(small - last).mean() < 2.0:
+        if any(np.abs(small - other).mean() < 2.0 for other in smalls):
             continue
         kept.append(i)
-        last = small
-    outdir = {k: Path(out_root) / k for k in ("hr", "lq1x", "lq2x")}
-    for d in outdir.values():
-        d.mkdir(parents=True, exist_ok=True)
+        smalls.append(small)
+    picks = []   # (frame, x, y) for every tile the frames offer; the clip keeps at most max_tiles of them
     for i in kept:
-        hr = ycc444(target[i], w, h)
-        lq1 = ycc444(lq["1x"][0][i], w, h)
-        lq2 = ycc444(lq["2x"][0][i], w // 2, h // 2)
+        luma = planes(target[i], w, h)[0]
         candidates = []
         for _ in range(per_frame * 3):
             x = rng.randrange(0, (w - TILE) // 2 + 1) * 2
             y = rng.randrange(0, (h - TILE) // 2 + 1) * 2
-            candidates.append((tile_score(hr[y:y + TILE, x:x + TILE, 0]), x, y))
+            candidates.append((tile_score(luma[y:y + TILE, x:x + TILE]), x, y))
         candidates.sort(reverse=True)
         chosen = []
         for score, x, y in candidates:
@@ -236,14 +244,35 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
                 chosen.append((x, y))
             if len(chosen) == per_frame:
                 break
-        for x, y in chosen:
-            name = f"{clip_id}_f{i:04d}_{x:04d}_{y:04d}.png"
-            save_png(outdir["hr"] / name, hr[y:y + TILE, x:x + TILE])
-            save_png(outdir["lq1x"] / name, lq1[y:y + TILE, x:x + TILE])
-            save_png(outdir["lq2x"] / name, lq2[y // 2:y // 2 + TILE // 2, x // 2:x // 2 + TILE // 2])
-            record["tiles"].append(name)
+        picks += [(i, x, y) for x, y in chosen]
+    if len(picks) > max_tiles:
+        picks = sorted(rng.sample(picks, max_tiles))
+    outdir = {k: Path(out_root) / k for k in ("hr", "lq1x", "lq2x")}
+    for d in outdir.values():
+        d.mkdir(parents=True, exist_ok=True)
+    cache = {}
+    for i, x, y in picks:
+        if i not in cache:
+            cache = {i: (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h),
+                         ycc444(lq["2x"][0][i], w // 2, h // 2))}
+        hr, lq1, lq2 = cache[i]
+        name = f"{clip_id}_f{i:04d}_{x:04d}_{y:04d}.png"
+        save_png(outdir["hr"] / name, hr[y:y + TILE, x:x + TILE])
+        save_png(outdir["lq1x"] / name, lq1[y:y + TILE, x:x + TILE])
+        save_png(outdir["lq2x"] / name, lq2[y // 2:y // 2 + TILE // 2, x // 2:x // 2 + TILE // 2])
+        record["tiles"].append(name)
     record["bytes"] = sum((outdir[k] / t).stat().st_size for k in outdir for t in record["tiles"])
+    record["sha256"] = clip_digest(out_root, record["tiles"])
     return record
+
+
+def clip_digest(out_root, tiles):
+    """SHA-256 over the clip's tile files (hr, lq1x, lq2x of every tile, in name order)."""
+    digest = hashlib.sha256()
+    for name in sorted(tiles):
+        for kind in ("hr", "lq1x", "lq2x"):
+            digest.update((Path(out_root) / kind / name).read_bytes())
+    return digest.hexdigest()
 
 
 def clip_seed(*parts):

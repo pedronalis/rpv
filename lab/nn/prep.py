@@ -30,11 +30,30 @@ CLIP_SECONDS = 4
 ANIMES = "/media/SSD/Animes/"
 FFPROBE = "/home/linuxbrew/.linuxbrew/bin/ffprobe"
 
-# (label, file glob, number of files to use, clips per file)
+LACIE = "/run/media/pedro/LaCIE NTFS/Animes/"
+# Training contract: any file whose own probed step is <= MAX_STEP (Blu-ray or streaming master).
+# (label, path prefix; "*" is appended, files below it are searched, files to use, clips per file)
 TRAIN = [
-    ("Captain Harlock TV (BD)", ANIMES + "Captain Harlock - TV/*.mkv", 12, 3),
-    ("Demon Slayer Infinity Castle (BD)", ANIMES + "Demon Slayer.Kimetsu no Yaiba Castelo Infinito*/*.mkv", 1, 22),
-    ("The Boy and the Heron (BD)", ANIMES + "The.Boy.and.the.Heron.2023.1080p.BluRay*.mkv", 1, 22),
+    ("Jujutsu Kaisen 0", LACIE + "Jujutsu Kaisen 0 - [[]Chrl[]]", 1, 12),
+    ("Demon Slayer Infinity Castle", ANIMES + "Demon Slayer.Kimetsu no Yaiba Castelo Infinito", 1, 12),
+    ("The Boy and the Heron", ANIMES + "The.Boy.and.the.Heron.2023.1080p.BluRay", 1, 12),
+    ("Paprika", LACIE + "Paprika.2006.1080p.BluRay.x264.Dual - By Tontom", 1, 10),
+    ("Promare", LACIE + "Promare-Puromea.2019", 1, 10),
+    ("Yoru wa Mijikashi Arukeyo Otome", LACIE + "[[]FênixSub[]]_Yoru_wa_Mijikashi_Arukeyo_Otome_", 1, 8),
+    ("Ninja Scroll", LACIE + "Ninja Scroll 1993 Remux", 1, 8),
+    ("Captain Harlock TV", ANIMES + "Captain Harlock - TV", 4, 2),
+    ("Ishuzoku Reviewers", LACIE + "Ishuzoku Reviewers - S01 [[]BD - 1080p[]] [[]BRF[]]", 4, 3),
+    ("Houseki no Kuni", LACIE + "[[]Seicher[]] Houseki no Kuni [[]BD 1080p FLAC[]]", 3, 2),
+    ("Kaguya-sama S02", LACIE + "Kaguya-sama wa Kokurasetai - S02 [[]WEB-DL - 1080p[]] [[]BRF[]]", 4, 3),
+    ("Ousama Ranking", LACIE + "Ousama Ranking - [[]Chrl[]]", 4, 3),
+    ("Lupin the 3rd Part 6", LACIE + "Lupin.the.3rd.Part.6.S01.1080p.HMAX.WEB-DL", 4, 3),
+    ("Cowboy Bebop", LACIE + "Cowboy.Bebop.Completo.1080p.NF.WEB-DL", 4, 2),
+    ("Mahoutsukai no Yome", LACIE + "Mahoutsukai.no.Yome.1080p.CR.WEB-DL", 4, 3),
+]
+# Used only for the files short titles could not supply (and only files that probe <= MAX_STEP).
+RESERVES = [
+    ("Shingeki no Kyojin S2", LACIE + "Shingeki_no_Kyojin_S2_BDRip_1080p", 3),
+    ("One Punch Man S1", LACIE + "One Punch Man - S01 [[]BD 1080p[]]", 3),
 ]
 # Series that contribute nothing to training. No other anime in the library is a
 # Blu-ray with step <= 3, so these are the cleanest streaming masters (step <= 3).
@@ -44,6 +63,7 @@ HELD_OUT_EPISODES = [
     ANIMES + "GNOSIA.S01.1080p*/*S01E11*.mkv",
 ]
 HELD_OUT_FILM = glob.glob("/media/SSD/Filmes/Double.Indemnity.1944*/*.mkv")[0]
+VIDEO = (".mkv", ".mp4", ".m2ts")
 
 
 def probe_step(path):
@@ -69,25 +89,73 @@ def file_id(path):
     return {"path": str(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
+def bit_info(path):
+    info = stream_info(path)
+    return dict(info, bit_depth=10 if "10" in info["pix_fmt"] else 8)
+
+
 def one(pattern):
     found = sorted(glob.glob(pattern))
     assert found, f"no match: {pattern}"
     return found
 
 
+def candidate_files(prefix):
+    """Video files under every folder or file that starts with prefix, in name order."""
+    files = []
+    for hit in sorted(glob.glob(prefix + "*")):
+        if os.path.isdir(hit):
+            files += sorted(os.path.join(root, f) for root, _, names in os.walk(hit) for f in names
+                            if f.lower().endswith(VIDEO) and os.path.getsize(os.path.join(root, f)) > 10 ** 8)
+        elif hit.lower().endswith(VIDEO):
+            files.append(hit)
+    assert files, f"no files for {prefix}"
+    return files
+
+
+def spread(files):
+    """Evenly spread order: first the picks spread over the whole list, then the rest."""
+    order, step = [], max(1, len(files) // 8)
+    for offset in range(step):
+        order += files[offset::step]
+    return order
+
+
+def take(label, prefix, count, clips, steps, skipped):
+    """Up to `count` files (spread over the title) whose own probed step is <= MAX_STEP."""
+    picked = []
+    for f in spread(candidate_files(prefix)):
+        if len(picked) == count:
+            break
+        if f not in steps:
+            steps[f] = probe_step(f)
+        if steps[f] > MAX_STEP:
+            skipped.append((label, f, round(steps[f], 3)))
+            continue
+        info = stream_info(f)
+        bits = 10 if "10" in info["pix_fmt"] else 8
+        if info["height"] < 720:
+            skipped.append((label, f, "below 720 lines"))
+            continue
+        picked.append(dict(file_id(f), label=label, role="train", step=round(steps[f], 3), clips=clips,
+                           bit_depth=bits, **info))
+    return picked
+
+
 def select_sources():
-    sources = []
-    for label, pattern, count, clips in TRAIN:
-        files = one(pattern)
-        # Probe everything that matches, keep those at or under the step limit, spread the choice.
-        steps = {f: probe_step(f) for f in files}
-        good = [f for f in files if steps[f] <= MAX_STEP]
-        assert len(good) >= count, f"{label}: only {len(good)} files with step <= {MAX_STEP}"
-        picked = [good[round(i * (len(good) - 1) / max(1, count - 1))] for i in range(count)] if count > 1 else good[:1]
-        for f in picked:
-            sources.append(dict(file_id(f), label=label, role="train", step=round(steps[f], 3), clips=clips,
-                                **stream_info(f)))
-    return sources
+    sources, steps, skipped, missing = [], {}, [], 0
+    for label, prefix, count, clips in TRAIN:
+        got = take(label, prefix, count, clips, steps, skipped)
+        sources += got
+        if len(got) < count:
+            missing += count - len(got)
+            print(f"SHORT {label}: {len(got)} of {count} files", flush=True)
+    for label, prefix, clips in RESERVES:
+        if missing:
+            got = take(label, prefix, missing, clips, steps, skipped)
+            sources += got
+            missing -= len(got)
+    return sources, skipped
 
 
 def held_out():
@@ -95,10 +163,10 @@ def held_out():
     for pattern in HELD_OUT_EPISODES:
         f = one(pattern)[0]
         items.append(dict(file_id(f), label="held-out anime episode", role="heldout-anime",
-                          step=round(probe_step(f), 3), **stream_info(f)))
+                          step=round(probe_step(f), 3), **bit_info(f)))
     if HELD_OUT_FILM:
         items.append(dict(file_id(HELD_OUT_FILM), label="held-out film", role="heldout-film",
-                          step=round(probe_step(HELD_OUT_FILM), 3), **stream_info(HELD_OUT_FILM)))
+                          step=round(probe_step(HELD_OUT_FILM), 3), **bit_info(HELD_OUT_FILM)))
     return items
 
 
@@ -110,10 +178,26 @@ def clip_starts(source, index):
     return [lo + (hi - lo) * (k + rng.random() * 0.8) / n for k in range(n)]
 
 
+def drop_orphans(records_dir):
+    """Tiles of a clip that was killed before its record was written are not part of the set."""
+    known = {n for f in records_dir.glob("*.json") for n in json.loads(f.read_text())["tiles"]}
+    for kind in ("hr", "lq1x", "lq2x"):
+        folder = SET / kind
+        for f in (folder.iterdir() if folder.exists() else []):
+            if f.name not in known:
+                f.unlink()
+
+
 def build():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "clips").mkdir(exist_ok=True)
-    sources = select_sources()
+    drop_orphans(OUT / "clips")
+    selection = OUT / "selection.json"
+    if selection.exists():   # probing is slow and deterministic: a resumed build keeps its selection
+        sources, skipped = json.loads(selection.read_text())
+    else:
+        sources, skipped = select_sources()
+        selection.write_text(json.dumps([sources, skipped]))
     heldout = held_out()
     jobs = []
     for si, source in enumerate(sources):
@@ -123,34 +207,51 @@ def build():
         w, h = source["width"] // 4 * 4, source["height"] // 4 * 4
         for ci, start in enumerate(clip_starts(source, si)):
             jobs.append((f"s{si:02d}c{ci:02d}", source, start, frames, w, h, fps))
+    used = directory_bytes()
     for clip_id, source, start, frames, w, h, fps in jobs:
         record_path = OUT / "clips" / f"{clip_id}.json"
         if record_path.exists():
             continue
         for attempt in range(3):
             record = degrade.process_clip(clip_id, source["path"], start + attempt * 7.0, frames, w, h, fps, SET,
-                                          degrade.clip_seed(clip_id, attempt))
+                                          degrade.clip_seed(clip_id, attempt), bit_depth=source["bit_depth"])
             record["attempt"] = attempt
             if record["tiles"]:
                 break
-        record_path.write_text(json.dumps(record))
-        print(clip_id, len(record["tiles"]), record.get("rejected", ""), flush=True)
-    write_manifest(sources, heldout, jobs)
+        record.update(label=source["label"], bit_depth=source["bit_depth"])
+        text = json.dumps(record)
+        record_path.write_text(text)
+        used += record.get("bytes", 0) + len(text)
+        print(clip_id, len(record["tiles"]), record.get("rejected", ""), used, flush=True)
+        if used > CEILING:   # checked after every clip, not only at the end
+            raise SystemExit(f"disk ceiling exceeded after {clip_id}: {used} > {CEILING}")
+    write_manifest(sources, heldout, jobs, skipped)
 
 
-def write_manifest(sources, heldout, jobs):
+def shares(records):
+    tiles = {}
+    for r in records:
+        tiles[r["label"]] = tiles.get(r["label"], 0) + len(r["tiles"])
+    total = sum(tiles.values()) or 1
+    return {k: dict(tiles=v, share=round(v / total, 4)) for k, v in sorted(tiles.items(), key=lambda kv: -kv[1])}
+
+
+def write_manifest(sources, heldout, jobs, skipped):
     records = [json.loads((OUT / "clips" / f"{job[0]}.json").read_text()) for job in jobs]
     kept = [r for r in records if r["tiles"]]
     manifest = {
         "set": "anime",
         "tile": degrade.TILE,
         "channel_order": "R=Y', G=Cb, B=Cr; 8-bit coded values, 4:4:4, chroma bilinear left siting",
-        "sets": {"hr": "target tile 512x512", "lq1x": "degraded, same size", "lq2x": "degraded after 2x downscale, 256x256"},
+        "bit_depth_rule": "10-bit sources: code8 = (code10 + 2) >> 2 clipped to 255; no dither; limited range kept as coded",
+        "sets": {"hr": "target tile 512x512", "lq1x": "degraded, same size", "lq2x": "degraded after 1080p -> 540p, 256x256"},
         "max_step": MAX_STEP,
         "ceiling_bytes": CEILING,
         "sources": sources,
+        "skipped_files": skipped,
         "held_out": heldout,
         "clips": records,
+        "per_title": shares(kept),
         "tiles": sum(len(r["tiles"]) for r in kept),
         "rejected_clips": [r["clip"] for r in records if not r["tiles"]],
         "total_bytes": directory_bytes(),
@@ -161,9 +262,11 @@ def write_manifest(sources, heldout, jobs):
 
 
 def directory_bytes():
+    """Bytes of the dataset itself: tiles and clip records (not the manifest, selection or other folders)."""
     total = 0
-    for root, _, files in os.walk(OUT):
-        total += sum(os.stat(os.path.join(root, f)).st_size for f in files if f != "manifest.json")
+    for top in (SET, OUT / "clips"):
+        for root, _, files in os.walk(top):
+            total += sum(os.stat(os.path.join(root, f)).st_size for f in files)
     return total
 
 
@@ -194,6 +297,10 @@ def verify():
     total = directory_bytes()
     if total != manifest["total_bytes"] or total > manifest["ceiling_bytes"]:
         problems.append(f"bytes {total} vs manifest {manifest['total_bytes']} / ceiling {manifest['ceiling_bytes']}")
+    for record in manifest["clips"]:
+        if record["tiles"] and all((SET / k / t).exists() for k in expected for t in record["tiles"]):
+            if degrade.clip_digest(SET, record["tiles"]) != record["sha256"]:
+                problems.append(f"sha256 mismatch for clip {record['clip']}")
     sample = random.Random(0).sample(sorted(expected["hr"]), min(60, len(expected["hr"]))) if expected["hr"] else []
     for name in sample:
         for k, size in (("hr", 512), ("lq1x", 512), ("lq2x", 256)):
