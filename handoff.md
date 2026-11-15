@@ -1,8 +1,10 @@
-## Restauro — revisão em correção, 14/11 ~23h
+## Restauro — A1/A2 corrigidos, recibo final pendente, 14/11 ~23h35
 
-- A1 corrigido em `47d7780`: grão e limpeza agora reiniciam a compressão juntos no seek/abertura. Regressão `python3 scripts/test_restauro_review.py seek`: vermelho 0,125→verde zero; reprodução contínua preserva EMA. Seis testes de image_quality, um do renderizador e fmt/check passaram.
-- A2 pendente: `python3 scripts/test_restauro_review.py deband` compilou o verificador, mas o guard offscreen principal saiu 75 antes do Vulkan. Ainda precisa reproduzir o defeito, transportar quantizador pela prova, conferir verde e preencher vereditos. Não modificar A2 antes do vermelho real. Estado exato em `RESUMO_RUN.md` e decisões em `DECISOES_RUN.md`.
-- Nenhuma instalação/publicação; o recibo da etapa 7 abaixo é histórico e precisa ser renovado na árvore final corrigida por `placa.sh run`.
+- A1 em `47d7780`: seek reinicia a compressão de grão e limpeza juntos; regressão final `python3 scripts/test_restauro_review.py seek`, exit 0.
+- A2 em `e2fbc02`: quantizador percorre o executor real de prova; fixture deband HEVC QP40/força 1, demais casos None. `python3 scripts/test_restauro_review.py deband`: vermelho 42.759 divergências→verde zero nos três casos. Referência/tolerâncias intactas.
+- Checks afetados: 47 testes da biblioteca + sete do verificador, Clippy, fmt/check e diff/check, exit 0. Vereditos A1/A2 preenchidos fora do repo; portão automático final ainda não rodou.
+- Recibo da árvore final de crates `378dd219fc08b7be611a2944814d37d121cfce7f` pendente: placa.sh run compilou e saiu 75 no guard de tela, antes da GPU. ESPERA_RUN sonda o guard principal; não acordar displays. Depois do recibo, aguardar janela admitida pelo guard offscreen antes do portão final.
+- Nenhuma instalação/publicação; origem do instalado abaixo preservada. Estado exato/comandos em RESUMO_RUN.md e decisões em DECISOES_RUN.md.
 
 ## Restauro — etapa 7 fechada na placa, 14/11 ~22h30
 

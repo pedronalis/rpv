@@ -1,25 +1,27 @@
-# Revisão independente — A1 corrigido, A2 em reprodução
+# Revisão independente — A1/A2 corrigidos; recibo final pendente
 
 Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem push, PR, instalação ou subagentes.
 
 ## Feito
 
-- A1 reproduzido antes da correção com `python3 scripts/test_restauro_review.py seek`: exit 101, a força após seek HEVC QP40→23 ficou em 0,125 em vez de zero. A regressão executa o bloco real de cálculo de grão com os tipos reais de Key/State/Ramp, isolando WSI/fences.
-- `draw_quality` agora compartilha o mesmo delta, inclusive o reinício em zero, entre grão e Pipeline. O mesmo comando saiu 0; a reprodução contínua preserva a EMA e o seek remove o grão residual.
-- Correção/testes no commit local `47d7780`. `cpu.sh cargo test --release -p rpv --lib image_quality`: exit 0, seis testes; `cpu.sh cargo test --release -p rpv --bin rpv gpu::quality`: exit 0, um teste; `cpu.sh cargo fmt --all --check`: exit 0 após ajustar o formato indicado pelo primeiro ensaio. `git diff --check`: exit 0.
-- Teste A2 criado: `python3 scripts/test_restauro_review.py deband`. Compilou o verificador real; guard offscreen do checkout principal saiu 75. Ainda não houve reprodução vermelha A2 e nenhum código A2 foi alterado.
-- Decisões/alternativas/limites em `DECISOES_RUN.md`. Portão original intacto.
+- A1 commitado em `47d7780`: grão e limpeza compartilham o delta zero no seek/abertura. Vermelho prévio: força 0,125 após seek HEVC QP40→23; verde: zero e modelo residual vazio, preservando EMA em reprodução contínua.
+- A2 commitado em `e2fbc02`: quantizador explícito por quadro nos três wrappers e em HistoryFrame, chegando a Pipeline::prepare_frame; reset usa delta zero. Fixture deband usa HEVC QP40/força 1; demais provas declaram None. Referência CPU, tolerâncias, guards e portão intactos.
+- Vermelho A2: `python3 scripts/test_restauro_review.py deband`, exit 1, 42.759 componentes diferentes nos três casos. Os dois arquivos A2 eram idênticos ao commit pré-revisão 4448afe (git diff vazio). Verde final: mesmo comando, exit 0, três comparações reais na GPU.
+- `python3 scripts/test_restauro_review.py seek`: exit 0 na árvore final.
+- `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv-image-vk --lib`: exit 0, 47 testes.
+- Mesmo guard, `cargo test --release -p rpv-image-vk --bin rpv-image-production-check`: exit 0, sete testes. Clippy do crate --all-targets -D warnings: exit 0. fmt/check: exit 0 após corrigir a quebra de linhas indicada; diff/check: exit 0.
+- `/home/pedro/.codex/runs/despacha-revisao/rpv-restauro/vereditos.json`: A1/A2 corrigidos, com os comandos isolados acima. O portão automático ainda precisa comprovar ambos contra 4448afe, copiando somente os testes.
+- `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: compilação exit 0 em 3,5 s; execução da GPU exit 75 antes de iniciar. Não há recibo para a árvore final `378dd219fc08b7be611a2944814d37d121cfce7f`.
 
 ## Falta
 
-- Reproduzir A2 sob guard, transportar o quantizador explicitamente pelo executor da prova, conferir verde e commitar.
-- Escrever `vereditos.json` com os dois comandos. Rodar somente checks afetados; portão completo automático uma vez no encerramento final.
-- Recibo da placa precisa ser renovado por `placa.sh run` na árvore final commitada de crates, sem editar o recibo.
+- Renovar recibo final por placa.sh run quando o guard de tela admitir. Não escrever recibo manualmente.
+- Depois, encerrar para o motor executar RUN_GATE completo uma vez; não foi invocado manualmente nesta correção.
 
 ## Próximo pedaço
 
-- A1 já tem vermelho→verde. Não repetir calibração, capturas ou benchmark sem falha/mudança que peça isso.
-- A1 está commitado e seus checks terminaram; nenhum build/suíte fica pendente. Próximo passo exato: `python3 scripts/test_restauro_review.py deband` para observar a falha real dos três casos e só então corrigir A2. A API de prova tem wrappers `run`, `run_native`, `run_overlay` e seis literais `HistoryFrame` em dois arquivos; transportar quantizador por quadro de forma explícita, com `None` para os casos sem restauro e um quantizador de fixture com força 1 para deband. Todos os caminhos terminam em `run_impl`/`Pipeline::prepare`, que hoje passa `None`.
-- Guard de tela principal admite; guard de offscreen rejeita a janela atual (exit 75 em todas as sondas). ESPERA_RUN pede retomada automática quando o guard de offscreen admitir, com limite de duas horas. Não acordar/apagar a tela, não fabricar lease nem modificar guards ou portão. Nenhum processo próprio fica pendente; não há CONTINUA_RUN. O portão completo ainda não foi executado nesta correção.
-
-- Índice GitNexus atualizado pelo guard de CPU: `python3 scripts/cpu-proof-guard.py --heavy -- gitnexus analyze`, exit 0 em 36,4 s (27.928 nós/114.192 arestas).
+- Feito: duas correções locais, dois ciclos vermelho→verde, checks afetados e vereditos preenchidos. Nenhum processo próprio fica pendente ao encerrar.
+- Próximo passo exato: `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`; em sucesso, `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`.
+- Se guard de tela sair 75, registrar ESPERA_RUN com sonda do guard principal; não acordar a tela nem mudar guards. A sonda já foi provada: exit 75, estado WAITING sem filho, DP-4 em DPMS off e HDMI-A-4 desabilitada; isolate livre.
+- A regressão A2 exige guard offscreen, que só admite a janela escura atual; placa.sh exige guard de tela, que exige saída física ativa. Após renovar o recibo, sondar `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true` antes do encerramento final. Se sair 75, nova ESPERA_RUN para essa sonda; evitar consumir tentativa do portão por janela ocupada.
+- Não repetir calibração, captura, benchmark ou etapas 1–6. Nenhuma mudança no player instalado. RUN_GATE fica intacto. Sem CONTINUA_RUN.
