@@ -303,6 +303,7 @@ fn run_impl(
                 } else {
                     frame.delta_seconds
                 },
+                false,
             )?;
             pipeline.set_timing(frame.delta_seconds, frame.reset)?;
             if let Some(overlay) = frame.overlay {

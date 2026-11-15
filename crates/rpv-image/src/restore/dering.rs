@@ -53,7 +53,13 @@ pub fn dering(
     let mut out = input.to_vec();
     for y in 0..h {
         for x in 0..w {
-            if edge(x, y) || !(-1..=1).any(|dy| (-1..=1).any(|dx| edge(x + dx, y + dy))) {
+            // Only pixels of the plane can be edges; out-of-plane neighbours do not count.
+            let near = (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| {
+                    (0..w).contains(&(x + dx)) && (0..h).contains(&(y + dy)) && edge(x + dx, y + dy)
+                })
+            });
+            if edge(x, y) || !near {
                 continue;
             }
             let centre = at(x, y);

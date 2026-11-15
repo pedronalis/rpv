@@ -74,14 +74,22 @@ fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  let limit=bitcast<f32>(params[833u])*0.25*f32(1u<<(params[8u]-8u))*bitcast<f32>(params[832u]);
  return clamp(compact_code(plane,x,y,base),center-limit,center+limit);
 }
+fn dering_active()->bool {return (params[838u]&1u)!=0u;}
+// Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
+fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
- if params[39u]==0u||((params[835u]&1u)==0u&&!clean_active()) {return source_code(plane,x,y);}
- if (params[835u]&1u)==0u {return clean_code(plane,x,y,0u);}
- return compact_code(plane,x,y,0u);
+ if params[39u]==0u {return source_code(plane,x,y);}
+ if (params[835u]&1u)!=0u||dering_active() {return compact_code(plane,x,y,0u);}
+ if clean_active() {return clean_code(plane,x,y,0u);}
+ return source_code(plane,x,y);
+}
+fn dering_source(plane:u32,x:u32,y:u32)->f32 {
+ if clean_active() {return clean_code(plane,x,y,region_base(8u));}
+ return source_code(plane,x,y);
 }
 fn deband_source(plane:u32,x:u32,y:u32)->f32 {
- if clean_active() {return clean_code(plane,x,y,compact_words());}
- return source_code(plane,x,y);
+ if dering_active() {return compact_code(plane,x,y,region_base(4u));}
+ return dering_source(plane,x,y);
 }
 // Radius-one bilateral in native code units, matching the FP64 CPU oracle.
 fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
@@ -103,6 +111,63 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  let limit=sigma*strength;
  let delta=clamp(strength*sum/weights,-limit,limit);
  return clamp((center+delta)/maximum,0.0,1.0);
+}
+// Stroke-contour cleanup, matching restore/dering.rs: Prewitt edges (60 codes),
+// a one-pixel band beside them, MinBlur of the 3x3 median and mean, elastic cap.
+// The 5x5 window lives in matrices: the shader contract keeps every array out of
+// function scope (Naga would stride-decorate them).
+var<private> window_a:mat4x4<f32>;
+var<private> window_b:mat3x3<f32>;
+fn window_at(k:i32)->f32 {
+ if k<16 {return window_a[k/4][k%4];}
+ return window_b[(k-16)/3][(k-16)%3];
+}
+fn window_set(k:i32,v:f32) {
+ if k<16 {window_a[k/4][k%4]=v;} else {window_b[(k-16)/3][(k-16)%3]=v;}
+}
+fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
+ let maximum=f32((1u<<params[8u])-1u);
+ let scale=f32(1u<<(params[8u]-8u));
+ let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
+ for(var j=0;j<5;j++) {
+  for(var i=0;i<5;i++) {
+   let pos=vec2<u32>(clamp(origin+vec2(i-2,j-2),vec2(0),high));
+   window_set(j*5+i,dering_source(0u,pos.x,pos.y));
+  }
+ }
+ var band=false;var own=false;
+ for(var dy=-1;dy<=1;dy++) {
+  for(var dx=-1;dx<=1;dx++) {
+   let pos=origin+vec2(dx,dy);
+   if any(pos<vec2(0))||any(pos>high) {continue;}
+   let c=(dy+2)*5+dx+2;
+   let gx=(window_at(c-6)+window_at(c-1)+window_at(c+4))-(window_at(c-4)+window_at(c+1)+window_at(c+6));
+   let gy=(window_at(c-6)+window_at(c-5)+window_at(c-4))-(window_at(c+4)+window_at(c+5)+window_at(c+6));
+   if gx*gx+gy*gy>3600.0*scale*scale {if dx==0&&dy==0 {own=true;} else {band=true;}}
+  }
+ }
+ let centre=window_at(12);
+ if own||!band {return centre/maximum;}
+ var sum=0.0;
+ for(var k=0;k<9;k++) {sum+=window_at((k/3+1)*5+k%3+1);}
+ // The median is the value with at most four below and at least five at or below.
+ var median=centre;
+ for(var k=0;k<9;k++) {
+  let v=window_at((k/3+1)*5+k%3+1);var below=0;var equal_or_below=0;
+  for(var m=0;m<9;m++) {
+   let u=window_at((m/3+1)*5+m%3+1);
+   below+=select(0,1,u<v);equal_or_below+=select(0,1,u<=v);
+  }
+  if below<=4&&equal_or_below>=5 {median=v;}
+ }
+ let dm=median-centre;let db=(sum-9.0*centre)/9.0;
+ var d=0.0;
+ if dm*db>0.0 {d=select(db,dm,abs(dm)<abs(db));}
+ var dark=12.0;var light=3.0;
+ if ((params[838u]>>1u)&1u)!=0u {dark=6.0;light=2.0;}
+ let t=select(light,dark,d<0.0)*scale;
+ let f=clamp((2.0*t-abs(d))/t,0.0,1.0);
+ return clamp(centre+d*f,0.0,maximum)/maximum;
 }
 // libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
 // four mirrored offsets, original input at each iteration, grain/1000 at end.
@@ -161,20 +226,27 @@ fn deferred_deband_grain(at:vec2<u32>,value:f32)->f32 {
 }
 fn restore_planes(at:vec2<u32>) {
  let size=vec2(params[0u],params[1u]);let x=at.x*2u;
+ let second=vec2(min(x+1u,size.x-1u),at.y);
+ let maximum=f32((1u<<params[8u])-1u);
  var base=0u;var a=0.0;var b=0.0;
- if dispatch.mode==9u {
-  if (params[835u]&1u)!=0u {base=compact_words();}
+ if dispatch.mode==10u {
+  base=region_base(4u);
+  a=restore_dering(vec2(x,at.y),size);
+  b=restore_dering(second,size);
+ } else if dispatch.mode==9u {
+  base=region_base(8u);
   a=restore_clean(0u,vec2(x,at.y),size);
-  b=restore_clean(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+  b=restore_clean(0u,second,size);
  } else {
   a=restore_deband(0u,vec2(x,at.y),size);
-  b=restore_deband(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+  b=restore_deband(0u,second,size);
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
  if all(at<chroma) {
   var cb=0.0;var cr=0.0;
-  if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  if dispatch.mode==10u {cb=dering_source(1u,at.x,at.y)/maximum;cr=dering_source(2u,at.x,at.y)/maximum;}
+  else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
   else {cb=restore_deband(1u,at,chroma);cr=restore_deband(2u,at,chroma);}
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
@@ -686,7 +758,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
- if dispatch.mode==8u||dispatch.mode==9u {restore_planes(at);return;}
+ if dispatch.mode>=8u&&dispatch.mode<=10u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];

@@ -128,6 +128,7 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
                         40,
                     )),
                     0.0,
+                    false,
                 )
                 .unwrap();
                 p.set_grain(mask & 8 != 0, Some(&g), false).unwrap();

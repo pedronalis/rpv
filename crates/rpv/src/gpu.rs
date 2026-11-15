@@ -163,12 +163,14 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &Window,
         log_image_caps: bool,
         quality_enabled: bool,
         deband: bool,
         clean: bool,
+        dering: bool,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -444,6 +446,7 @@ impl Gpu {
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
+                dering,
                 grain,
                 chroma_guided,
                 ..Default::default()

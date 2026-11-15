@@ -529,6 +529,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             ..Default::default()
         },
         clean: false,
+        dering: false,
         chroma_guided: false,
         measure_peak: false,
     }
@@ -636,7 +637,7 @@ fn run_grained(
     assert_eq!(p.compression_strength(), 0.0);
     let allocation = p.allocated_bytes();
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
+        p.prepare_frame(Input::Retained, seed, quantizer, 0.0, false)
             .unwrap();
     }
     unsafe {
@@ -709,7 +710,7 @@ fn run_grained(
     let restored = read_compact();
     let encoded = output.bytes();
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 10.0)
+        p.prepare_frame(Input::Retained, seed, quantizer, 10.0, false)
             .unwrap();
     }
     assert_eq!(p.compression_strength(), strength);

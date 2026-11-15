@@ -1199,9 +1199,11 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::AudioLang | Key::SubLang => &[],
         Key::ImageQuality => &["Ligada", "Desligada"],
         Key::ImageDeband => &["Completa", "Só faixas", "Desligada"],
-        Key::ImageClean | Key::ImageGrain | Key::ImageChromaGuided | Key::Resume => {
-            &["Ligado", "Desligado"]
-        }
+        Key::ImageClean
+        | Key::ImageDering
+        | Key::ImageGrain
+        | Key::ImageChromaGuided
+        | Key::Resume => &["Ligado", "Desligado"],
         Key::Hwdec => &["Automático", "Nunca"],
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
         Key::SubPosition => &["Embaixo", "Em cima"],

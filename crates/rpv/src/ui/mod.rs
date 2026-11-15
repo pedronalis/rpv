@@ -206,6 +206,7 @@ impl Screen {
                     image_quality: true,
                     image_deband: true,
                     image_clean: false,
+                    image_dering: false,
                     image_grain: false,
                     image_chroma_guided: false,
                     hwdec: true,

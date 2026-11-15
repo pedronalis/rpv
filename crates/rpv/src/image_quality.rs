@@ -11,6 +11,7 @@ pub struct Options {
     pub target: Target,
     pub deband: bool,
     pub clean: bool,
+    pub dering: bool,
     pub grain: bool,
     pub chroma_guided: bool,
 }
@@ -20,6 +21,7 @@ impl Default for Options {
             target: Target::sdr(203.0),
             deband: false,
             clean: false,
+            dering: false,
             grain: false,
             chroma_guided: false,
         }
@@ -32,6 +34,9 @@ pub struct Key {
     pub settings: Settings,
     pub overlay: u64,
     pub grain: Vec<u8>,
+    /// The file has a measured grain model: the contour cleanup then limits itself to
+    /// -6/+2 codes. Per frame, so it lives here and not in `Settings`.
+    pub grain_model: bool,
 }
 impl Key {
     pub fn set_grain(
@@ -222,6 +227,7 @@ pub fn request_with(
         metadata,
         overlay,
         grain: Vec::new(),
+        grain_model: false,
         settings: Settings {
             source,
             output,
@@ -244,6 +250,7 @@ pub fn request_with(
                 ..Default::default()
             },
             clean: options.clean,
+            dering: options.dering,
             chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.

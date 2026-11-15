@@ -253,7 +253,7 @@ fn real_software_frames_produce_eighteen_shader_crops() {
             )
             .unwrap();
             unsafe {
-                p.prepare_frame(Input::Cpu(&bytes), seed, Some(q), 0.0)
+                p.prepare_frame(Input::Cpu(&bytes), seed, Some(q), 0.0, false)
                     .unwrap();
             }
             let strength = p.compression_strength();

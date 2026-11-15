@@ -35,6 +35,8 @@ pub struct Settings {
     /// Legacy parameter carrier; production uses enabled and restore defaults.
     pub deband: rpv_image::noise::Deband,
     pub clean: bool,
+    /// Stroke-contour cleanup on the luma plane; its grain-model limit is per frame.
+    pub dering: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
 }
@@ -89,7 +91,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.settings.source.visible[0] != self.settings.output[0];
         match mode {
-            0 | 8 | 9 => (0, 0),
+            0 | 8..=10 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -289,7 +291,7 @@ impl Plan {
 }
 fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
-    if !(settings.deband.enabled || settings.clean)
+    if !(settings.deband.enabled || settings.clean || settings.dering)
         || s.subsampling != [1, 1]
         || !matches!(s.depth, 8 | 10)
         || s.packing == Packing::Gbr
@@ -299,7 +301,11 @@ fn restore_bytes(settings: &Settings) -> u64 {
     let [w, h] = s.extent;
     4 * u64::from(w.div_ceil(2))
         * u64::from(h + h.div_ceil(2))
-        * if settings.clean && settings.deband.enabled {
+        * if u64::from(settings.clean)
+            + u64::from(settings.dering)
+            + u64::from(settings.deband.enabled)
+            >= 2
+        {
             2
         } else {
             1
@@ -385,6 +391,7 @@ pub(crate) mod tests {
             dither: false,
             deband: Default::default(),
             clean: false,
+            dering: false,
             chroma_guided: false,
             measure_peak: false,
         }
@@ -495,6 +502,27 @@ pub(crate) mod tests {
                 assert!(p.nominal_bytes() <= BUDGET);
                 assert!(p.float_extents.len() <= 2);
             }
+        }
+    }
+    #[test]
+    fn contour_alone_needs_one_region_and_two_stages_need_two_within_budget() {
+        let source = [3840, 2160];
+        let single = 4 * u64::from(source[0] / 2) * u64::from(source[1] + source[1] / 2);
+        for (clean, deband, dering, regions) in [
+            (false, false, true, 1),
+            (true, false, true, 2),
+            (false, true, true, 2),
+            (true, true, true, 2),
+            (false, false, false, 0),
+        ] {
+            let mut s = settings(source, [2560, 1440]);
+            s.clean = clean;
+            s.dering = dering;
+            s.deband.enabled = deband;
+            let p = Plan::new(s, 24_883_200).unwrap();
+            assert_eq!(p.restore_bytes(), single * regions);
+            assert!(p.nominal_bytes() <= BUDGET);
+            assert!(p.float_extents.len() <= 2);
         }
     }
     #[test]

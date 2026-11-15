@@ -140,6 +140,7 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
+        key.grain_model = model.is_some();
         let replace = self
             .quality
             .as_ref()
@@ -200,8 +201,13 @@ impl Gpu {
                 }
             };
             if let Err(e) = unsafe {
-                q.pipeline
-                    .prepare_frame(input, key.picture, key.metadata.quantizer, delta)
+                q.pipeline.prepare_frame(
+                    input,
+                    key.picture,
+                    key.metadata.quantizer,
+                    delta,
+                    key.grain_model,
+                )
             } {
                 return self.quality_fallback(e, frame, overlay);
             }
