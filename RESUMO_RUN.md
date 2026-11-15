@@ -1,4 +1,4 @@
-# Revisão independente — A1/A2 corrigidos; recibo final pendente
+# Revisão independente — A1/A2 corrigidos; recibo final renovado; janela offscreen pendente
 
 Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem push, PR, instalação ou subagentes.
 
@@ -23,8 +23,8 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 
 ## Falta
 
-- Renovar recibo final por placa.sh run quando o guard de tela admitir. Não escrever recibo manualmente.
-- Depois, encerrar para o motor executar RUN_GATE completo uma vez; não foi invocado manualmente nesta correção.
+- Recibo final renovado nesta retomada: `placa.sh run` e `placa.sh check`, exit 0. Não repetir a prova de placa enquanto a árvore de crates continuar a mesma.
+- Aguardar a janela admitida pelo guard offscreen; depois encerrar para o motor executar RUN_GATE completo uma vez. O portão não foi invocado manualmente nesta correção.
 
 ## Retomada 15/11 05:36 -03
 
@@ -42,11 +42,19 @@ Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Sem p
 - Branch e commits A1/A2 conferidos; `git status --porcelain -- crates` vazio e `git diff --check` exit 0. Nenhuma alteração de código, build, teste ou prova GPU nesta retomada. Os ciclos vermelho→verde anteriores não foram repetidos nem apresentados como novas verificações.
 - ESPERA_RUN renovada com limite de três horas e a sonda real. Nenhuma tela acordada, nenhum guard/portão alterado, nenhum processo próprio pendente. RUN_GATE completo permanece reservado ao motor no encerramento definitivo.
 
+## Retomada 15/11 09:48 -0300
+
+- A sonda de tela finalmente saiu 0. `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: exit 0, compilação guardada 0,2 s; **12 testes de GPU passaram em 36,74 s**, validação limpa, com CPU/placa/retido em 8/10 bits e todas as 16 combinações.
+- `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`: exit 0. Recibo real `ok 378dd219fc08b7be611a2944814d37d121cfce7f`, idêntico a `git rev-parse HEAD:crates`.
+- `python3 scripts/cpu-proof-guard.py --heavy -- python3 scripts/restauro-captures-verify.py`: exit 0 em 1,2 s; 18 recortes PNG exatos 640×360, nove PTS de software, modelos/custos presentes e remux com limpeza zero. Log completo `/tmp/quiet-run-w29luo75.log`.
+- A prova de placa regravou o custo obrigatório: incremento aquecido 1080p **1,954176 ms** (teto 3 ms passou), 4K **8,173152 ms**; após 2 s ociosos, incremento **8,572512/37,248032 ms**. Estes números são do estágio de GPU controlado; não provam ritmo do player inteiro. Log e custo desta rodada preservados em `target/restauro/placa/placa-review-final.log` e `custo-review-final.json`.
+- `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`: exit **75**, `protected proof or physical display changed`. Segunda rota: a implementação real observou DP-4 ativa (`dpmsStatus=true`, `disabled=false`) e HDMI-A-4 desabilitada; `require_available()` recusou pelo mesmo motivo. Estados protegidos sem filho: startup STOPPED/exit 0, sequência PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE, fase 2 ACCEPTED.
+- Nenhuma mudança em código, testes, vereditos, guards ou RUN_GATE. Nenhuma instalação/publicação ou alteração de monitores. Os ciclos vermelho→verde anteriores não foram repetidos. Os dois comandos próprios iniciados nesta sessão terminaram (GPU e verificador de capturas, ambos exit 0).
+- Nova ESPERA_RUN com prazo de três horas e a sonda **offscreen**, pois o recibo de placa já está resolvido. RUN_GATE completo continua reservado ao motor no encerramento definitivo.
+
 ## Próximo pedaço
 
-- Feito: duas correções locais, dois ciclos vermelho→verde, checks afetados e vereditos preenchidos. Nenhum processo próprio fica pendente ao encerrar.
-- Última checagem: 15/11 08:37 -03; sonda de tela 75 por DPMS, check do recibo 1, sonda offscreen 0. Espera externa renovada; nenhum trabalho de código adicional identificado.
-- Próximo passo exato, após a SONDA admitir trabalho: `GUARDA_ESPERA_S=60 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`; em sucesso, `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check`.
-- Se guard de tela sair 75, registrar ESPERA_RUN com sonda do guard principal; não acordar a tela nem mudar guards. A sonda foi provada nesta retomada: exit 75, DP-4 em DPMS off e HDMI-A-4 desabilitada; isolado livre. Estados atuais sem filho: startup STOPPED/exit 0, sequência PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE e fase 2 ACCEPTED.
-- A regressão A2 exige guard offscreen, que só admite a janela escura atual; placa.sh exige guard de tela, que exige saída física ativa. Após renovar o recibo, sondar `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true` antes do encerramento final. Se sair 75, nova ESPERA_RUN para essa sonda; evitar consumir tentativa do portão por janela ocupada.
-- Não repetir calibração, captura, benchmark ou etapas 1–6. Nenhuma mudança no player instalado. RUN_GATE fica intacto. Sem CONTINUA_RUN.
+- Feito: A1 `47d7780`, A2 `e2fbc02`, ciclos vermelho→verde documentados e vereditos preenchidos. Recibo final de placa renovado e válido para `378dd219fc08b7be611a2944814d37d121cfce7f`; 12 testes e verificação das 18 capturas passaram nesta retomada.
+- Próximo passo exato: conferir `bash /home/pedro/dev/despachos/rpv-restauro/placa.sh check` e sondar `python3 /home/pedro/dev/active/rpv/scripts/phase7-offscreen-guard.py -- true`. Se a sonda sair 0, atualizar os registros/commit local e encerrar definitivamente para o motor executar RUN_GATE completo uma vez (inclui os dois testes atuais e contra 4448afe pelo vereditos.py).
+- Se o offscreen continuar 75, renovar ESPERA_RUN com essa mesma sonda e prazo máximo de três horas. Não desligar telas nem trocar guards para conseguir a janela. Nesta retomada a própria sonda e a implementação real confirmaram o bloqueio pela DP-4 ativa.
+- **Não repetir placa.sh run, calibração, capturas, benchmark ou etapas 1–6.** A prova final já passou e o código não mudou. Aguardar só a janela do teste A2/portão; nenhum processo próprio fica pendente. Não criar CONTINUA_RUN.
