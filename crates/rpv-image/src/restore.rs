@@ -1,5 +1,7 @@
 //! Source-resolution restoration in encoded code units (before chroma reconstruction).
 use crate::{Error, Result};
+mod chroma;
+pub use chroma::chroma_guided;
 pub mod grain;
 pub mod level;
 
