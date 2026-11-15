@@ -263,6 +263,7 @@ impl Session {
         };
         metadata.decoded.presence.chroma_location =
             metadata.decoded.color.value.chroma_location.is_some();
+        let metadata = crate::compression::av1(metadata, &self.params, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

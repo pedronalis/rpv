@@ -260,6 +260,7 @@ impl Session {
                 }),
             p.hdr,
         );
+        let metadata = crate::compression::hevc(metadata, &self.params, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

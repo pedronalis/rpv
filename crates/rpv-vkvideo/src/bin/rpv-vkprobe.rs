@@ -15,7 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((family, _)) = ctx.optical_flow {
         let mut of = ash::vk::PhysicalDeviceOpticalFlowPropertiesNV::default();
         let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push(&mut of);
-        unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
+        unsafe {
+            ctx.instance
+                .get_physical_device_properties2(ctx.pdev, &mut p2)
+        };
         println!(
             "optical flow family {family}: grids {:?}, hint {}, cost {}, both directions {}, global {}, {}x{}..{}x{}",
             of.supported_output_grid_sizes,
@@ -41,7 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             unsafe { f(ctx.pdev, &info, &mut n, std::ptr::null_mut()) }.result()?;
             let mut out = vec![ash::vk::OpticalFlowImageFormatPropertiesNV::default(); n as usize];
             unsafe { f(ctx.pdev, &info, &mut n, out.as_mut_ptr()) }.result()?;
-            println!("  {usage:?}: {:?}", out.iter().map(|f| f.format).collect::<Vec<_>>());
+            println!(
+                "  {usage:?}: {:?}",
+                out.iter().map(|f| f.format).collect::<Vec<_>>()
+            );
         }
     } else {
         println!("optical flow: unavailable");

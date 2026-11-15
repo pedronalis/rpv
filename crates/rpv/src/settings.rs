@@ -99,6 +99,12 @@ pub struct Settings {
     pub image_quality: bool,
     /// Debanding; it works only with image quality on.
     pub image_deband: bool,
+    /// Compression cleanup, file/CLI only; no panel row.
+    pub image_clean: bool,
+    /// Measured grain, file/CLI only; no panel row.
+    pub image_grain: bool,
+    /// Luma-guided chroma, file/CLI only; no panel row.
+    pub image_chroma_guided: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
     pub sub_size: SubSize,
@@ -121,6 +127,9 @@ impl Default for Settings {
             sub_lang: languages.subtitle,
             image_quality: false,
             image_deband: false,
+            image_clean: false,
+            image_grain: false,
+            image_chroma_guided: false,
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
@@ -175,6 +184,23 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
+            // Hidden restoration flags are intentionally outside the panel's Key list.
+            if let Some((name, value)) = line.split('#').next().unwrap_or("").split_once('=')
+                && matches!(
+                    name.trim(),
+                    "image-clean" | "image-grain" | "image-chroma-guided"
+                )
+            {
+                let field = if name.trim() == "image-clean" {
+                    &mut s.image_clean
+                } else if name.trim() == "image-grain" {
+                    &mut s.image_grain
+                } else {
+                    &mut s.image_chroma_guided
+                };
+                *field = flag(value.trim()).unwrap_or(*field);
+                continue;
+            }
             let Some((key, value)) = setting(line) else {
                 continue;
             };
@@ -535,6 +561,54 @@ fn save_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_cleanup_flag_defaults_off_and_preserves_file_syntax() {
+        assert!(!super::Settings::default().image_clean);
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-clean = {value} # opt in\nimage-quality=yes\n");
+            assert!(super::Settings::parse(&text).image_clean);
+            let saved = super::rewrite(&text, &[(super::Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-clean = {value} # opt in\n")));
+            assert!(super::Settings::parse(&saved).image_clean);
+        }
+        let s = super::Settings::parse("image-clean=yes\nimage-clean=no\nimage-clean=invalid");
+        assert!(!s.image_clean);
+    }
+    #[test]
+    fn hidden_grain_flag_is_opt_in_and_has_no_panel_key() {
+        assert!(!super::Settings::default().image_grain);
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-grain={value} # opt in\n");
+            assert!(super::Settings::parse(&text).image_grain);
+            assert!(
+                super::Settings::parse(&super::rewrite(
+                    &text,
+                    &[(super::Key::ImageQuality, "yes".into())]
+                ))
+                .image_grain
+            );
+        }
+        assert!(!super::Settings::parse("image-grain=yes\nimage-grain=no").image_grain);
+        assert!(super::Key::from_name("image-grain").is_none());
+    }
+    #[test]
+    fn hidden_guided_chroma_is_opt_in_and_preserves_file_syntax() {
+        assert!(!super::Settings::default().image_chroma_guided);
+        assert!(super::Key::from_name("image-chroma-guided").is_none());
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-chroma-guided = {value} # opt in\n");
+            assert!(super::Settings::parse(&text).image_chroma_guided);
+            let saved = super::rewrite(&text, &[(super::Key::ImageQuality, "yes".into())]);
+            assert!(saved.contains(&text));
+            assert!(super::Settings::parse(&saved).image_chroma_guided);
+        }
+        assert!(
+            !super::Settings::parse(
+                "image-chroma-guided=yes\nimage-chroma-guided=no\nimage-chroma-guided=invalid"
+            )
+            .image_chroma_guided
+        );
+    }
     use super::*;
 
     fn folder(name: &str) -> PathBuf {

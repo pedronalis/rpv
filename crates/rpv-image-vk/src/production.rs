@@ -5,6 +5,13 @@ use crate::{
 };
 use ash::vk;
 use std::sync::Arc;
+// Append after the 256-word PQ table; the existing parameter ABI stays intact.
+const COMPRESSION_WORD: usize = 832;
+const GRAIN_PARAMS: usize = 840;
+const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
+pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
+    GRAIN_SCRATCH + 10200 + extent[0].div_ceil(32) as usize * extent[1].div_ceil(32) as usize
+}
 fn host_buffer_types(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Vec<u32> {
     let mut types = (0..memory.memory_type_count)
         .filter(|&i| {
@@ -117,8 +124,10 @@ struct Image {
     view: vk::ImageView,
     extent: [u32; 2],
     format: vk::Format,
+    memory_type: u32,
 }
 struct Buffer {
+    owns_memory: bool,
     handle: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
@@ -149,7 +158,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 8],
+    pipelines: [vk::Pipeline; 10],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -157,6 +166,7 @@ pub struct Pipeline {
     allocated: u64,
     budget: u64,
     upload_capacity: u64,
+    compression: rpv_image::restore::level::State,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
@@ -180,6 +190,7 @@ impl Pipeline {
         if upload_capacity > budget || plan.nominal_bytes > budget {
             return Err(Error::Invalid("production allocation budget"));
         }
+        let parameter_count = parameter_count(plan.settings.source.extent);
         let mut out = Self {
             owner,
             plan,
@@ -187,14 +198,15 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 8],
+            pipelines: [vk::Pipeline::null(); 10],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
-            params: vec![0; 832],
+            params: vec![0; parameter_count],
             source: None,
             allocated: 0,
             budget,
             upload_capacity,
+            compression: Default::default(),
         };
         for extent in out.plan.float_extents.clone() {
             out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
@@ -238,12 +250,21 @@ impl Pipeline {
             out.plan.settings.origin[0],
             out.plan.settings.origin[1],
         ]);
-        let db = out.plan.settings.deband;
+        out.params[835] =
+            u32::from(out.plan.settings.deband.enabled) | (u32::from(out.plan.settings.clean) << 1);
+        out.params[837] = u32::from(
+            out.plan.settings.chroma_guided
+                && s.subsampling == [1, 1]
+                && matches!(s.depth, 8 | 10)
+                && s.packing != Packing::Gbr,
+        );
+        let restore = out.plan.restore_bytes() != 0;
+        let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[
-            u32::from(db.enabled),
-            u32::from(db.radius),
-            (db.threshold as f32).to_bits(),
-            (db.strength as f32).to_bits(),
+            u32::from(restore),
+            s.extent[0].div_ceil(2),
+            s.extent[0].div_ceil(2) * s.extent[1],
+            (db.grain as f32).to_bits(),
         ]);
         out.params[47..50].copy_from_slice(&out.plan.parameter_words[1][18..21]);
         out.params[320..575].copy_from_slice(&crate::Job::histogram(&[0.0], 256)?.params[3..]);
@@ -354,6 +375,9 @@ impl Pipeline {
         out.buffer(256 * 4)?;
         out.buffer(64 * 4)?;
         out.write(4, &[0; 256])?;
+        if out.plan.restore_bytes() != 0 {
+            out.restore_buffer()?;
+        }
         out.write(0, bytemap(&out.params).as_slice())?;
         out.write(1, bytemap(&tables).as_slice())?;
         out.create_pipelines()?;
@@ -387,6 +411,11 @@ impl Pipeline {
     /// Actual selected memory types for guarded allocation/performance evidence.
     pub fn buffer_memory_types(&self) -> Vec<u32> {
         self.buffers.iter().map(|b| b.memory_type).collect()
+    }
+    /// Compact planes for a guarded oracle. Copy before the first scaling pass:
+    /// that pass may reuse the same allocation. This does not allocate or wait.
+    pub fn restored_buffer(&self) -> Option<(vk::Buffer, u64)> {
+        (self.plan.restore_bytes() != 0).then(|| (self.buffers[5].handle, self.buffers[5].size))
     }
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         let m = self.owner.memory();
@@ -443,11 +472,13 @@ impl Pipeline {
             view: vk::ImageView::null(),
             extent,
             format,
+            memory_type: u32::MAX,
         });
         let req = unsafe { self.owner.device().get_image_memory_requirements(handle) };
         self.reserve(req.size)?;
         let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
         let image = self.images.last_mut().unwrap();
+        image.memory_type = ty;
         let d = self.owner.device();
         unsafe {
             image.memory = d.allocate_memory(
@@ -488,6 +519,7 @@ impl Pipeline {
             )
         }?;
         self.buffers.push(Buffer {
+            owns_memory: true,
             handle,
             memory: vk::DeviceMemory::null(),
             size,
@@ -507,6 +539,50 @@ impl Pipeline {
         }
         Ok(())
     }
+    fn restore_buffer(&mut self) -> Result<()> {
+        let size = self.plan.restore_bytes();
+        if size > u64::from(self.owner.limits().max_storage_buffer_range) {
+            return Err(Error::Invalid("production storage buffer limit"));
+        }
+        // Restore is consumed entirely by mode 0, before the second float image
+        // is used by scaling. Alias its allocation rather than increasing the
+        // 4K peak footprint; barriers between stages order the aliased accesses.
+        if self
+            .plan
+            .float_extents
+            .get(1)
+            .is_none_or(|e| u64::from(e[0]) * u64::from(e[1]) * 16 < size)
+        {
+            return self.buffer(size);
+        }
+        let image = &self.images[1];
+        let d = self.owner.device();
+        let handle = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        self.buffers.push(Buffer {
+            handle,
+            memory: image.memory,
+            size,
+            memory_type: image.memory_type,
+            owns_memory: false,
+        });
+        let req = unsafe { d.get_buffer_memory_requirements(handle) };
+        let capacity = unsafe { d.get_image_memory_requirements(image.handle) }.size;
+        if req.size > capacity || req.memory_type_bits & (1 << image.memory_type) == 0 {
+            return Err(Error::Invalid("restore scratch alias requirements"));
+        }
+        unsafe { d.bind_buffer_memory(handle, image.memory, 0) }?;
+        Ok(())
+    }
     fn write(&self, index: usize, bytes: &[u8]) -> Result<()> {
         let b = &self.buffers[index];
         if bytes.len() as u64 > b.size {
@@ -523,13 +599,13 @@ impl Pipeline {
     }
     fn create_pipelines(&mut self) -> Result<()> {
         let d = self.owner.device();
-        let bindings: Vec<_> = (0..10)
+        let bindings: Vec<_> = (0..11)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
                     .descriptor_count(1)
                     .descriptor_type(match i {
-                        0 | 6 | 7 | 8 | 9 => vk::DescriptorType::STORAGE_BUFFER,
+                        0 | 6 | 7 | 8 | 9 | 10 => vk::DescriptorType::STORAGE_BUFFER,
                         5 => vk::DescriptorType::STORAGE_IMAGE,
                         _ => vk::DescriptorType::SAMPLED_IMAGE,
                     })
@@ -585,6 +661,8 @@ impl Pipeline {
                 shader!("production-pass-5"),
                 shader!("production-pass-6"),
                 shader!("production-pass-7"),
+                shader!("production-pass-8"),
+                shader!("production-pass-9"),
             ]
             .iter()
             .enumerate()
@@ -621,24 +699,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(40),
+                    .descriptor_count(60),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .descriptor_count(40),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(8),
+                    .descriptor_count(10),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(8)
+                    .max_sets(10)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 8]),
+                    .set_layouts(&[self.descriptor_layout; 10]),
             )?;
         }
         Ok(())
@@ -650,6 +728,19 @@ impl Pipeline {
     /// concatenated without row/plane padding; u16 samples are little endian
     /// (P010 uses the high ten bits). CPU bytes are copied here.
     pub unsafe fn prepare(&mut self, input: Input<'_>, source_id: u64) -> Result<()> {
+        unsafe { self.prepare_frame(input, source_id, None, 0.0) }
+    }
+
+    /// Per-picture metadata is independent of graph settings and allocations.
+    /// # Safety
+    /// The same source lifetime and completed-reader requirements as `prepare` apply.
+    pub unsafe fn prepare_frame(
+        &mut self,
+        input: Input<'_>,
+        source_id: u64,
+        quantizer: Option<rpv_image::restore::level::Quantizer>,
+        delta_seconds: f64,
+    ) -> Result<()> {
         self.owner.check()?;
         self.params[11] = source_id as u32;
         self.params[12] = (source_id >> 32) as u32;
@@ -715,9 +806,102 @@ impl Pipeline {
                 self.source = None;
             }
         }
+        self.prepare_compression(source_id, quantizer, delta_seconds);
+        self.restore_flags();
         self.write(0, &bytemap(&self.params))?;
         self.descriptors();
         Ok(())
+    }
+    /// Add measured grain after reconstruction; no model/seed enters graph Settings.
+    /// # Safety
+    /// Previous readers of the parameter buffer must have completed, as for prepare.
+    pub unsafe fn set_grain(
+        &mut self,
+        enabled: bool,
+        model: Option<&rpv_image::restore::grain::Model>,
+        stream_grain: bool,
+    ) -> Result<()> {
+        self.owner.check()?;
+        self.params[836] = 0;
+        // Measured/bitstream grain replaces deband's optional generic grain.
+        self.params[42] = if enabled || stream_grain {
+            0f32.to_bits()
+        } else {
+            (rpv_image::restore::Deband::for_transfer(self.plan.settings.color.transfer).grain
+                as f32)
+                .to_bits()
+        };
+        let s = self.plan.settings.source;
+        if enabled
+            && !stream_grain
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+            && !matches!(self.plan.settings.color.transfer, 16 | 18)
+            && let Some(model) = model
+        {
+            let mut g =
+                rpv_image::restore::grain::decode(&rpv_image::restore::grain::encode(model))
+                    .ok_or(Error::Invalid("measured grain model"))?;
+            if !rpv_image::restore::grain::is_empty(&g) {
+                g.grain_seed = rpv_image::restore::grain::seed(
+                    u64::from(self.params[11]) | (u64::from(self.params[12]) << 32),
+                );
+                let p = rpv_image::av1_grain::parameters(
+                    s.extent[0],
+                    s.extent[1],
+                    12,
+                    self.plan.settings.color.matrix as u8,
+                    &g,
+                );
+                let scratch = rpv_image::av1_grain::Templates::new(&g, 12, [1, 1], 3).words420(
+                    &g,
+                    s.extent[0] as usize,
+                    s.extent[1] as usize,
+                );
+                self.params[GRAIN_PARAMS..GRAIN_SCRATCH].copy_from_slice(&p);
+                self.params[GRAIN_SCRATCH..].copy_from_slice(&scratch);
+                self.params[836] = 1;
+            }
+        }
+        self.restore_flags();
+        self.write(0, &bytemap(&self.params))
+    }
+    pub fn compression_strength(&self) -> f64 {
+        self.compression.strength()
+    }
+    fn prepare_compression(
+        &mut self,
+        source_id: u64,
+        quantizer: Option<rpv_image::restore::level::Quantizer>,
+        delta_seconds: f64,
+    ) {
+        let strength = self.compression.update(source_id, quantizer, delta_seconds);
+        self.params[COMPRESSION_WORD] = (strength as f32).to_bits();
+        self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
+        self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
+    }
+    fn clean_active(&self) -> bool {
+        self.plan.settings.clean
+            && self.compression.strength() > 0.0
+            && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
+            && self.params[COMPRESSION_WORD + 2] != 0
+    }
+    fn restore_active(&self) -> bool {
+        self.compression.strength() > 0.0 || self.params.get(836).is_some_and(|v| *v != 0)
+    }
+    fn restore_flags(&mut self) {
+        let active = self.restore_active();
+        let s = self.plan.settings.source;
+        self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
+            | (u32::from(self.plan.settings.clean) << 1);
+        self.params[837] = u32::from(
+            active
+                && self.plan.settings.chroma_guided
+                && s.subsampling == [1, 1]
+                && matches!(s.depth, 8 | 10)
+                && s.packing != Packing::Gbr,
+        );
     }
     fn descriptors(&self) {
         unsafe {
@@ -727,7 +911,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..8 {
+            for mode in 0..10 {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -746,7 +930,15 @@ impl Pipeline {
                         .image_view(self.images[output].view)
                         .image_layout(vk::ImageLayout::GENERAL),
                 ];
-                let buffer_infos = [0, 1, 2, 3, 4].map(|i| {
+                let buffer_infos = [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    if self.plan.restore_bytes() != 0 { 5 } else { 2 },
+                ]
+                .map(|i| {
                     vk::DescriptorBufferInfo::default()
                         .buffer(self.buffers[i].handle)
                         .range(self.buffers[i].size)
@@ -765,7 +957,7 @@ impl Pipeline {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                for (i, binding) in [0, 6, 7, 8, 9].iter().enumerate() {
+                for (i, binding) in [0, 6, 7, 8, 9, 10].iter().enumerate() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(self.sets[mode])
@@ -825,7 +1017,32 @@ impl Pipeline {
             if s.visible == dst {
                 self.clear_canvas(cb);
             }
+            if self.plan.restore_bytes() != 0 {
+                let extent = [s.extent[0].div_ceil(2), s.extent[1]];
+                if self.clean_active() {
+                    self.stage(cb, 9, extent);
+                }
+                if self.plan.settings.deband.enabled && self.restore_active() {
+                    self.stage(cb, 8, extent);
+                }
+            }
             self.stage(cb, 0, s.visible);
+            if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
+                // A buffer write invalidates the aliased optimal image's contents
+                // and layout. Restore is now consumed; reinitialize the image
+                // before scaling uses it (Vulkan resource memory aliasing rules).
+                image_barrier(
+                    d,
+                    cb,
+                    self.images[1].handle,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                );
+            }
             self.stamp(cb, queries, 1);
             if self.plan.polar_scale {
                 // One 2D pass; the vertical slot stays empty in the timestamps.
@@ -1080,14 +1297,16 @@ impl Drop for Pipeline {
             }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+            for b in self.buffers.drain(..) {
+                d.destroy_buffer(b.handle, None);
+                if b.owns_memory {
+                    d.free_memory(b.memory, None);
+                }
+            }
             for i in self.images.drain(..) {
                 d.destroy_image_view(i.view, None);
                 d.destroy_image(i.handle, None);
                 d.free_memory(i.memory, None);
-            }
-            for b in self.buffers.drain(..) {
-                d.destroy_buffer(b.handle, None);
-                d.free_memory(b.memory, None);
             }
         }
     }
@@ -1216,6 +1435,7 @@ mod tests {
                 view: vk::ImageView::null(),
                 extent: [8, 8],
                 format: vk::Format::R32G32B32A32_SFLOAT,
+                memory_type: 0,
             })
             .collect();
         let pipeline = ManuallyDrop::new(Pipeline {
@@ -1225,16 +1445,119 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 8],
+            pipelines: [vk::Pipeline::null(); 10],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 8],
+            sets: vec![vk::DescriptorSet::null(); 10],
             params: vec![],
             source: None,
             allocated: 0,
             budget: BUDGET,
             upload_capacity: 0,
+            compression: Default::default(),
         });
         (owner, pipeline)
+    }
+    #[test]
+    fn cleanup_dispatch_is_proportional_bypassed_at_zero_and_before_deband() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 836];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        for deband in [false, true] {
+            let mut settings = p.plan.settings.clone();
+            settings.clean = true;
+            settings.deband.enabled = deband;
+            p.plan = Plan::new(settings, 0).unwrap();
+            for q in [
+                None,
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    0,
+                )),
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    40,
+                )),
+            ] {
+                p.prepare_compression(1, q, 0.0);
+                let mut expected = vec![];
+                if p.compression_strength() > 0.0 {
+                    expected.push(vk::Pipeline::from_raw(10));
+                }
+                if deband && p.restore_active() {
+                    expected.push(vk::Pipeline::from_raw(9));
+                }
+                expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                BINDS.with(|v| v.borrow_mut().clear());
+                unsafe {
+                    p.record_video(vk::CommandBuffer::null()).unwrap();
+                }
+                BINDS.with(|v| assert_eq!(*v.borrow(), expected));
+            }
+        }
+    }
+    #[test]
+    fn zero_compression_and_no_model_omit_both_restore_dispatches_and_guidance() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        let mut s = p.plan.settings.clone();
+        s.deband.enabled = true;
+        s.clean = true;
+        s.chroma_guided = true;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        for q in [
+            None,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                0,
+            )),
+        ] {
+            p.prepare_compression(1, q, 0.0);
+            p.restore_flags();
+            assert_eq!(p.params[835] & 1, 0);
+            assert_eq!(p.params[836], 0);
+            assert_eq!(p.params[837], 0);
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| {
+                assert_eq!(
+                    *v.borrow(),
+                    [vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
+                )
+            });
+        }
+    }
+    #[test]
+    fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
+        let (_, mut pipeline) = fixture();
+        pipeline.params = (0..835).collect();
+        let before = pipeline.params[..832].to_vec();
+        pipeline.prepare_compression(
+            7,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                40,
+            )),
+            0.0,
+        );
+        assert!(pipeline.compression_strength() > 0.0);
+        for (word, expected) in before.iter().enumerate() {
+            assert_eq!(pipeline.params[word], *expected, "legacy word {word}");
+        }
+        assert_eq!(f32::from_bits(pipeline.params[832]), 1.0);
+        assert_eq!(f32::from_bits(pipeline.params[833]), 64.0);
+        assert_eq!(pipeline.params[834], 1);
+        pipeline.prepare_compression(8, None, 0.04);
+        assert_eq!(pipeline.params[..832], before);
+        assert_eq!(pipeline.params[832..], [0; 3]);
     }
     #[test]
     fn external_source_allocation_reduces_every_production_reservation() {
@@ -1374,7 +1697,7 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..8 {
+        for mode in 0..10 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
@@ -1410,7 +1733,7 @@ mod tests {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
-        for mode in 0..8 {
+        for mode in 0..10 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
             }
@@ -1418,7 +1741,51 @@ mod tests {
         BINDS.with(|calls| {
             assert_eq!(
                 *calls.borrow(),
-                (1..=8).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+                (1..=10).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+            )
+        });
+    }
+    #[test]
+    fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                vec![vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
+            )
+        });
+        let mut settings = p.plan.settings.clone();
+        settings.deband.enabled = true;
+        p.plan = Plan::new(settings, 0).unwrap();
+        p.params = vec![0; 840];
+        p.prepare_compression(
+            1,
+            Some(rpv_image::restore::level::Quantizer::h26x(
+                rpv_image::restore::level::Codec::Hevc,
+                40,
+            )),
+            0.0,
+        );
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                vec![
+                    vk::Pipeline::from_raw(9),
+                    vk::Pipeline::from_raw(1),
+                    vk::Pipeline::from_raw(4)
+                ]
             )
         });
     }

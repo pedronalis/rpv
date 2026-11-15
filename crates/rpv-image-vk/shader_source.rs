@@ -47,7 +47,47 @@ pub fn production(kernels: &str, template: &str) -> String {
         &function(kernels, "pq_decode"),
         "fn pq_decode(v:f32)->f32 {return tone_pq_decode(v); }",
     );
-    template.replace("COMMON_MATH", &common)
+    let grain = include_str!("../rpv-vkvideo/src/grain.wgsl");
+    let mut grain_math = [
+        "round2",
+        "clipgrain",
+        "base",
+        "gw",
+        "templ",
+        "blockgrain",
+        "stripe",
+        "noise",
+        "scale",
+    ]
+    .map(|name| function(grain, name))
+    .join("\n");
+    for name in [
+        "round2",
+        "clipgrain",
+        "base",
+        "gw",
+        "templ",
+        "blockgrain",
+        "stripe",
+        "noise",
+        "scale",
+    ] {
+        grain_math = grain_math.replace(&format!("{name}("), &format!("grain_{name}("));
+    }
+    // Both arrays use the original AV1 integer ABI; they now live in params.
+    while let Some(at) = grain_math.find("p[") {
+        let end = at + grain_math[at..].find(']').unwrap();
+        let index = grain_math[at + 2..end].to_owned();
+        grain_math.replace_range(at..=end, &format!("grain_param({index})"));
+    }
+    while let Some(at) = grain_math.find("s[") {
+        let end = at + grain_math[at..].find(']').unwrap();
+        let index = grain_math[at + 2..end].to_owned();
+        grain_math.replace_range(at..=end, &format!("grain_scratch({index})"));
+    }
+    template
+        .replace("COMMON_MATH", &common)
+        .replace("GRAIN_MATH", &grain_math)
 }
 /// Only loaded on a device with VK_KHR_shader_fma/float32 explicitly enabled.
 pub fn native_source(source: &str) -> String {
@@ -126,7 +166,7 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 8);
+    assert!(mode < 10);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
@@ -245,6 +285,8 @@ fn built_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv")).as_slice(),
     ]
@@ -272,6 +314,8 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv")).as_slice(),
     ]
@@ -426,7 +470,7 @@ mod tests {
             include_str!("src/kernels.wgsl"),
             include_str!("src/production.wgsl"),
         );
-        for mode in 0..8 {
+        for mode in 0..10 {
             for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
                 let frozen = specialized(&source, mode, transfer).replace("FORMAT", "rgba32float");
                 assert!(
@@ -453,7 +497,7 @@ mod tests {
             include_str!("src/kernels.wgsl"),
             include_str!("src/production.wgsl"),
         );
-        for mode in 0..8 {
+        for mode in 0..10 {
             let frozen = specialized(&source, mode, 1).replace("FORMAT", "rgba32float");
             let module = naga::front::wgsl::parse_str(&frozen).unwrap();
             if mode == 0 {

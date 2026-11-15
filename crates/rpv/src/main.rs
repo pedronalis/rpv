@@ -17,6 +17,9 @@ struct Opts {
     hwdec: Option<bool>,
     image_quality: Option<bool>,
     image_deband: Option<bool>,
+    image_clean: Option<bool>,
+    image_grain: Option<bool>,
+    image_chroma_guided: Option<bool>,
     hdr: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
@@ -71,6 +74,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
+        settings.image_clean = opts.image_clean.unwrap_or(false);
+        settings.image_grain = opts.image_grain.unwrap_or(false);
+        settings.image_chroma_guided = opts.image_chroma_guided.unwrap_or(false);
     }
     settings
 }
@@ -83,6 +89,9 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         hwdec: None,
         image_quality: None,
         image_deband: None,
+        image_clean: None,
+        image_grain: None,
+        image_chroma_guided: None,
         hdr: false,
         log_timing: None,
         duration: None,
@@ -107,6 +116,18 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-deband" => {
                 opts.image_quality = Some(true);
                 opts.image_deband = Some(true);
+            }
+            "--image-chroma-guided" => {
+                opts.image_quality = Some(true);
+                opts.image_chroma_guided = Some(true);
+            }
+            "--image-grain" => {
+                opts.image_quality = Some(true);
+                opts.image_grain = Some(true);
+            }
+            "--image-clean" => {
+                opts.image_quality = Some(true);
+                opts.image_clean = Some(true);
             }
             "--hwdec=auto" => opts.hwdec = Some(true),
             "--hwdec=no" => opts.hwdec = Some(false),
@@ -868,13 +889,7 @@ impl App {
             }
             KeyAction::ToggleInterp => {
                 use rpv::interp::Mode;
-                // `all` (live action) when asked for; camera otherwise.
-                let moving = if self.settings.interp == Mode::All {
-                    Mode::All
-                } else {
-                    Mode::Camera
-                };
-                self.interp.mode = self.interp.mode.cycle(moving);
+                self.interp.mode = self.interp.mode.cycle();
                 self.interp.reset();
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
                 let mode = self.interp.mode;
@@ -955,6 +970,9 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_grain_model(None);
+        }
         let Some(p) = self.playback.take() else {
             return;
         };
@@ -1040,6 +1058,9 @@ impl App {
         self.rate = Default::default();
         self.last_picture = None;
         p.start_buffering().map_err(e)?;
+        if let Some(cache) = rpv::grain_scan::cache_dir() {
+            p.start_grain_scan(&path, cache);
+        }
         self.playback = Some(p);
         self.interp.unavailable = false;
         self.selection_clock.reset();
@@ -1082,6 +1103,9 @@ impl App {
                     self.opts.log_timing.is_some(),
                     self.settings.image_quality,
                     self.settings.image_deband,
+                    self.settings.image_clean,
+                    self.settings.image_grain,
+                    self.settings.image_chroma_guided,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -1343,6 +1367,7 @@ impl App {
         }
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
+            gpu.set_grain_model(media.grain_model().copied());
             let held = self.paused || self.preroll;
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
@@ -1442,13 +1467,14 @@ impl App {
                     let (alpha, shift) = self.interp.last_step;
                     let _ = writeln!(
                         profile,
-                        "{},{},{},{:.3},{:.3},{}",
+                        "{},{},{},{:.3},{:.3},{},{}",
                         gpu.present_id + 1,
                         kind.name(),
                         (alpha * 4096.0).round() as u32,
                         shift[0],
                         shift[1],
                         interp_start.elapsed().as_nanos(),
+                        self.interp.last_taps,
                     );
                 }
                 let frame = between.as_ref().unwrap_or(source);
@@ -2204,6 +2230,9 @@ impl ApplicationHandler for App {
             self.opts.log_timing.is_some(),
             self.settings.image_quality,
             self.settings.image_deband,
+            self.settings.image_clean,
+            self.settings.image_grain,
+            self.settings.image_chroma_guided,
         ) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -2476,7 +2505,7 @@ fn main() -> ExitCode {
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
-            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns").ok()?;
+            writeln!(f, "seq,kind,alpha_q12,shift_x,shift_y,cpu_ns,taps").ok()?;
             Some(f)
         }),
         playback,
@@ -2560,6 +2589,41 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn guided_chroma_cli_enables_quality_and_is_not_inherited_by_automated_runs() {
+        let opts = parse_args_from(["--image-chroma-guided".to_owned()].into_iter()).unwrap();
+        let settings = run_settings(Default::default(), &opts);
+        assert!(settings.image_chroma_guided && settings.image_quality);
+        let file = rpv::settings::Settings::parse("image-chroma-guided=yes\nimage-quality=yes");
+        let opts = parse_args_from(["--duration", "1"].map(str::to_owned).into_iter()).unwrap();
+        assert!(!run_settings(file.clone(), &opts).image_chroma_guided);
+        let opts = parse_args_from(std::iter::empty()).unwrap();
+        assert!(run_settings(file.clone(), &opts).image_chroma_guided);
+        let opts = parse_args_from(["--image-quality".to_owned()].into_iter()).unwrap();
+        assert!(!run_settings(file, &opts).image_chroma_guided);
+    }
+    #[test]
+    fn measured_grain_cli_opts_in_and_automated_quality_does_not_inherit_it() {
+        let opts = parse_args_from(["--image-grain".to_owned()].into_iter()).unwrap();
+        let settings = run_settings(rpv::settings::Settings::default(), &opts);
+        assert!(settings.image_grain && settings.image_quality);
+        let file = rpv::settings::Settings::parse("image-grain=yes\nimage-quality=yes");
+        let quality = parse_args_from(["--image-quality".to_owned()].into_iter()).unwrap();
+        assert!(!run_settings(file, &quality).image_grain);
+    }
+    #[test]
+    fn cleanup_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {
+        let opts =
+            parse_args_from(["--image-clean", "m.mkv"].map(str::to_owned).into_iter()).unwrap();
+        let s = run_settings(Default::default(), &opts);
+        assert!(s.image_quality && s.image_clean && !s.image_deband);
+        let file = rpv::settings::Settings::parse("image-clean=yes\nimage-quality=yes");
+        let opts =
+            parse_args_from(["--duration", "1", "m.mkv"].map(str::to_owned).into_iter()).unwrap();
+        assert!(!run_settings(file.clone(), &opts).image_clean);
+        let opts = parse_args_from(["m.mkv"].map(str::to_owned).into_iter()).unwrap();
+        assert!(run_settings(file, &opts).image_clean);
+    }
     #[test]
     fn without_a_file_the_player_opens_on_the_start_screen_and_its_keys() {
         let opts = parse_args_from(std::iter::empty()).unwrap();

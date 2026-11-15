@@ -73,73 +73,17 @@ pub(crate) fn validate(
     Ok(())
 }
 fn parameter_data(f: &GpuFrame, g: &vk::native::StdVideoAV1FilmGrain) -> Vec<u8> {
-    let mut p = [0i32; 180];
-    let bytes = if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-        1
+    let depth = if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+        8
     } else {
-        2
+        10
     };
-    let uv = (f.width * f.height * bytes).next_multiple_of(4);
-    p[..25].copy_from_slice(&[
-        f.width as i32,
-        f.height as i32,
-        if bytes == 1 { 8 } else { 10 },
-        g.grain_seed as i32,
-        g.ar_coeff_lag as i32,
-        g.ar_coeff_shift_minus_6 as i32 + 6,
-        g.grain_scale_shift as i32,
-        g.grain_scaling_minus_8 as i32 + 8,
-        g.flags.overlap_flag() as i32,
-        g.flags.clip_to_restricted_range() as i32,
-        g.flags.chroma_scaling_from_luma() as i32,
-        f.color.matrix as i32,
-        g.num_y_points as i32,
-        g.num_cb_points as i32,
-        g.num_cr_points as i32,
-        g.cb_mult as i32,
-        g.cb_luma_mult as i32,
-        g.cb_offset as i32,
-        g.cr_mult as i32,
-        g.cr_luma_mult as i32,
-        g.cr_offset as i32,
-        f.height.div_ceil(32) as i32,
-        f.width.div_ceil(32) as i32,
-        uv as i32,
-        (uv + f.width.div_ceil(2) * f.height.div_ceil(2) * 2 * bytes) as i32,
-    ]);
-    for (start, coeffs) in [
-        (32, g.ar_coeffs_y_plus_128.as_slice()),
-        (56, g.ar_coeffs_cb_plus_128.as_slice()),
-        (81, g.ar_coeffs_cr_plus_128.as_slice()),
-    ] {
-        for (i, &v) in coeffs.iter().enumerate() {
-            p[start + i] = v as u8 as i32 - 128;
-        }
-    }
-    for (start, x, y) in [
-        (
-            112,
-            g.point_y_value.as_slice(),
-            g.point_y_scaling.as_slice(),
-        ),
-        (
-            140,
-            g.point_cb_value.as_slice(),
-            g.point_cb_scaling.as_slice(),
-        ),
-        (
-            160,
-            g.point_cr_value.as_slice(),
-            g.point_cr_scaling.as_slice(),
-        ),
-    ] {
-        for (i, (&x, &y)) in x.iter().zip(y).enumerate() {
-            p[start + i * 2] = x as i32;
-            p[start + i * 2 + 1] = y as i32;
-        }
-    }
-    p.iter().flat_map(|v| v.to_le_bytes()).collect()
+    rpv_image::av1_grain::parameters(f.width, f.height, depth, f.color.matrix, g)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
+
 impl Engine {
     pub fn new(ctx: &Arc<DeviceContext>) -> Result<Self> {
         let commands = CommandPool::new(ctx, ctx.compute_family)?;

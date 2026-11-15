@@ -2,6 +2,7 @@ use rpv_image::{
     ChromaLocation, Filter, Range, Target, ToneDomain, ToneMap,
     color::Transform,
     filter::{self, Axis},
+    restore::level::{Codec, Quantizer},
     tone::Curve,
 };
 use rpv_image_vk::{
@@ -71,6 +72,8 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         antiring: 1.0,
         dither: false,
         deband: Default::default(),
+        clean: false,
+        chroma_guided: false,
         measure_peak: false,
     }
 }
@@ -455,6 +458,7 @@ fn history_check(
             |(&(_, source_id, delta_seconds, reset), (_, bytes))| production_proof::HistoryFrame {
                 bytes,
                 source_id,
+                quantizer: None,
                 delta_seconds,
                 reset,
                 overlay: None,
@@ -674,6 +678,7 @@ fn warm_check(path: &str, native: bool) -> Result<serde_json::Value, Box<dyn std
                 .map(|i| production_proof::HistoryFrame {
                     bytes: &bytes,
                     source_id: ID + ((case * 8 + round) * 64 + i) as u64,
+                    quantizer: None,
                     delta_seconds: 1.0 / 24.0,
                     reset: i == 0,
                     overlay: None,
@@ -824,7 +829,7 @@ fn render_crops(spec: &str) -> std::result::Result<(), Box<dyn std::error::Error
             .flat_map(|y| (c[0]..c[2]).map(move |x| [x, y]))
             .collect();
         let plan = Plan::new(s.clone(), bytes.len() as u64)?;
-        let actual = production_proof::run(ctx.clone(), plan, &bytes, ID, &positions)?;
+        let actual = production_proof::run(ctx.clone(), plan, &bytes, ID, None, &positions)?;
         for px in &actual.encoded {
             out.extend(px[..3].iter().map(|&v| v as u8));
         }
@@ -1128,7 +1133,36 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let expected = reference(&s, &codes, flat);
+        // Synthetic deband cases require full restoration, independently of output depth.
+        let quantizer = (mode == "deband").then(|| Quantizer::h26x(Codec::Hevc, 40));
+        let restored_codes;
+        let reference_codes = if Plan::new(s.clone(), 0)?.restore_bytes() != 0 {
+            let src = s.source;
+            restored_codes = std::array::from_fn(|c| {
+                let [w, h] = if c == 0 {
+                    src.extent
+                } else {
+                    src.extent.map(|n| n.div_ceil(2))
+                };
+                let maximum = f64::from((1u32 << src.depth) - 1);
+                rpv_image::restore::deband(
+                    &codes[c],
+                    w,
+                    h,
+                    src.depth,
+                    ID,
+                    rpv_image::restore::Deband::for_transfer(s.color.transfer),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|v| (v / maximum * 65535.0 + 0.5).floor() / 65535.0 * maximum)
+                .collect()
+            });
+            &restored_codes
+        } else {
+            &codes
+        };
+        let expected = reference(&s, reference_codes, flat);
         let [w, h] = s.canvas;
         let positions = if flat {
             (0..17)
@@ -1149,9 +1183,17 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         };
         let plan = Plan::new(s.clone(), if native { 0 } else { bytes.len() as u64 })?;
         let actual = if let Some(rgba) = overlay {
-            production_proof::run_overlay(ctx.clone(), plan, &bytes, ID, &positions, rgba)?
+            production_proof::run_overlay(
+                ctx.clone(),
+                plan,
+                &bytes,
+                ID,
+                quantizer,
+                &positions,
+                rgba,
+            )?
         } else {
-            runner(ctx.clone(), plan, &bytes, ID, &positions)?
+            runner(ctx.clone(), plan, &bytes, ID, quantizer, &positions)?
         };
         let t = Transform::new(s.color, s.target)?;
         let levels = f64::from((1u32 << s.target.bit_depth) - 1);
@@ -1204,7 +1246,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .map(|rgb| t.encode_rgb(blend(rgb)))
                 .collect::<Vec<_>>();
-            Some(rpv_image::noise::deband(&canvas, w, h, s.deband)?)
+            Some(canvas)
         } else {
             None
         };

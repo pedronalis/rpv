@@ -90,6 +90,8 @@ impl Drop for Pump {
 }
 
 pub struct Playback {
+    grain_scan: Option<crate::grain_scan::Scan>,
+    grain_model: Option<rpv_image::restore::grain::Model>,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -120,6 +122,8 @@ impl Playback {
     }
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
+            grain_scan: None,
+            grain_model: None,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -143,6 +147,24 @@ impl Playback {
             direct: Some(media),
             worker: None,
         }
+    }
+    /// Start after opening/preroll; all file/cache work stays on the scan worker.
+    pub fn start_grain_scan(&mut self, path: &Path, cache: std::path::PathBuf) {
+        self.grain_scan = None;
+        self.grain_model = None;
+        if self.video_index != u32::MAX {
+            self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
+        }
+    }
+    /// No lock or I/O on the presentation thread. Synthesis consumes this in stage five.
+    pub fn grain_model(&mut self) -> Option<&rpv_image::restore::grain::Model> {
+        if let Some(result) = self.grain_scan.as_ref().and_then(|scan| scan.poll()) {
+            self.grain_scan = None;
+            if let Ok(report) = result {
+                self.grain_model = Some(report.model);
+            }
+        }
+        self.grain_model.as_ref()
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {

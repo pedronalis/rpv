@@ -9,6 +9,7 @@ publish.workspace = true
 tools = ["dep:rpv-bridge", "dep:rpv-ts"]
 
 [dependencies]
+rpv-image = { path = "../rpv-image" }
 ash.workspace = true
 rpv-core = { path = "../rpv-core" }
 rpv-h264 = { path = "../rpv-h264" }

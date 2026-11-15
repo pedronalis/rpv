@@ -627,3 +627,5 @@ mod av1_fuzz;
 
 #[cfg(test)]
 mod recovery_policy_tests;
+
+mod compression;

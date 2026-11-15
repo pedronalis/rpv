@@ -10,6 +10,8 @@ struct Params {
  glob_x: f32, glob_y: f32,   // camera motion a -> b in flow pixels
  grid: u32,                  // flow pixels per flow vector
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
+ count: u32,                 // blend: neighbours (at most 4)
+ nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -380,6 +382,206 @@ fn synth(@builtin(global_invocation_id) id: vec3<u32>) {
    let key = vec3<i32>(1, i32(x), i32(y));
    if (any(key != last)) {
     value = synth_point(1u, vec2<f32>(f32(x) * 2.0 + 0.5, f32(y) * 2.0 + 1.0));
+    last = key;
+   }
+   v = select(value.y, value.x, index % 2u == 0u);
+  }
+  var packed: u32;
+  if (pc.bytes == 1u) { packed = u32(clamp(round(v * 255.0), 0.0, 255.0)); }
+  else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
+  word |= packed << (i * 8u);
+ }
+ out[id.x + id.y * 16384u] = word;
+}
+
+// Blend: the centre picture (bindings 0, 1) mixed with up to four neighbours, each shifted by one
+// offset for the whole picture (neighbour 0 on bindings 2, 3; 1 to 3 on 11 to 16). Four passes:
+// blend_align writes the aligned neighbour minus the centre (luma) to `sa`, blend_mean the absolute
+// 3x3 mean of it, blend_max the horizontal 9-wide maximum of that (to `sb`), and `blend` takes the
+// vertical maximum, turns it into the neighbour's weight at that pixel, and writes the picture.
+const CENTRE: f32 = 3.0;
+// The guard, in 8-bit levels; the pictures are read as 0..1 at either depth, so 10-bit needs no scaling.
+const GUARD_LOW: f32 = 16.0 / 255.0;
+const GUARD_HIGH: f32 = 20.0 / 255.0;
+@group(0) @binding(11) var n1_y: texture_2d<f32>;
+@group(0) @binding(12) var n1_uv: texture_2d<f32>;
+@group(0) @binding(13) var n2_y: texture_2d<f32>;
+@group(0) @binding(14) var n2_uv: texture_2d<f32>;
+@group(0) @binding(15) var n3_y: texture_2d<f32>;
+@group(0) @binding(16) var n3_uv: texture_2d<f32>;
+// Per neighbour k and pixel i of N = w * h: sa[k * N + i] difference, sa[(4 + k) * N + i] its mean; sb[k * N + i] maximum.
+@group(0) @binding(17) var<storage, read_write> sa: array<f32>;
+@group(0) @binding(18) var<storage, read_write> sb: array<f32>;
+// Lanczos-4 weights of the four neighbours, normalised: [k * 16 + i] along x, [k * 16 + 8 + i] along y.
+var<workgroup> lw: array<f32, 64>;
+
+fn nb_fetch(k: u32, plane: u32, c: vec2<i32>) -> vec2<f32> {
+ switch k {
+  case 0u: {
+   if (plane == 0u) { return textureLoad(b_y, c, 0).xx; }
+   return textureLoad(b_uv, c, 0).xy;
+  }
+  case 1u: {
+   if (plane == 0u) { return textureLoad(n1_y, c, 0).xx; }
+   return textureLoad(n1_uv, c, 0).xy;
+  }
+  case 2u: {
+   if (plane == 0u) { return textureLoad(n2_y, c, 0).xx; }
+   return textureLoad(n2_uv, c, 0).xy;
+  }
+  default: {
+   if (plane == 0u) { return textureLoad(n3_y, c, 0).xx; }
+   return textureLoad(n3_uv, c, 0).xy;
+  }
+ }
+}
+// Offset of neighbour k in the pixels of the plane (the chroma planes have half the resolution).
+fn nb_shift(k: u32, plane: u32) -> vec2<f32> {
+ let o = pc.nb[k].xy;
+ return select(o, o * 0.5, plane == 1u);
+}
+// Once per workgroup of 64: the weights of `sample`, computed for the four offsets, not per pixel.
+fn tap_weights(li: u32, plane: u32) {
+ let k = li / 16u;
+ let i = li % 8u;
+ let s = nb_shift(k, plane);
+ let u = select(s.x, s.y, (li / 8u) % 2u == 1u);
+ let w = lanczos(f32(i) - 3.0 - (u - floor(u)));
+ lw[li] = w;
+ workgroupBarrier();
+ var sum = 0.0;
+ for (var j = 0u; j < 8u; j++) { sum += lw[li - i + j]; }
+ workgroupBarrier();
+ lw[li] = w / sum;
+ workgroupBarrier();
+}
+// What `sample` returns for neighbour k at pixel p of the plane: its picture at p + the offset.
+fn aligned(k: u32, plane: u32, p: vec2<i32>, size: vec2<i32>) -> vec2<f32> {
+ let s = nb_shift(k, plane);
+ let fl = floor(s);
+ let frac = s - fl;
+ let base = p + vec2<i32>(fl);
+ let lo = vec2<i32>(0);
+ if (all(abs(frac) < vec2<f32>(1e-4))) { return nb_fetch(k, plane, clamp(base, lo, size - 1)); }
+ var acc = vec2<f32>(0.0);
+ for (var j = 0; j < 8; j++) {
+  var row = vec2<f32>(0.0);
+  for (var i = 0; i < 8; i++) {
+   row += lw[k * 16u + u32(i)] * nb_fetch(k, plane, clamp(base + vec2<i32>(i - 3, j - 3), lo, size - 1));
+  }
+  acc += lw[k * 16u + 8u + u32(j)] * row;
+ }
+ // The anti-ringing clamp of `sample`.
+ let c0 = clamp(base, lo, size - 1);
+ let c1 = clamp(base + vec2<i32>(1, 1), lo, size - 1);
+ let n0 = nb_fetch(k, plane, c0); let n1 = nb_fetch(k, plane, vec2<i32>(c1.x, c0.y));
+ let n2 = nb_fetch(k, plane, vec2<i32>(c0.x, c1.y)); let n3 = nb_fetch(k, plane, c1);
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
+@compute @workgroup_size(8, 8)
+fn blend_align(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ tap_weights(li, 0u);
+ if (id.x >= pc.w || id.y >= pc.h) { return; }
+ let p = vec2<i32>(id.xy);
+ let c = textureLoad(a_y, p, 0).x;
+ let n = pc.w * pc.h;
+ for (var k = 0u; k < pc.count; k++) {
+  if (pc.nb[k].z <= 0.0) { continue; }
+  sa[k * n + id.y * pc.w + id.x] = aligned(k, 0u, p, vec2<i32>(i32(pc.w), i32(pc.h))).x - c;
+ }
+}
+@compute @workgroup_size(8, 8)
+fn blend_mean(@builtin(global_invocation_id) id: vec3<u32>) {
+ if (id.x >= pc.w || id.y >= pc.h) { return; }
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let n = pc.w * pc.h;
+ for (var k = 0u; k < pc.count; k++) {
+  if (pc.nb[k].z <= 0.0) { continue; }
+  var sum = 0.0;
+  for (var j = -1; j <= 1; j++) {
+   for (var i = -1; i <= 1; i++) {
+    let q = clamp(vec2<i32>(id.xy) + vec2<i32>(i, j), vec2<i32>(0), m);
+    sum += sa[k * n + u32(q.y) * pc.w + u32(q.x)];
+   }
+  }
+  sa[(4u + k) * n + id.y * pc.w + id.x] = abs(sum / 9.0);
+ }
+}
+@compute @workgroup_size(8, 8)
+fn blend_max(@builtin(global_invocation_id) id: vec3<u32>) {
+ if (id.x >= pc.w || id.y >= pc.h) { return; }
+ let n = pc.w * pc.h;
+ for (var k = 0u; k < pc.count; k++) {
+  if (pc.nb[k].z <= 0.0) { continue; }
+  var top = 0.0;
+  for (var i = -4; i <= 4; i++) {
+   let x = u32(clamp(i32(id.x) + i, 0, i32(pc.w) - 1));
+   top = max(top, sa[(4u + k) * n + id.y * pc.w + x]);
+  }
+  sb[k * n + id.y * pc.w + id.x] = top;
+ }
+}
+// How much neighbour k counts at luma pixel p, 0 to 1: the largest guard value within 4 px.
+fn trust(k: u32, p: vec2<i32>) -> f32 {
+ let n = pc.w * pc.h;
+ var top = 0.0;
+ for (var j = -4; j <= 4; j++) {
+  let y = u32(clamp(p.y + j, 0, i32(pc.h) - 1));
+  top = max(top, sb[k * n + y * pc.w + u32(p.x)]);
+ }
+ return 1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top);
+}
+// The blended value of pixel p of the plane (0 luma, 1 chroma). Chroma takes the weights of the
+// luma pixel at its top left.
+fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
+ let luma = vec2<i32>(i32(pc.w), i32(pc.h));
+ var c: vec2<f32>;
+ var size = luma;
+ var at = p;
+ if (plane == 0u) { c = textureLoad(a_y, p, 0).xx; }
+ else {
+  c = textureLoad(a_uv, p, 0).xy;
+  size = (luma + 1) / 2;
+  at = min(p * 2, luma - 1);
+ }
+ var sum = vec2<f32>(0.0);
+ var total = CENTRE;
+ for (var k = 0u; k < pc.count; k++) {
+  let base = pc.nb[k].z;
+  if (base <= 0.0) { continue; }
+  let w = base * trust(k, at);
+  var e: vec2<f32>;
+  if (plane == 0u) { e = vec2<f32>(sa[k * pc.w * pc.h + u32(p.y) * pc.w + u32(p.x)]); }
+  else { e = aligned(k, 1u, p, size) - c; }
+  sum += w * e;
+  total += w;
+ }
+ return c + sum / total;
+}
+// The packed picture (luma rows, then interleaved chroma rows) of the blend, one word per invocation.
+@compute @workgroup_size(64)
+fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ tap_weights(li, 1u);
+ let start = (id.x + id.y * 16384u) * 4u;
+ if (start >= pc.total) { return; }
+ let luma_bytes = pc.w * pc.h * pc.bytes;
+ let cw = (pc.w + 1u) / 2u;
+ var word = 0u;
+ var last = vec3<i32>(-1);
+ var value = vec2<f32>(0.0);
+ for (var i = 0u; i < 4u; i += pc.bytes) {
+  let at = start + i;
+  var v = 0.0;
+  if (at < luma_bytes) {
+   let index = at / pc.bytes;
+   let x = index % pc.w; let y = index / pc.w;
+   v = blend_point(0u, vec2<i32>(i32(x), i32(y))).x;
+  } else if (at >= pc.uv_offset) {
+   let index = (at - pc.uv_offset) / pc.bytes;
+   let x = (index / 2u) % cw; let y = index / (cw * 2u);
+   let key = vec3<i32>(1, i32(x), i32(y));
+   if (any(key != last)) {
+    value = blend_point(1u, vec2<i32>(i32(x), i32(y)));
     last = key;
    }
    v = select(value.y, value.x, index % 2u == 0u);

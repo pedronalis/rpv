@@ -32,7 +32,10 @@ pub struct Settings {
     pub tone_domain: ToneDomain,
     pub antiring: f32,
     pub dither: bool,
+    /// Legacy parameter carrier; production uses enabled and restore defaults.
     pub deband: rpv_image::noise::Deband,
+    pub clean: bool,
+    pub chroma_guided: bool,
     pub measure_peak: bool,
 }
 #[derive(Debug)]
@@ -65,6 +68,11 @@ impl Plan {
     pub fn nominal_bytes(&self) -> u64 {
         self.nominal_bytes
     }
+    /// Compact source planes: row-padded pairs of Y16 followed by co-sited CbCr16.
+    /// No allocation/pass at all when disabled or outside 8/10-bit 4:2:0.
+    pub fn restore_bytes(&self) -> u64 {
+        restore_bytes(&self.settings)
+    }
     pub fn polar_scale(&self) -> bool {
         self.polar_scale
     }
@@ -81,7 +89,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.settings.source.visible[0] != self.settings.output[0];
         match mode {
-            0 => (0, 0),
+            0 | 8 | 9 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -132,8 +140,6 @@ impl Plan {
         {
             return Err(Error::Invalid("production packing"));
         }
-        rpv_image::noise::deband(&[[0.0; 3]], 1, 1, settings.deband)
-            .map_err(|_| Error::Invalid("production deband"))?;
         if settings.measure_peak && settings.target.black_nits >= 1.0 {
             return Err(Error::Invalid(
                 "dynamic peak requires target black below the 1nit measurement floor",
@@ -239,7 +245,7 @@ impl Plan {
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
-        let parameter_bytes = 832 * 4
+        let parameter_bytes = crate::production::parameter_count(s.extent) * 4
             + 256 * 4
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
@@ -249,6 +255,16 @@ impl Plan {
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
+            .and_then(|v| {
+                let scratch = float_extents
+                    .get(1)
+                    .map_or(0, |e| u64::from(e[0]) * u64::from(e[1]) * 16);
+                v.checked_add(if scratch >= restore_bytes(&settings) {
+                    0
+                } else {
+                    restore_bytes(&settings)
+                })
+            })
             .and_then(|v| v.checked_add(parameter_bytes as u64))
             .ok_or(Error::Invalid("production byte overflow"))?;
         if nominal_bytes > BUDGET {
@@ -270,6 +286,24 @@ impl Plan {
             ipt,
         })
     }
+}
+fn restore_bytes(settings: &Settings) -> u64 {
+    let s = settings.source;
+    if !(settings.deband.enabled || settings.clean)
+        || s.subsampling != [1, 1]
+        || !matches!(s.depth, 8 | 10)
+        || s.packing == Packing::Gbr
+    {
+        return 0;
+    }
+    let [w, h] = s.extent;
+    4 * u64::from(w.div_ceil(2))
+        * u64::from(h + h.div_ceil(2))
+        * if settings.clean && settings.deband.enabled {
+            2
+        } else {
+            1
+        }
 }
 pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Result<()> {
     if weights.rows.is_empty() {
@@ -350,6 +384,8 @@ pub(crate) mod tests {
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
+            clean: false,
+            chroma_guided: false,
             measure_peak: false,
         }
     }
@@ -439,6 +475,52 @@ pub(crate) mod tests {
             }
         }
         assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
+    }
+    #[test]
+    fn cleanup_and_deband_share_scratch_with_distinct_compact_plane_regions() {
+        for (source, output, uploads) in [
+            ([3840, 2160], [2560, 1440], 24_883_200),
+            ([1920, 1080], [3840, 2160], 6_220_800),
+            ([3840, 2160], [3840, 2160], 24_883_200),
+        ] {
+            for deband in [false, true] {
+                let mut s = settings(source, output);
+                s.clean = true;
+                s.deband.enabled = deband;
+                let p = Plan::new(s, uploads).unwrap();
+                let single = 4
+                    * u64::from(source[0].div_ceil(2))
+                    * u64::from(source[1] + source[1].div_ceil(2));
+                assert_eq!(p.restore_bytes(), single * if deband { 2 } else { 1 });
+                assert!(p.nominal_bytes() <= BUDGET);
+                assert!(p.float_extents.len() <= 2);
+            }
+        }
+    }
+    #[test]
+    fn restore_is_compact_and_only_allocated_for_supported_enabled_sources() {
+        for depth in [8, 10, 12] {
+            for subsampling in [[1, 1], [1, 0], [0, 0]] {
+                for enabled in [false, true] {
+                    let mut s = settings([131, 67], [262, 134]);
+                    s.source.packing = Packing::Planar;
+                    s.source.depth = depth;
+                    s.color.bit_depth = depth;
+                    s.source.subsampling = subsampling;
+                    s.deband.enabled = enabled;
+                    let expected = enabled && depth != 12 && subsampling == [1, 1];
+                    let p = Plan::new(s, 0).unwrap();
+                    assert_eq!(p.restore_bytes() != 0, expected);
+                    if expected {
+                        assert_eq!(p.restore_bytes(), 4 * (66 * 67 + 66 * 34));
+                    }
+                    assert!(p.float_extents.len() <= 2);
+                }
+            }
+        }
+        let mut s = settings([3840, 2160], [2560, 1440]);
+        s.deband.enabled = true;
+        assert!(Plan::new(s, 24_883_200).unwrap().nominal_bytes() <= BUDGET);
     }
     #[test]
     fn four_k_paths_fit_without_half_precision_or_a_third_float_image() {

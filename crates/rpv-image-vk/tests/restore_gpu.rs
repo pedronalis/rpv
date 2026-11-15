@@ -1,0 +1,1365 @@
+//! Real production passes; invoked only by the dispatcher's screen/GPU guardian.
+use ash::vk;
+use ash::vk::TaggedStructure;
+use rpv_image::{
+    Filter, Target, ToneDomain, ToneMap,
+    restore::{self, Deband},
+};
+use rpv_image_vk::{
+    graph::{Packing, Plan, Settings, Source},
+    production::{DeviceOwner, Input, Pipeline, SourceViews},
+};
+use std::{
+    ffi::{CStr, c_void},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[path = "restore/captures.rs"]
+mod captures;
+#[path = "restore/legacy.rs"]
+mod legacy;
+#[path = "restore/proofs.rs"]
+mod proofs;
+
+// Match the other GPU proofs' local validation runtime without mutating the
+// multi-threaded Rust test harness environment. The child remains in the
+// screen guardian's owned process group and executes exactly one ignored test.
+fn guarded_device(test: &str) -> Option<Arc<Device>> {
+    if std::env::var_os("RPV_RESTORE_GPU_CHILD").is_some() {
+        return Some(Device::new());
+    }
+    let runtime =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vulkan-validation/usr");
+    let mut libraries = vec![runtime.join("lib64")];
+    if let Some(value) = std::env::var_os("LD_LIBRARY_PATH") {
+        libraries.extend(std::env::split_paths(&value));
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            test,
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("RPV_RESTORE_GPU_CHILD", "1")
+        .env(
+            "VK_LAYER_PATH",
+            runtime.join("share/vulkan/explicit_layer.d"),
+        )
+        .env("LD_LIBRARY_PATH", std::env::join_paths(libraries).unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "guarded GPU child failed: {}",
+        output.status
+    );
+    None
+}
+
+struct Device {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: ash::Device,
+    family: u32,
+    debug: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+    errors: Arc<AtomicUsize>,
+}
+// This oracle owns the device until every pipeline and submission is retired.
+unsafe impl DeviceOwner for Device {
+    fn device(&self) -> &ash::Device {
+        &self.device
+    }
+    fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        }
+    }
+    fn format(&self, format: vk::Format) -> vk::FormatProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, format)
+        }
+    }
+    fn limits(&self) -> vk::PhysicalDeviceLimits {
+        unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical)
+                .limits
+        }
+    }
+    fn check(&self) -> rpv_image_vk::Result<()> {
+        if self.errors.load(Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(rpv_image_vk::Error::Invalid(
+                "restore oracle Vulkan validation",
+            ))
+        }
+    }
+}
+impl Device {
+    fn new() -> Arc<Self> {
+        // The test binary is launched by placa.sh, never by a CPU test worker.
+        assert!(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../AGENTS.md")
+                .exists()
+        );
+        unsafe {
+            let entry = ash::Entry::load().unwrap();
+            let instance = entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default()
+                        .application_info(
+                            &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3),
+                        )
+                        .enabled_layer_names(&[c"VK_LAYER_KHRONOS_validation".as_ptr()])
+                        .enabled_extension_names(&[ash::ext::debug_utils::NAME.as_ptr()]),
+                    None,
+                )
+                .unwrap();
+            let debug = ash::ext::debug_utils::Instance::load(&entry, &instance);
+            let errors = Arc::new(AtomicUsize::new(0));
+            let messenger = debug
+                .create_debug_utils_messenger(
+                    &vk::DebugUtilsMessengerCreateInfoEXT::default()
+                        .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+                        .message_type(
+                            vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                                | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                                | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                        )
+                        .pfn_user_callback(Some(validation))
+                        .user_data(Arc::as_ptr(&errors) as *mut c_void),
+                    None,
+                )
+                .unwrap();
+            let physical = instance
+                .enumerate_physical_devices()
+                .unwrap()
+                .into_iter()
+                .find(|p| {
+                    instance.get_physical_device_properties(*p).device_type
+                        == vk::PhysicalDeviceType::DISCRETE_GPU
+                })
+                .unwrap();
+            let family = instance
+                .get_physical_device_queue_family_properties(physical)
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .unwrap() as u32;
+            let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(family)
+                            .queue_priorities(&[1.0])])
+                        .push(&mut features),
+                    None,
+                )
+                .unwrap();
+            Arc::new(Self {
+                _entry: entry,
+                instance,
+                physical,
+                device,
+                family,
+                debug,
+                messenger,
+                errors,
+            })
+        }
+    }
+    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> u32 {
+        let m = self.memory();
+        (0..m.memory_type_count)
+            .find(|i| {
+                bits & (1 << i) != 0 && m.memory_types[*i as usize].property_flags.contains(flags)
+            })
+            .unwrap()
+    }
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.device_wait_idle().unwrap();
+            self.device.destroy_device(None);
+            self.debug
+                .destroy_debug_utils_messenger(self.messenger, None);
+            self.instance.destroy_instance(None);
+            assert_eq!(
+                self.errors.load(Ordering::SeqCst),
+                0,
+                "Vulkan validation, including teardown"
+            );
+        }
+    }
+}
+unsafe extern "system" fn validation(
+    _: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut c_void,
+) -> vk::Bool32 {
+    unsafe {
+        (*(user as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        eprintln!("{}", CStr::from_ptr((*data).p_message).to_string_lossy());
+    }
+    vk::FALSE
+}
+struct Buffer {
+    ctx: Arc<Device>,
+    handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+}
+impl Buffer {
+    fn new(ctx: Arc<Device>, size: u64) -> Self {
+        unsafe {
+            let d = &ctx.device;
+            let handle = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default().size(size).usage(
+                        vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::STORAGE_BUFFER,
+                    ),
+                    None,
+                )
+                .unwrap();
+            let req = d.get_buffer_memory_requirements(handle);
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ctx.memory_type(
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )),
+                    None,
+                )
+                .unwrap();
+            d.bind_buffer_memory(handle, memory, 0).unwrap();
+            Self {
+                ctx,
+                handle,
+                memory,
+                size,
+            }
+        }
+    }
+    fn bytes(&self) -> Vec<u8> {
+        unsafe {
+            let d = &self.ctx.device;
+            let p = d
+                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
+                .unwrap();
+            let v = std::slice::from_raw_parts(p.cast::<u8>(), self.size as usize).to_vec();
+            d.unmap_memory(self.memory);
+            v
+        }
+    }
+    fn write(&self, bytes: &[u8]) {
+        unsafe {
+            assert!(bytes.len() as u64 <= self.size);
+            let d = &self.ctx.device;
+            let p = d
+                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
+                .unwrap();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            d.unmap_memory(self.memory);
+        }
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.device.destroy_buffer(self.handle, None);
+            self.ctx.device.free_memory(self.memory, None);
+        }
+    }
+}
+struct Image {
+    ctx: Arc<Device>,
+    handle: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+impl Image {
+    fn new(ctx: Arc<Device>, extent: [u32; 2], format: vk::Format) -> Self {
+        unsafe {
+            let d = &ctx.device;
+            let handle = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width: extent[0],
+                            height: extent[1],
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::TRANSFER_DST
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::STORAGE
+                                | vk::ImageUsageFlags::SAMPLED,
+                        ),
+                    None,
+                )
+                .unwrap();
+            let req = d.get_image_memory_requirements(handle);
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ctx.memory_type(
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )),
+                    None,
+                )
+                .unwrap();
+            d.bind_image_memory(handle, memory, 0).unwrap();
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(handle)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(range()),
+                    None,
+                )
+                .unwrap();
+            Self {
+                ctx,
+                handle,
+                memory,
+                view,
+            }
+        }
+    }
+}
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            let d = &self.ctx.device;
+            d.destroy_image_view(self.view, None);
+            d.destroy_image(self.handle, None);
+            d.free_memory(self.memory, None);
+        }
+    }
+}
+fn range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+fn submit(ctx: &Device, record: impl FnOnce(vk::CommandBuffer)) {
+    unsafe {
+        let d = &ctx.device;
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family),
+                None,
+            )
+            .unwrap();
+        let cb = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        record(cb);
+        d.end_command_buffer(cb).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        d.queue_submit(
+            d.get_device_queue(ctx.family, 0),
+            &[vk::SubmitInfo::default().command_buffers(&[cb])],
+            fence,
+        )
+        .unwrap();
+        d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+    }
+}
+fn upload(ctx: Arc<Device>, bytes: &[u8], depth: u8, extent: [u32; 2]) -> Vec<Image> {
+    let wide = depth == 10;
+    let y_bytes = (extent[0] * extent[1]) as usize * if wide { 2 } else { 1 };
+    let uv_offset = y_bytes.next_multiple_of(4);
+    let mut staging = bytes[..y_bytes].to_vec();
+    staging.resize(uv_offset, 0);
+    staging.extend_from_slice(&bytes[y_bytes..]);
+    let buffer = Buffer::new(ctx.clone(), staging.len() as u64);
+    buffer.write(&staging);
+    let images = vec![
+        Image::new(
+            ctx.clone(),
+            extent,
+            if wide {
+                vk::Format::R16_UNORM
+            } else {
+                vk::Format::R8_UNORM
+            },
+        ),
+        Image::new(
+            ctx.clone(),
+            [extent[0].div_ceil(2), extent[1].div_ceil(2)],
+            if wide {
+                vk::Format::R16G16_UNORM
+            } else {
+                vk::Format::R8G8_UNORM
+            },
+        ),
+    ];
+    submit(&ctx, |cb| unsafe {
+        let d = &ctx.device;
+        for (i, image) in images.iter().enumerate() {
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&[
+                    vk::ImageMemoryBarrier2::default()
+                        .image(image.handle)
+                        .subresource_range(range())
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+                ]),
+            );
+            d.cmd_copy_buffer_to_image(
+                cb,
+                buffer.handle,
+                image.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .buffer_offset(if i == 0 { 0 } else { uv_offset as u64 })
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: if i == 0 {
+                            extent[0]
+                        } else {
+                            extent[0].div_ceil(2)
+                        },
+                        height: if i == 0 {
+                            extent[1]
+                        } else {
+                            extent[1].div_ceil(2)
+                        },
+                        depth: 1,
+                    })],
+            );
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&[
+                    vk::ImageMemoryBarrier2::default()
+                        .image(image.handle)
+                        .subresource_range(range())
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_READ),
+                ]),
+            );
+        }
+    });
+    images
+}
+fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
+    Settings {
+        source: Source {
+            extent,
+            crop: [0, 0],
+            visible: extent,
+            subsampling: [1, 1],
+            packing: if depth == 8 {
+                Packing::Nv12
+            } else {
+                Packing::P010
+            },
+            depth,
+        },
+        output: extent,
+        canvas: extent,
+        origin: [0, 0],
+        color: rpv_image::metadata::sdr_preset(depth),
+        target: Target::sdr(203.0),
+        source_peak_nits: 203.0,
+        filter: Filter::PolarCubic,
+        tone: ToneMap::Bt2390,
+        tone_domain: ToneDomain::Channel,
+        antiring: 1.0,
+        dither: false,
+        deband: rpv_image::noise::Deband {
+            enabled: on,
+            ..Default::default()
+        },
+        clean: false,
+        chroma_guided: false,
+        measure_peak: false,
+    }
+}
+fn fixture(extent: [u32; 2], depth: u8) -> ([Vec<f64>; 3], Vec<u8>) {
+    let [w, h] = extent;
+    let planes = std::array::from_fn(|c| {
+        (0..if c == 0 {
+            w * h
+        } else {
+            w.div_ceil(2) * h.div_ceil(2)
+        })
+            .map(|i| {
+                let base = if c == 0 {
+                    80 + (i % w / 24) % 8
+                } else {
+                    124 + (i % 16) / 4
+                };
+                f64::from(base << (depth - 8))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut bytes = vec![];
+    let mut put = |v: f64| {
+        if depth == 8 {
+            bytes.push(v as u8)
+        } else {
+            bytes.extend_from_slice(&((v as u16) << 6).to_le_bytes())
+        }
+    };
+    for &v in &planes[0] {
+        put(v);
+    }
+    for (&cb, &cr) in planes[1].iter().zip(&planes[2]) {
+        put(cb);
+        put(cr);
+    }
+    (planes, bytes)
+}
+fn run(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_quantized(
+        ctx,
+        s,
+        bytes,
+        seed,
+        native,
+        Some(restore::level::Quantizer::h26x(
+            restore::level::Codec::Hevc,
+            40,
+        )),
+    )
+}
+fn run_quantized(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_grained(ctx, s, bytes, seed, native, quantizer, (None, false))
+}
+fn run_grained(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+    grain: (Option<&restore::grain::Model>, bool),
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    let (model, stream_grain) = grain;
+    let images = if native {
+        upload(ctx.clone(), bytes, s.source.depth, s.source.extent)
+    } else {
+        vec![]
+    };
+    let mut p = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+        bytes.len() as u64,
+    )
+    .unwrap();
+    let output = Buffer::new(ctx.clone(), u64::from(s.canvas[0] * s.canvas[1]) * 4);
+    unsafe {
+        p.prepare(
+            if native {
+                Input::Gpu(SourceViews {
+                    views: [images[0].view, images[1].view, images[1].view],
+                    layout: vk::ImageLayout::GENERAL,
+                })
+            } else {
+                Input::Cpu(bytes)
+            },
+            seed,
+        )
+        .unwrap();
+    }
+    assert_eq!(p.compression_strength(), 0.0);
+    let allocation = p.allocated_bytes();
+    unsafe {
+        p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
+            .unwrap();
+    }
+    unsafe {
+        p.set_grain(model.is_some(), model, stream_grain).unwrap();
+    }
+    let strength = p.compression_strength();
+    assert_eq!(strength > 0.0, restore::level::force(quantizer) > 0.0);
+    let compact = p
+        .restored_buffer()
+        .filter(|_| {
+            s.source.visible == s.output && (s.deband.enabled || (s.clean && strength > 0.0))
+        })
+        .map(|(_, size)| Buffer::new(ctx.clone(), size));
+    assert_eq!(p.settings(), &s);
+    assert_eq!(
+        p.allocated_bytes(),
+        allocation,
+        "quantizer changes must not allocate or rebuild the pipeline"
+    );
+    let draw = |p: &mut Pipeline| {
+        submit(&ctx, |cb| unsafe {
+            p.record_video(cb).unwrap();
+            p.record_encode(cb).unwrap();
+            if let Some(compact) = &compact {
+                ctx.device.cmd_copy_buffer(
+                    cb,
+                    p.restored_buffer().unwrap().0,
+                    compact.handle,
+                    &[vk::BufferCopy::default().size(compact.size)],
+                );
+            }
+            ctx.device.cmd_copy_image_to_buffer(
+                cb,
+                p.encoded().0,
+                vk::ImageLayout::GENERAL,
+                output.handle,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: s.canvas[0],
+                        height: s.canvas[1],
+                        depth: 1,
+                    })],
+            );
+            ctx.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+            );
+        });
+    };
+    draw(&mut p);
+    let read_compact = || {
+        compact.as_ref().map(|b| {
+            b.bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| u32::from_le_bytes(*v))
+                .collect::<Vec<_>>()
+        })
+    };
+    let restored = read_compact();
+    let encoded = output.bytes();
+    unsafe {
+        p.prepare_frame(Input::Retained, seed, quantizer, 10.0)
+            .unwrap();
+    }
+    assert_eq!(p.compression_strength(), strength);
+    unsafe {
+        p.set_grain(model.is_some(), model, stream_grain).unwrap();
+    }
+    draw(&mut p);
+    assert_eq!(
+        restored,
+        read_compact(),
+        "retained restore must be deterministic"
+    );
+    (restored, encoded, output.bytes())
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
+    let Some(ctx) =
+        guarded_device("cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact")
+    else {
+        return;
+    };
+    for depth in [8, 10] {
+        for extent in [[192_u32, 64_u32], [193, 65]] {
+            let seed = 0x123456789;
+            let (planes, bytes) = fixture(extent, depth);
+            for native in [false, true] {
+                if native && extent.iter().any(|n| n % 2 != 0) {
+                    continue;
+                }
+                let disabled = settings(extent, depth, false);
+                let (_, legacy, _) = run(ctx.clone(), disabled.clone(), &bytes, seed, native);
+                let mut s = disabled;
+                s.clean = true;
+                for quantizer in [
+                    None,
+                    Some(restore::level::Quantizer::h26x(
+                        restore::level::Codec::Hevc,
+                        0,
+                    )),
+                ] {
+                    let (packed, output, retained) =
+                        run_quantized(ctx.clone(), s.clone(), &bytes, seed, native, quantizer);
+                    assert!(packed.is_none());
+                    assert_eq!(
+                        legacy, output,
+                        "zero force must bypass compact-plane quantization too"
+                    );
+                    assert_eq!(output, retained);
+                }
+                for (qp, step, strength) in [(30, 20.0, 0.625), (40, 64.0, 1.0)] {
+                    for deband in [false, true] {
+                        s.deband.enabled = deband;
+                        let (packed, output, retained) = run_quantized(
+                            ctx.clone(),
+                            s.clone(),
+                            &bytes,
+                            seed,
+                            native,
+                            Some(restore::level::Quantizer::h26x(
+                                restore::level::Codec::Hevc,
+                                qp,
+                            )),
+                        );
+                        assert_eq!(output, retained);
+                        let packed = packed.unwrap();
+                        let max = f64::from((1_u32 << depth) - 1);
+                        for (c, plane) in planes.iter().enumerate() {
+                            let [w, h] = if c == 0 {
+                                extent
+                            } else {
+                                extent.map(|v| v.div_ceil(2))
+                            };
+                            let mut reference =
+                                restore::clean(plane, w, h, depth, step, strength).unwrap();
+                            if deband {
+                                // The second pass reads the compact UNORM16 intermediate.
+                                let limit =
+                                    0.25 * step * strength * f64::from(1_u32 << (depth - 8));
+                                for (i, value) in reference.iter_mut().enumerate() {
+                                    *value = ((*value / max * 65535.0).round() / 65535.0 * max)
+                                        .clamp(plane[i] - limit, plane[i] + limit);
+                                }
+                                reference = restore::deband(
+                                    &reference,
+                                    w,
+                                    h,
+                                    depth,
+                                    seed,
+                                    Deband::for_transfer(s.color.transfer),
+                                )
+                                .unwrap();
+                            }
+                            for (i, &expected) in reference.iter().enumerate() {
+                                let (word, lane) = if c == 0 {
+                                    (
+                                        (i / w as usize) * w.div_ceil(2) as usize
+                                            + (i % w as usize) / 2,
+                                        (i % w as usize) % 2,
+                                    )
+                                } else {
+                                    ((extent[0].div_ceil(2) * extent[1]) as usize + i, c - 1)
+                                };
+                                let actual = f64::from((packed[word] >> (16 * lane)) & 65535)
+                                    / 65535.0
+                                    * max;
+                                let error = (actual - expected).abs() * 1023.0 / max;
+                                assert!(
+                                    error <= 0.0081,
+                                    "depth {depth}, native {native}, deband {deband}, plane {c}, pixel {i}: {error} codes10"
+                                );
+                                if !deband {
+                                    assert!(
+                                        (actual - plane[i]).abs()
+                                            <= 0.25
+                                                * step
+                                                * strength
+                                                * f64::from(1_u32 << (depth - 8))
+                                                + max / 131070.0
+                                                + 0.0002
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
+    let Some(ctx) =
+        guarded_device("shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames")
+    else {
+        return;
+    };
+    for depth in [8, 10] {
+        for transfer in [1, 16, 18] {
+            for extent in [[192u32, 64u32], [193, 65]] {
+                let seed = 0x123456789;
+                let (planes, bytes) = fixture(extent, depth);
+                let mut s = settings(extent, depth, true);
+                s.color.transfer = transfer;
+                for native in [false, true] {
+                    if native && extent.iter().any(|n| n % 2 != 0) {
+                        continue;
+                    }
+                    let (packed, encoded, retained) =
+                        run(ctx.clone(), s.clone(), &bytes, seed, native);
+                    assert_eq!(encoded, retained);
+                    let packed = packed.unwrap();
+                    for (c, plane) in planes.iter().enumerate() {
+                        let (w, h) = if c == 0 {
+                            (extent[0], extent[1])
+                        } else {
+                            (extent[0].div_ceil(2), extent[1].div_ceil(2))
+                        };
+                        let reference = restore::deband(
+                            plane,
+                            w,
+                            h,
+                            depth,
+                            seed,
+                            Deband::for_transfer(transfer),
+                        )
+                        .unwrap();
+                        for (i, &expected) in reference.iter().enumerate() {
+                            let (word, lane) = if c == 0 {
+                                (
+                                    (i / w as usize) * w.div_ceil(2) as usize
+                                        + (i % w as usize) / 2,
+                                    (i % w as usize) % 2,
+                                )
+                            } else {
+                                ((extent[0].div_ceil(2) * extent[1]) as usize + i, c - 1)
+                            };
+                            let value = ((packed[word] >> (16 * lane)) & 65535) as f64 / 65535.0;
+                            let codes = value * ((1u32 << depth) - 1) as f64;
+                            // UNORM16 contributes <=1023/(2*65535)=0.007806 codes;
+                            // FP32 adds <0.0002. Test in 10-bit codes for both depths.
+                            let error =
+                                (codes - expected).abs() * 1023.0 / ((1u32 << depth) - 1) as f64;
+                            assert!(
+                                error <= 0.0081,
+                                "depth {depth}, transfer {transfer}, native {native}, plane {c}, pixel {i}: error {error} codes10"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn disabled_restore_is_byte_exact_across_upload_retention_and_frame_seed() {
+    let Some(ctx) =
+        guarded_device("disabled_restore_is_byte_exact_across_upload_retention_and_frame_seed")
+    else {
+        return;
+    };
+    for depth in [8, 10] {
+        let extent = [192, 64];
+        let (_, bytes) = fixture(extent, depth);
+        let s = settings(extent, depth, false);
+        let (restored, expected, retained) = run(ctx.clone(), s.clone(), &bytes, 1, false);
+        assert!(restored.is_none());
+        assert_eq!(expected, retained);
+        let (restored, gpu, retained) = run(ctx.clone(), s, &bytes, u64::MAX, true);
+        assert!(restored.is_none());
+        assert_eq!(expected, gpu);
+        assert_eq!(expected, retained);
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn compact_scratch_is_consumed_before_scaling_reuses_its_allocation() {
+    let Some(ctx) =
+        guarded_device("compact_scratch_is_consumed_before_scaling_reuses_its_allocation")
+    else {
+        return;
+    };
+    let extent = [192, 64];
+    let (_, bytes) = fixture(extent, 10);
+    for output in [[96, 32], [384, 128]] {
+        let mut s = settings(extent, 10, true);
+        s.output = output;
+        s.canvas = output;
+        let (_, cpu, retained) = run(ctx.clone(), s.clone(), &bytes, 42, false);
+        assert_eq!(cpu, retained);
+        let (_, gpu, retained) = run(ctx.clone(), s, &bytes, 42, true);
+        assert_eq!(cpu, gpu);
+        assert_eq!(cpu, retained);
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn disabled_matches_legacy_sdr_bytes_for_every_eight_bit_luma_code() {
+    let Some(ctx) =
+        guarded_device("disabled_matches_legacy_sdr_bytes_for_every_eight_bit_luma_code")
+    else {
+        return;
+    };
+    for depth in [8, 10] {
+        let s = settings([16, 16], depth, false);
+        // Frozen pre-restore SDR behavior: neutral limited-range BT.1886 gray,
+        // no scale/tone compression/dither. All 256 luma codes, including foot-
+        // and headroom, quantize to round(clamp((Y-16)/219)*255).
+        let mut bytes = vec![];
+        let mut put = |v: u16| {
+            if depth == 8 {
+                bytes.push(v as u8)
+            } else {
+                bytes.extend_from_slice(&(v << 8).to_le_bytes())
+            }
+        };
+        for y in 0..256 {
+            put(y);
+        }
+        for _ in 0..128 {
+            put(128);
+        }
+        let expected: Vec<u8> = (0i32..256)
+            .flat_map(|y| {
+                let gray = ((y - 16).clamp(0, 219) * 255 + 109) / 219;
+                [gray as u8, gray as u8, gray as u8, 255]
+            })
+            .collect();
+        for native in [false, true] {
+            let (restored, actual, retained) = run(ctx.clone(), s.clone(), &bytes, 7, native);
+            assert!(restored.is_none());
+            assert_eq!(actual, expected);
+            assert_eq!(retained, expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn measured_grain_matches_av1_reference_after_chroma_and_empty_is_identity() {
+    let Some(ctx) =
+        guarded_device("measured_grain_matches_av1_reference_after_chroma_and_empty_is_identity")
+    else {
+        return;
+    };
+    use restore::grain::{self, Frame, Plane};
+    let extent = [96u32, 64u32];
+    let seed = 0x123456789;
+    for depth in [8, 10] {
+        let scale = f64::from(1u32 << (depth - 8));
+        let planes: [Vec<f64>; 3] =
+            std::array::from_fn(|p| vec![128.0 * scale; if p == 0 { 96 * 64 } else { 48 * 32 }]);
+        let f = Frame {
+            planes: std::array::from_fn(|p| Plane {
+                data: &planes[p],
+                width: if p == 0 { 96 } else { 48 },
+                height: if p == 0 { 64 } else { 32 },
+            }),
+            depth,
+            quantizer_step: None,
+        };
+        let mut model = grain::empty();
+        model.num_y_points = 2;
+        model.point_y_value[..2].copy_from_slice(&[0, 255]);
+        model.point_y_scaling[..2].copy_from_slice(&[24, 24]);
+        model.num_cb_points = 2;
+        model.point_cb_value[..2].copy_from_slice(&[0, 255]);
+        model.point_cb_scaling[..2].copy_from_slice(&[16, 16]);
+        model.num_cr_points = 2;
+        model.point_cr_value[..2].copy_from_slice(&[0, 255]);
+        model.point_cr_scaling[..2].copy_from_slice(&[20, 20]);
+        model.ar_coeffs_y_plus_128[3] = 160u8 as i8;
+        model.ar_coeffs_cb_plus_128[3] = 144u8 as i8;
+        model.ar_coeffs_cb_plus_128[4] = 144u8 as i8;
+        model.flags.set_overlap_flag(1);
+        let expected = grain::synthesize(&f, &model, grain::seed(seed)).unwrap();
+        // The original constant chroma reconstructs to itself. Grain is added
+        // afterwards on its native 4:2:0 lattice, never filtered by polar_uv.
+        let expanded: [Vec<f64>; 3] = std::array::from_fn(|p| {
+            (0..64)
+                .flat_map(|y| {
+                    let expected = &expected;
+                    (0..96).map(move |x| {
+                        if p == 0 {
+                            expected[0][y * 96 + x]
+                        } else {
+                            expected[p][(y / 2) * 48 + x / 2]
+                        }
+                    })
+                })
+                .collect()
+        });
+        let s = settings(extent, depth, false);
+        let transform = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+        let curve = rpv_image::tone::Curve::new(s.tone, s.source_peak_nits, s.target).unwrap();
+        let reference: Vec<u8> = (0..96 * 64)
+            .flat_map(|i| {
+                let signal = transform.ycbcr_to_rgb(std::array::from_fn(|p| expanded[p][i]));
+                let linear = transform.decode_rgb(signal).map(|n| curve.map_nits(n));
+                let rgb = transform
+                    .encode_rgb(linear)
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [rgb[0], rgb[1], rgb[2], 255]
+            })
+            .collect();
+        let bytes: Vec<u8> = if depth == 8 {
+            vec![128; 96 * 64 * 3 / 2]
+        } else {
+            (0..96 * 64 * 3 / 2)
+                .flat_map(|_| (512u16 << 6).to_le_bytes())
+                .collect()
+        };
+        for native in [false, true] {
+            let s = settings(extent, depth, false);
+            let (_, actual, retained) = run_grained(
+                ctx.clone(),
+                s.clone(),
+                &bytes,
+                seed,
+                native,
+                None,
+                (Some(&model), false),
+            );
+            let maximum = actual
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                maximum <= 1,
+                "AV1 synthesis depth={depth}, native={native}, max RGBA error={maximum}"
+            );
+            assert_eq!(actual, retained, "paused grain must not scintillate");
+            let (_, off, _) = run_grained(
+                ctx.clone(),
+                s.clone(),
+                &bytes,
+                seed,
+                native,
+                None,
+                (None, false),
+            );
+            assert_ne!(actual, off);
+            for (g, stream) in [(&grain::empty(), false), (&model, true)] {
+                let (_, identity, _) = run_grained(
+                    ctx.clone(),
+                    s.clone(),
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (Some(g), stream),
+                );
+                assert_eq!(identity, off, "empty/stream-grain identity");
+            }
+            for transfer in [16, 18] {
+                let mut hdr = s.clone();
+                hdr.color.transfer = transfer;
+                let (_, off, _) = run_grained(
+                    ctx.clone(),
+                    hdr.clone(),
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (None, false),
+                );
+                let (_, on, _) = run_grained(
+                    ctx.clone(),
+                    hdr,
+                    &bytes,
+                    seed,
+                    native,
+                    None,
+                    (Some(&model), false),
+                );
+                assert_eq!(on, off, "HDR bypass");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exact() {
+    let Some(ctx) = guarded_device(
+        "guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exact",
+    ) else {
+        return;
+    };
+    use restore::grain::{self, Frame, Plane};
+    use rpv_image::ChromaLocation::*;
+    let extent = [33u32, 25u32];
+    let cw = 17u32;
+    let seed = 0x123456789u64;
+    let mut worst = 0u8;
+    for depth in [8, 10] {
+        let scale = f64::from(1u32 << (depth - 8));
+        for (index, location) in [Left, Center, TopLeft, Top, BottomLeft, Bottom]
+            .into_iter()
+            .enumerate()
+        {
+            for mode in 0..4 {
+                let planes: [Vec<f64>; 3] = std::array::from_fn(|p| {
+                    let w = if p == 0 { 33 } else { 17 };
+                    let h = if p == 0 { 25 } else { 13 };
+                    (0..w * h)
+                        .map(|i| {
+                            let x = i % w;
+                            let y = i / w;
+                            scale
+                                * f64::from(match p {
+                                    0 if mode == 3 => 128,
+                                    0 => 80 + if x >= 16 { 92 } else { 0 } + (x / 4 + y / 4) % 4,
+                                    1 => (if x >= 8 { 166 } else { 90 }) + y % 3,
+                                    _ => (if x >= 8 { 105 } else { 151 }) + x % 2,
+                                })
+                        })
+                        .collect()
+                });
+                let mut bytes = vec![];
+                let mut put = |v: f64| {
+                    if depth == 8 {
+                        bytes.push(v as u8)
+                    } else {
+                        bytes.extend_from_slice(&((v as u16) << 6).to_le_bytes())
+                    }
+                };
+                for &v in &planes[0] {
+                    put(v);
+                }
+                for (&u, &v) in planes[1].iter().zip(&planes[2]) {
+                    put(u);
+                    put(v);
+                }
+                let mut s = settings(extent, depth, mode == 1 || mode == 2);
+                s.clean = mode == 1 || mode == 2;
+                s.chroma_guided = true;
+                s.color.chroma_location = Some(location);
+                // Exercise replacement of the separable path too.
+                if index % 2 == 1 && mode != 3 {
+                    s.filter = Filter::CatmullRom;
+                }
+                s.source.crop = [1, 1];
+                s.source.visible = [31, 23];
+                s.output = [31, 23];
+                s.canvas = s.output;
+                let mut model = grain::empty();
+                model.num_y_points = 2;
+                model.point_y_value[..2].copy_from_slice(&[0, 255]);
+                model.point_y_scaling[..2].copy_from_slice(&[24, 24]);
+                let model = (mode == 2).then_some(&model);
+                for native in [false, true] {
+                    let (compact, actual, retained) = run_grained(
+                        ctx.clone(),
+                        s.clone(),
+                        &bytes,
+                        seed,
+                        native,
+                        Some(restore::level::Quantizer::h26x(
+                            restore::level::Codec::Hevc,
+                            40,
+                        )),
+                        (model, false),
+                    );
+                    assert_eq!(
+                        actual, retained,
+                        "guided chroma must survive retention byte exactly"
+                    );
+                    if mode == 1 {
+                        let empty = grain::empty();
+                        let (without_grain, _, _) = run_grained(
+                            ctx.clone(),
+                            s.clone(),
+                            &bytes,
+                            seed,
+                            native,
+                            Some(restore::level::Quantizer::h26x(
+                                restore::level::Codec::Hevc,
+                                40,
+                            )),
+                            (Some(&empty), false),
+                        );
+                        assert_eq!(
+                            compact, without_grain,
+                            "the guide planes must not contain generic synthetic grain"
+                        );
+                    }
+                    // The earlier passes have their own CPU oracle. Read their compact
+                    // outputs to isolate reconstruction, including UNORM16 rounding.
+                    let restored: [Vec<f64>; 3] = if let Some(words) = compact {
+                        std::array::from_fn(|p| {
+                            let (w, h) = if p == 0 { (33, 25) } else { (17, 13) };
+                            (0..w * h)
+                                .map(|i| {
+                                    let x = i % w;
+                                    let y = i / w;
+                                    let (word, lane) = if p == 0 {
+                                        (words[(y * cw + x / 2) as usize], x % 2)
+                                    } else {
+                                        (words[(cw * 25 + y * cw + x) as usize], p as u32 - 1)
+                                    };
+                                    f64::from((word >> (lane * 16)) & 65535) / 65535.0
+                                        * f64::from((1u32 << depth) - 1)
+                                })
+                                .collect()
+                        })
+                    } else {
+                        planes.clone()
+                    };
+                    let uv: [Vec<f64>; 2] = std::array::from_fn(|p| {
+                        restore::chroma_guided(
+                            &restored[p + 1],
+                            &restored[0],
+                            extent,
+                            location,
+                            depth,
+                        )
+                        .unwrap()
+                    });
+                    let mut luma = restored[0].clone();
+                    let mut uv = uv;
+                    if let Some(model) = model {
+                        let frame = Frame {
+                            planes: std::array::from_fn(|p| Plane {
+                                data: &restored[p],
+                                width: if p == 0 { 33 } else { 17 },
+                                height: if p == 0 { 25 } else { 13 },
+                            }),
+                            depth,
+                            quantizer_step: None,
+                        };
+                        luma =
+                            grain::synthesize(&frame, model, grain::seed(seed)).unwrap()[0].clone();
+                    } else if mode == 1 {
+                        // The unchanged deband generator supplies the deferred grain.
+                        // These signals are away from clipping and above its amplitude cap.
+                        let noise: [Vec<f64>; 2] = std::array::from_fn(|p| {
+                            let [w, h] = if p == 0 { extent } else { [17, 13] };
+                            restore::deband(
+                                &vec![128.0 * scale; (w * h) as usize],
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::default(),
+                            )
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| v - 128.0 * scale)
+                            .collect()
+                        });
+                        for y in 0..25 {
+                            for x in 0..33 {
+                                let i = (y * 33 + x) as usize;
+                                luma[i] += noise[0][i];
+                                for plane in &mut uv {
+                                    plane[i] += noise[1][(y / 2 * 17 + x / 2) as usize];
+                                }
+                            }
+                        }
+                    }
+                    let transform = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+                    let curve =
+                        rpv_image::tone::Curve::new(s.tone, s.source_peak_nits, s.target).unwrap();
+                    let mut expected = vec![];
+                    for y in 1..24 {
+                        for x in 1..32 {
+                            let i = (y * 33 + x) as usize;
+                            let rgb = transform.ycbcr_to_rgb([luma[i], uv[0][i], uv[1][i]]);
+                            let linear = transform.decode_rgb(rgb).map(|v| curve.map_nits(v));
+                            let rgb = transform
+                                .encode_rgb(linear)
+                                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            expected.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        }
+                    }
+                    let error = actual
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        error <= 1,
+                        "depth={depth} location={location:?} mode={mode} native={native} error={error}"
+                    );
+                    worst = worst.max(error);
+                    if mode == 3 {
+                        let mut off = s.clone();
+                        off.chroma_guided = false;
+                        let (_, legacy, legacy_retained) =
+                            run(ctx.clone(), off, &bytes, seed, native);
+                        assert_eq!(actual, legacy, "flat luma must preserve legacy polar bytes");
+                        assert_eq!(actual, legacy_retained);
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "guided chroma: max RGBA error={worst}; 8/10-bit, six locations, odd crop, polar/separable, cleanup/deband, generic/measured grain, CPU/GPU/retained; flat legacy bytes exact"
+    );
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}

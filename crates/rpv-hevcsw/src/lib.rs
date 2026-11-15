@@ -210,7 +210,7 @@ impl Decoder {
                         crop,
                         refs_long,
                         color: color_of(&sps),
-                        metadata: metadata_of(&sps, picture.hdr),
+                        metadata: picture_metadata(&sps, &pps, &picture),
                     });
                     jobs.push(Job {
                         picture,
@@ -308,7 +308,7 @@ impl Decoder {
                     }
                     self.colors.insert(
                         picture.slot,
-                        (color_of(&sps), metadata_of(&sps, picture.hdr)),
+                        (color_of(&sps), picture_metadata(&sps, &pps, &picture)),
                     );
                     self.store.insert(
                         picture.slot,
@@ -714,6 +714,12 @@ fn color_of(sps: &rpv_hevc::syntax::Sps) -> ColorInfo {
             full_range: v.data.flags.video_full_range_flag() != 0,
         },
     )
+}
+
+fn picture_metadata(sps: &Sps, pps: &Pps, picture: &rpv_hevc::Picture) -> rpv_core::VideoMetadata {
+    let mut metadata = metadata_of(sps, picture.hdr);
+    metadata.quantizer = picture.quantizer(sps, pps);
+    metadata
 }
 
 fn metadata_of(sps: &Sps, hdr: rpv_core::hdr::HdrState) -> rpv_core::VideoMetadata {

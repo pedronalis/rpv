@@ -33,3 +33,21 @@ mod tables;
 mod transform;
 
 pub use decoder::Decoder;
+#[cfg(test)]
+mod compression_table_tests {
+    #[test]
+    fn picture_step_uses_every_native_ac_dequantizer() {
+        for depth in [8, 10, 12] {
+            for index in 0..=255 {
+                let q = rpv_core::Quantizer::indexed(rpv_core::QuantizerCodec::Av1, index, depth)
+                    .unwrap();
+                assert_eq!(
+                    q.step * f64::from(8_u32 << (depth - 8)),
+                    f64::from(
+                        crate::tables::AC_QLOOKUP[((depth - 8) / 2) as usize][usize::from(index)]
+                    )
+                );
+            }
+        }
+    }
+}

@@ -50,6 +50,19 @@ fn compile_one(source: &str, name: &str, fused: bool) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=tests/restore/legacy.wgsl");
+    compile(
+        &shader_source::specialized(
+            &shader_source::production(
+                &std::fs::read_to_string("src/kernels.wgsl").unwrap(),
+                include_str!("tests/restore/legacy.wgsl"),
+            ),
+            4,
+            1,
+        )
+        .replace("FORMAT", "rgba8unorm"),
+        "production-legacy-restore-oracle",
+    );
     println!("cargo:rerun-if-changed=src/kernels.wgsl");
     println!("cargo:rerun-if-changed=src/store.wgsl");
     compile(
@@ -58,6 +71,7 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=src/production.wgsl");
     println!("cargo:rerun-if-changed=shader_source.rs");
+    println!("cargo:rerun-if-changed=../rpv-vkvideo/src/grain.wgsl");
     let kernels = std::fs::read_to_string("src/kernels.wgsl").unwrap();
     let production = shader_source::production(
         &kernels,
@@ -76,7 +90,7 @@ fn main() {
             &format!("production-convert-{transfer}"),
         );
     }
-    for mode in [1, 2, 3, 5, 6, 7] {
+    for mode in [1, 2, 3, 5, 6, 7, 8, 9] {
         compile(
             &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),

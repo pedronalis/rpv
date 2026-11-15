@@ -750,8 +750,16 @@ mod tests {
                     return;
                 }
                 if self.gpu.is_none() {
-                    let mut gpu =
-                        Gpu::new(self.window.as_ref().unwrap(), false, false, false).unwrap();
+                    let mut gpu = Gpu::new(
+                        self.window.as_ref().unwrap(),
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    )
+                    .unwrap();
                     let original = gpu.device.clone();
                     gpu.device = unsafe {
                         ash::Device::load_with(
