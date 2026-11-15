@@ -171,6 +171,7 @@ impl Gpu {
         deband: bool,
         clean: bool,
         dering: bool,
+        denoise: bool,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -447,6 +448,7 @@ impl Gpu {
                 deband,
                 clean,
                 dering,
+                denoise,
                 grain,
                 chroma_guided,
                 ..Default::default()

@@ -1201,6 +1201,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::ImageDeband => &["Completa", "Só faixas", "Desligada"],
         Key::ImageClean
         | Key::ImageDering
+        | Key::ImageDenoise
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume => &["Ligado", "Desligado"],

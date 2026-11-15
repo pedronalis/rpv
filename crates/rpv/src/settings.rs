@@ -19,6 +19,7 @@ pub enum Key {
     ImageDeband,
     ImageClean,
     ImageDering,
+    ImageDenoise,
     ImageGrain,
     ImageChromaGuided,
     Hwdec,
@@ -31,13 +32,14 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 15] = [
+    pub const ALL: [Key; 16] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
         Key::ImageDeband,
         Key::ImageClean,
         Key::ImageDering,
+        Key::ImageDenoise,
         Key::ImageGrain,
         Key::ImageChromaGuided,
         Key::Hwdec,
@@ -58,6 +60,7 @@ impl Key {
             Key::ImageDeband => "image-deband",
             Key::ImageClean => "image-clean",
             Key::ImageDering => "image-dering",
+            Key::ImageDenoise => "image-denoise",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
             Key::Hwdec => "hwdec",
@@ -116,6 +119,8 @@ pub struct Settings {
     pub image_clean: bool,
     /// Stroke-contour cleanup; file only, outside the panel and its restoration row.
     pub image_dering: bool,
+    /// Light noise reducer; file only, outside the panel and its restoration row.
+    pub image_denoise: bool,
     /// Measured grain.
     pub image_grain: bool,
     /// Luma-guided chroma.
@@ -144,6 +149,7 @@ impl Default for Settings {
             image_deband: false,
             image_clean: false,
             image_dering: false,
+            image_denoise: false,
             image_grain: false,
             image_chroma_guided: false,
             hwdec: true,
@@ -210,6 +216,7 @@ impl Settings {
                 Key::ImageDeband => s.image_deband = flag(value).unwrap_or(s.image_deband),
                 Key::ImageClean => s.image_clean = flag(value).unwrap_or(s.image_clean),
                 Key::ImageDering => s.image_dering = flag(value).unwrap_or(s.image_dering),
+                Key::ImageDenoise => s.image_denoise = flag(value).unwrap_or(s.image_denoise),
                 Key::ImageGrain => s.image_grain = flag(value).unwrap_or(s.image_grain),
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
@@ -270,6 +277,7 @@ impl Settings {
             Key::ImageDeband => flag_text(self.image_deband).into(),
             Key::ImageClean => flag_text(self.image_clean).into(),
             Key::ImageDering => flag_text(self.image_dering).into(),
+            Key::ImageDenoise => flag_text(self.image_denoise).into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
@@ -322,6 +330,7 @@ impl Settings {
             },
             Key::ImageClean => off(self.image_clean),
             Key::ImageDering => off(self.image_dering),
+            Key::ImageDenoise => off(self.image_denoise),
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
             Key::Hwdec => off(self.hwdec),
@@ -352,6 +361,7 @@ impl Settings {
             }
             Key::ImageClean => self.image_clean = on,
             Key::ImageDering => self.image_dering = on,
+            Key::ImageDenoise => self.image_denoise = on,
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
             Key::Hwdec => self.hwdec = on,
@@ -649,6 +659,36 @@ mod tests {
         }
         assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
         assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDering));
+    }
+    #[test]
+    fn denoise_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_denoise);
+        assert_eq!(Key::from_name("image-denoise"), Some(Key::ImageDenoise));
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-denoise = {value} # opt in\nimage-quality=yes\n");
+            assert!(Settings::parse(&text).image_denoise);
+            let saved = super::rewrite(&text, &[(Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-denoise = {value} # opt in\n")));
+            assert!(Settings::parse(&saved).image_denoise);
+        }
+        assert!(
+            !Settings::parse("image-denoise=yes\nimage-denoise=no\nimage-denoise=invalid")
+                .image_denoise
+        );
+        // The row reads and writes exactly its own four keys.
+        let all = "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\nimage-chroma-guided=yes\n";
+        for denoise in ["", "image-denoise=yes\n"] {
+            let mut s = Settings::parse(&format!("{all}{denoise}"));
+            assert_eq!(s.active(Key::ImageDeband), 0);
+            let denoise_on = s.image_denoise;
+            s.choose(Key::ImageDeband, 2);
+            assert_eq!(s.image_denoise, denoise_on);
+            s.choose(Key::ImageDeband, 0);
+            assert_eq!(s.image_denoise, denoise_on);
+        }
+        assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
+        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDenoise));
     }
     #[test]
     fn grain_flag_is_opt_in_and_preserves_file_syntax() {

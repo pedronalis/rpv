@@ -12,6 +12,7 @@ pub struct Options {
     pub deband: bool,
     pub clean: bool,
     pub dering: bool,
+    pub denoise: bool,
     pub grain: bool,
     pub chroma_guided: bool,
 }
@@ -22,6 +23,7 @@ impl Default for Options {
             deband: false,
             clean: false,
             dering: false,
+            denoise: false,
             grain: false,
             chroma_guided: false,
         }
@@ -251,6 +253,7 @@ pub fn request_with(
             },
             clean: options.clean,
             dering: options.dering,
+            denoise: options.denoise,
             chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
