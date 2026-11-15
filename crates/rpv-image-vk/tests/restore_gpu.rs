@@ -19,6 +19,8 @@ use std::{
 
 #[path = "restore/captures.rs"]
 mod captures;
+#[path = "restore/contour.rs"]
+mod contour;
 #[path = "restore/legacy.rs"]
 mod legacy;
 #[path = "restore/proofs.rs"]
@@ -637,7 +639,7 @@ fn run_grained(
     assert_eq!(p.compression_strength(), 0.0);
     let allocation = p.allocated_bytes();
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 0.0, false)
+        p.prepare_frame(Input::Retained, seed, quantizer, 0.0, model.is_some())
             .unwrap();
     }
     unsafe {
@@ -648,7 +650,8 @@ fn run_grained(
     let compact = p
         .restored_buffer()
         .filter(|_| {
-            s.source.visible == s.output && (s.deband.enabled || (s.clean && strength > 0.0))
+            s.source.visible == s.output
+                && (s.deband.enabled || s.dering || (s.clean && strength > 0.0))
         })
         .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
@@ -710,7 +713,7 @@ fn run_grained(
     let restored = read_compact();
     let encoded = output.bytes();
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 10.0, false)
+        p.prepare_frame(Input::Retained, seed, quantizer, 10.0, model.is_some())
             .unwrap();
     }
     assert_eq!(p.compression_strength(), strength);

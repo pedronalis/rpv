@@ -20,10 +20,11 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
     let g = model();
     for depth in [8, 10] {
         let (_, bytes) = fixture([48, 32], depth);
-        for mask in 0..16 {
+        for mask in 0..32 {
             let mut s = settings([48, 32], depth, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
+            s.dering = mask & 16 != 0;
             let grain = (if mask & 8 != 0 { Some(&g) } else { None }, false);
             let q = Some(restore::level::Quantizer::h26x(
                 restore::level::Codec::Hevc,
@@ -37,7 +38,7 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
             assert_eq!(cpu, retained);
         }
     }
-    println!("all 16 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
+    println!("all 32 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
 }
 
 fn timed(
