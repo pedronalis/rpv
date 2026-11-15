@@ -183,6 +183,9 @@ def patches(s, k):
     return v.reshape(-1, k * k)
 
 
+CLAMP = True  # clamp every output to the min/max of its 3x3 source neighbourhood (the player's filter also clamps)
+
+
 def edi_2x(s, W, thr, k):
     """One pass: the four outputs of each source pixel from its kxk patch, bucket by bucket."""
     h, w = s.shape
@@ -198,7 +201,13 @@ def edi_2x(s, W, thr, k):
         if len(idx):
             y[idx] = x[idx] @ W[b].T.astype(np.float32)
     y += m
-    return y.reshape(h, w, 2, 2).transpose(0, 2, 1, 3).reshape(2 * h, 2 * w).astype(np.float64)
+    out = y.reshape(h, w, 2, 2).transpose(0, 2, 1, 3).reshape(2 * h, 2 * w).astype(np.float64)
+    if CLAMP:
+        box = np.ones((3, 3), np.uint8)
+        lo = cv2.erode(s, box, borderType=cv2.BORDER_REPLICATE)
+        hi = cv2.dilate(s, box, borderType=cv2.BORDER_REPLICATE)
+        out = np.clip(out, np.kron(lo, np.ones((2, 2))), np.kron(hi, np.ones((2, 2))))
+    return out
 
 
 # ---------------------------------------------------------------- metrics
@@ -547,6 +556,84 @@ def write_markdown(r):
     (OUT / "report.md").write_text("\n".join(L) + "\n")
 
 
+# ---------------------------------------------------------------- per-frame diagnosis
+def border_mse(a, b, m=8):
+    e = (np.clip(a, 0, 255) - b) ** 2
+    mask = np.zeros(e.shape, bool)
+    mask[:m], mask[-m:], mask[:, :m], mask[:, -m:] = True, True, True, True
+    return float(e[mask].mean()), float(e[~mask].mean())
+
+
+def diagnose():
+    """Per-frame rows for cases 1 and 3 plus loss hypotheses; merges into report.json (no re-fit)."""
+    t0 = time.time()
+    models = {k: load_weights(k) for k in KS}
+    rows, diag = [], []
+    for fi, p in enumerate(frame_list()):
+        full = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE).astype(np.float64)
+        ep, idx = int(p.name[2]), int(p.stem.split("_")[1])
+        cat = reduce_to(full, "catmull", 540, 960)
+        st, mu, _ = buckets_and_strength(cat)
+        thr = models[5][1]
+        lap = cv2.Laplacian(full, cv2.CV_64F)
+        flat = cv2.erode((cv2.GaussianBlur(np.abs(cv2.Sobel(full, cv2.CV_64F, 1, 0)), (9, 9), 0) < 2.0).astype(np.uint8), np.ones((5, 5)))
+        noise = float(lap[flat > 0].std()) if flat.sum() > 5000 else float("nan")
+        base = {"episode": ep, "frame": idx, "mean_luma": float(full.mean()),
+                "strong_share": float((st > thr["s"][1]).mean()), "flat_share": float(flat.mean()),
+                "flat_laplacian_std": noise}
+        jobs = [("1_clean_540_to_1080", f, reduce_to(full, f, 540, 960)) for f in REDUCTIONS]
+        jobs.append(("3_810_to_1080", "catmull", reduce_to(full, "catmull", 810, 1440)))
+        for case, f, s_in in jobs:
+            cur = current_2x(s_in) if case.startswith("1") else current_to(s_in, 1080, 1920)
+            row = dict(base, case=case, variant=f, current_psnr=psnr(cur, full))
+            for k in KS:
+                e = edi_2x(s_in, *models[k][:2], k)
+                if case.startswith("3"):
+                    e = resize_separable(e, "lanczos3", 1080, 1920)
+                row[f"k{k}_psnr"] = psnr(e, full)
+                row[f"k{k}_gain"] = row[f"k{k}_psnr"] - row["current_psnr"]
+                if k == 7:
+                    bc, ic = border_mse(cur, full)
+                    be, ie = border_mse(e, full)
+                    row.update(border_mse_cur=bc, interior_mse_cur=ic, border_mse_edi=be, interior_mse_edi=ie,
+                               out_of_range_share=float(((e < 0) | (e > 255)).mean()),
+                               unclipped_gain=float(10 * np.log10(np.mean((np.clip(cur, 0, 255) - full) ** 2) /
+                                                                  np.mean((e - full) ** 2))))
+            rows.append(row)
+        print(f"diagnose frame {fi + 1}/45 {time.time() - t0:.0f}s", flush=True)
+        (OUT / "progress.txt").write_text(f"diagnose {fi + 1}/45 {time.time() - t0:.0f}s\n")
+    sums = {}
+    for k in KS:
+        W = models[k][0]
+        raw = W.sum(axis=2)
+        # effective sum after the patch-mean form: weights act on (x - mean), so a constant stays constant
+        flat = edi_2x(np.full((32, 32), 123.0), *models[k][:2], k)
+        sums[f"k{k}"] = {"raw_min": float(raw.min()), "raw_max": float(raw.max()),
+                         "flat_image_max_error": float(np.abs(flat - 123.0).max())}
+    rep = json.load(open(OUT / "report.json"))
+    rep["per_frame"] = rows
+    rep["weight_sums"] = sums
+    json.dump(rep, open(OUT / "report.json", "w"), indent=1)
+    write_diagnosis(rep)
+
+
+def write_diagnosis(rep):
+    rows = rep["per_frame"]
+    L = ["", "## Per-frame losses (cases 1 and 3; best k=%d)" % rep["best_k"], ""]
+    for case in ("1_clean_540_to_1080", "3_810_to_1080"):
+        rs = sorted((r for r in rows if r["case"] == case), key=lambda r: r[f"k{rep['best_k']}_gain"])[:8]
+        L += [f"Worst 8, {case}:", "",
+              "| ep | frame | variant | mean luma | current PSNR | k5 PSNR | k7 PSNR | k7 gain | strong share | flat noise |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in rs:
+            L.append(f"| {r['episode']} | {r['frame']} | {r['variant']} | {r['mean_luma']:.1f} | {r['current_psnr']:.2f} | "
+                     f"{r['k5_psnr']:.2f} | {r['k7_psnr']:.2f} | {r['k7_gain']:+.2f} | {r['strong_share']:.3f} | "
+                     f"{r['flat_laplacian_std']:.2f} |")
+        L.append("")
+    (OUT / "report.md").write_text((OUT / "report.md").read_text().split("\n## Per-frame losses")[0].rstrip("\n") + "\n"
+                                   + "\n".join(L) + "\n")
+
+
 # ---------------------------------------------------------------- crops
 def crops():
     rep = json.load(open(OUT / "report.json"))
@@ -591,14 +678,66 @@ def crops():
     print(f"{len(chosen)} triptychs in {d} (current | edge-directed k={k} | original)")
 
 
+def crops_worst(name):
+    """4 triptychs (current | edge-directed | original) of the worst-loss regions; regions are fixed on the first call."""
+    rep = json.load(open(OUT / "report.json"))
+    k = rep["best_k"]
+    W, thr, _ = load_weights(k)
+    d = OUT / name
+    d.mkdir(parents=True, exist_ok=True)
+    reg_file = OUT / "crops-worst-regions.json"
+    if reg_file.exists():
+        regions = json.load(open(reg_file))
+    else:
+        regions, seen = [], set()
+        for case in ("3_810_to_1080", "1_clean_540_to_1080"):
+            rows = sorted((r for r in rep["per_frame"] if r["case"] == case), key=lambda r: r[f"k{k}_gain"])
+            n = 0
+            for r in rows:
+                if (case, r["episode"], r["frame"]) in seen:
+                    continue
+                seen.add((case, r["episode"], r["frame"]))
+                regions.append({"case": case, "episode": r["episode"], "frame": r["frame"], "variant": r["variant"]})
+                n += 1
+                if n == 2:
+                    break
+    out_regions = []
+    for g in regions:
+        full = cv2.imread(str(FRAMES / f"ep{g['episode']}_{g['frame']:02d}.png"), cv2.IMREAD_GRAYSCALE).astype(np.float64)
+        if g["case"].startswith("3"):
+            s_in = reduce_to(full, g["variant"], 810, 1440)
+            cur = current_to(s_in, 1080, 1920)
+            edi = resize_separable(edi_2x(s_in, W, thr, k), "lanczos3", 1080, 1920)
+        else:
+            s_in = reduce_to(full, g["variant"], 540, 960)
+            cur, edi = current_2x(s_in), edi_2x(s_in, W, thr, k)
+        if "y" not in g:
+            diff = (np.clip(edi, 0, 255) - full) ** 2 - (np.clip(cur, 0, 255) - full) ** 2
+            sc = cv2.boxFilter(diff, -1, (256, 256), normalize=True)
+            sc[:128] = sc[-128:] = -1e9
+            sc[:, :128] = sc[:, -128:] = -1e9
+            y, x = np.unravel_index(np.argmax(sc), sc.shape)
+            g["y"], g["x"] = int(y - 128), int(x - 128)
+        tri = [np.clip(a[g["y"]:g["y"] + 256, g["x"]:g["x"] + 256], 0, 255) for a in (cur, edi, full)]
+        cv2.imwrite(str(d / f"{g['case'][:1]}_ep{g['episode']}_f{g['frame']:02d}_{g['variant']}.png"),
+                    np.hstack(tri).round().astype(np.uint8))
+        out_regions.append(g)
+    json.dump(out_regions, open(reg_file, "w"))
+    print(f"{len(out_regions)} worst-region triptychs in {d} (current | edge-directed k={k} | original)")
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", nargs="?", default="all",
-                    choices=["all", "selfcheck", "frames", "fit", "eval", "crops", "polarcheck"])
+                    choices=["all", "selfcheck", "frames", "fit", "eval", "crops", "polarcheck", "diagnose", "crops-worst", "crops-worst-after"])
     ap.add_argument("--binary", help="polarcheck: built polar_ref binary")
     a = ap.parse_args()
     cmd = a.cmd
+    if cmd.startswith("crops-worst"):
+        return crops_worst(cmd)
+    if cmd == "diagnose":
+        return diagnose()
     if cmd == "polarcheck":
         return polarcheck(a.binary)
     steps = {"selfcheck": selfcheck, "frames": decode_frames, "fit": fit, "eval": evaluate, "crops": crops}
