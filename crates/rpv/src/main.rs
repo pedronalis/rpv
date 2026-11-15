@@ -19,6 +19,7 @@ struct Opts {
     image_deband: Option<bool>,
     image_clean: Option<bool>,
     image_grain: Option<bool>,
+    image_chroma_guided: Option<bool>,
     hdr: bool,
     log_timing: Option<String>,
     duration: Option<Duration>,
@@ -75,6 +76,7 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_deband = opts.image_deband.unwrap_or(false);
         settings.image_clean = opts.image_clean.unwrap_or(false);
         settings.image_grain = opts.image_grain.unwrap_or(false);
+        settings.image_chroma_guided = opts.image_chroma_guided.unwrap_or(false);
     }
     settings
 }
@@ -89,6 +91,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_deband: None,
         image_clean: None,
         image_grain: None,
+        image_chroma_guided: None,
         hdr: false,
         log_timing: None,
         duration: None,
@@ -113,6 +116,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-deband" => {
                 opts.image_quality = Some(true);
                 opts.image_deband = Some(true);
+            }
+            "--image-chroma-guided" => {
+                opts.image_quality = Some(true);
+                opts.image_chroma_guided = Some(true);
             }
             "--image-grain" => {
                 opts.image_quality = Some(true);
@@ -1098,6 +1105,7 @@ impl App {
                     self.settings.image_deband,
                     self.settings.image_clean,
                     self.settings.image_grain,
+                    self.settings.image_chroma_guided,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -2224,6 +2232,7 @@ impl ApplicationHandler for App {
             self.settings.image_deband,
             self.settings.image_clean,
             self.settings.image_grain,
+            self.settings.image_chroma_guided,
         ) {
             Ok(g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -2580,6 +2589,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod subtitle_clock_tests {
     use super::*;
+    #[test]
+    fn guided_chroma_cli_enables_quality_and_is_not_inherited_by_automated_runs() {
+        let opts = parse_args_from(["--image-chroma-guided".to_owned()].into_iter()).unwrap();
+        let settings = run_settings(Default::default(), &opts);
+        assert!(settings.image_chroma_guided && settings.image_quality);
+        let file = rpv::settings::Settings::parse("image-chroma-guided=yes\nimage-quality=yes");
+        let opts = parse_args_from(["--duration", "1"].map(str::to_owned).into_iter()).unwrap();
+        assert!(!run_settings(file.clone(), &opts).image_chroma_guided);
+        let opts = parse_args_from(std::iter::empty()).unwrap();
+        assert!(run_settings(file.clone(), &opts).image_chroma_guided);
+        let opts = parse_args_from(["--image-quality".to_owned()].into_iter()).unwrap();
+        assert!(!run_settings(file, &opts).image_chroma_guided);
+    }
     #[test]
     fn measured_grain_cli_opts_in_and_automated_quality_does_not_inherit_it() {
         let opts = parse_args_from(["--image-grain".to_owned()].into_iter()).unwrap();

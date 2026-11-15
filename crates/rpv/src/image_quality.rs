@@ -12,6 +12,7 @@ pub struct Options {
     pub deband: bool,
     pub clean: bool,
     pub grain: bool,
+    pub chroma_guided: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -20,6 +21,7 @@ impl Default for Options {
             deband: false,
             clean: false,
             grain: false,
+            chroma_guided: false,
         }
     }
 }
@@ -242,6 +244,7 @@ pub fn request_with(
                 ..Default::default()
             },
             clean: options.clean,
+            chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
             measure_peak: false,
@@ -307,6 +310,29 @@ mod tests {
             key.set_grain(Some(&g), 1.0, 1.0);
             assert!(key.grain.is_empty());
         }
+    }
+    #[test]
+    fn guided_chroma_option_reaches_the_graph_and_invalidates_retained_pixels() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let a = request(&f, [128, 128], 1).unwrap();
+        assert!(!a.settings.chroma_guided);
+        let b = request_with(
+            &f,
+            [128, 128],
+            1,
+            Options {
+                chroma_guided: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(b.settings.chroma_guided);
+        assert!(b.requires_pipeline(&a.settings));
+        let mut cache = Cache::default();
+        cache.submitted(a);
+        assert!(cache.needs_redraw(&b));
+        cache.submitted(b.clone());
+        assert!(!cache.needs_redraw(&b));
     }
     #[test]
     fn image_options_reach_the_graph_and_invalidate_cached_pixels() {

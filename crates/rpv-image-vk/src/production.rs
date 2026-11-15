@@ -252,6 +252,12 @@ impl Pipeline {
         ]);
         out.params[835] =
             u32::from(out.plan.settings.deband.enabled) | (u32::from(out.plan.settings.clean) << 1);
+        out.params[837] = u32::from(
+            out.plan.settings.chroma_guided
+                && s.subsampling == [1, 1]
+                && matches!(s.depth, 8 | 10)
+                && s.packing != Packing::Gbr,
+        );
         let restore = out.plan.restore_bytes() != 0;
         let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[

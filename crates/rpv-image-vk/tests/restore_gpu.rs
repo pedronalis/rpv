@@ -506,6 +506,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             ..Default::default()
         },
         clean: false,
+        chroma_guided: false,
         measure_peak: false,
     }
 }
@@ -1114,4 +1115,228 @@ fn measured_grain_matches_av1_reference_after_chroma_and_empty_is_identity() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exact() {
+    let Some(ctx) = guarded_device(
+        "guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exact",
+    ) else {
+        return;
+    };
+    use restore::grain::{self, Frame, Plane};
+    use rpv_image::ChromaLocation::*;
+    let extent = [33u32, 25u32];
+    let cw = 17u32;
+    let seed = 0x123456789u64;
+    let mut worst = 0u8;
+    for depth in [8, 10] {
+        let scale = f64::from(1u32 << (depth - 8));
+        for (index, location) in [Left, Center, TopLeft, Top, BottomLeft, Bottom]
+            .into_iter()
+            .enumerate()
+        {
+            for mode in 0..4 {
+                let planes: [Vec<f64>; 3] = std::array::from_fn(|p| {
+                    let w = if p == 0 { 33 } else { 17 };
+                    let h = if p == 0 { 25 } else { 13 };
+                    (0..w * h)
+                        .map(|i| {
+                            let x = i % w;
+                            let y = i / w;
+                            scale
+                                * f64::from(match p {
+                                    0 if mode == 3 => 128,
+                                    0 => 80 + if x >= 16 { 92 } else { 0 } + (x / 4 + y / 4) % 4,
+                                    1 => (if x >= 8 { 166 } else { 90 }) + y % 3,
+                                    _ => (if x >= 8 { 105 } else { 151 }) + x % 2,
+                                })
+                        })
+                        .collect()
+                });
+                let mut bytes = vec![];
+                let mut put = |v: f64| {
+                    if depth == 8 {
+                        bytes.push(v as u8)
+                    } else {
+                        bytes.extend_from_slice(&((v as u16) << 6).to_le_bytes())
+                    }
+                };
+                for &v in &planes[0] {
+                    put(v);
+                }
+                for (&u, &v) in planes[1].iter().zip(&planes[2]) {
+                    put(u);
+                    put(v);
+                }
+                let mut s = settings(extent, depth, mode == 1 || mode == 2);
+                s.clean = mode == 1 || mode == 2;
+                s.chroma_guided = true;
+                s.color.chroma_location = Some(location);
+                // Exercise replacement of the separable path too.
+                if index % 2 == 1 && mode != 3 {
+                    s.filter = Filter::CatmullRom;
+                }
+                s.source.crop = [1, 1];
+                s.source.visible = [31, 23];
+                s.output = [31, 23];
+                s.canvas = s.output;
+                let mut model = grain::empty();
+                model.num_y_points = 2;
+                model.point_y_value[..2].copy_from_slice(&[0, 255]);
+                model.point_y_scaling[..2].copy_from_slice(&[24, 24]);
+                let model = (mode == 2).then_some(&model);
+                for native in [false, true] {
+                    let (compact, actual, retained) = run_grained(
+                        ctx.clone(),
+                        s.clone(),
+                        &bytes,
+                        seed,
+                        native,
+                        Some(restore::level::Quantizer::h26x(
+                            restore::level::Codec::Hevc,
+                            40,
+                        )),
+                        (model, false),
+                    );
+                    assert_eq!(
+                        actual, retained,
+                        "guided chroma must survive retention byte exactly"
+                    );
+                    if mode == 1 {
+                        let empty = grain::empty();
+                        let (without_grain, _, _) = run_grained(
+                            ctx.clone(),
+                            s.clone(),
+                            &bytes,
+                            seed,
+                            native,
+                            Some(restore::level::Quantizer::h26x(
+                                restore::level::Codec::Hevc,
+                                40,
+                            )),
+                            (Some(&empty), false),
+                        );
+                        assert_eq!(
+                            compact, without_grain,
+                            "the guide planes must not contain generic synthetic grain"
+                        );
+                    }
+                    // The earlier passes have their own CPU oracle. Read their compact
+                    // outputs to isolate reconstruction, including UNORM16 rounding.
+                    let restored: [Vec<f64>; 3] = if let Some(words) = compact {
+                        std::array::from_fn(|p| {
+                            let (w, h) = if p == 0 { (33, 25) } else { (17, 13) };
+                            (0..w * h)
+                                .map(|i| {
+                                    let x = i % w;
+                                    let y = i / w;
+                                    let (word, lane) = if p == 0 {
+                                        (words[(y * cw + x / 2) as usize], x % 2)
+                                    } else {
+                                        (words[(cw * 25 + y * cw + x) as usize], p as u32 - 1)
+                                    };
+                                    f64::from((word >> (lane * 16)) & 65535) / 65535.0
+                                        * f64::from((1u32 << depth) - 1)
+                                })
+                                .collect()
+                        })
+                    } else {
+                        planes.clone()
+                    };
+                    let uv: [Vec<f64>; 2] = std::array::from_fn(|p| {
+                        restore::chroma_guided(
+                            &restored[p + 1],
+                            &restored[0],
+                            extent,
+                            location,
+                            depth,
+                        )
+                        .unwrap()
+                    });
+                    let mut luma = restored[0].clone();
+                    let mut uv = uv;
+                    if let Some(model) = model {
+                        let frame = Frame {
+                            planes: std::array::from_fn(|p| Plane {
+                                data: &restored[p],
+                                width: if p == 0 { 33 } else { 17 },
+                                height: if p == 0 { 25 } else { 13 },
+                            }),
+                            depth,
+                            quantizer_step: None,
+                        };
+                        luma =
+                            grain::synthesize(&frame, model, grain::seed(seed)).unwrap()[0].clone();
+                    } else if mode == 1 {
+                        // The unchanged deband generator supplies the deferred grain.
+                        // These signals are away from clipping and above its amplitude cap.
+                        let noise: [Vec<f64>; 2] = std::array::from_fn(|p| {
+                            let [w, h] = if p == 0 { extent } else { [17, 13] };
+                            restore::deband(
+                                &vec![128.0 * scale; (w * h) as usize],
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::default(),
+                            )
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| v - 128.0 * scale)
+                            .collect()
+                        });
+                        for y in 0..25 {
+                            for x in 0..33 {
+                                let i = (y * 33 + x) as usize;
+                                luma[i] += noise[0][i];
+                                for plane in &mut uv {
+                                    plane[i] += noise[1][(y / 2 * 17 + x / 2) as usize];
+                                }
+                            }
+                        }
+                    }
+                    let transform = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+                    let curve =
+                        rpv_image::tone::Curve::new(s.tone, s.source_peak_nits, s.target).unwrap();
+                    let mut expected = vec![];
+                    for y in 1..24 {
+                        for x in 1..32 {
+                            let i = (y * 33 + x) as usize;
+                            let rgb = transform.ycbcr_to_rgb([luma[i], uv[0][i], uv[1][i]]);
+                            let linear = transform.decode_rgb(rgb).map(|v| curve.map_nits(v));
+                            let rgb = transform
+                                .encode_rgb(linear)
+                                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            expected.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        }
+                    }
+                    let error = actual
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        error <= 1,
+                        "depth={depth} location={location:?} mode={mode} native={native} error={error}"
+                    );
+                    worst = worst.max(error);
+                    if mode == 3 {
+                        let mut off = s.clone();
+                        off.chroma_guided = false;
+                        let (_, legacy, legacy_retained) =
+                            run(ctx.clone(), off, &bytes, seed, native);
+                        assert_eq!(actual, legacy, "flat luma must preserve legacy polar bytes");
+                        assert_eq!(actual, legacy_retained);
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "guided chroma: max RGBA error={worst}; 8/10-bit, six locations, odd crop, polar/separable, cleanup/deband, generic/measured grain, CPU/GPU/retained; flat legacy bytes exact"
+    );
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

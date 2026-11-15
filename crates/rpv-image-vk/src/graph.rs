@@ -35,6 +35,7 @@ pub struct Settings {
     /// Legacy parameter carrier; production uses enabled and restore defaults.
     pub deband: rpv_image::noise::Deband,
     pub clean: bool,
+    pub chroma_guided: bool,
     pub measure_peak: bool,
 }
 #[derive(Debug)]
@@ -384,6 +385,7 @@ pub(crate) mod tests {
             dither: false,
             deband: Default::default(),
             clean: false,
+            chroma_guided: false,
             measure_peak: false,
         }
     }

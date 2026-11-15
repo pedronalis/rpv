@@ -170,6 +170,7 @@ impl Gpu {
         deband: bool,
         clean: bool,
         grain: bool,
+        chroma_guided: bool,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -444,6 +445,7 @@ impl Gpu {
                 deband,
                 clean,
                 grain,
+                chroma_guided,
                 ..Default::default()
             },
             quality_fma,

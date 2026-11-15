@@ -148,8 +148,16 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  avg*=0.25;
  if abs(res-avg)<=3.0*maximum/1000.0 {res=avg;}
  let grain=bitcast<f32>(params[42u]);
- if grain>0.0 {let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;res+=min(abs(res),grain*maximum/1000.0)*noise;}
+ if grain>0.0&&params[837u]==0u {let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;res+=min(abs(res),grain*maximum/1000.0)*noise;}
  return clamp(res/maximum,0.0,1.0);
+}
+// The same deband PCG sequence, deferred only for the guided path.
+fn deferred_deband_grain(at:vec2<u32>,value:f32)->f32 {
+ var state=at.x^(at.y*0x9e3779b9u)^params[11u]^(params[12u]*0x85ebca6bu);
+ let distance=restore_random(&state);let direction=restore_random(&state);
+ let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;
+ let maximum=f32((1u<<params[8u])-1u);let grain=bitcast<f32>(params[42u])*maximum/1000.0;
+ return clamp(value+min(abs(value),grain)*noise,0.0,maximum)-value;
 }
 fn restore_planes(at:vec2<u32>) {
  let size=vec2(params[0u],params[1u]);let x=at.x*2u;
@@ -519,7 +527,15 @@ fn polar_preload_uv(gid:vec2<u32>,local:u32) {
   tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
  }
 }
-fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {return tile_u[(y-origin.y)*16+(x-origin.x)];}
+fn guided_uv_at(tap:vec2<i32>)->vec2<f32> {
+ let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
+ let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
+ return vec2(sample_code(1u,xy.x,xy.y),sample_code(2u,xy.x,xy.y));
+}
+fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {
+ if params[837u]!=0u {return guided_uv_at(vec2(x,y));}
+ return tile_u[(y-origin.y)*16+(x-origin.x)];
+}
 fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let k=polar_table();let origin=polar_uv_origin(gid);
  let cx=(f32(pos.x)-bitcast<f32>(params[18u]))*0.5;let cy=(f32(pos.y)-bitcast<f32>(params[19u]))*0.5;
@@ -548,6 +564,55 @@ fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
   }
  }
  return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
+}
+// Nonnegative representation of the bounded polar baseline, range-weighted
+// continuously by restored luma. No synthetic grain participates in this guide.
+fn chroma_guide_at(pos:vec2<f32>)->f32 {
+ let xy=clamp(pos,vec2(0.0),vec2<f32>(vec2(params[0u]-1u,params[1u]-1u)));
+ let base=vec2<u32>(floor(xy));let frac=xy-vec2<f32>(base);
+ let next=min(base+vec2(1u),vec2(params[0u]-1u,params[1u]-1u));
+ let a=sample_code(0u,base.x,base.y);let b=sample_code(0u,next.x,base.y);
+ let c=sample_code(0u,base.x,next.y);let d=sample_code(0u,next.x,next.y);
+ return mix(mix(a,b,frac.x),mix(c,d,frac.x),frac.y);
+}
+fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
+ let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
+ let center=(vec2<f32>(pos)-offset)*0.5;let base=vec2<i32>(floor(center));
+ let reference=guided_uv_at(base);let k=polar_table();
+ var positive=0.0;var mean_delta=vec2(0.0);
+ var low=vec2(f32((1u<<params[8u])-1u));var high=vec2(0.0);
+ for(var j=-1;j<=2;j++) {
+  for(var i=-1;i<=2;i++) {
+   let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
+   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
+   let value=guided_uv_at(tap);let p=max(0.0,w);
+   mean_delta+=p*(value-reference);positive+=p;low=min(low,value);high=max(high,value);
+  }
+ }
+ let mean=reference+mean_delta/positive;
+ let legacy=clamp(polar_uv(gid,pos),low,high);
+ let extreme=select(low,high,legacy>=mean);
+ var alpha=vec2(0.0);
+ if extreme.x!=mean.x {alpha.x=clamp((legacy.x-mean.x)/(extreme.x-mean.x),0.0,1.0);}
+ if extreme.y!=mean.y {alpha.y=clamp((legacy.y-mean.y)/(extreme.y-mean.y),0.0,1.0);}
+ let guide_center=sample_code(0u,pos.x,pos.y);let sigma=4.0*f32(1u<<(params[8u]-8u));
+ let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
+ var psum=vec2(0.0);var ptotal=0.0;var esum=vec2(0.0);var etotal=vec2(0.0);var extrema=vec2(0.0);var flat=true;
+ for(var j=-1;j<=2;j++) {
+  for(var i=-1;i<=2;i++) {
+   let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
+   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
+   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));let value=guided_uv_at(tap);
+   let luma=chroma_guide_at(vec2<f32>(xy*2u)+offset);let distance=(guide_center-luma)/sigma;
+   let range=1.0/(1.0+distance*distance);flat=flat&&range==1.0;
+   let p=max(0.0,w)*range;let e=select(vec2(0.0),vec2(abs(w)),value==extreme);
+   psum+=p*(value-reference);ptotal+=p;esum+=e*range*(value-reference);etotal+=e*range;extrema+=e;
+  }
+ }
+ if flat {return legacy;}
+ let numerator=(vec2(1.0)-alpha)*psum/positive+alpha*esum/extrema;
+ let denominator=(vec2(1.0)-alpha)*ptotal/positive+alpha*etotal/extrema;
+ return clamp(reference+numerator/denominator,low,high);
 }
 // IPT intensity tone mapping with libplacebo's chroma hull gain
 // (rpv_image::tone::Curve::map_ipt). Words 214.. hold RGB<->LMS row-major.
@@ -630,8 +695,16 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   case 0u:{
    let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
    if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
+   else if params[837u]!=0u {let uv=chroma_guided(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
+    for(var plane=0;plane<3;plane++) {
+     let original=samples[plane].x+samples[plane].y;
+     let xy=select(pos/2u,pos,plane==0);
+     samples[plane]=wide_add(samples[plane],wide(deferred_deband_grain(xy,original)));
+    }
+   }
    if params[836u]!=0u {
     for(var plane=0;plane<3;plane++) {
      let original=samples[plane].x+samples[plane].y;
