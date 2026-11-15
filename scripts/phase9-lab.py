@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""GPU guard for the rpv restoration lab (lab/nn).
+
+  phase9-lab.py train <A|B|C|D>                 chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
+  phase9-lab.py status
+
+The trainer touches the GPU only while both real displays are dark, Pedro's player is not running, no timing
+proof is pending, no latch is set and the shared GPU lock is free. Any of those failing stops the trainer on a
+checkpoint (SIGINT, trainer saves) within STOP_GRACE seconds and exits 75; a later call resumes from the last
+valid checkpoint. A new Xid latches the fault and exits 3 (it never exits 75).
+Guard state (DPMS supervisor, timing lease, latches) lives only in the main checkout, found through git.
+"""
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+CHUNK_SECONDS = 15 * 60
+POLL_SECONDS = 2.0
+STOP_GRACE = 10.0
+EXIT_YIELD = 75
+EXIT_FAULT = 3
+LAB = ROOT / 'lab/nn'
+RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
+MODELS = ('A', 'B', 'C', 'D')
+
+
+def main_checkout():
+    common = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                            text=True, capture_output=True, check=True).stdout.strip()
+    return Path(common).parent
+
+
+MAIN = main_checkout()
+
+
+def load(name, path, main=MAIN):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # The guards read their state relative to ROOT: point them at the main checkout.
+    module.ROOT = main
+    return module
+
+
+phase3 = load('phase3', HERE / 'check-phase3-episode.py')
+offscreen = load('offscreen', HERE / 'phase7-offscreen-guard.py')
+offscreen.phase3.ROOT = MAIN
+cpu_guard = load('cpu_guard', HERE / 'cpu-proof-guard.py')
+cpu_guard.LOCK_ROOT = MAIN / 'target/cpu-proof-arbitration'
+GpuFault = offscreen.GpuFault
+LOCK = offscreen.LOCK
+PAUSE = MAIN / 'target/phase9/lab/PAUSE'
+OUT = ROOT / 'target/phase9/lab'
+
+
+class TrainerFailed(RuntimeError):
+    pass
+
+
+# ---- checkpoints -----------------------------------------------------------------------------------------
+
+def valid_state(path):
+    """torch.save zip: every member must pass its CRC."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return archive.testzip() is None
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def valid_safetensors(path):
+    """8-byte header length, JSON header, and the data section must end exactly at the end of the file."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as file:
+            head = file.read(8)
+            if len(head) != 8:
+                return False
+            length = int.from_bytes(head, 'little')
+            if length <= 0 or 8 + length > size:
+                return False
+            header = json.loads(file.read(length))
+        end = max([v['data_offsets'][1] for k, v in header.items() if k != '__metadata__'] or [0])
+        return 8 + length + end == size
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def checkpoint_files(experiment, iteration):
+    return [(experiment / 'models' / f'net_g_ema_{iteration}.safetensors', valid_safetensors),
+            (experiment / 'resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
+            (experiment / 'training_states' / f'{iteration}.state', valid_state)]
+
+
+def saved_iterations(experiment):
+    """Iterations with any checkpoint file on disk (a kill can leave only some of the three)."""
+    found = set()
+    for folder, pattern in (('training_states', r'(\d+)\.state'), ('models', r'net_g_ema_(\d+)\.safetensors'),
+                            ('resume_models', r'net_g_(\d+)\.safetensors')):
+        path = experiment / folder
+        if path.is_dir():
+            found.update(int(m.group(1)) for p in path.iterdir() if (m := re.fullmatch(pattern, p.name)))
+    return sorted(found)
+
+
+def checkpoint_ok(experiment, iteration):
+    return all(check(path) for path, check in checkpoint_files(experiment, iteration))
+
+
+def prepare_resume(experiment):
+    """Move every checkpoint newer than the last complete one aside, so the trainer's auto-resume cannot
+    pick a torn write. Returns the iteration it will resume from (0 = fresh start)."""
+    good = 0
+    for iteration in saved_iterations(experiment):
+        if checkpoint_ok(experiment, iteration):
+            good = iteration
+    quarantine = experiment / 'quarantine'
+    for iteration in saved_iterations(experiment):
+        if iteration > good or not checkpoint_ok(experiment, iteration):
+            quarantine.mkdir(exist_ok=True)
+            for path, _ in checkpoint_files(experiment, iteration):
+                if path.exists():
+                    path.replace(quarantine / f'{path.parent.name}-{path.name}')
+    return good
+
+
+def prune(experiment, keep=3, every=10000):
+    """Keep the last `keep` complete checkpoints and every `every`-th one; the rest only costs disk."""
+    done = [i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)]
+    for iteration in done[:-keep]:
+        if iteration % every:
+            for path, _ in checkpoint_files(experiment, iteration):
+                path.unlink(missing_ok=True)
+
+
+# ---- conditions ------------------------------------------------------------------------------------------
+
+class RealEnv:
+    """Everything the guard observes or does; tests replace it with fakes."""
+
+    def monitors(self):
+        return phase3.observe_physical_monitors()
+
+    def isolated_busy(self):
+        return phase3.isolated_busy()
+
+    def player_active(self):
+        return cpu_guard.desktop_player_active()
+
+    def timing_pending(self):
+        return cpu_guard.timing_pending(cpu_guard.LOCK_ROOT)
+
+    def latched(self):
+        return [p for p in (MAIN / 'target/GPU-XID-STOP', LOCK.parent / 'run/XID-ALERT') if p.exists()]
+
+    def paused(self):
+        return PAUSE.exists()
+
+    def acquire_lock(self):
+        lock = LOCK.open('a+')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return None
+        return lock
+
+    def kernel_watch(self):
+        return offscreen.KernelWatch()
+
+    now = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+    def start_trainer(self, config, lock, log):
+        return Trainer(config, lock, log)
+
+
+def unavailable(env):
+    """None when the GPU may be used, else the reason. Latches raise GpuFault: a human must clear them."""
+    latches = env.latched()
+    if latches:
+        raise GpuFault('latch present: ' + ', '.join(map(str, latches)))
+    if env.paused():
+        return 'pause requested'
+    try:
+        monitors = env.monitors()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return 'displays unobservable'
+    if not offscreen.dark_outputs(monitors):
+        return 'a display is lit'
+    if env.player_active():
+        return 'the player is running'
+    if env.timing_pending():
+        return 'a timing proof is pending'
+    if env.isolated_busy():
+        return 'the isolated Hyprland is busy'
+    return None
+
+
+# ---- the trainer process ---------------------------------------------------------------------------------
+
+class Trainer:
+    """The trainer inside its own scope: nice 19, four CPUs, a memory limit. The lock descriptor is inherited
+    so the lock outlives this guard if it is killed."""
+
+    def __init__(self, config, lock, log):
+        self.unit = 'rpv-phase9-lab-' + uuid.uuid4().hex + '.scope'
+        python = LAB / '.venv/bin/python'
+        command = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit=' + self.unit,
+                   '--property=CPUQuota=400%', '--property=MemoryMax=10G', '--property=MemorySwapMax=0',
+                   'nice', '-n', '19', 'taskset', '-c', '0-3',
+                   str(python), str(LAB / 'run_trainer.py'), '-opt', str(config), '--auto_resume']
+        self.log = open(log, 'ab')
+        self.child = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+                                      pass_fds=(lock.fileno(),), cwd=LAB / 'trainer')
+
+    def poll(self):
+        return self.child.poll()
+
+    def interrupt(self):
+        try:
+            self.child.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            pass
+
+    def kill(self):
+        subprocess.run(['systemctl', '--user', 'kill', '--signal=SIGKILL', '--kill-whom=all', self.unit],
+                       capture_output=True, timeout=5)
+        try:
+            self.child.kill()
+        except ProcessLookupError:
+            pass
+        self.child.wait(timeout=5)
+
+    def wait(self, timeout):
+        try:
+            return self.child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+
+def stop_trainer(env, child, grace=STOP_GRACE):
+    """SIGINT makes the trainer finish the iteration and save; SIGKILL after the grace. Returns True if graceful."""
+    child.interrupt()
+    deadline = env.now() + grace
+    while env.now() < deadline:
+        if child.poll() is not None:
+            return True
+        env.sleep(min(0.5, POLL_SECONDS))
+    child.kill()
+    return False
+
+
+# ---- one chunk -------------------------------------------------------------------------------------------
+
+def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUNK_SECONDS):
+    """Returns ('done'|'chunk'|'yield', detail). Raises GpuFault on a latch or a new Xid, TrainerFailed on a crash."""
+    reason = unavailable(env)
+    if reason:
+        return 'yield', reason
+    lock = env.acquire_lock()
+    if lock is None:
+        return 'yield', 'the GPU lock is held by another job'
+    child = None
+    try:
+        reason = unavailable(env)
+        if reason:
+            return 'yield', reason
+        watch = env.kernel_watch()
+        prepare_resume(experiment)
+        child = env.start_trainer(config, lock, log)
+        started = env.now()
+        while True:
+            env.sleep(POLL_SECONDS)
+            code = child.poll()
+            if code is not None:
+                break
+            try:
+                watch.check()
+            except GpuFault:
+                child.kill()
+                raise
+            reason = unavailable_or_kill(env, child)
+            if reason:
+                stop_trainer(env, child)
+                prepare_resume(experiment)
+                return 'yield', reason
+            if env.now() - started >= chunk_seconds:
+                stop_trainer(env, child)
+                prepare_resume(experiment)
+                return 'chunk', 'time slice used'
+        watch.check()
+        prepare_resume(experiment)
+        latest = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
+        if code == 0 and latest >= total_iterations:
+            return 'done', f'iteration {latest}'
+        if code == 0:
+            return 'chunk', f'trainer ended at {latest}'
+        raise TrainerFailed(f'trainer exited with {code}; last complete checkpoint {latest}')
+    finally:
+        prune(experiment)
+        lock.close()
+
+
+def unavailable_or_kill(env, child):
+    try:
+        return unavailable(env)
+    except GpuFault:
+        child.kill()
+        raise
+
+
+# ---- commands --------------------------------------------------------------------------------------------
+
+def ensure_links():
+    if not (LAB / 'trainer/train.py').exists():
+        raise SystemExit('trainer missing: run lab/nn/setup.sh')
+    RUNS.mkdir(parents=True, exist_ok=True)
+
+
+def config_path(model):
+    path = LAB / 'configs' / f'{model}.yml'
+    if not path.exists():
+        raise SystemExit(f'unknown model {model}')
+    return path
+
+
+def config_value(path, key):
+    return re.search(rf'^\s*{key}:\s*(\S+)', path.read_text(), re.M).group(1)
+
+
+def report(state, model, detail):
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f'{model}-last.json').write_text(json.dumps(dict(state=state, detail=detail,
+                                                            time=time.strftime('%Y-%m-%dT%H:%M:%S%z'))))
+
+
+def train(model, env=None, chunk_seconds=CHUNK_SECONDS):
+    env = env or RealEnv()
+    config = config_path(model)
+    total = int(config_value(config, 'total_iter'))
+    experiment = RUNS / f'rpv-{model}'
+    ensure_links()
+    log = RUNS / f'rpv-{model}.guard.log'
+    while True:
+        if max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0]) >= total:
+            print(f'{model}: done', flush=True)
+            return 0
+        try:
+            state, detail = run_chunk(env, config, experiment, total, log, chunk_seconds)
+        except GpuFault as fault:
+            print('GPU fault latched:', fault, file=sys.stderr)
+            report('fault', model, str(fault))
+            return EXIT_FAULT
+        except TrainerFailed as error:
+            print(error, file=sys.stderr)
+            report('failed', model, str(error))
+            return 1
+        report(state, model, detail)
+        print(f'{model}: {state} ({detail})', flush=True)
+        if state == 'done':
+            return 0
+        if state == 'yield':
+            return EXIT_YIELD
+
+
+def performance(log_text):
+    """it/s values the trainer printed; the first window includes start-up and is dropped."""
+    values = [float(v) for v in re.findall(r'performance:\s*([0-9.]+)\s*it/s', log_text)]
+    values = values[1:] or values
+    return sorted(values)[len(values) // 2] if values else None
+
+
+def flops():
+    result = subprocess.run([str(LAB / '.venv/bin/python'), str(LAB / 'macs.py')], text=True, capture_output=True,
+                            check=True, timeout=120)
+    return json.loads(result.stdout)
+
+
+def project(model, rate, iterations_flops):
+    """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio."""
+    hours, basis = {}, {}
+    for other in MODELS:
+        factor = iterations_flops[model] / iterations_flops[other]
+        hours[other] = round(100000 / (rate * factor) / 3600, 2)
+        basis[other] = 'measured' if other == model else 'estimate from the FLOPs ratio, not measured'
+    return hours, basis
+
+
+def measure(model, iterations, env=None):
+    env = env or RealEnv()
+    config = config_path(model)
+    name = f'rpv-{model}-measure-{int(time.time())}'
+    text = config.read_text()
+    text = re.sub(r'^name: .*$', f'name: {name}', text, flags=re.M)
+    text = re.sub(r'^(\s*total_iter:)\s*\d+', rf'\g<1> {iterations}', text, flags=re.M)
+    text = re.sub(r'^(\s*save_checkpoint_freq:)\s*\d+', rf'\g<1> {iterations}', text, flags=re.M)
+    ensure_links()
+    OUT.mkdir(parents=True, exist_ok=True)
+    effective = RUNS / f'{name}.yml'
+    effective.write_text(text)
+    log = RUNS / f'{name}.guard.log'
+    started = time.time()
+    try:
+        state, detail = run_chunk(env, effective, RUNS / name, iterations, log)
+    except (GpuFault, TrainerFailed) as error:
+        print('measurement failed:', error, file=sys.stderr)
+        return EXIT_FAULT if isinstance(error, GpuFault) else 1
+    if state != 'done':
+        print(f'measurement pending: {detail}')
+        return EXIT_YIELD
+    logs = [p.read_text(errors='replace') for p in (RUNS / name).glob('*.log')] or [log.read_text(errors='replace')]
+    rate = performance('\n'.join(logs)) or iterations / (time.time() - started)
+    hours, basis = project(model, rate, flops())
+    result = dict(model=model, iterations=iterations, iterations_per_second=round(rate, 3),
+                  projected_hours_for_100k=hours, projection_basis=basis)
+    (OUT / f'measure-{model}.json').write_text(json.dumps(result, indent=1))
+    print(json.dumps(result, indent=1))
+    return 0
+
+
+def status(env=None):
+    env = env or RealEnv()
+    for model in MODELS:
+        config = LAB / 'configs' / f'{model}.yml'
+        total = int(config_value(config, 'total_iter'))
+        experiment = RUNS / f'rpv-{model}'
+        good = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
+        last = OUT / f'{model}-last.json'
+        print(f'{model}: {good}/{total}', last.read_text() if last.exists() else '')
+    try:
+        reason = unavailable(env) or 'GPU free for the lab'
+    except GpuFault as fault:
+        reason = f'FAULT: {fault}'
+    print('now:', reason)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] not in ('train', 'measure', 'status'):
+        raise SystemExit(__doc__)
+    if argv[0] == 'status':
+        return status()
+    if len(argv) < 2 or argv[1] not in MODELS:
+        raise SystemExit('model must be one of A B C D')
+    if argv[0] == 'train':
+        return train(argv[1])
+    iterations = int(argv[argv.index('--iterations') + 1]) if '--iterations' in argv else 500
+    return measure(argv[1], iterations)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
