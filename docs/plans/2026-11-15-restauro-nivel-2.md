@@ -40,7 +40,7 @@ Branch `feat/restauro2`, worktree `~/dev/worktrees/rpv-restauro2`, base `main` 6
 | C | 1×, rival plana | `compact`, `scale: 1, num_feat: 16, num_conv: 6` |
 
 - Treino: L1 ou Charbonnier + MS-SSIM, sem GAN. Degradação: x264 CRF 20–32 e x265 CRF 22–34 em 4:2:0 8 bits, 30% recodificado duas vezes, redução com filtro sorteado (parte sem antialias, parte "falso HD"), alinhamento conferido por PSNR.
-- Dados: alvos = Blu-rays da biblioteca com passo médio ≤ 3 pela `rpv-compression-probe`; 3 episódios de anime e 1 filme ficam fora do treino para avaliar. Tudo em `/media/SSD/IA/rpv-nn/` com `manifest.json`, teto de 25 GB. Só leitura na biblioteca.
+- Dados: alvos = fontes da biblioteca com passo médio ≤ 3 pela `rpv-compression-probe`, medido arquivo a arquivo (Blu-ray ou master de streaming: passo 3 ≈ QP 13, quantização fora do alcance do olho nos dois casos; mudado em 15/11 porque só três títulos de Blu-ray do SSD passavam e o conjunto saiu com 12 de 14 fontes de uma série de 1978). 15 títulos das duas bibliotecas de anime, nenhum acima de 12% dos recortes, 10–15 mil recortes; levantamento em `target/phase9/lab/survey.json` da worktree do laboratório. O conjunto 2× é 1080p → 540p (a única geometria que uma rede de escala 2 aceita com alvo 1080p). 3 episódios de anime e 1 filme ficam fora do treino para avaliar. Tudo em `/media/SSD/IA/rpv-nn/` com `manifest.json`, teto de 25 GB. Só leitura na biblioteca.
 - Pesos instalados: `$PREFIX/share/rpv/models/rpv-restore{2x,1x}-anime-v1.rpvnn` (depois `rpv-restore1x-film-v1.rpvnn`), hashes em `crates/rpv-nn/models.sha256`.
 - Execução no player: uma vez por quadro da fonte, com um quadro de antecedência, em fatias de camadas que somam ≤ 2 ms por atualização da tela (custo por camada medido no arranque). Quadro cuja rede não fechou a tempo mostra o resultado clássico e conta em `nn_late`; nunca bloqueia a apresentação. Saída guardada por identidade do quadro (pausa e quadro retido iguais).
 - Quando liga (`auto`): 2× só com fonte ≤ 800 linhas, razão ≥ 1,5 e conteúdo anime; 1× em anime sempre, em filme só com força de compressão > 0 (remux intocado); HDR e memória de vídeo insuficiente caem no clássico. Conteúdo anime/filme decidido na varredura de fundo, calibrado em ≥ 20 arquivos com cada erro conferido; as chaves `anime`/`film` forçam.
@@ -86,5 +86,8 @@ Descartadas: média dos quadros repetidos (59–94% dos pixels idênticos entre 
 
 Teto US$ 110. Antes do plano: pesquisa US$ 13,49 (fora do teto, aprovada à parte com US$ 16). Somar aqui cada rodada.
 
-- Rodada 1 (etapa 2, Sonnet): em andamento, US$ 3,86 medidos às 16:20 de 15/11.
-- Rodada 2 (etapa 3 parte A, Sonnet, worktree `~/dev/worktrees/rpv-restauro2-lab`, branch `feat/restauro2-lab`): iniciada 16:30 de 15/11.
+- Rodada 1 (etapa 2, Sonnet, com uma devolução por custo de GPU): US$ 6,55 às 17:20 de 15/11, ainda aberta (espera a tela acordar para medir).
+- Rodada 2 (etapa 3 parte A, Sonnet, worktree `~/dev/worktrees/rpv-restauro2-lab`, branch `feat/restauro2-lab`): US$ 5,93 na entrega; devolvida às 17:25 com a revisão (rodada 4).
+- Rodada 3 (revisão Opus alto da guarda e dos dados, só leitura): US$ 4,02. Um bloqueador (o treinador sobrevive à morte da guarda e fica com a placa), nove itens de lista; trava, códigos de saída, retomada, ordem de canais, croma e alinhamento conferidos sem defeito.
+- Rodada 4 (correção da rodada 3 + conjunto de treino novo, mesmo executor Sonnet): iniciada 17:25 de 15/11.
+- Total medido às 17:20 de 15/11: US$ 16,50 de 110.
