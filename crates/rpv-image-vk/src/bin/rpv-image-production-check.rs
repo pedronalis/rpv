@@ -74,6 +74,7 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         deband: Default::default(),
         clean: false,
         dering: false,
+        denoise: false,
         chroma_guided: false,
         measure_peak: false,
     }

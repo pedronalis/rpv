@@ -20,11 +20,12 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
     let g = model();
     for depth in [8, 10] {
         let (_, bytes) = fixture([48, 32], depth);
-        for mask in 0..32 {
+        for mask in 0..64 {
             let mut s = settings([48, 32], depth, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
             s.dering = mask & 16 != 0;
+            s.denoise = mask & 32 != 0;
             let grain = (if mask & 8 != 0 { Some(&g) } else { None }, false);
             let q = Some(restore::level::Quantizer::h26x(
                 restore::level::Codec::Hevc,
@@ -38,7 +39,7 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
             assert_eq!(cpu, retained);
         }
     }
-    println!("all 32 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
+    println!("all 64 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
 }
 
 fn timed(
@@ -112,11 +113,14 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             ("all", 15),
             ("contour", 16),
             ("all_contour", 31),
+            ("denoise", 32),
+            ("all_denoise", 63),
         ] {
             let mut s = settings(extent, 10, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
             s.dering = mask & 16 != 0;
+            s.denoise = mask & 32 != 0;
             let mut p = Pipeline::new(
                 ctx.clone(),
                 Plan::new(s, bytes.len() as u64).unwrap(),

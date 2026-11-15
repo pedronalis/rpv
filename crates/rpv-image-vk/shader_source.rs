@@ -164,9 +164,25 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
     output.extend(operations.into_iter().flatten());
     output
 }
+/// The production shader for the noise-reducer stages (modes 11 and 12): the same text
+/// plus the denoise module, with the restore entry also taking those modes. Every other
+/// mode is built from the unmodified text, so its code is byte-for-byte what it was.
+pub fn with_denoise(production: &str) -> String {
+    let entry =
+        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        production.replace(
+            entry,
+            &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
+        ),
+        include_str!("src/denoise.wgsl"),
+    )
+}
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 11);
+    assert!(mode < 13);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))

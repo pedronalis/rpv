@@ -158,7 +158,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 11],
+    pipelines: [vk::Pipeline; 13],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -200,7 +200,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 11],
+            pipelines: [vk::Pipeline::null(); 13],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; parameter_count],
@@ -667,6 +667,8 @@ impl Pipeline {
                 shader!("production-pass-8"),
                 shader!("production-pass-9"),
                 shader!("production-pass-10"),
+                shader!("production-pass-11"),
+                shader!("production-pass-12"),
             ]
             .iter()
             .enumerate()
@@ -703,24 +705,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(66),
+                    .descriptor_count(78),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(44),
+                    .descriptor_count(52),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(11),
+                    .descriptor_count(13),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(11)
+                    .max_sets(13)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 11]),
+                    .set_layouts(&[self.descriptor_layout; 13]),
             )?;
         }
         Ok(())
@@ -901,13 +903,20 @@ impl Pipeline {
     fn dering_active(&self) -> bool {
         self.plan.settings.dering && self.plan.restore_bytes() != 0
     }
+    /// Like the contour: independent of the quantizer, so it runs at zero strength too.
+    fn denoise_active(&self) -> bool {
+        self.plan.settings.denoise && self.plan.restore_bytes() != 0
+    }
     fn restore_flags(&mut self) {
         let active = self.restore_active();
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
             | (u32::from(self.plan.settings.clean) << 1);
-        // Bit 2: the restored luma sits in compact region 0 (deband or contour last).
-        self.params[835] |= u32::from(self.params[835] & 1 != 0 || self.dering_active()) << 2;
+        // Bit 2: the restored luma sits in compact region 0 (deband, noise reducer or
+        // contour last).
+        self.params[835] |=
+            u32::from(self.params[835] & 1 != 0 || self.dering_active() || self.denoise_active())
+                << 2;
         self.params[837] = u32::from(
             active
                 && self.plan.settings.chroma_guided
@@ -915,11 +924,12 @@ impl Pipeline {
                 && matches!(s.depth, 8 | 10)
                 && s.packing != Packing::Gbr,
         );
-        // Stages run cleanup, contour, deband. The last active one writes region 0 and
-        // each earlier one the other region, so two regions serve all three.
+        // Stages run cleanup, contour, noise reducer, deband. The last active one writes
+        // region 0 and each earlier one the other region, so two regions serve all four.
         let stages = [
             self.clean_active(),
             self.dering_active(),
+            self.denoise_active(),
             self.params[835] & 1 != 0,
         ];
         let count = stages.iter().filter(|on| **on).count();
@@ -927,10 +937,15 @@ impl Pipeline {
             let before = stages[..index].iter().filter(|on| **on).count();
             u32::from((count - before) % 2 == 0)
         };
-        self.params[838] = u32::from(stages[1])
+        // Bit 0: a compact luma stage precedes deband (contour or noise reducer); bit 2 is
+        // the region of the one nearest to it. Bits 4 and 5 serve the noise reducer: the
+        // contour's own region and whether it ran.
+        self.params[838] = u32::from(stages[1] || stages[2])
             | (u32::from(stages[1] && self.dering_grain) << 1)
-            | (region(1) << 2)
-            | (region(0) << 3);
+            | (region(if stages[2] { 2 } else { 1 }) << 2)
+            | (region(0) << 3)
+            | (region(1) << 4)
+            | (u32::from(stages[1]) << 5);
     }
     fn descriptors(&self) {
         unsafe {
@@ -940,7 +955,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..11 {
+            for mode in 0..13 {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -1052,7 +1067,11 @@ impl Pipeline {
                     self.stage(cb, 9, extent);
                 }
                 if self.dering_active() {
-                    self.stage(cb, 10, extent);
+                    // Handing over to the noise reducer needs its own output region.
+                    self.stage(cb, if self.denoise_active() { 12 } else { 10 }, extent);
+                }
+                if self.denoise_active() {
+                    self.stage(cb, 11, extent);
                 }
                 if self.plan.settings.deband.enabled && self.restore_active() {
                     self.stage(cb, 8, extent);
@@ -1477,9 +1496,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 11],
+            pipelines: [vk::Pipeline::null(); 13],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 11],
+            sets: vec![vk::DescriptorSet::null(); 13],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1626,6 +1645,89 @@ mod tests {
         p.dering_grain = true;
         p.restore_flags();
         assert_eq!(p.params[838] & 0b111, 0);
+    }
+    #[test]
+    fn noise_reducer_runs_at_zero_compression_after_contour_and_before_deband() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        for mask in 0..8_u32 {
+            let (clean, dering, deband) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let mut s = p.plan.settings.clone();
+            s.denoise = true;
+            s.clean = clean;
+            s.dering = dering;
+            s.deband.enabled = deband;
+            p.plan = Plan::new(s, 0).unwrap();
+            for q in [
+                None,
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    40,
+                )),
+            ] {
+                p.prepare_compression(1, q, 0.0);
+                p.restore_flags();
+                let c = p.clean_active();
+                let d = deband && p.restore_active();
+                // (stage, mode) in order; the contour takes mode 12 when the reducer follows.
+                let mut chain = vec![];
+                if c {
+                    chain.push(9);
+                }
+                if dering {
+                    chain.push(12);
+                }
+                chain.push(11);
+                if d {
+                    chain.push(8);
+                }
+                // The last stage writes region 0 and neighbours alternate.
+                let region = |mode: u32| {
+                    let at = chain.iter().position(|m| *m == mode).unwrap();
+                    u32::from((chain.len() - 1 - at) % 2 == 1)
+                };
+                let word = p.params[838];
+                assert_eq!(word & 1, 1);
+                assert_eq!(word >> 2 & 1, region(11));
+                assert_eq!(word >> 5 & 1, u32::from(dering));
+                if c {
+                    assert_eq!(word >> 3 & 1, region(9));
+                }
+                if dering {
+                    assert_eq!(word >> 4 & 1, region(12));
+                }
+                // The restored luma is read from region 0 by the conversion.
+                assert_eq!(p.params[835] >> 2 & 1, 1);
+                let mut expected: Vec<_> = chain
+                    .iter()
+                    .map(|m| vk::Pipeline::from_raw(u64::from(*m) + 1))
+                    .collect();
+                expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                BINDS.with(|v| v.borrow_mut().clear());
+                unsafe {
+                    p.record_video(vk::CommandBuffer::null()).unwrap();
+                }
+                BINDS.with(|v| assert_eq!(*v.borrow(), expected, "mask {mask} q {}", q.is_some()));
+            }
+        }
+        // Switched off, no extra stage is recorded and the contour keeps mode 10.
+        let mut s = p.plan.settings.clone();
+        s.denoise = false;
+        s.dering = true;
+        s.clean = false;
+        s.deband.enabled = false;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.prepare_compression(1, None, 0.0);
+        p.restore_flags();
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
     fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
@@ -1789,7 +1891,7 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..11 {
+        for mode in 0..13 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
@@ -1825,7 +1927,7 @@ mod tests {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
-        for mode in 0..11 {
+        for mode in 0..13 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
             }
@@ -1833,7 +1935,7 @@ mod tests {
         BINDS.with(|calls| {
             assert_eq!(
                 *calls.borrow(),
-                (1..=11).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+                (1..=13).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
             )
         });
     }

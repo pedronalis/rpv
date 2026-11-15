@@ -21,6 +21,8 @@ use std::{
 mod captures;
 #[path = "restore/contour.rs"]
 mod contour;
+#[path = "restore/denoise.rs"]
+mod denoise;
 #[path = "restore/legacy.rs"]
 mod legacy;
 #[path = "restore/proofs.rs"]
@@ -532,6 +534,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         },
         clean: false,
         dering: false,
+        denoise: false,
         chroma_guided: false,
         measure_peak: false,
     }
@@ -651,7 +654,7 @@ fn run_grained(
         .restored_buffer()
         .filter(|_| {
             s.source.visible == s.output
-                && (s.deband.enabled || s.dering || (s.clean && strength > 0.0))
+                && (s.deband.enabled || s.dering || s.denoise || (s.clean && strength > 0.0))
         })
         .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
