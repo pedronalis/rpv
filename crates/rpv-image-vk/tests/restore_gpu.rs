@@ -397,9 +397,14 @@ fn submit(ctx: &Device, record: impl FnOnce(vk::CommandBuffer)) {
     }
 }
 fn upload(ctx: Arc<Device>, bytes: &[u8], depth: u8, extent: [u32; 2]) -> Vec<Image> {
-    let buffer = Buffer::new(ctx.clone(), bytes.len() as u64);
-    buffer.write(bytes);
     let wide = depth == 10;
+    let y_bytes = (extent[0] * extent[1]) as usize * if wide { 2 } else { 1 };
+    let uv_offset = y_bytes.next_multiple_of(4);
+    let mut staging = bytes[..y_bytes].to_vec();
+    staging.resize(uv_offset, 0);
+    staging.extend_from_slice(&bytes[y_bytes..]);
+    let buffer = Buffer::new(ctx.clone(), staging.len() as u64);
+    buffer.write(&staging);
     let images = vec![
         Image::new(
             ctx.clone(),
@@ -412,7 +417,7 @@ fn upload(ctx: Arc<Device>, bytes: &[u8], depth: u8, extent: [u32; 2]) -> Vec<Im
         ),
         Image::new(
             ctx.clone(),
-            [extent[0] / 2, extent[1] / 2],
+            [extent[0].div_ceil(2), extent[1].div_ceil(2)],
             if wide {
                 vk::Format::R16G16_UNORM
             } else {
@@ -442,19 +447,23 @@ fn upload(ctx: Arc<Device>, bytes: &[u8], depth: u8, extent: [u32; 2]) -> Vec<Im
                 image.handle,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
-                    .buffer_offset(if i == 0 {
-                        0
-                    } else {
-                        u64::from(extent[0] * extent[1]) * if wide { 2 } else { 1 }
-                    })
+                    .buffer_offset(if i == 0 { 0 } else { uv_offset as u64 })
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
                             .layer_count(1),
                     )
                     .image_extent(vk::Extent3D {
-                        width: extent[0] >> i,
-                        height: extent[1] >> i,
+                        width: if i == 0 {
+                            extent[0]
+                        } else {
+                            extent[0].div_ceil(2)
+                        },
+                        height: if i == 0 {
+                            extent[1]
+                        } else {
+                            extent[1].div_ceil(2)
+                        },
                         depth: 1,
                     })],
             );
