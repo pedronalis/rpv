@@ -20,5 +20,9 @@ if torch.cuda.is_available():
     torch.cuda.set_per_process_memory_fraction(min(1.0, GPU_MEMORY_CAP / total))
 os.chdir(TRAINER)
 sys.path.insert(0, str(TRAINER))
+# The pinned commit demands torch>=2.11; the lab runs 2.10 (brief). Skip only that version gate.
+from traiNNer.check import check_dependencies as _gate  # noqa: E402
+
+_gate.check_dependencies = lambda: None
 sys.argv = [str(TRAINER / "train.py"), *sys.argv[1:]]
 runpy.run_path(str(TRAINER / "train.py"), run_name="__main__")

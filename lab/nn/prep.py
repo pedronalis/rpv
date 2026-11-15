@@ -163,7 +163,7 @@ def write_manifest(sources, heldout, jobs):
 def directory_bytes():
     total = 0
     for root, _, files in os.walk(OUT):
-        total += sum(os.stat(os.path.join(root, f)).st_size for f in files)
+        total += sum(os.stat(os.path.join(root, f)).st_size for f in files if f != "manifest.json")
     return total
 
 

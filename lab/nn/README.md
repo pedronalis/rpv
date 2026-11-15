@@ -5,7 +5,7 @@ Code and configs only. No frame from the media library is ever committed or leav
 
 Trainer: traiNNer-redux (Apache-2.0), pinned at `686293190aca3e432a42b6155dbc94ea51c4bf9f`, cloned into the
 ignored directory `lab/nn/trainer`. Python 3.12, torch 2.10.0+cu128 through the uv project in this directory
-(the trainer declares torch>=2.11; it runs on 2.10 for the pilot). No wandb, no telemetry (`run_trainer.py`
+(the trainer declares torch>=2.11 and refuses to start otherwise; `run_trainer.py` skips only that version gate). No wandb, no telemetry (`run_trainer.py`
 disables them and caps GPU memory at 6 GiB).
 
 ## Commands (from the checkout root)
