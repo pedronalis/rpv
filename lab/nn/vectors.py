@@ -86,6 +86,13 @@ def op_cases():
         lambda x: torch.cat([x, torch.relu(x)], 1))
     add("concat3_1x1", ops + [{"op": "Concat", "in": ["input", "a", "b"], "out": "y"}], {}, (1, 3, 1, 1),
         lambda x: torch.cat([x, torch.relu(x), torch.tanh(x)], 1))
+    # six inputs (more than the four binding slots) with odd, different channel counts: 1, 3, 5, 2, 7, 3
+    cws = {f"c{n}": rand(f"concat6w{n}", n, 3, 1, 1) for n in (1, 5, 2, 7)}
+    six_ops = [conv_op("input", n, 3, int(n[1:]), 1, bias=False) for n in cws] + [ops[0]]
+    add("concat6_odd_9x7", six_ops + [{"op": "Concat", "in": ["c1", "input", "c5", "c2", "c7", "a"], "out": "y"}],
+        {n + ".w": w for n, w in cws.items()}, (1, 3, 9, 7),
+        lambda x: torch.cat([F.conv2d(x, cws["c1"]), x, F.conv2d(x, cws["c5"]), F.conv2d(x, cws["c2"]),
+                             F.conv2d(x, cws["c7"]), torch.relu(x)], 1))
     for r, shape in ((2, (1, 8, 7, 5)), (4, (1, 16, 3, 5)), (1, (1, 3, 4, 4))):
         add(f"shuffle_r{r}", [{"op": "PixelShuffle", "in": ["input"], "out": "y", "r": r}], {}, shape,
             lambda x, r=r: F.pixel_shuffle(x, r))

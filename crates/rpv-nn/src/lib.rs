@@ -305,6 +305,9 @@ impl Model {
                         small::<u8>(op, "pad", 0)?,
                         small::<u8>(op, "dilation", 1)?,
                     );
+                    if cin == 0 || cout == 0 {
+                        return Err(inv("Conv2d: zero channels"));
+                    }
                     if cin % groups != 0 || cout % groups != 0 {
                         return Err(inv("Conv2d: cin and cout must be divisible by groups"));
                     }

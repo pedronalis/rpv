@@ -28,7 +28,7 @@ const CONCAT: usize = 4;
 struct Dispatch {
     pipeline: usize,
     buffers: [usize; 6],
-    push: [u32; PUSH_WORDS],
+    push: [u8; PUSH_WORDS * 4],
     groups: [u32; 3],
     set: vk::DescriptorSet,
 }
@@ -155,8 +155,10 @@ fn build_steps(
         let (dst, a_buf) = (buf(v), buf(a));
         let grid = [ow.div_ceil(8), oh.div_ceil(8), oq];
         let one = |pipeline: usize, srcs: [usize; 4], words: &[u32]| {
-            let mut push = [0; PUSH_WORDS];
-            push[..words.len()].copy_from_slice(words);
+            let mut push = [0u8; PUSH_WORDS * 4];
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
             Dispatch {
                 pipeline,
                 buffers: [srcs[0], srcs[1], srcs[2], srcs[3], dst, weights],
@@ -470,7 +472,9 @@ impl Plan {
         self.steps.len()
     }
 
-    /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan).
+    /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan). A run clobbers
+    /// this buffer (it is recycled for intermediate activations); refill it before every run. It is never the
+    /// output buffer.
     pub fn input(&self) -> (vk::Buffer, u64) {
         self.input
     }
@@ -491,6 +495,9 @@ impl Plan {
     ///
     /// # Safety
     /// `cb` must be in the recording state on this plan's device; the plan must outlive its execution.
+    /// The barriers cover compute and transfer stages only: a caller that writes the input or reads the output
+    /// in any other stage adds its own barrier, and one that still reads the output while a later run rewrites
+    /// it waits for that read first.
     pub unsafe fn record(
         &mut self,
         cb: vk::CommandBuffer,
@@ -521,8 +528,13 @@ impl Plan {
                         &[dispatch.set],
                         &[],
                     );
-                    let bytes = dispatch.push.map(u32::to_le_bytes).concat();
-                    d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    d.cmd_push_constants(
+                        cb,
+                        self.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &dispatch.push,
+                    );
                     let [x, y, z] = dispatch.groups;
                     d.cmd_dispatch(cb, x, y, z);
                 }
@@ -634,6 +646,7 @@ impl Plan {
                 std::iter::once(0..n).collect()
             };
             let last = parts.len() - 1;
+            let mut cbs = Vec::new();
             for (i, part) in parts.into_iter().enumerate() {
                 let cb = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
@@ -664,14 +677,23 @@ impl Plan {
                     );
                 }
                 d.end_command_buffer(cb)?;
+                cbs.push(cb);
+            }
+            // Back to back, one fence after the last: the barrier at the end of the first half is what orders
+            // the second one.
+            for (i, cb) in cbs.iter().enumerate() {
+                let fence = if i == last {
+                    scratch.fence
+                } else {
+                    vk::Fence::null()
+                };
                 d.queue_submit(
                     queue,
-                    &[vk::SubmitInfo::default().command_buffers(&[cb])],
-                    scratch.fence,
+                    &[vk::SubmitInfo::default().command_buffers(&[*cb])],
+                    fence,
                 )?;
-                d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
-                d.reset_fences(&[scratch.fence])?;
             }
+            d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
             let ptr = d
                 .map_memory(stage_out.1, 0, self.output.1, vk::MemoryMapFlags::empty())?
                 .cast::<f32>();

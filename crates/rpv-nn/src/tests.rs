@@ -311,6 +311,8 @@ fn channel_rules() {
     reject("divisible by groups", |h| {
         h["ops"][0] = conv("x", "y1", 3, 4, 3, "w", json!("b"))
     });
+    reject("zero channels", |h| h["ops"][0]["cin"] = json!(0));
+    reject("zero channels", |h| h["ops"][0]["cout"] = json!(0));
     reject("but the input has", |h| h["ops"][0]["cin"] = json!(4));
     reject("but the input has", |h| h["input_channels"] = json!(4));
     reject(
@@ -372,10 +374,11 @@ fn plan_of_the_base_model() {
         vec![[3, 6, 10], [4, 6, 10], [4, 6, 10], [4, 6, 10]]
     );
     assert_eq!(p.output_shape, [4, 6, 10]);
-    // 60 pixels x 1 vec4 x 16 bytes; y2 reuses the input buffer, y3 the buffer of y1.
-    assert_eq!(p.buffer_bytes, vec![960, 960]);
-    assert_eq!(p.buffer_of, vec![0, 1, 0, 1]);
-    assert_eq!(p.total_bytes, 1920);
+    // 60 pixels x 1 vec4 x 16 bytes; y2 reuses the input buffer; the output y3 has a
+    // buffer of its own.
+    assert_eq!(p.buffer_bytes, vec![960, 960, 960]);
+    assert_eq!(p.buffer_of, vec![0, 1, 0, 2]);
+    assert_eq!(p.total_bytes, 2880);
     // channels pad to a multiple of 4
     assert_eq!(
         super::plan::tensor_bytes([5, 2, 3]).unwrap(),
@@ -389,13 +392,13 @@ fn plan_errors_are_not_panics() {
     assert!(matches!(m.plan([0, 5], NN_BUDGET), Err(Error::Invalid(_))));
     assert!(matches!(m.plan([5, 0], NN_BUDGET), Err(Error::Invalid(_))));
     assert!(matches!(
-        m.plan([10, 6], 1919),
+        m.plan([10, 6], 2879),
         Err(Error::TooLarge {
-            needed: 1920,
-            budget: 1919
+            needed: 2880,
+            budget: 2879
         })
     ));
-    assert!(m.plan([10, 6], 1920).is_ok());
+    assert!(m.plan([10, 6], 2880).is_ok());
     assert!(m.plan([u32::MAX, u32::MAX], NN_BUDGET).is_err());
     // 1x1 input through a 3x3 conv without padding
     let nopad = model_with(|h| h["ops"][0]["pad"] = json!(0));
@@ -482,6 +485,14 @@ fn assert_plan_sane(m: &Model, p: &super::plan::Layout) {
         }
     }
     assert_eq!(p.total_bytes, p.buffer_bytes.iter().sum::<u64>());
+    // The model output owns its buffer: no other value, the input included, ever lives in it.
+    let out = p.buffer_of[m.output];
+    for (v, &b) in p.buffer_of.iter().enumerate() {
+        assert!(
+            v == m.output || b != out,
+            "value {v} lives in the output buffer"
+        );
+    }
 }
 
 #[test]
@@ -526,7 +537,7 @@ fn dims(v: &Value) -> Vec<u32> {
 fn every_vector_parses_and_shapes_match() {
     let (dir, idx) = index();
     let vectors = idx["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 45);
+    assert_eq!(vectors.len(), 46);
     for v in vectors {
         let name = v["name"].as_str().unwrap();
         let bytes = std::fs::read(dir.join(v["model"].as_str().unwrap())).unwrap();

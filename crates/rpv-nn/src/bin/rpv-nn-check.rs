@@ -2,8 +2,9 @@
 //!   phase3-screen-guard.py env nice -n 19 <bin> ops --precision fp32 --vectors <dir> --report <json>
 //!   rpv-nn-check model <file.rpvnn> --input <f32> --expect <f32> --size <W>x<H>
 //!   rpv-nn-check time <file.rpvnn> --size <W>x<H>
-//! `RPV_NN_VALIDATE=1` loads the Vulkan validation layer and counts its warnings and errors.
-use ash::vk;
+//! `RPV_NN_VALIDATE=1` loads the Vulkan validation layer with synchronization validation; any warning or
+//! error it reports makes the run exit non-zero.
+use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use rpv_nn::{Error, Model, NN_BUDGET, Plan, Precision, sha256};
 use serde_json::{Value, json};
@@ -85,13 +86,20 @@ fn open_gpu() -> Res<Arc<Gpu>> {
     unsafe {
         let entry = ash::Entry::load()?;
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+        let extensions = [
+            ash::ext::debug_utils::NAME.as_ptr(),
+            ash::ext::validation_features::NAME.as_ptr(),
+        ];
+        let enabled = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut features =
+            vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled);
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let mut info = vk::InstanceCreateInfo::default().application_info(&app);
         if validate {
             info = info
                 .enabled_layer_names(&layers)
-                .enabled_extension_names(&extensions);
+                .enabled_extension_names(&extensions)
+                .push(&mut features);
         }
         let instance = entry.create_instance(&info, None)?;
         let physicals = instance.enumerate_physical_devices()?;
@@ -217,12 +225,27 @@ fn compare(got: &[f32], want: &[f32]) -> (f64, f64, bool) {
         let e = f64::from((g - w).abs());
         // NaN fails the gate.
         ok &= e <= 1e-4 * f64::from(w.abs()) + 1e-5;
-        abs = abs.max(e);
+        // `f64::max` drops a NaN; keep it so the report shows it.
+        abs = if e.is_nan() || abs.is_nan() {
+            f64::NAN
+        } else {
+            abs.max(e)
+        };
         if w.abs() >= 1e-3 {
-            rel = rel.max(e / f64::from(w.abs()));
+            let r = e / f64::from(w.abs());
+            rel = if r.is_nan() || rel.is_nan() {
+                f64::NAN
+            } else {
+                rel.max(r)
+            };
         }
     }
     (abs, rel, ok)
+}
+
+/// A figure for the JSON report: a NaN is written as the string "NaN" (JSON has no NaN).
+fn figure(x: f64) -> Value {
+    if x.is_nan() { json!("NaN") } else { json!(x) }
 }
 
 fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
@@ -234,6 +257,7 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let mut all_ok = true;
     let mut rows = Vec::new();
+    let mut figures = Vec::new();
     let vectors = index["vectors"].as_array().ok_or("index: vectors")?;
     for (n, v) in vectors.iter().enumerate() {
         let name = v["name"].as_str().ok_or("name")?;
@@ -269,9 +293,10 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             if ok { "pass" } else { "FAIL" }
         );
         all_ok &= ok;
+        figures.push((abs, rel));
         rows.push(
-            json!({"name": name, "split_submission": n % 2 == 1, "max_abs_error": abs,
-            "max_rel_error": rel, "pass": ok}),
+            json!({"name": name, "split_submission": n % 2 == 1, "max_abs_error": figure(abs),
+            "max_rel_error": figure(rel), "pass": ok}),
         );
     }
 
@@ -288,7 +313,9 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         rejects.push(json!({"name": name, "refused": refused}));
     }
 
-    // A budget of 1 MiB on a network vector.
+    // Budgets on a network vector: 1 MiB trips the activation check in `Model::plan`; one byte under the real
+    // allocation total (the sum of the buffers' `VkMemoryRequirements`) is above every activation total and so
+    // trips only the allocation check, which the error's `needed` tells apart.
     let net = vectors
         .iter()
         .find(|v| v["kind"] == "network")
@@ -310,6 +337,27 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         if budget_refused { "pass" } else { "FAIL" }
     );
     all_ok &= budget_refused;
+    let allocated = Plan::new(
+        owner.clone(),
+        &model,
+        [1920, 1080],
+        Precision::Fp32,
+        NN_BUDGET,
+    )
+    .map(|p| p.allocated_bytes());
+    let allocation_refused = match &allocated {
+        Ok(total) => matches!(
+            Plan::new(owner.clone(), &model, [1920, 1080], Precision::Fp32, total - 1),
+            Err(Error::TooLarge { needed, .. }) if needed == *total
+        ),
+        Err(_) => false,
+    };
+    println!(
+        "{} budget one byte under the allocation total refused by the allocation check ({:?} bytes allocated)",
+        if allocation_refused { "pass" } else { "FAIL" },
+        allocated.as_ref().ok()
+    );
+    all_ok &= allocation_refused;
 
     let self_test = Plan::self_test(owner.clone(), gpu.queue, gpu.family);
     println!(
@@ -323,14 +371,16 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         println!("validation findings: {findings}");
         all_ok &= findings == 0;
     }
-    let worst_abs = rows
-        .iter()
-        .filter_map(|r| r["max_abs_error"].as_f64())
-        .fold(0.0, f64::max);
-    let worst_rel = rows
-        .iter()
-        .filter_map(|r| r["max_rel_error"].as_f64())
-        .fold(0.0, f64::max);
+    let worst = |pick: fn(&(f64, f64)) -> f64| {
+        figures.iter().map(pick).fold(0.0, |a: f64, x| {
+            if a.is_nan() || x.is_nan() {
+                f64::NAN
+            } else {
+                a.max(x)
+            }
+        })
+    };
+    let (worst_abs, worst_rel) = (worst(|f| f.0), worst(|f| f.1));
     std::fs::write(
         option(args, "--report")?,
         serde_json::to_string_pretty(&json!({
@@ -341,11 +391,13 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             "validation_findings": findings,
             "passed": rows.iter().filter(|r| r["pass"] == true).count(),
             "total": rows.len(),
-            "worst_abs_error": worst_abs,
-            "worst_rel_error": worst_rel,
+            "worst_abs_error": figure(worst_abs),
+            "worst_rel_error": figure(worst_rel),
             "vectors": rows,
             "reject": rejects,
             "budget_refused": budget_refused,
+            "allocation_budget_refused": allocation_refused,
+            "allocated_bytes_1080p": allocated.as_ref().ok(),
             "self_test": match &self_test {
                 Ok(e) => json!({"pass": true, "max_abs_error": e}),
                 Err(e) => json!({"pass": false, "error": format!("{e}")}),
@@ -526,5 +578,11 @@ fn main() {
         eprintln!("error: {e}");
         2
     });
+    // Any validation message fails the run, whichever command ran.
+    let code = if code == 0 && FINDINGS.load(Ordering::Relaxed) > 0 {
+        1
+    } else {
+        code
+    };
     std::process::exit(code);
 }

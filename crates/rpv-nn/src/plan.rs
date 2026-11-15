@@ -120,7 +120,8 @@ impl Model {
             output_shape[2] = output_shape[2].min(mul(width, self.scale)?);
         }
 
-        // Buffers: an op's output never shares a buffer with its inputs; a buffer is reused once the last
+        // Buffers: an op's output never shares a buffer with its inputs, and the model output never shares one at
+        // all; a buffer is reused once the last
         // reader of its value has run.
         let death = self.death_steps();
         let bytes: Vec<u64> = shapes
@@ -133,12 +134,17 @@ impl Model {
         for step in 0..self.nodes.len() {
             let v = step + 1;
             let need = bytes[v];
-            let pick = free
-                .iter()
-                .copied()
-                .filter(|&b| buffer_bytes[b] >= need)
-                .min_by_key(|&b| buffer_bytes[b])
-                .or_else(|| free.iter().copied().max_by_key(|&b| buffer_bytes[b]));
+            // The model output always gets a buffer of its own (never recycled, never recycled into), so a
+            // caller can read a frame's output while the next input is uploaded.
+            let pick = if v == self.output {
+                None
+            } else {
+                free.iter()
+                    .copied()
+                    .filter(|&b| buffer_bytes[b] >= need)
+                    .min_by_key(|&b| buffer_bytes[b])
+                    .or_else(|| free.iter().copied().max_by_key(|&b| buffer_bytes[b]))
+            };
             let b = match pick {
                 Some(b) => {
                     free.retain(|&f| f != b);
