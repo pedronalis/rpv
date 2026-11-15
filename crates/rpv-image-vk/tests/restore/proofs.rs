@@ -40,12 +40,21 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
     println!("all 16 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
 }
 
-fn timed(ctx: &Device, p: &mut Pipeline, queries: vk::QueryPool) -> [f64; 3] {
+fn timed(
+    ctx: &Device,
+    p: &mut Pipeline,
+    queries: vk::QueryPool,
+    legacy: Option<&super::legacy::Legacy>,
+) -> [f64; 3] {
     unsafe {
         submit(ctx, |cb| {
             ctx.device.cmd_reset_query_pool(cb, queries, 0, 7);
             p.record_video_timed(cb, Some(queries)).unwrap();
-            p.record_encode(cb).unwrap();
+            if let Some(legacy) = legacy {
+                legacy.record(cb);
+            } else {
+                p.record_encode(cb).unwrap();
+            }
             ctx.device
                 .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, queries, 5);
         });
@@ -123,11 +132,14 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
                 .unwrap();
                 p.set_grain(mask & 8 != 0, Some(&g), false).unwrap();
             }
+            let legacy = (mask == 0).then(|| super::legacy::Legacy::new(ctx.clone(), &p, true, 42));
             let start = std::time::Instant::now();
             while start.elapsed().as_secs_f64() < 0.6 {
-                timed(&ctx, &mut p, queries);
+                timed(&ctx, &mut p, queries, legacy.as_ref());
             }
-            let mut samples: Vec<_> = (0..40).map(|_| timed(&ctx, &mut p, queries)).collect();
+            let mut samples: Vec<_> = (0..40)
+                .map(|_| timed(&ctx, &mut p, queries, legacy.as_ref()))
+                .collect();
             samples.sort_by(|a, b| a[0].total_cmp(&b[0]));
             let median = samples[samples.len() / 2];
             if mask == 0 {
@@ -137,7 +149,7 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             let mut row = serde_json::json!({"conversion_restore_ms": median[0], "pipeline_ms":median[1], "encode_ms":median[2], "added_restore_ms":added, "samples":samples});
             if mask == 15 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let idle = timed(&ctx, &mut p, queries);
+                let idle = timed(&ctx, &mut p, queries, None);
                 row["after_idle_2s"] = serde_json::json!({"conversion_restore_ms":idle[0], "pipeline_ms":idle[1], "conservative_restore_ms":(idle[0]-base).max(0.0)});
             }
             println!(

@@ -50,6 +50,11 @@ fn compile_one(source: &str, name: &str, fused: bool) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=tests/restore/legacy.wgsl");
+    compile(
+        include_str!("tests/restore/legacy.wgsl"),
+        "legacy-restore-oracle",
+    );
     println!("cargo:rerun-if-changed=src/kernels.wgsl");
     println!("cargo:rerun-if-changed=src/store.wgsl");
     compile(

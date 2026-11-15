@@ -17,6 +17,10 @@ use std::{
     },
 };
 
+#[path = "restore/captures.rs"]
+mod captures;
+#[path = "restore/legacy.rs"]
+mod legacy;
 #[path = "restore/proofs.rs"]
 mod proofs;
 
@@ -312,7 +316,12 @@ impl Image {
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED),
+                        .usage(
+                            vk::ImageUsageFlags::TRANSFER_DST
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::STORAGE
+                                | vk::ImageUsageFlags::SAMPLED,
+                        ),
                     None,
                 )
                 .unwrap();
