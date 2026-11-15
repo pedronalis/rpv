@@ -202,7 +202,7 @@ O alvo é a linha 5 (clipe 1, escolhido pelo Pedro). O motor já existe (I1–I3
 
 ### Etapas (Rodada 2)
 
-- [ ] F1. Juntar interpolação e ritmo, e deixar a prova verde. Regra de ritmo, modo `steady`, `u` girando, partida, checker com VRR.
+- [x] F1. Juntar interpolação e ritmo, e deixar a prova verde. Regra de ritmo, modo `steady`, `u` girando, partida, checker com VRR.
   - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv --lib` (~1 min); 3 rodadas de 60 s no M32Q, Bokurano 18 a partir de 20:00, uma por modo, com `--log-timing` e `RPV_INTERP_PROFILE`: desligada `--fps 23.976 --exact` verde; `steady` o mesmo + 0 pares atrasados; `camera` `--fps 164.847 --interp` verde, 0 pares atrasados, 0 atualizações perdidas depois do 1º segundo.
   - Custo: ~1 sessão; ~3 min da tela do Pedro; ~2 min de CPU.
   - **12/11 23h20, código pronto, prova na tela pendente.** Regra de ritmo, `steady`, `u` girando, `interp=` no `rpv.conf`, partida que espera o VRR aparecer nas próprias apresentações (3 seguidas fora da grade), checker com VRR. 310 testes da lib verdes, Clippy `-D warnings`.
