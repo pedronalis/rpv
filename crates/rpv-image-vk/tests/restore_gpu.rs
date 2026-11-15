@@ -234,7 +234,9 @@ impl Buffer {
             let handle = d
                 .create_buffer(
                     &vk::BufferCreateInfo::default().size(size).usage(
-                        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::STORAGE_BUFFER,
                     ),
                     None,
                 )
