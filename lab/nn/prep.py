@@ -50,6 +50,10 @@ TRAIN = [
     ("Cowboy Bebop", LACIE + "Cowboy.Bebop.Completo.1080p.NF.WEB-DL", 4, 2),
     ("Mahoutsukai no Yome", LACIE + "Mahoutsukai.no.Yome.1080p.CR.WEB-DL", 4, 3),
 ]
+# The first build gave 9.5k tiles; these titles get more clips per file (appended, so earlier clips keep their ids).
+EXTRA_CLIPS = {"Mahoutsukai no Yome": 1, "Kaguya-sama S02": 1, "Cowboy Bebop": 1, "Captain Harlock TV": 1,
+               "Houseki no Kuni": 1, "One Punch Man S1": 1, "Jujutsu Kaisen 0": 2, "Promare": 2, "Ninja Scroll": 2,
+               "Yoru wa Mijikashi Arukeyo Otome": 2}
 # Used only for the files short titles could not supply (and only files that probe <= MAX_STEP).
 RESERVES = [
     ("Shingeki no Kyojin S2", LACIE + "Shingeki_no_Kyojin_S2_BDRip_1080p", 3),
@@ -175,7 +179,9 @@ def clip_starts(source, index):
     lo, hi = source["duration"] * 0.08, source["duration"] * 0.92 - CLIP_SECONDS
     n = source["clips"]
     rng = random.Random(degrade.clip_seed("starts", source["path"], index))
-    return [lo + (hi - lo) * (k + rng.random() * 0.8) / n for k in range(n)]
+    starts = [lo + (hi - lo) * (k + rng.random() * 0.8) / n for k in range(n)]
+    extra = random.Random(degrade.clip_seed("extra", source["path"], index))
+    return starts + [lo + (hi - lo) * extra.random() for _ in range(EXTRA_CLIPS.get(source["label"], 0))]
 
 
 def drop_orphans(records_dir):
