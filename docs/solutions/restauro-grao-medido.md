@@ -77,3 +77,22 @@ GUARDA_ESPERA_S=540 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh python3 s
 ```
 
 As sete provas da referência cobrem amplitude ≤15%, primeiro vizinho ≤0,1 em 8/10 bits e correlações 0/0,35/0,65; vazio, determinismo, escolha dos quadros menos comprimidos, entradas inválidas, preservação de todos os campos do modelo, piso digital, pontos zero por brilho e relação de croma conhecida. Os testes do player cobrem recuperação de cache, identidade por caminho/tamanho/data, publicação concorrente/atômica, cancelamento sem espera, prioridade real da thread, troca de identidade durante scan, erro de gravação, consulta pelo playback e os quatro codecs nativos. Não houve instalação, acesso à placa ou prova de ritmo do player inteiro, fora do escopo desta etapa.
+
+
+## Síntese — etapa 5
+
+O gerador inteiro AV1 7.18.3 e a tabela gaussiana foram extraídos para `rpv-image::av1_grain`; `rpv-av1sw` usa a mesma implementação, com a profundidade original do fluxo. `restore::grain::synthesize` usa esse gerador a 12 bits internos e acrescenta o delta fracionário à imagem FP64, preservando grão mais fraco que um código durante a rampa. Modelo vazio conserva inclusive valores fracionários, exatamente. As funções de ruído/escala do shader são extraídas de `rpv-vkvideo/src/grain.wgsl` no build, sem outro gerador.
+
+A amplitude restante é estimada como a medida × (1 − força de compressão calibrada/suavizada da etapa 2). A síntese devolve medida − restante, nunca negativa, multiplicada pela rampa de um segundo. A rampa avança pelo tempo da fonte em quadros novos; quadro retido e pausa não a avançam. O modelo efetivo participa da chave de cache e a semente vem da identidade do quadro, fora de `graph::Settings`.
+
+O modo 0 soma o delta depois da reconstrução `polar_uv`/`wide_uv`, antes da matriz e transferência. A croma sintética permanece na malha AV1 4:2:0, sem passar pelo filtro de reconstrução: o guia lê só a imagem limpa e sem faixas. O grão genérico do deband é desativado quando a chave de grão medido está habilitada ou o fluxo AV1 já traz grão. O metadado do fluxo acompanha software, placa, cópia e retenção. PQ/HLG não recebem síntese medida nesta versão; `image-grain=no` é o padrão, com opção no arquivo/CLI e sem linha no painel.
+
+`grain_synth` cobre determinismo por semente, identidade exata, amplitude/forma recuperadas pela medição, nove amplitudes (incluindo abaixo de um código), três planos em 8/10 bits, intensidade faltante e rampa congelada em retenção. A energia abaixo do piso intencional da medição é conferida por RMS físico; a tolerância continua 10%. O teste de GPU compara RGBA contra a referência após a croma, nos caminhos CPU/placa, e exige identidade byte a byte para vazio, AV1 com grão do fluxo, HDR e retenção.
+
+```sh
+GUARDA_ESPERA_S=540 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo test --release -p rpv-image --test grain_synth
+GUARDA_ESPERA_S=540 RPV_CONFORMANCE_FILTER=film_grain RPV_AV1SW_REQUIRE_EQUAL=4 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo test --release -p rpv-av1sw --test conformance -- --ignored --nocapture
+bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run
+```
+
+Custo conjunto, prova visual dos arquivos reais e calibração de HDR continuam na etapa apropriada: custo/capturas na etapa 7; HDR fora desta versão.

@@ -1,30 +1,22 @@
-# Etapa 4 — medição de grão concluída
+# Etapa 5 — síntese do grão concluída
 
-Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Commits locais efc7ab1 (referência/modelo) e c178ad5 (varredura/cache). Sem instalação, GPU, push, PR ou subagentes.
+Branch `feat/restauro`, worktree `/home/pedro/dev/worktrees/rpv-restauro`. Base 325035d. Commits de código: 599b1be e e61362a. Sem instalação, push, PR ou subagentes.
 
 ## Feito
 
-- Modelo é o próprio `StdVideoAV1FilmGrain` dos geradores existentes; persistência sem padding, versionada, todos os campos preservados.
-- `restore::grain::measure`: FP64, escolha dos quadros menos quantizados e blocos lisos por luminosidade, curvas de amplitude, AR causal lag 1 e relação luma/croma. Mediana de energia de inovação por bloco, bins zero preservados, piso conservador sigma 0,75 em códigos de 8 bits.
-- Varredura em thread nice19/SCHED_IDLE/I/O idle, decodificadores nativos de software H264/HEVC/AV1/VP9 com um worker; seis quadros-chave espalhados, cancelamento cooperativo ao trocar/fechar. Apresentação só cria thread/consulta canal, sem I/O, mutex ou join.
-- Cache por caminho canônico/tamanho/mtime, identidade reconferida, checksum/versão, temporário exclusivo+sync+rename. Corrupção/versão antiga refeitas; erro de cache não atinge o player. Diretório de teste sempre injetado.
-- Plano marcado e decisões, método, curvas/AR, seis PTS de cada fonte e comandos em docs/solutions/restauro-grao-medido.md. Handoff atualizado, origem do instalado preservada.
+- Gerador/tabela AV1 compartilhados, referência synthesize e cinco provas de determinismo, amplitude ≤10%, forma, vazio, intensidade e rampa. Precisão interna de 12 bits conserva o grão fraco; AV1 de fluxo mantém sua aritmética.
+- Grão por último depois da croma, modelo no cache e semente por quadro; intensidade faltante nunca negativa, rampa de 1 s só em quadros novos. Config/CLI image-grain=no fora do painel. Bypass HDR/formatos não suportados/AV1 com grão de fluxo.
+- Prova GPU implementada e aprovada; orçamento 4K preservado. Plano etapa 5 marcado e decisões/solução/handoff atualizados.
 
-## Evidências
+## Verificação executada
 
-- `cpu.sh cargo test --release -p rpv-image -p rpv`: exit 0 em 120,9 s. grain_measure: 7 passaram; cache/scanner: 7 passaram; rpv lib: 328 passaram, 17 ignores pré-existentes. Demais testes dos dois crates verdes, nenhum teste existente alterado/desligado.
-- A referência prova amplitude até 15%, primeiro vizinho até 0,1 em 8/10 bits, relação conhecida de croma, vazio/determinismo, escolha dos quadros, validação, campos AV1 sem perda, piso digital e bins zero por brilho. A prova reprovou antes da implementação e os falsos positivos da biblioteca levaram à correção de RMS para mediana.
-- `cpu.sh cargo clippy --release -p rpv-image -p rpv --all-targets -- -D warnings`: exit 0, 9,5 s no código final. `cargo fmt --all --check` e `git diff --check`: exit 0.
-- `cpu.sh cargo build --release -p rpv --example grain-measure`: exit 0. `cpu.sh python3 scripts/restauro-grain-measure.py target/restauro/grain-manifest.json`: exit 0, 6,8 s de máquina, 24 quadros-chave reais. Arion 2,080 s: vazio; Videodrome 1,465 s: Y; The Black Hole 0,851 s: Y/Cb/Cr; ID:INVADED 01 digital 2,319 s: vazio nos três planos. Modelos completos, manifesto privado e logs em target/restauro/grain/.
-
-## O que ficou
-
-- Nenhum requisito de implementação da etapa 4 pendente. O portão completo fica para o motor no encerramento, uma vez; não foi rodado manualmente.
-- Síntese/rampa/AV1 sem grão duplicado pertencem à etapa 5. Arion não fornece grão mensurável nas áreas selecionadas; não se fabricou grão. Grão abaixo do piso ou de correlação mais longa pode ficar de fora. Candidato Demon Slayer manteve residual de Cr; resultado preservado, sem ser declarado controle vazio.
-- Não houve prova de ritmo do player inteiro nem instalação, conforme o escopo do plano.
+1. `GUARDA_ESPERA_S=540 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo test --release -p rpv-image -p rpv-image-vk -p rpv-av1sw -p rpv-core -p rpv-vkvideo -p rpv`: exit 0 em 147,0 s, incluindo as cinco provas grain_synth; log /tmp/quiet-run-ppwd601t.log.
+2. `GUARDA_ESPERA_S=540 RPV_CONFORMANCE_FILTER=film_grain RPV_AV1SW_REQUIRE_EQUAL=4 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo test --release -p rpv-av1sw --test conformance -- --ignored --nocapture`: exit 0, 4 vetores/40 quadros iguais ao libdav1d, 0 diferentes/fora/erros; log /tmp/quiet-run-u0pchiul.log.
+3. `GUARDA_ESPERA_S=540 bash /home/pedro/dev/despachos/rpv-restauro/cpu.sh cargo clippy --release -p rpv-image -p rpv-image-vk -p rpv-av1sw -p rpv-core -p rpv-vkvideo -p rpv --all-targets -- -D warnings`: exit 0 em 8,8 s; log /tmp/quiet-run-q3yylwfg.log. Nenhum lint desligado.
+4. `GUARDA_ESPERA_S=540 bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run`: exit 0, 6 provas em 9,96 s; erro final contra referência ≤1 código RGBA (8/10 bits), CPU/placa/retido, vazio/fluxo/HDR exatos, validação limpa. `placa.sh check`: exit 0; recibo da árvore 94835cbffd8df5a3dd7a6ede47c79f3864d669cb em target/restauro/placa/.
+5. `cargo fmt --all --check` e `git diff --check`: exit 0. Portão completo fica para o motor no encerramento, sem alegar que já rodou.
 
 ## Próximo pedaço
 
-- Etapa 4 fechada, sem CONTINUA_RUN. Próxima etapa autorizada: 5 do plano, síntese com o gerador AV1 existente.
-- Próximo passo exato: ler os contratos e consumir `Playback::grain_model()` (inclusive modelo vazio) pela preparação por quadro, mantendo Settings intacto. Implementar referência/provas grain_synth, chave image-grain, rampa de 1 s, intensidade que falta e prevenção de grão duplo em AV1.
-- Não repetir etapas 1–4, não rodar portão completo manualmente, não tocar guards/painel/instalado. Não aumentar o piso para esconder residual; controle final ID:INVADED já vazio com mediana. Palavra 835 mantém flags fixos, 832/833/834 seguem força/passo/conhecido; futuros dados por quadro precisam de palavras livres/ABI testado.
+- Etapa 5 não tem trabalho pendente. O próximo prompt executa a etapa 6, croma guiada: referência chroma_guided + shader com guia limpo anterior ao grão, mistura com polar_uv e chave oculta padrão no.
+- Não repetir síntese/medição/calibração, não rodar o portão completo à mão, não editar guards/painel/instalado. Não criar outro gerador nem parâmetros por quadro em Settings. Custo e capturas dos arquivos reais ficam na etapa 7.

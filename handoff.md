@@ -1,3 +1,19 @@
+## Restauro — etapa 5 fechada no worktree, 14/11 ~21h20
+
+- Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais 599b1be (gerador AV1 compartilhado) e e61362a (referência/síntese/integração/provas). Nenhuma instalação/publicação; origem do instalado abaixo preservada.
+- `restore::grain::synthesize` usa o gerador AV1 existente extraído para `rpv-image::av1_grain`, com delta fracionário de 12 bits internos; decodificador AV1 conserva a aritmética anterior. Modelo vazio é identidade exata; amplitude ≤10%, determinismo por semente e correlação medidos nos testes.
+- Soma no modo 0 após reconstruir croma, antes de matriz/transferência. Templates/LUT/blocos compartilhados em buffer de parâmetros; funções do shader AV1 extraídas no build. Sem terceira imagem float; orçamento 4K/256 MiB intacto. Grão genérico do deband desligado com image-grain ou grão AV1 do fluxo.
+- Intensidade faltante pela força calibrada/suavizada, não negativa; rampa de um segundo em tempo da fonte, só em quadros novos. Modelo efetivo integra cache, semente por identidade, retido/pausa estáveis. Software e Vulkan preservam stream_grain; não há segunda síntese no AV1 com grão. PQ/HLG ignoram grão medido. Chave image-grain=no no arquivo/CLI, sem linha/texto novo no painel.
+- `cpu.sh cargo test --release -p rpv-image -p rpv-image-vk -p rpv-av1sw -p rpv-core -p rpv-vkvideo -p rpv`: exit 0 em 147,0 s; cinco provas grain_synth, 330 unitários do player + 36 CLI, integrações, metadados de fluxo, orçamento e vetores antigos. Conformance AV1 filtrada por film_grain com REQUIRE_EQUAL=4: exit 0, 4 vetores/40 imagens byte a byte iguais ao libdav1d. Clippy afetado --all-targets -- -D warnings: exit 0 em 8,8 s; fmt/check e diff/check: exit 0.
+- `placa.sh run`: exit 0, seis provas em 9,96 s, incluindo síntese contra referência (8/10 bits, erro final RGBA ≤1), CPU/placa/retido, vazio/fluxo/HDR idênticos e validação limpa. `placa.sh check`: exit 0; recibo da árvore de crates 94835cbffd8df5a3dd7a6ede47c79f3864d669cb em target/restauro/placa/. Nenhuma pendência de GPU da etapa 5.
+- Portão completo será executado uma vez pelo motor no encerramento; não invocado manualmente.
+
+## Próximo
+
+- Etapa 6 de `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`: `restore::chroma_guided`, referência/prova chroma_guided e shader no modo 0. Combinação convexa, posição da croma respeitada, área lisa igual à reconstrução atual; guia deve continuar lendo sample_code antes da soma do grão.
+- Parâmetros por quadro fora de Settings. Palavras 832–835 permanecem compressão/flags; 836 ativa grão, parâmetros AV1 começam em 840 e scratch em 1020. Modelo/seed já chegam por set_grain depois de prepare_frame; manter chave e retenção.
+- Não repetir etapas 1–5 nem instalar. Custo e 18 capturas dos arquivos reais ficam na etapa 7; qualquer mudança nos crates invalida o recibo de placa atual.
+
 ## Restauro — etapa 4 fechada no worktree, 14/11 ~20h50
 
 - Branch `feat/restauro`, `/home/pedro/dev/worktrees/rpv-restauro`; commits locais efc7ab1 (referência/modelo/provas) e c178ad5 (varredura/cache/integração). Nenhuma instalação, GPU ou publicação; origem do instalado abaixo preservada.
@@ -7,7 +23,7 @@
 - `cpu.sh cargo build --release -p rpv --example grain-measure` e `cpu.sh python3 scripts/restauro-grain-measure.py target/restauro/grain-manifest.json`: exit 0; rodada conjunta 6,8 s, seis quadros-chave por arquivo. Arion 2,080 s vazio; Videodrome 1,465 s Y; The Black Hole 0,851 s Y/Cb/Cr; ID:INVADED 01 digital 2,319 s vazio nos três planos. Modelos/logs/manifesto privados em target/restauro/grain/. Não se inventou grão para Arion: o modelo vazio é a medição, não uma afirmação sobre o original.
 - Portão completo será executado uma vez pelo motor no encerramento; não invocado manualmente.
 
-## Próximo
+### Encaminhamento da etapa 4 (já executado)
 
 - Etapa 5 de `docs/plans/2026-11-14-imagem-arquivo-comprimido.md`: síntese pelo gerador AV1 existente, referência/prova grain_synth, rampa de entrada de 1 s, intensidade que falta, chave image-grain e prevenção de grão duplo AV1.
 - Consumir `Playback::grain_model()` sem espera. `Some(model)` pode ser vazio: conferir num_y_points/num_cb_points/num_cr_points. Os modelos já carregam seed, shifts, curvas, AR e croma; não criar outro gerador/modelo nem colocar parâmetros por quadro em Settings.
