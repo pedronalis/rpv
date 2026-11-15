@@ -78,8 +78,7 @@ fn dering_active()->bool {return (params[838u]&1u)!=0u;}
 // Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
- if params[39u]==0u {return source_code(plane,x,y);}
- if (params[835u]&4u)==0u&&!clean_active() {return source_code(plane,x,y);}
+ if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active()) {return source_code(plane,x,y);}
  if (params[835u]&4u)==0u {return clean_code(plane,x,y,0u);}
  return compact_code(plane,x,y,0u);
 }
