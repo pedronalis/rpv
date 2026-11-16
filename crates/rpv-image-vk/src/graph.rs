@@ -39,6 +39,9 @@ pub struct Settings {
     pub dering: bool,
     /// Light noise reducer on the luma plane, after cleanup and contour, before deband.
     pub denoise: bool,
+    /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources without the
+    /// guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
+    pub edge: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
 }
@@ -61,6 +64,8 @@ pub struct Plan {
     pub(crate) scale_domain: rpv_image::filter::Domain,
     /// IPT matrices of the tone stage (ToneDomain::Ipt only).
     pub(crate) ipt: Option<rpv_image::tone::Ipt>,
+    /// Size of the picture the scaler reads: the visible source, doubled by the edge stage.
+    pub(crate) scaler_source: [u32; 2],
 }
 impl Plan {
     pub fn settings(&self) -> &Settings {
@@ -77,6 +82,18 @@ impl Plan {
     pub fn restore_bytes(&self) -> u64 {
         restore_bytes(&self.settings)
     }
+    pub fn edge(&self) -> bool {
+        self.settings.edge
+    }
+    /// Extent of the picture the scaler reads (twice the visible source with the edge stage).
+    pub fn scaler_source(&self) -> [u32; 2] {
+        self.scaler_source
+    }
+    /// The `restored` buffer: the restore planes, then (edge stage) the 2x luma plane as two
+    /// words per source pixel.
+    pub fn restored_bytes(&self) -> u64 {
+        self.restore_bytes() + edge_plane_bytes(&self.settings)
+    }
     pub fn polar_scale(&self) -> bool {
         self.polar_scale
     }
@@ -91,9 +108,9 @@ impl Plan {
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
-        let horizontal = self.settings.source.visible[0] != self.settings.output[0];
+        let horizontal = self.scaler_source[0] != self.settings.output[0];
         match mode {
-            0 | 8..=12 => (0, 0),
+            0 | 8..=14 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -149,6 +166,24 @@ impl Plan {
                 "dynamic peak requires target black below the 1nit measurement floor",
             ));
         }
+        if settings.edge
+            && (s.subsampling != [1, 1]
+                || !matches!(s.depth, 8 | 10)
+                || s.packing == Packing::Gbr
+                || matches!(settings.color.transfer, 16 | 18)
+                || settings.chroma_guided)
+        {
+            return Err(Error::Invalid("edge stage source"));
+        }
+        // What the scaler sees: with the edge stage the visible source is twice as large.
+        let v = if settings.edge {
+            s.visible.map(|n| n * 2)
+        } else {
+            s.visible
+        };
+        if v.iter().any(|&n| n > 8192) {
+            return Err(Error::Invalid("edge stage extent"));
+        }
         let transform = rpv_image::color::Transform::new(settings.color, settings.target)
             .map_err(|_| Error::Invalid("production color"))?;
         let curve =
@@ -171,8 +206,8 @@ impl Plan {
                 settings.filter.separable()
             }
         };
-        let scale_x = weights(filter(s.visible[0], dst[0]), s.visible[0], dst[0], 0.0)?;
-        let scale_y = weights(filter(s.visible[1], dst[1]), s.visible[1], dst[1], 0.0)?;
+        let scale_x = weights(filter(v[0], dst[0]), v[0], dst[0], 0.0)?;
+        let scale_y = weights(filter(v[1], dst[1]), v[1], dst[1], 0.0)?;
         let location = settings
             .color
             .chroma_location
@@ -194,11 +229,10 @@ impl Plan {
         )
         .map_err(|_| Error::Invalid("production chroma"))?;
         validate_chroma_tiles(&chroma_y)?;
-        let horizontal = s.visible[0] != dst[0];
-        let vertical = s.visible[1] != dst[1];
+        let horizontal = v[0] != dst[0];
+        let vertical = v[1] != dst[1];
         let polar = settings.filter == Filter::PolarCubic;
-        let polar_scale =
-            polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
+        let polar_scale = polar && (horizontal || vertical) && dst[0] >= v[0] && dst[1] >= v[1];
         let polar_chroma = polar && s.subsampling == [1, 1];
         // Polar upscaling encodes the source primaries' signal as mpv
         // (--sigmoid-upscaling=no): SDR gamma 1/2.4, HDR PQ; separable stays linear.
@@ -219,17 +253,17 @@ impl Plan {
             ),
         };
         let mut float_extents = vec![if polar_scale {
-            s.visible
+            v
         } else if horizontal && vertical {
-            [s.visible[0].max(dst[0]), s.visible[1].max(dst[1])]
+            [v[0].max(dst[0]), v[1].max(dst[1])]
         } else {
-            s.visible
+            v
         }];
         let linear_index = if polar_scale {
             float_extents.push(dst);
             1
         } else if horizontal {
-            float_extents.push([dst[0], s.visible[1]]);
+            float_extents.push([dst[0], v[1]]);
             if vertical { 0 } else { 1 }
         } else if vertical {
             float_extents.push(dst);
@@ -263,11 +297,8 @@ impl Plan {
                 let scratch = float_extents
                     .get(1)
                     .map_or(0, |e| u64::from(e[0]) * u64::from(e[1]) * 16);
-                v.checked_add(if scratch >= restore_bytes(&settings) {
-                    0
-                } else {
-                    restore_bytes(&settings)
-                })
+                let restored = restore_bytes(&settings) + edge_plane_bytes(&settings);
+                v.checked_add(if scratch >= restored { 0 } else { restored })
             })
             .and_then(|v| v.checked_add(parameter_bytes as u64))
             .ok_or(Error::Invalid("production byte overflow"))?;
@@ -288,7 +319,16 @@ impl Plan {
             polar_chroma,
             scale_domain,
             ipt,
+            scaler_source: v,
         })
+    }
+}
+/// Output of the edge stage: the 2x2 block of every visible source pixel, two words each.
+fn edge_plane_bytes(settings: &Settings) -> u64 {
+    if settings.edge {
+        8 * u64::from(settings.source.visible[0]) * u64::from(settings.source.visible[1])
+    } else {
+        0
     }
 }
 fn restore_bytes(settings: &Settings) -> u64 {
@@ -396,6 +436,7 @@ pub(crate) mod tests {
             clean: false,
             dering: false,
             denoise: false,
+            edge: false,
             chroma_guided: false,
             measure_peak: false,
         }
@@ -588,6 +629,45 @@ pub(crate) mod tests {
             assert!(p.float_extents.len() <= 2);
             assert!(p.float_extents[p.linear_index][0] >= dst[0]);
             assert!(p.float_extents[p.linear_index][1] >= dst[1]);
+        }
+    }
+    #[test]
+    fn edge_stage_doubles_what_the_scaler_reads_and_stays_within_the_budget_or_fails_cleanly() {
+        let mut s = settings([1280, 720], [2560, 1440]);
+        let off = Plan::new(s.clone(), 1_382_400).unwrap();
+        assert_eq!(off.scaler_source(), [1280, 720]);
+        assert_eq!(off.restored_bytes(), off.restore_bytes());
+        s.edge = true;
+        let on = Plan::new(s.clone(), 1_382_400).unwrap();
+        assert_eq!(on.scaler_source(), [2560, 1440]);
+        // Two source-sized words per pixel follow the restore planes.
+        assert_eq!(on.restored_bytes(), on.restore_bytes() + 8 * 1280 * 720);
+        assert_eq!(on.float_extents()[0], [2560, 1440]);
+        assert!(on.nominal_bytes() <= BUDGET);
+        // 1080p marked and shown at 1440p: reduction from 2x, separable.
+        let mut s = settings([1920, 1080], [2560, 1440]);
+        s.edge = true;
+        let marked = Plan::new(s, 3_110_400).unwrap();
+        assert!(!marked.polar_scale() && marked.nominal_bytes() <= BUDGET);
+        // 1080p to 4K: the 2x picture is the canvas size, one float image, inside the budget.
+        let mut s = settings([1920, 1080], [3840, 2160]);
+        s.edge = true;
+        assert!(Plan::new(s, 3_110_400).unwrap().nominal_bytes() <= BUDGET);
+        // 1080p to 5K: 2x is smaller than the canvas, two large float images: refused.
+        let mut s = settings([1920, 1080], [5120, 2880]);
+        s.edge = true;
+        assert!(Plan::new(s, 3_110_400).is_err());
+        // Sources the stage does not serve.
+        for change in [
+            (|s: &mut Settings| s.source.subsampling = [0, 0]) as fn(&mut Settings),
+            |s| s.chroma_guided = true,
+            |s| s.source.packing = Packing::Gbr,
+            |s| s.color.transfer = 16,
+        ] {
+            let mut s = settings([1280, 720], [2560, 1440]);
+            change(&mut s);
+            s.edge = true;
+            assert!(Plan::new(s, 1_382_400).is_err());
         }
     }
     #[test]

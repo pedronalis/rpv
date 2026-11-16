@@ -93,6 +93,10 @@ pub struct Gpu {
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
+    /// The file is an upscaled master (background scan); set per file like the grain model.
+    quality_upscaled_master: bool,
+    /// Source and canvas sizes where the edge stage did not fit and was dropped.
+    quality_edge_blocked: Option<([u32; 2], [u32; 2])>,
     quality_grain_ramp: rpv_image::restore::grain::Ramp,
     quality_grain_level: rpv_image::restore::level::State,
     hdr_state: rpv::hdr_output::HdrOutput,
@@ -172,6 +176,7 @@ impl Gpu {
         clean: bool,
         dering: bool,
         denoise: bool,
+        edge_upscale: bool,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -449,12 +454,15 @@ impl Gpu {
                 clean,
                 dering,
                 denoise,
+                edge_upscale,
                 grain,
                 chroma_guided,
                 ..Default::default()
             },
             quality_fma,
             quality_grain_model: None,
+            quality_upscaled_master: false,
+            quality_edge_blocked: None,
             quality_grain_ramp: Default::default(),
             quality_grain_level: Default::default(),
             hdr_state: Default::default(),

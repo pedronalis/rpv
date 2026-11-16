@@ -104,6 +104,19 @@ fn main() {
             &format!("production-pass-{mode}"),
         );
     }
+    println!("cargo:rerun-if-changed=src/edge.wgsl");
+    let edge = shader_source::with_edge(&production);
+    compile(
+        &shader_source::specialized(&edge, 13, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-13",
+    );
+    // The edge stage serves SDR only.
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&edge, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-edge-convert-{transfer}"),
+        );
+    }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         compile(
             &shader_source::specialized(&production, 4, 1).replace("FORMAT", format),

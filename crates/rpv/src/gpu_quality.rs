@@ -75,6 +75,10 @@ impl Gpu {
         self.quality_grain_model = model;
     }
 
+    pub fn set_upscaled_master(&mut self, marked: bool) {
+        self.quality_upscaled_master = marked;
+    }
+
     fn quality_fallback(
         &mut self,
         error: rpv_image_vk::Error,
@@ -116,6 +120,12 @@ impl Gpu {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
         };
+        // The mark arrives per file, after playback started; the edge stage it may switch on
+        // is part of the graph, so this rebuilds the pipeline once.
+        key.set_upscaled_master(self.quality_upscaled_master);
+        if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
+            key.forbid_edge();
+        }
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -182,14 +192,21 @@ impl Gpu {
                     );
                 };
                 let fma_enabled = self.quality_fma;
-                if let Err(e) = replace_completed(&mut self.quality, || {
-                    Quality::new(
-                        ctx,
-                        &key,
-                        bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64,
-                        fma_enabled,
-                    )
-                }) {
+                let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
+                let mut built = replace_completed(&mut self.quality, || {
+                    Quality::new(ctx.clone(), &key, upload, fma_enabled)
+                });
+                if built.is_err() && key.settings.edge {
+                    // The 2x picture did not fit the budget: keep the normal path for this
+                    // geometry rather than the compatibility renderer.
+                    self.quality_edge_blocked =
+                        Some((key.settings.source.visible, key.settings.canvas));
+                    key.forbid_edge();
+                    built = replace_completed(&mut self.quality, || {
+                        Quality::new(ctx, &key, upload, fma_enabled)
+                    });
+                }
+                if let Err(e) = built {
                     return self.quality_fallback(e, frame, overlay);
                 }
             }

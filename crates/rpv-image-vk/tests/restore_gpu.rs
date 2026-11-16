@@ -23,6 +23,8 @@ mod captures;
 mod contour;
 #[path = "restore/denoise.rs"]
 mod denoise;
+#[path = "restore/edge.rs"]
+mod edge;
 #[path = "restore/legacy.rs"]
 mod legacy;
 #[path = "restore/proofs.rs"]
@@ -535,6 +537,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         clean: false,
         dering: false,
         denoise: false,
+        edge: false,
         chroma_guided: false,
         measure_peak: false,
     }

@@ -760,6 +760,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                     )
                     .unwrap();
                     let original = gpu.device.clone();

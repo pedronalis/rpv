@@ -1202,6 +1202,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::ImageClean
         | Key::ImageDering
         | Key::ImageDenoise
+        | Key::ImageEdgeUpscale
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume => &["Ligado", "Desligado"],

@@ -20,6 +20,7 @@ pub enum Key {
     ImageClean,
     ImageDering,
     ImageDenoise,
+    ImageEdgeUpscale,
     ImageGrain,
     ImageChromaGuided,
     Hwdec,
@@ -32,7 +33,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 16] = [
+    pub const ALL: [Key; 17] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -40,6 +41,7 @@ impl Key {
         Key::ImageClean,
         Key::ImageDering,
         Key::ImageDenoise,
+        Key::ImageEdgeUpscale,
         Key::ImageGrain,
         Key::ImageChromaGuided,
         Key::Hwdec,
@@ -61,6 +63,7 @@ impl Key {
             Key::ImageClean => "image-clean",
             Key::ImageDering => "image-dering",
             Key::ImageDenoise => "image-denoise",
+            Key::ImageEdgeUpscale => "image-edge-upscale",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
             Key::Hwdec => "hwdec",
@@ -121,6 +124,8 @@ pub struct Settings {
     pub image_dering: bool,
     /// Light noise reducer; file only, outside the panel and its restoration row.
     pub image_denoise: bool,
+    /// Edge-directed 2x luma enlargement; file only, outside the panel and its restoration row.
+    pub image_edge_upscale: bool,
     /// Measured grain.
     pub image_grain: bool,
     /// Luma-guided chroma.
@@ -150,6 +155,7 @@ impl Default for Settings {
             image_clean: false,
             image_dering: false,
             image_denoise: false,
+            image_edge_upscale: false,
             image_grain: false,
             image_chroma_guided: false,
             hwdec: true,
@@ -217,6 +223,9 @@ impl Settings {
                 Key::ImageClean => s.image_clean = flag(value).unwrap_or(s.image_clean),
                 Key::ImageDering => s.image_dering = flag(value).unwrap_or(s.image_dering),
                 Key::ImageDenoise => s.image_denoise = flag(value).unwrap_or(s.image_denoise),
+                Key::ImageEdgeUpscale => {
+                    s.image_edge_upscale = flag(value).unwrap_or(s.image_edge_upscale)
+                }
                 Key::ImageGrain => s.image_grain = flag(value).unwrap_or(s.image_grain),
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
@@ -278,6 +287,7 @@ impl Settings {
             Key::ImageClean => flag_text(self.image_clean).into(),
             Key::ImageDering => flag_text(self.image_dering).into(),
             Key::ImageDenoise => flag_text(self.image_denoise).into(),
+            Key::ImageEdgeUpscale => flag_text(self.image_edge_upscale).into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
@@ -331,6 +341,7 @@ impl Settings {
             Key::ImageClean => off(self.image_clean),
             Key::ImageDering => off(self.image_dering),
             Key::ImageDenoise => off(self.image_denoise),
+            Key::ImageEdgeUpscale => off(self.image_edge_upscale),
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
             Key::Hwdec => off(self.hwdec),
@@ -362,6 +373,7 @@ impl Settings {
             Key::ImageClean => self.image_clean = on,
             Key::ImageDering => self.image_dering = on,
             Key::ImageDenoise => self.image_denoise = on,
+            Key::ImageEdgeUpscale => self.image_edge_upscale = on,
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
             Key::Hwdec => self.hwdec = on,
@@ -659,6 +671,21 @@ mod tests {
         }
         assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
         assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDering));
+    }
+    #[test]
+    fn edge_upscale_flag_defaults_off_is_file_only_and_stays_out_of_the_restoration_row() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_edge_upscale);
+        assert_eq!(
+            Key::from_name("image-edge-upscale"),
+            Some(Key::ImageEdgeUpscale)
+        );
+        let text = "image-edge-upscale = yes # sharper\nimage-quality=yes\n";
+        assert!(Settings::parse(text).image_edge_upscale);
+        let saved = super::rewrite(text, &[(Key::ImageQuality, "no".into())]);
+        assert!(saved.contains("image-edge-upscale = yes # sharper\n"));
+        assert!(Settings::parse(&saved).image_edge_upscale);
+        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageEdgeUpscale));
     }
     #[test]
     fn denoise_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {

@@ -20,6 +20,7 @@ struct Opts {
     image_clean: Option<bool>,
     image_dering: Option<bool>,
     image_denoise: Option<bool>,
+    image_edge_upscale: Option<bool>,
     image_grain: Option<bool>,
     image_chroma_guided: Option<bool>,
     hdr: bool,
@@ -79,6 +80,7 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_clean = opts.image_clean.unwrap_or(false);
         settings.image_dering = opts.image_dering.unwrap_or(false);
         settings.image_denoise = opts.image_denoise.unwrap_or(false);
+        settings.image_edge_upscale = opts.image_edge_upscale.unwrap_or(false);
         settings.image_grain = opts.image_grain.unwrap_or(false);
         settings.image_chroma_guided = opts.image_chroma_guided.unwrap_or(false);
     }
@@ -96,6 +98,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_clean: None,
         image_dering: None,
         image_denoise: None,
+        image_edge_upscale: None,
         image_grain: None,
         image_chroma_guided: None,
         hdr: false,
@@ -138,6 +141,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-dering" => {
                 opts.image_quality = Some(true);
                 opts.image_dering = Some(true);
+            }
+            "--image-edge-upscale" => {
+                opts.image_quality = Some(true);
+                opts.image_edge_upscale = Some(true);
             }
             "--image-denoise" => {
                 opts.image_quality = Some(true);
@@ -986,6 +993,7 @@ impl App {
     fn close_media(&mut self) {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
+            gpu.set_upscaled_master(false);
         }
         let Some(p) = self.playback.take() else {
             return;
@@ -1120,6 +1128,7 @@ impl App {
                     self.settings.image_clean,
                     self.settings.image_dering,
                     self.settings.image_denoise,
+                    self.settings.image_edge_upscale,
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
                 )
@@ -1388,6 +1397,7 @@ impl App {
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
+            gpu.set_upscaled_master(media.upscaled_master());
             let held = self.paused || self.preroll;
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
@@ -2253,6 +2263,7 @@ impl ApplicationHandler for App {
             self.settings.image_clean,
             self.settings.image_dering,
             self.settings.image_denoise,
+            self.settings.image_edge_upscale,
             self.settings.image_grain,
             self.settings.image_chroma_guided,
         ) {

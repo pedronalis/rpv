@@ -13,6 +13,8 @@ pub struct Options {
     pub clean: bool,
     pub dering: bool,
     pub denoise: bool,
+    /// Edge-directed 2x luma enlargement before the scaler, where it applies.
+    pub edge_upscale: bool,
     pub grain: bool,
     pub chroma_guided: bool,
 }
@@ -24,6 +26,7 @@ impl Default for Options {
             clean: false,
             dering: false,
             denoise: false,
+            edge_upscale: false,
             grain: false,
             chroma_guided: false,
         }
@@ -39,8 +42,36 @@ pub struct Key {
     /// The file has a measured grain model: the contour cleanup then limits itself to
     /// -6/+2 codes. Per frame, so it lives here and not in `Settings`.
     pub grain_model: bool,
+    /// The edge key is on (`Options::edge_upscale`).
+    pub edge_upscale: bool,
+    /// The file is a master enlarged before encoding (background scan). It arrives after
+    /// playback started, so it is set per frame like the grain model; the one change it can
+    /// cause in `settings` rebuilds the pipeline once.
+    pub upscaled_master: bool,
+}
+/// The edge stage runs on 4:2:0 SDR sources when the picture is enlarged at least 1.5x on both
+/// axes, or at all when the file is a marked upscaled master.
+fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
+    let (s, out) = (settings.source, settings.output);
+    let supported = s.subsampling == [1, 1]
+        && matches!(s.depth, 8 | 10)
+        && s.packing != Packing::Gbr
+        && !matches!(settings.color.transfer, 16 | 18)
+        && !settings.chroma_guided;
+    let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
+    let one_and_a_half = (0..2).all(|i| out[i] * 2 >= s.visible[i] * 3);
+    supported && enlarged && (one_and_a_half || upscaled_master)
 }
 impl Key {
+    /// The 2x picture did not fit: drop the stage and keep it off for this key.
+    pub fn forbid_edge(&mut self) {
+        self.edge_upscale = false;
+        self.settings.edge = false;
+    }
+    pub fn set_upscaled_master(&mut self, marked: bool) {
+        self.upscaled_master = marked;
+        self.settings.edge = self.edge_upscale && wants_edge(&self.settings, marked);
+    }
     pub fn set_grain(
         &mut self,
         model: Option<&rpv_image::restore::grain::Model>,
@@ -224,12 +255,14 @@ pub fn request_with(
         .min(f64::from(canvas[1]) / f64::from(visible[1]));
     let output = visible.map(|n| (f64::from(n) * scale).round() as u32);
     let origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
-    Ok(Key {
+    let mut key = Key {
         picture: frame.identity(),
         metadata,
         overlay,
         grain: Vec::new(),
         grain_model: false,
+        edge_upscale: options.edge_upscale,
+        upscaled_master: false,
         settings: Settings {
             source,
             output,
@@ -254,12 +287,15 @@ pub fn request_with(
             clean: options.clean,
             dering: options.dering,
             denoise: options.denoise,
+            edge: false,
             chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
             measure_peak: false,
         },
-    })
+    };
+    key.set_upscaled_master(false);
+    Ok(key)
 }
 #[cfg(test)]
 mod tests {
@@ -279,6 +315,45 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn edge_stage_follows_key_enlargement_hdr_and_the_upscaled_master_mark() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let on = Options {
+            edge_upscale: true,
+            ..Options::default()
+        };
+        // Key off: never, whatever the mark says.
+        let mut key = request(&f, [64, 64], 0).unwrap();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
+        // Key on, 3 to 64: far above 1.5x.
+        let mut key = request_with(&f, [64, 64], 0, on.clone()).unwrap();
+        assert!(key.settings.edge);
+        // HDR transfer: off.
+        key.settings.color.transfer = 16;
+        key.set_upscaled_master(false);
+        assert!(!key.settings.edge);
+        key.settings.color.transfer = 1;
+        key.set_upscaled_master(false);
+        assert!(key.settings.edge);
+        // 3 to 4 is under 1.5x: only the mark turns it on, and that rebuilds once.
+        let mut key = request_with(&f, [4, 4], 0, on.clone()).unwrap();
+        assert!(!key.settings.edge);
+        let before = key.settings.clone();
+        key.set_upscaled_master(true);
+        assert!(key.settings.edge && key.requires_pipeline(&before));
+        key.set_upscaled_master(false);
+        assert!(!key.settings.edge);
+        // A marked file that is not enlarged stays off (3 to 3).
+        let mut key = request_with(&f, [3, 3], 0, on.clone()).unwrap();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
+        // The budget refusal switches it off for good.
+        let mut key = request_with(&f, [64, 64], 0, on).unwrap();
+        key.forbid_edge();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
     }
     #[test]
     fn measured_grain_changes_cache_without_rebuilding_and_respects_stream_hdr_and_formats() {

@@ -119,6 +119,19 @@ fn buckets(s: &[f64], w: usize, h: usize, m: &Model) -> Vec<usize> {
         .collect()
 }
 
+/// The model as GPU words for the production shader: 0..4 the strength and coherence
+/// thresholds (f32 bits), 4 is left zero for the caller (word offset of the output plane), 8..
+/// the weights, 4 x 49 per bucket in the reference's order.
+pub fn shader_words() -> Vec<u32> {
+    let m = model();
+    let mut words = vec![0u32; 8];
+    for (i, v) in m.strength.iter().chain(&m.coherence).enumerate() {
+        words[i] = (*v as f32).to_bits();
+    }
+    words.extend(m.weights.iter().map(|v| v.to_bits()));
+    words
+}
+
 /// Upscales a luma plane by two. `input` is row-major Y' in eight-bit code units as `f64`
 /// (finite, 0.0..=255.0, fractions allowed); the result is `2*width` by `2*height` in the same
 /// units. Borders replicate the edge pixels.

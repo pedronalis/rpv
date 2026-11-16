@@ -208,6 +208,7 @@ impl Screen {
                     image_clean: false,
                     image_dering: false,
                     image_denoise: false,
+                    image_edge_upscale: false,
                     image_grain: false,
                     image_chroma_guided: false,
                     hwdec: true,

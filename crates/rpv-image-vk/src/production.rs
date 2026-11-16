@@ -158,7 +158,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 13],
+    pipelines: [vk::Pipeline; 15],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -200,7 +200,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 13],
+            pipelines: [vk::Pipeline::null(); 15],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; parameter_count],
@@ -229,8 +229,8 @@ impl Pipeline {
             s.extent[1],
             s.crop[0],
             s.crop[1],
-            s.visible[0],
-            s.visible[1],
+            out.plan.scaler_source[0],
+            out.plan.scaler_source[1],
             dst[0],
             dst[1],
             u32::from(s.depth),
@@ -372,13 +372,21 @@ impl Pipeline {
             out.params[61] = crate::transfer_table::INTERVALS as u32;
             tables.extend(power);
         }
+        if out.plan.edge() {
+            // Thresholds, plane offset and weights of the edge stage; the plane follows the
+            // restore planes in `restored`.
+            let mut words = rpv_image::edi::shader_words();
+            words[4] = (out.plan.restore_bytes() / 4) as u32;
+            out.params[839] = tables.len() as u32;
+            tables.extend(words);
+        }
         out.buffer((out.params.len() * 4) as u64)?;
         out.buffer((tables.len() * 4) as u64)?;
         out.buffer(upload_capacity.max(4))?;
         out.buffer(256 * 4)?;
         out.buffer(64 * 4)?;
         out.write(4, &[0; 256])?;
-        if out.plan.restore_bytes() != 0 {
+        if out.plan.restored_bytes() != 0 {
             out.restore_buffer()?;
         }
         out.write(0, bytemap(&out.params).as_slice())?;
@@ -418,7 +426,7 @@ impl Pipeline {
     /// Compact planes for a guarded oracle. Copy before the first scaling pass:
     /// that pass may reuse the same allocation. This does not allocate or wait.
     pub fn restored_buffer(&self) -> Option<(vk::Buffer, u64)> {
-        (self.plan.restore_bytes() != 0).then(|| (self.buffers[5].handle, self.buffers[5].size))
+        (self.plan.restored_bytes() != 0).then(|| (self.buffers[5].handle, self.buffers[5].size))
     }
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         let m = self.owner.memory();
@@ -543,7 +551,7 @@ impl Pipeline {
         Ok(())
     }
     fn restore_buffer(&mut self) -> Result<()> {
-        let size = self.plan.restore_bytes();
+        let size = self.plan.restored_bytes();
         if size > u64::from(self.owner.limits().max_storage_buffer_range) {
             return Err(Error::Invalid("production storage buffer limit"));
         }
@@ -655,6 +663,19 @@ impl Pipeline {
             } else {
                 shader!("production-encode-16")
             };
+            let edge_convert = match self.plan.settings.color.transfer {
+                _ if !self.plan.edge() => None,
+                1 => Some(shader!("production-edge-convert-1")),
+                4 => Some(shader!("production-edge-convert-4")),
+                5 => Some(shader!("production-edge-convert-5")),
+                6 => Some(shader!("production-edge-convert-6")),
+                8 => Some(shader!("production-edge-convert-8")),
+                13 => Some(shader!("production-edge-convert-13")),
+                14 => Some(shader!("production-edge-convert-14")),
+                15 => Some(shader!("production-edge-convert-15")),
+                _ => return Err(Error::Invalid("unsupported transfer")),
+            };
+            let edge_luma = self.plan.edge().then(|| shader!("production-pass-13"));
             for (index, bytes) in [
                 conversion,
                 shader!("production-pass-1"),
@@ -670,9 +691,12 @@ impl Pipeline {
                 shader!("production-pass-11"),
                 shader!("production-pass-12"),
             ]
-            .iter()
+            .into_iter()
+            .map(Some)
+            .chain([edge_luma, edge_convert])
             .enumerate()
             {
+                let Some(bytes) = bytes else { continue };
                 let words =
                     ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
                 let shader = d.create_shader_module(
@@ -705,24 +729,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(78),
+                    .descriptor_count(90),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(52),
+                    .descriptor_count(60),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(13),
+                    .descriptor_count(15),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(13)
+                    .max_sets(15)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 13]),
+                    .set_layouts(&[self.descriptor_layout; 15]),
             )?;
         }
         Ok(())
@@ -955,7 +979,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..13 {
+            for mode in 0..15 {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -980,7 +1004,11 @@ impl Pipeline {
                     2,
                     3,
                     4,
-                    if self.plan.restore_bytes() != 0 { 5 } else { 2 },
+                    if self.plan.restored_bytes() != 0 {
+                        5
+                    } else {
+                        2
+                    },
                 ]
                 .map(|i| {
                     vk::DescriptorBufferInfo::default()
@@ -1057,8 +1085,9 @@ impl Pipeline {
             memory_barrier(d, cb);
             let s = self.plan.settings.source;
             let dst = self.plan.settings.output;
+            let seen = self.plan.scaler_source;
             self.stamp(cb, queries, 0);
-            if s.visible == dst {
+            if seen == dst {
                 self.clear_canvas(cb);
             }
             if self.plan.restore_bytes() != 0 {
@@ -1077,7 +1106,12 @@ impl Pipeline {
                     self.stage(cb, 8, extent);
                 }
             }
-            self.stage(cb, 0, s.visible);
+            if self.plan.edge() {
+                self.stage(cb, 13, s.visible);
+                self.stage(cb, 14, seen);
+            } else {
+                self.stage(cb, 0, s.visible);
+            }
             if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
                 // A buffer write invalidates the aliased optimal image's contents
                 // and layout. Restore is now consumed; reinitialize the image
@@ -1099,14 +1133,14 @@ impl Pipeline {
                 // One 2D pass; the vertical slot stays empty in the timestamps.
                 self.clear_canvas(cb);
                 self.stage(cb, 1, dst);
-            } else if s.visible[0] != dst[0] {
-                if s.visible[1] == dst[1] {
+            } else if seen[0] != dst[0] {
+                if seen[1] == dst[1] {
                     self.clear_canvas(cb);
                 }
-                self.stage(cb, 1, [dst[0], s.visible[1]]);
+                self.stage(cb, 1, [dst[0], seen[1]]);
             }
             self.stamp(cb, queries, 2);
-            if s.visible[1] != dst[1] && !self.plan.polar_scale {
+            if seen[1] != dst[1] && !self.plan.polar_scale {
                 self.clear_canvas(cb);
                 self.stage(cb, 2, dst);
             }
@@ -1496,9 +1530,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 13],
+            pipelines: [vk::Pipeline::null(); 15],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 13],
+            sets: vec![vk::DescriptorSet::null(); 15],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1728,6 +1762,54 @@ mod tests {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
         BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
+    }
+    #[test]
+    fn edge_stage_replaces_the_conversion_and_the_scaler_reads_twice_the_source() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        let mut s = p.plan.settings.clone();
+        s.edge = true;
+        p.plan = Plan::new(s.clone(), 0).unwrap();
+        assert_eq!(p.plan.scaler_source(), [16, 16]);
+        // Luma plane, conversion at 2x, then the unchanged reduction passes and tone.
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                [14, 15, 2, 3, 4].map(vk::Pipeline::from_raw).to_vec()
+            )
+        });
+        // Exactly twice the output: one pass, straight into the canvas.
+        s.output = [16, 16];
+        s.canvas = [16, 16];
+        p.plan = Plan::new(s.clone(), 0).unwrap();
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                [14, 15, 4].map(vk::Pipeline::from_raw).to_vec()
+            )
+        });
+        // Off: the pass list of today.
+        s.edge = false;
+        s.output = [8, 8];
+        s.canvas = [8, 8];
+        p.plan = Plan::new(s, 0).unwrap();
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| assert_eq!(*v.borrow(), [1, 4].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
     fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
