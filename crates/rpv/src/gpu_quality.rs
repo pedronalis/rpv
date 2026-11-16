@@ -45,6 +45,9 @@ unsafe impl DeviceOwner for Owner {
     fn check(&self) -> ImageResult<()> {
         Ok(())
     }
+    fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        Some(&self.0.submit_lock)
+    }
 }
 /// The network side of the quality path: the models loading in the background, the one-time
 /// check of the device, and the plan kept across pipeline rebuilds (its memory is the big one).
@@ -62,6 +65,23 @@ pub(super) struct NeuralState {
     /// The frame that follows the one on screen, prepared for the first slice.
     next: Option<Next>,
     next_seen: Option<u64>,
+    /// The (network, extent) the picture wants and has no plan for yet.
+    want: Option<(Net, [u32; 2])>,
+    /// The worker creating that plan: self-test, memory and cost of each step, off the render thread.
+    job: Option<Job>,
+}
+/// What the worker hands back.
+struct Done {
+    /// Set when the worker ran the device check: whether it passed.
+    device_ok: Option<bool>,
+    outcome: Result<(rpv_nn::Plan, Vec<f64>), String>,
+}
+struct Job {
+    net: Net,
+    extent: [u32; 2],
+    done: std::sync::mpsc::Receiver<Done>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
 }
 /// A network plan with its slices.
 type SlicedPlan = (Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>);
@@ -81,8 +101,75 @@ impl NeuralState {
             base: (0, 0),
             next: None,
             next_seen: None,
+            want: None,
+            job: None,
         }
     }
+    /// Waits for the worker, if any, and drops what it made; the device must still be alive.
+    pub(super) fn finish(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+            drop(job.done);
+        }
+    }
+}
+/// The plan, the way a worker makes it: the device check the first time, the memory, and the
+/// cost of each step. Each queue submission takes the submit lock by itself (`Owner`).
+struct Request {
+    ctx: Arc<rpv_vkvideo::DeviceContext>,
+    fma: bool,
+    queue: vk::Queue,
+    queue_family: u32,
+    timestamp_bits: u32,
+    model: Arc<rpv_nn::Model>,
+    extent: [u32; 2],
+    check_device: bool,
+}
+fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
+    use std::sync::atomic::Ordering::Relaxed;
+    let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(r.ctx, r.fma, true));
+    let mut device_ok = None;
+    if r.check_device {
+        let checked = rpv_nn::Plan::probe(&*owner).and_then(|()| {
+            rpv_nn::Plan::self_test(
+                owner.clone(),
+                r.queue,
+                r.queue_family,
+                rpv_nn::Precision::Int8,
+            )
+            .map(|_| ())
+        });
+        device_ok = Some(checked.is_ok());
+        if let Err(e) = checked {
+            return Done {
+                device_ok,
+                outcome: Err(format!("network off, {e}")),
+            };
+        }
+    }
+    let outcome = (|| {
+        if stop.load(Relaxed) {
+            return Err("network off, the player is closing".to_string());
+        }
+        let [w, h] = r.extent;
+        let mut plan = rpv_nn::Plan::new(
+            owner,
+            &r.model,
+            r.extent,
+            rpv_nn::Precision::Int8,
+            rpv_nn::NN_BUDGET,
+        )
+        .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
+        if stop.load(Relaxed) {
+            return Err("network off, the player is closing".to_string());
+        }
+        let costs = plan
+            .measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
+            .map_err(|e| format!("network off, steps not measured: {e}"))?;
+        Ok((plan, costs))
+    })();
+    Done { device_ok, outcome }
 }
 /// One plan shared by every pipeline built over the same source extent.
 struct SharedPlan(Rc<RefCell<rpv_nn::Plan>>);
@@ -150,43 +237,117 @@ impl Quality {
     }
 }
 impl Gpu {
-    /// Whether the int8 path works here: the features were enabled and the engine's own check
-    /// passes. Off otherwise, said once; the classic path runs.
-    fn neural_device_ok(&mut self) -> bool {
-        if let Some(ok) = self.quality_neural.device_ok {
-            return ok;
-        }
-        let checked = match (&self.decode_context, self.quality_int8) {
-            (Some(ctx), true) => {
-                let owner: Arc<dyn DeviceOwner> =
-                    Arc::new(Owner(ctx.clone(), self.quality_fma, true));
-                rpv_nn::Plan::probe(&*owner).and_then(|()| {
-                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    rpv_nn::Plan::self_test(
-                        owner,
-                        self.queue,
-                        self.queue_family,
-                        rpv_nn::Precision::Int8,
-                    )
-                    .map(|_| ())
-                })
-            }
-            _ => Err(rpv_nn::Error::Invalid(
-                "the device has no int8 dot product".into(),
-            )),
+    /// Takes the worker's result, if it has finished: the plan is kept (the picture switches to it
+    /// at the next frame it draws) or the network is refused for that size, said once.
+    fn neural_poll(&mut self) {
+        let Some(job) = self.quality_neural.job.as_ref() else {
+            return;
         };
-        if let Err(e) = &checked {
-            neural::say_once(format!("network off, {e}"));
+        let got = match job.done.try_recv() {
+            Ok(d) => Some(d),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let job = self.quality_neural.job.take().unwrap();
+        let _ = job.thread.join();
+        let refuse = |me: &mut Self, message: String| {
+            neural::say_once(message);
+            me.quality_neural.refused.push((job.net, job.extent));
+        };
+        let Some(done) = got else {
+            refuse(self, "network off, the plan worker failed".into());
+            return;
+        };
+        if let Some(ok) = done.device_ok {
+            self.quality_neural.device_ok = Some(ok);
         }
-        let ok = checked.is_ok();
-        self.quality_neural.device_ok = Some(ok);
-        ok
+        match done.outcome {
+            Ok((plan, costs)) => {
+                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
+                if let Some(big) = costs.iter().find(|c| **c > neural_slices::SLICE_BUDGET_MS) {
+                    neural::say_once(format!(
+                        "network step of {big:.2} ms is above the {} ms slice",
+                        neural_slices::SLICE_BUDGET_MS
+                    ));
+                }
+                self.quality_neural.plans =
+                    Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
+                self.quality_neural.cuts = cuts;
+            }
+            Err(message) => refuse(self, message),
+        }
     }
-    /// The network this picture gets, if any: `neural::decide`, then what the device allows.
+    /// Starts the worker for the plan the picture wants, once the pipeline that may hold the
+    /// previous plan is gone (its memory goes first). Nothing here waits.
+    fn neural_pump(&mut self) {
+        if self.quality_neural.job.is_some() {
+            return;
+        }
+        let Some((net, extent)) = self.quality_neural.want.take() else {
+            return;
+        };
+        let Some(ctx) = self.decode_context.clone() else {
+            return;
+        };
+        let Some(model) = self
+            .quality_neural
+            .models
+            .as_ref()
+            .and_then(|m| m.get())
+            .and_then(|m| m.get(net))
+            .cloned()
+        else {
+            return;
+        };
+        self.quality_neural.plans = None;
+        let timestamp_bits = unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(self.pdev)
+        }
+        .get(self.queue_family as usize)
+        .map_or(0, |f| f.timestamp_valid_bits);
+        let request = Request {
+            ctx,
+            fma: self.quality_fma,
+            queue: self.queue,
+            queue_family: self.queue_family,
+            timestamp_bits,
+            model,
+            extent,
+            check_device: self.quality_neural.device_ok.is_none(),
+        };
+        let (tx, done) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        match std::thread::Builder::new()
+            .name("rpv-nn-plan".into())
+            .spawn(move || {
+                let _ = tx.send(build_plan(request, &flag));
+            }) {
+            Ok(thread) => {
+                self.quality_neural.job = Some(Job {
+                    net,
+                    extent,
+                    done,
+                    stop,
+                    thread,
+                });
+            }
+            Err(e) => {
+                neural::say_once(format!("network off, no thread for the plan: {e}"));
+                self.quality_neural.refused.push((net, extent));
+            }
+        }
+    }
+    /// The network this picture gets, if any: `neural::decide`, then what the device allows. While
+    /// the plan is being made (or the device checked) on the worker, the answer is `None`: the
+    /// classic picture is shown, and the answer changes when the plan is ready.
     fn neural_net(&mut self, key: &Key, loss: f64) -> Option<Net> {
         if self.quality_options.neural == NeuralKey::Off {
             return None;
         }
+        self.quality_neural.want = None;
+        self.neural_poll();
         let models = self.quality_neural.models.as_ref()?.get()?.available();
         let s = key.settings.source;
         let choice = neural::decide(&Situation {
@@ -211,78 +372,30 @@ impl Gpu {
         {
             return None;
         }
-        if self.quality_neural.refused.contains(&(net, s.extent)) || !self.neural_device_ok() {
+        if self.quality_neural.refused.contains(&(net, s.extent)) {
             return None;
         }
-        Some(net)
-    }
-    /// The plan of `net` at the source extent, kept while the extent and network stay the same.
-    /// `None` (and remembered) when the budget refuses it.
-    fn neural_plan(
-        &mut self,
-        ctx: &Arc<rpv_vkvideo::DeviceContext>,
-        net: Net,
-        extent: [u32; 2],
-    ) -> Option<SlicedPlan> {
-        if let Some((n, e, plan)) = &self.quality_neural.plans
-            && (*n, *e) == (net, extent)
+        if self.quality_neural.device_ok.is_none()
+            && (self.decode_context.is_none() || !self.quality_int8)
         {
-            return Some((plan.clone(), self.quality_neural.cuts.clone()));
+            neural::say_once("network off, the device has no int8 dot product".into());
+            self.quality_neural.device_ok = Some(false);
         }
-        self.quality_neural.plans = None;
-        let model = self
-            .quality_neural
-            .models
-            .as_ref()?
-            .get()?
-            .get(net)?
-            .clone();
-        let owner = Arc::new(Owner(ctx.clone(), self.quality_fma, true));
-        match rpv_nn::Plan::new(
-            owner,
-            &model,
-            extent,
-            rpv_nn::Precision::Int8,
-            rpv_nn::NN_BUDGET,
-        ) {
-            Ok(mut plan) => {
-                // The cost of each step on this card, once, here and not while presenting.
-                let bits = unsafe {
-                    self.instance
-                        .get_physical_device_queue_family_properties(self.pdev)
-                }
-                .get(self.queue_family as usize)
-                .map_or(0, |f| f.timestamp_valid_bits);
-                let costs = {
-                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    plan.measure_steps(self.queue, self.queue_family, bits, 20, 15)
-                };
-                let costs = match costs {
-                    Ok(c) => c,
-                    Err(e) => {
-                        neural::say_once(format!("network off, steps not measured: {e}"));
-                        self.quality_neural.refused.push((net, extent));
-                        return None;
-                    }
-                };
-                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
-                if let Some(big) = costs.iter().find(|c| **c > neural_slices::SLICE_BUDGET_MS) {
-                    neural::say_once(format!(
-                        "network step of {big:.2} ms is above the {} ms slice",
-                        neural_slices::SLICE_BUDGET_MS
-                    ));
-                }
-                let plan = Rc::new(RefCell::new(plan));
-                self.quality_neural.plans = Some((net, extent, plan.clone()));
-                self.quality_neural.cuts = cuts.clone();
-                Some((plan, cuts))
-            }
-            Err(e) => {
-                neural::say_once(format!("network off at {}x{}, {e}", extent[0], extent[1]));
-                self.quality_neural.refused.push((net, extent));
-                None
-            }
+        if self.quality_neural.device_ok == Some(false) {
+            return None;
         }
+        if let Some((n, e, _)) = &self.quality_neural.plans
+            && (*n, *e) == (net, s.extent)
+        {
+            return Some(net);
+        }
+        self.quality_neural.want = Some((net, s.extent));
+        None
+    }
+    /// The plan of `net` at the source extent, when the worker has made it.
+    fn neural_plan(&self, net: Net, extent: [u32; 2]) -> Option<SlicedPlan> {
+        let (n, e, plan) = self.quality_neural.plans.as_ref()?;
+        ((*n, *e) == (net, extent)).then(|| (plan.clone(), self.quality_neural.cuts.clone()))
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -513,7 +626,7 @@ impl Gpu {
                 let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
                 let mut net = match wanted_net.filter(|_| key.settings.neural) {
                     Some(n) => {
-                        let plan = self.neural_plan(&ctx, n, key.settings.source.extent);
+                        let plan = self.neural_plan(n, key.settings.source.extent);
                         if plan.is_none() {
                             // Not enough memory: this picture takes the classic path.
                             key.set_neural(false, false);
@@ -632,6 +745,7 @@ impl Gpu {
                 self.uploaded_bytes += bytes.len() as u64;
             }
         }
+        self.neural_pump();
         self.start_ahead();
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;

@@ -1255,6 +1255,8 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // The plan worker uses the device and the queue: it ends first.
+        self.quality_neural.finish();
         unsafe {
             let idle = {
                 let _lock = self

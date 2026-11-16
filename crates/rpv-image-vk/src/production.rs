@@ -90,6 +90,12 @@ pub unsafe trait DeviceOwner: Send + Sync {
         false
     }
     fn check(&self) -> Result<()>;
+    /// The lock every queue submission of this device takes, when other threads submit to the
+    /// same queue. Work that runs off the presenting thread (the network's self-test and its
+    /// cost measurement) holds it only around each `queue_submit`, never while waiting.
+    fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        None
+    }
 }
 unsafe impl DeviceOwner for crate::Context {
     fn device(&self) -> &ash::Device {

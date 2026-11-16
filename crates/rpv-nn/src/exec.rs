@@ -784,6 +784,21 @@ impl Drop for Scratch {
     }
 }
 
+/// One queue submission, under the device's submit lock when it has one; the wait for the fence
+/// is the caller's, outside the lock.
+unsafe fn submit(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    infos: &[vk::SubmitInfo<'_>],
+    fence: vk::Fence,
+) -> Result<()> {
+    let _lock = owner
+        .submit_lock()
+        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+    unsafe { owner.device().queue_submit(queue, infos, fence) }?;
+    Ok(())
+}
+
 impl Plan {
     /// Uploads `input` (`(c, h, w)` floats), runs every step, reads the output back (`(c, h, w)` floats) and
     /// waits. With `split` the steps go in two submissions at the middle step. For tests and tools; the player
@@ -875,7 +890,8 @@ impl Plan {
                 } else {
                     vk::Fence::null()
                 };
-                d.queue_submit(
+                submit(
+                    &*owner,
                     queue,
                     &[vk::SubmitInfo::default().command_buffers(&[*cb])],
                     fence,
@@ -952,7 +968,9 @@ impl Plan {
     /// The median cost of each step on this device, in milliseconds: a warm-up, then `runs` timed
     /// runs of the whole plan with timestamp queries (`valid_bits` is the queue family's
     /// `timestamp_valid_bits`, the clock period comes from the device limits). Run it where the
-    /// plan is created, never on the presentation path; the caller holds the queue's submit lock.
+    /// plan is created, never on the presentation path. Each submission takes the owner's submit
+    /// lock (when it has one) and the wait for its fence is outside it, so other threads keep
+    /// submitting to the queue meanwhile (and the measured cost includes their work).
     pub fn measure_steps(
         &mut self,
         queue: vk::Queue,
@@ -1000,7 +1018,8 @@ impl Plan {
                 d.end_command_buffer(cb)?;
                 let mut ticks = vec![0u64; n + 1];
                 for run in 0..warmup + runs {
-                    d.queue_submit(
+                    submit(
+                        &*owner,
                         queue,
                         &[vk::SubmitInfo::default().command_buffers(&[cb])],
                         fence,
