@@ -107,6 +107,7 @@ Correções de contrato vindas da revisão (15/11): o "caso 720p" da etapa 4 sai
 - **Soma medida depois das rodadas 14, 15 e 16: US$ 95,23 de 110** (8C 4,45; revisão Opus da etapa 6 4,25; 6C 3,72). Agentes antigos já entregues foram encerrados para não acordarem por avisos residuais.
 
 - **Teto subido para US$ 135 pelo Pedro em 15/11 ~22:40** ("Faça ambos": liberar a placa depois do alerta de Xid e subir o teto). Soma naquele momento: US$ 95,23.
+- Soma em 16/11 00:50: **US$ 121,62 de 135.** 9A (duas rodadas) 13,80; 9B 5,63; revisão Opus da etapa 9 5,62. Rodada de correção da revisão estimada em 6–9; depois dela sobra pouco, e a 9C (decisão automática de anime ou filme) e ligar a medida do grão pedem novo teto ao Pedro.
 
 ## Motor `rpv-nn`: o que mudou do contrato
 
@@ -134,3 +135,21 @@ O passe novo encareceu o restauro mesmo desligado (pipeline 1,07 → 1,44 ms; `a
 Capturas (dump do motor, 640×360 da saída 1440p): o contorno muda 5% dos pixels em Ao Ashi 01 (máximo 10 códigos), 11% em Black Clover 03 (máximo 19) e 5% em Bokurano 18 (máximo 7), só em volta do traço. A olho, mesmo ampliado 4×, a diferença é quase invisível. Artifact: https://claude.ai/artifact/PP2EcWsnz1Bv7G6ECBTvxB (arquivos em `target/restauro2/contour/artifact/`).
 
 Instalado em 15/11 19:28 a partir de `feat/restauro2` 7582097 (base: a instalada antes, `main` 1e50449, contida na branch), com `image-dering=yes` no `rpv.conf`.
+
+
+## Etapa 6: fechamento parcial (15/11)
+
+Prova de placa 22/22 em 0f69553; capturas conferidas (traço diagonal um pouco mais liso, sem mudança de cor nem de grão); artifact https://claude.ai/artifact/EDjAysknMKVYD6BG7vN3rZ; instalado em 15/11 22:58 a partir de 0f69553 com `image-edge-upscale` desligada. **Falta para marcar `[x]`:** ritmo do player inteiro com a chave ligada (custo 15,5 ms contra 4,3 ms em 1080p→1440p; não recomendar ligar antes). Lista de acabamento: o teste de traço aceita 61%.
+
+## Etapa 9: andamento (16/11)
+
+- **9A entregue** (42644aa…03ebbfd): recursos de inteiro de 8 bits no dispositivo, chave `image-neural` com decisão pura, modelos por hash (`RPV_MODELS_DIR`), rede 1× dentro do restore, rede 2× como estágio próprio com grão por último, rede vence a ampliação por traço. Defeito real achado pela prova de imagem e corrigido em dc6097a: os passes liam planos de float, o motor guarda um grupo de 4 floats por pixel.
+- **9B entregue** (8ba7594, 035b350, f227ca0, 4bc9cba): custo por passo medido na criação do plano, agendador puro de fatias de até 2 ms, um quadro de antecedência, saída retida, `nn_late` na linha de `--log-timing`. Simulação a 23,976 fps em 165 Hz: rede de 9,6 ms fecha todos os quadros; de 11,4 ms atrasa 12%.
+- **Prova sem a placa:** `bash target/restauro2/cpu-device.sh <filtros exatos>` roda as provas de imagem no renderizador por CPU (lavapipe) sob a guarda de CPU; o alvo `restore_gpu.rs` aceita dispositivo de CPU com `RPV_RESTORE_CPU_DEVICE`. Só imagem, nunca custo: nunca o filtro `neural::` sozinho nem `neural_cost_is_recorded`. `GATE OK 4bc9cba` conferido.
+- **Nada da etapa 9 rodou na placa de verdade**: `placa.sh run` (testes da rede e o custo) e os 120 s no Hyprland isolado esperam a tela acesa.
+- **Revisão Opus (16/11 00:50): 6 para corrigir antes de instalar**, pedido em `scratchpad/briefing-etapa9d.md`: (1) autoteste, plano e medição de custo rodam na thread de desenho segurando a trava de envio; (2) falha de montagem com a rede ligada derruba a sessão para o renderizador de compatibilidade (4K estoura o orçamento porque a saída retida e o segundo envio não são contados); (3) o agendador nunca desiste: rede mais lenta que o quadro congela o vídeo no 2× e alterna imagem no 1×; (4) a decisão de filme usa a força por quadro e troca a cada cena; (5) a primeira fatia lê o quadro seguinte sem esperar a decodificação; (6) as fatias vão no mesmo buffer de comandos da apresentação.
+- **Lista de acabamento da etapa 9:** o grafo 2× não tem estágios clássicos (quadro atrasado repete a imagem anterior; o primeiro depois de abrir, buscar ou remontar roda a rede inteira de uma vez); interpolação ligada passa por fora da rede; o 2× pula chuvisco, deband e croma guiada; medida do grão depois da rede não ligada; `nn_late` fora do overlay e do `rpv-timing-check`; `auto` não liga nada enquanto a 9C não existir; conversão dupla do quadro seguinte com decodificação por CPU; três alocações grandes na troca de tamanho; leitura do arquivo de modelo sem teto de tamanho; anime ≤ 800 linhas sem o arquivo 2× fica sem rede; quadro pausado depois de busca fica clássico no 1×; custo medido com a placa quente; 8 linhas de preenchimento do quadro de 1088 linhas entram na rede; testes que provam menos do que dizem (`key_off…` compara dois caminhos novos, `sliced_picture` usa os mesmos bytes nos dois quadros e fp32).
+
+## Alerta de Xid: liberação que persiste (15/11)
+
+O alerta de 15/11 22:20:24 (processo de outro projeto) foi liberado pelo Pedro. A guarda do laboratório relê o diário do boot e travava de novo na mesma falha; a cópia dela no worktree do laboratório (051df9d) passou a respeitar `~/.local/share/hypr-isolado/xid-acknowledged` (instante da última falha liberada). Falha nova continua travando. A cópia da `main` não mudou: prova offscreen ou no Hyprland isolado trava de novo até reiniciar ou até essa mudança ser revisada (🔍) e trazida. Desfazer: apagar o arquivo.
