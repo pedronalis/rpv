@@ -122,16 +122,16 @@ pub struct Settings {
     pub sub_lang: Vec<String>,
     pub image_quality: bool,
     /// Debanding; it works only with image quality on. The panel's restoration row sets it
-    /// together with the three below.
+    /// together with cleanup, grain, guided chroma, contour, noise reducer and grain guard.
     pub image_deband: bool,
     /// Compression cleanup.
     pub image_clean: bool,
-    /// Stroke-contour cleanup; file only, outside the panel and its restoration row.
+    /// Stroke-contour cleanup; set by the panel's restoration row.
     pub image_dering: bool,
-    /// Light noise reducer; file only, outside the panel and its restoration row.
+    /// Light noise reducer; set by the panel's restoration row.
     pub image_denoise: bool,
-    /// Grain guard: the cleaners keep the file's own flat-area texture; file only, outside the
-    /// panel and its restoration row.
+    /// Grain guard: the cleaners keep the file's own flat-area texture; set by the panel's
+    /// restoration row.
     pub image_grain_guard: bool,
     /// Edge-directed 2x luma enlargement; file only, outside the panel and its restoration row.
     pub image_edge_upscale: bool,
@@ -393,6 +393,9 @@ impl Settings {
                 self.image_clean = index == 0;
                 self.image_grain = index == 0;
                 self.image_chroma_guided = index == 0;
+                self.image_dering = index == 0;
+                self.image_denoise = index == 0;
+                self.image_grain_guard = index == 0;
             }
             Key::ImageClean => self.image_clean = on,
             Key::ImageDering => self.image_dering = on,
@@ -419,12 +422,18 @@ impl Settings {
         }
     }
 
-    /// Cleanup, grain and guided chroma all on: the complete restoration.
+    /// Cleanup, grain, guided chroma, contour, noise reducer and grain guard all on: the
+    /// complete restoration.
     fn restore_extras(&self) -> bool {
-        self.image_clean && self.image_grain && self.image_chroma_guided
+        self.image_clean
+            && self.image_grain
+            && self.image_chroma_guided
+            && self.image_dering
+            && self.image_denoise
+            && self.image_grain_guard
     }
 
-    /// The keys a change of `key` in the panel writes: the restoration row writes all four.
+    /// The keys a change of `key` in the panel writes: the restoration row writes all seven.
     pub fn written(key: Key) -> Vec<Key> {
         match key {
             Key::ImageDeband => vec![
@@ -432,6 +441,9 @@ impl Settings {
                 Key::ImageClean,
                 Key::ImageGrain,
                 Key::ImageChromaGuided,
+                Key::ImageDering,
+                Key::ImageDenoise,
+                Key::ImageGrainGuard,
             ],
             _ => vec![key],
         }
@@ -672,7 +684,7 @@ mod tests {
         assert!(!s.image_clean);
     }
     #[test]
-    fn dering_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {
+    fn dering_flag_defaults_off_and_preserves_file_syntax() {
         use super::{Key, Settings};
         assert!(!Settings::default().image_dering);
         assert_eq!(Key::from_name("image-dering"), Some(Key::ImageDering));
@@ -687,19 +699,6 @@ mod tests {
             !Settings::parse("image-dering=yes\nimage-dering=no\nimage-dering=invalid")
                 .image_dering
         );
-        // The row reads and writes exactly its own four keys.
-        let all = "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\nimage-chroma-guided=yes\n";
-        for dering in ["", "image-dering=yes\n"] {
-            let mut s = Settings::parse(&format!("{all}{dering}"));
-            assert_eq!(s.active(Key::ImageDeband), 0);
-            let dering_on = s.image_dering;
-            s.choose(Key::ImageDeband, 2);
-            assert_eq!(s.image_dering, dering_on);
-            s.choose(Key::ImageDeband, 0);
-            assert_eq!(s.image_dering, dering_on);
-        }
-        assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
-        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDering));
     }
     #[test]
     fn edge_upscale_flag_defaults_off_is_file_only_and_stays_out_of_the_restoration_row() {
@@ -717,7 +716,7 @@ mod tests {
         assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageEdgeUpscale));
     }
     #[test]
-    fn denoise_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {
+    fn denoise_flag_defaults_off_and_preserves_file_syntax() {
         use super::{Key, Settings};
         assert!(!Settings::default().image_denoise);
         assert_eq!(Key::from_name("image-denoise"), Some(Key::ImageDenoise));
@@ -732,22 +731,9 @@ mod tests {
             !Settings::parse("image-denoise=yes\nimage-denoise=no\nimage-denoise=invalid")
                 .image_denoise
         );
-        // The row reads and writes exactly its own four keys.
-        let all = "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\nimage-chroma-guided=yes\n";
-        for denoise in ["", "image-denoise=yes\n"] {
-            let mut s = Settings::parse(&format!("{all}{denoise}"));
-            assert_eq!(s.active(Key::ImageDeband), 0);
-            let denoise_on = s.image_denoise;
-            s.choose(Key::ImageDeband, 2);
-            assert_eq!(s.image_denoise, denoise_on);
-            s.choose(Key::ImageDeband, 0);
-            assert_eq!(s.image_denoise, denoise_on);
-        }
-        assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
-        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDenoise));
     }
     #[test]
-    fn grain_guard_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {
+    fn grain_guard_flag_defaults_off_and_preserves_file_syntax() {
         use super::{Key, Settings};
         assert!(!Settings::default().image_grain_guard);
         assert_eq!(
@@ -767,19 +753,6 @@ mod tests {
             )
             .image_grain_guard
         );
-        // The row reads and writes exactly its own four keys.
-        let all = "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\nimage-chroma-guided=yes\n";
-        for guard in ["", "image-grain-guard=yes\n"] {
-            let mut s = Settings::parse(&format!("{all}{guard}"));
-            assert_eq!(s.active(Key::ImageDeband), 0);
-            let guard_on = s.image_grain_guard;
-            s.choose(Key::ImageDeband, 2);
-            assert_eq!(s.image_grain_guard, guard_on);
-            s.choose(Key::ImageDeband, 0);
-            assert_eq!(s.image_grain_guard, guard_on);
-        }
-        assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
-        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageGrainGuard));
     }
     #[test]
     fn grain_flag_is_opt_in_and_preserves_file_syntax() {
@@ -823,13 +796,26 @@ mod tests {
         );
     }
     #[test]
-    fn restoration_row_sets_and_writes_all_four_keys() {
+    fn restoration_row_sets_and_writes_all_its_keys() {
         use super::{Key, Settings};
         let mut s = Settings::parse("image-quality=yes\nimage-deband=yes\n");
         assert_eq!(s.active(Key::ImageDeband), 1);
         s.choose(Key::ImageDeband, 0);
         assert!(s.image_deband && s.image_clean && s.image_grain && s.image_chroma_guided);
+        assert!(s.image_dering && s.image_denoise && s.image_grain_guard);
+        assert!(!s.image_edge_upscale);
         assert_eq!(s.active(Key::ImageDeband), 0);
+        assert_eq!(Settings::written(Key::ImageDeband).len(), 7);
+        // One of the row's keys turned off by hand: the row shows bands only.
+        for key in [Key::ImageDering, Key::ImageDenoise, Key::ImageGrainGuard] {
+            let mut mixed = s.clone();
+            mixed.choose(key, 1);
+            assert_eq!(mixed.active(Key::ImageDeband), 1);
+        }
+        let mut bands = s.clone();
+        bands.choose(Key::ImageDeband, 1);
+        assert!(bands.image_deband);
+        assert!(!bands.image_dering && !bands.image_denoise && !bands.image_grain_guard);
         let changes: Vec<_> = Settings::written(Key::ImageDeband)
             .into_iter()
             .map(|k| (k, s.value(k)))
@@ -838,6 +824,7 @@ mod tests {
         assert_eq!(Settings::parse(&saved), s);
         s.choose(Key::ImageDeband, 2);
         assert!(!s.image_deband && !s.image_clean && !s.image_grain && !s.image_chroma_guided);
+        assert!(!s.image_dering && !s.image_denoise && !s.image_grain_guard);
         assert_eq!(s.active(Key::ImageDeband), 2);
         assert_eq!(Settings::written(Key::Resume), [Key::Resume]);
     }
