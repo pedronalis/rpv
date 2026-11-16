@@ -189,11 +189,23 @@ pub fn say_once(message: String) {
         said.push(message);
     }
 }
+/// The largest network file read.
+const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Reads and checks one network: it must exist, be listed in `table`, match its hash and parse.
 pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, String> {
     let name = net.file_name();
-    let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    // Listed first, and a size cap before the file is read whole.
     let hash = listed_hash(table, name).ok_or_else(|| format!("{name}: not listed"))?;
+    let path = dir.join(name);
+    let size = std::fs::metadata(&path)
+        .map_err(|e| format!("{name}: {e}"))?
+        .len();
+    if size > MODEL_MAX_BYTES {
+        return Err(format!(
+            "{name}: {size} bytes is above the {MODEL_MAX_BYTES} cap"
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
     rpv_nn::Model::parse(&bytes, &hash).map_err(|e| format!("{name}: {e}"))
 }
 /// The networks that loaded. A missing, unlisted or broken one is off and said once.
@@ -504,6 +516,20 @@ mod tests {
         assert_eq!(listed_hash(&table, "b.rpvnn"), None, "not hex");
         assert_eq!(listed_hash(&table, "c.rpvnn"), None, "short");
         assert_eq!(listed_hash(&table, "d.rpvnn"), None, "absent");
+    }
+    #[test]
+    fn an_oversized_or_unlisted_file_is_refused_before_it_is_read() {
+        let dir = folder("cap");
+        let name = Net::Restore1xAnime.file_name();
+        let listed = format!("{}  {name}\n", hex(rpv_nn::sha256(SELFTEST)));
+        // A sparse file above the cap: refused by its size, never read.
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_len(MODEL_MAX_BYTES + 1).unwrap();
+        let err = load_net(&dir, Net::Restore1xAnime, &listed).err().unwrap();
+        assert!(err.contains("cap"), "{err}");
+        // Not listed: refused by its name, whatever the file holds.
+        let err = load_net(&dir, Net::Restore1xAnime, "").err().unwrap();
+        assert!(err.contains("not listed"), "{err}");
     }
     #[test]
     fn network_file_is_used_only_when_present_listed_matching_and_parsable() {
