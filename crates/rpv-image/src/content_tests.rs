@@ -104,7 +104,8 @@ fn the_verdict_goes_to_anime_film_or_unknown_and_doubt_is_unknown() {
     assert_eq!(classify(&four), Content::Anime);
     let three: Vec<Frame> = [drawn; 3].into_iter().chain([plain; 3]).collect();
     assert_eq!(classify(&three), Content::Unknown);
-    assert_eq!(classify(&[drawn, drawn]), Content::Anime);
+    assert_eq!(classify(&[drawn, drawn, drawn]), Content::Anime);
+    assert_eq!(classify(&[drawn, drawn]), Content::Unknown);
     assert_eq!(classify(&[drawn, plain]), Content::Unknown);
     // Film: no drawn frame, little line art, much texture.
     assert_eq!(classify(&[plain; 6]), Content::Film);

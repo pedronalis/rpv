@@ -15,7 +15,7 @@ A frame **looks drawn** when `line >= 2e-4` and `mid <= 0.35`.
 
 ## Rule
 
-- **anime**: at least two thirds of the measurable frames look drawn (and at least 2 frames).
+- **anime**: at least two thirds of the measurable frames look drawn (and at least 3 frames).
 - **film**: no frame looks drawn, median `line <= 1.5e-4` and median `mid >= 0.42`.
 - **unknown**: everything else. Doubt is unknown: a network trained on anime damages live
   action, while unknown only means no network.
@@ -135,7 +135,17 @@ with a margin of 2x (their `line` is 3.1e-4 to 4.2e-4 against 1.5e-4).
 - Moebius, Playing Hard and Indie Game (live action with drawn art or game footage): unknown,
   none of them reached 4 of 6 drawn-looking frames (Moebius and Playing Hard have 2 of 6).
 
-## Misses of anime (23 of 36 are unknown, none is film)
+## The folder completes the picture
+
+The picture alone leaves 23 of 36 anime unknown, among them the three files this work started
+from (Bokurano 18, Ao Ashi 01, Black Clover). So the player adds what the library already says:
+a file under a folder named `anime` or `animes` (any case, any depth) whose scan answered
+unknown is anime (`neural::with_shelf`). A film verdict is never overridden, and nothing is
+decided before the scan answers. On this set: 36 of 36 anime are anime (all sit under
+`Animes`), live action is unchanged (none sits there). The hint is applied when the answer
+arrives, not stored in the cache, so moving a file changes it.
+
+## Misses of anime by the picture alone (23 of 36 are unknown, none is film)
 
 Three causes, in the table's last column: no thin ink lines (soft or lineless rendering: Black
 Clover, Ideon, Captain Harlock, Galaxy Express, Jin-Roh, Boogiepop, Ghost in the Shell, Solo
@@ -147,10 +157,14 @@ and costs only "no network by `auto`"; the keys `anime` and `film` still force.
 
 ## Cautions
 
-- Tenet and Resident Evil 2026 (2160p HDR) have only 2 and 3 measurable frames (the rest is
-  letterbox or night); both come out unknown. HDR gets no network in `decide` anyway.
+- The thresholds were tuned on these same 83 files: the margin is in-sample, there is no
+  held-out set.
+- A 2160p file gives only 2 keyframes (3 in scope ratio): the scan stops at 32 M pixels. That
+  is why Tenet and Resident Evil 2026 have 2 and 3 frames. The anime verdict needs 3 measurable
+  frames (`ANIME_MIN_FRAMES`), so a 16:9 2160p file is never anime by the picture; film still
+  needs 2. HDR gets no network in `decide` anyway.
 - The verdict is a majority over 6 keyframes: a short file or one with long credits has fewer
-  useful frames. 2 measurable frames are enough, each of them must look drawn.
+  useful frames.
 - Not measured: The Mark of Cain (MPEG-4 part 2 in AVI, the scan has no decoder) and Kite
   (MPEG-2); both stay unknown because the scan fails for them, as before.
 

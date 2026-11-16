@@ -47,6 +47,9 @@ pub const FILM_LINE_MAX: f64 = 1.5e-4;
 pub const FILM_MID_MIN: f64 = 0.42;
 /// Frames that must be measurable for a verdict.
 pub const MIN_FRAMES: usize = 2;
+/// Anime, the verdict that turns a network on, needs one more: a 2160p file gives the scan only
+/// two keyframes, and two drawn-looking frames are within reach of live action.
+pub const ANIME_MIN_FRAMES: usize = 3;
 
 fn round_div(a: usize, b: usize) -> usize {
     (2 * a + b) / (2 * b)
@@ -188,7 +191,7 @@ pub fn classify(frames: &[Frame]) -> Content {
         return Content::Unknown;
     }
     let drawn = frames.iter().filter(|f| looks_drawn(f)).count();
-    if drawn * 3 >= n * 2 {
+    if n >= ANIME_MIN_FRAMES && drawn * 3 >= n * 2 {
         return Content::Anime;
     }
     let line = median(frames.iter().map(|f| f.line).collect());

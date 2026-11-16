@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 /// `image-neural=off|auto|anime|film`: `anime` and `film` force the content kind, `auto` takes it
-/// from the background scan (not built yet, so `auto` still decides nothing).
+/// from the background scan and the folder the file sits in ([`with_shelf`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NeuralKey {
     #[default]
@@ -97,6 +97,27 @@ pub fn decide(s: &Situation) -> Choice {
             Choice::Restore1x(Content::Film)
         }
         _ => Choice::None,
+    }
+}
+
+/// The file sits under a folder named "anime" or "animes" (any case).
+pub fn on_anime_shelf(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("anime") || s.eq_ignore_ascii_case("animes"))
+    })
+}
+
+/// The scan's answer with the folder's: the picture alone calls 13 of 36 anime files anime
+/// (docs/solutions/restauro2-anime-ou-filme.md), so a file on an anime shelf whose picture the
+/// scan did not call film is anime. Only an answer is completed: no scan, no verdict.
+// shortcut: the path as it was opened, symlinks not followed; resolve it if links hide the shelf.
+pub fn with_shelf(scan: Content, anime_shelf: bool) -> Content {
+    if scan == Content::Unknown && anime_shelf {
+        Content::Anime
+    } else {
+        scan
     }
 }
 
@@ -347,6 +368,22 @@ mod tests {
         // A new file begins at nothing again.
         latch.reset();
         assert_eq!(choose(latch.update(0.0)), Choice::None);
+    }
+    #[test]
+    fn an_anime_shelf_completes_an_unknown_scan_and_never_overrides_film() {
+        for (path, shelf) in [
+            ("/media/SSD/Animes/Show/01.mkv", true),
+            ("/mnt/anime/01.mkv", true),
+            ("/media/SSD/Filmes/Anime no titulo.mkv", false),
+            ("/media/SSD/Filmes/Animes do mundo/a.mkv", false),
+            ("Animes/a.mkv", true),
+        ] {
+            assert_eq!(on_anime_shelf(Path::new(path)), shelf, "{path}");
+        }
+        assert_eq!(with_shelf(Content::Unknown, true), Content::Anime);
+        assert_eq!(with_shelf(Content::Film, true), Content::Film);
+        assert_eq!(with_shelf(Content::Anime, false), Content::Anime);
+        assert_eq!(with_shelf(Content::Unknown, false), Content::Unknown);
     }
     #[test]
     fn auto_follows_the_scan_outcome_and_the_other_keys_ignore_it() {

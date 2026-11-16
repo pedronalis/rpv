@@ -96,6 +96,8 @@ pub struct Playback {
     upscaled_master: bool,
     /// The scan's verdict on anime or film; unknown until it answers.
     content: crate::neural::Content,
+    /// The open file sits under an anime folder (`neural::on_anime_shelf`).
+    anime_shelf: bool,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -130,6 +132,7 @@ impl Playback {
             grain_model: None,
             upscaled_master: false,
             content: crate::neural::Content::Unknown,
+            anime_shelf: false,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -160,6 +163,7 @@ impl Playback {
         self.grain_model = None;
         self.upscaled_master = false;
         self.content = crate::neural::Content::Unknown;
+        self.anime_shelf = crate::neural::on_anime_shelf(path);
         if self.video_index == u32::MAX {
             return;
         }
@@ -167,7 +171,7 @@ impl Playback {
         // the graph, so opening a cached marked file builds the pipeline once.
         if let Some(report) = crate::grain_scan::cached(path, cache.clone()) {
             self.upscaled_master = report.upscaled;
-            self.content = report.content;
+            self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
             self.grain_model = Some(report.model);
             return;
         }
@@ -179,7 +183,7 @@ impl Playback {
             self.grain_scan = None;
             if let Ok(report) = result {
                 self.upscaled_master = report.upscaled;
-                self.content = report.content;
+                self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
                 self.grain_model = Some(report.model);
             }
         }
