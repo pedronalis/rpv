@@ -215,7 +215,9 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
                 .map_err(|e| format!("network off, steps not measured: {e}"))
         };
         let store = |counts: &[u32], costs: &[f64]| {
-            if let Some((cache, key)) = &r.costs {
+            if let Some((cache, key)) = &r.costs
+                && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms())
+            {
                 let entry = plan_cost::Entry {
                     counts: counts.to_vec(),
                     costs: costs.to_vec(),
@@ -745,7 +747,7 @@ impl Gpu {
         let began = unsafe { q.pipeline.sliced_begin(input) }.is_ok();
         let n = self.quality_neural.next.take().unwrap();
         if began {
-            s.begin(n.id);
+            s.begin(n.id, rpv_core::clock::monotonic_ns());
             q.lease = n.gpu;
             q.lease_armed = false;
         }
@@ -950,6 +952,10 @@ impl Gpu {
                     return self.quality_fallback(e, frame, overlay);
                 }
             }
+            // Display time for the fair-late rule: the monotonic clock, and the output's refresh
+            // period as the presentation timing or the observed intervals know it (0: not yet).
+            let now_ns = rpv_core::clock::monotonic_ns();
+            let refresh_ns = self.known_refresh_ns().unwrap_or(0);
             let q = self.quality.as_mut().unwrap();
             let input = if same_picture {
                 Input::Retained
@@ -1006,7 +1012,7 @@ impl Gpu {
                     .metadata
                     .get(&(self.present_id + 1))
                     .is_some_and(|m| m.3);
-                let shown = s.show(key.picture, paused);
+                let shown = s.show(key.picture, paused, now_ns, refresh_ns);
                 if s.settled_late()
                     && let Some((n, e, _)) = &self.quality_neural.plans
                 {

@@ -118,6 +118,12 @@ pub fn costs_fit(entry: &Entry, steps_after_split: usize) -> bool {
     entry.costs.len() == steps_after_split
 }
 
+/// Whether a measurement is kept: only when every step fits the slice budget. A busy card can show
+/// one step above it; saving that would refuse the network again at the next open, from the cache.
+pub fn worth_storing(costs: &[f64], budget_ms: f64) -> bool {
+    !costs.is_empty() && costs.iter().all(|&c| c <= budget_ms)
+}
+
 pub struct Cache {
     root: PathBuf,
 }
@@ -388,5 +394,17 @@ mod tests {
         assert!(costs_fit(&e, 7));
         assert!(!costs_fit(&e, 6), "a step could not be banded");
         assert!(!costs_fit(&e, 8));
+    }
+
+    #[test]
+    fn a_measurement_with_a_step_above_the_slice_is_not_stored() {
+        assert!(
+            worth_storing(&[0.5, 2.0, 0.1], 2.0),
+            "at the budget is fine"
+        );
+        assert!(!worth_storing(&[0.5, 2.01, 0.1], 2.0));
+        assert!(!worth_storing(&[0.5, f64::NAN], 2.0));
+        assert!(!worth_storing(&[], 2.0));
+        assert!(worth_storing(&[2.5], 6.0), "the budget is the one in force");
     }
 }

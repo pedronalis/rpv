@@ -69,9 +69,10 @@ struct Run {
     next: usize,
     /// The last recorded slice has not been seen complete yet.
     flying: bool,
-    /// Refreshes the run has been given: `step` calls since `begin`, one per presented refresh.
-    /// (`completed` is not counted: it is skipped while a slice is still in flight.)
-    refreshes: usize,
+    /// Monotonic nanoseconds when the run began. The run's age is display time, not a count of
+    /// `step` calls: a card that cannot keep up loses draws (the first slice's fence is waited for and
+    /// the next present sits behind the previous slice), so refreshes pass with no `step`.
+    began_ns: u64,
 }
 
 /// One run at a time, for the frame that follows the one on screen.
@@ -157,18 +158,18 @@ impl Scheduler {
             && self.held != Some(next)
             && !self.slices.is_empty()
     }
-    pub fn begin(&mut self, id: u64) {
+    /// Starts the run for frame `id` at monotonic `now_ns`.
+    pub fn begin(&mut self, id: u64, now_ns: u64) {
         self.run = Some(Run {
             id,
             next: 0,
             flying: false,
-            refreshes: 0,
+            began_ns: now_ns,
         });
     }
     /// The slice to record in this refresh, if a run is in flight and has any left.
     pub fn step(&mut self) -> Option<Step> {
         let run = self.run.as_mut()?;
-        run.refreshes += 1;
         let range = self.slices.get(run.next)?.clone();
         let first = run.next == 0;
         run.next += 1;
@@ -180,7 +181,9 @@ impl Scheduler {
     }
     /// What frame `id`, being drawn now, gets. A frame that is paused with its own run unfinished
     /// keeps that run: the slices go on and `refresh_due` says when to draw it again.
-    pub fn show(&mut self, id: u64, paused: bool) -> Shown {
+    /// `now_ns` is the monotonic time of this draw and `refresh_ns` the output's refresh period (0
+    /// when not known yet: no late frame is fair then).
+    pub fn show(&mut self, id: u64, paused: bool, now_ns: u64, refresh_ns: u64) -> Shown {
         let again = self.shown == Some(id);
         self.shown = Some(id);
         if self.held == Some(id) {
@@ -202,13 +205,16 @@ impl Scheduler {
         let fresh = std::mem::take(&mut self.fresh);
         if !again {
             if !fresh {
-                // Fair: this frame's own run had every refresh the plan needs (today a run of N
-                // slices begun while frame k is shown is ready for frame k+1 shown N refreshes
-                // later) and still missed. Any other late frame is the presentation catching up.
-                let fair = self
-                    .run
-                    .as_ref()
-                    .is_some_and(|r| r.id == id && r.refreshes >= self.slices.len());
+                // Fair: this frame's own run began at least one refresh period per slice before
+                // now (a run of N slices begun while frame k is shown is ready for frame k+1 shown
+                // N refreshes later) and still missed. Any other late frame is the presentation
+                // catching up.
+                let needed = (self.slices.len() as u64).saturating_mul(refresh_ns);
+                let fair = refresh_ns > 0
+                    && self
+                        .run
+                        .as_ref()
+                        .is_some_and(|r| r.id == id && now_ns.saturating_sub(r.began_ns) >= needed);
                 self.late += 1;
                 self.late_in_a_row += 1;
                 if fair {
@@ -239,7 +245,7 @@ mod tests {
     fn drive(s: &mut Scheduler, next: u64) -> Option<Step> {
         s.completed();
         if s.wants(next) {
-            s.begin(next);
+            s.begin(next, 0);
         }
         s.step()
     }
@@ -326,7 +332,7 @@ mod tests {
     fn a_frame_that_finishes_in_time_is_shown_with_the_network() {
         let mut s = Scheduler::new(vec![0..2, 2..4, 4..6]);
         assert_eq!(
-            s.show(1, false),
+            s.show(1, false, 0, 0),
             Shown::Classic,
             "the first frame has nothing ahead"
         );
@@ -335,12 +341,12 @@ mod tests {
         assert!(!drive(&mut s, 2).unwrap().first);
         assert_eq!(drive(&mut s, 2).unwrap().steps, 4..6);
         s.completed();
-        assert_eq!(s.show(2, false), Shown::Network);
+        assert_eq!(s.show(2, false, 0, 0), Shown::Network);
         assert_eq!(s.counts(), (1, 0));
         // held over many refreshes: no recomputation, no counting
         for _ in 0..50 {
             s.completed();
-            assert_eq!(s.show(2, false), Shown::Network);
+            assert_eq!(s.show(2, false, 0, 0), Shown::Network);
         }
         assert_eq!(s.counts(), (1, 0));
     }
@@ -348,11 +354,11 @@ mod tests {
     #[test]
     fn a_frame_that_does_not_finish_is_classic_counted_and_its_run_dropped() {
         let mut s = Scheduler::new(vec![0..2, 2..4, 4..6]);
-        s.show(1, false);
+        s.show(1, false, 0, 0);
         drive(&mut s, 2);
         drive(&mut s, 2);
         s.completed();
-        assert_eq!(s.show(2, false), Shown::Classic);
+        assert_eq!(s.show(2, false, 0, 0), Shown::Classic);
         assert_eq!(s.counts(), (0, 1));
         assert!(s.step().is_none(), "the run is gone, never finished late");
         s.completed();
@@ -364,14 +370,14 @@ mod tests {
     #[test]
     fn pause_with_a_finished_run_keeps_the_output_and_never_recomputes() {
         let mut s = Scheduler::new(Vec::from([0..3]));
-        s.show(1, false);
+        s.show(1, false, 0, 0);
         drive(&mut s, 2);
         s.completed();
-        assert_eq!(s.show(2, true), Shown::Network);
+        assert_eq!(s.show(2, true, 0, 0), Shown::Network);
         for _ in 0..20 {
             s.completed();
             assert!(!s.wants(2) && s.step().is_none());
-            assert_eq!(s.show(2, true), Shown::Network);
+            assert_eq!(s.show(2, true, 0, 0), Shown::Network);
         }
         assert_eq!(s.counts(), (1, 0));
     }
@@ -379,118 +385,172 @@ mod tests {
     #[test]
     fn pause_with_an_unfinished_run_goes_on_and_updates_once() {
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3]);
-        s.show(1, false);
+        s.show(1, false, 0, 0);
         drive(&mut s, 2);
         s.completed();
-        assert_eq!(s.show(2, true), Shown::Classic);
+        assert_eq!(s.show(2, true, 0, 0), Shown::Classic);
         assert_eq!(s.counts(), (0, 1));
         assert!(!s.refresh_due());
         assert_eq!(s.step().unwrap().steps, 1..2);
         s.completed();
-        assert_eq!(s.show(2, true), Shown::Classic);
+        assert_eq!(s.show(2, true, 0, 0), Shown::Classic);
         assert_eq!(s.step().unwrap().steps, 2..3);
         s.completed();
         assert!(s.refresh_due(), "the last slice finished: draw once more");
-        assert_eq!(s.show(2, true), Shown::Network);
+        assert_eq!(s.show(2, true, 0, 0), Shown::Network);
         assert!(!s.refresh_due());
         // counted late once and never also done; nothing more runs
         assert_eq!(s.counts(), (0, 1));
         assert!(s.step().is_none());
     }
 
-    /// One frame: the shown frame changes, a run for the next one gets `slices_per_frame` slices.
-    fn play(s: &mut Scheduler, frame: u64, slices_per_frame: usize) -> Shown {
+    /// The refresh period of the tests' clock, in nanoseconds.
+    const R: u64 = 6_060_606;
+
+    /// One frame: the shown frame changes, a run for the next one gets `slices_per_frame` refreshes,
+    /// one slice each; `clock` is the monotonic time of the draw, advanced by one refresh a draw.
+    fn play(s: &mut Scheduler, clock: &mut u64, frame: u64, slices_per_frame: usize) -> Shown {
         s.completed();
-        let shown = s.show(frame, false);
+        let shown = s.show(frame, false, *clock, R);
         for _ in 0..slices_per_frame {
             s.completed();
             if s.wants(frame + 1) {
-                s.begin(frame + 1);
+                s.begin(frame + 1, *clock);
             }
             s.step();
+            *clock += R;
         }
         shown
     }
 
     #[test]
     fn a_plan_with_more_slices_than_the_frame_has_refreshes_settles_at_the_48th_late_frame() {
+        let mut clock = 0u64;
         // 6 slices but 4 refreshes a frame: no run can ever have all its refreshes, so no late
         // frame is a fair one; the backstop of any late frame in a row ends it.
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3, 3..4, 4..5, 5..6]);
-        assert_eq!(play(&mut s, 1, 4), Shown::Classic);
+        assert_eq!(play(&mut s, &mut clock, 1, 4), Shown::Classic);
         for frame in 2..=48 {
-            assert_eq!(play(&mut s, frame, 4), Shown::Classic);
+            assert_eq!(play(&mut s, &mut clock, frame, 4), Shown::Classic);
             assert!(!s.settled_late(), "settled early, at frame {frame}");
         }
         assert_eq!(s.counts(), (0, 47), "the first frame is not counted");
-        assert_eq!(play(&mut s, 49, 4), Shown::Classic);
+        assert_eq!(play(&mut s, &mut clock, 49, 4), Shown::Classic);
         assert_eq!(s.counts(), (0, 48));
         assert!(s.settled_late());
     }
 
     #[test]
     fn a_network_slower_than_the_frame_settles_after_three_fair_late_frames() {
-        // Every frame's run is given all its refreshes (4 slices, 4 refreshes) and its last slice is
-        // never seen complete in time: late each time, and each time a fair one.
+        // Every frame's run began four refresh periods before its frame is shown (4 slices) and
+        // its last slice is never seen complete in time: late each time, and each time a fair one.
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3, 3..4]);
-        s.show(1, false);
+        let mut now = 0;
+        s.show(1, false, now, R);
         let mut frame = 1;
         for late in 1..=3u32 {
-            s.begin(frame + 1);
-            for _ in 0..4 {
-                s.step();
-            }
+            s.begin(frame + 1, now);
+            s.step();
+            now += 4 * R;
             frame += 1;
-            assert_eq!(s.show(frame, false), Shown::Classic);
+            assert_eq!(s.show(frame, false, now, R), Shown::Classic);
             assert_eq!(s.counts(), (0, u64::from(late)));
             assert_eq!(s.settled_late(), late == 3, "after {late} late frames");
         }
     }
 
-    /// Refreshes of a card where each slice takes `per_slice` refreshes and the queue is serial; a
-    /// frame is shown every `period` refreshes. The order is the player's: completed (only when the
-    /// last slice submitted is done), show, begin, step.
-    fn slow_card(s: &mut Scheduler, period: usize, per_slice: usize, frames: usize) -> Vec<bool> {
-        let (mut gpu_free, mut last_done) = (0usize, 0usize);
+    #[test]
+    fn the_fairness_boundary_is_one_refresh_period_per_slice_and_needs_a_known_period() {
+        // a run of 4 slices begun at t = 0: frame shown 4 periods later is fair, 4 periods less
+        // 1 ns is not, and with no refresh period known (0) nothing is
+        for (shown_at, refresh, fair) in [
+            (4 * R, R, true),
+            (4 * R - 1, R, false),
+            (10 * R, R, true),
+            (R, R, false),
+            (10 * R, 0, false),
+        ] {
+            let mut s = Scheduler::new(vec![0..1, 1..2, 2..3, 3..4]);
+            s.show(1, false, 0, refresh);
+            s.begin(2, 0);
+            s.step();
+            // three of these in a row settle only when each is fair
+            assert_eq!(s.show(2, false, shown_at, refresh), Shown::Classic);
+            assert_eq!(
+                s.fair_late_in_a_row,
+                u32::from(fair),
+                "{shown_at} {refresh}"
+            );
+        }
+        // a run for another frame, or none, is never fair
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        s.show(1, false, 0, R);
+        s.begin(3, 0);
+        assert_eq!(s.show(2, false, 100 * R, R), Shown::Classic);
+        assert_eq!(s.show(4, false, 100 * R, R), Shown::Classic);
+        assert_eq!(s.fair_late_in_a_row, 0);
+    }
+
+    /// A card whose slices take `per_slice` refresh periods each on a serial queue, with the draws
+    /// the real loop loses: a draw waits for the slice in flight (the first slice's fence, and the
+    /// present that sits behind it), so the next draw is at the later of one refresh on and the end
+    /// of the last slice submitted. A frame is due every `period` refreshes and is shown by the first
+    /// draw at or after its time. Order in a draw: completed (when the last slice is done), show,
+    /// begin, step. Stops when the scheduler settles. Returns, per frame shown, whether it had settled,
+    /// the draws made and the refreshes that passed.
+    fn slow_card(
+        s: &mut Scheduler,
+        period: u64,
+        per_slice: u64,
+        frames: u64,
+    ) -> (Vec<bool>, u64, u64) {
+        let (mut t, mut gpu_free, mut last_done) = (0u64, 0u64, 0u64);
+        let (mut shown_frame, mut draws) = (0u64, 0u64);
         let mut settled = vec![];
-        for t in 0..period * frames {
+        while shown_frame < frames {
+            draws += 1;
             if last_done <= t {
                 s.completed();
             }
-            if t % period == 0 {
-                s.show((t / period) as u64 + 1, false);
+            let on_screen = t / (period * R) + 1;
+            if on_screen != shown_frame {
+                shown_frame = on_screen;
+                s.show(on_screen, false, t, R);
                 settled.push(s.settled_late());
+                if s.settled_late() {
+                    break;
+                }
             }
-            let next = (t / period) as u64 + 2;
-            if s.wants(next) {
-                s.begin(next);
+            if s.wants(on_screen + 1) {
+                s.begin(on_screen + 1, t);
             }
             if s.step().is_some() {
-                gpu_free = gpu_free.max(t) + per_slice;
+                gpu_free = gpu_free.max(t) + per_slice * R;
                 last_done = gpu_free;
             }
+            t = (t + R).max(last_done);
         }
-        settled
+        (settled, draws, t / R)
     }
 
     #[test]
-    fn a_card_that_takes_two_refreshes_a_slice_settles_after_three_frames_at_the_normal_period() {
-        // 3 slices, a frame every 4 refreshes: every run is given its 3 refreshes (and a fourth) and
-        // the card is still busy.
+    fn a_card_that_loses_draws_to_its_slices_settles_after_three_late_frames() {
+        // 3 slices of 3 refresh periods each, a frame every 4: the draw waits for the slice in
+        // flight, so there are far fewer draws (and steps) than refreshes, and each run is still
+        // 3 periods old and unfinished when its frame is shown.
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3]);
-        let settled = slow_card(&mut s, 4, 2, 12);
-        let first = settled.iter().position(|&x| x).expect("never settled");
-        // frame 1 is not counted; frames 2, 3 and 4 are the three fair late ones
-        assert_eq!(
-            first,
-            3,
-            "settled at the {}th frame: {settled:?}",
-            first + 1
+        let (settled, draws, refreshes) = slow_card(&mut s, 4, 3, 12);
+        assert!(
+            draws * 2 <= refreshes,
+            "{draws} draws in {refreshes} refreshes"
         );
-        assert_eq!(s.counts().0, 0);
+        let first = settled.iter().position(|&x| x).expect("never settled");
+        // frame 1 is not counted: frames 2, 3 and 4 are the three fair late ones
+        assert_eq!(first, 3, "settled at frame {}: {settled:?}", first + 1);
+        assert_eq!(s.counts(), (0, 3));
         // the same card with a frame every 8 refreshes keeps up
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3]);
-        let settled = slow_card(&mut s, 8, 2, 40);
+        let (settled, _, _) = slow_card(&mut s, 8, 2, 40);
         assert!(settled.iter().all(|&x| !x));
         let (done, late) = s.counts();
         assert!(done >= 38 && late <= 1, "{done} done, {late} late");
@@ -499,18 +559,23 @@ mod tests {
     /// After a stall the frames that queued up are shown one refresh apart: late, but the network never had its refreshes.
     #[test]
     fn frames_shown_one_refresh_apart_after_a_stall_are_late_and_never_settle() {
+        let mut clock = 0u64;
         for stalled in [3u64, 10] {
             let mut s = Scheduler::new(vec![0..1, 1..2, 2..3, 3..4]);
-            assert_eq!(play(&mut s, 1, 6), Shown::Classic);
+            assert_eq!(play(&mut s, &mut clock, 1, 6), Shown::Classic);
             for frame in 2..=3 {
-                assert_eq!(play(&mut s, frame, 6), Shown::Network, "frame {frame}");
+                assert_eq!(
+                    play(&mut s, &mut clock, frame, 6),
+                    Shown::Network,
+                    "frame {frame}"
+                );
             }
             assert_eq!(s.counts(), (2, 0));
             // the stall: the frames that were queued are shown one refresh apart
             let mut late = 0;
             let mut frame = 4;
             while late < stalled {
-                if play(&mut s, frame, 1) == Shown::Classic {
+                if play(&mut s, &mut clock, frame, 1) == Shown::Classic {
                     late += 1;
                 }
                 assert!(!s.settled_late(), "settled at frame {frame}");
@@ -521,13 +586,17 @@ mod tests {
             // the next ones are done and nothing was given up
             let late_before = s.counts().1;
             for _ in 0..2 {
-                play(&mut s, frame, 6);
+                play(&mut s, &mut clock, frame, 6);
                 frame += 1;
             }
             assert!(!s.settled_late());
             assert!(s.counts().1 <= late_before + 1);
             for _ in 0..5 {
-                assert_eq!(play(&mut s, frame, 6), Shown::Network, "frame {frame}");
+                assert_eq!(
+                    play(&mut s, &mut clock, frame, 6),
+                    Shown::Network,
+                    "frame {frame}"
+                );
                 frame += 1;
             }
             assert!(!s.settled_late());
@@ -536,12 +605,13 @@ mod tests {
 
     #[test]
     fn one_late_frame_among_good_ones_never_settles() {
+        let mut clock = 0u64;
         let mut s = Scheduler::new(vec![0..1, 1..2]);
-        play(&mut s, 1, 2);
+        play(&mut s, &mut clock, 1, 2);
         // frames 2.. get enough slices, except every fourth
         for frame in 2..=40u64 {
             let given = if frame % 4 == 1 { 1 } else { 2 };
-            play(&mut s, frame, given);
+            play(&mut s, &mut clock, frame, given);
             assert!(!s.settled_late(), "settled at frame {frame}");
         }
         let (done, late) = s.counts();
@@ -558,7 +628,7 @@ mod tests {
             (7, 1),
             (8, 1),
         ] {
-            play(&mut s, frame, given);
+            play(&mut s, &mut clock, frame, given);
             assert!(!s.settled_late(), "settled at frame {frame}");
         }
         assert_eq!(s.counts(), (3, 4));
@@ -566,14 +636,15 @@ mod tests {
 
     #[test]
     fn a_seek_resets_the_late_run() {
+        let mut clock = 0u64;
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3]);
         for frame in 1..=3 {
-            play(&mut s, frame, 1);
+            play(&mut s, &mut clock, frame, 1);
         }
         assert!(!s.settled_late());
         s.reset();
         for frame in 10..=12 {
-            play(&mut s, frame, 1);
+            play(&mut s, &mut clock, frame, 1);
         }
         assert!(!s.settled_late(), "the frame after a seek is not late");
     }
@@ -581,21 +652,21 @@ mod tests {
     #[test]
     fn a_seek_in_the_middle_of_a_run_leaves_nothing_of_the_old_position() {
         let mut s = Scheduler::new(vec![0..1, 1..2, 2..3]);
-        s.show(1, false);
+        s.show(1, false, 0, 0);
         drive(&mut s, 2);
         s.completed();
         s.reset();
         assert!(s.step().is_none());
         // frame 2 arrives as the first frame at the new position: classic, not counted
-        assert_eq!(s.show(2, false), Shown::Classic);
+        assert_eq!(s.show(2, false, 0, 0), Shown::Classic);
         assert_eq!(s.counts(), (0, 0));
         // an old finished run never matches a frame of the new position
         let mut t = Scheduler::new(Vec::from([0..1]));
-        t.show(1, false);
+        t.show(1, false, 0, 0);
         drive(&mut t, 2);
         t.completed();
         t.reset();
-        assert_eq!(t.show(2, false), Shown::Classic);
+        assert_eq!(t.show(2, false, 0, 0), Shown::Classic);
     }
 
     #[test]
@@ -618,10 +689,10 @@ mod tests {
                         least_slack = least_slack.min(k as i64 - f as i64 - 1);
                     }
                     shown_frame = on_screen;
-                    s.show(on_screen, false);
+                    s.show(on_screen, false, 0, 0);
                 }
                 if s.wants(on_screen + 1) {
-                    s.begin(on_screen + 1);
+                    s.begin(on_screen + 1, (t * 1e6) as u64);
                 }
                 if s.step().is_some() && s.run.as_ref().is_none_or(|r| r.next == cut.len()) {
                     finished_at = Some(k);
