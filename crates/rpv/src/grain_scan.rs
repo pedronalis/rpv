@@ -14,18 +14,33 @@ use std::{
 };
 
 type ScanResult = Result<Report, String>;
+/// A file whose median top-of-band energy (see `rpv_image::master`) lies below this many dB
+/// was enlarged before it was encoded. Calibrated in `docs/solutions/restauro2-master-ampliado.md`.
+pub const UPSCALED_BELOW_DB: f64 = -19.1;
+/// Magic of the cache entries. The last byte is the format version: entries of an older
+/// version fail the magic check and are measured and written again.
+const MAGIC: &[u8; 5] = b"RPVC\x02";
 #[derive(Debug)]
 pub struct Report {
     pub model: Model,
+    /// Median top-of-band energy over the keyframes that could be measured.
+    pub high_db: Option<f64>,
+    /// `high_db` is below `UPSCALED_BELOW_DB`; no measurable frame means not marked.
+    pub upscaled: bool,
     pub elapsed: Duration,
     pub cached: bool,
     /// Actual decoded keyframe timestamps, in seconds.
     pub timestamps: Vec<f64>,
 }
+pub fn is_upscaled(high_db: Option<f64>) -> bool {
+    high_db.is_some_and(|v| v < UPSCALED_BELOW_DB)
+}
 impl Report {
     fn empty() -> Self {
         Self {
             model: grain::empty(),
+            high_db: None,
+            upscaled: false,
             elapsed: Duration::ZERO,
             cached: false,
             timestamps: vec![],
@@ -71,23 +86,30 @@ impl Cache {
             key.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ))
     }
-    fn load(&self, key: &[u8; 16]) -> Option<Model> {
+    fn load(&self, key: &[u8; 16]) -> Option<(Model, Option<f64>)> {
         let mut bytes = Vec::new();
         File::open(self.path(key))
             .ok()?
             .take(4097)
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() > 4096 || bytes.get(..5)? != b"RPVC\x01" || bytes.get(5..21)? != key {
+        if bytes.len() > 4096 || bytes.get(..5)? != MAGIC || bytes.get(5..21)? != key {
             return None;
         }
         let payload = bytes.get(37..)?;
         if bytes.get(21..37)? != rpv_core::md5::md5(payload) {
             return None;
         }
-        grain::decode(payload)
+        // Payload: one flag byte, the median as a little-endian f64, then the grain model.
+        let value = f64::from_le_bytes(payload.get(1..9)?.try_into().ok()?);
+        let high_db = match payload.first()? {
+            0 => None,
+            1 if value.is_finite() => Some(value),
+            _ => return None,
+        };
+        Some((grain::decode(payload.get(9..)?)?, high_db))
     }
-    fn save(&self, key: &[u8; 16], model: &Model) -> std::io::Result<()> {
+    fn save(&self, key: &[u8; 16], model: &Model, high_db: Option<f64>) -> std::io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.root)?;
         let path = self.path(key);
@@ -96,13 +118,15 @@ impl Cache {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let payload = grain::encode(model);
+        let mut payload = vec![u8::from(high_db.is_some())];
+        payload.extend(high_db.unwrap_or(0.0).to_le_bytes());
+        payload.extend(grain::encode(model));
         let result = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
-            file.write_all(b"RPVC\x01")?;
+            file.write_all(MAGIC)?;
             file.write_all(key)?;
             file.write_all(&rpv_core::md5::md5(&payload))?;
             file.write_all(&payload)?;
@@ -147,9 +171,11 @@ impl Scan {
                     check(&stopped)?;
                     let key = identity(&path).map_err(|e| e.to_string())?;
                     let cache = Cache::new(cache);
-                    if let Some(model) = cache.load(&key) {
+                    if let Some((model, high_db)) = cache.load(&key) {
                         return Ok(Report {
                             model,
+                            high_db,
+                            upscaled: is_upscaled(high_db),
                             cached: true,
                             ..Report::empty()
                         });
@@ -161,7 +187,7 @@ impl Scan {
                         return Err("grain file changed during scan".into());
                     }
                     // A read-only/full cache cannot affect playback or discard the measurement.
-                    let _ = cache.save(&key, &report.model);
+                    let _ = cache.save(&key, &report.model, report.high_db);
                     Ok(report)
                 })()
                 .map(|mut r: Report| {
@@ -283,6 +309,14 @@ impl Owned {
             step: f.metadata().quantizer.map(|q| q.step),
         })
     }
+    /// The keyframe's top-of-band energy in dB; `None` when the frame has no texture to judge.
+    fn high_band_db(&self) -> Option<f64> {
+        let scale = f64::from(1u32 << (self.depth - 8));
+        let luma: Vec<f64> = self.planes[0].iter().map(|v| v / scale).collect();
+        rpv_image::master::high_band_db(&luma, self.width, self.height)
+            .ok()
+            .flatten()
+    }
     fn borrowed(&self) -> grain::Frame<'_> {
         grain::Frame {
             planes: std::array::from_fn(|p| grain::Plane {
@@ -302,6 +336,11 @@ impl Owned {
             quantizer_step: self.step,
         }
     }
+}
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    (n > 0).then(|| (values[(n - 1) / 2] + values[n / 2]) / 2.0)
 }
 /// Same native demux/software path as the home thumbnail, but only keyframes
 /// spread over the file, one decoder thread, with cancellation between packets.
@@ -396,8 +435,11 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
     let model = grain::measure(&frames.iter().map(Owned::borrowed).collect::<Vec<_>>())
         .map_err(|e| e.to_string())?;
     check(cancel)?;
+    let high_db = median(frames.iter().filter_map(Owned::high_band_db).collect());
     Ok(Report {
         model,
+        high_db,
+        upscaled: is_upscaled(high_db),
         elapsed: started.elapsed(),
         cached: false,
         timestamps,

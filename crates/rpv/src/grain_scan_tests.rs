@@ -20,9 +20,9 @@ fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
     let key = identity(&file).unwrap();
     let model = grain::empty();
     assert!(cache.load(&key).is_none());
-    cache.save(&key, &model).unwrap();
+    cache.save(&key, &model, None).unwrap();
     assert_eq!(
-        grain::encode(&cache.load(&key).unwrap()),
+        grain::encode(&cache.load(&key).unwrap().0),
         grain::encode(&model)
     );
     let good = fs::read(cache.path(&key)).unwrap();
@@ -42,7 +42,7 @@ fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
     ] {
         fs::write(cache.path(&key), bad).unwrap();
         assert!(cache.load(&key).is_none());
-        cache.save(&key, &model).unwrap();
+        cache.save(&key, &model, None).unwrap();
         assert!(cache.load(&key).is_some());
     }
     let other = root.join("other");
@@ -63,17 +63,66 @@ fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn cache_round_trips_the_master_measurement_and_ignores_old_or_truncated_entries() {
+    let root = folder();
+    let cache = Cache::new(root.clone());
+    let key = [5; 16];
+    for high_db in [None, Some(-20.1), Some(-11.3)] {
+        cache.save(&key, &grain::empty(), high_db).unwrap();
+        let (model, loaded) = cache.load(&key).unwrap();
+        assert_eq!(loaded, high_db);
+        assert_eq!(grain::encode(&model), grain::encode(&grain::empty()));
+    }
+    assert!(is_upscaled(Some(-20.1)) && is_upscaled(Some(-19.5)));
+    assert!(!is_upscaled(Some(-13.7)) && !is_upscaled(Some(-11.5)) && !is_upscaled(None));
+    let good = fs::read(cache.path(&key)).unwrap();
+    // Truncated at every length: never a panic, never a value.
+    for len in 0..good.len() {
+        fs::write(cache.path(&key), &good[..len]).unwrap();
+        assert!(cache.load(&key).is_none(), "length {len}");
+    }
+    // An entry of the previous format: magic version 1, grain model payload only.
+    let payload = grain::encode(&grain::empty());
+    let mut old = b"RPVC\x01".to_vec();
+    old.extend(key);
+    old.extend(rpv_core::md5::md5(&payload));
+    old.extend(&payload);
+    fs::write(cache.path(&key), &old).unwrap();
+    assert!(cache.load(&key).is_none());
+    // The scan measures again and rewrites it in the new format.
+    let path = root.join("video");
+    fs::write(&path, b"video").unwrap();
+    let id = identity(&path).unwrap();
+    fs::write(cache.path(&id), &old).unwrap();
+    let job = Scan::spawn_with(path, root.clone(), |_, _| {
+        Ok(Report {
+            high_db: Some(-19.0),
+            upscaled: true,
+            ..Report::empty()
+        })
+    })
+    .unwrap();
+    let report = job
+        .receive
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert!(!report.cached && report.upscaled);
+    assert_eq!(cache.load(&id).unwrap().1, Some(-19.0));
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn cache_publication_is_atomic_and_concurrent_writers_leave_no_temporary_files() {
     let root = folder();
     let cache = Arc::new(Cache::new(root.clone()));
     let key = [9; 16];
-    cache.save(&key, &grain::empty()).unwrap();
+    cache.save(&key, &grain::empty(), None).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..2 {
             let cache = cache.clone();
             scope.spawn(move || {
                 for _ in 0..20 {
-                    cache.save(&key, &grain::empty()).unwrap();
+                    cache.save(&key, &grain::empty(), None).unwrap();
                 }
             });
         }
@@ -121,7 +170,7 @@ fn cached_worker_never_decodes_and_invalid_cache_is_remeasured() {
     let cache = root.join("cache");
     let key = identity(&path).unwrap();
     Cache::new(cache.clone())
-        .save(&key, &grain::empty())
+        .save(&key, &grain::empty(), None)
         .unwrap();
     let job = Scan::spawn_with(path.clone(), cache.clone(), |_, _| {
         panic!("cache hit decoded")
@@ -202,7 +251,7 @@ fn playback_polls_a_cached_model_with_an_injected_directory() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
     let cache = root.join("cache");
     Cache::new(cache.clone())
-        .save(&identity(&path).unwrap(), &grain::empty())
+        .save(&identity(&path).unwrap(), &grain::empty(), None)
         .unwrap();
     let mut playback = crate::playback::Playback::open(&path).unwrap();
     playback.start_grain_scan(&path, cache);

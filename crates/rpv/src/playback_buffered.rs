@@ -92,6 +92,8 @@ impl Drop for Pump {
 pub struct Playback {
     grain_scan: Option<crate::grain_scan::Scan>,
     grain_model: Option<rpv_image::restore::grain::Model>,
+    /// The scan's mark: the file was enlarged before it was encoded.
+    upscaled_master: bool,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -124,6 +126,7 @@ impl Playback {
         Self {
             grain_scan: None,
             grain_model: None,
+            upscaled_master: false,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -152,6 +155,7 @@ impl Playback {
     pub fn start_grain_scan(&mut self, path: &Path, cache: std::path::PathBuf) {
         self.grain_scan = None;
         self.grain_model = None;
+        self.upscaled_master = false;
         if self.video_index != u32::MAX {
             self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
         }
@@ -161,10 +165,15 @@ impl Playback {
         if let Some(result) = self.grain_scan.as_ref().and_then(|scan| scan.poll()) {
             self.grain_scan = None;
             if let Ok(report) = result {
+                self.upscaled_master = report.upscaled;
                 self.grain_model = Some(report.model);
             }
         }
         self.grain_model.as_ref()
+    }
+    /// Arrives with the grain model, when the background scan finishes; false until then.
+    pub fn upscaled_master(&self) -> bool {
+        self.upscaled_master
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {
