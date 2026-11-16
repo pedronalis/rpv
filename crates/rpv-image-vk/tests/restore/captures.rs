@@ -503,3 +503,78 @@ fn denoise_off_on_pair_is_dumped_from_the_engine() {
         }
     }
 }
+
+/// Off/on pair for the edge-directed 2x stage from the engine, on the same frames as the
+/// contour pair with the contour cleanup on in both: only the edge switch differs.
+/// `target/restauro2/edi/manifest.json` has the shape of the contour manifest (slug, width,
+/// height, depth, raw, crop). Without a manifest the test passes without doing anything.
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn edge_off_on_pair_is_dumped_from_the_engine() {
+    let manifest = root().join("target/restauro2/edi/manifest.json");
+    if !manifest.exists() {
+        println!("no edge manifest; nothing to dump");
+        return;
+    }
+    let Some(ctx) = guarded_device("captures::edge_off_on_pair_is_dumped_from_the_engine") else {
+        return;
+    };
+    let scenes: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    let out = root().join("target/restauro2/edi/capturas");
+    std::fs::create_dir_all(&out).unwrap();
+    for scene in scenes.as_array().unwrap() {
+        let width = scene["width"].as_u64().unwrap() as u32;
+        let height = scene["height"].as_u64().unwrap() as u32;
+        let depth = scene["depth"].as_u64().unwrap() as u8;
+        let slug = scene["slug"].as_str().unwrap();
+        let bytes = std::fs::read(root().join(scene["raw"].as_str().unwrap())).unwrap();
+        let mut crops = vec![];
+        for on in [false, true] {
+            let mut s = settings([width, height], depth, false);
+            s.dering = true;
+            s.edge = on;
+            s.dither = true;
+            let ratio = (2560.0 / f64::from(width)).min(1440.0 / f64::from(height));
+            s.output = [
+                (f64::from(width) * ratio).round() as u32,
+                (f64::from(height) * ratio).round() as u32,
+            ];
+            s.canvas = [2560, 1440];
+            s.origin = [(2560 - s.output[0]) / 2, (1440 - s.output[1]) / 2];
+            let mut p = Pipeline::new(
+                ctx.clone(),
+                Plan::new(s, bytes.len() as u64).unwrap(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+            unsafe {
+                p.prepare_frame(Input::Cpu(&bytes), 1, None, 0.0, false)
+                    .unwrap();
+                p.set_grain(false, None, false).unwrap();
+            }
+            let pixels = read_image(&ctx, p.encoded().0, [2560, 1440], |cb| unsafe {
+                p.record_video(cb).unwrap();
+                p.record_encode(cb).unwrap();
+            });
+            let x = scene["crop"][0].as_u64().unwrap() as usize;
+            let y = scene["crop"][1].as_u64().unwrap() as usize;
+            assert!(x + 640 <= 2560 && y + 360 <= 1440);
+            let crop: Vec<_> = (y..y + 360)
+                .flat_map(|row| {
+                    pixels[(row * 2560 + x) * 4..(row * 2560 + x + 640) * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let suffix = if on { "ligada" } else { "desligada" };
+            png(
+                &out.join(format!("{slug}-ampliacao-{suffix}.png")),
+                &crop,
+                640,
+                360,
+            );
+            crops.push(crop);
+        }
+        assert_ne!(crops[0], crops[1], "{slug}: the stage changed nothing");
+    }
+}
