@@ -1,7 +1,7 @@
 //! Tensor shapes for a given input size and the activation buffer plan.
 //! Layout the plan sizes for: row-major pixels, channels padded to a multiple of 4, one `vec4<f32>` per group
 //! of 4 channels, index `(y * width + x) * ceil(C / 4) + c / 4`.
-use crate::{Error, Model, Op, Operand, Result, inv};
+use crate::{Error, Model, Op, Operand, Result, int8::Forms, inv};
 
 pub(crate) struct Layout {
     /// `[channels, height, width]` of every value (`0` is the input, `i + 1` the output of op `i`), before the
@@ -9,8 +9,10 @@ pub(crate) struct Layout {
     pub shapes: Vec<[u32; 3]>,
     /// The model output after the final crop.
     pub output_shape: [u32; 3],
-    /// Buffer index of every value.
+    /// Buffer index of the float form of every value (`usize::MAX`: none).
     pub buffer_of: Vec<usize>,
+    /// Buffer index of the packed int8 form of every value (`usize::MAX`: none).
+    pub packed_of: Vec<usize>,
     pub buffer_bytes: Vec<u64>,
     pub total_bytes: u64,
 }
@@ -29,6 +31,7 @@ fn mul(a: u32, b: u32) -> Result<u32> {
 
 impl Model {
     /// Step at which each value is last read (the output never dies, an unread value dies where it is made).
+    #[cfg(test)]
     pub(crate) fn death_steps(&self) -> Vec<usize> {
         let mut death: Vec<usize> = (0..=self.nodes.len())
             .map(|v| v.saturating_sub(1))
@@ -46,7 +49,18 @@ impl Model {
 
     /// Shapes and buffer plan for an input of `[width, height]`; an input the model cannot take or a total above
     /// `budget` is an error.
-    pub(crate) fn plan(&self, [width, height]: [u32; 2], budget: u64) -> Result<Layout> {
+    #[cfg(test)]
+    pub(crate) fn plan(&self, size: [u32; 2], budget: u64) -> Result<Layout> {
+        self.plan_with(size, budget, &Forms::floats(self))
+    }
+
+    /// [`Model::plan`] with the forms each value exists in.
+    pub(crate) fn plan_with(
+        &self,
+        [width, height]: [u32; 2],
+        budget: u64,
+        forms: &Forms,
+    ) -> Result<Layout> {
         if width == 0 || height == 0 {
             return Err(inv("empty input"));
         }
@@ -120,44 +134,117 @@ impl Model {
             output_shape[2] = output_shape[2].min(mul(width, self.scale)?);
         }
 
-        // Buffers: an op's output never shares a buffer with its inputs, and the model output never shares one at
-        // all; a buffer is reused once the last
-        // reader of its value has run.
-        let death = self.death_steps();
-        let bytes: Vec<u64> = shapes
-            .iter()
-            .map(|&s| tensor_bytes(s))
-            .collect::<Result<_>>()?;
-        let mut buffer_bytes = vec![bytes[0]];
-        let mut buffer_of = vec![0usize];
+        // Buffers: an object is one form of one value. An object never shares a buffer with an input of the
+        // step that writes it, and the model output never shares one at all; a buffer is reused once the last
+        // reader of its object has run. A packed object has one 32-bit word per quad.
+        let n = self.nodes.len();
+        struct Object {
+            value: usize,
+            packed: bool,
+            bytes: u64,
+            birth: usize,
+            death: usize,
+        }
+        let mut readers_float: Vec<usize> = forms.producer.clone();
+        let mut readers_packed = vec![0usize; n + 1];
+        let mut packed_read = vec![false; n + 1];
+        for (i, node) in self.nodes.iter().enumerate() {
+            for o in &node.inputs {
+                if let Operand::Value(v) = o {
+                    if forms.variant[i] {
+                        readers_packed[*v] = i;
+                        packed_read[*v] = true;
+                    } else if !forms.skipped[i] {
+                        readers_float[*v] = i;
+                    }
+                }
+            }
+        }
+        let mut objects = Vec::new();
+        for v in 0..=n {
+            let birth = forms.producer[v];
+            if forms.float[v] {
+                // A float form the packing pass reads is read at the producing step.
+                let d = if v == self.output {
+                    usize::MAX
+                } else {
+                    readers_float[v].max(birth)
+                };
+                objects.push(Object {
+                    value: v,
+                    packed: false,
+                    bytes: tensor_bytes(shapes[v])?,
+                    birth,
+                    death: d,
+                });
+            }
+            if forms.packed[v].is_some() {
+                let [c, h, w] = shapes[v];
+                objects.push(Object {
+                    value: v,
+                    packed: true,
+                    bytes: u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4,
+                    birth,
+                    death: if packed_read[v] {
+                        readers_packed[v].max(birth)
+                    } else {
+                        birth
+                    },
+                });
+            }
+        }
+        // The input stays first: nothing is born before step 0 with a smaller value index.
+        objects.sort_by_key(|o| (o.birth, o.value, o.packed));
+        let mut buffer_bytes: Vec<u64> = Vec::new();
+        let mut buffer_of = vec![usize::MAX; n + 1];
+        let mut packed_of = vec![usize::MAX; n + 1];
+        let mut owner: Vec<usize> = vec![usize::MAX; objects.len()];
         let mut free: Vec<usize> = Vec::new();
-        for step in 0..self.nodes.len() {
-            let v = step + 1;
-            let need = bytes[v];
-            // The model output always gets a buffer of its own (never recycled, never recycled into), so a
-            // caller can read a frame's output while the next input is uploaded.
-            let pick = if v == self.output {
-                None
-            } else {
-                free.iter()
-                    .copied()
-                    .filter(|&b| buffer_bytes[b] >= need)
-                    .min_by_key(|&b| buffer_bytes[b])
-                    .or_else(|| free.iter().copied().max_by_key(|&b| buffer_bytes[b]))
-            };
-            let b = match pick {
-                Some(b) => {
-                    free.retain(|&f| f != b);
-                    buffer_bytes[b] = buffer_bytes[b].max(need);
-                    b
+        // The input is the first object and lives in buffer 0 before the first step.
+        buffer_bytes.push(objects[0].bytes);
+        buffer_of[0] = 0;
+        owner[0] = 0;
+        let mut next = 1;
+        for step in 0..n {
+            while next < objects.len() && objects[next].birth == step {
+                let o = &objects[next];
+                // The model output always gets a buffer of its own (never recycled, never recycled into), so a
+                // caller can read a frame's output while the next input is uploaded.
+                let pick = if o.value == self.output && !o.packed {
+                    None
+                } else {
+                    free.iter()
+                        .copied()
+                        .filter(|&b| buffer_bytes[b] >= o.bytes)
+                        .min_by_key(|&b| buffer_bytes[b])
+                        .or_else(|| free.iter().copied().max_by_key(|&b| buffer_bytes[b]))
+                };
+                let b = match pick {
+                    Some(b) => {
+                        free.retain(|&f| f != b);
+                        buffer_bytes[b] = buffer_bytes[b].max(o.bytes);
+                        b
+                    }
+                    None => {
+                        buffer_bytes.push(o.bytes);
+                        buffer_bytes.len() - 1
+                    }
+                };
+                owner[next] = b;
+                if o.packed {
+                    packed_of[o.value] = b;
+                } else {
+                    buffer_of[o.value] = b;
                 }
-                None => {
-                    buffer_bytes.push(need);
-                    buffer_bytes.len() - 1
-                }
-            };
-            buffer_of.push(b);
-            free.extend((0..=v).filter(|&u| death[u] == step).map(|u| buffer_of[u]));
+                next += 1;
+            }
+            free.extend(
+                objects
+                    .iter()
+                    .zip(&owner)
+                    .filter(|(o, b)| **b != usize::MAX && o.death == step)
+                    .map(|(_, &b)| b),
+            );
         }
         let total_bytes = buffer_bytes
             .iter()
@@ -173,6 +260,7 @@ impl Model {
             shapes,
             output_shape,
             buffer_of,
+            packed_of,
             buffer_bytes,
             total_bytes,
         })

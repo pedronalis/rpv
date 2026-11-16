@@ -692,7 +692,7 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
-const SHADER_SOURCES: [(&str, &str, &[u8]); 5] = [
+const SHADER_SOURCES: [(&str, &str, &[u8]); 6] = [
     (
         "conv",
         include_str!("shaders/conv.wgsl"),
@@ -717,6 +717,11 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 5] = [
         "concat",
         include_str!("shaders/concat.wgsl"),
         include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
+    ),
+    (
+        "quant",
+        include_str!("shaders/quant.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
     ),
 ];
 
@@ -809,7 +814,7 @@ fn conv_weight_repacking_is_a_bijection_with_zero_padding() {
 #[test]
 fn weight_blob_offsets_point_at_the_right_pieces() {
     let m = parse(&build(&base_header())).unwrap();
-    let (blob, offsets) = super::pack::weight_blob(&m).unwrap();
+    let (blob, offsets) = super::pack::weight_blob(&m, false, &vec![false; m.nodes.len()]).unwrap();
     assert_eq!(offsets.len(), m.nodes.len());
     for (n, off) in m.nodes.iter().zip(&offsets) {
         assert!(
@@ -833,10 +838,337 @@ fn weight_blob_offsets_point_at_the_right_pieces() {
                 (cin / groups) as usize,
                 usize::from(*k),
             );
+            let got: Vec<f32> = blob[off[0] as usize..off[0] as usize + packed.len()]
+                .iter()
+                .map(|&b| f32::from_bits(b))
+                .collect();
+            assert_eq!(got, packed);
+        }
+    }
+}
+
+// ---- int8: quantiser, weights, packing, forms ----
+
+#[test]
+fn quantiser_rounds_half_to_even_and_clamps_at_127() {
+    use super::quant::quantise;
+    let q = |x: f32| quantise(x, 1.0);
+    assert_eq!(
+        [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49, 0.51].map(q),
+        [0, 2, 2, 0, -2, -2, 0, 1]
+    );
+    assert_eq!(
+        [126.5, 127.0, 127.5, 300.0, -126.5, -127.0, -127.5, -300.0].map(q),
+        [126, 127, 127, 127, -126, -127, -127, -127]
+    );
+    // The division is in float32 first: 3.0 / 2.0 = 1.5 -> 2, 5.0 / 2.0 = 2.5 -> 2.
+    assert_eq!([quantise(3.0, 2.0), quantise(5.0, 2.0)], [2, 2]);
+}
+
+#[test]
+fn weight_scales_are_per_output_channel() {
+    use super::quant::{dequantised_weights, quantise_weights, weight_scales};
+    // Two output channels of four weights: max |w| 127 gives scale 1; an all-zero channel gives scale 1.
+    let w = [127.0, -63.5, 0.5, 1.5, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(weight_scales(&w, 2), [1.0, 1.0]);
+    let (q, s) = quantise_weights(&w, 2);
+    assert_eq!(q, [127, -64, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(s, [1.0, 1.0]);
+    // Channel scales differ: max 2.54 -> 0.02, max 0.127 -> 0.001; 1.27 / 0.02 = 63.5 -> 64.
+    let w = [2.54, -1.27, 0.0, 0.01, 0.127, 0.0635, -0.001, 0.0];
+    let s = weight_scales(&w, 2);
+    assert_eq!(s, [2.54f32 / 127.0, 0.127f32 / 127.0]);
+    let d = dequantised_weights(&w, 2);
+    assert_eq!(d[0], 127.0 * s[0]);
+    assert_eq!(d[2], 0.0);
+    assert_eq!(d[7], 0.0);
+    assert_eq!(d[6], -s[1]);
+}
+
+#[test]
+fn int8_conv_weights_pack_four_input_channels_per_word() {
+    use super::quant::{pack_int8_conv, pack4};
+    assert_eq!(pack4([127, -127, 0, 1]), 0x0100_817f);
+    // cout 2, cin 4, k 1: one word per output channel, the four input channels in the four bytes.
+    let w: Vec<i8> = vec![1, 2, 3, 4, -1, -2, -3, -4];
+    assert_eq!(
+        pack_int8_conv(&w, 2, 4, 1),
+        [0x0403_0201, 0xfcfd_feff, 0, 0]
+    );
+    // cout 1, cin 8, k 3: word (tap * 2 + input quad) * 4 + output, channel ci in byte ci % 4.
+    let w: Vec<i8> = (0..8 * 9).map(|i| (i % 100) as i8 + 1).collect();
+    let packed = pack_int8_conv(&w, 1, 8, 3);
+    assert_eq!(packed.len(), 9 * 2 * 4);
+    for tap in 0..9 {
+        for ci in 0..8 {
+            let word = packed[(tap * 2 + ci / 4) * 4];
+            let byte = (word >> (8 * (ci % 4))) as u8 as i8;
+            assert_eq!(byte, w[ci * 9 + tap], "tap {tap} channel {ci}");
+        }
+        for pad in 1..4 {
+            assert_eq!(packed[(tap * 2) * 4 + pad], 0);
+        }
+    }
+}
+
+#[test]
+fn only_a_model_with_the_int8_key_has_an_int8_form() {
+    // `Plan::new` refuses `Precision::Int8` on a model without it (checked on the device by the tool).
+    assert!(!parse(&build(&base_header())).unwrap().has_int8());
+    let ops = json!([{"op": "Conv2d", "in": ["x"], "out": "y", "cin": 3, "cout": 16, "k": 3, "stride": 1,
+        "pad": 1, "dilation": 1, "groups": 1, "weight": "w1", "bias": null}]);
+    assert!(tiny_model(&ops, &json!({}), &[("w1", 3)]).has_int8());
+}
+
+/// Every object (a value in one form) has a buffer large enough, and objects that share a buffer are never
+/// live together. Lifetimes are recomputed here from the nodes, independently of the planner.
+fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout) {
+    let n = m.nodes.len();
+    // (value, packed, birth, death)
+    let mut objects = Vec::new();
+    for v in 0..=n {
+        let mut float_death = f.producer[v];
+        let mut packed_death = f.producer[v];
+        for (i, node) in m.nodes.iter().enumerate() {
+            if f.skipped[i] || !node.inputs.contains(&super::Operand::Value(v)) {
+                continue;
+            }
+            if f.variant[i] {
+                packed_death = packed_death.max(i);
+            } else {
+                float_death = float_death.max(i);
+            }
+        }
+        if f.float[v] {
+            let b = p.buffer_of[v];
+            assert!(b != usize::MAX, "value {v}: float form has no buffer");
+            assert!(
+                p.buffer_bytes[b] >= super::plan::tensor_bytes(p.shapes[v]).unwrap(),
+                "value {v}: float buffer too small"
+            );
+            let death = if v == m.output {
+                usize::MAX
+            } else {
+                float_death
+            };
+            objects.push((v, false, f.producer[v], death));
+        } else {
             assert_eq!(
-                &blob[off[0] as usize..off[0] as usize + packed.len()],
-                &packed[..]
+                p.buffer_of[v],
+                usize::MAX,
+                "value {v}: float form not wanted"
             );
         }
+        if f.packed[v].is_some() {
+            let b = p.packed_of[v];
+            assert!(b != usize::MAX, "value {v}: packed form has no buffer");
+            let [c, h, w] = p.shapes[v];
+            assert!(
+                p.buffer_bytes[b] >= u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4,
+                "value {v}: packed buffer too small"
+            );
+            objects.push((v, true, f.producer[v], packed_death));
+        } else {
+            assert_eq!(p.packed_of[v], usize::MAX);
+        }
+    }
+    let buffer = |&(v, packed, ..): &(usize, bool, usize, usize)| {
+        if packed {
+            p.packed_of[v]
+        } else {
+            p.buffer_of[v]
+        }
+    };
+    for (i, a) in objects.iter().enumerate() {
+        for b in &objects[i + 1..] {
+            if buffer(a) == buffer(b) {
+                // Disjoint lifetimes: one dies at a step before the other is born.
+                assert!(
+                    a.3 < b.2 || b.3 < a.2,
+                    "objects {a:?} and {b:?} are live together in buffer {}",
+                    buffer(a)
+                );
+            }
+        }
+    }
+    // The model output's float buffer is its alone.
+    let out = p.buffer_of[m.output];
+    assert!(objects.iter().filter(|o| buffer(o) == out).count() == 1);
+}
+
+/// The ten network vectors: every convolution the int8 simulation quantises runs a packed variant, every
+/// variant the plans ask for is compiled, and the buffer plans are sane.
+#[test]
+#[ignore]
+fn every_network_convolution_has_a_variant_and_the_int8_plans_are_sane() {
+    let (dir, idx) = index();
+    let mut networks = 0;
+    for v in idx["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] == "network")
+    {
+        let name = v["name"].as_str().unwrap();
+        let m = parse(&std::fs::read(dir.join(v["model"].as_str().unwrap())).unwrap()).unwrap();
+        let f = super::int8::Forms::int8(&m, true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(
+            f.generic_steps(&m),
+            0,
+            "{name}: a convolution has no variant"
+        );
+        for i in (0..m.nodes.len()).filter(|&i| f.variant[i]) {
+            let key = f.key(&m, i);
+            assert!(
+                super::exec::VARIANTS.iter().any(|(k, _)| *k == key),
+                "{name}: node {i} needs {key:?}"
+            );
+        }
+        let i = dims(&v["input_shape"]);
+        for size in [[i[3], i[2]], [37, 53], [1280, 720]] {
+            let p = m.plan_with(size, u64::MAX, &f).unwrap();
+            assert_forms_sane(&m, &f, &p);
+            if size == [1280, 720] {
+                println!(
+                    "{name} int8 at 1280x720: {} B in {} buffers",
+                    p.total_bytes,
+                    p.buffer_bytes.len()
+                );
+            }
+        }
+        // The generic loop shape keeps the float forms only.
+        let g = super::int8::Forms::int8(&m, false).unwrap();
+        assert!(g.generic_steps(&m) > 0);
+        assert_forms_sane(&m, &g, &m.plan_with(size_of(&i), u64::MAX, &g).unwrap());
+        networks += 1;
+    }
+    assert_eq!(networks, 10);
+}
+
+fn size_of(i: &[u32]) -> [u32; 2] {
+    [i[3], i[2]]
+}
+
+/// A tiny model whose forms are known by hand: conv (first, float input) -> relu -> conv (16->16 k3, variant,
+/// the ReLU fused when it is the only reader).
+#[test]
+fn forms_fuse_a_relu_and_pack_what_a_variant_reads() {
+    let ops = json!([
+        {"op": "Conv2d", "in": ["x"], "out": "a", "cin": 3, "cout": 16, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w1", "bias": null},
+        {"op": "Act", "in": ["a"], "out": "r", "kind": "relu"},
+        {"op": "Conv2d", "in": ["r"], "out": "b", "cin": 16, "cout": 16, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w2", "bias": null},
+        {"op": "Act", "in": ["b"], "out": "s", "kind": "relu"},
+        {"op": "Conv2d", "in": ["s"], "out": "c", "cin": 16, "cout": 16, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w3", "bias": null},
+        {"op": "Add", "in": ["c", "s"], "out": "y"},
+    ]);
+    let m = tiny_model(
+        &ops,
+        &json!({"b": 0.5, "c": 0.25}),
+        &[("w1", 3), ("w2", 16), ("w3", 16)],
+    );
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    // Nodes: 0 conv(first), 1 relu, 2 conv b (variant), 3 relu s, 4 conv c (variant), 5 add.
+    assert_eq!(f.variant, [false, false, true, false, true, false]);
+    // `b` has two readers? No: only the relu, so it is fused; `s` is read by a variant and by the Add.
+    assert_eq!(f.skipped, [false, false, false, true, false, false]);
+    assert!(f.absent[3] && !f.absent[4]);
+    // Value 2 (`r`, a float relu of a non-variant) is packed by a pass with the scale of `b`; value 4 (`s`,
+    // the fused result of node 2) is written float (the Add reads it) and packed with the scale of `c`.
+    assert_eq!(f.packed[2], Some(0.5));
+    assert!(f.quant_pass(2));
+    assert_eq!(f.packed[4], Some(0.25));
+    assert!(!f.quant_pass(4) && f.float[4] && f.producer[4] == 2);
+    let key = f.key(&m, 2);
+    assert_eq!(
+        (key.cin, key.cout, key.k, key.relu, key.fout, key.pout),
+        (16, 16, 3, true, true, true)
+    );
+    // `c` is read by the Add only: float, not packed, no ReLU.
+    let key = f.key(&m, 4);
+    assert_eq!((key.relu, key.fout, key.pout), (false, true, false));
+}
+
+/// A model of the given ops with random-ish weights; `shapes` lists (weight name, input channels).
+fn tiny_model(ops: &Value, int8: &Value, convs: &[(&str, u32)]) -> Model {
+    // Weights are stored at the base offsets of `build`; use a dedicated builder instead.
+    let mut tensors = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    let header_len = 4096usize;
+    let mut offset = header_len;
+    let mut end = header_len;
+    for &(name, cin) in convs {
+        let len = 16 * cin as usize * 9;
+        tensors.push(json!({"name": name, "dtype": "f32", "shape": [16, cin, 3, 3], "offset": offset, "len": len * 4}));
+        for i in 0..len {
+            data.extend_from_slice(&((((i * 7919) % 201) as f32 - 100.0) / 100.0).to_le_bytes());
+        }
+        offset += len * 4;
+        end = offset;
+        offset = offset.next_multiple_of(512);
+        data.resize(offset - header_len, 0);
+    }
+    let header = json!({"ops": ops, "tensors": tensors, "inputs": ["x"], "outputs": ["y"],
+        "train_manifest_sha256": "0", "scale": 1, "domain": "ycbcr444-coded", "crop_to_scale": true,
+        "input_channels": 3, "int8": int8});
+    let text = serde_json::to_vec(&header).unwrap();
+    assert!(text.len() <= header_len - 12);
+    let mut out = b"RPVNN\0\x01\0".to_vec();
+    out.extend_from_slice(&((header_len - 12) as u32).to_le_bytes());
+    out.extend_from_slice(&text);
+    out.resize(header_len, b' ');
+    out.extend_from_slice(&data);
+    out.truncate(end);
+    parse(&out).unwrap()
+}
+
+/// The immediates of every variant are the six words `build_steps` writes, and its bindings are among the
+/// ones the dispatch fills (0 packed input, 1 packed output, 4 float output, 5 weights).
+#[test]
+fn variant_immediates_and_bindings_match_the_dispatch() {
+    use super::variant::{Key, wgsl};
+    for (relu, fout, pout) in [
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let key = Key {
+            cin: 16,
+            cout: 12,
+            k: 3,
+            relu,
+            fout,
+            pout,
+        };
+        let module = naga::front::wgsl::parse_str(&wgsl(key)).unwrap();
+        let p = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("P"))
+            .unwrap()
+            .1;
+        let naga::TypeInner::Struct { members, span } = &p.inner else {
+            panic!("P is not a struct")
+        };
+        let names: Vec<_> = members.iter().map(|m| m.name.as_deref().unwrap()).collect();
+        assert_eq!(names, ["w", "h", "w_off", "m_off", "b_off", "out_scale"]);
+        assert_eq!(*span, 24);
+        let mut bindings: Vec<u32> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, g)| g.binding.map(|b| b.binding))
+            .collect();
+        bindings.sort_unstable();
+        let mut want = vec![0, 5];
+        if pout {
+            want.push(1);
+        }
+        if fout {
+            want.push(4);
+        }
+        want.sort_unstable();
+        assert_eq!(bindings, want, "{key:?}");
     }
 }

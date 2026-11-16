@@ -1,5 +1,5 @@
 //! Host-side layouts: activations (NCHW `f32` to the quad layout) and the weight blob the shaders read.
-use crate::{Model, Op, Operand, Result, inv};
+use crate::{ConvRole, Model, Op, Operand, Result, inv, quant};
 
 /// `(c, h, w)` row-major floats to the activation layout: one `vec4` (four floats) per four channels,
 /// index `((y * w + x) * ceil(c / 4) + ch / 4) * 4 + ch % 4`, padding channels zero.
@@ -50,20 +50,32 @@ pub(crate) fn repack_conv(w: &[f32], cout: usize, cinpg: usize, k: usize) -> Vec
     out
 }
 
-fn put(blob: &mut Vec<f32>, data: &[f32]) -> Result<u32> {
+fn put(blob: &mut Vec<u32>, data: &[u32]) -> Result<u32> {
     let at = u32::try_from(blob.len()).map_err(|_| inv("weights too large"))?;
     blob.extend_from_slice(data);
-    blob.resize(blob.len().next_multiple_of(4), 0.0);
+    blob.resize(blob.len().next_multiple_of(4), 0);
     Ok(at)
 }
 
-/// Every weight, bias and constant the nodes read, in one float array (each piece starts on a multiple of
-/// four floats), and per node the float offsets `[weight or constant, bias]`. A convolution without a bias
-/// gets a zero bias.
-pub(crate) fn weight_blob(model: &Model) -> Result<(Vec<f32>, Vec<[u32; 2]>)> {
-    let mut blob: Vec<f32> = Vec::new();
+fn bits(data: &[f32]) -> Vec<u32> {
+    data.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Every weight, bias and constant the nodes read, in one word array (each piece starts on a multiple of four
+/// words; floats are stored as their bits), and per node the word offsets `[weight or constant, bias,
+/// multiplier]`. A convolution without a bias gets a zero bias. With `int8`, the weights of every convolution
+/// the simulation quantises are the quantised weights times their scale (what the simulation convolves with);
+/// a convolution in `variant` has its int8 weights packed for the variant instead (see
+/// [`quant::pack_int8_conv`]), followed by the per-channel multiplier `s_act * s_weight` the bias is added to.
+pub(crate) fn weight_blob(
+    model: &Model,
+    int8: bool,
+    variant: &[bool],
+) -> Result<(Vec<u32>, Vec<[u32; 3]>)> {
+    let mut blob: Vec<u32> = Vec::new();
     let mut offsets = Vec::new();
-    for n in &model.nodes {
+    let roles = model.conv_roles();
+    for (i, n) in model.nodes.iter().enumerate() {
         offsets.push(match (&n.op, n.inputs.get(1)) {
             (
                 Op::Conv2d {
@@ -76,19 +88,46 @@ pub(crate) fn weight_blob(model: &Model) -> Result<(Vec<f32>, Vec<[u32; 2]>)> {
                 _,
             ) => {
                 let w = &model.consts[n.weight.expect("conv weight")].data;
-                let packed =
-                    repack_conv(w, *cout as usize, (cin / groups) as usize, usize::from(*k));
-                let wo = put(&mut blob, &packed)?;
-                let mut bias = vec![0.0; (*cout as usize).next_multiple_of(4)];
+                let (cout, k) = (*cout as usize, usize::from(*k));
+                let quantised = int8
+                    && roles
+                        .iter()
+                        .any(|&(r, role)| r == i && role != ConvRole::Copy);
+                let coutp = cout.next_multiple_of(4);
+                let mut bias = vec![0.0; coutp];
                 if let Some(b) = n.bias {
-                    bias[..*cout as usize].copy_from_slice(&model.consts[b].data);
+                    bias[..cout].copy_from_slice(&model.consts[b].data);
                 }
-                [wo, put(&mut blob, &bias)?]
+                if variant[i] {
+                    let (q, scales) = quant::quantise_weights(w, cout);
+                    let wo = put(
+                        &mut blob,
+                        &quant::pack_int8_conv(&q, cout, *cin as usize, k),
+                    )?;
+                    let s_act = n.int8.expect("parse checks the scale");
+                    let mut mult = vec![0.0; coutp];
+                    for (m, s) in mult.iter_mut().zip(&scales) {
+                        *m = s_act * s;
+                    }
+                    let mo = put(&mut blob, &bits(&mult))?;
+                    [wo, put(&mut blob, &bits(&bias))?, mo]
+                } else {
+                    let dequantised;
+                    let w = if quantised {
+                        dequantised = quant::dequantised_weights(w, cout);
+                        &dequantised
+                    } else {
+                        w
+                    };
+                    let packed = repack_conv(w, cout, (cin / groups) as usize, k);
+                    let wo = put(&mut blob, &bits(&packed))?;
+                    [wo, put(&mut blob, &bits(&bias))?, 0]
+                }
             }
             (Op::Add | Op::Mul, Some(Operand::Const(c))) => {
-                [put(&mut blob, &model.consts[*c].data)?, 0]
+                [put(&mut blob, &bits(&model.consts[*c].data))?, 0, 0]
             }
-            _ => [0, 0],
+            _ => [0, 0, 0],
         });
     }
     Ok((blob, offsets))

@@ -1,11 +1,14 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
 //! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
 mod exec;
+mod int8;
 mod pack;
 mod plan;
+mod quant;
 mod sha256;
 #[cfg(test)]
 mod tests;
+mod variant;
 
 pub use exec::{Plan, Precision};
 use serde_json::Value;
@@ -506,6 +509,19 @@ impl Model {
             first = first && copy;
         }
         roles
+    }
+
+    /// Per node, the scale the node's input is quantised with in the int8 simulation (0: not quantised).
+    pub(crate) fn in_scales(&self, int8: bool) -> Vec<f32> {
+        let mut scales = vec![0.0; self.nodes.len()];
+        if int8 {
+            for (i, role) in self.conv_roles() {
+                if role == ConvRole::Quantised {
+                    scales[i] = self.nodes[i].int8.expect("parse checks the scale");
+                }
+            }
+        }
+        scales
     }
 
     /// Whether the file has an int8 form (an `int8` header key).

@@ -1,28 +1,37 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
-use crate::{Error, Model, NN_BUDGET, Op, Operand, Result, inv, pack, plan::tensor_bytes};
+use crate::{
+    Error, Model, NN_BUDGET, Op, Operand, Result, int8::Forms, inv, pack, plan::tensor_bytes,
+    variant::Key,
+};
 use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
 use std::{ops::Range, sync::Arc};
 
-/// Arithmetic of the convolutions. The int8 path arrives in the next step.
+/// Arithmetic of the convolutions: float32, or the int8 simulation of `lab/nn/FORMAT.md` (a model without an
+/// `int8` header key has no int8 form).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
     Fp32,
+    Int8,
 }
 
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
-const SHADERS: [&[u8]; 5] = [
+const SHADERS: [&[u8]; 6] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
 ];
+include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
 const SHUFFLE: usize = 1;
 const UNSHUFFLE: usize = 2;
 const ELEMENTWISE: usize = 3;
 const CONCAT: usize = 4;
+const QUANT: usize = 5;
 
 /// One dispatch: pipeline, the buffers of bindings 0..=3 (sources), 4 (destination) and 5 (weights).
 struct Dispatch {
@@ -49,6 +58,7 @@ pub struct Plan {
     input_shape: [u32; 3],
     output_size: [u32; 3],
     allocated: u64,
+    generic: usize,
 }
 
 fn memory_type(
@@ -131,15 +141,27 @@ fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     }
 }
 
+/// `RPV_NN_GENERIC=1` keeps every int8 convolution on the generic loop (the checking path of the variants).
+fn generic_only() -> bool {
+    std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1")
+}
+
 /// The dispatches of every op, with their buffers still as indices.
 fn build_steps(
     model: &Model,
     layout: &crate::plan::Layout,
-    offsets: &[[u32; 2]],
+    offsets: &[[u32; 3]],
+    in_scales: &[f32],
+    forms: &Forms,
+    used: &[Key],
     weights: usize,
 ) -> Vec<Vec<Dispatch>> {
     let mut steps = Vec::new();
     for (i, n) in model.nodes.iter().enumerate() {
+        if forms.skipped[i] {
+            steps.push(Vec::new());
+            continue;
+        }
         let v = i + 1;
         let [oc, mut oh, mut ow] = layout.shapes[v];
         if v == model.output {
@@ -152,6 +174,40 @@ fn build_steps(
         let [ic, ih, iw] = layout.shapes[a];
         let iq = ic.div_ceil(4);
         let buf = |v: usize| layout.buffer_of[v];
+        if forms.variant[i] {
+            let e = forms.result[i];
+            let key = forms.key(model, i);
+            let pipeline = SHADERS.len() + used.iter().position(|k| *k == key).unwrap();
+            let src = layout.packed_of[a];
+            let mut push = [0u8; PUSH_WORDS * 4];
+            let words = [
+                iw,
+                ih,
+                offsets[i][0],
+                offsets[i][2],
+                offsets[i][1],
+                forms.packed[e].unwrap_or(1.0).to_bits(),
+            ];
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let dummy = |b: usize, used: bool| if used { b } else { src };
+            steps.push(vec![Dispatch {
+                pipeline,
+                buffers: [
+                    src,
+                    dummy(layout.packed_of[e], key.pout),
+                    src,
+                    src,
+                    dummy(layout.buffer_of[e], key.fout),
+                    weights,
+                ],
+                push,
+                groups: [iw.div_ceil(8), ih.div_ceil(8), 1],
+                set: vk::DescriptorSet::null(),
+            }]);
+            continue;
+        }
         let (dst, a_buf) = (buf(v), buf(a));
         let grid = [ow.div_ceil(8), oh.div_ceil(8), oq];
         let one = |pipeline: usize, srcs: [usize; 4], words: &[u32]| {
@@ -196,6 +252,7 @@ fn build_steps(
                     dilation.into(),
                     offsets[i][0],
                     offsets[i][1],
+                    in_scales[i].to_bits(),
                 ],
             )],
             Op::PixelShuffle { r } => {
@@ -265,6 +322,23 @@ fn build_steps(
                     .collect()
             }
         };
+        let mut step = step;
+        if forms.quant_pass(v) {
+            // The packed form of this value, from its float form, once its producer has run.
+            let [c, h, w] = layout.shapes[v];
+            let quads = u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4));
+            let groups = quads.div_ceil(64);
+            let mut push = [0u8; PUSH_WORDS * 4];
+            push[..4].copy_from_slice(&(quads as u32).to_le_bytes());
+            push[4..8].copy_from_slice(&forms.packed[v].unwrap().to_bits().to_le_bytes());
+            step.push(Dispatch {
+                pipeline: QUANT,
+                buffers: [buf(v), layout.packed_of[v], buf(v), buf(v), buf(v), weights],
+                push,
+                groups: [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
+                set: vk::DescriptorSet::null(),
+            });
+        }
         steps.push(step);
     }
     steps
@@ -278,14 +352,30 @@ impl Plan {
         precision: Precision,
         budget: u64,
     ) -> Result<Plan> {
-        let Precision::Fp32 = precision;
+        let int8 = precision == Precision::Int8;
+        if int8 && !model.has_int8 {
+            return Err(inv("the model has no int8 form"));
+        }
         owner
             .check()
             .map_err(|e| inv(format!("device is not usable: {e}")))?;
-        let layout = model.plan(input, budget)?;
-        let (blob, offsets) = pack::weight_blob(model)?;
+        let forms = if int8 {
+            Forms::int8(model, !generic_only())?
+        } else {
+            Forms::floats(model)
+        };
+        let layout = model.plan_with(input, budget, &forms)?;
+        let (blob, offsets) = pack::weight_blob(model, int8, &forms.variant)?;
         let weights = layout.buffer_bytes.len();
-        let mut steps = build_steps(model, &layout, &offsets, weights);
+        let in_scales = model.in_scales(int8);
+        let mut used: Vec<Key> = Vec::new();
+        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i]) {
+            let key = forms.key(model, i);
+            if !used.contains(&key) {
+                used.push(key);
+            }
+        }
+        let mut steps = build_steps(model, &layout, &offsets, &in_scales, &forms, &used, weights);
         let mut plan = Plan {
             owner: owner.clone(),
             buffers: Vec::new(),
@@ -299,6 +389,7 @@ impl Plan {
             input_shape: layout.shapes[0],
             output_size: layout.output_shape,
             allocated: 0,
+            generic: if int8 { forms.generic_steps(model) } else { 0 },
         };
         let d = owner.device();
         let limits = owner.limits();
@@ -345,7 +436,7 @@ impl Plan {
             let size = d.get_buffer_memory_requirements(buffer).size;
             let ptr = d
                 .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
-                .cast::<f32>();
+                .cast::<u32>();
             std::ptr::copy_nonoverlapping(blob.as_ptr(), ptr, blob.len());
             d.unmap_memory(memory);
         }
@@ -389,7 +480,14 @@ impl Plan {
                         .size(PUSH_WORDS as u32 * 4)]),
                 None,
             )?;
-            for code in SHADERS {
+            let variants = used.iter().map(|k| {
+                VARIANTS
+                    .iter()
+                    .find(|(v, _)| v == k)
+                    .expect("a used key has a variant")
+                    .1
+            });
+            for code in SHADERS.iter().copied().chain(variants) {
                 let words: Vec<u32> = code
                     .as_chunks::<4>()
                     .0
@@ -465,6 +563,24 @@ impl Plan {
     /// Sum of the memory requirements of every buffer, checked against the budget before any allocation.
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated
+    }
+
+    /// Whether the device was created with what the int8 path needs (`shaderInt8` and
+    /// `shaderIntegerDotProduct`); an error names the missing feature. Whether it computes right is
+    /// [`Plan::self_test`]'s question.
+    pub fn probe(owner: &dyn DeviceOwner) -> Result<()> {
+        if owner.int8_dot_enabled() {
+            Ok(())
+        } else {
+            Err(inv(
+                "the device was not created with shaderInt8 and shaderIntegerDotProduct",
+            ))
+        }
+    }
+
+    /// Convolutions of the int8 plan that run the generic loop with quantise-on-read (always 0 in fp32).
+    pub fn generic_steps(&self) -> usize {
+        self.generic
     }
 
     /// One step per op.
@@ -704,26 +820,46 @@ impl Plan {
         }
     }
 
-    /// Runs the embedded model and input (a small convolution network with shuffles and a crop) and returns
-    /// the largest absolute error against the embedded PyTorch output; a value outside
-    /// `1e-4 * |want| + 1e-5` is an error. Submits to `queue` (of `queue_family`) and waits.
+    /// Runs the embedded model and input of `precision` (a small convolution network with shuffles and a crop
+    /// in fp32; a chain of convolutions with a fused ReLU, packing passes and residual adds in int8) and
+    /// returns the largest absolute error against the embedded reference; a value outside `1e-4 * |want| + 1e-5`
+    /// (int8: `1e-3 * |want| + 1e-3`, the simulation and the GPU round a few values apart) is an error.
+    /// Submits to `queue` (of `queue_family`) and waits.
     pub fn self_test(
         owner: Arc<dyn DeviceOwner>,
         queue: vk::Queue,
         queue_family: u32,
+        precision: Precision,
     ) -> Result<f64> {
-        const MODEL: &[u8] = include_bytes!("../selftest/model.rpvnn");
-        let floats = |b: &'static [u8]| -> Vec<f32> {
+        let (model_bytes, input_bytes, output_bytes, rel, abs, size) = match precision {
+            Precision::Fp32 => (
+                &include_bytes!("../selftest/model.rpvnn")[..],
+                &include_bytes!("../selftest/input.f32")[..],
+                &include_bytes!("../selftest/output.f32")[..],
+                1e-4,
+                1e-5,
+                [5, 7],
+            ),
+            Precision::Int8 => (
+                &include_bytes!("../selftest/model_int8.rpvnn")[..],
+                &include_bytes!("../selftest/input_int8.f32")[..],
+                &include_bytes!("../selftest/output_int8.f32")[..],
+                1e-3,
+                1e-3,
+                [5, 7],
+            ),
+        };
+        let floats = |b: &[u8]| -> Vec<f32> {
             b.as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect()
         };
-        let input = floats(include_bytes!("../selftest/input.f32"));
-        let want = floats(include_bytes!("../selftest/output.f32"));
-        let model = Model::parse(MODEL, &crate::sha256(MODEL))?;
-        let mut plan = Plan::new(owner, &model, [5, 7], Precision::Fp32, NN_BUDGET)?;
+        let input = floats(input_bytes);
+        let want = floats(output_bytes);
+        let model = Model::parse(model_bytes, &crate::sha256(model_bytes))?;
+        let mut plan = Plan::new(owner, &model, size, precision, NN_BUDGET)?;
         let got = plan.run_once(queue, queue_family, &input, false)?;
         if got.len() != want.len() {
             return Err(inv("self test: output size differs"));
@@ -731,7 +867,7 @@ impl Plan {
         let mut worst = 0.0f64;
         for (g, w) in got.iter().zip(&want) {
             let e = f64::from((g - w).abs());
-            if e > 1e-4 * f64::from(w.abs()) + 1e-5 {
+            if e > rel * f64::from(w.abs()) + abs {
                 return Err(inv(format!("self test: got {g}, want {w}")));
             }
             worst = worst.max(e);

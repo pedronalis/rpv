@@ -85,6 +85,10 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn storage16_enabled(&self) -> bool {
         false
     }
+    /// The device was created with `shaderInt8` and `shaderIntegerDotProduct` (the int8 neural path needs both).
+    fn int8_dot_enabled(&self) -> bool {
+        false
+    }
     fn check(&self) -> Result<()>;
 }
 unsafe impl DeviceOwner for crate::Context {

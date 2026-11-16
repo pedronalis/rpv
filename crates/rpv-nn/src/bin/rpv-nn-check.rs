@@ -1,7 +1,8 @@
 //! Proof tool of the `rpv-nn` GPU executor. Run only through the main checkout's screen guard:
-//!   phase3-screen-guard.py env nice -n 19 <bin> ops --precision fp32 --vectors <dir> --report <json>
+//!   phase3-screen-guard.py env nice -n 19 <bin> ops --precision fp32|int8 --vectors <dir> --report <json>
 //!   rpv-nn-check model <file.rpvnn> --input <f32> --expect <f32> --size <W>x<H>
-//!   rpv-nn-check time <file.rpvnn> --size <W>x<H>
+//!   rpv-nn-check time <file.rpvnn> --size <W>x<H> --precision fp32|int8 --report <json>
+//! `RPV_NN_GENERIC=1` keeps every int8 convolution on the generic loop (the checking path of the variants).
 //! `RPV_NN_VALIDATE=1` loads the Vulkan validation layer with synchronization validation; any warning or
 //! error it reports makes the run exit non-zero.
 use ash::vk::{self, TaggedStructure as _};
@@ -42,6 +43,8 @@ struct Gpu {
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     queue: vk::Queue,
     family: u32,
+    name: String,
+    int8: bool,
     timestamps: bool,
     ms_per_tick: f64,
     tick_mask: u64,
@@ -64,6 +67,9 @@ unsafe impl DeviceOwner for Gpu {
     }
     fn limits(&self) -> vk::PhysicalDeviceLimits {
         unsafe { self.instance.get_physical_device_properties(self.physical) }.limits
+    }
+    fn int8_dot_enabled(&self) -> bool {
+        self.int8
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         Ok(())
@@ -126,15 +132,28 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             })
             .ok_or("no compute queue")?;
         let bits = families[family].timestamp_valid_bits;
-        let device = instance.create_device(
-            physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&[
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family as u32)
-                    .queue_priorities(&[1.0]),
-            ]),
-            None,
-        )?;
+        // The int8 path needs shaderInt8 (Vulkan 1.2) and shaderIntegerDotProduct (Vulkan 1.3); a device that
+        // has them gets them, one that lacks them is created without and `Plan::probe` says so.
+        let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut query = vk::PhysicalDeviceFeatures2::default()
+            .push(&mut have12)
+            .push(&mut have13);
+        instance.get_physical_device_features2(physical, &mut query);
+        let int8 = properties.api_version >= vk::API_VERSION_1_3
+            && have12.shader_int8 == vk::TRUE
+            && have13.shader_integer_dot_product == vk::TRUE;
+        let mut on12 = vk::PhysicalDeviceVulkan12Features::default().shader_int8(int8);
+        let mut on13 =
+            vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(int8);
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family as u32)
+            .queue_priorities(&[1.0])];
+        let mut create = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        if int8 {
+            create = create.push(&mut on12).push(&mut on13);
+        }
+        let device = instance.create_device(physical, &create, None)?;
         let debug = if validate {
             let utils = ash::ext::debug_utils::Instance::load(&entry, &instance);
             let messenger = utils.create_debug_utils_messenger(
@@ -167,6 +186,11 @@ fn open_gpu() -> Res<Arc<Gpu>> {
         Ok(Arc::new(Gpu {
             queue: device.get_device_queue(family as u32, 0),
             family: family as u32,
+            name: properties
+                .device_name_as_c_str()?
+                .to_string_lossy()
+                .into_owned(),
+            int8,
             timestamps: bits > 0,
             ms_per_tick: f64::from(properties.limits.timestamp_period) / 1e6,
             tick_mask: if bits >= 64 {
@@ -217,51 +241,117 @@ fn option<'a>(args: &'a [String], name: &str) -> Res<&'a str> {
         .ok_or_else(|| format!("missing {name}").into())
 }
 
-/// Largest absolute and relative error; the relative one skips values under 1e-3, where the absolute
-/// bound of the gate dominates. `Err` carries the first value outside `1e-4 * |want| + 1e-5`.
-fn compare(got: &[f32], want: &[f32]) -> (f64, f64, bool) {
-    let (mut abs, mut rel, mut ok) = (0.0f64, 0.0f64, got.len() == want.len());
-    for (g, w) in got.iter().zip(want) {
-        let e = f64::from((g - w).abs());
-        // NaN fails the gate.
-        ok &= e <= 1e-4 * f64::from(w.abs()) + 1e-5;
-        // `f64::max` drops a NaN; keep it so the report shows it.
-        abs = if e.is_nan() || abs.is_nan() {
-            f64::NAN
-        } else {
-            abs.max(e)
-        };
-        if w.abs() >= 1e-3 {
-            let r = e / f64::from(w.abs());
-            rel = if r.is_nan() || rel.is_nan() {
-                f64::NAN
-            } else {
-                rel.max(r)
-            };
-        }
-    }
-    (abs, rel, ok)
+/// What one vector's output is held to.
+#[derive(Clone, Copy)]
+enum Gate {
+    /// Every value within `rel * |want| + abs`.
+    Values { rel: f64, abs: f64 },
+    /// PSNR (peak 1.0) at least `psnr` dB and at least `fraction` of the values within `rel * |want| + abs`.
+    Network {
+        psnr: f64,
+        fraction: f64,
+        rel: f64,
+        abs: f64,
+    },
 }
 
-/// A figure for the JSON report: a NaN is written as the string "NaN" (JSON has no NaN).
+struct Figures {
+    max_abs: f64,
+    max_rel: f64,
+    within: f64,
+    psnr: f64,
+    pass: bool,
+}
+
+fn nan_max(a: f64, b: f64) -> f64 {
+    // `f64::max` drops a NaN; keep it so the report shows it.
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// Errors of `got` against `want`; the relative one skips values under 1e-3, where the absolute bound of the
+/// gate dominates. A NaN fails every gate.
+fn compare(got: &[f32], want: &[f32], gate: Gate) -> Figures {
+    let (rel_tol, abs_tol) = match gate {
+        Gate::Values { rel, abs } | Gate::Network { rel, abs, .. } => (rel, abs),
+    };
+    let (mut max_abs, mut max_rel, mut inside, mut squares) = (0.0f64, 0.0f64, 0usize, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        let e = f64::from((g - w).abs());
+        inside += usize::from(e <= rel_tol * f64::from(w.abs()) + abs_tol);
+        squares += e * e;
+        max_abs = nan_max(max_abs, e);
+        if w.abs() >= 1e-3 {
+            max_rel = nan_max(max_rel, e / f64::from(w.abs()));
+        }
+    }
+    let same_len = got.len() == want.len();
+    let within = inside as f64 / want.len().max(1) as f64;
+    let mse = squares / want.len().max(1) as f64;
+    let psnr = if mse == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (1.0 / mse).log10()
+    };
+    let pass = same_len
+        && match gate {
+            Gate::Values { .. } => inside == want.len(),
+            Gate::Network {
+                psnr: min_psnr,
+                fraction,
+                ..
+            } => psnr >= min_psnr && within >= fraction,
+        };
+    Figures {
+        max_abs,
+        max_rel,
+        within,
+        psnr,
+        pass,
+    }
+}
+
+/// A figure for the JSON report: a NaN or an infinity is written as a string (JSON has neither).
 fn figure(x: f64) -> Value {
-    if x.is_nan() { json!("NaN") } else { json!(x) }
+    if x.is_nan() {
+        json!("NaN")
+    } else if x.is_infinite() {
+        json!("inf")
+    } else {
+        json!(x)
+    }
+}
+
+fn precision_arg(args: &[String]) -> Res<Precision> {
+    match option(args, "--precision")? {
+        "fp32" => Ok(Precision::Fp32),
+        "int8" => Ok(Precision::Int8),
+        other => Err(format!("--precision is fp32 or int8, not {other}").into()),
+    }
 }
 
 fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    if option(args, "--precision")? != "fp32" {
-        return Err("only fp32".into());
-    }
+    let precision = precision_arg(args)?;
+    let int8 = precision == Precision::Int8;
     let dir = std::path::PathBuf::from(option(args, "--vectors")?);
     let index: Value = serde_json::from_slice(&std::fs::read(dir.join("index.json"))?)?;
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let mut all_ok = true;
     let mut rows = Vec::new();
     let mut figures = Vec::new();
-    let vectors = index["vectors"].as_array().ok_or("index: vectors")?;
+    // The int8 run takes the vectors that carry an int8 expectation.
+    let vectors: Vec<&Value> = index["vectors"]
+        .as_array()
+        .ok_or("index: vectors")?
+        .iter()
+        .filter(|v| !int8 || v.get("output_int8").is_some())
+        .collect();
     for (n, v) in vectors.iter().enumerate() {
         let name = v["name"].as_str().ok_or("name")?;
-        let row = (|| -> Res<(f64, f64, bool)> {
+        let row = (|| -> Res<(Figures, usize)> {
             let bytes = std::fs::read(dir.join(v["model"].as_str().ok_or("model")?))?;
             let model = Model::parse(&bytes, &hex32(v["model_sha256"].as_str().ok_or("sha")?)?)?;
             let shape: Vec<u32> = serde_json::from_value(v["input_shape"].clone())?;
@@ -269,7 +359,7 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 owner.clone(),
                 &model,
                 [shape[3], shape[2]],
-                Precision::Fp32,
+                precision,
                 NN_BUDGET,
             )?;
             let out_shape: Vec<u32> = serde_json::from_value(v["output_shape"].clone())?;
@@ -279,25 +369,51 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 );
             }
             let input = floats(&dir.join(v["input"].as_str().ok_or("input")?))?;
-            let want = floats(&dir.join(v["output"].as_str().ok_or("output")?))?;
+            let want_key = if int8 { "output_int8" } else { "output" };
+            let want = floats(&dir.join(v[want_key].as_str().ok_or("output")?))?;
             // Every other vector goes in two submissions at the middle step.
             let got = plan.run_once(gpu.queue, gpu.family, &input, n % 2 == 1)?;
-            Ok(compare(&got, &want))
+            let gate = if int8 && v["kind"] == "network" {
+                Gate::Network {
+                    psnr: 60.0,
+                    fraction: 0.999,
+                    rel: 2e-3,
+                    abs: 2e-3,
+                }
+            } else {
+                Gate::Values {
+                    rel: 1e-4,
+                    abs: 1e-5,
+                }
+            };
+            Ok((compare(&got, &want, gate), plan.generic_steps()))
         })();
-        let (abs, rel, ok) = row.unwrap_or_else(|e| {
+        let (f, generic) = row.unwrap_or_else(|e| {
             eprintln!("{name}: {e}");
-            (f64::NAN, f64::NAN, false)
+            (
+                Figures {
+                    max_abs: f64::NAN,
+                    max_rel: f64::NAN,
+                    within: 0.0,
+                    psnr: f64::NAN,
+                    pass: false,
+                },
+                0,
+            )
         });
         println!(
-            "{} {name}: max abs {abs:.3e}, max rel {rel:.3e}",
-            if ok { "pass" } else { "FAIL" }
+            "{} {name}: max abs {:.3e}, max rel {:.3e}, within {:.5}, PSNR {:.2} dB, {generic} generic steps",
+            if f.pass { "pass" } else { "FAIL" },
+            f.max_abs,
+            f.max_rel,
+            f.within,
+            f.psnr
         );
-        all_ok &= ok;
-        figures.push((abs, rel));
-        rows.push(
-            json!({"name": name, "split_submission": n % 2 == 1, "max_abs_error": figure(abs),
-            "max_rel_error": figure(rel), "pass": ok}),
-        );
+        all_ok &= f.pass;
+        rows.push(json!({"name": name, "split_submission": n % 2 == 1, "max_abs_error": figure(f.max_abs),
+            "max_rel_error": figure(f.max_rel), "within_fraction": f.within, "psnr_db": figure(f.psnr),
+            "generic_steps": generic, "pass": f.pass}));
+        figures.push((f.max_abs, f.max_rel));
     }
 
     let mut rejects = Vec::new();
@@ -313,23 +429,21 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         rejects.push(json!({"name": name, "refused": refused}));
     }
 
-    // Budgets on a network vector: 1 MiB trips the activation check in `Model::plan`; one byte under the real
+    // Budgets on the smallest network vector (network A in fp32 at 1080p needs more than the 768 MiB budget): 1 MiB trips the activation check in `Model::plan`; one byte under the real
     // allocation total (the sum of the buffers' `VkMemoryRequirements`) is above every activation total and so
     // trips only the allocation check, which the error's `needed` tells apart.
     let net = vectors
         .iter()
-        .find(|v| v["kind"] == "network")
+        .filter(|v| v["kind"] == "network")
+        .min_by_key(|v| {
+            std::fs::metadata(dir.join(v["model"].as_str().unwrap_or_default()))
+                .map_or(u64::MAX, |m| m.len())
+        })
         .ok_or("no network vector")?;
     let bytes = std::fs::read(dir.join(net["model"].as_str().ok_or("model")?))?;
     let model = Model::parse(&bytes, &hex32(net["model_sha256"].as_str().ok_or("sha")?)?)?;
     let budget_refused = matches!(
-        Plan::new(
-            owner.clone(),
-            &model,
-            [1920, 1080],
-            Precision::Fp32,
-            1 << 20
-        ),
+        Plan::new(owner.clone(), &model, [1920, 1080], precision, 1 << 20),
         Err(Error::TooLarge { .. })
     );
     println!(
@@ -337,17 +451,11 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         if budget_refused { "pass" } else { "FAIL" }
     );
     all_ok &= budget_refused;
-    let allocated = Plan::new(
-        owner.clone(),
-        &model,
-        [1920, 1080],
-        Precision::Fp32,
-        NN_BUDGET,
-    )
-    .map(|p| p.allocated_bytes());
+    let allocated = Plan::new(owner.clone(), &model, [1920, 1080], precision, NN_BUDGET)
+        .map(|p| p.allocated_bytes());
     let allocation_refused = match &allocated {
         Ok(total) => matches!(
-            Plan::new(owner.clone(), &model, [1920, 1080], Precision::Fp32, total - 1),
+            Plan::new(owner.clone(), &model, [1920, 1080], precision, total - 1),
             Err(Error::TooLarge { needed, .. }) if needed == *total
         ),
         Err(_) => false,
@@ -359,7 +467,13 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     );
     all_ok &= allocation_refused;
 
-    let self_test = Plan::self_test(owner.clone(), gpu.queue, gpu.family);
+    let probe = if int8 { Plan::probe(&**gpu) } else { Ok(()) };
+    println!(
+        "{} probe: {probe:?}",
+        if probe.is_ok() { "pass" } else { "FAIL" }
+    );
+    all_ok &= probe.is_ok();
+    let self_test = Plan::self_test(owner.clone(), gpu.queue, gpu.family, precision);
     println!(
         "{} self_test: {self_test:?}",
         if self_test.is_ok() { "pass" } else { "FAIL" }
@@ -371,22 +485,21 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         println!("validation findings: {findings}");
         all_ok &= findings == 0;
     }
-    let worst = |pick: fn(&(f64, f64)) -> f64| {
-        figures.iter().map(pick).fold(0.0, |a: f64, x| {
-            if a.is_nan() || x.is_nan() {
-                f64::NAN
-            } else {
-                a.max(x)
-            }
-        })
-    };
+    let worst = |pick: fn(&(f64, f64)) -> f64| figures.iter().map(pick).fold(0.0, nan_max);
     let (worst_abs, worst_rel) = (worst(|f| f.0), worst(|f| f.1));
+    let gate_text = if int8 {
+        "networks: PSNR >= 60 dB and >= 99.9% of the values within 2e-3 * |want| + 2e-3; single convolutions: every value within 1e-4 * |want| + 1e-5"
+    } else {
+        "|got - want| <= 1e-4 * |want| + 1e-5 per value"
+    };
     std::fs::write(
         option(args, "--report")?,
         serde_json::to_string_pretty(&json!({
-            "precision": "fp32",
-            "gate": "|got - want| <= 1e-4 * |want| + 1e-5 per value",
+            "precision": if int8 { "int8" } else { "fp32" },
+            "gate": gate_text,
             "relative_error_note": "values with |want| < 1e-3 are skipped for the relative figure",
+            "device": gpu.name,
+            "generic_loop_forced": std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1"),
             "validation_layer": gpu.debug.is_some(),
             "validation_findings": findings,
             "passed": rows.iter().filter(|r| r["pass"] == true).count(),
@@ -398,6 +511,10 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             "budget_refused": budget_refused,
             "allocation_budget_refused": allocation_refused,
             "allocated_bytes_1080p": allocated.as_ref().ok(),
+            "probe": match &probe {
+                Ok(()) => json!({"pass": true}),
+                Err(e) => json!({"pass": false, "error": format!("{e}")}),
+            },
             "self_test": match &self_test {
                 Ok(e) => json!({"pass": true, "max_abs_error": e}),
                 Err(e) => json!({"pass": false, "error": format!("{e}")}),
@@ -419,7 +536,7 @@ fn model(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         owner,
         &Model::parse(&bytes, &sha256(&bytes))?,
         [w, h],
-        Precision::Fp32,
+        precision_arg(args).unwrap_or(Precision::Fp32),
         NN_BUDGET,
     )?;
     let got = plan.run_once(gpu.queue, gpu.family, &input, false)?;
@@ -459,8 +576,12 @@ fn step_labels(bytes: &[u8]) -> Vec<String> {
 }
 
 fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    const WARMUP: usize = 20;
-    const RUNS: usize = 100;
+    let precision = precision_arg(args).unwrap_or(Precision::Fp32);
+    let (warmup, runs) = if precision == Precision::Int8 {
+        (50, 200)
+    } else {
+        (20, 100)
+    };
     if !gpu.timestamps {
         return Err("the queue has no timestamps".into());
     }
@@ -468,7 +589,7 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let [w, h] = size_arg(option(args, "--size")?)?;
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let model = Model::parse(&bytes, &sha256(&bytes))?;
-    let mut plan = Plan::new(owner, &model, [w, h], Precision::Fp32, NN_BUDGET)?;
+    let mut plan = Plan::new(owner, &model, [w, h], precision, NN_BUDGET)?;
     let n = plan.steps();
     // Real-looking input once; later runs reuse whatever the buffers hold.
     let channels = model_input_channels(&bytes);
@@ -501,7 +622,7 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         d.end_command_buffer(cb)?;
         let mut ticks = vec![0u64; n + 1];
         let mut samples: Vec<Vec<f64>> = Vec::new();
-        for run in 0..WARMUP + RUNS {
+        for run in 0..warmup + runs {
             d.queue_submit(
                 gpu.queue,
                 &[vk::SubmitInfo::default().command_buffers(&[cb])],
@@ -515,7 +636,7 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 &mut ticks[..],
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
-            if run >= WARMUP {
+            if run >= warmup {
                 samples.push(
                     ticks
                         .windows(2)
@@ -539,7 +660,8 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         per_step.sort_by(|a, b| b.1.total_cmp(&a.1));
         let labels = step_labels(&bytes);
         println!(
-            "{w}x{h}: median {total:.3} ms per frame over {RUNS} runs ({n} steps, {} MiB allocated)",
+            "{w}x{h} {precision:?}: median {total:.3} ms per frame over {runs} runs ({n} steps, {} generic, {} MiB allocated)",
+            plan.generic_steps(),
             plan.allocated_bytes() >> 20
         );
         for (i, ms) in per_step.iter().take(3) {
@@ -547,6 +669,22 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 "  step {i} ({}): {ms:.3} ms",
                 labels.get(*i).map_or("?", String::as_str)
             );
+        }
+        if let Ok(path) = option(args, "--report") {
+            let mut steps: Vec<_> = per_step.clone();
+            steps.sort_by_key(|s| s.0);
+            std::fs::write(
+                path,
+                serde_json::to_string_pretty(&json!({
+                    "model": args[1], "size": [w, h], "precision": format!("{precision:?}"),
+                    "device": gpu.name, "warmup_frames": warmup, "measured_frames": runs,
+                    "generic_loop_forced": std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1"),
+                    "generic_steps": plan.generic_steps(), "allocated_bytes": plan.allocated_bytes(),
+                    "median_frame_ms": total,
+                    "median_step_ms": steps.iter().map(|(i, ms)| json!({"step": i,
+                        "op": labels.get(*i).map_or("?", String::as_str), "ms": ms})).collect::<Vec<_>>(),
+                }))?,
+            )?;
         }
     }
     Ok(0)
