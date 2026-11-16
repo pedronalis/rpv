@@ -156,9 +156,17 @@ impl Playback {
         self.grain_scan = None;
         self.grain_model = None;
         self.upscaled_master = false;
-        if self.video_index != u32::MAX {
-            self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
+        if self.video_index == u32::MAX {
+            return;
         }
+        // A cached result is taken now, before the first picture: the mark it carries picks
+        // the graph, so opening a cached marked file builds the pipeline once.
+        if let Some(report) = crate::grain_scan::cached(path, cache.clone()) {
+            self.upscaled_master = report.upscaled;
+            self.grain_model = Some(report.model);
+            return;
+        }
+        self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
     }
     /// No lock or I/O on the presentation thread. Synthesis consumes this in stage five.
     pub fn grain_model(&mut self) -> Option<&rpv_image::restore::grain::Model> {

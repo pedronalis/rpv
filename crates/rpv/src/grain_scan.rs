@@ -17,6 +17,8 @@ type ScanResult = Result<Report, String>;
 /// A file whose median top-of-band energy (see `rpv_image::master`) lies below this many dB
 /// was enlarged before it was encoded. Calibrated in `docs/solutions/restauro2-master-ampliado.md`.
 pub const UPSCALED_BELOW_DB: f64 = -19.1;
+/// Entries live in `<md5>.grain2`; the older build's `<md5>.grain` files are neither read nor
+/// touched, so switching builds never rescans or overwrites.
 /// Magic of the cache entries. The last byte is the format version: entries of an older
 /// version fail the magic check and are measured and written again.
 const MAGIC: &[u8; 5] = b"RPVC\x02";
@@ -82,7 +84,7 @@ impl Cache {
     }
     fn path(&self, key: &[u8; 16]) -> PathBuf {
         self.root.join(format!(
-            "{}.grain",
+            "{}.grain2",
             key.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ))
     }
@@ -141,6 +143,19 @@ impl Cache {
     }
 }
 
+/// The cached result for `path`, if any: one stat and one read of a file under 4 KiB, for the
+/// open path, so a cached mark is known before the first picture is built.
+pub fn cached(path: &Path, cache: PathBuf) -> Option<Report> {
+    let key = identity(path).ok()?;
+    let (model, high_db) = Cache::new(cache).load(&key)?;
+    Some(Report {
+        model,
+        high_db,
+        upscaled: is_upscaled(high_db),
+        cached: true,
+        ..Report::empty()
+    })
+}
 pub struct Scan {
     cancel: Arc<AtomicBool>,
     receive: mpsc::Receiver<ScanResult>,

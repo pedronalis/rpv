@@ -267,3 +267,44 @@ fn playback_polls_a_cached_model_with_an_injected_directory() {
     drop(playback);
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn a_cached_mark_is_known_right_after_open_before_any_poll() {
+    let root = folder();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+    let cache = root.join("cache");
+    Cache::new(cache.clone())
+        .save(&identity(&path).unwrap(), &grain::empty(), Some(-20.1))
+        .unwrap();
+    let mut playback = crate::playback::Playback::open(&path).unwrap();
+    assert!(!playback.upscaled_master());
+    playback.start_grain_scan(&path, cache);
+    // No poll, no waiting: the first picture already sees the mark and the model.
+    assert!(playback.upscaled_master());
+    assert!(playback.grain_model().is_some());
+    drop(playback);
+    // Uncached: nothing is known until the worker reports.
+    let cache = root.join("empty-cache");
+    let mut playback = crate::playback::Playback::open(&path).unwrap();
+    playback.start_grain_scan(&path, cache);
+    assert!(!playback.upscaled_master());
+    drop(playback);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn the_new_cache_uses_its_own_extension_and_leaves_old_files_alone() {
+    let root = folder();
+    let file = root.join("video");
+    fs::write(&file, b"video").unwrap();
+    let cache = Cache::new(root.join("cache"));
+    let key = identity(&file).unwrap();
+    assert_eq!(cache.path(&key).extension().unwrap(), "grain2");
+    // An entry of the older build under the same hash: never read, never overwritten.
+    let old = cache.path(&key).with_extension("grain");
+    fs::create_dir_all(&cache.root).unwrap();
+    fs::write(&old, b"older build").unwrap();
+    assert!(cache.load(&key).is_none() && cached(&file, root.join("cache")).is_none());
+    cache.save(&key, &grain::empty(), None).unwrap();
+    assert!(cache.load(&key).is_some());
+    assert_eq!(fs::read(&old).unwrap(), b"older build");
+    fs::remove_dir_all(root).unwrap();
+}
