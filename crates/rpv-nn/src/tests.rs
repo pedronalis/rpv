@@ -1230,3 +1230,35 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         assert_eq!(bindings, want, "{key:?}");
     }
 }
+
+#[test]
+fn band_counts_are_the_cost_over_the_grain_rounded_up_and_capped() {
+    use super::{BAND_GRAIN_MS, MAX_BANDS, band_counts};
+    assert_eq!((BAND_GRAIN_MS, MAX_BANDS), (0.5, 16));
+    let costs = [
+        0.0,
+        0.26,
+        0.5,
+        0.51,
+        0.62,
+        1.0,
+        1.03,
+        1.39,
+        2.3,
+        8.0,
+        8.01,
+        40.0,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+    assert_eq!(
+        band_counts(&costs, BAND_GRAIN_MS, MAX_BANDS),
+        [1, 1, 1, 2, 2, 2, 3, 3, 5, 16, 16, 16, 1, 16]
+    );
+    assert_eq!(
+        band_counts(&[], BAND_GRAIN_MS, MAX_BANDS),
+        Vec::<u32>::new()
+    );
+    // a cap of 0 still leaves the step whole
+    assert_eq!(band_counts(&[3.0], 0.5, 0), [1]);
+}

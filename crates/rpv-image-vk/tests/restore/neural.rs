@@ -707,3 +707,89 @@ fn a_late_1x_frame_is_the_classic_picture() {
     assert_eq!(st.runs.get(), 0, "no network work for a late frame");
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
+
+/// A plan of `m` at `size` split into `counts(step)` bands per step, run once on a fixed input (two submissions
+/// when `split`): the output's bits and the plan's step count.
+fn banded_run(
+    ctx: &Arc<Device>,
+    m: &rpv_nn::Model,
+    p: rpv_nn::Precision,
+    size: [u32; 2],
+    counts: impl Fn(usize) -> u32,
+    split: bool,
+) -> (Vec<u32>, usize) {
+    let mut plan = rpv_nn::Plan::new(ctx.clone(), m, size, p, rpv_nn::NN_BUDGET).unwrap();
+    let ops = plan.steps();
+    plan.split_bands(&(0..ops).map(&counts).collect::<Vec<_>>())
+        .unwrap();
+    let [c, h, w] = plan.input_shape();
+    let mut state = 0x9e37_79b9_u32;
+    let input: Vec<f32> = (0..c * h * w)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        })
+        .collect();
+    let out = plan
+        .run_once(queue(ctx), ctx.family, &input, split)
+        .unwrap();
+    (out.iter().map(|v| v.to_bits()).collect(), plan.steps())
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn banded_steps_give_the_bytes_of_the_unbanded_plan_int8_and_fp32() {
+    let Some(ctx) =
+        guarded_device("neural::banded_steps_give_the_bytes_of_the_unbanded_plan_int8_and_fp32")
+    else {
+        return;
+    };
+    let embedded = |bytes: &[u8]| rpv_nn::Model::parse(bytes, &rpv_nn::sha256(bytes)).unwrap();
+    let mut models = vec![
+        (
+            "selftest fp32",
+            embedded(include_bytes!("../../../rpv-nn/selftest/model.rpvnn")),
+        ),
+        (
+            "selftest int8",
+            embedded(include_bytes!("../../../rpv-nn/selftest/model_int8.rpvnn")),
+        ),
+    ];
+    for (name, net) in [("1x", "net_C_64x48"), ("2x", "net_A_64x48")] {
+        if let Some(m) = model(net) {
+            models.push((name, m));
+        }
+    }
+    // An odd height with 17 rows of 8-row workgroups, the last one three rows tall.
+    let size = [13_u32, 131];
+    let mut compared = 0;
+    for (name, m) in &models {
+        let mut precisions = vec![rpv_nn::Precision::Fp32];
+        if ctx.int8 && m.has_int8() {
+            precisions.push(rpv_nn::Precision::Int8);
+        }
+        for p in precisions {
+            let (want, whole) = banded_run(&ctx, m, p, size, |_| 1, false);
+            for count in [2_u32, 3, 16] {
+                for split in [false, true] {
+                    let (got, steps) = banded_run(&ctx, m, p, size, |_| count, split);
+                    assert!(
+                        steps > whole,
+                        "{name} {p:?} x{count}: no step was split ({steps} steps)"
+                    );
+                    assert!(
+                        got == want,
+                        "{name} {p:?} x{count} split={split}: the banded output differs"
+                    );
+                    compared += 1;
+                }
+            }
+            // Different counts on different steps.
+            let (got, _) = banded_run(&ctx, m, p, size, |i| (i as u32 * 5) % 16 + 1, true);
+            assert!(got == want, "{name} {p:?}: mixed band counts differ");
+            eprintln!("banded == unbanded: {name} {p:?} ({whole} steps whole)");
+        }
+    }
+    assert!(compared >= 12, "only {compared} comparisons ran");
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}

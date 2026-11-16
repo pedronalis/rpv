@@ -38,13 +38,44 @@ const CONCAT: usize = 4;
 const QUANT: usize = 5;
 const CONCATQ: usize = 6;
 
+/// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
+pub const BAND_GRAIN_MS: f64 = 0.5;
+/// The most bands one step is cut into.
+pub const MAX_BANDS: u32 = 16;
+
+/// Bands per step for the measured `costs`: `ceil(cost / grain)` capped at `cap`; a cost at or under the grain
+/// (or not a number) stays whole. Whether a step can be banded at all is `Plan::split_bands`'s question.
+pub fn band_counts(costs: &[f64], grain: f64, cap: u32) -> Vec<u32> {
+    costs
+        .iter()
+        .map(|&c| {
+            if c > grain {
+                ((c / grain).ceil() as u32).clamp(1, cap.max(1))
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
 /// One dispatch: pipeline, the buffers of bindings 0..=3 (sources), 4 (destination) and 5 (weights).
+/// `base` is the first workgroup of a row band (`vkCmdDispatchBase`: the shader's global invocation id already
+/// includes it, so a band runs the unchanged shader); `chain` marks a band that reads nothing the band before
+/// it writes, so no barrier separates them. Both are zero/false in a plan that was never split.
+#[derive(Clone)]
 struct Dispatch {
     pipeline: usize,
     buffers: [usize; 6],
     push: [u8; PUSH_WORDS * 4],
     groups: [u32; 3],
+    base: [u32; 3],
+    chain: bool,
     set: vk::DescriptorSet,
+}
+
+/// The pipelines that run a convolution (the generic one and every packed variant): the ones a step is banded by.
+fn is_conv(pipeline: usize) -> bool {
+    pipeline == CONV || pipeline >= SHADERS.len()
 }
 
 /// A model bound to a device for one input size. Owns every buffer, pipeline and descriptor set.
@@ -64,6 +95,7 @@ pub struct Plan {
     output_size: [u32; 3],
     allocated: u64,
     generic: usize,
+    banded: bool,
 }
 
 fn memory_type(
@@ -236,6 +268,8 @@ fn build_steps(
                 ],
                 push,
                 groups: [iw.div_ceil(8), ih.div_ceil(8), 1],
+                base: [0; 3],
+                chain: false,
                 set: vk::DescriptorSet::null(),
             }]);
             continue;
@@ -269,6 +303,8 @@ fn build_steps(
                 ],
                 push,
                 groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
+                base: [0; 3],
+                chain: false,
                 set: vk::DescriptorSet::null(),
             }]);
             continue;
@@ -285,6 +321,8 @@ fn build_steps(
                 buffers: [srcs[0], srcs[1], srcs[2], srcs[3], dst, weights],
                 push,
                 groups: grid,
+                base: [0; 3],
+                chain: false,
                 set: vk::DescriptorSet::null(),
             }
         };
@@ -401,6 +439,8 @@ fn build_steps(
                 buffers: [buf(v), layout.packed_of[v], buf(v), buf(v), buf(v), weights],
                 push,
                 groups: [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
+                base: [0; 3],
+                chain: false,
                 set: vk::DescriptorSet::null(),
             });
         }
@@ -462,6 +502,7 @@ impl Plan {
             output_size: layout.output_shape,
             allocated: 0,
             generic: if int8 { forms.generic_steps(model) } else { 0 },
+            banded: false,
         };
         let d = owner.device();
         let limits = owner.limits();
@@ -573,6 +614,12 @@ impl Plan {
                 let made = d.create_compute_pipelines(
                     vk::PipelineCache::null(),
                     &[vk::ComputePipelineCreateInfo::default()
+                        // The convolutions run in row bands by `vkCmdDispatchBase`.
+                        .flags(if is_conv(plan.pipelines.len()) {
+                            vk::PipelineCreateFlags::DISPATCH_BASE
+                        } else {
+                            vk::PipelineCreateFlags::empty()
+                        })
                         .layout(plan.layout)
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()
@@ -655,9 +702,55 @@ impl Plan {
         self.generic
     }
 
-    /// One step per op.
+    /// One step per op, until `split_bands` replaces a convolution step by its row bands.
     pub fn steps(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Cuts each convolution step into `counts[step]` consecutive row bands of its output, each a step of its own
+    /// (in order, so a slice may end between two bands); `counts` has one entry per current step (see
+    /// [`band_counts`]). A band is a whole number of 8-row workgroup rows, so a count above the step's rows
+    /// of workgroups is lowered to it. A step that is not a convolution dispatch (with at most the packing pass
+    /// of its output) stays whole, and so does one with a count of 1. The bands run the convolution's own
+    /// shader on a base-shifted grid and share its descriptor set: the output is bit for bit the unsplit one,
+    /// and no buffer, set or pipeline is added. Callable once per plan; a step index of the old numbering
+    /// is no longer valid afterwards (measure again).
+    pub fn split_bands(&mut self, counts: &[u32]) -> Result<()> {
+        if counts.len() != self.steps.len() {
+            return Err(inv("one band count per step"));
+        }
+        if self.banded {
+            return Err(inv("the plan is already split into bands"));
+        }
+        let old = std::mem::take(&mut self.steps);
+        for (step, &count) in old.into_iter().zip(counts) {
+            let tiles = step.first().map_or(0, |d| d.groups[1]);
+            let bandable = step.first().is_some_and(|d| is_conv(d.pipeline))
+                && step[1..].iter().all(|d| d.pipeline == QUANT);
+            let bands = if bandable { count.min(tiles) } else { 1 };
+            if bands <= 1 {
+                self.steps.push(step);
+                continue;
+            }
+            let [first, rest @ ..] = &step[..] else {
+                unreachable!()
+            };
+            for b in 0..bands {
+                let (t0, t1) = (tiles * b / bands, tiles * (b + 1) / bands);
+                let mut band = first.clone();
+                band.base = [0, t0, 0];
+                band.groups[1] = t1 - t0;
+                band.chain = b > 0;
+                let mut dispatches = vec![band];
+                if b + 1 == bands {
+                    // The packing pass of the whole value waits for the last band.
+                    dispatches.extend(rest.iter().cloned());
+                }
+                self.steps.push(dispatches);
+            }
+        }
+        self.banded = true;
+        Ok(())
     }
 
     /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan). A run clobbers
@@ -670,6 +763,11 @@ impl Plan {
     /// The output buffer and its bytes, cropped to `output_size`, tightly packed in the activation layout.
     pub fn output(&self) -> (vk::Buffer, u64) {
         self.output
+    }
+
+    /// Channels, height, width of the input the plan was made for.
+    pub fn input_shape(&self) -> [u32; 3] {
+        self.input_shape
     }
 
     /// Channels, height, width of the output.
@@ -701,8 +799,12 @@ impl Plan {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
             }
             for (n, step) in steps.enumerate() {
-                for dispatch in &self.steps[step] {
-                    barrier(d, cb);
+                for (j, dispatch) in self.steps[step].iter().enumerate() {
+                    // A band after another band of the same value reads only what the steps before the
+                    // first band wrote; the barrier before that one covers it.
+                    if !(dispatch.chain && n > 0 && j == 0) {
+                        barrier(d, cb);
+                    }
                     d.cmd_bind_pipeline(
                         cb,
                         vk::PipelineBindPoint::COMPUTE,
@@ -724,7 +826,12 @@ impl Plan {
                         &dispatch.push,
                     );
                     let [x, y, z] = dispatch.groups;
-                    d.cmd_dispatch(cb, x, y, z);
+                    if dispatch.base == [0; 3] {
+                        d.cmd_dispatch(cb, x, y, z);
+                    } else {
+                        let [bx, by, bz] = dispatch.base;
+                        d.cmd_dispatch_base(cb, bx, by, bz, x, y, z);
+                    }
                 }
                 if let Some((pool, first)) = queries {
                     d.cmd_write_timestamp(

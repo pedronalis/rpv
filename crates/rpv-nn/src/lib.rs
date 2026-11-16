@@ -10,7 +10,7 @@ mod sha256;
 mod tests;
 mod variant;
 
-pub use exec::{Plan, Precision};
+pub use exec::{BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, band_counts};
 use serde_json::Value;
 pub use sha256::sha256;
 use std::collections::HashMap;

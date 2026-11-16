@@ -196,9 +196,22 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         if stop.load(Relaxed) {
             return Err("network off, the player is closing".to_string());
         }
-        let costs = plan
-            .measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
-            .map_err(|e| format!("network off, steps not measured: {e}"))?;
+        let measure = |plan: &mut rpv_nn::Plan| {
+            plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
+                .map_err(|e| format!("network off, steps not measured: {e}"))
+        };
+        let mut costs = measure(&mut plan)?;
+        // A convolution above the grain is cut into row bands so a slice can end between them;
+        // the slicer then gets the bands' own measured costs.
+        let counts = rpv_nn::band_counts(&costs, rpv_nn::BAND_GRAIN_MS, rpv_nn::MAX_BANDS);
+        if counts.iter().any(|&n| n > 1) {
+            if stop.load(Relaxed) {
+                return Err("network off, the player is closing".to_string());
+            }
+            plan.split_bands(&counts)
+                .map_err(|e| format!("network off, steps not split: {e}"))?;
+            costs = measure(&mut plan)?;
+        }
         Ok((plan, costs))
     })();
     Done { device_ok, outcome }
@@ -297,22 +310,23 @@ impl Gpu {
             Ok((plan, costs)) => {
                 // A single step above the slice cannot be spread: it would hold up every
                 // refresh it runs in, so the network is not used for this file.
-                if let Some(big) = costs.iter().find(|c| **c > neural_slices::SLICE_BUDGET_MS) {
+                let budget = neural_slices::slice_budget_ms();
+                if let Some(big) = costs.iter().find(|c| **c > budget) {
                     neural::say_once(format!(
-                        "network off, a step of {big:.2} ms is above the {} ms slice",
-                        neural_slices::SLICE_BUDGET_MS
+                        "network off, a step of {big:.2} ms is above the {budget} ms slice"
                     ));
                     self.quality_neural.slow.push((job.net, job.extent));
                     return;
                 }
-                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
+                let cuts = neural_slices::slices(&costs, budget);
                 eprintln!(
-                    "rpv: neural plan {:?} {}x{} steps={} slices={} total_ms={:.2} step_ms={:.2?}",
+                    "rpv: neural plan {:?} {}x{} steps={} slices={} budget_ms={} total_ms={:.2} step_ms={:.2?}",
                     job.net,
                     job.extent[0],
                     job.extent[1],
                     costs.len(),
                     cuts.len(),
+                    budget,
                     costs.iter().sum::<f64>(),
                     costs,
                 );

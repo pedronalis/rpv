@@ -6,6 +6,20 @@ use std::ops::Range;
 /// Network work allowed in one refresh.
 pub const SLICE_BUDGET_MS: f64 = 2.0;
 
+/// `RPV_NN_SLICE_MS`: a float from 0.5 to 6.0 replaces `SLICE_BUDGET_MS` (a proof knob); anything else is ignored.
+fn parse_budget(value: Option<&str>) -> f64 {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| (0.5..=6.0).contains(v))
+        .unwrap_or(SLICE_BUDGET_MS)
+}
+
+/// The slice budget of this process, read once.
+pub fn slice_budget_ms() -> f64 {
+    static BUDGET: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| parse_budget(std::env::var("RPV_NN_SLICE_MS").ok().as_deref()))
+}
+
 /// Frames shown classic in a row after which the network is given up for the file.
 pub const SETTLE_AFTER_LATE: u32 = 3;
 
@@ -202,6 +216,66 @@ mod tests {
             s.begin(next);
         }
         s.step()
+    }
+
+    #[test]
+    fn the_slice_budget_override_takes_only_0_5_to_6_0() {
+        for (value, want) in [
+            (None, 2.0),
+            (Some("3.2"), 3.2),
+            (Some(" 0.5 "), 0.5),
+            (Some("6"), 6.0),
+            (Some("6.01"), 2.0),
+            (Some("0.49"), 2.0),
+            (Some("-1"), 2.0),
+            (Some("nan"), 2.0),
+            (Some("inf"), 2.0),
+            (Some("fast"), 2.0),
+            (Some(""), 2.0),
+        ] {
+            assert_eq!(parse_budget(value), want, "{value:?}");
+        }
+    }
+
+    /// The 2x network at 1280x720 as the player's log measured it (int8): one step in six carries the
+    /// cost of a convolution, 9.99 ms in all over 59 steps.
+    fn measured_2x() -> Vec<f64> {
+        let mut costs = vec![0.0; 59];
+        costs[0] = 0.26;
+        for (i, c) in [1.39, 1.03, 1.04, 1.04, 1.04, 1.05, 1.05, 1.06, 1.03]
+            .into_iter()
+            .enumerate()
+        {
+            costs[6 + 6 * i] = c;
+        }
+        costs
+    }
+
+    /// The costs after the split: each banded step's cost shared among its bands.
+    fn after_split(costs: &[f64]) -> Vec<f64> {
+        let counts = rpv_nn::band_counts(costs, rpv_nn::BAND_GRAIN_MS, rpv_nn::MAX_BANDS);
+        costs
+            .iter()
+            .zip(counts)
+            .flat_map(|(&c, n)| std::iter::repeat_n(c / f64::from(n), n as usize))
+            .collect()
+    }
+
+    #[test]
+    fn the_measured_2x_network_packs_into_six_slices_once_split_into_bands() {
+        let costs = measured_2x();
+        assert!((costs.iter().sum::<f64>() - 9.99).abs() < 0.05);
+        // whole steps: one convolution is 1.03 ms and two do not fit 2.0 ms
+        assert!(slices(&costs, 2.0).len() >= 9);
+        let split = after_split(&costs);
+        assert!(split.iter().all(|c| *c <= 0.5 + 1e-9));
+        assert!((split.iter().sum::<f64>() - costs.iter().sum::<f64>()).abs() < 1e-9);
+        let cut = slices(&split, 2.0);
+        assert!(cut.len() <= 6, "{} slices", cut.len());
+        assert!(
+            cut.iter()
+                .all(|r| split[r.clone()].iter().sum::<f64>() <= 2.0)
+        );
     }
 
     #[test]
