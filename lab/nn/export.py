@@ -6,6 +6,8 @@ Inference form: re-parameterised convolutions merged into one (Conv3XC.eval_conv
 checkpoint (pass the EMA one). Rewrites that keep every op inside the allowed list are exact; see FORMAT.md.
 """
 import hashlib
+import json
+import random
 import sys
 from pathlib import Path
 
@@ -124,9 +126,37 @@ def graph_of(net, config):
     return g.ops, g.tensors
 
 
-def pack_net(net, config, manifest_sha=None):
+def pack_net(net, config, manifest_sha=None, int8=None):
     ops, tensors = graph_of(net, config)
-    return rpvnn.pack(ops, tensors, ["input"], ["output"], config["scale"], manifest_sha or manifest_hash())
+    return rpvnn.pack(ops, tensors, ["input"], ["output"], config["scale"], manifest_sha or manifest_hash(),
+                      int8=int8)
+
+
+def calibration_tiles(scale, count=32):
+    """The 32 training tiles (seed 7) of the degraded side matching `scale`, as (3, H, W) tensors in [0, 1]."""
+    import cv2
+    names = sorted(t for c in json.loads(MANIFEST.read_text())["clips"] for t in c["tiles"])
+    folder = DATASET / ("lq1x" if scale == 1 else "lq2x")
+    tiles = []
+    for name in random.Random(7).sample(names, count):
+        img = cv2.imread(str(folder / name))[..., ::-1]
+        tiles.append(torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).float() / 255)
+    return tiles
+
+
+def calibrate(model, scale, device):
+    """The `int8` header object of `model`: input scales calibrated on `calibration_tiles`."""
+    record = {}
+    with torch.no_grad():
+        for tile in calibration_tiles(scale):
+            rpvnn.run(model, tile[None].to(device), record=record)
+    return rpvnn.int8_scales(model, record)
+
+
+def pack_calibrated(net, config, device="cpu", manifest_sha=None):
+    """`pack_net` with the calibrated `int8` object in the header."""
+    model = rpvnn.parse(pack_net(net, config, manifest_sha))
+    return pack_net(net, config, manifest_sha, calibrate(model, config["scale"], device))
 
 
 def manifest_hash():
@@ -174,7 +204,7 @@ def main(argv):
     torch.set_num_threads(4)
     config = load_config(config_path)
     net = load_checkpoint(build_net(config), checkpoint)
-    data = pack_net(net, config)
+    data = pack_calibrated(net, config)
     Path(out).write_bytes(data)
     worst, ok = prove(net, Path(out).read_bytes())
     print(f"max abs difference against the trainer: {worst}")

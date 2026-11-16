@@ -1,0 +1,949 @@
+//! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
+use crate::{
+    Error, Model, NN_BUDGET, Op, Operand, Result,
+    int8::Forms,
+    inv, pack,
+    plan::tensor_bytes,
+    variant::{Epi, Key},
+};
+use ash::vk;
+use rpv_image_vk::production::DeviceOwner;
+use std::{ops::Range, sync::Arc};
+
+/// Arithmetic of the convolutions: float32, or the int8 simulation of `lab/nn/FORMAT.md` (a model without an
+/// `int8` header key has no int8 form).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    Fp32,
+    Int8,
+}
+
+const PUSH_WORDS: usize = 24;
+const BINDINGS: u32 = 6;
+const SHADERS: [&[u8]; 7] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
+];
+include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
+const CONV: usize = 0;
+const SHUFFLE: usize = 1;
+const UNSHUFFLE: usize = 2;
+const ELEMENTWISE: usize = 3;
+const CONCAT: usize = 4;
+const QUANT: usize = 5;
+const CONCATQ: usize = 6;
+
+/// One dispatch: pipeline, the buffers of bindings 0..=3 (sources), 4 (destination) and 5 (weights).
+struct Dispatch {
+    pipeline: usize,
+    buffers: [usize; 6],
+    push: [u8; PUSH_WORDS * 4],
+    groups: [u32; 3],
+    set: vk::DescriptorSet,
+}
+
+/// A model bound to a device for one input size. Owns every buffer, pipeline and descriptor set.
+/// The caller keeps the device alive and idle (no submitted work using the plan) until the plan is dropped.
+pub struct Plan {
+    owner: Arc<dyn DeviceOwner>,
+    /// Activation buffers, then the weights.
+    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    pipelines: Vec<vk::Pipeline>,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pool: vk::DescriptorPool,
+    steps: Vec<Vec<Dispatch>>,
+    input: (vk::Buffer, u64),
+    output: (vk::Buffer, u64),
+    input_shape: [u32; 3],
+    output_size: [u32; 3],
+    allocated: u64,
+    generic: usize,
+}
+
+fn memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    preferences: &[vk::MemoryPropertyFlags],
+) -> Option<u32> {
+    preferences.iter().find_map(|flags| {
+        (0..memory.memory_type_count).find(|&i| {
+            bits & (1 << i) != 0
+                && memory.memory_types[i as usize]
+                    .property_flags
+                    .contains(*flags)
+        })
+    })
+}
+
+fn host_flags() -> [vk::MemoryPropertyFlags; 2] {
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    [host | vk::MemoryPropertyFlags::DEVICE_LOCAL, host]
+}
+
+fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
+    Ok(unsafe {
+        d.create_buffer(
+            &vk::BufferCreateInfo::default().size(size.max(16)).usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            ),
+            None,
+        )?
+    })
+}
+
+/// Memory for `buffer` from the first preferred type; mapped contents are not touched.
+fn allocate_for(
+    owner: &dyn DeviceOwner,
+    buffer: vk::Buffer,
+    preferences: &[vk::MemoryPropertyFlags],
+) -> Result<vk::DeviceMemory> {
+    let d = owner.device();
+    unsafe {
+        let req = d.get_buffer_memory_requirements(buffer);
+        let ty = memory_type(&owner.memory(), req.memory_type_bits, preferences)
+            .ok_or_else(|| inv("no suitable memory type"))?;
+        let memory = d.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty),
+            None,
+        )?;
+        if let Err(e) = d.bind_buffer_memory(buffer, memory, 0) {
+            d.free_memory(memory, None);
+            return Err(e.into());
+        }
+        Ok(memory)
+    }
+}
+
+fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+    let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            stages,
+            stages,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )],
+            &[],
+            &[],
+        );
+    }
+}
+
+/// `RPV_NN_GENERIC=1` keeps every int8 convolution on the generic loop (the checking path of the variants).
+fn generic_only() -> bool {
+    std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1")
+}
+
+/// The dispatches of every op, with their buffers still as indices.
+fn build_steps(
+    model: &Model,
+    layout: &crate::plan::Layout,
+    offsets: &[[u32; 3]],
+    in_scales: &[f32],
+    forms: &Forms,
+    used: &[Key],
+    weights: usize,
+) -> Vec<Vec<Dispatch>> {
+    let mut steps = Vec::new();
+    for (i, n) in model.nodes.iter().enumerate() {
+        if forms.skipped[i] {
+            steps.push(Vec::new());
+            continue;
+        }
+        let v = i + 1;
+        let [oc, mut oh, mut ow] = layout.shapes[v];
+        if v == model.output {
+            [_, oh, ow] = layout.output_shape;
+        }
+        let oq = oc.div_ceil(4);
+        let Operand::Value(a) = n.inputs[0] else {
+            unreachable!()
+        };
+        let [ic, ih, iw] = layout.shapes[a];
+        let iq = ic.div_ceil(4);
+        let buf = |v: usize| layout.buffer_of[v];
+        if forms.variant[i] {
+            let e = forms.result[i];
+            let key = forms.key(model, i);
+            let pipeline = SHADERS.len() + used.iter().position(|k| *k == key).unwrap();
+            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
+            let tail = forms.tail[i];
+            // A PReLU constant: word offset and stride (0 for a scalar).
+            let constant = |m: usize| {
+                let Operand::Const(c) = model.nodes[m].inputs[1] else {
+                    unreachable!()
+                };
+                [offsets[m][0], u32::from(model.consts[c].shape != [1])]
+            };
+            let [c0, c1] = if tail.epi == Epi::Prelu {
+                tail.consts.map(constant)
+            } else {
+                [[0; 2]; 2]
+            };
+            let mut push = [0u8; PUSH_WORDS * 4];
+            let words = [
+                iw,
+                ih,
+                offsets[i][0],
+                offsets[i][2],
+                offsets[i][1],
+                forms.packed[e].unwrap_or(1.0).to_bits(),
+                c0[0],
+                c0[1],
+                c1[0],
+                c1[1],
+            ];
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let dummy = |b: usize, used: bool| if used { b } else { src };
+            let extra = |at: usize| {
+                dummy(
+                    if tail.epi == Epi::Attn {
+                        buf(tail.sources[at])
+                    } else {
+                        0
+                    },
+                    tail.epi == Epi::Attn,
+                )
+            };
+            steps.push(vec![Dispatch {
+                pipeline,
+                buffers: [
+                    src,
+                    dummy(layout.packed_of[e], key.pout),
+                    extra(0),
+                    extra(1),
+                    dummy(layout.buffer_of[e], key.fout),
+                    weights,
+                ],
+                push,
+                groups: [iw.div_ceil(8), ih.div_ceil(8), 1],
+                set: vk::DescriptorSet::null(),
+            }]);
+            continue;
+        }
+        if forms.concat_packed[i] {
+            // Written once in packed form: the first output quad and quad count of every input.
+            let mut push = [0u8; PUSH_WORDS * 4];
+            let mut words = vec![ow, oh, oq, forms.packed[v].unwrap().to_bits()];
+            let mut srcs = [buf(a); 4];
+            let mut start = 0;
+            for (j, o) in n.inputs.iter().enumerate() {
+                let Operand::Value(x) = o else { unreachable!() };
+                let quads = layout.shapes[*x][0] / 4;
+                srcs[j] = buf(*x);
+                words.extend([start, quads]);
+                start += quads;
+            }
+            words.resize(12, 0);
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            steps.push(vec![Dispatch {
+                pipeline: CONCATQ,
+                buffers: [
+                    srcs[0],
+                    srcs[1],
+                    srcs[2],
+                    srcs[3],
+                    layout.packed_of[v],
+                    weights,
+                ],
+                push,
+                groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
+                set: vk::DescriptorSet::null(),
+            }]);
+            continue;
+        }
+        let (dst, a_buf) = (buf(v), buf(a));
+        let grid = [ow.div_ceil(8), oh.div_ceil(8), oq];
+        let one = |pipeline: usize, srcs: [usize; 4], words: &[u32]| {
+            let mut push = [0u8; PUSH_WORDS * 4];
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            Dispatch {
+                pipeline,
+                buffers: [srcs[0], srcs[1], srcs[2], srcs[3], dst, weights],
+                push,
+                groups: grid,
+                set: vk::DescriptorSet::null(),
+            }
+        };
+        let same = [a_buf; 4];
+        let step = match n.op {
+            Op::Conv2d {
+                cin,
+                cout,
+                k,
+                stride,
+                pad,
+                dilation,
+                groups,
+            } => vec![one(
+                CONV,
+                same,
+                &[
+                    iw,
+                    ih,
+                    iq,
+                    ow,
+                    oh,
+                    oq,
+                    cout,
+                    cin / groups,
+                    cout / groups,
+                    k.into(),
+                    stride.into(),
+                    pad.into(),
+                    dilation.into(),
+                    offsets[i][0],
+                    offsets[i][1],
+                    in_scales[i].to_bits(),
+                ],
+            )],
+            Op::PixelShuffle { r } => {
+                vec![one(SHUFFLE, same, &[iw, iq, ow, oh, oq, oc, r.into()])]
+            }
+            Op::PixelUnshuffle { r } => {
+                vec![one(
+                    UNSHUFFLE,
+                    same,
+                    &[iw, ih, iq, ow, oh, oq, oc, r.into()],
+                )]
+            }
+            Op::Act(kind) => vec![one(
+                ELEMENTWISE,
+                same,
+                &[iw, ow, oh, oq, oc, kind as u32, 0, 0],
+            )],
+            Op::Add | Op::Mul => {
+                let add = matches!(n.op, Op::Add);
+                match n.inputs[1] {
+                    Operand::Value(b) => vec![one(
+                        ELEMENTWISE,
+                        [a_buf, buf(b), a_buf, a_buf],
+                        &[iw, ow, oh, oq, oc, if add { 2 } else { 3 }, 0, 0],
+                    )],
+                    Operand::Const(c) => {
+                        let scalar = u32::from(model.consts[c].shape == [1]);
+                        vec![one(
+                            ELEMENTWISE,
+                            same,
+                            &[
+                                iw,
+                                ow,
+                                oh,
+                                oq,
+                                oc,
+                                if add { 4 } else { 5 },
+                                scalar,
+                                offsets[i][0],
+                            ],
+                        )]
+                    }
+                }
+            }
+            Op::Concat => {
+                let parts: Vec<(usize, u32, u32)> = n
+                    .inputs
+                    .iter()
+                    .scan(0, |start, o| {
+                        let Operand::Value(x) = o else { unreachable!() };
+                        let part = (buf(*x), *start, layout.shapes[*x][0]);
+                        *start += part.2;
+                        Some(part)
+                    })
+                    .collect();
+                parts
+                    .chunks(4)
+                    .map(|group| {
+                        let mut words = vec![ow, oh, oq, oc, iw, 0];
+                        let mut srcs = [group[0].0; 4];
+                        for (j, &(b, start, count)) in group.iter().enumerate() {
+                            srcs[j] = b;
+                            words.extend([start, count, count.div_ceil(4)]);
+                        }
+                        one(CONCAT, srcs, &words)
+                    })
+                    .collect()
+            }
+        };
+        let mut step = step;
+        if forms.quant_pass(v) {
+            // The packed form of this value, from its float form, once its producer has run.
+            let [c, h, w] = layout.shapes[v];
+            let quads = u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4));
+            let groups = quads.div_ceil(64);
+            let mut push = [0u8; PUSH_WORDS * 4];
+            push[..4].copy_from_slice(&(quads as u32).to_le_bytes());
+            push[4..8].copy_from_slice(&forms.packed[v].unwrap().to_bits().to_le_bytes());
+            step.push(Dispatch {
+                pipeline: QUANT,
+                buffers: [buf(v), layout.packed_of[v], buf(v), buf(v), buf(v), weights],
+                push,
+                groups: [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
+                set: vk::DescriptorSet::null(),
+            });
+        }
+        steps.push(step);
+    }
+    steps
+}
+
+impl Plan {
+    pub fn new(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+    ) -> Result<Plan> {
+        let int8 = precision == Precision::Int8;
+        if int8 && !model.has_int8 {
+            return Err(inv("the model has no int8 form"));
+        }
+        owner
+            .check()
+            .map_err(|e| inv(format!("device is not usable: {e}")))?;
+        let forms = if int8 {
+            Forms::int8(model, !generic_only())?
+        } else {
+            Forms::floats(model)
+        };
+        let layout = model.plan_with(input, budget, &forms)?;
+        // The first convolution of a variant keeps the float layout of the weights (dequantised).
+        let packed_weights: Vec<bool> = forms
+            .variant
+            .iter()
+            .zip(&forms.fin)
+            .map(|(v, f)| *v && !f)
+            .collect();
+        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights)?;
+        let weights = layout.buffer_bytes.len();
+        let in_scales = model.in_scales(int8);
+        let mut used: Vec<Key> = Vec::new();
+        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i]) {
+            let key = forms.key(model, i);
+            if !used.contains(&key) {
+                used.push(key);
+            }
+        }
+        let mut steps = build_steps(model, &layout, &offsets, &in_scales, &forms, &used, weights);
+        let mut plan = Plan {
+            owner: owner.clone(),
+            buffers: Vec::new(),
+            pipelines: Vec::new(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pool: vk::DescriptorPool::null(),
+            steps: Vec::new(),
+            input: (vk::Buffer::null(), 0),
+            output: (vk::Buffer::null(), 0),
+            input_shape: layout.shapes[0],
+            output_size: layout.output_shape,
+            allocated: 0,
+            generic: if int8 { forms.generic_steps(model) } else { 0 },
+        };
+        let d = owner.device();
+        let limits = owner.limits();
+
+        // Buffers first, without memory: their requirements are checked against the budget before any
+        // allocation.
+        let sizes = layout
+            .buffer_bytes
+            .iter()
+            .copied()
+            .chain([blob.len() as u64 * 4]);
+        for size in sizes {
+            let buffer = create_buffer(d, size)?;
+            plan.buffers.push((buffer, vk::DeviceMemory::null()));
+            let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+            if req.size > u64::from(limits.max_storage_buffer_range) {
+                return Err(inv(
+                    "a buffer exceeds the storage buffer range of the device",
+                ));
+            }
+            plan.allocated += req.size;
+        }
+        debug_assert!(plan.allocated >= layout.total_bytes);
+        if plan.allocated > budget {
+            return Err(Error::TooLarge {
+                needed: plan.allocated,
+                budget,
+            });
+        }
+        let host = host_flags();
+        for i in 0..plan.buffers.len() {
+            let prefs: &[vk::MemoryPropertyFlags] = if i == weights {
+                &host
+            } else {
+                &[
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                ]
+            };
+            plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, prefs)?;
+        }
+        unsafe {
+            let (buffer, memory) = plan.buffers[weights];
+            let size = d.get_buffer_memory_requirements(buffer).size;
+            let ptr = d
+                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
+                .cast::<u32>();
+            std::ptr::copy_nonoverlapping(blob.as_ptr(), ptr, blob.len());
+            d.unmap_memory(memory);
+        }
+        plan.input = (
+            plan.buffers[layout.buffer_of[0]].0,
+            tensor_bytes(layout.shapes[0])?,
+        );
+        plan.output = (
+            plan.buffers[layout.buffer_of[model.output]].0,
+            tensor_bytes(layout.output_shape)?,
+        );
+
+        // Pipelines.
+        let max = limits.max_compute_work_group_count;
+        if steps
+            .iter()
+            .flatten()
+            .any(|s| s.groups.iter().zip(max).any(|(g, m)| *g > m))
+        {
+            return Err(inv("a dispatch exceeds the device's workgroup count limit"));
+        }
+        let bindings: Vec<_> = (0..BINDINGS)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        unsafe {
+            plan.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            plan.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[plan.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(PUSH_WORDS as u32 * 4)]),
+                None,
+            )?;
+            let variants = used.iter().map(|k| {
+                VARIANTS
+                    .iter()
+                    .find(|(v, _)| v == k)
+                    .expect("a used key has a variant")
+                    .1
+            });
+            for code in SHADERS.iter().copied().chain(variants) {
+                let words: Vec<u32> = code
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let module = d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words),
+                    None,
+                )?;
+                let made = d.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .layout(plan.layout)
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(module)
+                                .name(c"main"),
+                        )],
+                    None,
+                );
+                d.destroy_shader_module(module, None);
+                plan.pipelines.push(made.map_err(|(_, e)| e)?[0]);
+            }
+
+            // Descriptor sets, written once.
+            let count = steps.iter().map(Vec::len).sum::<usize>() as u32;
+            plan.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(count)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(BINDINGS * count)]),
+                None,
+            )?;
+            let sets = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(plan.pool)
+                    .set_layouts(&vec![plan.set_layout; count as usize]),
+            )?;
+            let mut sets = sets.into_iter();
+            let mut infos = Vec::new();
+            let mut targets = Vec::new();
+            for dispatch in steps.iter_mut().flatten() {
+                dispatch.set = sets.next().unwrap();
+                for (binding, &b) in dispatch.buffers.iter().enumerate() {
+                    infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(plan.buffers[b].0)
+                            .range(vk::WHOLE_SIZE),
+                    );
+                    targets.push((dispatch.set, binding as u32));
+                }
+            }
+            let writes: Vec<_> = targets
+                .iter()
+                .zip(&infos)
+                .map(|(&(set, binding), info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            d.update_descriptor_sets(&writes, &[]);
+        }
+        plan.steps = steps;
+        Ok(plan)
+    }
+
+    /// Sum of the memory requirements of every buffer, checked against the budget before any allocation.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated
+    }
+
+    /// Whether the device was created with what the int8 path needs (`shaderInt8` and
+    /// `shaderIntegerDotProduct`); an error names the missing feature. Whether it computes right is
+    /// [`Plan::self_test`]'s question.
+    pub fn probe(owner: &dyn DeviceOwner) -> Result<()> {
+        if owner.int8_dot_enabled() {
+            Ok(())
+        } else {
+            Err(inv(
+                "the device was not created with shaderInt8 and shaderIntegerDotProduct",
+            ))
+        }
+    }
+
+    /// Convolutions of the int8 plan that run the generic loop with quantise-on-read (always 0 in fp32).
+    pub fn generic_steps(&self) -> usize {
+        self.generic
+    }
+
+    /// One step per op.
+    pub fn steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan). A run clobbers
+    /// this buffer (it is recycled for intermediate activations); refill it before every run. It is never the
+    /// output buffer.
+    pub fn input(&self) -> (vk::Buffer, u64) {
+        self.input
+    }
+
+    /// The output buffer and its bytes, cropped to `output_size`, tightly packed in the activation layout.
+    pub fn output(&self) -> (vk::Buffer, u64) {
+        self.output
+    }
+
+    /// Channels, height, width of the output.
+    pub fn output_size(&self) -> [u32; 3] {
+        self.output_size
+    }
+
+    /// Records the dispatches of `steps` (with the barriers between them and one after the last) into `cb`.
+    /// With `queries`, writes one timestamp before the first step and one after each step, from the given
+    /// query index; the caller resets the pool. No submit, wait, readback, allocation or descriptor update.
+    ///
+    /// # Safety
+    /// `cb` must be in the recording state on this plan's device; the plan must outlive its execution.
+    /// The barriers cover compute and transfer stages only: a caller that writes the input or reads the output
+    /// in any other stage adds its own barrier, and one that still reads the output while a later run rewrites
+    /// it waits for that read first.
+    pub unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+        queries: Option<(vk::QueryPool, u32)>,
+    ) -> Result<()> {
+        if steps.start > steps.end || steps.end > self.steps.len() {
+            return Err(inv("step range out of bounds"));
+        }
+        let d = self.owner.device();
+        unsafe {
+            if let Some((pool, first)) = queries {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
+            }
+            for (n, step) in steps.enumerate() {
+                for dispatch in &self.steps[step] {
+                    barrier(d, cb);
+                    d.cmd_bind_pipeline(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipelines[dispatch.pipeline],
+                    );
+                    d.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.layout,
+                        0,
+                        &[dispatch.set],
+                        &[],
+                    );
+                    d.cmd_push_constants(
+                        cb,
+                        self.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &dispatch.push,
+                    );
+                    let [x, y, z] = dispatch.groups;
+                    d.cmd_dispatch(cb, x, y, z);
+                }
+                if let Some((pool, first)) = queries {
+                    d.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        pool,
+                        first + 1 + n as u32,
+                    );
+                }
+            }
+            barrier(d, cb);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(buffer, memory) in &self.buffers {
+                d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            for &p in &self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_descriptor_pool(self.pool, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// Host-visible staging buffer, command pool and fence of one blocking run; freed on drop.
+struct Scratch {
+    owner: Arc<dyn DeviceOwner>,
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+    staging: Vec<(vk::Buffer, vk::DeviceMemory)>,
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(b, m) in &self.staging {
+                d.destroy_buffer(b, None);
+                if m != vk::DeviceMemory::null() {
+                    d.free_memory(m, None);
+                }
+            }
+            d.destroy_fence(self.fence, None);
+            d.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+impl Plan {
+    /// Uploads `input` (`(c, h, w)` floats), runs every step, reads the output back (`(c, h, w)` floats) and
+    /// waits. With `split` the steps go in two submissions at the middle step. For tests and tools; the player
+    /// records into its own command buffer.
+    pub fn run_once(
+        &mut self,
+        queue: vk::Queue,
+        queue_family: u32,
+        input: &[f32],
+        split: bool,
+    ) -> Result<Vec<f32>> {
+        let [c, h, w] = self.input_shape;
+        if input.len() != (c * h * w) as usize {
+            return Err(inv("input length does not match the plan"));
+        }
+        let owner = self.owner.clone();
+        let d = owner.device();
+        let words = pack::pack_quads(input, self.input_shape);
+        let mut scratch = Scratch {
+            owner: owner.clone(),
+            pool: vk::CommandPool::null(),
+            fence: vk::Fence::null(),
+            staging: Vec::new(),
+        };
+        unsafe {
+            scratch.pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
+                None,
+            )?;
+            scratch.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            for size in [self.input.1, self.output.1] {
+                let buffer = create_buffer(d, size)?;
+                scratch.staging.push((buffer, vk::DeviceMemory::null()));
+                let memory = allocate_for(&*owner, buffer, &host_flags())?;
+                scratch.staging.last_mut().unwrap().1 = memory;
+            }
+            let (stage_in, stage_out) = (scratch.staging[0], scratch.staging[1]);
+            let ptr = d
+                .map_memory(stage_in.1, 0, self.input.1, vk::MemoryMapFlags::empty())?
+                .cast::<f32>();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr, words.len());
+            d.unmap_memory(stage_in.1);
+
+            let n = self.steps();
+            let parts: Vec<Range<usize>> = if split {
+                vec![0..n / 2, n / 2..n]
+            } else {
+                std::iter::once(0..n).collect()
+            };
+            let last = parts.len() - 1;
+            let mut cbs = Vec::new();
+            for (i, part) in parts.into_iter().enumerate() {
+                let cb = d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(scratch.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0];
+                d.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                if i == 0 {
+                    d.cmd_copy_buffer(
+                        cb,
+                        stage_in.0,
+                        self.input.0,
+                        &[vk::BufferCopy::default().size(self.input.1)],
+                    );
+                }
+                self.record(cb, part, None)?;
+                if i == last {
+                    d.cmd_copy_buffer(
+                        cb,
+                        self.output.0,
+                        stage_out.0,
+                        &[vk::BufferCopy::default().size(self.output.1)],
+                    );
+                }
+                d.end_command_buffer(cb)?;
+                cbs.push(cb);
+            }
+            // Back to back, one fence after the last: the barrier at the end of the first half is what orders
+            // the second one.
+            for (i, cb) in cbs.iter().enumerate() {
+                let fence = if i == last {
+                    scratch.fence
+                } else {
+                    vk::Fence::null()
+                };
+                d.queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[*cb])],
+                    fence,
+                )?;
+            }
+            d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
+            let ptr = d
+                .map_memory(stage_out.1, 0, self.output.1, vk::MemoryMapFlags::empty())?
+                .cast::<f32>();
+            let mut out = vec![0.0f32; self.output.1 as usize / 4];
+            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
+            d.unmap_memory(stage_out.1);
+            Ok(pack::unpack_quads(&out, self.output_size))
+        }
+    }
+
+    /// Runs the embedded model and input of `precision` (a small convolution network with shuffles and a crop
+    /// in fp32; a chain of convolutions with a fused ReLU, packing passes and residual adds in int8) and
+    /// returns the largest absolute error against the embedded reference; a value outside `1e-4 * |want| + 1e-5`
+    /// (int8: `1e-3 * |want| + 1e-3`, the simulation and the GPU round a few values apart) is an error.
+    /// Submits to `queue` (of `queue_family`) and waits.
+    pub fn self_test(
+        owner: Arc<dyn DeviceOwner>,
+        queue: vk::Queue,
+        queue_family: u32,
+        precision: Precision,
+    ) -> Result<f64> {
+        let (model_bytes, input_bytes, output_bytes, rel, abs, size) = match precision {
+            Precision::Fp32 => (
+                &include_bytes!("../selftest/model.rpvnn")[..],
+                &include_bytes!("../selftest/input.f32")[..],
+                &include_bytes!("../selftest/output.f32")[..],
+                1e-4,
+                1e-5,
+                [5, 7],
+            ),
+            Precision::Int8 => (
+                &include_bytes!("../selftest/model_int8.rpvnn")[..],
+                &include_bytes!("../selftest/input_int8.f32")[..],
+                &include_bytes!("../selftest/output_int8.f32")[..],
+                1e-3,
+                1e-3,
+                [5, 7],
+            ),
+        };
+        let floats = |b: &[u8]| -> Vec<f32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        let input = floats(input_bytes);
+        let want = floats(output_bytes);
+        let model = Model::parse(model_bytes, &crate::sha256(model_bytes))?;
+        let mut plan = Plan::new(owner, &model, size, precision, NN_BUDGET)?;
+        let got = plan.run_once(queue, queue_family, &input, false)?;
+        if got.len() != want.len() {
+            return Err(inv("self test: output size differs"));
+        }
+        let mut worst = 0.0f64;
+        for (g, w) in got.iter().zip(&want) {
+            let e = f64::from((g - w).abs());
+            if e > rel * f64::from(w.abs()) + abs {
+                return Err(inv(format!("self test: got {g}, want {w}")));
+            }
+            worst = worst.max(e);
+        }
+        Ok(worst)
+    }
+}

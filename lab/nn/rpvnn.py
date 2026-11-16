@@ -1,6 +1,7 @@
 """Writer, reader and reference interpreter of the .rpvnn container (contract: lab/nn/FORMAT.md)."""
 import hashlib
 import json
+import math
 import struct
 from dataclasses import dataclass, field
 
@@ -44,8 +45,9 @@ def _align(n):
     return -(-n // ALIGN) * ALIGN
 
 
-def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3):
-    """Serialise to bytes. `tensors`: name -> float32 array. Offsets are absolute from the file start."""
+def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3, int8=None):
+    """Serialise to bytes. `tensors`: name -> float32 array. Offsets are absolute from the file start. `int8`: the
+    header's `int8` object (conv output name -> activation scale), or None for a file without an int8 form."""
     arrays = {k: np.ascontiguousarray(v, dtype="<f4") for k, v in tensors.items()}
     size = ALIGN  # 12 + header length is a multiple of ALIGN; grow until the JSON fits
     while True:
@@ -56,6 +58,8 @@ def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True,
         header = {"ops": ops, "tensors": entries, "inputs": inputs, "outputs": outputs,
                   "train_manifest_sha256": manifest_sha, "scale": scale, "domain": DOMAIN,
                   "crop_to_scale": crop_to_scale, "input_channels": input_channels}
+        if int8 is not None:
+            header["int8"] = int8
         text = json.dumps(header, separators=(",", ":")).encode()
         if 12 + len(text) <= size:
             break
@@ -188,15 +192,36 @@ def _check_graph(model):
         channels[op["out"]] = out_c
     if name_out not in channels or name_out == name_in:
         raise FormatError("output is not produced")
+    if "int8" in h:
+        _check_int8(model)
+
+
+def _check_int8(model):
+    scales = model.header["int8"]
+    convs = {op["out"] for op in model.header["ops"] if op["op"] == "Conv2d"}
+    if not isinstance(scales, dict):
+        raise FormatError("int8: not an object")
+    for name, s in scales.items():
+        if name not in convs:
+            raise FormatError(f"int8: {name} is not the output of a Conv2d")
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
+            raise FormatError(f"int8: the scale of {name} is not a finite number above 0")
+    for name, (q_in, _) in int8_plan(model).items():
+        if q_in and name not in scales:
+            raise FormatError(f"int8: no scale for the quantised input of {name}")
+
+
+def _codes(x, scale):
+    return torch.clamp(torch.round(x / scale), -127, 127)
 
 
 def _fake_quant(x, scale):
-    return torch.clamp(torch.round(x / scale), -127, 127) * scale
+    return _codes(x, scale) * scale
 
 
 def int8_plan(model):
     """Conv2d output name -> (quantise the input, quantise the weights) of the int8 simulation (FORMAT.md,
-    "Int8 execution (planned)"). The first convolution keeps its input in fp32; a constant residual-copy
+    "Int8 execution"). The first convolution keeps its input in fp32; a constant residual-copy
     convolution (1x1, no bias, every weight 0 or 1) stays entirely in fp32; all the others are fully int8."""
     plan, first = {}, True
     for op in model.header["ops"]:
@@ -207,6 +232,14 @@ def int8_plan(model):
         plan[op["out"]] = (False, False) if copy else (not first, True)
         first = first and copy   # a copy convolution before the first real one does not count as "first"
     return plan
+
+
+def int8_scales(model, record):
+    """The header's `int8` object from a calibration `record` (conv output name -> max |conv input|, see `run`):
+    `max / 127` (1.0 if the input was all zero), rounded to float32 so that the stored decimal is exactly the value
+    both the simulation and the engine use; only the convolutions whose input is quantised."""
+    return {name: float(np.float32(record[name] / 127 or 1.0))
+            for name, (q_in, _) in int8_plan(model).items() if q_in}
 
 
 def weight_scales(w):
@@ -241,10 +274,18 @@ def run(model, x, act_scales=None, record=None):
                 record[op["out"]] = max(record.get(op["out"], 0.0), float(args[0].abs().max()))
             q_in, q_w = plan.get(op["out"], (False, False))
             if q_in:
-                args[0] = _fake_quant(args[0], act_scales[op["out"]])
-            if q_w:
-                w = _fake_quant(w, weight_scales(w)[:, None, None, None])
-            y = F.conv2d(args[0], w, b, op["stride"], op["pad"], op["dilation"], op["groups"])
+                # FORMAT.md, "Quantised convolution": integer codes accumulated exactly (float64 holds the sum),
+                # then float32(acc) * (s_a * s_c) and the float32 bias.
+                s_a, s_c = act_scales[op["out"]], weight_scales(w)
+                acc = F.conv2d(_codes(args[0], s_a).double(), _codes(w, s_c[:, None, None, None]).double(), None,
+                               op["stride"], op["pad"], op["dilation"], op["groups"]).float()
+                y = acc * (torch.tensor(s_a, dtype=torch.float32, device=acc.device) * s_c).reshape(1, -1, 1, 1)
+                if b is not None:
+                    y = y + b.reshape(1, -1, 1, 1)
+            else:
+                if q_w:
+                    w = _fake_quant(w, weight_scales(w)[:, None, None, None])
+                y = F.conv2d(args[0], w, b, op["stride"], op["pad"], op["dilation"], op["groups"])
         elif kind == "PixelShuffle":
             y = F.pixel_shuffle(args[0], op["r"])
         elif kind == "PixelUnshuffle":
