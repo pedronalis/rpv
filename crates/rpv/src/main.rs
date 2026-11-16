@@ -1755,6 +1755,7 @@ impl App {
                         );
                     }
                 }
+                gpu.set_next_frame(media.upcoming().next());
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
@@ -2605,6 +2606,10 @@ fn main() -> ExitCode {
                 ms(u.total.as_nanos() as f64 / u.count.max(1) as f64),
                 ms(u.max.as_nanos() as f64),
             );
+        }
+        if app.opts.log_timing.is_some() {
+            let (done, late) = gpu.neural_counts();
+            eprintln!("rpv: neural frames_done={done} nn_late={late}");
         }
         eprintln!("rpv: video uploaded_bytes={}", gpu.uploaded_bytes);
         eprintln!(

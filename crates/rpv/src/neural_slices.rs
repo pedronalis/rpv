@@ -148,17 +148,18 @@ impl Scheduler {
             self.fresh = false;
             return Shown::Network;
         }
-        if std::mem::take(&mut self.fresh) {
-            self.run = None;
-        } else {
-            if !again {
+        let fresh = std::mem::take(&mut self.fresh);
+        if !again {
+            if !fresh {
                 self.late += 1;
             }
+            // A run for any other frame is stale by now (the one ahead starts after this call);
+            // so is a finished output nobody showed.
             if !(paused && self.run.as_ref().is_some_and(|r| r.id == id)) {
                 self.run = None;
             }
+            self.ready = None;
         }
-        self.ready = None;
         Shown::Classic
     }
     /// The shown frame was drawn classic and its own run has since finished: draw it again.

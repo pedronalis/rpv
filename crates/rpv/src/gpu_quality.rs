@@ -3,6 +3,7 @@ use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
     neural::{self, Choice, Content, Net, NeuralKey, Situation},
+    neural_slices::{self, Scheduler, Shown},
     playback::Frame,
 };
 use rpv_image_vk::{
@@ -54,6 +55,18 @@ pub(super) struct NeuralState {
     /// Networks the memory budget refused at a source extent.
     refused: Vec<(Net, [u32; 2])>,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
+    /// The slices of the plan above, from the cost of each step measured when it was created.
+    cuts: Vec<std::ops::Range<usize>>,
+    /// Frames whose network finished in time / frames shown classic, from pipelines already gone.
+    base: (u64, u64),
+    /// The frame that follows the one on screen, prepared for the first slice.
+    next: Option<Next>,
+    next_seen: Option<u64>,
+}
+struct Next {
+    id: u64,
+    cpu: Option<Vec<u8>>,
+    gpu: Option<Frame>,
 }
 impl NeuralState {
     pub(super) fn new(key: NeuralKey) -> Self {
@@ -62,6 +75,10 @@ impl NeuralState {
             device_ok: None,
             refused: vec![],
             plans: None,
+            cuts: vec![],
+            base: (0, 0),
+            next: None,
+            next_seen: None,
         }
     }
 }
@@ -90,6 +107,11 @@ impl NeuralNet for SharedPlan {
 }
 pub(super) struct Quality {
     pub(super) pipeline: Pipeline,
+    /// Present with a network: what to record per refresh and what a shown frame gets.
+    slicer: Option<Scheduler>,
+    /// The next frame's GPU planes, kept until the first slice that reads them has completed.
+    lease: Option<Frame>,
+    lease_armed: bool,
     cache: Cache,
     retained: Option<rpv_vkvideo::GpuFrame>,
     last_source_ns: Option<i64>,
@@ -101,18 +123,24 @@ impl Quality {
         upload: u64,
         fma_enabled: bool,
         int8_enabled: bool,
-        net: Option<Rc<RefCell<rpv_nn::Plan>>>,
+        net: Option<(Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>)>,
     ) -> ImageResult<Self> {
         let mut pipeline = Pipeline::new(
             Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
             Plan::new(key.settings.clone(), upload)?,
             upload,
         )?;
-        if let Some(net) = net.filter(|_| key.settings.neural) {
+        let mut slicer = None;
+        if let Some((net, cuts)) = net.filter(|_| key.settings.neural) {
             pipeline.attach_neural(Box::new(SharedPlan(net)))?;
+            pipeline.enable_slicing()?;
+            slicer = Some(Scheduler::new(cuts));
         }
         Ok(Self {
             pipeline,
+            slicer,
+            lease: None,
+            lease_armed: false,
             cache: Cache::default(),
             retained: None,
             last_source_ns: None,
@@ -193,11 +221,11 @@ impl Gpu {
         ctx: &Arc<rpv_vkvideo::DeviceContext>,
         net: Net,
         extent: [u32; 2],
-    ) -> Option<Rc<RefCell<rpv_nn::Plan>>> {
+    ) -> Option<(Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>)> {
         if let Some((n, e, plan)) = &self.quality_neural.plans
             && (*n, *e) == (net, extent)
         {
-            return Some(plan.clone());
+            return Some((plan.clone(), self.quality_neural.cuts.clone()));
         }
         self.quality_neural.plans = None;
         let model = self
@@ -215,16 +243,121 @@ impl Gpu {
             rpv_nn::Precision::Int8,
             rpv_nn::NN_BUDGET,
         ) {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                // The cost of each step on this card, once, here and not while presenting.
+                let bits = unsafe {
+                    self.instance
+                        .get_physical_device_queue_family_properties(self.pdev)
+                }
+                .get(self.queue_family as usize)
+                .map_or(0, |f| f.timestamp_valid_bits);
+                let costs = {
+                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    plan.measure_steps(self.queue, self.queue_family, bits, 20, 15)
+                };
+                let costs = match costs {
+                    Ok(c) => c,
+                    Err(e) => {
+                        neural::say_once(format!("network off, steps not measured: {e}"));
+                        self.quality_neural.refused.push((net, extent));
+                        return None;
+                    }
+                };
+                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
+                if let Some(big) = costs.iter().find(|c| **c > neural_slices::SLICE_BUDGET_MS) {
+                    neural::say_once(format!(
+                        "network step of {big:.2} ms is above the {} ms slice",
+                        neural_slices::SLICE_BUDGET_MS
+                    ));
+                }
                 let plan = Rc::new(RefCell::new(plan));
                 self.quality_neural.plans = Some((net, extent, plan.clone()));
-                Some(plan)
+                self.quality_neural.cuts = cuts.clone();
+                Some((plan, cuts))
             }
             Err(e) => {
                 neural::say_once(format!("network off at {}x{}, {e}", extent[0], extent[1]));
                 self.quality_neural.refused.push((net, extent));
                 None
             }
+        }
+    }
+    /// Frames whose network finished in time, and frames shown with the classic picture instead.
+    pub fn neural_counts(&self) -> (u64, u64) {
+        let (done, late) = self
+            .quality
+            .as_ref()
+            .and_then(|q| q.slicer.as_ref())
+            .map_or((0, 0), |s| s.counts());
+        (
+            self.quality_neural.base.0 + done,
+            self.quality_neural.base.1 + late,
+        )
+    }
+    /// The decoded frame behind the one about to be drawn, so the network can start on it. Cheap
+    /// unless a network runs: a frame is prepared once, whatever the number of refreshes.
+    pub fn set_next_frame(&mut self, next: Option<&Frame>) {
+        if self.quality.as_ref().is_none_or(|q| q.slicer.is_none()) {
+            self.quality_neural.next = None;
+            return;
+        }
+        let Some(f) = next else {
+            self.quality_neural.next = None;
+            self.quality_neural.next_seen = None;
+            return;
+        };
+        let id = f.identity();
+        if self.quality_neural.next_seen == Some(id) {
+            return;
+        }
+        self.quality_neural.next_seen = Some(id);
+        self.quality_neural.next = match f {
+            Frame::Cpu(c) => image_quality::canonical(c).ok().map(|b| Next {
+                id,
+                cpu: Some(b),
+                gpu: None,
+            }),
+            Frame::Gpu(g) => Some(Next {
+                id,
+                cpu: None,
+                gpu: Some(Frame::Gpu(g.clone())),
+            }),
+        };
+    }
+    /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
+    /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
+    /// has not completed waits for a later refresh; presentation never waits for it.
+    fn start_ahead(&mut self) {
+        let Some(q) = self.quality.as_mut() else {
+            return;
+        };
+        let (Some(s), Some(n)) = (q.slicer.as_mut(), self.quality_neural.next.as_ref()) else {
+            return;
+        };
+        if !s.wants(n.id) {
+            return;
+        }
+        let input = match (&n.cpu, &n.gpu) {
+            (Some(bytes), _) => Input::Cpu(bytes),
+            (_, Some(Frame::Gpu(g))) => {
+                let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                    .is_ok_and(|v| v >= g.ready.1);
+                if !done {
+                    return;
+                }
+                Input::Gpu(SourceViews {
+                    views: [g.luma, g.chroma, g.chroma],
+                    layout: vk::ImageLayout::GENERAL,
+                })
+            }
+            _ => return,
+        };
+        let began = unsafe { q.pipeline.sliced_begin(input) }.is_ok();
+        let n = self.quality_neural.next.take().unwrap();
+        if began {
+            s.begin(n.id);
+            q.lease = n.gpu;
+            q.lease_armed = false;
         }
     }
     pub fn set_grain_model(&mut self, model: Option<rpv_image::restore::grain::Model>) {
@@ -266,6 +399,16 @@ impl Gpu {
     pub(super) fn draw_quality(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        }
+        // Everything recorded before is complete: the last slice is seen finished, and the
+        // planes the first slice read can go back to the decoder.
+        if let Some(q) = self.quality.as_mut() {
+            if let Some(s) = q.slicer.as_mut() {
+                s.completed();
+            }
+            if std::mem::take(&mut q.lease_armed) {
+                q.lease = None;
+            }
         }
         if self.overlay_dirty || self.subtitle_dirty {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
@@ -325,11 +468,18 @@ impl Gpu {
             .quality
             .as_ref()
             .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
+        // A frame shown classic whose own network has since finished is drawn once more.
         let redraw = replace
             || self
                 .quality
                 .as_ref()
-                .is_some_and(|q| q.cache.needs_redraw(&key));
+                .is_some_and(|q| q.cache.needs_redraw(&key))
+            || self
+                .quality
+                .as_ref()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(|s| s.refresh_due());
+        let mut adopt = None;
         if redraw {
             let same_picture = !replace
                 && self
@@ -370,6 +520,13 @@ impl Gpu {
                     }
                     None => None,
                 };
+                if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
+                    let (done, late) = s.counts();
+                    self.quality_neural.base.0 += done;
+                    self.quality_neural.base.1 += late;
+                }
+                self.quality_neural.next = None;
+                self.quality_neural.next_seen = None;
                 let mut built = replace_completed(&mut self.quality, || {
                     Quality::new(
                         ctx.clone(),
@@ -444,6 +601,25 @@ impl Gpu {
                     return self.quality_fallback(e, frame, overlay);
                 }
             }
+            if let Some(s) = q.slicer.as_mut() {
+                if reset_peak {
+                    // An open or a seek: nothing of the old position stays.
+                    s.reset();
+                    q.pipeline.sliced_reset();
+                    q.lease = None;
+                }
+                let paused = self
+                    .metadata
+                    .get(&(self.present_id + 1))
+                    .is_some_and(|m| m.3);
+                let shown = s.show(key.picture, paused);
+                if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                if shown == Shown::Network && !q.pipeline.sliced_holds(key.picture) {
+                    adopt = Some(key.picture);
+                }
+            }
             if !same_picture {
                 q.retained = match frame {
                     Frame::Gpu(f) => Some(f.clone()),
@@ -454,6 +630,7 @@ impl Gpu {
                 self.uploaded_bytes += bytes.len() as u64;
             }
         }
+        self.start_ahead();
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;
         let f = self.frame;
@@ -496,7 +673,18 @@ impl Gpu {
                 p.mark(&self.device, cb, f, 1);
             }
             if redraw {
-                self.quality.as_mut().unwrap().pipeline.record_video(cb)?;
+                let p = &mut self.quality.as_mut().unwrap().pipeline;
+                if let Some(id) = adopt {
+                    p.sliced_adopt(cb, id)?;
+                }
+                p.record_video(cb)?;
+            }
+            // One slice of the network for the next frame, after this frame's own stages.
+            if let Some(q) = self.quality.as_mut()
+                && let Some(step) = q.slicer.as_mut().and_then(|s| s.step())
+            {
+                q.pipeline.sliced_record(cb, step.steps, step.first)?;
+                q.lease_armed |= step.first;
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
