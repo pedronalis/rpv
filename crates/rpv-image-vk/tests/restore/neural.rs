@@ -410,9 +410,11 @@ fn neural_cost_is_recorded() {
     let p = precision(&ctx, &c);
     let mut on = stage(&ctx, &c, neural_settings(extent, 8), &bytes, p);
     let allocated = on.pipeline.allocated_bytes();
+    // Not `draw`: its copy of the picture to the host costs several times the network.
     let on_ms = time(|id| {
         on.next_frame(id);
-        on.draw(&ctx);
+        submit(&ctx, |cb| unsafe { on.pipeline.record_video(cb).unwrap() });
+        on.pipeline.neural_committed();
     });
     let off_ms = {
         let mut s = settings(extent, 8, false);
