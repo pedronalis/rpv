@@ -283,6 +283,7 @@ pub fn request_with(
         .min(f64::from(canvas[1]) / f64::from(visible[1]));
     let output = visible.map(|n| (f64::from(n) * scale).round() as u32);
     let origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
+    let full_hd = u64::from(source.extent[0]) * u64::from(source.extent[1]) <= 1920 * 1088;
     let mut key = Key {
         picture: frame.identity(),
         metadata,
@@ -315,8 +316,10 @@ pub fn request_with(
             },
             clean: options.clean,
             dering: options.dering,
-            denoise: options.denoise,
-            guard: options.grain_guard,
+            // Measured on the card (16/11): with both, a 4K picture costs 19.6 ms against 4.8 at
+            // 1080p and the whole player loses its cadence, so above 1080p they stay off.
+            denoise: options.denoise && full_hd,
+            guard: options.grain_guard && full_hd,
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,
@@ -333,10 +336,13 @@ mod tests {
     use super::*;
     use rpv_core::{ColorInfo, Plane, VideoFrameParts};
     fn frame(format: PixelFormat) -> VideoFrame {
+        sized(format, [3, 3])
+    }
+    fn sized(format: PixelFormat, [width, height]: [u32; 2]) -> VideoFrame {
         VideoFrame::new(VideoFrameParts {
             pts: 0,
-            width: 3,
-            height: 3,
+            width,
+            height,
             format,
             color: ColorInfo {
                 matrix: 1,
@@ -346,6 +352,26 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn noise_reducer_and_grain_guard_stay_off_above_1080p() {
+        let on = Options {
+            denoise: true,
+            grain_guard: true,
+            ..Default::default()
+        };
+        for (size, expected) in [
+            ([1920, 1080], true),
+            ([1920, 1088], true),
+            ([3840, 2160], false),
+        ] {
+            let f = Frame::Cpu(sized(PixelFormat::Yuv420p, size));
+            let key = request_with(&f, size, 0, on).unwrap();
+            assert_eq!(
+                (key.settings.denoise, key.settings.guard),
+                (expected, expected)
+            );
+        }
     }
     #[test]
     fn edge_stage_follows_key_enlargement_hdr_and_the_upscaled_master_mark() {
