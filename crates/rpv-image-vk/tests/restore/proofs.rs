@@ -115,18 +115,25 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             ("all_contour", 31),
             ("denoise", 32),
             ("all_denoise", 63),
+            ("clean_contour", 18),
+            ("clean_contour_guard", 82),
+            ("all_denoise_guard", 127),
         ] {
             let mut s = settings(extent, 10, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
             s.dering = mask & 16 != 0;
             s.denoise = mask & 32 != 0;
+            s.guard = mask & 64 != 0;
             let mut p = Pipeline::new(
                 ctx.clone(),
                 Plan::new(s, bytes.len() as u64).unwrap(),
                 bytes.len() as u64,
             )
             .unwrap();
+            if mask & 64 != 0 {
+                p.set_guard_floor(&[1.0; 8]);
+            }
             unsafe {
                 p.prepare_frame(
                     Input::Cpu(&bytes),
