@@ -306,6 +306,16 @@ impl Gpu {
                     return;
                 }
                 let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
+                eprintln!(
+                    "rpv: neural plan {:?} {}x{} steps={} slices={} total_ms={:.2} step_ms={:.2?}",
+                    job.net,
+                    job.extent[0],
+                    job.extent[1],
+                    costs.len(),
+                    cuts.len(),
+                    costs.iter().sum::<f64>(),
+                    costs,
+                );
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
                 self.quality_neural.cuts = cuts;
