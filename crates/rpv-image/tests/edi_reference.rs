@@ -1,4 +1,4 @@
-use rpv_image::edi::{WEIGHTS_SHA256, edi_2x};
+use rpv_image::edi::{WEIGHTS_SHA256, edi_2x, grain_2x};
 use std::path::PathBuf;
 
 const BLOB: &[u8] = include_bytes!("../src/edi_weights.bin");
@@ -195,4 +195,35 @@ fn rejects_bad_input() {
     assert!(edi_2x(&[0.0; 3], 2, 2).is_err());
     assert!(edi_2x(&[300.0; 4], 2, 2).is_err());
     assert!(edi_2x(&[f64::NAN; 4], 2, 2).is_err());
+}
+
+#[test]
+fn enlarged_grain_never_repeats_one_sample_inside_a_two_by_two_block() {
+    let (w, h) = (24_u32, 20_u32);
+    // A non-flat field with no two equal neighbours two apart.
+    let delta: Vec<f64> = (0..w * h)
+        .map(|i| (f64::from(i.wrapping_mul(2654435761) % 1000) - 500.0) / 100.0)
+        .collect();
+    let out = grain_2x(&delta, w, h).unwrap();
+    let ow = 2 * w as usize;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let at = |dx: usize, dy: usize| out[(2 * y + dy) * ow + 2 * x + dx];
+            for (a, b) in [
+                ((0, 0), (1, 0)),
+                ((0, 1), (1, 1)),
+                ((0, 0), (0, 1)),
+                ((1, 0), (1, 1)),
+            ] {
+                assert!(
+                    (at(a.0, a.1) - at(b.0, b.1)).abs() > 1e-9,
+                    "block ({x},{y}) {a:?} {b:?} share one grain sample"
+                );
+            }
+        }
+    }
+    // A constant field stays constant, and the mean over the picture is kept.
+    let flat = grain_2x(&vec![3.0; (w * h) as usize], w, h).unwrap();
+    assert!(flat.iter().all(|v| (v - 3.0).abs() < 1e-12));
+    assert!(grain_2x(&delta[1..], w, h).is_err());
 }

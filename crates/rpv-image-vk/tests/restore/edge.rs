@@ -30,6 +30,15 @@ struct Drawn {
     millis: f64,
 }
 fn draw(ctx: Arc<Device>, s: Settings, bytes: &[u8], repeat: usize) -> Drawn {
+    draw_grained(ctx, s, bytes, repeat, None)
+}
+fn draw_grained(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    repeat: usize,
+    grain: Option<&restore::grain::Model>,
+) -> Drawn {
     let mut p = Pipeline::new(
         ctx.clone(),
         Plan::new(s.clone(), bytes.len() as u64).unwrap(),
@@ -37,6 +46,13 @@ fn draw(ctx: Arc<Device>, s: Settings, bytes: &[u8], repeat: usize) -> Drawn {
     )
     .unwrap();
     unsafe { p.prepare(Input::Cpu(bytes), 7).unwrap() };
+    if let Some(model) = grain {
+        unsafe {
+            p.prepare_frame(Input::Retained, 7, None, 0.0, true)
+                .unwrap();
+            p.set_grain(true, Some(model), false).unwrap();
+        }
+    }
     let output = Buffer::new(ctx.clone(), u64::from(s.canvas[0] * s.canvas[1]) * 4);
     let plane = p
         .restored_buffer()
@@ -338,6 +354,107 @@ fn edge_with_guided_chroma_matches_the_guided_reference_at_the_enlarged_position
     );
     assert!(unguided > 100, "the guide must change the chroma");
     assert!(worst <= 3 && mean < 0.5, "mean {mean} worst {worst}");
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn edge_grain_is_interpolated_across_the_two_by_two_blocks_and_matches_the_reference() {
+    let Some(ctx) = guarded_device(
+        "edge::edge_grain_is_interpolated_across_the_two_by_two_blocks_and_matches_the_reference",
+    ) else {
+        return;
+    };
+    use restore::grain::{self, Frame, Plane};
+    let extent = [48_u32, 40];
+    let twice = extent.map(|n| n * 2);
+    let (w, h) = (extent[0] as usize, extent[1] as usize);
+    let luma = vec![128.0; w * h];
+    let chroma = vec![128.0; (w / 2) * (h / 2)];
+    let bytes = luma_bytes(&vec![128_u8; w * h], extent, |_| (128, 128));
+    let mut model = grain::empty();
+    model.num_y_points = 2;
+    model.point_y_value[..2].copy_from_slice(&[0, 255]);
+    model.point_y_scaling[..2].copy_from_slice(&[40, 40]);
+    model.ar_coeffs_y_plus_128[3] = 160u8 as i8;
+    model.flags.set_overlap_flag(1);
+    let frame = Frame {
+        planes: [
+            Plane {
+                data: &luma,
+                width: w,
+                height: h,
+            },
+            Plane {
+                data: &chroma,
+                width: w / 2,
+                height: h / 2,
+            },
+            Plane {
+                data: &chroma,
+                width: w / 2,
+                height: h / 2,
+            },
+        ],
+        depth: 8,
+        quantizer_step: None,
+    };
+    let seed = 7_u64;
+    let synthesized = grain::synthesize(&frame, &model, grain::seed(seed)).unwrap();
+    let delta: Vec<f64> = synthesized[0].iter().map(|v| v - 128.0).collect();
+    let spread = rpv_image::edi::grain_2x(&delta, extent[0], extent[1]).unwrap();
+    let s = edge_settings(extent, 8, true);
+    let transform = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+    let curve = rpv_image::tone::Curve::new(s.tone, s.source_peak_nits, s.target).unwrap();
+    let reference: Vec<u8> = spread
+        .iter()
+        .flat_map(|d| {
+            let signal = transform.ycbcr_to_rgb([128.0 + d, 128.0, 128.0]);
+            let linear = transform.decode_rgb(signal).map(|n| curve.map_nits(n));
+            let rgb = transform
+                .encode_rgb(linear)
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            [rgb[0], rgb[1], rgb[2], 255]
+        })
+        .collect();
+    let on = draw_grained(ctx.clone(), s, &bytes, 1, Some(&model));
+    assert_eq!(on.encoded.len(), reference.len());
+    let diffs: Vec<u8> = on
+        .encoded
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| a.abs_diff(*b))
+        .collect();
+    let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+    let worst = diffs.iter().max().copied().unwrap();
+    // Adjacent outputs inside one source pixel's block with the same red code.
+    let ow = twice[0] as usize;
+    let red = |x: usize, y: usize| on.encoded[(y * ow + x) * 4];
+    let (mut same, mut pairs) = (0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            for (a, b) in [
+                ((0, 0), (1, 0)),
+                ((0, 1), (1, 1)),
+                ((0, 0), (0, 1)),
+                ((1, 0), (1, 1)),
+            ] {
+                pairs += 1;
+                same += usize::from(red(2 * x + a.0, 2 * y + a.1) == red(2 * x + b.0, 2 * y + b.1));
+            }
+        }
+    }
+    let range = (0..ow * twice[1] as usize)
+        .map(|i| on.encoded[i * 4])
+        .fold((255, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    println!(
+        "edge grain against the interpolated reference: mean {mean:.4}, worst {worst} output codes; {same} of {pairs} in-block neighbours share a red code; red range {range:?}"
+    );
+    assert!(range.1 - range.0 >= 6, "the grain must show in the picture");
+    assert!(worst <= 2 && mean < 0.5, "mean {mean} worst {worst}");
+    assert!(
+        (same as f64) < 0.4 * pairs as f64,
+        "{same} of {pairs} neighbours share a code"
+    );
 }
 
 #[test]

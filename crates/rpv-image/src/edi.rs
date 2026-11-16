@@ -184,3 +184,36 @@ pub fn edi_2x(input: &[f64], width: u32, height: u32) -> Result<Vec<f64>> {
     }
     Ok(out)
 }
+
+/// Grain contribution of the enlarged picture: `delta` is the per-source-pixel grain
+/// contribution (`width` by `height`); every output pixel takes the four nearest source samples
+/// weighted bilinearly at its centre (source position `x/2 - 1/4`), edges clamped. The four
+/// outputs of one source pixel therefore never share one sample. Result: `2*width` by `2*height`.
+pub fn grain_2x(delta: &[f64], width: u32, height: u32) -> Result<Vec<f64>> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0
+        || h == 0
+        || width > 8192
+        || height > 8192
+        || w.checked_mul(h)
+            .is_none_or(|n| n != delta.len() || n > crate::noise::MAX_PIXELS)
+    {
+        return Err(Error::Limit("edi grain plane"));
+    }
+    let at = |x: i64, y: i64| {
+        delta[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize]
+    };
+    let mut out = vec![0.0; 4 * w * h];
+    for y in 0..2 * h {
+        for x in 0..2 * w {
+            let (px, py) = (x as f64 * 0.5 - 0.25, y as f64 * 0.5 - 0.25);
+            let (bx, by) = (px.floor(), py.floor());
+            let (tx, ty) = (px - bx, py - by);
+            let (bx, by) = (bx as i64, by as i64);
+            let top = at(bx, by) * (1.0 - tx) + at(bx + 1, by) * tx;
+            let bottom = at(bx, by + 1) * (1.0 - tx) + at(bx + 1, by + 1) * tx;
+            out[y * 2 * w + x] = top * (1.0 - ty) + bottom * ty;
+        }
+    }
+    Ok(out)
+}

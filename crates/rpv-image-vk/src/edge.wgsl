@@ -126,11 +126,27 @@ fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
  let denominator=(vec2(1.0)-alpha)*ptotal/positive+alpha*etotal/extrema;
  return clamp(reference+numerator/denominator,low,high);
 }
+// Measured grain at an enlarged pixel: the four nearest source grain samples, weighted
+// bilinearly at the pixel centre (source position at/2 - 1/4), so the four outputs of one
+// source pixel do not share a sample. Edges clamp to the visible source.
+fn edge_grain(plane:i32,at:vec2<u32>,original:f32)->f32 {
+ let size=vec2<i32>(i32(dispatch.width/2u),i32(dispatch.height/2u));
+ let place=vec2<f32>(at)*0.5-vec2(0.25);
+ let base=vec2<i32>(floor(place));let t=place-vec2<f32>(base);
+ var sum=0.0;
+ for(var j=0;j<2;j++) {
+  for(var i=0;i<2;i++) {
+   let w=select(1.0-t.x,t.x,i==1)*select(1.0-t.y,t.y,j==1);
+   let q=vec2<u32>(clamp(base+vec2(i,j),vec2(0),size-vec2(1)))+vec2(params[2u],params[3u]);
+   sum+=w*measured_grain(plane,q,original);
+  }
+ }
+ return sum;
+}
 fn edge_convert(at:vec2<u32>) {
  let width=dispatch.width/2u;
  let word=restored[tables[params[839u]+4u]+at.y*width+at.x/2u];
  let luma=unpack2x16unorm(word)[at.x%2u]*255.0*edge_scale();
- let source=vec2<u32>(at.x/2u+params[2u],at.y/2u+params[3u]);
  let place=vec2<f32>(at)*0.5-vec2(0.25)+vec2<f32>(f32(params[2u]),f32(params[3u]));
  var uv=edge_uv(place);
  if params[837u]!=0u {uv=edge_guided(place,luma);}
@@ -138,7 +154,7 @@ fn edge_convert(at:vec2<u32>) {
  if params[836u]!=0u {
   for(var plane=0;plane<3;plane++) {
    let original=samples[plane].x+samples[plane].y;
-   samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,source,original)));
+   samples[plane]=wide_add(samples[plane],wide(edge_grain(plane,at,original)));
   }
  }
  parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
