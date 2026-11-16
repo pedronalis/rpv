@@ -328,7 +328,7 @@ mod tests {
         key.set_upscaled_master(true);
         assert!(!key.settings.edge);
         // Key on, 3 to 64: far above 1.5x.
-        let mut key = request_with(&f, [64, 64], 0, on.clone()).unwrap();
+        let mut key = request_with(&f, [64, 64], 0, on).unwrap();
         assert!(key.settings.edge);
         // HDR transfer: off.
         key.settings.color.transfer = 16;
@@ -338,7 +338,7 @@ mod tests {
         key.set_upscaled_master(false);
         assert!(key.settings.edge);
         // 3 to 4 is under 1.5x: only the mark turns it on, and that rebuilds once.
-        let mut key = request_with(&f, [4, 4], 0, on.clone()).unwrap();
+        let mut key = request_with(&f, [4, 4], 0, on).unwrap();
         assert!(!key.settings.edge);
         let before = key.settings.clone();
         key.set_upscaled_master(true);
@@ -346,7 +346,7 @@ mod tests {
         key.set_upscaled_master(false);
         assert!(!key.settings.edge);
         // A marked file that is not enlarged stays off (3 to 3).
-        let mut key = request_with(&f, [3, 3], 0, on.clone()).unwrap();
+        let mut key = request_with(&f, [3, 3], 0, on).unwrap();
         key.set_upscaled_master(true);
         assert!(!key.settings.edge);
         // The budget refusal switches it off for good.
