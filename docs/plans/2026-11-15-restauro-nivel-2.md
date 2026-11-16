@@ -199,3 +199,28 @@ Anime, CRF 28 e 32, contra o clássico:
 - **x265 (16/11 04:38, mesmos trechos, anime CRF 28 e 32):** B +0,29 dB / −16%; C +0,43 / −11% (não passam). A +1,85, D +1,83, E +1,76; régua +1,41. D em 8 bits +1,65 dB / −41%, cintilação 0,457 contra 0,369 em fp32 e 0,418 do clássico.
 - **Cintilação em 120 quadros (16/11 05:03, 1 episódio, x264 CRF 28):** 2×: clássico 0,239, D 0,228, D em 8 bits 0,290 (+21% sobre o clássico), A e E em 8 bits 0,56; régua 0,232. 1×: clássico 0,211, B e C 0,209, C em 8 bits 0,250, B em 8 bits 0,582. Nesse trecho D empata com A em dB (+1,83 contra +1,82).
 - Leitura até aqui: A contra D decide pela D (38% mais barata; 0,02 dB a menos em x265, empate em 120 quadros, 0,19 dB a menos só no x264 de 16 quadros). Falta a rodada `pilot-3clips` (em curso, começou 05:03).
+
+## Piloto: veredito dos números (16/11 08:31, `pilot-3clips`: 144 casos, 3 trechos por episódio, x264 e x265)
+
+Anime, CRF 28 e 32, contra o clássico:
+
+| Rede | Uso | dB | LPIPS | Cintilação (clássico 0,807 em 1×; 1,173 em 2×) |
+|---|---|---|---|---|
+| B | 1× | +0,14 | −12% | 0,787 |
+| B em 8 bits | 1× | −2,00 | +14% | 1,094 |
+| C | 1× | +0,29 | −4% | 0,789 |
+| C em 8 bits | 1× | +0,12 | −15% | 0,852 |
+| A | 2× | +1,63 | −30% | 1,020 |
+| A em 8 bits | 2× | +0,74 | −30% | 1,344 |
+| D | 2× | +1,55 | −30% | 1,035 |
+| D em 8 bits | 2× | +1,43 | −35% | 1,120 |
+| E | 2× | +1,48 | −30% | 1,033 |
+| E em 8 bits | 2× | +0,64 | −26% | 1,350 |
+| AnimeJaNai (régua) | 2× | +1,00 | −25% | 1,071 |
+
+- **1×: não passa a regra dos números** (pedia +1 dB e −20%). O ganho é pequeno mas existe; pela preferência registrada do Pedro (qualquer ganho de imagem conta), a C segue candidata e o voto dele nos recortes decide. Só a C aguenta os 8 bits.
+- **2×: a D vence a A pela regra** (0,08 dB a menos, 38% mais barata, única que cabe em 9,6 ms e aguenta os 8 bits). Em 8 bits ela perde 0,12 dB e cintila 8% mais que em fp32; contra o clássico cintila menos aqui (1,120 contra 1,173) e mais no trecho de 120 quadros (0,290 contra 0,239).
+- Filme (fora do veredito): +0,25 a +0,57 dB, LPIPS igual ou 1–3% pior em fp32.
+- **Curva de treino da D:** perda total 7,40e-3 aos 10 mil, 6,70e-3 aos 20 mil, 6,45e-3 aos 50 mil, 6,33e-3 aos 100 mil. Quase parada: mais iterações da mesma rede rendem pouco; o treino longo compra principalmente o treino já simulando os 8 bits.
+- **Velocidade medida com as telas apagadas:** A 86 min, D 81 min, E 78 min por 100 mil iterações; C 123 min (começo da noite, cedendo a placa).
+- Etapa 4 continua `[ ]`: falta o voto do Pedro nos recortes.
