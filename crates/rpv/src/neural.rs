@@ -227,6 +227,42 @@ pub fn load_in_background() -> Arc<OnceLock<Models>> {
     slot
 }
 
+/// The grain that is left once the network has run: the file's measure (`grain::measure`, the
+/// same computation the background scan uses) taken on the network's picture instead of the
+/// decoded one. `output` is the network's 4:4:4 answer, `(channel, row, column)` floats in its
+/// domain (code / maximum), at `extent`; chroma returns to the 4:2:0 grid the way the stage hands
+/// it back (the co-sited column, the mean of the two rows).
+pub fn grain_left(
+    output: &[f32],
+    [w, h]: [usize; 2],
+    depth: u8,
+    quantizer_step: Option<f64>,
+) -> rpv_image::Result<rpv_image::restore::grain::Model> {
+    use rpv_image::restore::grain::{self, Frame, Plane};
+    let max = f64::from((1_u32 << depth) - 1);
+    let code = |v: f32| f64::from(v.clamp(0.0, 1.0)) * max;
+    let at = |c: usize, y: usize, x: usize| output[(c * h + y.min(h - 1)) * w + x];
+    let luma: Vec<f64> = output[..w * h].iter().map(|&v| code(v)).collect();
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let chroma = |c: usize| -> Vec<f64> {
+        (0..ch)
+            .flat_map(|i| (0..cw).map(move |j| (i, j)))
+            .map(|(i, j)| code(0.5 * (at(c, 2 * i, 2 * j) + at(c, 2 * i + 1, 2 * j))))
+            .collect()
+    };
+    let (cb, cr) = (chroma(1), chroma(2));
+    let plane = |data, width, height| Plane {
+        data,
+        width,
+        height,
+    };
+    grain::measure(&[Frame {
+        planes: [plane(&luma, w, h), plane(&cb, cw, ch), plane(&cr, cw, ch)],
+        depth,
+        quantizer_step,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +297,54 @@ mod tests {
         assert_eq!(NeuralKey::parse("yes"), None);
         assert_eq!(NeuralKey::parse(""), None);
         assert_eq!(NeuralKey::default(), NeuralKey::Off);
+    }
+    #[test]
+    fn grain_left_is_the_scans_measure_taken_on_the_networks_picture() {
+        use rpv_image::restore::grain;
+        // A flat picture with fixed-seed noise on luma, as a network that left grain would give.
+        let (w, h) = (96_usize, 64_usize);
+        let mut seed = 12345_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) as f32 / 65535.0 - 0.5) * 6.0 / 255.0
+        };
+        let mut out = vec![0.0_f32; 3 * w * h];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = if i < w * h {
+                100.0 / 255.0 + noise()
+            } else {
+                128.0 / 255.0
+            };
+        }
+        let got = grain_left(&out, [w, h], 8, None).unwrap();
+        // The same computation on the same codes, built independently of the helper.
+        let luma: Vec<f64> = out[..w * h].iter().map(|&v| f64::from(v) * 255.0).collect();
+        let flat = vec![128.0_f64; (w / 2) * (h / 2)];
+        fn plane(data: &[f64], width: usize, height: usize) -> grain::Plane<'_> {
+            grain::Plane {
+                data,
+                width,
+                height,
+            }
+        }
+        let want = grain::measure(&[grain::Frame {
+            planes: [
+                plane(&luma, w, h),
+                plane(&flat, w / 2, h / 2),
+                plane(&flat, w / 2, h / 2),
+            ],
+            depth: 8,
+            quantizer_step: None,
+        }])
+        .unwrap();
+        assert!(!grain::is_empty(&want), "the noise must be measured");
+        assert_eq!(grain::encode(&got), grain::encode(&want));
+        // A network that left no grain leaves nothing to measure.
+        let mut clean = out.clone();
+        clean[..w * h].fill(100.0 / 255.0);
+        assert!(grain::is_empty(
+            &grain_left(&clean, [w, h], 8, None).unwrap()
+        ));
     }
     #[test]
     fn decision_table() {
@@ -298,6 +382,8 @@ mod tests {
         f.strength = 0.5;
         f.source = [1280, 720];
         f.output = [2560, 1440];
+        // The enlargement that would switch the edge stage on does not stop the network: the
+        // decision has no edge input, the network wins (the key then clears the edge stage).
         assert_eq!(decide(&f), Choice::Restore1x(Content::Film));
         // HDR, memory and files.
         for mut x in [s, up, f] {
