@@ -169,3 +169,30 @@ Amostra de avaliação (1 episódio de fora, 1 trecho de 8 quadros, x264 CRF 28,
 | C | 41,63 | 41,46 | igual ao fp32 | 41,47 |
 
 Causa: os pesos da primeira convolução e as duas últimas (`mix`, `tail`, que escrevem a imagem) não aguentam 127 níveis; calibrar o corte das ativações não recupera nada. Conserto possível: essas três convoluções fora do int8 (o motor hoje classifica o papel de cada convolução pela estrutura e exige escala para toda convolução quantizada: pede mudança no formato e no motor, com custo de tempo a medir) ou treino ciente da quantização no treino longo. Só importa se uma SPANF3 for a escolhida; D e C (planas) cabem no tempo e não dependem disso. Ferramentas: `scratchpad/int8_diag.py`, `scratchpad/int8_tail.py`.
+
+## Piloto: primeira avaliação (16/11, x264, só CPU)
+
+Relatório: `target/phase9/eval/pilot-x264/report.md` na worktree do laboratório (4 episódios de fora, 1 trecho de 16 quadros cada, CRF 23/28/32, 24 casos). Amostra pequena: a rodada `pilot-3clips` (3 trechos, x264 e x265) é a que fecha o número.
+
+Anime, CRF 28 e 32, contra o clássico:
+
+| Rede | Uso | dB | LPIPS | Cintilação (clássico 0,340 em 1×; 0,417 em 2×) |
+|---|---|---|---|---|
+| B | 1× | +0,36 | −8% | 0,335 |
+| B em 8 bits | 1× | −2,10 | +42% | 0,680 |
+| C | 1× | +0,36 | 0% | 0,334 |
+| C em 8 bits | 1× | +0,17 | −14% | 0,392 |
+| A | 2× | +1,75 | −31% | 0,384 |
+| A em 8 bits | 2× | +0,69 | −29% | 0,718 |
+| D | 2× | +1,56 | −30% | 0,388 |
+| D em 8 bits | 2× | +1,42 | −35% | 0,471 |
+| E | 2× | +1,61 | −31% | 0,387 |
+| E em 8 bits | 2× | +0,62 | −25% | 0,726 |
+| AnimeJaNai (régua) | 2× | +1,19 | −26% | 0,401 |
+
+- **Regra de aprovação (B ou C ≥ +1 dB e −20% LPIPS): não passa.** As duas redes 1× ficam em +0,36 dB. Elas usam ~4,5 ms dos ~13,8 ms disponíveis em 1080p: há folga para uma rede 1× duas vezes maior no treino longo.
+- **2×: as três passam a régua pública.** D é a única que cabe no tempo (9,6 ms) e sobrevive aos 8 bits; A não cabe (15,5 ms) e A e E quebram em 8 bits. D perde 0,19 dB para A em CRF 28–32 (0,08 dB em todos os CRF) custando 38% menos.
+- **Os 8 bits aumentam a cintilação da D** (0,471 contra 0,388 em fp32 e 0,417 do clássico). A rodada `pilot-flicker` (120 quadros) mede isso direito; o conserto de fundo é treinar já simulando os 8 bits no treino longo.
+- Filme (fora do veredito): +0,5 dB e LPIPS 3–10% pior; a régua pública também perde em dB e ganha em LPIPS.
+- Recortes sem rótulo para o Pedro: https://claude.ai/artifact/AtEjRzmG3xnonG9LDdWg2J (chave em `target/phase9/eval/keys/pilot-x264.json`, fora do artifact). Mostram as redes em fp32; nenhum recorte mostra os 8 bits.
+- A conferência de alinhamento do `eval.py` reprovava desenho segurado por 3 quadros no x265 (falso positivo); corrigida no laboratório (d31c830) e a avaliação retomada às 04:00.
