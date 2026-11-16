@@ -1201,7 +1201,8 @@ impl Pipeline {
     /// Hands the network to the neural stage. Its extent must be the source extent.
     pub fn attach_neural(&mut self, net: Box<dyn NeuralNet>) -> Result<()> {
         let [w, h] = self.plan.settings.source.extent;
-        let bytes = 3 * u64::from(w) * u64::from(h) * 4;
+        // Activation layout: one vec4 per pixel (three channels and a pad).
+        let bytes = 16 * u64::from(w) * u64::from(h);
         if !self.plan.neural()
             || net.output_size() != [3, h, w]
             || net.input().1 < bytes
