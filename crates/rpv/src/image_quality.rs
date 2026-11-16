@@ -50,7 +50,8 @@ pub struct Key {
     pub upscaled_master: bool,
 }
 /// The edge stage runs on 4:2:0 SDR sources when the picture is enlarged at least 1.5x on both
-/// axes, or at all when the file is a marked upscaled master.
+/// axes, or when the file is a marked upscaled master and the enlargement is at least 1.2x
+/// on both axes (a marked 1918x1036 file on a 1920x1080 screen stays on today's path).
 fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
     let (s, out) = (settings.source, settings.output);
     let supported = s.subsampling == [1, 1]
@@ -59,7 +60,8 @@ fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
         && !matches!(settings.color.transfer, 16 | 18);
     let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
     let one_and_a_half = (0..2).all(|i| out[i] * 2 >= s.visible[i] * 3);
-    supported && enlarged && (one_and_a_half || upscaled_master)
+    let one_and_a_fifth = (0..2).all(|i| out[i] * 5 >= s.visible[i] * 6);
+    supported && enlarged && (one_and_a_half || upscaled_master && one_and_a_fifth)
 }
 impl Key {
     /// The 2x picture did not fit: drop the stage and keep it off for this key.
@@ -344,6 +346,24 @@ mod tests {
         assert!(key.settings.edge && key.requires_pipeline(&before));
         key.set_upscaled_master(false);
         assert!(!key.settings.edge);
+        // The mark alone needs at least 1.2x on both axes: 1918x1036 on 1920x1080 stays off,
+        // 1600x900 on 1920x1080 (exactly 1.2x) turns on, one pixel less does not.
+        let mut key = request_with(&f, [4, 4], 0, on).unwrap();
+        for (visible, out, wanted) in [
+            ([1918, 1036], [1920, 1080], false),
+            ([1600, 900], [1920, 1080], true),
+            ([1601, 900], [1920, 1080], false),
+            ([1600, 901], [1920, 1080], false),
+            ([1280, 720], [1920, 1080], true),
+        ] {
+            key.settings.source.visible = visible;
+            key.settings.output = out;
+            key.set_upscaled_master(true);
+            assert_eq!(key.settings.edge, wanted, "{visible:?} to {out:?}");
+            // Without the mark only the 1.5x rule applies (1280x720 to 1920x1080 is 1.5x).
+            key.set_upscaled_master(false);
+            assert_eq!(key.settings.edge, visible == [1280, 720]);
+        }
         // A marked file that is not enlarged stays off (3 to 3).
         let mut key = request_with(&f, [3, 3], 0, on).unwrap();
         key.set_upscaled_master(true);
