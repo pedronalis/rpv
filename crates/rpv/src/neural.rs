@@ -196,6 +196,10 @@ pub fn listed_hash(table: &str, name: &str) -> Option<[u8; 32]> {
         (file.trim() == name).then(|| hex_hash(hash))?
     })
 }
+/// The listed SHA-256 of `net`'s file (the one `load_net` checks the file against).
+pub fn net_hash(net: Net) -> Option<[u8; 32]> {
+    listed_hash(LISTED, net.file_name())
+}
 /// `RPV_MODELS_DIR`, else `<prefix>/share/rpv/models` where `<prefix>` is the parent of the
 /// executable's `bin` directory.
 pub fn models_dir_for(env: Option<&std::ffi::OsStr>, exe: Option<&Path>) -> Option<PathBuf> {

@@ -4,6 +4,7 @@ use rpv::{
     image_quality::{self, Cache, Key},
     neural::{self, Choice, Content, ContentLatch, Net, NeuralKey, Situation, StrengthLatch},
     neural_slices::{self, Scheduler, Shown},
+    plan_cost,
     playback::Frame,
 };
 use rpv_image_vk::{
@@ -65,6 +66,9 @@ pub(super) struct NeuralState {
     /// The scan's verdict on the file, latched: unknown until it answers, then it stays.
     content: ContentLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
+    /// The cost entry the plan above was made from, when it came from the cache: removed if the
+    /// plan proves wrong for the file, so the next open measures again.
+    cost_entry: Option<std::path::PathBuf>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
     /// Frames whose network finished in time / frames shown classic, from pipelines already gone.
@@ -95,6 +99,8 @@ struct Done {
     /// Set when the worker ran the device check: whether it passed.
     device_ok: Option<bool>,
     outcome: Result<(rpv_nn::Plan, Vec<f64>), String>,
+    /// The cache entry the costs were taken from (none when they were measured).
+    cost_entry: Option<std::path::PathBuf>,
 }
 struct Job {
     net: Net,
@@ -120,6 +126,7 @@ impl NeuralState {
             strength: StrengthLatch::default(),
             content: ContentLatch::default(),
             plans: None,
+            cost_entry: None,
             cuts: vec![],
             base: (0, 0),
             next: None,
@@ -160,6 +167,8 @@ struct Request {
     model: Arc<rpv_nn::Model>,
     extent: [u32; 2],
     check_device: bool,
+    /// Where the costs of a plan are kept and under which key; none: measure every time.
+    costs: Option<(plan_cost::Cache, plan_cost::Key)>,
 }
 fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     use std::sync::atomic::Ordering::Relaxed;
@@ -180,9 +189,11 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             return Done {
                 device_ok,
                 outcome: Err(format!("network off, {e}")),
+                cost_entry: None,
             };
         }
     }
+    let mut cost_entry = None;
     let outcome = (|| {
         if stop.load(Relaxed) {
             return Err("network off, the player is closing".to_string());
@@ -203,6 +214,35 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
                 .map_err(|e| format!("network off, steps not measured: {e}"))
         };
+        let store = |counts: &[u32], costs: &[f64]| {
+            if let Some((cache, key)) = &r.costs {
+                let entry = plan_cost::Entry {
+                    counts: counts.to_vec(),
+                    costs: costs.to_vec(),
+                };
+                let _ = cache.save(key, &entry);
+            }
+        };
+        // The second time a network is used at a size on this card its measured costs are read
+        // back; an entry that does not fit this plan is ignored and the plan is measured.
+        let found = r.costs.as_ref().and_then(|(cache, key)| cache.load(key));
+        if let plan_cost::Source::Cached(entry) = plan_cost::source(found, plan.steps()) {
+            let split = entry.counts.iter().any(|&n| n > 1);
+            if split {
+                plan.split_bands(&entry.counts)
+                    .map_err(|e| format!("network off, steps not split: {e}"))?;
+            }
+            if plan_cost::costs_fit(&entry, plan.steps()) {
+                cost_entry = r.costs.as_ref().map(|(cache, key)| cache.path(key));
+                return Ok((plan, entry.costs));
+            }
+            if split {
+                // Already split with the stored counts: the bands' own costs are measured once.
+                let costs = measure(&mut plan)?;
+                store(&entry.counts, &costs);
+                return Ok((plan, costs));
+            }
+        }
         let mut costs = measure(&mut plan)?;
         // A convolution above the grain is cut into row bands so a slice can end between them;
         // the slicer then gets the bands' own measured costs.
@@ -215,9 +255,14 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
                 .map_err(|e| format!("network off, steps not split: {e}"))?;
             costs = measure(&mut plan)?;
         }
+        store(&counts, &costs);
         Ok((plan, costs))
     })();
-    Done { device_ok, outcome }
+    Done {
+        device_ok,
+        outcome,
+        cost_entry,
+    }
 }
 /// One plan shared by every pipeline built over the same source extent.
 struct SharedPlan(Rc<RefCell<rpv_nn::Plan>>);
@@ -319,16 +364,21 @@ impl Gpu {
                         "network off, a step of {big:.2} ms is above the {budget} ms slice"
                     ));
                     self.quality_neural.slow.push((job.net, job.extent));
+                    // Costs that came from the cache and made the plan unusable: measure next time.
+                    if let Some(path) = &done.cost_entry {
+                        plan_cost::remove(path);
+                    }
                     return;
                 }
                 let cuts = neural_slices::slices(&costs, budget);
                 eprintln!(
-                    "rpv: neural plan {:?} {}x{} steps={} slices={} budget_ms={} total_ms={:.2} step_ms={:.2?}",
+                    "rpv: neural plan {:?} {}x{} steps={} slices={} cached={} budget_ms={} total_ms={:.2} step_ms={:.2?}",
                     job.net,
                     job.extent[0],
                     job.extent[1],
                     costs.len(),
                     cuts.len(),
+                    done.cost_entry.is_some(),
                     budget,
                     costs.iter().sum::<f64>(),
                     costs,
@@ -336,6 +386,7 @@ impl Gpu {
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
                 self.quality_neural.cuts = cuts;
+                self.quality_neural.cost_entry = done.cost_entry;
             }
             Err(message) => refuse(self, message),
         }
@@ -369,6 +420,24 @@ impl Gpu {
         }
         .get(self.queue_family as usize)
         .map_or(0, |f| f.timestamp_valid_bits);
+        let properties = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        let costs = plan_cost::cache_dir()
+            .zip(neural::net_hash(net))
+            .map(|(dir, model)| {
+                (
+                    plan_cost::Cache::new(dir),
+                    plan_cost::Key {
+                        model,
+                        extent,
+                        precision: rpv_nn::Precision::Int8,
+                        device: properties
+                            .device_name_as_c_str()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        driver: properties.driver_version,
+                    },
+                )
+            });
         let request = Request {
             ctx,
             fma: self.quality_fma,
@@ -378,6 +447,7 @@ impl Gpu {
             model,
             extent,
             check_device: self.quality_neural.device_ok.is_none(),
+            costs,
         };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -943,12 +1013,14 @@ impl Gpu {
                     // Slower than the frame here: classic for the rest of this file. The next
                     // frame drawn rebuilds without the network.
                     neural::say_once(format!(
-                        "network off, it was late {} frames in a row at {}x{}",
-                        neural_slices::SETTLE_AFTER_LATE,
-                        e[0],
-                        e[1]
+                        "network off, it could not keep up with the frames at {}x{}",
+                        e[0], e[1]
                     ));
                     self.quality_neural.slow.push((*n, *e));
+                    // A plan made from cached costs that cannot keep up: measure next time.
+                    if let Some(path) = self.quality_neural.cost_entry.take() {
+                        plan_cost::remove(&path);
+                    }
                 }
                 if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
                     return self.quality_fallback(e, frame, overlay);

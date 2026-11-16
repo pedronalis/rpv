@@ -10,6 +10,7 @@ pub mod neural;
 pub mod neural_slices;
 pub mod overlay;
 pub mod pacing;
+pub mod plan_cost;
 pub mod planar;
 pub mod playback;
 mod playback_audio;
