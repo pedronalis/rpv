@@ -55,8 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if p.len() != size * 4 {
             return Err("PROPOSED.f32 is not one frame".into());
         }
-        p.chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).into())
+        p.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b).into())
             .collect()
     };
     fs::write(&args[6], f32s(&guard(&source, &proposed, w, h, 8, &floor)?))?;
