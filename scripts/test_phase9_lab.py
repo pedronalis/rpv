@@ -532,8 +532,8 @@ class Measure(unittest.TestCase):
 
 
 class Models(unittest.TestCase):
-    def test_all_nine_models_have_a_config_with_their_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G'))
+    def test_all_ten_models_have_a_config_with_their_own_name_and_iterations(self):
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H'))
         for model in lab.MODELS:
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
@@ -541,7 +541,7 @@ class Models(unittest.TestCase):
         self.assertIn('type: spanf3_qat', lab.config_path('Eq').read_text())
         for model in ('Dq', 'Eq'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '300000')
-        for model in ('F', 'G'):
+        for model in ('F', 'G', 'H'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '100000')
 
 

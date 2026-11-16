@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G>  chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G|H>  chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py status
 
@@ -33,7 +33,7 @@ EXIT_YIELD = 75
 EXIT_FAULT = 3
 LAB = ROOT / 'lab/nn'
 RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
-MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G')   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
+MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H')   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
 
 
 def main_checkout():
