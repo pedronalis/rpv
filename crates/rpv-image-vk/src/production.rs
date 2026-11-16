@@ -192,6 +192,19 @@ pub struct Pipeline {
     neural: Option<Box<dyn NeuralNet>>,
     neural_valid: Option<u64>,
     neural_pending: Option<u64>,
+    /// Time-sliced network state (see `enable_slicing`).
+    sliced: Option<Sliced>,
+    /// The compression words as the quantizer gave them, before the network's override.
+    compression_words: [u32; 3],
+}
+/// The network runs in slices over several refreshes for the frame after the one on screen.
+struct Sliced {
+    /// Buffer indices: the finished output of the frame on screen, and the next frame's upload.
+    hold: usize,
+    upload: usize,
+    hold_id: Option<u64>,
+    /// The frame on screen is drawn without the network (1x only: the classic stages run).
+    bypass: bool,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
@@ -236,6 +249,8 @@ impl Pipeline {
             neural: None,
             neural_valid: None,
             neural_pending: None,
+            sliced: None,
+            compression_words: [0; 3],
         };
         for extent in out.plan.float_extents.clone() {
             out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
@@ -764,24 +779,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(140),
+                    .descriptor_count(150),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(68),
+                    .descriptor_count(72),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(17),
+                    .descriptor_count(18),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(17)
+                    .max_sets(18)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 17]),
+                    .set_layouts(&[self.descriptor_layout; 18]),
             )?;
         }
         Ok(())
@@ -947,16 +962,33 @@ impl Pipeline {
         self.params[COMPRESSION_WORD] = (strength as f32).to_bits();
         self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
         self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
-        if self.plan.settings.neural {
-            // The network's picture is not capped around the source like a cleanup is: an
-            // unreachable limit makes the shared reader take it as it is.
-            self.params[COMPRESSION_WORD] = 1000f32.to_bits();
-            self.params[COMPRESSION_WORD + 1] = 1000f32.to_bits();
-            self.params[COMPRESSION_WORD + 2] = 1;
-        }
+        self.compression_words = [
+            self.params[COMPRESSION_WORD],
+            self.params[COMPRESSION_WORD + 1],
+            self.params[COMPRESSION_WORD + 2],
+        ];
+        self.compression_override();
+    }
+    /// The words the shared reader sees: with the network on, an unreachable limit (its picture
+    /// is not capped around the source like a cleanup is); otherwise the quantizer's own.
+    fn compression_override(&mut self) {
+        let words = if self.neural_on() {
+            [1000f32.to_bits(), 1000f32.to_bits(), 1]
+        } else {
+            self.compression_words
+        };
+        self.params[COMPRESSION_WORD..COMPRESSION_WORD + 3].copy_from_slice(&words);
+    }
+    /// The network is part of this picture. A time-sliced 1x picture whose network did not finish
+    /// takes the classic stages instead; the 2x picture has no classic stages in its graph.
+    fn neural_on(&self) -> bool {
+        self.plan.settings.neural
+            && !(self.plan.neural()
+                && !self.plan.neural_2x()
+                && self.sliced.as_ref().is_some_and(|s| s.bypass))
     }
     fn clean_active(&self) -> bool {
-        !self.plan.settings.neural
+        !self.neural_on()
             && self.plan.settings.clean
             && self.compression.strength() > 0.0
             && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
@@ -968,7 +1000,7 @@ impl Pipeline {
     /// The contour cleanup runs whenever it is set and the source can be restored: it
     /// does not depend on the quantizer, so the zero-strength shortcut never skips it.
     fn dering_active(&self) -> bool {
-        !self.plan.settings.neural && self.plan.settings.dering && self.plan.restore_bytes() != 0
+        !self.neural_on() && self.plan.settings.dering && self.plan.restore_bytes() != 0
     }
     /// Like the contour: independent of the quantizer, so it runs at zero strength too.
     fn denoise_active(&self) -> bool {
@@ -978,7 +1010,7 @@ impl Pipeline {
         let active = self.restore_active();
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
-            | (u32::from(self.plan.settings.clean || self.plan.settings.neural) << 1);
+            | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
         // Bit 2: the restored luma sits in compact region 0 (deband, noise reducer or
         // contour last).
         self.params[835] |=
@@ -994,7 +1026,7 @@ impl Pipeline {
         // Stages run cleanup, contour, noise reducer, deband. The last active one writes
         // region 0 and each earlier one the other region, so two regions serve all four.
         let stages = [
-            self.clean_active() || self.plan.settings.neural,
+            self.clean_active() || self.neural_on(),
             self.dering_active(),
             self.denoise_active(),
             self.params[835] & 1 != 0,
@@ -1015,14 +1047,20 @@ impl Pipeline {
             | (u32::from(stages[1]) << 5);
     }
     fn descriptors(&self) {
+        let dummy = self.images[0].view;
+        let source = self.source.unwrap_or(SourceViews {
+            views: [dummy; 3],
+            layout: vk::ImageLayout::GENERAL,
+        });
+        for mode in 0..if self.plan.neural() { 17 } else { 15 } {
+            self.write_set(mode, self.sets[mode], source, 2);
+        }
+    }
+    /// Descriptors of `set`, which runs `mode`, over `source` and the upload buffer `upload`.
+    fn write_set(&self, mode: usize, set: vk::DescriptorSet, source: SourceViews, upload: usize) {
         unsafe {
             let d = self.owner.device();
-            let dummy = self.images[0].view;
-            let source = self.source.unwrap_or(SourceViews {
-                views: [dummy; 3],
-                layout: vk::ImageLayout::GENERAL,
-            });
-            for mode in 0..if self.plan.neural() { 17 } else { 15 } {
+            {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -1044,7 +1082,7 @@ impl Pipeline {
                 let buffer_infos = [
                     0,
                     1,
-                    2,
+                    upload,
                     3,
                     4,
                     if self.plan.restored_bytes() != 0 {
@@ -1062,7 +1100,7 @@ impl Pipeline {
                 for (i, info) in image_infos.iter().enumerate() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
-                            .dst_set(self.sets[mode])
+                            .dst_set(set)
                             .dst_binding((i + 1) as u32)
                             .descriptor_type(if i == 4 {
                                 vk::DescriptorType::STORAGE_IMAGE
@@ -1075,7 +1113,7 @@ impl Pipeline {
                 for (i, binding) in [0, 6, 7, 8, 9, 10].iter().enumerate() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
-                            .dst_set(self.sets[mode])
+                            .dst_set(set)
                             .dst_binding(*binding)
                             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                             .buffer_info(std::slice::from_ref(&buffer_infos[i])),
@@ -1136,14 +1174,30 @@ impl Pipeline {
             }
             if self.plan.neural_2x() {
                 // The network's picture feeds the conversion directly; nothing at source size runs.
-                self.neural_input(cb)?;
-                self.record_neural_steps(cb, 0..self.neural_steps())?;
+                match &self.sliced {
+                    None => {
+                        self.neural_input(cb)?;
+                        self.record_neural_steps(cb, 0..self.neural_steps())?;
+                    }
+                    // Sliced: the picture is in the hold buffer; a stale one is shown again. Only
+                    // when nothing was ever held (an open or a seek) it is made whole, here.
+                    Some(s) if s.hold_id.is_none() => {
+                        let id = self.source_id();
+                        self.neural_valid = None;
+                        self.neural_input(cb)?;
+                        self.record_neural_steps(cb, 0..self.neural_steps())?;
+                        self.sliced_adopt(cb, id)?;
+                    }
+                    Some(_) => {}
+                }
             }
             if self.plan.restore_bytes() != 0 {
                 let extent = [s.extent[0].div_ceil(2), s.extent[1]];
-                if self.plan.neural() {
-                    self.neural_input(cb)?;
-                    self.record_neural_steps(cb, 0..self.neural_steps())?;
+                if self.neural_on() {
+                    if self.sliced.is_none() {
+                        self.neural_input(cb)?;
+                        self.record_neural_steps(cb, 0..self.neural_steps())?;
+                    }
                     self.neural_output(cb);
                 }
                 if self.clean_active() {
@@ -1307,6 +1361,209 @@ impl Pipeline {
             self.neural_valid = Some(id);
         }
     }
+    /// A device-local storage buffer, counted in the budget.
+    fn device_buffer(&mut self, size: u64) -> Result<()> {
+        let size = size.max(4).next_multiple_of(4);
+        if size > u64::from(self.owner.limits().max_storage_buffer_range) {
+            return Err(Error::Invalid("production storage buffer limit"));
+        }
+        let d = self.owner.device();
+        let handle = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        self.buffers.push(Buffer {
+            owns_memory: true,
+            handle,
+            memory: vk::DeviceMemory::null(),
+            size,
+            memory_type: u32::MAX,
+        });
+        let req = unsafe { d.get_buffer_memory_requirements(handle) };
+        self.reserve(req.size)?;
+        let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let owner = self.owner.clone();
+        let d = owner.device();
+        let memory = unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )?
+        };
+        let b = self.buffers.last_mut().unwrap();
+        b.memory = memory;
+        b.memory_type = ty;
+        unsafe { d.bind_buffer_memory(handle, memory, 0) }?;
+        Ok(())
+    }
+    /// Lets the network run in slices over several refreshes for the frame after the one on
+    /// screen (`sliced_begin`, `sliced_record`), keeping the finished output of the frame on
+    /// screen in a buffer of its own (`sliced_adopt`). Allocates that buffer and an upload for the
+    /// next frame; call once after `attach_neural`.
+    pub fn enable_slicing(&mut self) -> Result<()> {
+        let Some(net) = &self.neural else {
+            return Err(Error::Invalid("slicing without a network"));
+        };
+        let [w, h] = self.plan.settings.source.extent;
+        let scale = if self.plan.neural_2x() { 2 } else { 1 };
+        let bytes = 16 * u64::from(w * scale) * u64::from(h * scale);
+        let input = (net.input().0, 16 * u64::from(w) * u64::from(h));
+        self.buffer(self.upload_capacity.max(4))?;
+        let upload = self.buffers.len() - 1;
+        self.device_buffer(bytes)?;
+        let hold = self.buffers.len() - 1;
+        let hold_info = vk::DescriptorBufferInfo::default()
+            .buffer(self.buffers[hold].handle)
+            .range(bytes);
+        let input_info = vk::DescriptorBufferInfo::default()
+            .buffer(input.0)
+            .range(input.1);
+        let mut writes: Vec<_> = (14..17)
+            .map(|set| (self.sets[set], 12, &hold_info))
+            .collect();
+        writes.push((self.sets[17], 12, &hold_info));
+        writes.push((self.sets[17], 11, &input_info));
+        let writes: Vec<_> = writes
+            .into_iter()
+            .map(|(set, binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+        let dummy = self.images[0].view;
+        self.write_set(
+            15,
+            self.sets[17],
+            SourceViews {
+                views: [dummy; 3],
+                layout: vk::ImageLayout::GENERAL,
+            },
+            upload,
+        );
+        self.sliced = Some(Sliced {
+            hold,
+            upload,
+            hold_id: None,
+            bypass: false,
+        });
+        Ok(())
+    }
+    pub fn is_sliced(&self) -> bool {
+        self.sliced.is_some()
+    }
+    /// The network output held for the frame on screen is that of source frame `id`.
+    pub fn sliced_holds(&self, id: u64) -> bool {
+        self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
+    }
+    /// Forgets the held output (a seek, a resize, a change of the key).
+    pub fn sliced_reset(&mut self) {
+        if let Some(s) = &mut self.sliced {
+            s.hold_id = None;
+            s.bypass = false;
+        }
+    }
+    /// Whether the frame drawn next gets the network (its output is held or adopted at the start
+    /// of the command buffer) or the classic stages. Call after `prepare_frame` and `set_grain`.
+    pub fn sliced_show(&mut self, network: bool) -> Result<()> {
+        let Some(s) = &mut self.sliced else {
+            return Err(Error::Invalid("slicing not enabled"));
+        };
+        s.bypass = !network;
+        self.restore_flags();
+        self.compression_override();
+        self.write(0, &bytemap(&self.params))
+    }
+    /// Puts the next frame's planes where the first slice reads them: CPU bytes are copied once
+    /// into the next frame's upload, GPU views are bound to the slicing set. Completed readers
+    /// only, as for `prepare_frame`.
+    /// # Safety
+    /// As `prepare_frame`; GPU views stay alive until the first slice has completed.
+    pub unsafe fn sliced_begin(&mut self, input: Input<'_>) -> Result<()> {
+        let Some(upload) = self.sliced.as_ref().map(|s| s.upload) else {
+            return Err(Error::Invalid("slicing not enabled"));
+        };
+        let dummy = self.images[0].view;
+        let source = match input {
+            Input::Gpu(views) => {
+                if views.views.iter().any(|v| *v == vk::ImageView::null()) {
+                    return Err(Error::Invalid("production source views/layout"));
+                }
+                views
+            }
+            Input::Cpu(bytes) => {
+                if bytes.len() as u64 > self.upload_capacity {
+                    return Err(Error::Invalid("production CPU upload geometry/budget"));
+                }
+                self.write(upload, bytes)?;
+                SourceViews {
+                    views: [dummy; 3],
+                    layout: vk::ImageLayout::GENERAL,
+                }
+            }
+            Input::Retained => return Err(Error::Invalid("slicing needs the next frame")),
+        };
+        self.write_set(15, self.sets[17], source, upload);
+        Ok(())
+    }
+    /// Records one slice of the network for the next frame; the first also converts its planes
+    /// into the network input. Record it after the frame's own stages: it reads and writes only
+    /// the network's own buffers, never the held output.
+    /// # Safety
+    /// As `record_video`.
+    pub unsafe fn sliced_record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: std::ops::Range<usize>,
+        first: bool,
+    ) -> Result<()> {
+        if first {
+            let extent = self.plan.settings.source.extent;
+            unsafe { self.stage_with(cb, 15, self.sets[17], extent) };
+        }
+        let net = self
+            .neural
+            .as_mut()
+            .ok_or(Error::Invalid("neural stage without a network"))?;
+        unsafe { net.record(cb, steps) }
+    }
+    /// Copies the finished network output into the held buffer, for frame `id` about to be drawn.
+    /// Record it at the start of the command buffer, before the stage that reads the output.
+    /// # Safety
+    /// As `record_video`.
+    pub unsafe fn sliced_adopt(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
+        let (Some(s), Some(net)) = (&mut self.sliced, &self.neural) else {
+            return Err(Error::Invalid("slicing not enabled"));
+        };
+        let hold = &self.buffers[s.hold];
+        unsafe {
+            let d = self.owner.device();
+            memory_barrier(d, cb);
+            d.cmd_copy_buffer(
+                cb,
+                net.output().0,
+                hold.handle,
+                &[vk::BufferCopy::default().size(hold.size)],
+            );
+            memory_barrier(d, cb);
+        }
+        s.hold_id = Some(id);
+        Ok(())
+    }
     /// Set a straight-alpha, target-linear constant overlay for the oracle.
     /// # Safety
     /// All prior uniform readers have completed, as for `prepare`.
@@ -1426,6 +1683,15 @@ impl Pipeline {
         }
     }
     unsafe fn stage(&self, cb: vk::CommandBuffer, mode: u32, extent: [u32; 2]) {
+        unsafe { self.stage_with(cb, mode, self.sets[mode as usize], extent) }
+    }
+    unsafe fn stage_with(
+        &self,
+        cb: vk::CommandBuffer,
+        mode: u32,
+        set: vk::DescriptorSet,
+        extent: [u32; 2],
+    ) {
         unsafe {
             let d = self.owner.device();
             memory_barrier(d, cb);
@@ -1439,7 +1705,7 @@ impl Pipeline {
                 vk::PipelineBindPoint::COMPUTE,
                 self.layout,
                 0,
-                &[self.sets[mode as usize]],
+                &[set],
                 &[],
             );
             let push = [mode, extent[0], extent[1], 0];
@@ -1683,7 +1949,7 @@ mod tests {
             layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); 17],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 17],
+            sets: vec![vk::DescriptorSet::null(); 18],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1694,6 +1960,8 @@ mod tests {
             neural: None,
             neural_valid: None,
             neural_pending: None,
+            sliced: None,
+            compression_words: [0; 3],
         });
         (owner, pipeline)
     }

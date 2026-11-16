@@ -191,13 +191,20 @@ mod tests {
         assert_eq!(cut.first().unwrap().start, 0);
         assert_eq!(cut.last().unwrap().end, costs.len());
         assert!(cut.windows(2).all(|w| w[0].end == w[1].start));
-        assert!(cut.iter().all(|r| r.len() == 1 || costs[r.clone()].iter().sum::<f64>() <= 2.0));
+        assert!(
+            cut.iter()
+                .all(|r| r.len() == 1 || costs[r.clone()].iter().sum::<f64>() <= 2.0)
+        );
     }
 
     #[test]
     fn a_frame_that_finishes_in_time_is_shown_with_the_network() {
         let mut s = Scheduler::new(vec![0..2, 2..4, 4..6]);
-        assert_eq!(s.show(1, false), Shown::Classic, "the first frame has nothing ahead");
+        assert_eq!(
+            s.show(1, false),
+            Shown::Classic,
+            "the first frame has nothing ahead"
+        );
         assert_eq!(s.counts(), (0, 0));
         assert_eq!(drive(&mut s, 2).unwrap().first, true);
         assert!(!drive(&mut s, 2).unwrap().first);

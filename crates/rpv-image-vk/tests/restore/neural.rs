@@ -212,8 +212,20 @@ impl Stage {
 
 /// One frame through the whole pipeline to the encoded picture, committed like the player does.
 fn picture(ctx: &Arc<Device>, p: &mut Pipeline, canvas: [u32; 2]) -> Vec<u8> {
+    picture_after(ctx, p, canvas, None)
+}
+/// As `picture`; with an id, the finished network output is adopted for that frame first.
+fn picture_after(
+    ctx: &Arc<Device>,
+    p: &mut Pipeline,
+    canvas: [u32; 2],
+    adopt: Option<u64>,
+) -> Vec<u8> {
     let output = Buffer::new(ctx.clone(), u64::from(canvas[0] * canvas[1]) * 4);
     submit(ctx, |cb| unsafe {
+        if let Some(id) = adopt {
+            p.sliced_adopt(cb, id).unwrap();
+        }
         p.record_video(cb).unwrap();
         p.record_encode(cb).unwrap();
         ctx.device.cmd_copy_image_to_buffer(
@@ -588,5 +600,108 @@ fn key_off_keeps_the_classic_bytes_and_the_stage_never_runs_without_a_network() 
             assert!(refused);
         }
     }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+/// The network of `p` for the frame in `bytes` in slices of three steps, one command buffer each
+/// (one per refresh in the player), then the frame drawn with the output adopted.
+fn sliced_picture(
+    ctx: &Arc<Device>,
+    p: &mut Pipeline,
+    canvas: [u32; 2],
+    bytes: &[u8],
+    id: u64,
+) -> Vec<u8> {
+    p.enable_slicing().unwrap();
+    // A frame is already on screen when a run starts: the images are in their working layout.
+    p.sliced_show(false).unwrap();
+    picture_after(ctx, p, canvas, None);
+    unsafe { p.sliced_begin(Input::Cpu(bytes)).unwrap() };
+    let n = p.neural_steps();
+    let (mut at, mut first) = (0, true);
+    while at < n {
+        let end = (at + 3).min(n);
+        submit(ctx, |cb| unsafe {
+            p.sliced_record(cb, at..end, first).unwrap()
+        });
+        (at, first) = (end, false);
+    }
+    p.sliced_show(true).unwrap();
+    picture_after(ctx, p, canvas, Some(id))
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn a_sliced_run_gives_the_bytes_of_the_whole_run_1x_and_2x() {
+    let Some(ctx) =
+        guarded_device("neural::a_sliced_run_gives_the_bytes_of_the_whole_run_1x_and_2x")
+    else {
+        return;
+    };
+    let (Some(m1), Some(m2)) = (model("net_C_64x48"), model("net_A_64x48")) else {
+        return;
+    };
+    let extent = [64_u32, 48];
+    let (_, bytes) = fixture(extent, 8);
+    for (m, double) in [(&m1, false), (&m2, true)] {
+        let mut s = neural_settings(extent, 8);
+        if double {
+            s.edge = true;
+            s.output = extent.map(|n| n * 2);
+            s.canvas = s.output;
+        }
+        let canvas = s.canvas;
+        let mut whole = stage(&ctx, m, s.clone(), &bytes, rpv_nn::Precision::Fp32);
+        let want = picture(&ctx, &mut whole.pipeline, canvas);
+        let mut sliced = stage(&ctx, m, s, &bytes, rpv_nn::Precision::Fp32);
+        let got = sliced_picture(&ctx, &mut sliced.pipeline, canvas, &bytes, 1);
+        assert!(
+            got == want,
+            "{}: the sliced run differs from the whole run",
+            if double { "2x" } else { "1x" }
+        );
+        assert!(sliced.pipeline.sliced_holds(1));
+        // Held: drawn again with nothing recorded for the network, same bytes.
+        sliced.next_frame(1);
+        sliced.pipeline.sliced_show(true).unwrap();
+        assert!(picture_after(&ctx, &mut sliced.pipeline, canvas, None) == want);
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn a_late_1x_frame_is_the_classic_picture() {
+    let Some(ctx) = guarded_device("neural::a_late_1x_frame_is_the_classic_picture") else {
+        return;
+    };
+    let Some(m) = model("net_C_64x48") else {
+        return;
+    };
+    let extent = [64_u32, 48];
+    let (_, bytes) = fixture(extent, 8);
+    // The classic picture: the same source with the key off.
+    let off = settings(extent, 8, false);
+    let canvas = off.canvas;
+    let mut classic = Pipeline::new(
+        ctx.clone(),
+        Plan::new(off, bytes.len() as u64).unwrap(),
+        bytes.len() as u64,
+    )
+    .unwrap();
+    unsafe { classic.prepare(Input::Cpu(&bytes), 1).unwrap() };
+    let want = picture(&ctx, &mut classic, canvas);
+    let mut st = stage(
+        &ctx,
+        &m,
+        neural_settings(extent, 8),
+        &bytes,
+        rpv_nn::Precision::Fp32,
+    );
+    st.pipeline.enable_slicing().unwrap();
+    st.pipeline.sliced_show(false).unwrap();
+    let got = picture_after(&ctx, &mut st.pipeline, canvas, None);
+    assert!(got == want, "the late frame is not the key-off picture");
+    assert_eq!(st.runs.get(), 0, "no network work for a late frame");
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
