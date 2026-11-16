@@ -196,3 +196,6 @@ Anime, CRF 28 e 32, contra o clássico:
 - Filme (fora do veredito): +0,5 dB e LPIPS 3–10% pior; a régua pública também perde em dB e ganha em LPIPS.
 - Recortes sem rótulo para o Pedro: https://claude.ai/artifact/AtEjRzmG3xnonG9LDdWg2J (chave em `target/phase9/eval/keys/pilot-x264.json`, fora do artifact). Mostram as redes em fp32; nenhum recorte mostra os 8 bits.
 - A conferência de alinhamento do `eval.py` reprovava desenho segurado por 3 quadros no x265 (falso positivo); corrigida no laboratório (d31c830) e a avaliação retomada às 04:00.
+- **x265 (16/11 04:38, mesmos trechos, anime CRF 28 e 32):** B +0,29 dB / −16%; C +0,43 / −11% (não passam). A +1,85, D +1,83, E +1,76; régua +1,41. D em 8 bits +1,65 dB / −41%, cintilação 0,457 contra 0,369 em fp32 e 0,418 do clássico.
+- **Cintilação em 120 quadros (16/11 05:03, 1 episódio, x264 CRF 28):** 2×: clássico 0,239, D 0,228, D em 8 bits 0,290 (+21% sobre o clássico), A e E em 8 bits 0,56; régua 0,232. 1×: clássico 0,211, B e C 0,209, C em 8 bits 0,250, B em 8 bits 0,582. Nesse trecho D empata com A em dB (+1,83 contra +1,82).
+- Leitura até aqui: A contra D decide pela D (38% mais barata; 0,02 dB a menos em x265, empate em 120 quadros, 0,19 dB a menos só no x264 de 16 quadros). Falta a rodada `pilot-3clips` (em curso, começou 05:03).
