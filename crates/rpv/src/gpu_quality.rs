@@ -825,11 +825,18 @@ impl Gpu {
                 p.record_video(cb)?;
             }
             // One slice of the network for the next frame, after this frame's own stages.
+            let mut first_slice_waits = None;
             if let Some(q) = self.quality.as_mut()
                 && let Some(step) = q.slicer.as_mut().and_then(|s| s.step())
             {
                 q.pipeline.sliced_record(cb, step.steps, step.first)?;
                 q.lease_armed |= step.first;
+                // The first slice reads the next frame's planes: the submit waits for its decode.
+                if step.first
+                    && let Some(Frame::Gpu(g)) = &q.lease
+                {
+                    first_slice_waits = Some(g.ready);
+                }
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
@@ -914,6 +921,19 @@ impl Gpu {
                         .value(src.ready.1)
                         .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
                 );
+            }
+            if let Some((semaphore, value)) = first_slice_waits {
+                // The same timeline as the frame's own wait, when it is the same decoder's:
+                // one wait, the later value.
+                match waits.iter_mut().find(|w| w.semaphore == semaphore) {
+                    Some(w) => w.value = w.value.max(value),
+                    None => waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(semaphore)
+                            .value(value)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    ),
+                }
             }
             let signals = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.sc.render_done[index as usize])
