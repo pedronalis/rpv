@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D|E>                 chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G>  chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py status
 
@@ -33,7 +33,7 @@ EXIT_YIELD = 75
 EXIT_FAULT = 3
 LAB = ROOT / 'lab/nn'
 RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
-MODELS = ('A', 'B', 'C', 'D', 'E')
+MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G')   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
 
 
 def main_checkout():
@@ -447,10 +447,13 @@ def flops():
 
 
 def project(model, rate, iterations_flops):
-    """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio."""
+    """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio. A QAT model
+    (Dq, Eq) has the FLOPs of its plain network and is estimated only when it is the one measured."""
     hours, basis = {}, {}
     for other in MODELS:
-        factor = iterations_flops[model] / iterations_flops[other]
+        if (other != model and other.endswith('q')) or other[0] not in iterations_flops:
+            continue
+        factor = iterations_flops[model[0]] / iterations_flops[other[0]]
         hours[other] = round(100000 / (rate * factor) / 3600, 2)
         basis[other] = 'measured' if other == model else 'estimate from the FLOPs ratio, not measured'
     return hours, basis
@@ -514,7 +517,7 @@ def main(argv):
     if argv[0] == 'status':
         return status()
     if len(argv) < 2 or argv[1] not in MODELS:
-        raise SystemExit('model must be one of A B C D E')
+        raise SystemExit('model must be one of ' + ' '.join(MODELS))
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
     if argv[0] == 'train':

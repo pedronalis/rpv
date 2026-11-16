@@ -521,6 +521,29 @@ class Measure(unittest.TestCase):
         self.assertTrue(basis['A'].startswith('estimate'))
         self.assertGreater(hours['A'], hours['D'] > hours['C'] and hours['D'])
 
+    def test_qat_models_are_estimated_only_when_measured(self):
+        flops = dict(A=100, B=50, C=10, D=20, E=80, F=15, G=20)
+        hours, basis = lab.project('Dq', 5.0, flops)
+        self.assertEqual(basis['Dq'], 'measured')
+        self.assertNotIn('Eq', hours)
+        self.assertEqual(hours['D'], hours['Dq'])   # same network, same FLOPs
+        self.assertNotIn('Dq', lab.project('C', 10.0, flops)[0])
+        self.assertIn('F', lab.project('C', 10.0, flops)[0])
+
+
+class Models(unittest.TestCase):
+    def test_all_nine_models_have_a_config_with_their_own_name_and_iterations(self):
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G'))
+        for model in lab.MODELS:
+            config = lab.config_path(model)
+            self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
+        self.assertIn('type: compact_qat', lab.config_path('Dq').read_text())
+        self.assertIn('type: spanf3_qat', lab.config_path('Eq').read_text())
+        for model in ('Dq', 'Eq'):
+            self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '300000')
+        for model in ('F', 'G'):
+            self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '100000')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -43,6 +43,10 @@ Held-out for evaluation, never in training: three streaming anime episodes and o
 
 Configs `configs/{A,B,C,D,E}.yml`: 100k iterations, checkpoint every 1000 (model, EMA model and training state,
 safetensors). The 1x set pairs with models B and C, the 2x set with A, D and E (the 2x configs point at `lq2x`).
+`Dq` and `Eq` fine-tune the pilot EMA of D and E for 300k iterations with the int8 simulation (`qat.py`): the config's
+network type is `compact_qat` / `spanf3_qat`, and the train-mode forward then fake-quantises every convolution as
+FORMAT.md's int8 scheme says. Checkpoints are the same files as without it. `F` (compact 1x, 24 x 6) and `G` (16 x 12)
+are larger 1x candidates, 100k iterations like the pilot.
 Losses: Charbonnier + MS-SSIM only. The guard runs the trainer in a user scope at nice 19, 4 CPUs, 10 GB memory,
 in 15 minute chunks; a stop sends SIGINT (the trainer finishes the iteration and saves), SIGKILL after 10 s.
 Each chunk gets its own data order (the seed is 1024 plus the iteration it resumes from; the pinned trainer

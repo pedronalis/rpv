@@ -16,6 +16,8 @@ MODELS = {
     "D": (lambda: compact(scale=2, num_feat=32, num_conv=8), 96),
     "B": (lambda: spanf3(scale=1, feature_channels=32, num_blocks=4, unshuffle_mod=True), 192),
     "C": (lambda: compact(scale=1, num_feat=16, num_conv=6), 192),
+    "F": (lambda: compact(scale=1, num_feat=24, num_conv=6), 192),
+    "G": (lambda: compact(scale=1, num_feat=16, num_conv=12), 192),
 }
 torch.set_num_threads(1)
 out = {}
