@@ -155,3 +155,17 @@ Prova de placa 22/22 em 0f69553; capturas conferidas (traço diagonal um pouco m
 ## Alerta de Xid: liberação que persiste (15/11)
 
 O alerta de 15/11 22:20:24 (processo de outro projeto) foi liberado pelo Pedro. A guarda do laboratório relê o diário do boot e travava de novo na mesma falha; a cópia dela no worktree do laboratório (051df9d) passou a respeitar `~/.local/share/hypr-isolado/xid-acknowledged` (instante da última falha liberada). Falha nova continua travando. A cópia da `main` não mudou: prova offscreen ou no Hyprland isolado trava de novo até reiniciar ou até essa mudança ser revisada (🔍) e trazida. Desfazer: apagar o arquivo.
+
+## Piloto: amostra e perda dos 8 bits (16/11, só CPU)
+
+Amostra de avaliação (1 episódio de fora, 1 trecho de 8 quadros, x264 CRF 28, 1080p; **não é o veredito**): A +1,98 dB e −40% LPIPS sobre o clássico, acima da régua pública (+1,49 dB, −29%); B +0,55 dB e −13%; C +0,41 dB e −9% (meta: +1 dB e −20%). A avaliação em CPU custa ~17 s por quadro de caso com três redes: a completa do plano (96 casos de 120 quadros) levaria dias. Roda reduzida: 4 episódios, 1 trecho de 16 quadros, 2 codecs, 3 CRF (~4,5 h de CPU sob a guarda), mais uma rodada de 120 quadros num caso para a cintilação (~1,5 h).
+
+**A versão de 8 bits quebra as redes SPANF3 e não as planas.** Na amostra: A-int8 −0,02 dB (perde todo o ganho, cintilação 0,61 contra 0,27), B-int8 −3,57 dB, C-int8 +0,16 dB. O motor reproduz a simulação do laboratório a ≥ 60 dB, então é isso que o player mostraria. Medido em 16 recortes (PSNR-Y contra o alvo):
+
+| Rede | fp32 | int8 de hoje | só pesos em int8 | primeira conv com pesos float + duas últimas convs em fp32 |
+|---|---|---|---|---|
+| A | 38,46 | 37,70 | (perde 0,5 sozinho) | 38,38 |
+| B | 41,70 | 39,88 | (perde 1,65 sozinho) | 41,57 |
+| C | 41,63 | 41,46 | igual ao fp32 | 41,47 |
+
+Causa: os pesos da primeira convolução e as duas últimas (`mix`, `tail`, que escrevem a imagem) não aguentam 127 níveis; calibrar o corte das ativações não recupera nada. Conserto possível: essas três convoluções fora do int8 (o motor hoje classifica o papel de cada convolução pela estrutura e exige escala para toda convolução quantizada: pede mudança no formato e no motor, com custo de tempo a medir) ou treino ciente da quantização no treino longo. Só importa se uma SPANF3 for a escolhida; D e C (planas) cabem no tempo e não dependem disso. Ferramentas: `scratchpad/int8_diag.py`, `scratchpad/int8_tail.py`.
