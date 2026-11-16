@@ -948,6 +948,101 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// The median cost of each step on this device, in milliseconds: a warm-up, then `runs` timed
+    /// runs of the whole plan with timestamp queries (`valid_bits` is the queue family's
+    /// `timestamp_valid_bits`, the clock period comes from the device limits). Run it where the
+    /// plan is created, never on the presentation path; the caller holds the queue's submit lock.
+    pub fn measure_steps(
+        &mut self,
+        queue: vk::Queue,
+        queue_family: u32,
+        valid_bits: u32,
+        warmup: usize,
+        runs: usize,
+    ) -> Result<Vec<f64>> {
+        let n = self.steps();
+        if valid_bits == 0 || n == 0 || runs == 0 {
+            return Err(inv("no timestamps to measure the steps with"));
+        }
+        let mask = if valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid_bits) - 1
+        };
+        let owner = self.owner.clone();
+        let ms_per_tick = f64::from(owner.limits().timestamp_period) / 1e6;
+        let d = owner.device();
+        let mut samples: Vec<Vec<f64>> = Vec::new();
+        unsafe {
+            let queries = d.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(n as u32 + 1),
+                None,
+            )?;
+            let pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
+                None,
+            );
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None);
+            let result = (|| -> Result<()> {
+                let (pool, fence) = (pool?, fence?);
+                let cb = d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0];
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+                d.cmd_reset_query_pool(cb, queries, 0, n as u32 + 1);
+                self.record(cb, 0..n, Some((queries, 0)))?;
+                d.end_command_buffer(cb)?;
+                let mut ticks = vec![0u64; n + 1];
+                for run in 0..warmup + runs {
+                    d.queue_submit(
+                        queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                        fence,
+                    )?;
+                    d.wait_for_fences(&[fence], true, u64::MAX)?;
+                    d.reset_fences(&[fence])?;
+                    d.get_query_pool_results(
+                        queries,
+                        0,
+                        &mut ticks[..],
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )?;
+                    if run >= warmup {
+                        samples.push(
+                            ticks
+                                .windows(2)
+                                .map(|t| (t[1].wrapping_sub(t[0]) & mask) as f64 * ms_per_tick)
+                                .collect(),
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            if let Ok(fence) = fence {
+                d.destroy_fence(fence, None);
+            }
+            if let Ok(pool) = pool {
+                d.destroy_command_pool(pool, None);
+            }
+            d.destroy_query_pool(queries, None);
+            result?;
+        }
+        Ok((0..n)
+            .map(|i| {
+                let mut v: Vec<f64> = samples.iter().map(|s| s[i]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            })
+            .collect())
+    }
+}
+
 impl rpv_image_vk::production::NeuralNet for Plan {
     fn input(&self) -> (vk::Buffer, u64) {
         Plan::input(self)

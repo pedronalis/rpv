@@ -7,6 +7,7 @@ pub mod image_quality;
 pub mod interp;
 pub mod motion_path;
 pub mod neural;
+pub mod neural_slices;
 pub mod overlay;
 pub mod pacing;
 pub mod planar;
