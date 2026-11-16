@@ -74,7 +74,20 @@ pub(super) struct NeuralState {
     want: Option<(Net, [u32; 2])>,
     /// The worker creating that plan: self-test, memory and cost of each step, off the render thread.
     job: Option<Job>,
+    /// Command buffers and fences of the slices, which are submitted on their own after the
+    /// refresh's presenting submit; made when the first slice is recorded.
+    slices: Option<SliceSlots>,
 }
+/// Rotating command buffers and fences for the slice submits.
+struct SliceSlots {
+    cmds: Vec<vk::CommandBuffer>,
+    fences: Vec<vk::Fence>,
+    next: usize,
+    /// The last slice submitted and not yet seen complete: its slot, and whether it is the
+    /// first of its run (it reads the parameter buffer the next draw rewrites).
+    pending: Option<(usize, bool)>,
+}
+const SLICE_SLOTS: usize = 3;
 /// What the worker hands back.
 struct Done {
     /// Set when the worker ran the device check: whether it passed.
@@ -110,6 +123,18 @@ impl NeuralState {
             next_seen: None,
             want: None,
             job: None,
+            slices: None,
+        }
+    }
+    /// Frees the slice command buffers and fences; the device is idle.
+    pub(super) fn destroy_slices(&mut self, device: &ash::Device, pool: vk::CommandPool) {
+        if let Some(slots) = self.slices.take() {
+            unsafe {
+                device.free_command_buffers(pool, &slots.cmds);
+                for f in slots.fences {
+                    device.destroy_fence(f, None);
+                }
+            }
         }
     }
     /// Waits for the worker, if any, and drops what it made; the device must still be alive.
@@ -462,6 +487,125 @@ impl Gpu {
             }),
         };
     }
+    /// Whether the last slice submitted is complete (nothing submitted counts as complete).
+    /// Polled, not waited for, except for the first slice of a run.
+    fn slice_complete(&mut self) -> bool {
+        let Some(slots) = self.quality_neural.slices.as_mut() else {
+            return true;
+        };
+        let Some((slot, first)) = slots.pending else {
+            return true;
+        };
+        let fence = slots.fences[slot];
+        let done = if first {
+            unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }.is_ok()
+        } else {
+            unsafe { self.device.get_fence_status(fence) }.unwrap_or(true)
+        };
+        if done {
+            slots.pending = None;
+        }
+        done
+    }
+    /// Waits for every slice in flight: before anything they use is replaced or destroyed.
+    fn wait_slices(&mut self) {
+        if let Some(slots) = self.quality_neural.slices.as_mut() {
+            let _ = unsafe { self.device.wait_for_fences(&slots.fences, true, u64::MAX) };
+            slots.pending = None;
+        }
+        if let Some(q) = self.quality.as_mut() {
+            if let Some(s) = q.slicer.as_mut() {
+                s.completed();
+            }
+            if std::mem::take(&mut q.lease_armed) {
+                q.lease = None;
+            }
+        }
+    }
+    /// Records the refresh's slice, if the scheduler has one, in a command buffer of its own and
+    /// submits it after the present submit. Nothing waits for it here.
+    unsafe fn submit_slice(&mut self) -> Res<()> {
+        let Some(q) = self.quality.as_mut() else {
+            return Ok(());
+        };
+        let Some(step) = q.slicer.as_mut().and_then(|s| s.step()) else {
+            return Ok(());
+        };
+        let slots = match &mut self.quality_neural.slices {
+            Some(slots) => slots,
+            none => {
+                let cmds = unsafe {
+                    self.device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(self.pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(SLICE_SLOTS as u32),
+                    )
+                }?;
+                let mut fences = vec![];
+                for _ in 0..SLICE_SLOTS {
+                    fences.push(unsafe {
+                        self.device.create_fence(
+                            &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                            None,
+                        )
+                    }?);
+                }
+                none.insert(SliceSlots {
+                    cmds,
+                    fences,
+                    next: 0,
+                    pending: None,
+                })
+            }
+        };
+        let slot = slots.next;
+        let (cb, fence) = (slots.cmds[slot], slots.fences[slot]);
+        unsafe {
+            // This slot's previous slice is SLICE_SLOTS submits old.
+            self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            self.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            q.pipeline.sliced_record(cb, step.steps, step.first)?;
+            self.device.end_command_buffer(cb)?;
+        }
+        q.lease_armed |= step.first;
+        // The first slice reads the next frame's planes: it waits for that frame's decode.
+        let mut waits = vec![];
+        if step.first
+            && let Some(Frame::Gpu(g)) = &q.lease
+        {
+            waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(g.ready.0)
+                    .value(g.ready.1)
+                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+            );
+        }
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        unsafe {
+            self.device.reset_fences(&[fence])?;
+            self.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits)
+                    .command_buffer_infos(&cbs)],
+                fence,
+            )?;
+        }
+        slots.next = (slot + 1) % SLICE_SLOTS;
+        slots.pending = Some((slot, step.first));
+        Ok(())
+    }
     /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
     /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
     /// has not completed waits for a later refresh; presentation never waits for it.
@@ -524,6 +668,7 @@ impl Gpu {
         }
         self.restore_hdr()?;
         eprintln!("rpv: image-quality unsupported: {error}; using compatibility renderer");
+        self.wait_slices();
         self.quality.take();
         self.quality_enabled = false;
         self.subtitles.take();
@@ -538,12 +683,16 @@ impl Gpu {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
-        // Everything recorded before is complete: the last slice is seen finished, and the
-        // planes the first slice read can go back to the decoder.
-        if let Some(q) = self.quality.as_mut() {
+        // The presenting submits are complete. A slice runs after its refresh's present and is
+        // seen complete here only when its fence says so (the first slice of a run is waited
+        // for: the next draw rewrites the parameters it reads).
+        if self.slice_complete()
+            && let Some(q) = self.quality.as_mut()
+        {
             if let Some(s) = q.slicer.as_mut() {
                 s.completed();
             }
+            // The planes the first slice read can go back to the decoder.
             if std::mem::take(&mut q.lease_armed) {
                 q.lease = None;
             }
@@ -665,6 +814,8 @@ impl Gpu {
                 }
                 self.quality_neural.next = None;
                 self.quality_neural.next_seen = None;
+                // A slice in flight uses what the replacement destroys.
+                self.wait_slices();
                 let built = build_settled(
                     &mut key,
                     wanted_net,
@@ -824,20 +975,6 @@ impl Gpu {
                 }
                 p.record_video(cb)?;
             }
-            // One slice of the network for the next frame, after this frame's own stages.
-            let mut first_slice_waits = None;
-            if let Some(q) = self.quality.as_mut()
-                && let Some(step) = q.slicer.as_mut().and_then(|s| s.step())
-            {
-                q.pipeline.sliced_record(cb, step.steps, step.first)?;
-                q.lease_armed |= step.first;
-                // The first slice reads the next frame's planes: the submit waits for its decode.
-                if step.first
-                    && let Some(Frame::Gpu(g)) = &q.lease
-                {
-                    first_slice_waits = Some(g.ready);
-                }
-            }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
                 p.mark(&self.device, cb, f, 3);
@@ -922,24 +1059,11 @@ impl Gpu {
                         .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
                 );
             }
-            if let Some((semaphore, value)) = first_slice_waits {
-                // The same timeline as the frame's own wait, when it is the same decoder's:
-                // one wait, the later value.
-                match waits.iter_mut().find(|w| w.semaphore == semaphore) {
-                    Some(w) => w.value = w.value.max(value),
-                    None => waits.push(
-                        vk::SemaphoreSubmitInfo::default()
-                            .semaphore(semaphore)
-                            .value(value)
-                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                    ),
-                }
-            }
             let signals = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.sc.render_done[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
+            let lock = self
                 .decode_context
                 .as_ref()
                 .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
@@ -952,6 +1076,15 @@ impl Gpu {
                     .command_buffer_infos(&cbs)],
                 self.fences[f],
             )?;
+            drop(lock);
+            // The network's slice for this refresh goes after the present, in its own submit.
+            if let Err(e) = self.submit_slice() {
+                // The picture is already submitted: only the network goes, for this file.
+                neural::say_once(format!("network off, a slice could not be submitted: {e}"));
+                if let Some((n, x, _)) = &self.quality_neural.plans {
+                    self.quality_neural.slow.push((*n, *x));
+                }
+            }
         }
         if redraw {
             let q = self.quality.as_mut().unwrap();

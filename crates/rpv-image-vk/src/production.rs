@@ -1527,8 +1527,11 @@ impl Pipeline {
         Ok(())
     }
     /// Records one slice of the network for the next frame; the first also converts its planes
-    /// into the network input. Record it after the frame's own stages: it reads and writes only
-    /// the network's own buffers, never the held output.
+    /// into the network input. Record it after the frame's own stages, or in a command buffer of
+    /// its own submitted after theirs (the barriers here order it against everything submitted
+    /// before, in the same queue): it reads and writes only the network's own buffers and, with
+    /// the first slice, the parameters and the next frame's planes, never the held output. The
+    /// parameters must not be rewritten until the first slice has completed.
     /// # Safety
     /// As `record_video`.
     pub unsafe fn sliced_record(

@@ -1283,6 +1283,7 @@ impl Drop for Gpu {
             self.destroy_video();
             self.quality.take();
             self.quality_neural.plans.take();
+            self.quality_neural.destroy_slices(&self.device, self.pool);
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);
