@@ -624,7 +624,7 @@ impl Gpu {
                 let fma_enabled = self.quality_fma;
                 let int8_enabled = self.quality_int8;
                 let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
-                let mut net = match wanted_net.filter(|_| key.settings.neural) {
+                let net = match wanted_net.filter(|_| key.settings.neural) {
                     Some(n) => {
                         let plan = self.neural_plan(n, key.settings.source.extent);
                         if plan.is_none() {
@@ -642,31 +642,24 @@ impl Gpu {
                 }
                 self.quality_neural.next = None;
                 self.quality_neural.next_seen = None;
-                let mut built = replace_completed(&mut self.quality, || {
-                    Quality::new(
-                        ctx.clone(),
-                        &key,
-                        upload,
-                        fma_enabled,
-                        int8_enabled,
-                        net.clone(),
-                    )
-                });
-                if built.is_err() && key.settings.edge {
-                    // The 2x picture did not fit the budget: keep the normal path for this
-                    // geometry rather than the compatibility renderer.
-                    self.quality_edge_blocked =
-                        Some((key.settings.source.visible, key.settings.canvas));
-                    key.forbid_edge();
-                    if key.settings.neural {
-                        // The 2x network needs the enlarged picture: classic path instead.
-                        key.set_neural(false, false);
-                        net = None;
-                    }
-                    built = replace_completed(&mut self.quality, || {
-                        Quality::new(ctx, &key, upload, fma_enabled, int8_enabled, net)
-                    });
-                }
+                let built = build_settled(
+                    &mut key,
+                    wanted_net,
+                    &mut self.quality_neural.refused,
+                    &mut self.quality_edge_blocked,
+                    |k, with_net| {
+                        replace_completed(&mut self.quality, || {
+                            Quality::new(
+                                ctx.clone(),
+                                k,
+                                upload,
+                                fma_enabled,
+                                int8_enabled,
+                                net.clone().filter(|_| with_net),
+                            )
+                        })
+                    },
+                );
                 if let Err(e) = built {
                     return self.quality_fallback(e, frame, overlay);
                 }
@@ -921,6 +914,39 @@ impl Quality {
     }
 }
 
+/// Builds with `build(key, network)`; a failure falls back one step at a time, never to the
+/// compatibility renderer while a smaller picture works. With the network set, the network is
+/// cleared and refused for this (network, extent), and the classic picture is built; then, with
+/// the edge stage set, the edge stage is blocked for this geometry and forbidden.
+fn build_settled<T, E>(
+    key: &mut Key,
+    wanted: Option<Net>,
+    refused: &mut Vec<(Net, [u32; 2])>,
+    edge_blocked: &mut Option<([u32; 2], [u32; 2])>,
+    mut build: impl FnMut(&Key, bool) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let mut built = build(key, true);
+    if built.is_err() && key.settings.neural {
+        if let Some(net) = wanted {
+            let [w, h] = key.settings.source.extent;
+            neural::say_once(format!("network off at {w}x{h}, the picture did not fit"));
+            if !refused.contains(&(net, key.settings.source.extent)) {
+                refused.push((net, key.settings.source.extent));
+            }
+        }
+        key.set_neural(false, false);
+        built = build(key, false);
+    }
+    if built.is_err() && key.settings.edge {
+        // The 2x picture did not fit the budget: keep the normal path for this geometry rather
+        // than the compatibility renderer.
+        *edge_blocked = Some((key.settings.source.visible, key.settings.canvas));
+        key.forbid_edge();
+        built = build(key, false);
+    }
+    built
+}
+
 // All presentation fences have completed before reaching this replacement.
 fn replace_completed<T, E>(
     slot: &mut Option<T>,
@@ -934,6 +960,61 @@ fn replace_completed<T, E>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    fn big_key(source: [u32; 2], canvas: [u32; 2]) -> Key {
+        use rpv_core::{ColorInfo, PixelFormat, VideoFrame, VideoFrameParts};
+        let f = Frame::Cpu(VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: source[0],
+            height: source[1],
+            format: PixelFormat::Yuv420p,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![],
+        }));
+        image_quality::request(&f, canvas, 0).unwrap()
+    }
+    #[test]
+    fn a_network_plan_that_does_not_fit_ends_classic_with_image_quality_on() {
+        // 4K to 1440p with the 1x network: the hold buffer and the second upload do not fit
+        // the 256 MiB budget; the build must end in the classic plan, not an error.
+        let mut key = big_key([3840, 2160], [2560, 1440]);
+        let upload = 24_883_200u64;
+        assert!(key.set_neural(true, false));
+        let (mut refused, mut blocked) = (vec![], None);
+        let mut tries = vec![];
+        let built = build_settled(
+            &mut key,
+            Some(Net::Restore1xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, with_net| {
+                tries.push((k.settings.neural, with_net));
+                Plan::new(k.settings.clone(), upload)
+            },
+        );
+        let plan = built.expect("image-quality survives");
+        assert!(!plan.settings().neural && !key.settings.neural);
+        assert_eq!(tries, vec![(true, true), (false, false)]);
+        assert_eq!(refused, vec![(Net::Restore1xAnime, [3840, 2160])]);
+        assert_eq!(blocked, None, "the edge stage was never the problem");
+        // A network that fits builds at once and refuses nothing.
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        assert!(key.set_neural(true, false));
+        let (mut refused, mut blocked) = (vec![], None);
+        let plan = build_settled(
+            &mut key,
+            Some(Net::Restore1xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 3_110_400),
+        )
+        .unwrap();
+        assert!(plan.settings().neural && refused.is_empty());
+    }
     #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {
         struct Allocation<'a>(&'a Cell<u64>);

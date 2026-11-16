@@ -309,9 +309,18 @@ impl Plan {
             + crate::transfer_table::BYTES
             + crate::transfer_table::power_bytes(settings.color.transfer)
             + (rpv_image::filter::POLAR_INTERVALS + 1) * 4;
+        // A network runs in slices: the pipeline keeps the finished output in a hold buffer of
+        // its own and a second upload for the frame ahead (`Pipeline::enable_slicing`).
+        let slicing_bytes = if settings.neural {
+            let scale = if settings.edge { 2 } else { 1 };
+            16 * u64::from(s.extent[0]) * u64::from(s.extent[1]) * scale * scale + upload_bytes
+        } else {
+            0
+        };
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
+            .and_then(|v| v.checked_add(slicing_bytes))
             .and_then(|v| {
                 let scratch = float_extents
                     .get(1)
@@ -587,14 +596,14 @@ pub(crate) mod tests {
                 "{mask}"
             );
         }
-        let mut s = settings([1920, 1080], [1920, 1080]);
+        let mut s = settings([1280, 720], [1280, 720]);
         s.neural = true;
         s.edge = true;
-        s.output = [3840, 2160];
+        s.output = [2560, 1440];
         s.canvas = s.output;
         let twice = Plan::new(s, 0).unwrap();
         assert!(twice.neural_2x());
-        assert_eq!(twice.scaler_source(), [3840, 2160]);
+        assert_eq!(twice.scaler_source(), [2560, 1440]);
         assert_eq!(
             twice.restored_bytes(),
             0,
@@ -703,6 +712,25 @@ pub(crate) mod tests {
             assert!(p.float_extents[p.linear_index][0] >= dst[0]);
             assert!(p.float_extents[p.linear_index][1] >= dst[1]);
         }
+    }
+    #[test]
+    fn the_slicing_buffers_count_in_the_budget_of_a_network_plan() {
+        // 1080p to 1440p with the 1x network: the hold buffer and the second upload fit.
+        let mut s = settings([1920, 1080], [2560, 1440]);
+        s.neural = true;
+        let small = Plan::new(s, 3_110_400).unwrap();
+        let classic = Plan::new(settings([1920, 1080], [2560, 1440]), 3_110_400).unwrap();
+        assert_eq!(
+            small.nominal_bytes() - classic.nominal_bytes(),
+            16 * 1920 * 1080 + 3_110_400,
+            "the hold buffer and the second upload"
+        );
+        // 4K to 1440p: the classic plan fits, the network plan does not (it used to pass here
+        // and fail when the pipeline reserved the hold buffer).
+        let mut s = settings([3840, 2160], [2560, 1440]);
+        assert!(Plan::new(s.clone(), 24_883_200).is_ok());
+        s.neural = true;
+        assert!(Plan::new(s, 24_883_200).is_err());
     }
     #[test]
     fn edge_stage_doubles_what_the_scaler_reads_and_stays_within_the_budget_or_fails_cleanly() {
