@@ -338,6 +338,25 @@ class Faults(Base):
         self.assertEqual(lab.train('C', self.env), lab.EXIT_FAULT)
         self.assertEqual(json.loads((lab.OUT / 'C-last.json').read_text())['state'], 'fault')
 
+    def test_an_xid_the_owner_released_stays_released_and_a_later_one_latches(self):
+        ack = lab.offscreen.LOCK.parent / 'xid-acknowledged'
+        ack.parent.mkdir(parents=True, exist_ok=True)
+        ack.write_text('100 released by the owner\n')
+        self.rows.append(dict(MESSAGE=XID, __CURSOR='c2', __REALTIME_TIMESTAMP='100'))
+        offscreen_watch(self.env)
+        self.assertFalse(any(latch.exists() for latch in self.env.latch_paths))
+        for later in (dict(__REALTIME_TIMESTAMP='101'), {}):            # newer, or with no time at all
+            self.rows[2:] = [dict(MESSAGE=XID, __CURSOR='c3', **later)]
+            for latch in self.env.latch_paths:
+                latch.unlink(missing_ok=True)
+            with self.assertRaises(lab.offscreen.GpuFault):
+                offscreen_watch(self.env)
+            self.assertTrue(all(latch.exists() for latch in self.env.latch_paths))
+        ack.write_text('not a number\n')                               # unreadable release: nothing is released
+        self.rows[2:] = []
+        with self.assertRaises(lab.offscreen.GpuFault):
+            offscreen_watch(self.env)
+
     def test_a_crash_is_reported_not_swallowed(self):
         self.env.die_after = 2
         with self.assertRaises(lab.TrainerFailed):
