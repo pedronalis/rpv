@@ -183,7 +183,7 @@ fn edge_plane_matches_the_cpu_reference_on_the_fixtures_and_a_real_picture() {
             100.0 * (got.len() - off) as f64 / got.len() as f64
         );
         assert!(
-            off as f64 <= 0.001 * got.len() as f64,
+            off as f64 <= allowed * got.len() as f64,
             "{name}: {off} values off"
         );
         assert!(worst <= 8.0, "{name}: worst {worst}");
