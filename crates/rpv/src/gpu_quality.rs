@@ -396,28 +396,38 @@ impl Gpu {
             models,
             memory_ok: true,
         });
-        let net = match choice {
-            Choice::Restore1x(Content::Anime) => Net::Restore1xAnime,
-            Choice::Restore1x(Content::Film) => Net::Restore1xFilm,
-            Choice::Upscale2x => Net::Restore2xAnime,
+        // The 2x network first for what it serves; where it is refused, the 1x anime network
+        // (contract: 1x for anime always).
+        let mut candidates = match choice {
+            Choice::Restore1x(Content::Anime) => vec![Net::Restore1xAnime],
+            Choice::Restore1x(Content::Film) => vec![Net::Restore1xFilm],
+            Choice::Upscale2x => {
+                let mut v = vec![Net::Restore2xAnime];
+                if models.restore1x_anime {
+                    v.push(Net::Restore1xAnime);
+                }
+                v
+            }
             _ => return None,
         };
-        // The 2x picture did not fit before for this geometry: this file takes the classic path.
-        if net == Net::Restore2xAnime
-            && self.quality_edge_blocked == Some((s.visible, key.settings.canvas))
-        {
-            return None;
-        }
-        if self.quality_neural.refused.contains(&(net, s.extent))
-            || self.quality_neural.slow.contains(&(net, s.extent))
-        {
-            // Its plan, if any, goes with the pipeline that is about to be replaced.
-            if matches!(&self.quality_neural.plans, Some((n, e, _)) if (*n, *e) == (net, s.extent))
-            {
-                self.quality_neural.plans = None;
+        let blocked = |me: &Self, net: Net| {
+            // The 2x picture did not fit before for this geometry: this file takes the classic path.
+            (net == Net::Restore2xAnime
+                && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
+                || me.quality_neural.refused.contains(&(net, s.extent))
+                || me.quality_neural.slow.contains(&(net, s.extent))
+        };
+        for net in &candidates {
+            if blocked(self, *net) {
+                // Its plan, if any, goes with the pipeline that is about to be replaced.
+                if matches!(&self.quality_neural.plans, Some((n, e, _)) if (*n, *e) == (*net, s.extent))
+                {
+                    self.quality_neural.plans = None;
+                }
             }
-            return None;
         }
+        candidates.retain(|n| !blocked(self, *n));
+        let net = *candidates.first()?;
         if self.quality_neural.device_ok.is_none()
             && (self.decode_context.is_none() || !self.quality_int8)
         {

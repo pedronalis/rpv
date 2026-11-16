@@ -92,13 +92,12 @@ pub fn decide(s: &Situation) -> Choice {
     }
     let enlarged = (0..2).all(|i| u64::from(s.output[i]) * 2 >= u64::from(s.source[i]) * 3);
     match kind {
-        Content::Anime if s.source[1] <= UPSCALE_MAX_LINES && enlarged => {
-            if s.models.restore2x_anime {
-                Choice::Upscale2x
-            } else {
-                Choice::None
-            }
+        Content::Anime
+            if s.source[1] <= UPSCALE_MAX_LINES && enlarged && s.models.restore2x_anime =>
+        {
+            Choice::Upscale2x
         }
+        // The 1x network serves anime always: also an enlarged source whose 2x file is missing.
         Content::Anime if s.models.restore1x_anime => Choice::Restore1x(Content::Anime),
         Content::Film if s.strength > 0.0 && s.models.restore1x_film => {
             Choice::Restore1x(Content::Film)
@@ -454,6 +453,9 @@ mod tests {
         up.source = [1280, 720];
         up.output = [2560, 1440];
         up.models.restore2x_anime = false;
+        // 1x for anime always: the enlarged source takes it when the 2x file is missing.
+        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime));
+        up.models.restore1x_anime = false;
         assert_eq!(decide(&up), Choice::None);
         let mut f = situation(NeuralKey::Film, Content::Unknown);
         f.models.restore1x_film = false;
