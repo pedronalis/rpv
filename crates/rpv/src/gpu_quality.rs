@@ -57,6 +57,9 @@ pub(super) struct NeuralState {
     device_ok: Option<bool>,
     /// Networks the memory budget refused at a source extent.
     refused: Vec<(Net, [u32; 2])>,
+    /// Networks too slow for this file's frame rate (a step above the slice, or late three
+    /// frames in a row): refused until the file changes.
+    slow: Vec<(Net, [u32; 2])>,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
@@ -96,6 +99,7 @@ impl NeuralState {
             models: (key != NeuralKey::Off).then(neural::load_in_background),
             device_ok: None,
             refused: vec![],
+            slow: vec![],
             plans: None,
             cuts: vec![],
             base: (0, 0),
@@ -263,13 +267,17 @@ impl Gpu {
         }
         match done.outcome {
             Ok((plan, costs)) => {
-                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
+                // A single step above the slice cannot be spread: it would hold up every
+                // refresh it runs in, so the network is not used for this file.
                 if let Some(big) = costs.iter().find(|c| **c > neural_slices::SLICE_BUDGET_MS) {
                     neural::say_once(format!(
-                        "network step of {big:.2} ms is above the {} ms slice",
+                        "network off, a step of {big:.2} ms is above the {} ms slice",
                         neural_slices::SLICE_BUDGET_MS
                     ));
+                    self.quality_neural.slow.push((job.net, job.extent));
+                    return;
                 }
+                let cuts = neural_slices::slices(&costs, neural_slices::SLICE_BUDGET_MS);
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
                 self.quality_neural.cuts = cuts;
@@ -372,7 +380,14 @@ impl Gpu {
         {
             return None;
         }
-        if self.quality_neural.refused.contains(&(net, s.extent)) {
+        if self.quality_neural.refused.contains(&(net, s.extent))
+            || self.quality_neural.slow.contains(&(net, s.extent))
+        {
+            // Its plan, if any, goes with the pipeline that is about to be replaced.
+            if matches!(&self.quality_neural.plans, Some((n, e, _)) if (*n, *e) == (net, s.extent))
+            {
+                self.quality_neural.plans = None;
+            }
             return None;
         }
         if self.quality_neural.device_ok.is_none()
@@ -396,6 +411,10 @@ impl Gpu {
     fn neural_plan(&self, net: Net, extent: [u32; 2]) -> Option<SlicedPlan> {
         let (n, e, plan) = self.quality_neural.plans.as_ref()?;
         ((*n, *e) == (net, extent)).then(|| (plan.clone(), self.quality_neural.cuts.clone()))
+    }
+    /// A file was closed: what was refused for being too slow for it is tried again.
+    pub fn neural_new_file(&mut self) {
+        self.quality_neural.slow.clear();
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -721,6 +740,19 @@ impl Gpu {
                     .get(&(self.present_id + 1))
                     .is_some_and(|m| m.3);
                 let shown = s.show(key.picture, paused);
+                if s.settled_late()
+                    && let Some((n, e, _)) = &self.quality_neural.plans
+                {
+                    // Slower than the frame here: classic for the rest of this file. The next
+                    // frame drawn rebuilds without the network.
+                    neural::say_once(format!(
+                        "network off, it was late {} frames in a row at {}x{}",
+                        neural_slices::SETTLE_AFTER_LATE,
+                        e[0],
+                        e[1]
+                    ));
+                    self.quality_neural.slow.push((*n, *e));
+                }
                 if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
                     return self.quality_fallback(e, frame, overlay);
                 }

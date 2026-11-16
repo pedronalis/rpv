@@ -1006,6 +1006,7 @@ impl App {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
             gpu.set_upscaled_master(false);
+            gpu.neural_new_file();
         }
         let Some(p) = self.playback.take() else {
             return;
