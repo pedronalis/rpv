@@ -27,6 +27,8 @@ mod denoise;
 mod edge;
 #[path = "restore/legacy.rs"]
 mod legacy;
+#[path = "restore/neural.rs"]
+mod neural;
 #[path = "restore/proofs.rs"]
 mod proofs;
 
@@ -80,6 +82,8 @@ struct Device {
     debug: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
+    /// shaderInt8 and shaderIntegerDotProduct were enabled (the network's int8 path).
+    int8: bool,
 }
 // This oracle owns the device until every pipeline and submission is retired.
 unsafe impl DeviceOwner for Device {
@@ -104,6 +108,9 @@ unsafe impl DeviceOwner for Device {
                 .get_physical_device_properties(self.physical)
                 .limits
         }
+    }
+    fn int8_dot_enabled(&self) -> bool {
+        self.int8
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         if self.errors.load(Ordering::SeqCst) == 0 {
@@ -166,7 +173,19 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .unwrap() as u32;
-            let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+            instance.get_physical_device_features2(
+                physical,
+                &mut vk::PhysicalDeviceFeatures2::default()
+                    .push(&mut have12)
+                    .push(&mut have13),
+            );
+            let int8 = have12.shader_int8 != 0 && have13.shader_integer_dot_product != 0;
+            let mut features = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .shader_integer_dot_product(int8);
+            let mut features12 = vk::PhysicalDeviceVulkan12Features::default().shader_int8(int8);
             let device = instance
                 .create_device(
                     physical,
@@ -174,7 +193,8 @@ impl Device {
                         .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                             .queue_family_index(family)
                             .queue_priorities(&[1.0])])
-                        .push(&mut features),
+                        .push(&mut features)
+                        .push(&mut features12),
                     None,
                 )
                 .unwrap();
@@ -187,6 +207,7 @@ impl Device {
                 debug,
                 messenger,
                 errors,
+                int8,
             })
         }
     }
@@ -538,6 +559,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         dering: false,
         denoise: false,
         edge: false,
+        neural: false,
         chroma_guided: false,
         measure_peak: false,
     }

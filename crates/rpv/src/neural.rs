@@ -162,7 +162,7 @@ pub fn models_dir() -> Option<PathBuf> {
     )
 }
 /// Says `message` once per process.
-fn say_once(message: String) {
+pub fn say_once(message: String) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
     if !said.contains(&message) {

@@ -72,6 +72,20 @@ impl Key {
         self.edge_upscale = false;
         self.settings.edge = false;
     }
+    /// The network replaces cleanup and contour inside the restore stage. Only sources that stage
+    /// handles qualify, and it never runs together with the edge stage. Returns whether it is on.
+    pub fn set_neural(&mut self, on: bool) -> bool {
+        let s = self.settings.source;
+        self.settings.neural = on
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+            && !matches!(self.settings.color.transfer, 16 | 18);
+        if self.settings.neural {
+            self.settings.edge = false;
+        }
+        self.settings.neural
+    }
     pub fn set_upscaled_master(&mut self, marked: bool) {
         self.upscaled_master = marked;
         self.settings.edge = self.edge_upscale && wants_edge(&self.settings, marked);
@@ -292,6 +306,7 @@ pub fn request_with(
             dering: options.dering,
             denoise: options.denoise,
             edge: false,
+            neural: false,
             chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
@@ -519,6 +534,23 @@ mod tests {
         );
         f.planes[1].data.pop();
         assert!(canonical(&f).is_err());
+    }
+    #[test]
+    fn neural_stays_off_unless_asked_and_never_with_the_edge_stage_or_an_unsupported_source() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let key = request(&f, [2560, 1440], 1).unwrap();
+        let mut off = key.clone();
+        assert!(!off.settings.neural && !off.set_neural(false));
+        assert_eq!(off, key, "off leaves the key as it was");
+        let mut on = key.clone();
+        on.settings.edge = true;
+        assert!(on.set_neural(true) && !on.settings.edge);
+        let mut hdr = key.clone();
+        hdr.settings.color.transfer = 16;
+        assert!(!hdr.set_neural(true));
+        let mut planar = key;
+        planar.settings.source.subsampling = [0, 0];
+        assert!(!planar.set_neural(true));
     }
     #[test]
     fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {

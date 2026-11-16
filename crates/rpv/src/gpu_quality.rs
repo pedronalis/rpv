@@ -2,14 +2,15 @@
 use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
+    neural::{self, Choice, Content, Net, NeuralKey, Situation},
     playback::Frame,
 };
 use rpv_image_vk::{
     Result as ImageResult,
     graph::Plan,
-    production::{DeviceOwner, Input, Pipeline, SourceViews},
+    production::{DeviceOwner, Input, NeuralNet, Pipeline, SourceViews},
 };
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool);
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
@@ -44,6 +45,49 @@ unsafe impl DeviceOwner for Owner {
         Ok(())
     }
 }
+/// The network side of the quality path: the models loading in the background, the one-time
+/// check of the device, and the plan kept across pipeline rebuilds (its memory is the big one).
+pub(super) struct NeuralState {
+    models: Option<Arc<std::sync::OnceLock<neural::Models>>>,
+    /// Whether the int8 path works on this device; checked the first time a network is wanted.
+    device_ok: Option<bool>,
+    /// Networks the memory budget refused at a source extent.
+    refused: Vec<(Net, [u32; 2])>,
+    pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
+}
+impl NeuralState {
+    pub(super) fn new(key: NeuralKey) -> Self {
+        Self {
+            models: (key != NeuralKey::Off).then(neural::load_in_background),
+            device_ok: None,
+            refused: vec![],
+            plans: None,
+        }
+    }
+}
+/// One plan shared by every pipeline built over the same source extent.
+struct SharedPlan(Rc<RefCell<rpv_nn::Plan>>);
+impl NeuralNet for SharedPlan {
+    fn input(&self) -> (vk::Buffer, u64) {
+        self.0.borrow().input()
+    }
+    fn output(&self) -> (vk::Buffer, u64) {
+        self.0.borrow().output()
+    }
+    fn output_size(&self) -> [u32; 3] {
+        self.0.borrow().output_size()
+    }
+    fn steps(&self) -> usize {
+        self.0.borrow().steps()
+    }
+    unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: std::ops::Range<usize>,
+    ) -> ImageResult<()> {
+        unsafe { NeuralNet::record(&mut *self.0.borrow_mut(), cb, steps) }
+    }
+}
 pub(super) struct Quality {
     pub(super) pipeline: Pipeline,
     cache: Cache,
@@ -57,13 +101,18 @@ impl Quality {
         upload: u64,
         fma_enabled: bool,
         int8_enabled: bool,
+        net: Option<Rc<RefCell<rpv_nn::Plan>>>,
     ) -> ImageResult<Self> {
+        let mut pipeline = Pipeline::new(
+            Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
+            Plan::new(key.settings.clone(), upload)?,
+            upload,
+        )?;
+        if let Some(net) = net.filter(|_| key.settings.neural) {
+            pipeline.attach_neural(Box::new(SharedPlan(net)))?;
+        }
         Ok(Self {
-            pipeline: Pipeline::new(
-                Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
-                Plan::new(key.settings.clone(), upload)?,
-                upload,
-            )?,
+            pipeline,
             cache: Cache::default(),
             retained: None,
             last_source_ns: None,
@@ -71,6 +120,106 @@ impl Quality {
     }
 }
 impl Gpu {
+    /// Whether the int8 path works here: the features were enabled and the engine's own check
+    /// passes. Off otherwise, said once; the classic path runs.
+    fn neural_device_ok(&mut self) -> bool {
+        if let Some(ok) = self.quality_neural.device_ok {
+            return ok;
+        }
+        let checked = match (&self.decode_context, self.quality_int8) {
+            (Some(ctx), true) => {
+                let owner: Arc<dyn DeviceOwner> =
+                    Arc::new(Owner(ctx.clone(), self.quality_fma, true));
+                rpv_nn::Plan::probe(&*owner).and_then(|()| {
+                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    rpv_nn::Plan::self_test(
+                        owner,
+                        self.queue,
+                        self.queue_family,
+                        rpv_nn::Precision::Int8,
+                    )
+                    .map(|_| ())
+                })
+            }
+            _ => Err(rpv_nn::Error::Invalid(
+                "the device has no int8 dot product".into(),
+            )),
+        };
+        if let Err(e) = &checked {
+            neural::say_once(format!("network off, {e}"));
+        }
+        let ok = checked.is_ok();
+        self.quality_neural.device_ok = Some(ok);
+        ok
+    }
+    /// The network this picture gets, if any: `neural::decide`, then what the device allows.
+    fn neural_net(&mut self, key: &Key, loss: f64) -> Option<Net> {
+        if self.quality_options.neural == NeuralKey::Off {
+            return None;
+        }
+        let models = self.quality_neural.models.as_ref()?.get()?.available();
+        let s = key.settings.source;
+        let choice = neural::decide(&Situation {
+            key: self.quality_options.neural,
+            detected: Content::Unknown,
+            source: s.visible,
+            output: key.settings.output,
+            hdr: matches!(key.settings.color.transfer, 16 | 18),
+            strength: loss,
+            models,
+            memory_ok: true,
+        });
+        let net = match choice {
+            Choice::Restore1x(Content::Anime) => Net::Restore1xAnime,
+            Choice::Restore1x(Content::Film) => Net::Restore1xFilm,
+            _ => return None,
+        };
+        if self.quality_neural.refused.contains(&(net, s.extent)) || !self.neural_device_ok() {
+            return None;
+        }
+        Some(net)
+    }
+    /// The plan of `net` at the source extent, kept while the extent and network stay the same.
+    /// `None` (and remembered) when the budget refuses it.
+    fn neural_plan(
+        &mut self,
+        ctx: &Arc<rpv_vkvideo::DeviceContext>,
+        net: Net,
+        extent: [u32; 2],
+    ) -> Option<Rc<RefCell<rpv_nn::Plan>>> {
+        if let Some((n, e, plan)) = &self.quality_neural.plans
+            && (*n, *e) == (net, extent)
+        {
+            return Some(plan.clone());
+        }
+        self.quality_neural.plans = None;
+        let model = self
+            .quality_neural
+            .models
+            .as_ref()?
+            .get()?
+            .get(net)?
+            .clone();
+        let owner = Arc::new(Owner(ctx.clone(), self.quality_fma, true));
+        match rpv_nn::Plan::new(
+            owner,
+            &model,
+            extent,
+            rpv_nn::Precision::Int8,
+            rpv_nn::NN_BUDGET,
+        ) {
+            Ok(plan) => {
+                let plan = Rc::new(RefCell::new(plan));
+                self.quality_neural.plans = Some((net, extent, plan.clone()));
+                Some(plan)
+            }
+            Err(e) => {
+                neural::say_once(format!("network off at {}x{}, {e}", extent[0], extent[1]));
+                self.quality_neural.refused.push((net, extent));
+                None
+            }
+        }
+    }
     pub fn set_grain_model(&mut self, model: Option<rpv_image::restore::grain::Model>) {
         if model.is_none() && self.quality_grain_model.is_some() {
             self.quality_grain_ramp = Default::default();
@@ -154,6 +303,8 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
+        let wanted_net = self.neural_net(&key, loss);
+        key.set_neural(wanted_net.is_some());
         // The file's own grain, whatever the resynthesis key says: a scan that measured no
         // grain has nothing to protect, so the contour cleanup keeps its full limits.
         key.grain_model = self
@@ -198,8 +349,26 @@ impl Gpu {
                 let fma_enabled = self.quality_fma;
                 let int8_enabled = self.quality_int8;
                 let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
+                let net = match wanted_net.filter(|_| key.settings.neural) {
+                    Some(n) => {
+                        let plan = self.neural_plan(&ctx, n, key.settings.source.extent);
+                        if plan.is_none() {
+                            // Not enough memory: this picture takes the classic path.
+                            key.set_neural(false);
+                        }
+                        plan
+                    }
+                    None => None,
+                };
                 let mut built = replace_completed(&mut self.quality, || {
-                    Quality::new(ctx.clone(), &key, upload, fma_enabled, int8_enabled)
+                    Quality::new(
+                        ctx.clone(),
+                        &key,
+                        upload,
+                        fma_enabled,
+                        int8_enabled,
+                        net.clone(),
+                    )
                 });
                 if built.is_err() && key.settings.edge {
                     // The 2x picture did not fit the budget: keep the normal path for this
@@ -208,7 +377,7 @@ impl Gpu {
                         Some((key.settings.source.visible, key.settings.canvas));
                     key.forbid_edge();
                     built = replace_completed(&mut self.quality, || {
-                        Quality::new(ctx, &key, upload, fma_enabled, int8_enabled)
+                        Quality::new(ctx, &key, upload, fma_enabled, int8_enabled, net)
                     });
                 }
                 if let Err(e) = built {
@@ -419,6 +588,7 @@ impl Gpu {
         if redraw {
             let q = self.quality.as_mut().unwrap();
             q.last_source_ns = source_ns;
+            q.pipeline.neural_committed();
             q.cache.submitted(key);
         }
         self.video_pts = Some(frame.pts());

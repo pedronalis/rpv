@@ -759,6 +759,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        rpv::neural::NeuralKey::Off,
                         false,
                         false,
                     )

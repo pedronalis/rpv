@@ -1793,6 +1793,7 @@ dependencies = [
  "libc",
  "naga",
  "rpv-image",
+ "rpv-nn",
  "serde_json",
 ]
 

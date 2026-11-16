@@ -117,6 +117,14 @@ fn main() {
             &format!("production-edge-convert-{transfer}"),
         );
     }
+    println!("cargo:rerun-if-changed=src/neural.wgsl");
+    let neural = shader_source::with_neural(&production);
+    for mode in [15, 16] {
+        compile(
+            &shader_source::specialized(&neural, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         compile(
             &shader_source::specialized(&production, 4, 1).replace("FORMAT", format),

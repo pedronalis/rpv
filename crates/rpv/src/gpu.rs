@@ -94,6 +94,7 @@ pub struct Gpu {
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
     quality_int8: bool,
+    quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
     /// The file is an upscaled master (background scan); set per file like the grain model.
     quality_upscaled_master: bool,
@@ -139,6 +140,7 @@ pub struct Gpu {
     pdev: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    queue_family: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
     pool: vk::CommandPool,
@@ -472,6 +474,7 @@ impl Gpu {
             },
             quality_fma,
             quality_int8,
+            quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
             quality_upscaled_master: false,
             quality_edge_blocked: None,
@@ -515,6 +518,7 @@ impl Gpu {
             pdev,
             device,
             queue,
+            queue_family: family,
             swapchain_fn,
             sc,
             pool,
@@ -1265,6 +1269,7 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.quality_neural.plans.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -1275,6 +1280,7 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            self.quality_neural.plans.take();
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);

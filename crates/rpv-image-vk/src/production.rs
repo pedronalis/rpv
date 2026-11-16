@@ -137,6 +137,21 @@ struct Buffer {
     size: u64,
     memory_type: u32,
 }
+/// A network run on the device between the pipeline's own passes. `rpv-nn`'s plan implements
+/// it (this crate cannot depend on that one). Both buffers are float32, planar (channel, row,
+/// column); a run clobbers the input.
+pub trait NeuralNet {
+    fn input(&self) -> (vk::Buffer, u64);
+    fn output(&self) -> (vk::Buffer, u64);
+    /// Output channels, height, width.
+    fn output_size(&self) -> [u32; 3];
+    fn steps(&self) -> usize;
+    /// Records `steps` of the network into `cb`, with the barriers it needs.
+    /// # Safety
+    /// As `rpv_nn::Plan::record`.
+    unsafe fn record(&mut self, cb: vk::CommandBuffer, steps: std::ops::Range<usize>)
+    -> Result<()>;
+}
 /// Views are borrowed; the caller retains their decode/upload leases through completion.
 #[derive(Clone, Copy)]
 pub struct SourceViews {
@@ -162,7 +177,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 15],
+    pipelines: [vk::Pipeline; 17],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -173,6 +188,10 @@ pub struct Pipeline {
     compression: rpv_image::restore::level::State,
     /// Per frame: the file has a measured grain model (narrower contour cleanup limits).
     dering_grain: bool,
+    /// The network of the neural stage and the source frame whose output it holds.
+    neural: Option<Box<dyn NeuralNet>>,
+    neural_valid: Option<u64>,
+    neural_pending: Option<u64>,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
@@ -204,7 +223,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 15],
+            pipelines: [vk::Pipeline::null(); 17],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; parameter_count],
@@ -214,6 +233,9 @@ impl Pipeline {
             upload_capacity,
             compression: Default::default(),
             dering_grain: false,
+            neural: None,
+            neural_valid: None,
+            neural_pending: None,
         };
         for extent in out.plan.float_extents.clone() {
             out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
@@ -614,13 +636,13 @@ impl Pipeline {
     }
     fn create_pipelines(&mut self) -> Result<()> {
         let d = self.owner.device();
-        let bindings: Vec<_> = (0..11)
+        let bindings: Vec<_> = (0..13)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
                     .descriptor_count(1)
                     .descriptor_type(match i {
-                        0 | 6 | 7 | 8 | 9 | 10 => vk::DescriptorType::STORAGE_BUFFER,
+                        0 | 6..=12 => vk::DescriptorType::STORAGE_BUFFER,
                         5 => vk::DescriptorType::STORAGE_IMAGE,
                         _ => vk::DescriptorType::SAMPLED_IMAGE,
                     })
@@ -680,6 +702,8 @@ impl Pipeline {
                 _ => return Err(Error::Invalid("unsupported transfer")),
             };
             let edge_luma = self.plan.edge().then(|| shader!("production-pass-13"));
+            let neural_pre = self.plan.neural().then(|| shader!("production-pass-15"));
+            let neural_post = self.plan.neural().then(|| shader!("production-pass-16"));
             for (index, bytes) in [
                 conversion,
                 shader!("production-pass-1"),
@@ -697,7 +721,7 @@ impl Pipeline {
             ]
             .into_iter()
             .map(Some)
-            .chain([edge_luma, edge_convert])
+            .chain([edge_luma, edge_convert, neural_pre, neural_post])
             .enumerate()
             {
                 let Some(bytes) = bytes else { continue };
@@ -733,24 +757,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(90),
+                    .descriptor_count(140),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(60),
+                    .descriptor_count(68),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(15),
+                    .descriptor_count(17),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(15)
+                    .max_sets(17)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 15]),
+                    .set_layouts(&[self.descriptor_layout; 17]),
             )?;
         }
         Ok(())
@@ -916,9 +940,17 @@ impl Pipeline {
         self.params[COMPRESSION_WORD] = (strength as f32).to_bits();
         self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
         self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
+        if self.plan.settings.neural {
+            // The network's picture is not capped around the source like a cleanup is: an
+            // unreachable limit makes the shared reader take it as it is.
+            self.params[COMPRESSION_WORD] = 1000f32.to_bits();
+            self.params[COMPRESSION_WORD + 1] = 1000f32.to_bits();
+            self.params[COMPRESSION_WORD + 2] = 1;
+        }
     }
     fn clean_active(&self) -> bool {
-        self.plan.settings.clean
+        !self.plan.settings.neural
+            && self.plan.settings.clean
             && self.compression.strength() > 0.0
             && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
             && self.params[COMPRESSION_WORD + 2] != 0
@@ -929,7 +961,7 @@ impl Pipeline {
     /// The contour cleanup runs whenever it is set and the source can be restored: it
     /// does not depend on the quantizer, so the zero-strength shortcut never skips it.
     fn dering_active(&self) -> bool {
-        self.plan.settings.dering && self.plan.restore_bytes() != 0
+        !self.plan.settings.neural && self.plan.settings.dering && self.plan.restore_bytes() != 0
     }
     /// Like the contour: independent of the quantizer, so it runs at zero strength too.
     fn denoise_active(&self) -> bool {
@@ -939,7 +971,7 @@ impl Pipeline {
         let active = self.restore_active();
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
-            | (u32::from(self.plan.settings.clean) << 1);
+            | (u32::from(self.plan.settings.clean || self.plan.settings.neural) << 1);
         // Bit 2: the restored luma sits in compact region 0 (deband, noise reducer or
         // contour last).
         self.params[835] |=
@@ -955,7 +987,7 @@ impl Pipeline {
         // Stages run cleanup, contour, noise reducer, deband. The last active one writes
         // region 0 and each earlier one the other region, so two regions serve all four.
         let stages = [
-            self.clean_active(),
+            self.clean_active() || self.plan.settings.neural,
             self.dering_active(),
             self.denoise_active(),
             self.params[835] & 1 != 0,
@@ -983,7 +1015,7 @@ impl Pipeline {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
             });
-            for mode in 0..15 {
+            for mode in 0..if self.plan.neural() { 17 } else { 15 } {
                 let (input, output) = self.plan.bindings(mode);
                 let image_infos = [
                     vk::DescriptorImageInfo::default()
@@ -1067,8 +1099,9 @@ impl Pipeline {
         queries: Option<vk::QueryPool>,
     ) -> Result<()> {
         self.owner.check()?;
+        let owner = self.owner.clone();
         unsafe {
-            let d = self.owner.device();
+            let d = owner.device();
             // Every full redraw discards all retained contents. UNDEFINED is legal
             // even after prior use; no speculative layout state survives an abandoned CB.
             {
@@ -1096,6 +1129,11 @@ impl Pipeline {
             }
             if self.plan.restore_bytes() != 0 {
                 let extent = [s.extent[0].div_ceil(2), s.extent[1]];
+                if self.plan.neural() {
+                    self.neural_input(cb)?;
+                    self.record_neural_steps(cb, 0..self.neural_steps())?;
+                    self.neural_output(cb);
+                }
                 if self.clean_active() {
                     self.stage(cb, 9, extent);
                 }
@@ -1159,6 +1197,95 @@ impl Pipeline {
             self.stamp(cb, queries, 4);
         }
         Ok(())
+    }
+    /// Hands the network to the neural stage. Its extent must be the source extent.
+    pub fn attach_neural(&mut self, net: Box<dyn NeuralNet>) -> Result<()> {
+        let [w, h] = self.plan.settings.source.extent;
+        let bytes = 3 * u64::from(w) * u64::from(h) * 4;
+        if !self.plan.neural()
+            || net.output_size() != [3, h, w]
+            || net.input().1 < bytes
+            || net.output().1 < bytes
+        {
+            return Err(Error::Invalid("neural network geometry"));
+        }
+        let infos = [net.input().0, net.output().0]
+            .map(|b| vk::DescriptorBufferInfo::default().buffer(b).range(bytes));
+        self.descriptors();
+        for set in &self.sets[15..17] {
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(11 + i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+        }
+        self.neural = Some(net);
+        self.neural_valid = None;
+        self.neural_pending = None;
+        Ok(())
+    }
+    /// Steps of the attached network (0 without one).
+    pub fn neural_steps(&self) -> usize {
+        self.neural.as_ref().map_or(0, |n| n.steps())
+    }
+    fn source_id(&self) -> u64 {
+        u64::from(self.params[11]) | (u64::from(self.params[12]) << 32)
+    }
+    /// True when the network's output already holds this source frame (a held or paused frame).
+    pub fn neural_holds_frame(&self) -> bool {
+        self.neural_valid == Some(self.source_id())
+    }
+    /// Records the source planes into the network's input; nothing when its output is current.
+    unsafe fn neural_input(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        if self.neural.is_none() {
+            return Err(Error::Invalid("neural stage without a network"));
+        }
+        if !self.neural_holds_frame() {
+            unsafe { self.stage(cb, 15, self.plan.settings.source.extent) };
+        }
+        Ok(())
+    }
+    /// Records steps `steps` of the network (the whole run when the output is stale). A caller
+    /// that slices the run records each part in turn; the output is current after the last.
+    /// # Safety
+    /// As `record_video`.
+    pub unsafe fn record_neural_steps(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: std::ops::Range<usize>,
+    ) -> Result<()> {
+        if self.neural_holds_frame() {
+            return Ok(());
+        }
+        let id = self.source_id();
+        let net = self
+            .neural
+            .as_mut()
+            .ok_or(Error::Invalid("neural stage without a network"))?;
+        let last = steps.end == net.steps();
+        unsafe { net.record(cb, steps)? };
+        if last {
+            self.neural_pending = Some(id);
+        }
+        Ok(())
+    }
+    unsafe fn neural_output(&self, cb: vk::CommandBuffer) {
+        let [w, h] = self.plan.settings.source.extent;
+        unsafe { self.stage(cb, 16, [w.div_ceil(2), h]) };
+    }
+    /// Call after the command buffer that recorded the network was submitted: its output now
+    /// stands for the frame, and the next recording of the same frame skips the network.
+    pub fn neural_committed(&mut self) {
+        if let Some(id) = self.neural_pending.take() {
+            self.neural_valid = Some(id);
+        }
     }
     /// Set a straight-alpha, target-linear constant overlay for the oracle.
     /// # Safety
@@ -1534,9 +1661,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 15],
+            pipelines: [vk::Pipeline::null(); 17],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 15],
+            sets: vec![vk::DescriptorSet::null(); 17],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1544,6 +1671,9 @@ mod tests {
             upload_capacity: 0,
             compression: Default::default(),
             dering_grain: false,
+            neural: None,
+            neural_valid: None,
+            neural_pending: None,
         });
         (owner, pipeline)
     }

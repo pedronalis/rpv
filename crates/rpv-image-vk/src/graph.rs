@@ -42,6 +42,9 @@ pub struct Settings {
     /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources, with or without
     /// the guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
     pub edge: bool,
+    /// A neural network replaces cleanup and contour inside the restore stage (4:2:0 8/10-bit
+    /// sources; never with `edge`). The network itself is attached to the pipeline.
+    pub neural: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
 }
@@ -85,6 +88,9 @@ impl Plan {
     pub fn edge(&self) -> bool {
         self.settings.edge
     }
+    pub fn neural(&self) -> bool {
+        self.settings.neural
+    }
     /// Extent of the picture the scaler reads (twice the visible source with the edge stage).
     pub fn scaler_source(&self) -> [u32; 2] {
         self.scaler_source
@@ -110,7 +116,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.scaler_source[0] != self.settings.output[0];
         match mode {
-            0 | 8..=14 => (0, 0),
+            0 | 8..=16 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -173,6 +179,15 @@ impl Plan {
                 || matches!(settings.color.transfer, 16 | 18))
         {
             return Err(Error::Invalid("edge stage source"));
+        }
+        if settings.neural
+            && (settings.edge
+                || s.subsampling != [1, 1]
+                || !matches!(s.depth, 8 | 10)
+                || s.packing == Packing::Gbr
+                || matches!(settings.color.transfer, 16 | 18))
+        {
+            return Err(Error::Invalid("neural stage source"));
         }
         // What the scaler sees: with the edge stage the visible source is twice as large.
         let v = if settings.edge {
@@ -332,7 +347,13 @@ fn edge_plane_bytes(settings: &Settings) -> u64 {
 }
 fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
-    if !(settings.deband.enabled || settings.clean || settings.dering || settings.denoise)
+    // The network is one stage standing in for cleanup and contour.
+    let (clean, dering) = if settings.neural {
+        (true, false)
+    } else {
+        (settings.clean, settings.dering)
+    };
+    if !(settings.deband.enabled || clean || dering || settings.denoise)
         || s.subsampling != [1, 1]
         || !matches!(s.depth, 8 | 10)
         || s.packing == Packing::Gbr
@@ -342,8 +363,8 @@ fn restore_bytes(settings: &Settings) -> u64 {
     let [w, h] = s.extent;
     4 * u64::from(w.div_ceil(2))
         * u64::from(h + h.div_ceil(2))
-        * if u64::from(settings.clean)
-            + u64::from(settings.dering)
+        * if u64::from(clean)
+            + u64::from(dering)
             + u64::from(settings.denoise)
             + u64::from(settings.deband.enabled)
             >= 2
@@ -436,6 +457,7 @@ pub(crate) mod tests {
             dering: false,
             denoise: false,
             edge: false,
+            neural: false,
             chroma_guided: false,
             measure_peak: false,
         }
@@ -526,6 +548,43 @@ pub(crate) mod tests {
             }
         }
         assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
+    }
+    #[test]
+    fn neural_off_keeps_the_restore_buffer_and_on_counts_one_stage_for_cleanup_and_contour() {
+        let single = 4 * (1920u64 / 2) * (1080 + 540);
+        for mask in 0..16u32 {
+            let (clean, dering, denoise, deband) =
+                (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+            let mut s = settings([1920, 1080], [1920, 1080]);
+            (s.clean, s.dering, s.denoise, s.deband.enabled) = (clean, dering, denoise, deband);
+            // Today's rule: nothing set is no buffer; two or more stages need two regions.
+            let stages =
+                u64::from(clean) + u64::from(dering) + u64::from(denoise) + u64::from(deband);
+            let today = if stages == 0 {
+                0
+            } else {
+                single * if stages >= 2 { 2 } else { 1 }
+            };
+            let off = Plan::new(s.clone(), 0).unwrap();
+            assert_eq!(off.restore_bytes(), today, "{mask}");
+            assert!(!off.neural());
+            // The network is one stage in place of cleanup and contour.
+            s.neural = true;
+            let on = Plan::new(s, 0).unwrap();
+            let after = u64::from(denoise) + u64::from(deband);
+            assert_eq!(
+                on.restore_bytes(),
+                single * if after >= 1 { 2 } else { 1 },
+                "{mask}"
+            );
+        }
+        let mut s = settings([1920, 1080], [1920, 1080]);
+        s.neural = true;
+        s.edge = true;
+        assert!(
+            Plan::new(s, 0).is_err(),
+            "never together with the edge stage"
+        );
     }
     #[test]
     fn cleanup_and_deband_share_scratch_with_distinct_compact_plane_regions() {

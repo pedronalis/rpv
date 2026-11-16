@@ -947,3 +947,28 @@ impl Plan {
         Ok(worst)
     }
 }
+
+impl rpv_image_vk::production::NeuralNet for Plan {
+    fn input(&self) -> (vk::Buffer, u64) {
+        Plan::input(self)
+    }
+    fn output(&self) -> (vk::Buffer, u64) {
+        Plan::output(self)
+    }
+    fn output_size(&self) -> [u32; 3] {
+        Plan::output_size(self)
+    }
+    fn steps(&self) -> usize {
+        Plan::steps(self)
+    }
+    unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+    ) -> rpv_image_vk::Result<()> {
+        unsafe { Plan::record(self, cb, steps, None) }.map_err(|e| match e {
+            Error::Vulkan(v) => rpv_image_vk::Error::Vulkan(v),
+            _ => rpv_image_vk::Error::Invalid("neural network step range"),
+        })
+    }
+}

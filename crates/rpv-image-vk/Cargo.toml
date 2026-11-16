@@ -16,4 +16,5 @@ libc = "0.2"
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
+rpv-nn = { path = "../rpv-nn" }
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
