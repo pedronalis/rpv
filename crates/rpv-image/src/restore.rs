@@ -6,6 +6,8 @@ mod denoise;
 pub use denoise::denoise;
 mod dering;
 pub use dering::dering;
+mod guard;
+pub use guard::guard;
 pub mod grain;
 pub mod level;
 
