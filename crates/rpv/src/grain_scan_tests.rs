@@ -20,7 +20,7 @@ fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
     let key = identity(&file).unwrap();
     let model = grain::empty();
     assert!(cache.load(&key).is_none());
-    cache.save(&key, &model, None).unwrap();
+    cache.save(&key, &model, None, Content::Unknown).unwrap();
     assert_eq!(
         grain::encode(&cache.load(&key).unwrap().0),
         grain::encode(&model)
@@ -42,7 +42,7 @@ fn cache_recovers_from_truncation_corruption_old_versions_and_changed_files() {
     ] {
         fs::write(cache.path(&key), bad).unwrap();
         assert!(cache.load(&key).is_none());
-        cache.save(&key, &model, None).unwrap();
+        cache.save(&key, &model, None, Content::Unknown).unwrap();
         assert!(cache.load(&key).is_some());
     }
     let other = root.join("other");
@@ -68,8 +68,10 @@ fn cache_round_trips_the_master_measurement_and_ignores_old_or_truncated_entries
     let cache = Cache::new(root.clone());
     let key = [5; 16];
     for high_db in [None, Some(-20.1), Some(-11.3)] {
-        cache.save(&key, &grain::empty(), high_db).unwrap();
-        let (model, loaded) = cache.load(&key).unwrap();
+        cache
+            .save(&key, &grain::empty(), high_db, Content::Unknown)
+            .unwrap();
+        let (model, loaded, _) = cache.load(&key).unwrap();
         assert_eq!(loaded, high_db);
         assert_eq!(grain::encode(&model), grain::encode(&grain::empty()));
     }
@@ -116,13 +118,17 @@ fn cache_publication_is_atomic_and_concurrent_writers_leave_no_temporary_files()
     let root = folder();
     let cache = Arc::new(Cache::new(root.clone()));
     let key = [9; 16];
-    cache.save(&key, &grain::empty(), None).unwrap();
+    cache
+        .save(&key, &grain::empty(), None, Content::Unknown)
+        .unwrap();
     std::thread::scope(|scope| {
         for _ in 0..2 {
             let cache = cache.clone();
             scope.spawn(move || {
                 for _ in 0..20 {
-                    cache.save(&key, &grain::empty(), None).unwrap();
+                    cache
+                        .save(&key, &grain::empty(), None, Content::Unknown)
+                        .unwrap();
                 }
             });
         }
@@ -170,7 +176,7 @@ fn cached_worker_never_decodes_and_invalid_cache_is_remeasured() {
     let cache = root.join("cache");
     let key = identity(&path).unwrap();
     Cache::new(cache.clone())
-        .save(&key, &grain::empty(), None)
+        .save(&key, &grain::empty(), None, Content::Unknown)
         .unwrap();
     let job = Scan::spawn_with(path.clone(), cache.clone(), |_, _| {
         panic!("cache hit decoded")
@@ -251,7 +257,12 @@ fn playback_polls_a_cached_model_with_an_injected_directory() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
     let cache = root.join("cache");
     Cache::new(cache.clone())
-        .save(&identity(&path).unwrap(), &grain::empty(), None)
+        .save(
+            &identity(&path).unwrap(),
+            &grain::empty(),
+            None,
+            Content::Unknown,
+        )
         .unwrap();
     let mut playback = crate::playback::Playback::open(&path).unwrap();
     playback.start_grain_scan(&path, cache);
@@ -273,7 +284,12 @@ fn a_cached_mark_is_known_right_after_open_before_any_poll() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
     let cache = root.join("cache");
     Cache::new(cache.clone())
-        .save(&identity(&path).unwrap(), &grain::empty(), Some(-20.1))
+        .save(
+            &identity(&path).unwrap(),
+            &grain::empty(),
+            Some(-20.1),
+            Content::Unknown,
+        )
         .unwrap();
     let mut playback = crate::playback::Playback::open(&path).unwrap();
     assert!(!playback.upscaled_master());
@@ -297,14 +313,108 @@ fn the_new_cache_uses_its_own_extension_and_leaves_old_files_alone() {
     fs::write(&file, b"video").unwrap();
     let cache = Cache::new(root.join("cache"));
     let key = identity(&file).unwrap();
-    assert_eq!(cache.path(&key).extension().unwrap(), "grain2");
-    // An entry of the older build under the same hash: never read, never overwritten.
-    let old = cache.path(&key).with_extension("grain");
+    assert_eq!(cache.path(&key).extension().unwrap(), "grain3");
+    // Entries of the older builds under the same hash: never read, never overwritten.
     fs::create_dir_all(&cache.root).unwrap();
-    fs::write(&old, b"older build").unwrap();
+    let olds = ["grain", "grain2"].map(|e| cache.path(&key).with_extension(e));
+    for old in &olds {
+        fs::write(old, b"older build").unwrap();
+    }
     assert!(cache.load(&key).is_none() && cached(&file, root.join("cache")).is_none());
-    cache.save(&key, &grain::empty(), None).unwrap();
+    cache
+        .save(&key, &grain::empty(), None, Content::Unknown)
+        .unwrap();
     assert!(cache.load(&key).is_some());
-    assert_eq!(fs::read(&old).unwrap(), b"older build");
+    for old in &olds {
+        assert_eq!(fs::read(old).unwrap(), b"older build");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn cache_round_trips_the_content_outcome_and_treats_a_bad_entry_as_a_miss() {
+    let root = folder();
+    let cache = Cache::new(root.clone());
+    let key = [6; 16];
+    for content in [Content::Unknown, Content::Anime, Content::Film] {
+        cache
+            .save(&key, &grain::empty(), Some(-12.0), content)
+            .unwrap();
+        let (_, high_db, loaded) = cache.load(&key).unwrap();
+        assert_eq!((high_db, loaded), (Some(-12.0), content));
+    }
+    cache
+        .save(&key, &grain::empty(), None, Content::Anime)
+        .unwrap();
+    let good = fs::read(cache.path(&key)).unwrap();
+    // Truncated at every length: never a panic, never an outcome.
+    for len in 0..good.len() {
+        fs::write(cache.path(&key), &good[..len]).unwrap();
+        assert!(cache.load(&key).is_none(), "length {len}");
+    }
+    // An outcome byte nobody wrote (with a valid checksum) is a miss too.
+    let mut payload = good[37..].to_vec();
+    payload[9] = 7;
+    let mut bad = good[..21].to_vec();
+    bad.extend(rpv_core::md5::md5(&payload));
+    bad.extend(&payload);
+    fs::write(cache.path(&key), &bad).unwrap();
+    assert!(cache.load(&key).is_none());
+    // An entry of the previous format (version 2, no outcome byte) is a miss, measured again.
+    let mut old = good[..5].to_vec();
+    old[4] = 2;
+    let mut payload = good[37..46].to_vec();
+    payload.extend(grain::encode(&grain::empty()));
+    old.extend(key);
+    old.extend(rpv_core::md5::md5(&payload));
+    old.extend(&payload);
+    fs::write(cache.path(&key), &old).unwrap();
+    assert!(cache.load(&key).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn a_cached_outcome_is_known_right_after_open_and_a_fresh_scan_delivers_it() {
+    let root = folder();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+    let cache = root.join("cache");
+    Cache::new(cache.clone())
+        .save(
+            &identity(&path).unwrap(),
+            &grain::empty(),
+            None,
+            Content::Anime,
+        )
+        .unwrap();
+    let mut playback = crate::playback::Playback::open(&path).unwrap();
+    assert_eq!(playback.content(), Content::Unknown);
+    playback.start_grain_scan(&path, cache);
+    // No poll, no waiting: the first picture already sees the outcome.
+    assert_eq!(playback.content(), Content::Anime);
+    drop(playback);
+    // Uncached: unknown until the worker reports, then the worker's outcome.
+    let cache = root.join("empty-cache");
+    let mut playback = crate::playback::Playback::open(&path).unwrap();
+    playback.start_grain_scan(&path, cache);
+    assert_eq!(playback.content(), Content::Unknown);
+    drop(playback);
+    // The worker's outcome is stored and read back.
+    let file = root.join("video");
+    fs::write(&file, b"video").unwrap();
+    let job = Scan::spawn_with(file.clone(), root.join("c2"), |_, _| {
+        Ok(Report {
+            content: Content::Film,
+            ..Report::empty()
+        })
+    })
+    .unwrap();
+    let report = job
+        .receive
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.content, Content::Film);
+    assert_eq!(
+        cached(&file, root.join("c2")).unwrap().content,
+        Content::Film
+    );
     fs::remove_dir_all(root).unwrap();
 }

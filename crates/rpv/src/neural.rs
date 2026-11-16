@@ -34,13 +34,7 @@ impl NeuralKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Content {
-    Anime,
-    Film,
-    #[default]
-    Unknown,
-}
+pub use rpv_image::content::Content;
 
 /// What the stage does for a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +97,24 @@ pub fn decide(s: &Situation) -> Choice {
             Choice::Restore1x(Content::Film)
         }
         _ => Choice::None,
+    }
+}
+
+/// The scan's verdict on a file's content as the decision sees it. The first answer other than
+/// unknown stays for the file, like the strength: the choice goes from nothing to a network once
+/// and never back and forth (each flip rebuilds the pipeline).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContentLatch(Content);
+impl ContentLatch {
+    pub fn update(&mut self, seen: Content) -> Content {
+        if self.0 == Content::Unknown {
+            self.0 = seen;
+        }
+        self.0
+    }
+    /// A new file starts from nothing.
+    pub fn reset(&mut self) {
+        self.0 = Content::Unknown;
     }
 }
 
@@ -335,6 +347,74 @@ mod tests {
         // A new file begins at nothing again.
         latch.reset();
         assert_eq!(choose(latch.update(0.0)), Choice::None);
+    }
+    #[test]
+    fn auto_follows_the_scan_outcome_and_the_other_keys_ignore_it() {
+        // Auto: unknown gets no network, anime and film get theirs (film only with strength).
+        let auto = |c: Content, strength: f64| {
+            decide(&Situation {
+                strength,
+                ..situation(NeuralKey::Auto, c)
+            })
+        };
+        assert_eq!(auto(Content::Unknown, 0.5), Choice::None);
+        assert_eq!(auto(Content::Anime, 0.5), Choice::Restore1x(Content::Anime));
+        assert_eq!(auto(Content::Film, 0.5), Choice::Restore1x(Content::Film));
+        assert_eq!(
+            auto(Content::Film, 0.0),
+            Choice::None,
+            "a remux stays untouched"
+        );
+        // Off, anime and film keys do not look at the outcome.
+        for c in [Content::Anime, Content::Film, Content::Unknown] {
+            assert_eq!(decide(&situation(NeuralKey::Off, c)), Choice::None);
+            assert_eq!(
+                decide(&situation(NeuralKey::Anime, c)),
+                Choice::Restore1x(Content::Anime)
+            );
+            assert_eq!(
+                decide(&situation(NeuralKey::Film, c)),
+                Choice::Restore1x(Content::Film)
+            );
+        }
+    }
+    #[test]
+    fn the_scan_outcome_is_latched_per_file_and_goes_from_nothing_to_a_network_once() {
+        // Before the scan answers: unknown. Then anime. A later unknown (the playback was
+        // reset) or film (a second answer) never changes what the file got.
+        let seen = [
+            Content::Unknown,
+            Content::Unknown,
+            Content::Anime,
+            Content::Anime,
+            Content::Unknown,
+            Content::Film,
+            Content::Anime,
+        ];
+        let mut latch = ContentLatch::default();
+        let choices: Vec<Choice> = seen
+            .iter()
+            .map(|&c| decide(&situation(NeuralKey::Auto, latch.update(c))))
+            .collect();
+        let flips = choices.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(flips, 1);
+        assert_eq!(choices[1], Choice::None);
+        assert!(
+            choices[2..]
+                .iter()
+                .all(|c| *c == Choice::Restore1x(Content::Anime))
+        );
+        // Unlatched, the same stream flips back and forth.
+        let raw: Vec<Choice> = seen
+            .iter()
+            .map(|&c| decide(&situation(NeuralKey::Auto, c)))
+            .collect();
+        assert!(raw.windows(2).filter(|w| w[0] != w[1]).count() > 1);
+        // A new file starts from nothing.
+        latch.reset();
+        assert_eq!(latch.update(Content::Unknown), Content::Unknown);
+        assert_eq!(latch.update(Content::Film), Content::Film);
+        assert_eq!(latch.update(Content::Anime), Content::Film);
     }
     #[test]
     fn key_parses_the_four_words_and_nothing_else() {

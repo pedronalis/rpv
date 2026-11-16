@@ -2,7 +2,7 @@
 use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
-    neural::{self, Choice, Content, Net, NeuralKey, Situation, StrengthLatch},
+    neural::{self, Choice, Content, ContentLatch, Net, NeuralKey, Situation, StrengthLatch},
     neural_slices::{self, Scheduler, Shown},
     playback::Frame,
 };
@@ -62,6 +62,8 @@ pub(super) struct NeuralState {
     slow: Vec<(Net, [u32; 2])>,
     /// The file's compression strength as the decision sees it, latched.
     strength: StrengthLatch,
+    /// The scan's verdict on the file, latched: unknown until it answers, then it stays.
+    content: ContentLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
@@ -116,6 +118,7 @@ impl NeuralState {
             refused: vec![],
             slow: vec![],
             strength: StrengthLatch::default(),
+            content: ContentLatch::default(),
             plans: None,
             cuts: vec![],
             base: (0, 0),
@@ -412,7 +415,7 @@ impl Gpu {
         let s = key.settings.source;
         let choice = neural::decide(&Situation {
             key: self.quality_options.neural,
-            detected: Content::Unknown,
+            detected: self.quality_neural.content.update(self.quality_content),
             source: s.visible,
             output: key.settings.output,
             hdr: matches!(key.settings.color.transfer, 16 | 18),
@@ -478,6 +481,7 @@ impl Gpu {
     pub fn neural_new_file(&mut self) {
         self.quality_neural.slow.clear();
         self.quality_neural.strength.reset();
+        self.quality_neural.content.reset();
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -686,6 +690,10 @@ impl Gpu {
 
     pub fn set_upscaled_master(&mut self, marked: bool) {
         self.quality_upscaled_master = marked;
+    }
+
+    pub fn set_content(&mut self, content: Content) {
+        self.quality_content = content;
     }
 
     fn quality_fallback(

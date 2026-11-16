@@ -94,6 +94,8 @@ pub struct Playback {
     grain_model: Option<rpv_image::restore::grain::Model>,
     /// The scan's mark: the file was enlarged before it was encoded.
     upscaled_master: bool,
+    /// The scan's verdict on anime or film; unknown until it answers.
+    content: crate::neural::Content,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -127,6 +129,7 @@ impl Playback {
             grain_scan: None,
             grain_model: None,
             upscaled_master: false,
+            content: crate::neural::Content::Unknown,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -156,6 +159,7 @@ impl Playback {
         self.grain_scan = None;
         self.grain_model = None;
         self.upscaled_master = false;
+        self.content = crate::neural::Content::Unknown;
         if self.video_index == u32::MAX {
             return;
         }
@@ -163,6 +167,7 @@ impl Playback {
         // the graph, so opening a cached marked file builds the pipeline once.
         if let Some(report) = crate::grain_scan::cached(path, cache.clone()) {
             self.upscaled_master = report.upscaled;
+            self.content = report.content;
             self.grain_model = Some(report.model);
             return;
         }
@@ -174,6 +179,7 @@ impl Playback {
             self.grain_scan = None;
             if let Ok(report) = result {
                 self.upscaled_master = report.upscaled;
+                self.content = report.content;
                 self.grain_model = Some(report.model);
             }
         }
@@ -182,6 +188,10 @@ impl Playback {
     /// Arrives with the grain model, when the background scan finishes; false until then.
     pub fn upscaled_master(&self) -> bool {
         self.upscaled_master
+    }
+    /// Arrives with the grain model too; unknown until then.
+    pub fn content(&self) -> crate::neural::Content {
+        self.content
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {

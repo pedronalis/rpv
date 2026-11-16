@@ -17,11 +17,14 @@ type ScanResult = Result<Report, String>;
 /// A file whose median top-of-band energy (see `rpv_image::master`) lies below this many dB
 /// was enlarged before it was encoded. Calibrated in `docs/solutions/restauro2-master-ampliado.md`.
 pub const UPSCALED_BELOW_DB: f64 = -19.1;
-/// Entries live in `<md5>.grain2`; the older build's `<md5>.grain` files are neither read nor
-/// touched, so switching builds never rescans or overwrites.
+use crate::neural::Content;
+use rpv_image::content as kind;
+/// Entries live in `<md5>.grain3`; the older builds' `<md5>.grain` and `<md5>.grain2` files are
+/// neither read nor touched, so switching builds never rescans or overwrites.
 /// Magic of the cache entries. The last byte is the format version: entries of an older
-/// version fail the magic check and are measured and written again.
-const MAGIC: &[u8; 5] = b"RPVC\x02";
+/// version fail the magic check and are measured and written again. A change of the
+/// anime-or-film rule is a change of the version too: the entry holds the outcome, not the measures.
+const MAGIC: &[u8; 5] = b"RPVC\x03";
 #[derive(Debug)]
 pub struct Report {
     pub model: Model,
@@ -33,6 +36,10 @@ pub struct Report {
     pub cached: bool,
     /// Actual decoded keyframe timestamps, in seconds.
     pub timestamps: Vec<f64>,
+    /// Anime, film or unknown, from the keyframes (see `rpv_image::content`).
+    pub content: Content,
+    /// The measures behind `content`, per keyframe that could be measured.
+    pub content_frames: Vec<kind::Frame>,
 }
 pub fn is_upscaled(high_db: Option<f64>) -> bool {
     high_db.is_some_and(|v| v < UPSCALED_BELOW_DB)
@@ -46,6 +53,8 @@ impl Report {
             elapsed: Duration::ZERO,
             cached: false,
             timestamps: vec![],
+            content: Content::Unknown,
+            content_frames: vec![],
         }
     }
 }
@@ -84,11 +93,11 @@ impl Cache {
     }
     fn path(&self, key: &[u8; 16]) -> PathBuf {
         self.root.join(format!(
-            "{}.grain2",
+            "{}.grain3",
             key.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ))
     }
-    fn load(&self, key: &[u8; 16]) -> Option<(Model, Option<f64>)> {
+    fn load(&self, key: &[u8; 16]) -> Option<(Model, Option<f64>, Content)> {
         let mut bytes = Vec::new();
         File::open(self.path(key))
             .ok()?
@@ -102,16 +111,29 @@ impl Cache {
         if bytes.get(21..37)? != rpv_core::md5::md5(payload) {
             return None;
         }
-        // Payload: one flag byte, the median as a little-endian f64, then the grain model.
+        // Payload: one flag byte, the median as a little-endian f64, one content byte
+        // (0 unknown, 1 anime, 2 film), then the grain model.
         let value = f64::from_le_bytes(payload.get(1..9)?.try_into().ok()?);
         let high_db = match payload.first()? {
             0 => None,
             1 if value.is_finite() => Some(value),
             _ => return None,
         };
-        Some((grain::decode(payload.get(9..)?)?, high_db))
+        let content = match payload.get(9)? {
+            0 => Content::Unknown,
+            1 => Content::Anime,
+            2 => Content::Film,
+            _ => return None,
+        };
+        Some((grain::decode(payload.get(10..)?)?, high_db, content))
     }
-    fn save(&self, key: &[u8; 16], model: &Model, high_db: Option<f64>) -> std::io::Result<()> {
+    fn save(
+        &self,
+        key: &[u8; 16],
+        model: &Model,
+        high_db: Option<f64>,
+        content: Content,
+    ) -> std::io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.root)?;
         let path = self.path(key);
@@ -122,6 +144,11 @@ impl Cache {
         ));
         let mut payload = vec![u8::from(high_db.is_some())];
         payload.extend(high_db.unwrap_or(0.0).to_le_bytes());
+        payload.push(match content {
+            Content::Unknown => 0,
+            Content::Anime => 1,
+            Content::Film => 2,
+        });
         payload.extend(grain::encode(model));
         let result = (|| {
             let mut file = OpenOptions::new()
@@ -147,11 +174,12 @@ impl Cache {
 /// open path, so a cached mark is known before the first picture is built.
 pub fn cached(path: &Path, cache: PathBuf) -> Option<Report> {
     let key = identity(path).ok()?;
-    let (model, high_db) = Cache::new(cache).load(&key)?;
+    let (model, high_db, content) = Cache::new(cache).load(&key)?;
     Some(Report {
         model,
         high_db,
         upscaled: is_upscaled(high_db),
+        content,
         cached: true,
         ..Report::empty()
     })
@@ -186,11 +214,12 @@ impl Scan {
                     check(&stopped)?;
                     let key = identity(&path).map_err(|e| e.to_string())?;
                     let cache = Cache::new(cache);
-                    if let Some((model, high_db)) = cache.load(&key) {
+                    if let Some((model, high_db, content)) = cache.load(&key) {
                         return Ok(Report {
                             model,
                             high_db,
                             upscaled: is_upscaled(high_db),
+                            content,
                             cached: true,
                             ..Report::empty()
                         });
@@ -202,7 +231,7 @@ impl Scan {
                         return Err("grain file changed during scan".into());
                     }
                     // A read-only/full cache cannot affect playback or discard the measurement.
-                    let _ = cache.save(&key, &report.model, report.high_db);
+                    let _ = cache.save(&key, &report.model, report.high_db, report.content);
                     Ok(report)
                 })()
                 .map(|mut r: Report| {
@@ -332,6 +361,15 @@ impl Owned {
             .ok()
             .flatten()
     }
+    /// The keyframe's anime-or-film measures; `None` when it has too few lit samples to judge.
+    fn content(&self) -> Option<kind::Frame> {
+        kind::measure(
+            &self.planes[0],
+            self.width,
+            self.height,
+            f64::from(1u32 << (self.depth - 8)),
+        )
+    }
     fn borrowed(&self) -> grain::Frame<'_> {
         grain::Frame {
             planes: std::array::from_fn(|p| grain::Plane {
@@ -451,6 +489,7 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
         .map_err(|e| e.to_string())?;
     check(cancel)?;
     let high_db = median(frames.iter().filter_map(Owned::high_band_db).collect());
+    let content_frames: Vec<kind::Frame> = frames.iter().filter_map(Owned::content).collect();
     Ok(Report {
         model,
         high_db,
@@ -458,6 +497,8 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
         elapsed: started.elapsed(),
         cached: false,
         timestamps,
+        content: kind::classify(&content_frames),
+        content_frames,
     })
 }
 #[cfg(test)]

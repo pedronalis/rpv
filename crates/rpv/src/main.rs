@@ -1006,6 +1006,7 @@ impl App {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
             gpu.set_upscaled_master(false);
+            gpu.set_content(rpv::neural::Content::Unknown);
             gpu.neural_new_file();
         }
         let Some(p) = self.playback.take() else {
@@ -1412,6 +1413,7 @@ impl App {
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
             gpu.set_upscaled_master(media.upscaled_master());
+            gpu.set_content(media.content());
             let held = self.paused || self.preroll;
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
