@@ -532,6 +532,8 @@ fn edge_off_on_pair_is_dumped_from_the_engine() {
         for on in [false, true] {
             let mut s = settings([width, height], depth, false);
             s.dering = true;
+            // Guided chroma on in both, as in the owner's settings: only the edge switch differs.
+            s.chroma_guided = true;
             s.edge = on;
             s.dither = true;
             let ratio = (2560.0 / f64::from(width)).min(1440.0 / f64::from(height));
