@@ -7,6 +7,8 @@ use ash::vk;
 use std::sync::Arc;
 // Append after the 256-word PQ table; the existing parameter ABI stays intact.
 const COMPRESSION_WORD: usize = 832;
+/// Eight floor words of the grain guard, in a gap of the legacy parameter block that no stage uses.
+const GUARD_FLOOR: usize = 296;
 const GRAIN_PARAMS: usize = 840;
 const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
 pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
@@ -183,7 +185,7 @@ pub struct Pipeline {
     buffers: Vec<Buffer>,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 17],
+    pipelines: [vk::Pipeline; 18],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -194,6 +196,8 @@ pub struct Pipeline {
     compression: rpv_image::restore::level::State,
     /// Per frame: the file has a measured grain model (narrower contour cleanup limits).
     dering_grain: bool,
+    /// Per frame: the file's flat-area floor is not all zeros (the guard has work to do).
+    guard_floor: bool,
     /// The network of the neural stage and the source frame whose output it holds.
     neural: Option<Box<dyn NeuralNet>>,
     neural_valid: Option<u64>,
@@ -242,7 +246,7 @@ impl Pipeline {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 17],
+            pipelines: [vk::Pipeline::null(); 18],
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; parameter_count],
@@ -252,6 +256,7 @@ impl Pipeline {
             upload_capacity,
             compression: Default::default(),
             dering_grain: false,
+            guard_floor: false,
             neural: None,
             neural_valid: None,
             neural_pending: None,
@@ -732,6 +737,11 @@ impl Pipeline {
             let neural_pre = self.plan.neural().then(|| shader!("production-pass-15"));
             let neural_post =
                 (self.plan.neural() && !self.plan.edge()).then(|| shader!("production-pass-16"));
+            let guard = self
+                .plan
+                .settings
+                .guard
+                .then(|| shader!("production-pass-17"));
             for (index, bytes) in [
                 conversion,
                 shader!("production-pass-1"),
@@ -749,7 +759,7 @@ impl Pipeline {
             ]
             .into_iter()
             .map(Some)
-            .chain([edge_luma, edge_convert, neural_pre, neural_post])
+            .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
             .enumerate()
             {
                 let Some(bytes) = bytes else { continue };
@@ -785,24 +795,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(150),
+                    .descriptor_count(156),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(72),
+                    .descriptor_count(76),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(18),
+                    .descriptor_count(19),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(18)
+                    .max_sets(19)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 18]),
+                    .set_layouts(&[self.descriptor_layout; 19]),
             )?;
         }
         Ok(())
@@ -1012,16 +1022,42 @@ impl Pipeline {
     fn denoise_active(&self) -> bool {
         self.plan.settings.denoise && self.plan.restore_bytes() != 0
     }
+    /// The grain guard needs a measured floor and an earlier luma stage in this very frame:
+    /// the decoded picture alone has nothing to be guarded against.
+    fn guard_active(&self) -> bool {
+        self.plan.settings.guard
+            && self.guard_floor
+            && self.plan.restore_bytes() != 0
+            && (self.clean_active()
+                || self.neural_on()
+                || self.dering_active()
+                || self.denoise_active())
+    }
+    /// The per-file flat-area texture floor of the grain guard, in eight-bit codes. Set before
+    /// `prepare_frame`, which publishes it with the other parameter words; all zeros (or
+    /// a key that is off) leaves the guard out of the frame.
+    pub fn set_guard_floor(&mut self, floor: &[f64; 8]) {
+        for (word, value) in self.params[GUARD_FLOOR..GUARD_FLOOR + 8]
+            .iter_mut()
+            .zip(floor)
+        {
+            *word = (*value as f32).to_bits();
+        }
+        self.guard_floor = floor.iter().any(|v| *v != 0.0);
+    }
     fn restore_flags(&mut self) {
         let active = self.restore_active();
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
             | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
-        // Bit 2: the restored luma sits in compact region 0 (deband, noise reducer or
+        // Bit 2: the restored luma sits in compact region 0 (deband, guard, noise reducer or
         // contour last).
-        self.params[835] |=
-            u32::from(self.params[835] & 1 != 0 || self.dering_active() || self.denoise_active())
-                << 2;
+        self.params[835] |= u32::from(
+            self.params[835] & 1 != 0
+                || self.dering_active()
+                || self.denoise_active()
+                || self.guard_active(),
+        ) << 2;
         self.params[837] = u32::from(
             (active || self.plan.edge())
                 && self.plan.settings.chroma_guided
@@ -1029,12 +1065,13 @@ impl Pipeline {
                 && matches!(s.depth, 8 | 10)
                 && s.packing != Packing::Gbr,
         );
-        // Stages run cleanup, contour, noise reducer, deband. The last active one writes
-        // region 0 and each earlier one the other region, so two regions serve all four.
+        // Stages run cleanup, contour, noise reducer, guard, deband. The last active one writes
+        // region 0 and each earlier one the other region, so two regions serve all five.
         let stages = [
             self.clean_active() || self.neural_on(),
             self.dering_active(),
             self.denoise_active(),
+            self.guard_active(),
             self.params[835] & 1 != 0,
         ];
         let count = stages.iter().filter(|on| **on).count();
@@ -1042,15 +1079,25 @@ impl Pipeline {
             let before = stages[..index].iter().filter(|on| **on).count();
             u32::from((count - before) % 2 == 0)
         };
-        // Bit 0: a compact luma stage precedes deband (contour or noise reducer); bit 2 is
-        // the region of the one nearest to it. Bits 4 and 5 serve the noise reducer: the
-        // contour's own region and whether it ran.
-        self.params[838] = u32::from(stages[1] || stages[2])
+        // Bit 0: a compact luma stage precedes deband (contour, noise reducer or guard); bit 2
+        // is the region of the one nearest to it. Bits 4 and 5 serve the stages after the
+        // contour: its own region and whether it ran. Bits 6 and 7 do the same for the noise
+        // reducer, which the guard reads.
+        let last = if stages[3] {
+            3
+        } else if stages[2] {
+            2
+        } else {
+            1
+        };
+        self.params[838] = u32::from(stages[1] || stages[2] || stages[3])
             | (u32::from(stages[1] && self.dering_grain) << 1)
-            | (region(if stages[2] { 2 } else { 1 }) << 2)
+            | (region(last) << 2)
             | (region(0) << 3)
             | (region(1) << 4)
-            | (u32::from(stages[1]) << 5);
+            | (u32::from(stages[1]) << 5)
+            | (region(2) << 6)
+            | (u32::from(stages[2]) << 7);
     }
     fn descriptors(&self) {
         let dummy = self.images[0].view;
@@ -1058,7 +1105,7 @@ impl Pipeline {
             views: [dummy; 3],
             layout: vk::ImageLayout::GENERAL,
         });
-        for mode in 0..if self.plan.neural() { 17 } else { 15 } {
+        for mode in (0..if self.plan.neural() { 17 } else { 15 }).chain([17]) {
             self.write_set(mode, self.sets[mode], source, 2);
         }
     }
@@ -1210,11 +1257,15 @@ impl Pipeline {
                     self.stage(cb, 9, extent);
                 }
                 if self.dering_active() {
-                    // Handing over to the noise reducer needs its own output region.
-                    self.stage(cb, if self.denoise_active() { 12 } else { 10 }, extent);
+                    // Handing over to a later stage needs the contour's own output region.
+                    let follows = self.denoise_active() || self.guard_active();
+                    self.stage(cb, if follows { 12 } else { 10 }, extent);
                 }
                 if self.denoise_active() {
                     self.stage(cb, 11, extent);
+                }
+                if self.guard_active() {
+                    self.stage(cb, 17, extent);
                 }
                 if self.plan.settings.deband.enabled && self.restore_active() {
                     self.stage(cb, 8, extent);
@@ -1438,8 +1489,8 @@ impl Pipeline {
         let mut writes: Vec<_> = (14..17)
             .map(|set| (self.sets[set], 12, &hold_info))
             .collect();
-        writes.push((self.sets[17], 12, &hold_info));
-        writes.push((self.sets[17], 11, &input_info));
+        writes.push((self.sets[18], 12, &hold_info));
+        writes.push((self.sets[18], 11, &input_info));
         let writes: Vec<_> = writes
             .into_iter()
             .map(|(set, binding, info)| {
@@ -1454,7 +1505,7 @@ impl Pipeline {
         let dummy = self.images[0].view;
         self.write_set(
             15,
-            self.sets[17],
+            self.sets[18],
             SourceViews {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
@@ -1523,7 +1574,7 @@ impl Pipeline {
             }
             Input::Retained => return Err(Error::Invalid("slicing needs the next frame")),
         };
-        self.write_set(15, self.sets[17], source, upload);
+        self.write_set(15, self.sets[18], source, upload);
         Ok(())
     }
     /// Records one slice of the network for the next frame; the first also converts its planes
@@ -1542,7 +1593,7 @@ impl Pipeline {
     ) -> Result<()> {
         if first {
             let extent = self.plan.settings.source.extent;
-            unsafe { self.stage_with(cb, 15, self.sets[17], extent) };
+            unsafe { self.stage_with(cb, 15, self.sets[18], extent) };
         }
         let net = self
             .neural
@@ -1956,9 +2007,9 @@ mod tests {
             buffers: vec![],
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 17],
+            pipelines: [vk::Pipeline::null(); 18],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 18],
+            sets: vec![vk::DescriptorSet::null(); 19],
             params: vec![],
             source: None,
             allocated: 0,
@@ -1966,6 +2017,7 @@ mod tests {
             upload_capacity: 0,
             compression: Default::default(),
             dering_grain: false,
+            guard_floor: false,
             neural: None,
             neural_valid: None,
             neural_pending: None,
@@ -2195,6 +2247,116 @@ mod tests {
         BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
+    fn guard_follows_the_noise_reducer_and_needs_the_key_a_floor_and_an_earlier_luma_stage() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        let q = Some(rpv_image::restore::level::Quantizer::h26x(
+            rpv_image::restore::level::Codec::Hevc,
+            40,
+        ));
+        for (key, floor) in [(true, true), (true, false), (false, true), (false, false)] {
+            p.set_guard_floor(&if floor { [1.5; 8] } else { [0.0; 8] });
+            for mask in 0..16_u32 {
+                let (clean, dering, denoise, deband) =
+                    (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+                let mut s = p.plan.settings.clone();
+                s.guard = key;
+                s.clean = clean;
+                s.dering = dering;
+                s.denoise = denoise;
+                s.deband.enabled = deband;
+                p.plan = Plan::new(s, 0).unwrap();
+                for q in [None, q] {
+                    p.prepare_compression(1, q, 0.0);
+                    p.restore_flags();
+                    let c = p.clean_active();
+                    let d = deband && p.restore_active();
+                    let guard = key && floor && (c || dering || denoise);
+                    assert_eq!(p.guard_active(), guard, "mask {mask}");
+                    // (stage, mode) in order; the contour takes mode 12 when a stage follows it.
+                    let mut chain = vec![];
+                    if c {
+                        chain.push(9);
+                    }
+                    if dering {
+                        chain.push(if denoise || guard { 12 } else { 10 });
+                    }
+                    if denoise {
+                        chain.push(11);
+                    }
+                    if guard {
+                        chain.push(17);
+                    }
+                    if d {
+                        chain.push(8);
+                    }
+                    // The last stage writes region 0 and neighbours alternate.
+                    let region = |mode: u32| {
+                        let at = chain.iter().position(|m| *m == mode).unwrap();
+                        u32::from((chain.len() - 1 - at) % 2 == 1)
+                    };
+                    let word = p.params[838];
+                    assert_eq!(word & 1, u32::from(dering || denoise || guard));
+                    assert_eq!(word >> 5 & 1, u32::from(dering));
+                    assert_eq!(word >> 7 & 1, u32::from(denoise));
+                    if guard {
+                        // Deband and the conversion read the guard, the last stage before them.
+                        assert_eq!(word >> 2 & 1, region(17));
+                    } else if denoise {
+                        assert_eq!(word >> 2 & 1, region(11));
+                    }
+                    if denoise {
+                        assert_eq!(word >> 6 & 1, region(11));
+                    }
+                    if c {
+                        assert_eq!(word >> 3 & 1, region(9));
+                    }
+                    if dering {
+                        assert_eq!(
+                            word >> 4 & 1,
+                            region(if denoise || guard { 12 } else { 10 })
+                        );
+                    }
+                    // The guard reads the stage before it and writes a region of its own.
+                    if guard && chain.len() > 1 {
+                        let at = chain.iter().position(|m| *m == 17).unwrap();
+                        assert_ne!(region(17), region(chain[at - 1]));
+                    }
+                    assert_eq!(
+                        p.params[835] >> 2 & 1,
+                        u32::from(!chain.is_empty() && (d || dering || denoise || guard))
+                    );
+                    let mut expected: Vec<_> = chain
+                        .iter()
+                        .map(|m| vk::Pipeline::from_raw(u64::from(*m) + 1))
+                        .collect();
+                    expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                    BINDS.with(|v| v.borrow_mut().clear());
+                    unsafe {
+                        p.record_video(vk::CommandBuffer::null()).unwrap();
+                    }
+                    BINDS.with(|v| {
+                        assert_eq!(*v.borrow(), expected, "mask {mask} q {}", q.is_some())
+                    });
+                }
+            }
+        }
+        // The floor words are the eight values as single floats, in the gap after word 295.
+        p.set_guard_floor(&[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]);
+        for (i, v) in [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0].iter().enumerate() {
+            assert_eq!(f32::from_bits(p.params[GUARD_FLOOR + i]), *v);
+        }
+        assert!(
+            p.params[GUARD_FLOOR + 8..GUARD_FLOOR + 40]
+                .iter()
+                .all(|w| *w == 0)
+        );
+    }
+    #[test]
     fn edge_stage_replaces_the_conversion_and_the_scaler_reads_twice_the_source() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
@@ -2404,7 +2566,7 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..13 {
+        for mode in 0..18 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
@@ -2440,7 +2602,7 @@ mod tests {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
-        for mode in 0..13 {
+        for mode in 0..18 {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [8, 8]);
             }
@@ -2448,7 +2610,7 @@ mod tests {
         BINDS.with(|calls| {
             assert_eq!(
                 *calls.borrow(),
-                (1..=13).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
+                (1..=18).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
             )
         });
     }

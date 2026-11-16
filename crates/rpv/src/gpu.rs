@@ -96,6 +96,7 @@ pub struct Gpu {
     quality_int8: bool,
     quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
+    quality_grain_floor: [f64; 8],
     /// The file is an upscaled master (background scan); set per file like the grain model.
     quality_upscaled_master: bool,
     /// The file's anime-or-film verdict from the background scan (unknown until it answers).
@@ -182,6 +183,7 @@ impl Gpu {
         clean: bool,
         dering: bool,
         denoise: bool,
+        grain_guard: bool,
         edge_upscale: bool,
         neural: rpv::neural::NeuralKey,
         grain: bool,
@@ -468,6 +470,7 @@ impl Gpu {
                 clean,
                 dering,
                 denoise,
+                grain_guard,
                 edge_upscale,
                 neural,
                 grain,
@@ -478,6 +481,7 @@ impl Gpu {
             quality_int8,
             quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
+            quality_grain_floor: [0.0; 8],
             quality_upscaled_master: false,
             quality_content: rpv::neural::Content::Unknown,
             quality_edge_blocked: None,

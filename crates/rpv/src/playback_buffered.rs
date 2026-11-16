@@ -92,6 +92,7 @@ impl Drop for Pump {
 pub struct Playback {
     grain_scan: Option<crate::grain_scan::Scan>,
     grain_model: Option<rpv_image::restore::grain::Model>,
+    grain_floor: [f64; 8],
     /// The scan's mark: the file was enlarged before it was encoded.
     upscaled_master: bool,
     /// The scan's verdict on anime or film; unknown until it answers.
@@ -130,6 +131,7 @@ impl Playback {
         Self {
             grain_scan: None,
             grain_model: None,
+            grain_floor: [0.0; 8],
             upscaled_master: false,
             content: crate::neural::Content::Unknown,
             anime_shelf: false,
@@ -161,6 +163,7 @@ impl Playback {
     pub fn start_grain_scan(&mut self, path: &Path, cache: std::path::PathBuf) {
         self.grain_scan = None;
         self.grain_model = None;
+        self.grain_floor = [0.0; 8];
         self.upscaled_master = false;
         self.content = crate::neural::Content::Unknown;
         self.anime_shelf = crate::neural::on_anime_shelf(path);
@@ -173,6 +176,7 @@ impl Playback {
             self.upscaled_master = report.upscaled;
             self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
             self.grain_model = Some(report.model);
+            self.grain_floor = report.floor;
             return;
         }
         self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
@@ -185,9 +189,14 @@ impl Playback {
                 self.upscaled_master = report.upscaled;
                 self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
                 self.grain_model = Some(report.model);
+                self.grain_floor = report.floor;
             }
         }
         self.grain_model.as_ref()
+    }
+    /// The scan's flat-area texture floor; zeros until the scan finishes. Read after `grain_model`.
+    pub fn grain_floor(&self) -> [f64; 8] {
+        self.grain_floor
     }
     /// Arrives with the grain model, when the background scan finishes; false until then.
     pub fn upscaled_master(&self) -> bool {

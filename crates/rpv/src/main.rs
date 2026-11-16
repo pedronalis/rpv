@@ -20,6 +20,7 @@ struct Opts {
     image_clean: Option<bool>,
     image_dering: Option<bool>,
     image_denoise: Option<bool>,
+    image_grain_guard: Option<bool>,
     image_edge_upscale: Option<bool>,
     image_neural: Option<rpv::neural::NeuralKey>,
     image_grain: Option<bool>,
@@ -81,6 +82,7 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_clean = opts.image_clean.unwrap_or(false);
         settings.image_dering = opts.image_dering.unwrap_or(false);
         settings.image_denoise = opts.image_denoise.unwrap_or(false);
+        settings.image_grain_guard = opts.image_grain_guard.unwrap_or(false);
         settings.image_edge_upscale = opts.image_edge_upscale.unwrap_or(false);
         settings.image_neural = opts.image_neural.unwrap_or_default();
         settings.image_grain = opts.image_grain.unwrap_or(false);
@@ -100,6 +102,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_clean: None,
         image_dering: None,
         image_denoise: None,
+        image_grain_guard: None,
         image_edge_upscale: None,
         image_neural: None,
         image_grain: None,
@@ -161,6 +164,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-denoise" => {
                 opts.image_quality = Some(true);
                 opts.image_denoise = Some(true);
+            }
+            "--image-grain-guard" => {
+                opts.image_quality = Some(true);
+                opts.image_grain_guard = Some(true);
             }
             "--hwdec=auto" => opts.hwdec = Some(true),
             "--hwdec=no" => opts.hwdec = Some(false),
@@ -1005,6 +1012,7 @@ impl App {
     fn close_media(&mut self) {
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
+            gpu.set_grain_floor([0.0; 8]);
             gpu.set_upscaled_master(false);
             gpu.set_content(rpv::neural::Content::Unknown);
             gpu.neural_new_file();
@@ -1142,6 +1150,7 @@ impl App {
                     self.settings.image_clean,
                     self.settings.image_dering,
                     self.settings.image_denoise,
+                    self.settings.image_grain_guard,
                     self.settings.image_edge_upscale,
                     self.settings.image_neural,
                     self.settings.image_grain,
@@ -1412,6 +1421,7 @@ impl App {
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
+            gpu.set_grain_floor(media.grain_floor());
             gpu.set_upscaled_master(media.upscaled_master());
             gpu.set_content(media.content());
             let held = self.paused || self.preroll;
@@ -2280,6 +2290,7 @@ impl ApplicationHandler for App {
             self.settings.image_clean,
             self.settings.image_dering,
             self.settings.image_denoise,
+            self.settings.image_grain_guard,
             self.settings.image_edge_upscale,
             self.settings.image_neural,
             self.settings.image_grain,
@@ -2704,6 +2715,23 @@ mod subtitle_clock_tests {
         assert!(!run_settings(file.clone(), &opts).image_denoise);
         let opts = parse_args_from(["m.mkv"].map(str::to_owned).into_iter()).unwrap();
         assert!(run_settings(file, &opts).image_denoise);
+    }
+    #[test]
+    fn grain_guard_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {
+        let opts = parse_args_from(
+            ["--image-grain-guard", "m.mkv"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        let s = run_settings(Default::default(), &opts);
+        assert!(s.image_quality && s.image_grain_guard && !s.image_denoise && !s.image_deband);
+        let file = rpv::settings::Settings::parse("image-grain-guard=yes\nimage-quality=yes");
+        let opts =
+            parse_args_from(["--duration", "1", "m.mkv"].map(str::to_owned).into_iter()).unwrap();
+        assert!(!run_settings(file.clone(), &opts).image_grain_guard);
+        let opts = parse_args_from(["m.mkv"].map(str::to_owned).into_iter()).unwrap();
+        assert!(run_settings(file, &opts).image_grain_guard);
     }
     #[test]
     fn without_a_file_the_player_opens_on_the_start_screen_and_its_keys() {

@@ -98,7 +98,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/denoise.wgsl");
     let denoise = shader_source::with_denoise(&production);
-    for mode in [11, 12] {
+    for mode in [11, 12, 17] {
         compile(
             &shader_source::specialized(&denoise, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),

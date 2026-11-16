@@ -13,6 +13,8 @@ pub struct Options {
     pub clean: bool,
     pub dering: bool,
     pub denoise: bool,
+    /// The grain guard stage (`image-grain-guard`); the floor it uses is per file.
+    pub grain_guard: bool,
     /// Edge-directed 2x luma enlargement before the scaler, where it applies.
     pub edge_upscale: bool,
     /// The neural stage key; what it does per picture is `neural::decide`.
@@ -28,6 +30,7 @@ impl Default for Options {
             clean: false,
             dering: false,
             denoise: false,
+            grain_guard: false,
             edge_upscale: false,
             neural: Default::default(),
             grain: false,
@@ -45,6 +48,9 @@ pub struct Key {
     /// The file has a measured grain model: the contour cleanup then limits itself to
     /// -6/+2 codes. Per frame, so it lives here and not in `Settings`.
     pub grain_model: bool,
+    /// The file's flat-area texture floor for the grain guard (zeros: none measured, or the
+    /// key is off). Per frame like the grain model, so a late scan redraws the picture.
+    pub grain_floor: [f64; 8],
     /// The edge key is on (`Options::edge_upscale`).
     pub edge_upscale: bool,
     /// The file is a master enlarged before encoding (background scan). It arrives after
@@ -283,6 +289,7 @@ pub fn request_with(
         overlay,
         grain: Vec::new(),
         grain_model: false,
+        grain_floor: [0.0; 8],
         edge_upscale: options.edge_upscale,
         upscaled_master: false,
         settings: Settings {
@@ -309,6 +316,7 @@ pub fn request_with(
             clean: options.clean,
             dering: options.dering,
             denoise: options.denoise,
+            guard: options.grain_guard,
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,

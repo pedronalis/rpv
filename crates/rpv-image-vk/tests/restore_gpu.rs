@@ -25,6 +25,8 @@ mod contour;
 mod denoise;
 #[path = "restore/edge.rs"]
 mod edge;
+#[path = "restore/guard.rs"]
+mod guard;
 #[path = "restore/legacy.rs"]
 mod legacy;
 #[path = "restore/neural.rs"]
@@ -562,6 +564,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         clean: false,
         dering: false,
         denoise: false,
+        guard: false,
         edge: false,
         neural: false,
         chroma_guided: false,
@@ -641,6 +644,19 @@ fn run_grained(
     quantizer: Option<restore::level::Quantizer>,
     grain: (Option<&restore::grain::Model>, bool),
 ) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_floored(ctx, s, bytes, seed, native, quantizer, grain, &[0.0; 8])
+}
+#[allow(clippy::too_many_arguments)]
+fn run_floored(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+    grain: (Option<&restore::grain::Model>, bool),
+    floor: &[f64; 8],
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
     let (model, stream_grain) = grain;
     let images = if native {
         upload(ctx.clone(), bytes, s.source.depth, s.source.extent)
@@ -670,6 +686,7 @@ fn run_grained(
     }
     assert_eq!(p.compression_strength(), 0.0);
     let allocation = p.allocated_bytes();
+    p.set_guard_floor(floor);
     unsafe {
         p.prepare_frame(Input::Retained, seed, quantizer, 0.0, model.is_some())
             .unwrap();

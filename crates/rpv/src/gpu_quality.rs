@@ -760,6 +760,10 @@ impl Gpu {
         self.quality_grain_model = model;
     }
 
+    pub fn set_grain_floor(&mut self, floor: [f64; 8]) {
+        self.quality_grain_floor = floor;
+    }
+
     pub fn set_upscaled_master(&mut self, marked: bool) {
         self.quality_upscaled_master = marked;
     }
@@ -865,6 +869,12 @@ impl Gpu {
             .quality_grain_model
             .as_ref()
             .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
+        // Zeros when the key is off, so nothing downstream sees a floor it must not use.
+        key.grain_floor = if self.quality_options.grain_guard {
+            self.quality_grain_floor
+        } else {
+            [0.0; 8]
+        };
         let replace = self
             .quality
             .as_ref()
@@ -968,6 +978,7 @@ impl Gpu {
                     }),
                 }
             };
+            q.pipeline.set_guard_floor(&key.grain_floor);
             if let Err(e) = unsafe {
                 q.pipeline.prepare_frame(
                     input,

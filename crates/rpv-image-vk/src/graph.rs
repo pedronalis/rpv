@@ -39,6 +39,9 @@ pub struct Settings {
     pub dering: bool,
     /// Light noise reducer on the luma plane, after cleanup and contour, before deband.
     pub denoise: bool,
+    /// Grain guard after the luma stages: the file's own flat-area texture is kept. The
+    /// per-file floor it needs is frame data, not a setting.
+    pub guard: bool,
     /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources, with or without
     /// the guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
     pub edge: bool,
@@ -122,7 +125,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.scaler_source[0] != self.settings.output[0];
         match mode {
-            0 | 8..=16 => (0, 0),
+            0 | 8..=17 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -384,6 +387,7 @@ fn restore_bytes(settings: &Settings) -> u64 {
         * if u64::from(clean)
             + u64::from(dering)
             + u64::from(settings.denoise)
+            + u64::from(settings.guard && (clean || dering || settings.denoise))
             + u64::from(settings.deband.enabled)
             >= 2
         {
@@ -474,6 +478,7 @@ pub(crate) mod tests {
             clean: false,
             dering: false,
             denoise: false,
+            guard: false,
             edge: false,
             neural: false,
             chroma_guided: false,
@@ -673,6 +678,35 @@ pub(crate) mod tests {
             assert!(p.nominal_bytes() <= BUDGET);
             assert!(p.float_extents.len() <= 2);
         }
+    }
+    #[test]
+    fn guard_needs_no_region_alone_and_the_second_one_after_any_luma_stage() {
+        let source = [3840, 2160];
+        let single = 4 * u64::from(source[0] / 2) * u64::from(source[1] + source[1] / 2);
+        for (clean, dering, denoise, deband, regions) in [
+            (false, false, false, false, 0),
+            (false, false, false, true, 1),
+            (true, false, false, false, 2),
+            (false, true, false, false, 2),
+            (false, false, true, false, 2),
+            (true, true, true, true, 2),
+        ] {
+            let mut s = settings(source, [2560, 1440]);
+            s.guard = true;
+            s.clean = clean;
+            s.dering = dering;
+            s.denoise = denoise;
+            s.deband.enabled = deband;
+            let p = Plan::new(s, 24_883_200).unwrap();
+            assert_eq!(p.restore_bytes(), single * regions);
+            assert!(p.nominal_bytes() <= BUDGET);
+            assert!(p.float_extents.len() <= 2);
+        }
+        // The key alone changes nothing for a source that restores nothing.
+        let mut s = settings(source, [2560, 1440]);
+        let before = Plan::new(s.clone(), 24_883_200).unwrap().restore_bytes();
+        s.guard = true;
+        assert_eq!(Plan::new(s, 24_883_200).unwrap().restore_bytes(), before);
     }
     #[test]
     fn restore_is_compact_and_only_allocated_for_supported_enabled_sources() {

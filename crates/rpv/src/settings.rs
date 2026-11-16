@@ -20,6 +20,7 @@ pub enum Key {
     ImageClean,
     ImageDering,
     ImageDenoise,
+    ImageGrainGuard,
     ImageEdgeUpscale,
     ImageNeural,
     ImageGrain,
@@ -34,7 +35,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 18] = [
+    pub const ALL: [Key; 19] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -42,6 +43,7 @@ impl Key {
         Key::ImageClean,
         Key::ImageDering,
         Key::ImageDenoise,
+        Key::ImageGrainGuard,
         Key::ImageEdgeUpscale,
         Key::ImageNeural,
         Key::ImageGrain,
@@ -65,6 +67,7 @@ impl Key {
             Key::ImageClean => "image-clean",
             Key::ImageDering => "image-dering",
             Key::ImageDenoise => "image-denoise",
+            Key::ImageGrainGuard => "image-grain-guard",
             Key::ImageEdgeUpscale => "image-edge-upscale",
             Key::ImageNeural => "image-neural",
             Key::ImageGrain => "image-grain",
@@ -127,6 +130,9 @@ pub struct Settings {
     pub image_dering: bool,
     /// Light noise reducer; file only, outside the panel and its restoration row.
     pub image_denoise: bool,
+    /// Grain guard: the cleaners keep the file's own flat-area texture; file only, outside the
+    /// panel and its restoration row.
+    pub image_grain_guard: bool,
     /// Edge-directed 2x luma enlargement; file only, outside the panel and its restoration row.
     pub image_edge_upscale: bool,
     /// Neural restoration; file only, outside the panel and its restoration row.
@@ -160,6 +166,7 @@ impl Default for Settings {
             image_clean: false,
             image_dering: false,
             image_denoise: false,
+            image_grain_guard: false,
             image_edge_upscale: false,
             image_neural: Default::default(),
             image_grain: false,
@@ -229,6 +236,9 @@ impl Settings {
                 Key::ImageClean => s.image_clean = flag(value).unwrap_or(s.image_clean),
                 Key::ImageDering => s.image_dering = flag(value).unwrap_or(s.image_dering),
                 Key::ImageDenoise => s.image_denoise = flag(value).unwrap_or(s.image_denoise),
+                Key::ImageGrainGuard => {
+                    s.image_grain_guard = flag(value).unwrap_or(s.image_grain_guard)
+                }
                 Key::ImageEdgeUpscale => {
                     s.image_edge_upscale = flag(value).unwrap_or(s.image_edge_upscale)
                 }
@@ -297,6 +307,7 @@ impl Settings {
             Key::ImageClean => flag_text(self.image_clean).into(),
             Key::ImageDering => flag_text(self.image_dering).into(),
             Key::ImageDenoise => flag_text(self.image_denoise).into(),
+            Key::ImageGrainGuard => flag_text(self.image_grain_guard).into(),
             Key::ImageEdgeUpscale => flag_text(self.image_edge_upscale).into(),
             Key::ImageNeural => self.image_neural.text().into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
@@ -352,6 +363,7 @@ impl Settings {
             Key::ImageClean => off(self.image_clean),
             Key::ImageDering => off(self.image_dering),
             Key::ImageDenoise => off(self.image_denoise),
+            Key::ImageGrainGuard => off(self.image_grain_guard),
             Key::ImageEdgeUpscale => off(self.image_edge_upscale),
             Key::ImageNeural => self.image_neural as usize,
             Key::ImageGrain => off(self.image_grain),
@@ -385,6 +397,7 @@ impl Settings {
             Key::ImageClean => self.image_clean = on,
             Key::ImageDering => self.image_dering = on,
             Key::ImageDenoise => self.image_denoise = on,
+            Key::ImageGrainGuard => self.image_grain_guard = on,
             Key::ImageEdgeUpscale => self.image_edge_upscale = on,
             Key::ImageNeural => {
                 use crate::neural::NeuralKey::*;
@@ -732,6 +745,41 @@ mod tests {
         }
         assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
         assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageDenoise));
+    }
+    #[test]
+    fn grain_guard_flag_defaults_off_preserves_file_syntax_and_stays_out_of_the_restoration_row() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_grain_guard);
+        assert_eq!(
+            Key::from_name("image-grain-guard"),
+            Some(Key::ImageGrainGuard)
+        );
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-grain-guard = {value} # opt in\nimage-quality=yes\n");
+            assert!(Settings::parse(&text).image_grain_guard);
+            let saved = super::rewrite(&text, &[(Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-grain-guard = {value} # opt in\n")));
+            assert!(Settings::parse(&saved).image_grain_guard);
+        }
+        assert!(
+            !Settings::parse(
+                "image-grain-guard=yes\nimage-grain-guard=no\nimage-grain-guard=invalid"
+            )
+            .image_grain_guard
+        );
+        // The row reads and writes exactly its own four keys.
+        let all = "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\nimage-chroma-guided=yes\n";
+        for guard in ["", "image-grain-guard=yes\n"] {
+            let mut s = Settings::parse(&format!("{all}{guard}"));
+            assert_eq!(s.active(Key::ImageDeband), 0);
+            let guard_on = s.image_grain_guard;
+            s.choose(Key::ImageDeband, 2);
+            assert_eq!(s.image_grain_guard, guard_on);
+            s.choose(Key::ImageDeband, 0);
+            assert_eq!(s.image_grain_guard, guard_on);
+        }
+        assert_eq!(Settings::written(Key::ImageDeband).len(), 4);
+        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageGrainGuard));
     }
     #[test]
     fn grain_flag_is_opt_in_and_preserves_file_syntax() {
