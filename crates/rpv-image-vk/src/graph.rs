@@ -39,8 +39,8 @@ pub struct Settings {
     pub dering: bool,
     /// Light noise reducer on the luma plane, after cleanup and contour, before deband.
     pub denoise: bool,
-    /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources without the
-    /// guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
+    /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources, with or without
+    /// the guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
     pub edge: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
@@ -170,8 +170,7 @@ impl Plan {
             && (s.subsampling != [1, 1]
                 || !matches!(s.depth, 8 | 10)
                 || s.packing == Packing::Gbr
-                || matches!(settings.color.transfer, 16 | 18)
-                || settings.chroma_guided)
+                || matches!(settings.color.transfer, 16 | 18))
         {
             return Err(Error::Invalid("edge stage source"));
         }
@@ -657,10 +656,14 @@ pub(crate) mod tests {
         let mut s = settings([1920, 1080], [5120, 2880]);
         s.edge = true;
         assert!(Plan::new(s, 3_110_400).is_err());
+        // The guided chroma runs inside the stage.
+        let mut s = settings([1280, 720], [2560, 1440]);
+        s.chroma_guided = true;
+        s.edge = true;
+        assert!(Plan::new(s, 1_382_400).is_ok());
         // Sources the stage does not serve.
         for change in [
             (|s: &mut Settings| s.source.subsampling = [0, 0]) as fn(&mut Settings),
-            |s| s.chroma_guided = true,
             |s| s.source.packing = Packing::Gbr,
             |s| s.color.transfer = 16,
         ] {

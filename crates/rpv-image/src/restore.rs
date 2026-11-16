@@ -1,7 +1,7 @@
 //! Source-resolution restoration in encoded code units (before chroma reconstruction).
 use crate::{Error, Result};
 mod chroma;
-pub use chroma::chroma_guided;
+pub use chroma::{chroma_guided, chroma_guided_at};
 mod denoise;
 pub use denoise::denoise;
 mod dering;

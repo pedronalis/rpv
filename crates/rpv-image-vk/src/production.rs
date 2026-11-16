@@ -942,7 +942,7 @@ impl Pipeline {
             u32::from(self.params[835] & 1 != 0 || self.dering_active() || self.denoise_active())
                 << 2;
         self.params[837] = u32::from(
-            active
+            (active || self.plan.edge())
                 && self.plan.settings.chroma_guided
                 && s.subsampling == [1, 1]
                 && matches!(s.depth, 8 | 10)

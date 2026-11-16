@@ -263,6 +263,85 @@ fn edge_picture_matches_the_reference_conversion_and_keeps_the_chroma() {
 
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
+fn edge_with_guided_chroma_matches_the_guided_reference_at_the_enlarged_positions() {
+    let Some(ctx) = guarded_device(
+        "edge::edge_with_guided_chroma_matches_the_guided_reference_at_the_enlarged_positions",
+    ) else {
+        return;
+    };
+    let extent = [61_u32, 47];
+    let twice = extent.map(|n| n * 2);
+    let codes = fixture("lines");
+    let luma8: Vec<u8> = codes.iter().map(|&v| v as u8).collect();
+    let (cw, ch) = (
+        extent[0].div_ceil(2) as usize,
+        extent[1].div_ceil(2) as usize,
+    );
+    // Chroma edges that do not line up with the luma edges, so the guide changes the result.
+    let cb: Vec<f64> = (0..cw * ch)
+        .map(|i| 90.0 + 70.0 * f64::from(u8::from(((i % cw) / 3 + (i / cw) / 2) % 2 == 0)))
+        .collect();
+    let cr: Vec<f64> = (0..cw * ch)
+        .map(|i| 200.0 - 80.0 * f64::from(u8::from(((i % cw) / 2 + (i / cw) / 3) % 2 == 0)))
+        .collect();
+    let mut bytes = luma8.clone();
+    for i in 0..cw * ch {
+        bytes.extend([cb[i] as u8, cr[i] as u8]);
+    }
+    let mut guided = edge_settings(extent, 8, true);
+    guided.chroma_guided = true;
+    let location = guided.color.chroma_location.unwrap();
+    let on = draw(ctx.clone(), guided, &bytes, 1);
+    let plain = draw(ctx.clone(), edge_settings(extent, 8, true), &bytes, 1);
+    // Reference: 4:4:4 at 2x, luma the enlarged plane, chroma the guided reconstruction at
+    // each enlarged pixel centre (source luma position at/2 - 1/4) with that luma as the guide.
+    let big = edi_2x(&codes, extent[0], extent[1]).unwrap();
+    let (tw, th) = (twice[0] as usize, twice[1] as usize);
+    let mut planar: Vec<u8> = big.iter().map(|v| v.round() as u8).collect();
+    for chroma in [&cb, &cr] {
+        for y in 0..th {
+            for x in 0..tw {
+                let v = rpv_image::restore::chroma_guided_at(
+                    chroma,
+                    &codes,
+                    extent,
+                    location,
+                    8,
+                    [x as f64 * 0.5 - 0.25, y as f64 * 0.5 - 0.25],
+                    big[y * tw + x],
+                )
+                .unwrap();
+                planar.push(v.round() as u8);
+            }
+        }
+    }
+    let mut reference_settings = settings(twice, 8, false);
+    reference_settings.source.subsampling = [0, 0];
+    reference_settings.source.packing = Packing::Planar;
+    let reference = draw(ctx.clone(), reference_settings, &planar, 1);
+    let diffs: Vec<u8> = on
+        .encoded
+        .iter()
+        .zip(&reference.encoded)
+        .map(|(a, b)| a.abs_diff(*b))
+        .collect();
+    let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+    let worst = diffs.iter().max().copied().unwrap();
+    let unguided = on
+        .encoded
+        .iter()
+        .zip(&plain.encoded)
+        .filter(|(a, b)| a != b)
+        .count();
+    println!(
+        "edge with guided chroma against the guided reference: mean {mean:.4}, worst {worst} output codes; {unguided} values differ from the unguided stage"
+    );
+    assert!(unguided > 100, "the guide must change the chroma");
+    assert!(worst <= 3 && mean < 0.5, "mean {mean} worst {worst}");
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
 fn edge_off_keeps_the_legacy_bytes_and_cost_is_recorded() {
     let Some(ctx) = guarded_device("edge::edge_off_keeps_the_legacy_bytes_and_cost_is_recorded")
     else {

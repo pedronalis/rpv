@@ -56,8 +56,7 @@ fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
     let supported = s.subsampling == [1, 1]
         && matches!(s.depth, 8 | 10)
         && s.packing != Packing::Gbr
-        && !matches!(settings.color.transfer, 16 | 18)
-        && !settings.chroma_guided;
+        && !matches!(settings.color.transfer, 16 | 18);
     let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
     let one_and_a_half = (0..2).all(|i| out[i] * 2 >= s.visible[i] * 3);
     supported && enlarged && (one_and_a_half || upscaled_master)
