@@ -10,7 +10,7 @@ use rpv_image_vk::{
     production::{DeviceOwner, Input, Pipeline, SourceViews},
 };
 use std::sync::Arc;
-struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool);
+struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool);
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
 unsafe impl DeviceOwner for Owner {
@@ -37,6 +37,9 @@ unsafe impl DeviceOwner for Owner {
     fn fma32_enabled(&self) -> bool {
         self.1
     }
+    fn int8_dot_enabled(&self) -> bool {
+        self.2
+    }
     fn check(&self) -> ImageResult<()> {
         Ok(())
     }
@@ -53,10 +56,11 @@ impl Quality {
         key: &Key,
         upload: u64,
         fma_enabled: bool,
+        int8_enabled: bool,
     ) -> ImageResult<Self> {
         Ok(Self {
             pipeline: Pipeline::new(
-                Arc::new(Owner(ctx, fma_enabled)),
+                Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
                 Plan::new(key.settings.clone(), upload)?,
                 upload,
             )?,
@@ -192,9 +196,10 @@ impl Gpu {
                     );
                 };
                 let fma_enabled = self.quality_fma;
+                let int8_enabled = self.quality_int8;
                 let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
                 let mut built = replace_completed(&mut self.quality, || {
-                    Quality::new(ctx.clone(), &key, upload, fma_enabled)
+                    Quality::new(ctx.clone(), &key, upload, fma_enabled, int8_enabled)
                 });
                 if built.is_err() && key.settings.edge {
                     // The 2x picture did not fit the budget: keep the normal path for this
@@ -203,7 +208,7 @@ impl Gpu {
                         Some((key.settings.source.visible, key.settings.canvas));
                     key.forbid_edge();
                     built = replace_completed(&mut self.quality, || {
-                        Quality::new(ctx, &key, upload, fma_enabled)
+                        Quality::new(ctx, &key, upload, fma_enabled, int8_enabled)
                     });
                 }
                 if let Err(e) = built {
