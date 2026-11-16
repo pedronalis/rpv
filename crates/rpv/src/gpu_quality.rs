@@ -63,6 +63,8 @@ pub(super) struct NeuralState {
     next: Option<Next>,
     next_seen: Option<u64>,
 }
+/// A network plan with its slices.
+type SlicedPlan = (Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>);
 struct Next {
     id: u64,
     cpu: Option<Vec<u8>>,
@@ -123,7 +125,7 @@ impl Quality {
         upload: u64,
         fma_enabled: bool,
         int8_enabled: bool,
-        net: Option<(Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>)>,
+        net: Option<SlicedPlan>,
     ) -> ImageResult<Self> {
         let mut pipeline = Pipeline::new(
             Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
@@ -221,7 +223,7 @@ impl Gpu {
         ctx: &Arc<rpv_vkvideo::DeviceContext>,
         net: Net,
         extent: [u32; 2],
-    ) -> Option<(Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>)> {
+    ) -> Option<SlicedPlan> {
         if let Some((n, e, plan)) = &self.quality_neural.plans
             && (*n, *e) == (net, extent)
         {

@@ -169,6 +169,7 @@ impl Scheduler {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 
@@ -207,7 +208,7 @@ mod tests {
             "the first frame has nothing ahead"
         );
         assert_eq!(s.counts(), (0, 0));
-        assert_eq!(drive(&mut s, 2).unwrap().first, true);
+        assert!(drive(&mut s, 2).unwrap().first);
         assert!(!drive(&mut s, 2).unwrap().first);
         assert_eq!(drive(&mut s, 2).unwrap().steps, 4..6);
         s.completed();
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn pause_with_a_finished_run_keeps_the_output_and_never_recomputes() {
-        let mut s = Scheduler::new(vec![0..3]);
+        let mut s = Scheduler::new(Vec::from([0..3]));
         s.show(1, false);
         drive(&mut s, 2);
         s.completed();
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(s.show(2, false), Shown::Classic);
         assert_eq!(s.counts(), (0, 0));
         // an old finished run never matches a frame of the new position
-        let mut t = Scheduler::new(vec![0..1]);
+        let mut t = Scheduler::new(Vec::from([0..1]));
         t.show(1, false);
         drive(&mut t, 2);
         t.completed();
