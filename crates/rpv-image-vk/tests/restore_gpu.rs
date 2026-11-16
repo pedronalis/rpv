@@ -164,8 +164,12 @@ impl Device {
                 .unwrap()
                 .into_iter()
                 .find(|p| {
-                    instance.get_physical_device_properties(*p).device_type
-                        == vk::PhysicalDeviceType::DISCRETE_GPU
+                    // RPV_RESTORE_CPU_DEVICE: a software renderer checks the picture (never the
+                    // cost) while the card is busy; run it through the CPU guard.
+                    let kind = instance.get_physical_device_properties(*p).device_type;
+                    kind == vk::PhysicalDeviceType::DISCRETE_GPU
+                        || (kind == vk::PhysicalDeviceType::CPU
+                            && std::env::var_os("RPV_RESTORE_CPU_DEVICE").is_some())
                 })
                 .unwrap();
             let family = instance
