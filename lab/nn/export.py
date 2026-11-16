@@ -109,15 +109,21 @@ def build_compact(net, g):
     return g.simple("Add", [up, g.simple("PixelShuffle", [base], "nearest_up", r=r)], "out")
 
 
+def arch_of(config):
+    """`compact` or `spanf3`: a `_qat` type (qat.py) is the same network trained with the int8 simulation."""
+    return config["network_g"]["type"].removesuffix("_qat")
+
+
 def build_net(config):
     """The trainer's own module for a config dict, random weights."""
     cfg = dict(config["network_g"])
-    return ARCHS[cfg.pop("type")](scale=config["scale"], **cfg)
+    del cfg["type"]
+    return ARCHS[arch_of(config)](scale=config["scale"], **cfg)
 
 
 def graph_of(net, config):
     """(ops, tensors) of the inference graph of `net`, the trainer's module in eval mode."""
-    kind, g = config["network_g"]["type"], Graph()
+    kind, g = arch_of(config), Graph()
     net.eval()
     {"spanf3": build_spanf3, "compact": build_compact}[kind](net, g)
     g.ops[-1]["out"] = "output"   # the last op is never read by another op

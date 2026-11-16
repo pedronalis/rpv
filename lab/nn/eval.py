@@ -205,7 +205,7 @@ def load_net(spec, out_dir):
     path = Path(path)
     if path.suffix == ".rpvnn":
         return label or path.stem, rpvnn.read(path)
-    m = re.search(r"rpv-([A-Z])\b", str(path))
+    m = re.search(r"rpv-([A-Z][a-z]?)\b", str(path))
     if not m:
         raise SystemExit(f"{path}: cannot tell the config; keep the checkpoint inside its rpv-<L> folder")
     config = export.load_config(HERE / "configs" / f"{m.group(1)}.yml")
