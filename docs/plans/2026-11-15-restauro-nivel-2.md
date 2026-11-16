@@ -271,3 +271,20 @@ Anime, CRF 28 e 32, contra o clássico:
 - **9C entregue (cf38afc, Sonnet alto; `GATE OK cf38afc` refeito por mim) e revisada (Opus, 16/11): nada a corrigir antes de instalar.** Medida de traço fino e de textura em 6 quadros-chave da varredura (~100 ms por arquivo), veredito anime, filme ou desconhecido no `Report` e no cache (`.grain2` → `.grain3`, entradas antigas nem lidas nem apagadas), travado por arquivo. Calibração em 83 arquivos (`docs/solutions/restauro2-anime-ou-filme.md`): nenhum filme sai como anime; só pela imagem, 13 de 36 animes são reconhecidos (Bokurano 18, Ao Ashi 01 e Black Clover ficam de fora). **Por isso, no commit seguinte (01da4b9, meu):** arquivo sob pasta `anime`/`animes` com varredura "desconhecido" conta como anime (36 de 36 na biblioteca; veredito de filme nunca é trocado) e, da revisão, anime pela imagem pede 3 quadros (arquivo 2160p só dá 2). **Acabamento da 9C:** sem teste do reset da trava ao trocar de arquivo nem da chegada do veredito pela varredura nova (só pelo cache); margem medida no mesmo conjunto da calibração, sem conjunto de fora; a medida roda depois da última checagem de cancelamento; caminho com link simbólico não vê a pasta.
 - **Xid das 10:51:59 liberado pelo Pedro (16/11 12:33, "libera").** Alerta guardado com data, `xid-acknowledged` atualizado, `night.sh` rearmado (fila `Dq G F H Eq`, log antigo em `night-2026-11-16-1115-xid.log`).
 - **Prova de placa das faixas (16/11 ~12:45, e8d9124, recibo `ok 7f1d5233…`): 30 de 30.** `banded == unbanded` no selftest, 1× e 2×, fp32 e int8, na placa real. Custo medido nessa rodada com a máquina em uso: 1× 1920×1080 int8 6,99 ms com o estágio (1,89 sem), 2× 1280×720 int8 16,46 ms só o motor; acima dos 4,35 e 9,99 ms do log do player, anotar e conferir no ritmo. Sem validação de sincronização nesta rodada (segue na lista de acabamento).
+
+### Player inteiro com as faixas (16/11, 12:40–13:00, Hyprland isolado, `bin-faixas` de e8d9124)
+
+Resultados em `/home/pedro/dev/active/rpv/target/restauro2-ritmo/faixas-40/` e `faixas-120/`. Displays acesos e PC em uso; um caso por vez.
+
+| Caso | Rede | Quadros com rede | `nn_late` | Atualizações perdidas | Checker |
+|---|---|---|---|---|---|
+| 1080p 40 s, cache quente | 1×, 3 fatias, 4,35 ms | 949 | 0 | 0 | verde |
+| 1080p 120 s | 1× | 2867 | 0 | 1 (aos 0,4 s) | 1 erro de cadência na partida |
+| 720p 40 s, cache quente | 2×, 6 fatias, 10,00 ms | 936 de 938 | 2 | 70, todas no 1º segundo | 21 erros, todos no 1º segundo |
+| 720p 120 s | 2× | 2845 | 7 | 68 no 1º segundo; depois 3 isoladas (47,7 s, 78,3 s, 79,9 s) e duas paradas de 252 e 104 ms aos 117,7 e 118,6 s | 26 erros |
+| 720p 120 s sem rede | — | — | — | 0 | verde |
+| 1080p e 720p 40 s, cache de shader frio (build novo) | cai: "late 3 frames in a row" | 0 (1080p) | 3 | parada de 0,74 s (1080p) e 1,06 s (720p) na troca de pipeline | vermelho |
+
+Leitura: as faixas fecharam o problema de fundo (a 2× não era nem usada; agora roda 99,8% dos quadros). Sobram dois defeitos de entrada: (1) a medição do plano no worker (35 rodadas inteiras, duas vezes) ocupa a placa por ~0,8 s e a tela perde uma atualização em cada duas nesse intervalo; em 1080p as rodadas de 4,35 ms cabem e nada se perde; (2) com cache de shader frio a troca de pipeline trava a thread de desenho e os três quadros seguintes derrubam a rede para o arquivo. As duas paradas no fim dos 120 s em 720p não têm causa conferida (uma amostra, PC em uso): repetir com o build da correção antes de concluir. A referência 1080p sem rede dos 120 s não rodou (displays apagaram; a guarda cedeu).
+
+**Correção da entrada (2ed675b, Sonnet alto, US$ 2,53; revisão Opus em voo):** custos do plano guardados em `~/.cache/rpv/rede/<chave>.cost1` (chave: hash do modelo, tamanho, precisão, placa, driver) e relidos na abertura seguinte sem medir; atraso só conta para os três quando a rodada do próprio quadro teve todas as atualizações de que precisa, com teto de 48 atrasos seguidos de qualquer tipo. `GATE OK 2ed675b` dito pelo executor; prova de placa pendente (displays apagados, treino usando a placa).
