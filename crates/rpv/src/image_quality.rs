@@ -15,6 +15,8 @@ pub struct Options {
     pub denoise: bool,
     /// Edge-directed 2x luma enlargement before the scaler, where it applies.
     pub edge_upscale: bool,
+    /// The neural stage key; what it does per picture is `neural::decide`.
+    pub neural: crate::neural::NeuralKey,
     pub grain: bool,
     pub chroma_guided: bool,
 }
@@ -27,6 +29,7 @@ impl Default for Options {
             dering: false,
             denoise: false,
             edge_upscale: false,
+            neural: Default::default(),
             grain: false,
             chroma_guided: false,
         }

@@ -1212,6 +1212,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
         Key::Pacing => &["Automático", "Mais próximo"],
         Key::Interp => &["Desligada", "Passo igual", "Câmera", "Tudo"],
+        Key::ImageNeural => &["Desligada", "Automática", "Anime", "Filme"],
     }
 }
 

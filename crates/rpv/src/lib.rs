@@ -6,6 +6,7 @@ pub mod hdr_output;
 pub mod image_quality;
 pub mod interp;
 pub mod motion_path;
+pub mod neural;
 pub mod overlay;
 pub mod pacing;
 pub mod planar;

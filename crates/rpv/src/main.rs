@@ -21,6 +21,7 @@ struct Opts {
     image_dering: Option<bool>,
     image_denoise: Option<bool>,
     image_edge_upscale: Option<bool>,
+    image_neural: Option<rpv::neural::NeuralKey>,
     image_grain: Option<bool>,
     image_chroma_guided: Option<bool>,
     hdr: bool,
@@ -81,6 +82,7 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_dering = opts.image_dering.unwrap_or(false);
         settings.image_denoise = opts.image_denoise.unwrap_or(false);
         settings.image_edge_upscale = opts.image_edge_upscale.unwrap_or(false);
+        settings.image_neural = opts.image_neural.unwrap_or_default();
         settings.image_grain = opts.image_grain.unwrap_or(false);
         settings.image_chroma_guided = opts.image_chroma_guided.unwrap_or(false);
     }
@@ -99,6 +101,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_dering: None,
         image_denoise: None,
         image_edge_upscale: None,
+        image_neural: None,
         image_grain: None,
         image_chroma_guided: None,
         hdr: false,
@@ -145,6 +148,15 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--image-edge-upscale" => {
                 opts.image_quality = Some(true);
                 opts.image_edge_upscale = Some(true);
+            }
+            "--image-neural" => {
+                opts.image_quality = Some(true);
+                opts.image_neural = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::neural::NeuralKey::parse)
+                        .ok_or("--image-neural precisa de off, auto, anime ou film")?,
+                )
             }
             "--image-denoise" => {
                 opts.image_quality = Some(true);
@@ -1129,6 +1141,7 @@ impl App {
                     self.settings.image_dering,
                     self.settings.image_denoise,
                     self.settings.image_edge_upscale,
+                    self.settings.image_neural,
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
                 )
@@ -2264,6 +2277,7 @@ impl ApplicationHandler for App {
             self.settings.image_dering,
             self.settings.image_denoise,
             self.settings.image_edge_upscale,
+            self.settings.image_neural,
             self.settings.image_grain,
             self.settings.image_chroma_guided,
         ) {

@@ -209,6 +209,7 @@ impl Screen {
                     image_dering: false,
                     image_denoise: false,
                     image_edge_upscale: false,
+                    image_neural: Default::default(),
                     image_grain: false,
                     image_chroma_guided: false,
                     hwdec: true,

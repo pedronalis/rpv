@@ -179,6 +179,7 @@ impl Gpu {
         dering: bool,
         denoise: bool,
         edge_upscale: bool,
+        neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -464,6 +465,7 @@ impl Gpu {
                 dering,
                 denoise,
                 edge_upscale,
+                neural,
                 grain,
                 chroma_guided,
                 ..Default::default()

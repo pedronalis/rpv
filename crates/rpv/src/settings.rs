@@ -21,6 +21,7 @@ pub enum Key {
     ImageDering,
     ImageDenoise,
     ImageEdgeUpscale,
+    ImageNeural,
     ImageGrain,
     ImageChromaGuided,
     Hwdec,
@@ -33,7 +34,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 17] = [
+    pub const ALL: [Key; 18] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -42,6 +43,7 @@ impl Key {
         Key::ImageDering,
         Key::ImageDenoise,
         Key::ImageEdgeUpscale,
+        Key::ImageNeural,
         Key::ImageGrain,
         Key::ImageChromaGuided,
         Key::Hwdec,
@@ -64,6 +66,7 @@ impl Key {
             Key::ImageDering => "image-dering",
             Key::ImageDenoise => "image-denoise",
             Key::ImageEdgeUpscale => "image-edge-upscale",
+            Key::ImageNeural => "image-neural",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
             Key::Hwdec => "hwdec",
@@ -126,6 +129,8 @@ pub struct Settings {
     pub image_denoise: bool,
     /// Edge-directed 2x luma enlargement; file only, outside the panel and its restoration row.
     pub image_edge_upscale: bool,
+    /// Neural restoration; file only, outside the panel and its restoration row.
+    pub image_neural: crate::neural::NeuralKey,
     /// Measured grain.
     pub image_grain: bool,
     /// Luma-guided chroma.
@@ -156,6 +161,7 @@ impl Default for Settings {
             image_dering: false,
             image_denoise: false,
             image_edge_upscale: false,
+            image_neural: Default::default(),
             image_grain: false,
             image_chroma_guided: false,
             hwdec: true,
@@ -226,6 +232,10 @@ impl Settings {
                 Key::ImageEdgeUpscale => {
                     s.image_edge_upscale = flag(value).unwrap_or(s.image_edge_upscale)
                 }
+                Key::ImageNeural => {
+                    s.image_neural =
+                        crate::neural::NeuralKey::parse(value).unwrap_or(s.image_neural)
+                }
                 Key::ImageGrain => s.image_grain = flag(value).unwrap_or(s.image_grain),
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
@@ -288,6 +298,7 @@ impl Settings {
             Key::ImageDering => flag_text(self.image_dering).into(),
             Key::ImageDenoise => flag_text(self.image_denoise).into(),
             Key::ImageEdgeUpscale => flag_text(self.image_edge_upscale).into(),
+            Key::ImageNeural => self.image_neural.text().into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
@@ -319,7 +330,7 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => 0,
             Key::SubSize | Key::ImageDeband => 3,
-            Key::Interp => 4,
+            Key::Interp | Key::ImageNeural => 4,
             _ => 2,
         }
     }
@@ -342,6 +353,7 @@ impl Settings {
             Key::ImageDering => off(self.image_dering),
             Key::ImageDenoise => off(self.image_denoise),
             Key::ImageEdgeUpscale => off(self.image_edge_upscale),
+            Key::ImageNeural => self.image_neural as usize,
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
             Key::Hwdec => off(self.hwdec),
@@ -374,6 +386,10 @@ impl Settings {
             Key::ImageDering => self.image_dering = on,
             Key::ImageDenoise => self.image_denoise = on,
             Key::ImageEdgeUpscale => self.image_edge_upscale = on,
+            Key::ImageNeural => {
+                use crate::neural::NeuralKey::*;
+                self.image_neural = [Off, Auto, Anime, Film][index]
+            }
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
             Key::Hwdec => self.hwdec = on,
@@ -942,6 +958,34 @@ mod tests {
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn neural_key_defaults_off_parses_its_four_words_and_round_trips() {
+        use crate::neural::NeuralKey;
+        assert_eq!(Settings::default().image_neural, NeuralKey::Off);
+        assert_eq!(Key::from_name("image-neural"), Some(Key::ImageNeural));
+        for (word, key) in [
+            ("off", NeuralKey::Off),
+            ("auto", NeuralKey::Auto),
+            ("anime", NeuralKey::Anime),
+            ("film", NeuralKey::Film),
+        ] {
+            let s = Settings::parse(&format!(
+                "image-neural = {word} # opt in\nimage-quality=yes\n"
+            ));
+            assert_eq!(s.image_neural, key);
+            assert_eq!(s.active(Key::ImageNeural), key as usize);
+            assert_eq!(
+                Settings::parse(&format!("image-neural={}", s.value(Key::ImageNeural)))
+                    .image_neural,
+                key
+            );
+        }
+        // A word the player does not know keeps the earlier value.
+        let s = Settings::parse("image-neural=anime\nimage-neural=loud");
+        assert_eq!(s.image_neural, NeuralKey::Anime);
+        assert_eq!(Settings::choices(Key::ImageNeural), 4);
     }
 
     #[test]
