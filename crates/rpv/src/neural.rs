@@ -107,6 +107,25 @@ pub fn decide(s: &Situation) -> Choice {
     }
 }
 
+/// The compression strength of a file as the decision sees it. The player's level is smoothed
+/// per frame and falls back to 0 on a frame without a quantizer or in a low-QP scene; once it has
+/// been above 0 in a file the file keeps that strength, so the choice goes from nothing to a
+/// network once and never back and forth (each flip rebuilds the pipeline).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StrengthLatch(f64);
+impl StrengthLatch {
+    pub fn update(&mut self, level: f64) -> f64 {
+        if level > self.0 {
+            self.0 = level;
+        }
+        self.0
+    }
+    /// A new file starts from nothing.
+    pub fn reset(&mut self) {
+        self.0 = 0.0;
+    }
+}
+
 /// The three network files of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -282,6 +301,29 @@ mod tests {
             models: ALL,
             memory_ok: true,
         }
+    }
+    #[test]
+    fn the_decision_is_latched_per_file_and_never_flips_back() {
+        let levels = [0.0, 0.0, 0.4, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0];
+        let choose = |strength: f64| {
+            decide(&Situation {
+                strength,
+                ..situation(NeuralKey::Film, Content::Unknown)
+            })
+        };
+        // The raw level flips with the scenes: nothing, network, nothing, network, nothing.
+        let raw: Vec<Choice> = levels.iter().map(|&l| choose(l)).collect();
+        let flips = |c: &[Choice]| c.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(flips(&raw) >= 4);
+        // Latched: one flip, from nothing to the network, then it stays.
+        let mut latch = StrengthLatch::default();
+        let held: Vec<Choice> = levels.iter().map(|&l| choose(latch.update(l))).collect();
+        assert_eq!(flips(&held), 1);
+        assert_eq!(held[0], Choice::None);
+        assert_eq!(held[8], Choice::Restore1x(Content::Film));
+        // A new file begins at nothing again.
+        latch.reset();
+        assert_eq!(choose(latch.update(0.0)), Choice::None);
     }
     #[test]
     fn key_parses_the_four_words_and_nothing_else() {

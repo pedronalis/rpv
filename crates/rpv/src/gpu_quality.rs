@@ -2,7 +2,7 @@
 use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
-    neural::{self, Choice, Content, Net, NeuralKey, Situation},
+    neural::{self, Choice, Content, Net, NeuralKey, Situation, StrengthLatch},
     neural_slices::{self, Scheduler, Shown},
     playback::Frame,
 };
@@ -60,6 +60,8 @@ pub(super) struct NeuralState {
     /// Networks too slow for this file's frame rate (a step above the slice, or late three
     /// frames in a row): refused until the file changes.
     slow: Vec<(Net, [u32; 2])>,
+    /// The file's compression strength as the decision sees it, latched.
+    strength: StrengthLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
@@ -100,6 +102,7 @@ impl NeuralState {
             device_ok: None,
             refused: vec![],
             slow: vec![],
+            strength: StrengthLatch::default(),
             plans: None,
             cuts: vec![],
             base: (0, 0),
@@ -364,7 +367,7 @@ impl Gpu {
             source: s.visible,
             output: key.settings.output,
             hdr: matches!(key.settings.color.transfer, 16 | 18),
-            strength: loss,
+            strength: self.quality_neural.strength.update(loss),
             models,
             memory_ok: true,
         });
@@ -415,6 +418,7 @@ impl Gpu {
     /// A file was closed: what was refused for being too slow for it is tried again.
     pub fn neural_new_file(&mut self) {
         self.quality_neural.slow.clear();
+        self.quality_neural.strength.reset();
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
