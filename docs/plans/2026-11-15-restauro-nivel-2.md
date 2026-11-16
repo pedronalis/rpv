@@ -243,3 +243,8 @@ Anime, CRF 28 e 32, contra o clássico:
 - **2×: família SPANF3 em 5 de 5** (A três vezes, E duas); nunca a D, nunca o AnimeJaNai, nunca o clássico. Contra a régua e o clássico o voto é claro (10 de 10 em rede nossa). Entre A, D e E é fraco: 5 linhas sem a D acontecem por acaso em 13% das vezes, e os recortes estavam em fp32, forma em que A e E não rodam a tempo.
 - **Consequência:** a D continua sendo a que cabe e aguenta os 8 bits; a E (11,4 ms, quebra em 8 bits) vira candidata se o treino simulando os 8 bits a consertar. Decide uma segunda rodada de recortes com as duas na forma de 8 bits.
 - Etapa 4 fechada: piloto treinado, avaliado e votado.
+
+## Aprovado pelo Pedro em 16/11 ("Aceito tudo")
+
+- **Teto de agentes: US$ 175** (gasto até aqui 126,41).
+- **~12 h de placa à noite, telas apagadas:** D e E continuadas do piloto simulando os 8 bits no treino (~4 h cada, 300 mil iterações à velocidade medida), e um segundo piloto de duas redes 1× maiores (~4 h, estimativa). Depois: recortes de D contra E na forma de 8 bits para o Pedro votar. O treino longo das 1× continua pedindo o sim dele com as horas medidas.
