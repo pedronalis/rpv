@@ -125,6 +125,14 @@ fn main() {
             &format!("production-pass-{mode}"),
         );
     }
+    println!("cargo:rerun-if-changed=src/neural_upscale.wgsl");
+    let upscale = shader_source::with_neural_upscale(&shader_source::with_neural(&edge));
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-neural-convert-{transfer}"),
+        );
+    }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         compile(
             &shader_source::specialized(&production, 4, 1).replace("FORMAT", format),

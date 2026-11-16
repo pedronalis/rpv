@@ -172,8 +172,15 @@ impl Gpu {
         let net = match choice {
             Choice::Restore1x(Content::Anime) => Net::Restore1xAnime,
             Choice::Restore1x(Content::Film) => Net::Restore1xFilm,
+            Choice::Upscale2x => Net::Restore2xAnime,
             _ => return None,
         };
+        // The 2x picture did not fit before for this geometry: this file takes the classic path.
+        if net == Net::Restore2xAnime
+            && self.quality_edge_blocked == Some((s.visible, key.settings.canvas))
+        {
+            return None;
+        }
         if self.quality_neural.refused.contains(&(net, s.extent)) || !self.neural_device_ok() {
             return None;
         }
@@ -304,7 +311,10 @@ impl Gpu {
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
         let wanted_net = self.neural_net(&key, loss);
-        key.set_neural(wanted_net.is_some());
+        key.set_neural(
+            wanted_net.is_some(),
+            wanted_net == Some(Net::Restore2xAnime),
+        );
         // The file's own grain, whatever the resynthesis key says: a scan that measured no
         // grain has nothing to protect, so the contour cleanup keeps its full limits.
         key.grain_model = self
@@ -349,12 +359,12 @@ impl Gpu {
                 let fma_enabled = self.quality_fma;
                 let int8_enabled = self.quality_int8;
                 let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
-                let net = match wanted_net.filter(|_| key.settings.neural) {
+                let mut net = match wanted_net.filter(|_| key.settings.neural) {
                     Some(n) => {
                         let plan = self.neural_plan(&ctx, n, key.settings.source.extent);
                         if plan.is_none() {
                             // Not enough memory: this picture takes the classic path.
-                            key.set_neural(false);
+                            key.set_neural(false, false);
                         }
                         plan
                     }
@@ -376,6 +386,11 @@ impl Gpu {
                     self.quality_edge_blocked =
                         Some((key.settings.source.visible, key.settings.canvas));
                     key.forbid_edge();
+                    if key.settings.neural {
+                        // The 2x network needs the enlarged picture: classic path instead.
+                        key.set_neural(false, false);
+                        net = None;
+                    }
                     built = replace_completed(&mut self.quality, || {
                         Quality::new(ctx, &key, upload, fma_enabled, int8_enabled, net)
                     });

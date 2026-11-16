@@ -163,7 +163,7 @@ fn stage(
             runs: runs.clone(),
         }))
         .unwrap();
-    let compact = Buffer::new(ctx.clone(), pipeline.restored_buffer().unwrap().1);
+    let compact = Buffer::new(ctx.clone(), pipeline.restored_buffer().map_or(4, |b| b.1));
     unsafe { pipeline.prepare(Input::Cpu(bytes), 1).unwrap() };
     Stage {
         pipeline,
@@ -208,6 +208,42 @@ impl Stage {
                 .unwrap()
         };
     }
+}
+
+/// One frame through the whole pipeline to the encoded picture, committed like the player does.
+fn picture(ctx: &Arc<Device>, p: &mut Pipeline, canvas: [u32; 2]) -> Vec<u8> {
+    let output = Buffer::new(ctx.clone(), u64::from(canvas[0] * canvas[1]) * 4);
+    submit(ctx, |cb| unsafe {
+        p.record_video(cb).unwrap();
+        p.record_encode(cb).unwrap();
+        ctx.device.cmd_copy_image_to_buffer(
+            cb,
+            p.encoded().0,
+            vk::ImageLayout::GENERAL,
+            output.handle,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: canvas[0],
+                    height: canvas[1],
+                    depth: 1,
+                })],
+        );
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+        );
+    });
+    p.neural_committed();
+    output.bytes()
 }
 
 /// The lab's own numbers: `upsample_chroma` of a 3x3 chroma plane, cropped to 5x5.
@@ -403,5 +439,154 @@ fn neural_cost_is_recorded() {
     println!(
         "neural cost 2x 1280x720 ({p:?}): {ms:.2} ms per source frame, engine alone; network plan {mib:.0} MiB"
     );
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn neural_2x_stage_equals_the_engine_alone_at_twice_the_size() {
+    let Some(ctx) =
+        guarded_device("neural::neural_2x_stage_equals_the_engine_alone_at_twice_the_size")
+    else {
+        return;
+    };
+    let Some(m) = model("net_A_64x48") else {
+        return;
+    };
+    let mut worst = 0_u8;
+    let mut mean_worst = 0.0_f64;
+    for depth in [8_u8, 10] {
+        for extent in [[64_u32, 48], [65, 47]] {
+            let (planes, bytes) = fixture(extent, depth);
+            let size = extent.map(|n| n as usize);
+            let twice = extent.map(|n| n * 2);
+            let max = ((1_u32 << depth) - 1) as f32;
+            // The engine alone on the lab's input, as 4:4:4 codes at twice the size.
+            let mut alone = rpv_nn::Plan::new(
+                ctx.clone(),
+                &m,
+                extent,
+                rpv_nn::Precision::Fp32,
+                rpv_nn::NN_BUDGET,
+            )
+            .unwrap();
+            let out = alone
+                .run_once(
+                    queue(&ctx),
+                    ctx.family,
+                    &lab_input(&planes, size, depth),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(alone.output_size(), [3, twice[1], twice[0]]);
+            // Reference: the unchanged 4:4:4 path at the enlarged size, fed those codes.
+            let mut reference = settings(twice, depth, false);
+            reference.source.subsampling = [0, 0];
+            reference.source.packing = Packing::Planar;
+            let mut ref_bytes = vec![];
+            for v in &out {
+                let code = (v.clamp(0.0, 1.0) * max).round() as u16;
+                if depth == 8 {
+                    ref_bytes.push(code as u8);
+                } else {
+                    ref_bytes.extend_from_slice(&code.to_le_bytes());
+                }
+            }
+            let mut plain = Pipeline::new(
+                ctx.clone(),
+                Plan::new(reference, ref_bytes.len() as u64).unwrap(),
+                ref_bytes.len() as u64,
+            )
+            .unwrap();
+            unsafe { plain.prepare(Input::Cpu(&ref_bytes), 1).unwrap() };
+            let want = picture(&ctx, &mut plain, twice);
+            // The stage: the same network inside the pipeline, edge geometry, no scaler.
+            let mut s = neural_settings(extent, depth);
+            s.edge = true;
+            s.output = twice;
+            s.canvas = twice;
+            let mut st = stage(&ctx, &m, s, &bytes, rpv_nn::Precision::Fp32);
+            let got = picture(&ctx, &mut st.pipeline, twice);
+            assert_eq!(st.runs.get(), 1);
+            let diffs: Vec<u8> = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).collect();
+            let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+            let top = diffs.iter().max().copied().unwrap();
+            assert!(
+                top <= 2 && mean < 0.5,
+                "{depth}-bit {extent:?}: mean {mean} worst {top}"
+            );
+            worst = worst.max(top);
+            mean_worst = mean_worst.max(mean);
+        }
+    }
+    println!(
+        "neural 2x stage: worst {worst} output codes (mean at most {mean_worst:.3}) against the engine alone at twice the size; 8/10-bit, even and odd sizes"
+    );
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn key_off_keeps_the_classic_bytes_and_the_stage_never_runs_without_a_network() {
+    let Some(ctx) = guarded_device(
+        "neural::key_off_keeps_the_classic_bytes_and_the_stage_never_runs_without_a_network",
+    ) else {
+        return;
+    };
+    let net = model("net_C_64x48");
+    for depth in [8_u8, 10] {
+        for extent in [[64_u32, 48], [65, 47]] {
+            let (_, bytes) = fixture(extent, depth);
+            // Key off: the settings of today with every restore stage on, no model anywhere.
+            let mut s = settings(extent, depth, true);
+            (s.clean, s.dering, s.denoise) = (true, true, true);
+            assert!(!s.neural);
+            let build = || {
+                let mut p = Pipeline::new(
+                    ctx.clone(),
+                    Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+                    bytes.len() as u64,
+                )
+                .unwrap();
+                unsafe { p.prepare(Input::Cpu(&bytes), 1).unwrap() };
+                p
+            };
+            let (mut a, mut b) = (build(), build());
+            assert_eq!(a.neural_steps(), 0);
+            assert_eq!(
+                picture(&ctx, &mut a, extent),
+                picture(&ctx, &mut b, extent),
+                "{depth}-bit {extent:?}"
+            );
+            if let Some(m) = &net {
+                let plan = rpv_nn::Plan::new(
+                    ctx.clone(),
+                    m,
+                    extent,
+                    rpv_nn::Precision::Fp32,
+                    rpv_nn::NN_BUDGET,
+                )
+                .unwrap();
+                let runs = Rc::new(Cell::new(0));
+                assert!(
+                    a.attach_neural(Box::new(Counting { plan, runs })).is_err(),
+                    "a plan without the stage takes no network"
+                );
+            }
+            // The stage on and no network attached: an error, never a silently classic picture.
+            let mut on = Pipeline::new(
+                ctx.clone(),
+                Plan::new(neural_settings(extent, depth), bytes.len() as u64).unwrap(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+            unsafe { on.prepare(Input::Cpu(&bytes), 1).unwrap() };
+            let mut refused = false;
+            submit(&ctx, |cb| unsafe {
+                refused = on.record_video(cb).is_err();
+            });
+            assert!(refused);
+        }
+    }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

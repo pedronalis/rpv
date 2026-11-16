@@ -43,7 +43,9 @@ pub struct Settings {
     /// the guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
     pub edge: bool,
     /// A neural network replaces cleanup and contour inside the restore stage (4:2:0 8/10-bit
-    /// sources; never with `edge`). The network itself is attached to the pipeline.
+    /// sources). With `edge` as well it is the 2x network: it takes the edge stage's place (the
+    /// enlarged geometry, the grain at the enlarged size) and the restore stage does not run.
+    /// The network itself is attached to the pipeline.
     pub neural: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
@@ -90,6 +92,10 @@ impl Plan {
     }
     pub fn neural(&self) -> bool {
         self.settings.neural
+    }
+    /// The 2x network: the edge stage's geometry with the network's picture in place of its own.
+    pub fn neural_2x(&self) -> bool {
+        self.settings.neural && self.settings.edge
     }
     /// Extent of the picture the scaler reads (twice the visible source with the edge stage).
     pub fn scaler_source(&self) -> [u32; 2] {
@@ -181,8 +187,7 @@ impl Plan {
             return Err(Error::Invalid("edge stage source"));
         }
         if settings.neural
-            && (settings.edge
-                || s.subsampling != [1, 1]
+            && (s.subsampling != [1, 1]
                 || !matches!(s.depth, 8 | 10)
                 || s.packing == Packing::Gbr
                 || matches!(settings.color.transfer, 16 | 18))
@@ -339,7 +344,7 @@ impl Plan {
 }
 /// Output of the edge stage: the 2x2 block of every visible source pixel, two words each.
 fn edge_plane_bytes(settings: &Settings) -> u64 {
-    if settings.edge {
+    if settings.edge && !settings.neural {
         8 * u64::from(settings.source.visible[0]) * u64::from(settings.source.visible[1])
     } else {
         0
@@ -347,6 +352,10 @@ fn edge_plane_bytes(settings: &Settings) -> u64 {
 }
 fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
+    // The 2x network reads the raw planes and hands a finished picture to the conversion.
+    if settings.neural && settings.edge {
+        return 0;
+    }
     // The network is one stage standing in for cleanup and contour.
     let (clean, dering) = if settings.neural {
         (true, false)
@@ -581,9 +590,15 @@ pub(crate) mod tests {
         let mut s = settings([1920, 1080], [1920, 1080]);
         s.neural = true;
         s.edge = true;
-        assert!(
-            Plan::new(s, 0).is_err(),
-            "never together with the edge stage"
+        s.output = [3840, 2160];
+        s.canvas = s.output;
+        let twice = Plan::new(s, 0).unwrap();
+        assert!(twice.neural_2x());
+        assert_eq!(twice.scaler_source(), [3840, 2160]);
+        assert_eq!(
+            twice.restored_bytes(),
+            0,
+            "no restore planes, no edge plane"
         );
     }
     #[test]

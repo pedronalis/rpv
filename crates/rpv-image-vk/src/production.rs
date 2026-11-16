@@ -398,7 +398,7 @@ impl Pipeline {
             out.params[61] = crate::transfer_table::INTERVALS as u32;
             tables.extend(power);
         }
-        if out.plan.edge() {
+        if out.plan.edge() && !out.plan.neural() {
             // Thresholds, plane offset and weights of the edge stage; the plane follows the
             // restore planes in `restored`.
             let mut words = rpv_image::edi::shader_words();
@@ -663,7 +663,7 @@ impl Pipeline {
                 None,
             )?;
             macro_rules! shader {
-                ($name:literal) => {
+                ($name:expr) => {
                     if self.owner.fma32_enabled() {
                         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv")).as_slice()
                     } else {
@@ -689,21 +689,28 @@ impl Pipeline {
             } else {
                 shader!("production-encode-16")
             };
-            let edge_convert = match self.plan.settings.color.transfer {
-                _ if !self.plan.edge() => None,
-                1 => Some(shader!("production-edge-convert-1")),
-                4 => Some(shader!("production-edge-convert-4")),
-                5 => Some(shader!("production-edge-convert-5")),
-                6 => Some(shader!("production-edge-convert-6")),
-                8 => Some(shader!("production-edge-convert-8")),
-                13 => Some(shader!("production-edge-convert-13")),
-                14 => Some(shader!("production-edge-convert-14")),
-                15 => Some(shader!("production-edge-convert-15")),
-                _ => return Err(Error::Invalid("unsupported transfer")),
+            macro_rules! convert_2x {
+                ($($t:literal),*) => {
+                    match self.plan.settings.color.transfer {
+                        $($t => if self.plan.neural() {
+                            shader!(concat!("production-neural-convert-", $t))
+                        } else {
+                            shader!(concat!("production-edge-convert-", $t))
+                        },)*
+                        _ => return Err(Error::Invalid("unsupported transfer")),
+                    }
+                };
+            }
+            let edge_convert = if self.plan.edge() {
+                Some(convert_2x!(1, 4, 5, 6, 8, 13, 14, 15))
+            } else {
+                None
             };
-            let edge_luma = self.plan.edge().then(|| shader!("production-pass-13"));
+            let edge_luma =
+                (self.plan.edge() && !self.plan.neural()).then(|| shader!("production-pass-13"));
             let neural_pre = self.plan.neural().then(|| shader!("production-pass-15"));
-            let neural_post = self.plan.neural().then(|| shader!("production-pass-16"));
+            let neural_post =
+                (self.plan.neural() && !self.plan.edge()).then(|| shader!("production-pass-16"));
             for (index, bytes) in [
                 conversion,
                 shader!("production-pass-1"),
@@ -1127,6 +1134,11 @@ impl Pipeline {
             if seen == dst {
                 self.clear_canvas(cb);
             }
+            if self.plan.neural_2x() {
+                // The network's picture feeds the conversion directly; nothing at source size runs.
+                self.neural_input(cb)?;
+                self.record_neural_steps(cb, 0..self.neural_steps())?;
+            }
             if self.plan.restore_bytes() != 0 {
                 let extent = [s.extent[0].div_ceil(2), s.extent[1]];
                 if self.plan.neural() {
@@ -1149,7 +1161,9 @@ impl Pipeline {
                 }
             }
             if self.plan.edge() {
-                self.stage(cb, 13, s.visible);
+                if !self.plan.neural() {
+                    self.stage(cb, 13, s.visible);
+                }
                 self.stage(cb, 14, seen);
             } else {
                 self.stage(cb, 0, s.visible);
@@ -1202,18 +1216,23 @@ impl Pipeline {
     pub fn attach_neural(&mut self, net: Box<dyn NeuralNet>) -> Result<()> {
         let [w, h] = self.plan.settings.source.extent;
         // Activation layout: one vec4 per pixel (three channels and a pad).
-        let bytes = 16 * u64::from(w) * u64::from(h);
+        // The 2x network answers with twice the size on each axis.
+        let scale = if self.plan.neural_2x() { 2 } else { 1 };
+        let (input, output) = (
+            16 * u64::from(w) * u64::from(h),
+            16 * u64::from(w * scale) * u64::from(h * scale),
+        );
         if !self.plan.neural()
-            || net.output_size() != [3, h, w]
-            || net.input().1 < bytes
-            || net.output().1 < bytes
+            || net.output_size() != [3, h * scale, w * scale]
+            || net.input().1 < input
+            || net.output().1 < output
         {
             return Err(Error::Invalid("neural network geometry"));
         }
-        let infos = [net.input().0, net.output().0]
-            .map(|b| vk::DescriptorBufferInfo::default().buffer(b).range(bytes));
+        let infos = [(net.input().0, input), (net.output().0, output)]
+            .map(|(b, n)| vk::DescriptorBufferInfo::default().buffer(b).range(n));
         self.descriptors();
-        for set in &self.sets[15..17] {
+        for set in &self.sets[14..17] {
             let writes: Vec<_> = infos
                 .iter()
                 .enumerate()

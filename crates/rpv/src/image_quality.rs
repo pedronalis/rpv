@@ -72,18 +72,22 @@ impl Key {
         self.edge_upscale = false;
         self.settings.edge = false;
     }
-    /// The network replaces cleanup and contour inside the restore stage. Only sources that stage
-    /// handles qualify, and it never runs together with the edge stage. Returns whether it is on.
-    pub fn set_neural(&mut self, on: bool) -> bool {
+    /// A network runs on this picture: the 1x network inside the restore stage, or with `double`
+    /// the 2x network, which takes the edge stage's place and geometry. Either way the network
+    /// wins over the edge stage; the edge stage's own key comes back when the network is off.
+    /// Only sources the stage handles qualify. Returns whether the network is on.
+    pub fn set_neural(&mut self, on: bool, double: bool) -> bool {
         let s = self.settings.source;
         self.settings.neural = on
             && s.subsampling == [1, 1]
             && matches!(s.depth, 8 | 10)
             && s.packing != Packing::Gbr
             && !matches!(self.settings.color.transfer, 16 | 18);
-        if self.settings.neural {
-            self.settings.edge = false;
-        }
+        self.settings.edge = if self.settings.neural {
+            double
+        } else {
+            self.edge_upscale && wants_edge(&self.settings, self.upscaled_master)
+        };
         self.settings.neural
     }
     pub fn set_upscaled_master(&mut self, marked: bool) {
@@ -536,21 +540,32 @@ mod tests {
         assert!(canonical(&f).is_err());
     }
     #[test]
-    fn neural_stays_off_unless_asked_and_never_with_the_edge_stage_or_an_unsupported_source() {
+    fn neural_stays_off_unless_asked_wins_over_the_edge_stage_and_skips_unsupported_sources() {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let key = request(&f, [2560, 1440], 1).unwrap();
         let mut off = key.clone();
-        assert!(!off.settings.neural && !off.set_neural(false));
+        assert!(!off.settings.neural && !off.set_neural(false, false));
         assert_eq!(off, key, "off leaves the key as it was");
         let mut on = key.clone();
         on.settings.edge = true;
-        assert!(on.set_neural(true) && !on.settings.edge);
+        // The 1x network beats the edge stage; the 2x network takes over its geometry.
+        assert!(on.set_neural(true, false) && !on.settings.edge);
+        let mut twice = key.clone();
+        twice.settings.edge = false;
+        assert!(twice.set_neural(true, true) && twice.settings.edge && twice.settings.neural);
+        // Turning the network off hands the edge stage back to its own key.
+        let mut back = key.clone();
+        back.edge_upscale = true;
+        back.set_upscaled_master(false);
+        let edge_alone = back.settings.edge;
+        assert!(back.set_neural(true, false) && !back.settings.edge);
+        assert!(!back.set_neural(false, false) && back.settings.edge == edge_alone);
         let mut hdr = key.clone();
         hdr.settings.color.transfer = 16;
-        assert!(!hdr.set_neural(true));
+        assert!(!hdr.set_neural(true, true) && !hdr.settings.edge);
         let mut planar = key;
         planar.settings.source.subsampling = [0, 0];
-        assert!(!planar.set_neural(true));
+        assert!(!planar.set_neural(true, false));
     }
     #[test]
     fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {
