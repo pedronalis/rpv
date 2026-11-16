@@ -1534,6 +1534,7 @@ dependencies = [
  "rpv-mp4",
  "rpv-mpeg2v",
  "rpv-mpeg4v",
+ "rpv-nn",
  "rpv-ogg",
  "rpv-opus",
  "rpv-pcm",

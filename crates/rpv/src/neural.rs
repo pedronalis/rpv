@@ -1,5 +1,9 @@
 //! The neural restoration stage seen from the player: the `image-neural` key, the one pure
 //! function that decides what runs, and where the network files live.
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 /// `image-neural=off|auto|anime|film`: `anime` and `film` force the content kind, `auto` takes it
 /// from the background scan (not built yet, so `auto` still decides nothing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -101,6 +105,126 @@ pub fn decide(s: &Situation) -> Choice {
         }
         _ => Choice::None,
     }
+}
+
+/// The three network files of the contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Net {
+    Restore2xAnime,
+    Restore1xAnime,
+    Restore1xFilm,
+}
+impl Net {
+    pub const ALL: [Net; 3] = [Net::Restore2xAnime, Net::Restore1xAnime, Net::Restore1xFilm];
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Net::Restore2xAnime => "rpv-restore2x-anime-v1.rpvnn",
+            Net::Restore1xAnime => "rpv-restore1x-anime-v1.rpvnn",
+            Net::Restore1xFilm => "rpv-restore1x-film-v1.rpvnn",
+        }
+    }
+}
+/// Expected SHA-256 of each installed file, compiled in (the file may hold no entries yet).
+const LISTED: &str = include_str!("../../rpv-nn/models.sha256");
+
+fn hex_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+/// The hash listed for `name` in `table` (`<hex>  <file name>` per line; `#` starts a comment).
+pub fn listed_hash(table: &str, name: &str) -> Option<[u8; 32]> {
+    table.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        (file.trim() == name).then(|| hex_hash(hash))?
+    })
+}
+/// `RPV_MODELS_DIR`, else `<prefix>/share/rpv/models` where `<prefix>` is the parent of the
+/// executable's `bin` directory.
+pub fn models_dir_for(env: Option<&std::ffi::OsStr>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = env.filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let bin = exe?.parent()?;
+    let prefix = bin.parent()?;
+    Some(prefix.join("share/rpv/models"))
+}
+pub fn models_dir() -> Option<PathBuf> {
+    models_dir_for(
+        std::env::var_os("RPV_MODELS_DIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+/// Says `message` once per process.
+fn say_once(message: String) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    if !said.contains(&message) {
+        eprintln!("rpv: image-neural: {message}");
+        said.push(message);
+    }
+}
+/// Reads and checks one network: it must exist, be listed in `table`, match its hash and parse.
+pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, String> {
+    let name = net.file_name();
+    let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    let hash = listed_hash(table, name).ok_or_else(|| format!("{name}: not listed"))?;
+    rpv_nn::Model::parse(&bytes, &hash).map_err(|e| format!("{name}: {e}"))
+}
+/// The networks that loaded. A missing, unlisted or broken one is off and said once.
+#[derive(Default)]
+pub struct Models {
+    nets: [Option<Arc<rpv_nn::Model>>; 3],
+}
+impl Models {
+    pub fn load(dir: &Path, table: &str) -> Models {
+        let mut models = Models::default();
+        for (slot, net) in models.nets.iter_mut().zip(Net::ALL) {
+            match load_net(dir, net, table) {
+                Ok(m) => *slot = Some(Arc::new(m)),
+                Err(e) => say_once(format!("network off, {e}")),
+            }
+        }
+        models
+    }
+    pub fn get(&self, net: Net) -> Option<&Arc<rpv_nn::Model>> {
+        self.nets[net as usize].as_ref()
+    }
+    pub fn available(&self) -> Available {
+        Available {
+            restore2x_anime: self.get(Net::Restore2xAnime).is_some(),
+            restore1x_anime: self.get(Net::Restore1xAnime).is_some(),
+            restore1x_film: self.get(Net::Restore1xFilm).is_some(),
+        }
+    }
+}
+/// Loads the networks on a thread of their own, never on the presentation path; until it
+/// finishes `get()` is empty and the classic path runs.
+pub fn load_in_background() -> Arc<OnceLock<Models>> {
+    let slot = Arc::new(OnceLock::new());
+    let into = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("neural-models".into())
+        .spawn(move || {
+            let models = match models_dir() {
+                Some(dir) => Models::load(&dir, LISTED),
+                None => {
+                    say_once("network off, no models directory".into());
+                    Models::default()
+                }
+            };
+            let _ = into.set(models);
+        });
+    if spawned.is_err() {
+        let _ = slot.set(Models::default());
+    }
+    slot
 }
 
 #[cfg(test)]
@@ -211,5 +335,98 @@ mod tests {
             decide(&situation(NeuralKey::Auto, Content::Film)),
             Choice::Restore1x(Content::Film)
         );
+    }
+    const SELFTEST: &[u8] = include_bytes!("../../rpv-nn/selftest/model.rpvnn");
+    fn hex(hash: [u8; 32]) -> String {
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rpv-neural-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn model_directory_follows_the_override_then_the_install_prefix() {
+        let exe = Path::new("/opt/rpv/bin/rpv");
+        assert_eq!(
+            models_dir_for(None, Some(exe)),
+            Some(PathBuf::from("/opt/rpv/share/rpv/models"))
+        );
+        assert_eq!(
+            models_dir_for(Some("/tmp/trial".as_ref()), Some(exe)),
+            Some(PathBuf::from("/tmp/trial"))
+        );
+        assert_eq!(
+            models_dir_for(Some("".as_ref()), Some(exe)),
+            Some(PathBuf::from("/opt/rpv/share/rpv/models"))
+        );
+        assert_eq!(models_dir_for(None, Some(Path::new("rpv"))), None);
+        assert_eq!(models_dir_for(None, None), None);
+    }
+    #[test]
+    fn hash_table_reads_entries_comments_and_refuses_malformed_lines() {
+        let good = "ab".repeat(32);
+        let table = format!(
+            "# header\n\n{good}  a.rpvnn # trailing\nzz{}  b.rpvnn\n{good}\n{}  c.rpvnn\n",
+            "ab".repeat(31),
+            "ab".repeat(31)
+        );
+        assert_eq!(listed_hash(&table, "a.rpvnn"), Some([0xab; 32]));
+        assert_eq!(listed_hash(&table, "b.rpvnn"), None, "not hex");
+        assert_eq!(listed_hash(&table, "c.rpvnn"), None, "short");
+        assert_eq!(listed_hash(&table, "d.rpvnn"), None, "absent");
+    }
+    #[test]
+    fn network_file_is_used_only_when_present_listed_matching_and_parsable() {
+        let dir = folder("load");
+        let name = Net::Restore1xAnime.file_name();
+        let listed = format!("{}  {name}\n", hex(rpv_nn::sha256(SELFTEST)));
+        // Missing.
+        assert!(
+            load_net(&dir, Net::Restore1xAnime, &listed)
+                .err()
+                .unwrap()
+                .contains("No such file")
+        );
+        // Present, listed, valid.
+        std::fs::write(dir.join(name), SELFTEST).unwrap();
+        assert!(load_net(&dir, Net::Restore1xAnime, &listed).is_ok());
+        // Not listed (an empty table, as shipped today).
+        assert!(
+            load_net(&dir, Net::Restore1xAnime, "")
+                .err()
+                .unwrap()
+                .contains("not listed")
+        );
+        // Listed for another file name only.
+        let other = format!("{}  other.rpvnn\n", hex(rpv_nn::sha256(SELFTEST)));
+        assert!(
+            load_net(&dir, Net::Restore1xAnime, &other)
+                .err()
+                .unwrap()
+                .contains("not listed")
+        );
+        // Bytes that differ from the listed hash.
+        let mut bent = SELFTEST.to_vec();
+        *bent.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(name), &bent).unwrap();
+        assert!(load_net(&dir, Net::Restore1xAnime, &listed).is_err());
+        // Listed with its own hash but not a network.
+        let junk = b"not a network at all".to_vec();
+        std::fs::write(dir.join(name), &junk).unwrap();
+        let junk_listed = format!("{}  {name}\n", hex(rpv_nn::sha256(&junk)));
+        assert!(load_net(&dir, Net::Restore1xAnime, &junk_listed).is_err());
+        // The set: only the good one is available.
+        std::fs::write(dir.join(name), SELFTEST).unwrap();
+        let models = Models::load(&dir, &listed);
+        assert_eq!(
+            models.available(),
+            Available {
+                restore1x_anime: true,
+                ..Available::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,6 +17,7 @@ required-features = ["ffmpeg"]
 [dependencies]
 rpv-image = {path="../rpv-image"}
 rpv-image-vk = {path="../rpv-image-vk"}
+rpv-nn = { path = "../rpv-nn" }
 rpv-still = { path = "../rpv-still" }
 ash.workspace = true
 winit.workspace = true
