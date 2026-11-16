@@ -301,6 +301,18 @@ class Verdict(unittest.TestCase):
         with self.assertRaises(SystemExit):
             lab_eval.check_frame_alignment(target, late, w, h, w, h, "1x", n, "shifted")
 
+    def test_alignment_check_ignores_a_neighbour_that_is_nearly_the_same_drawing(self):
+        # A held drawing with a little source noise: the codec repeats the previous picture, so the degraded frame
+        # sits closer to the previous target than to its own. That is not a shift.
+        w, h = 96, 64
+        rng = np.random.default_rng(5)
+        base = cv2_smooth(rng.integers(0, 255, (h, w), dtype=np.uint8)).astype(np.int16)
+        noisy = lambda s: np.clip(base + np.random.default_rng(s).integers(-2, 3, (h, w)), 0, 255).astype(np.uint8)  # noqa: E731
+        frame = lambda y: np.concatenate([y.ravel(), np.full(w * h // 2, 128, np.uint8)])  # noqa: E731
+        target = [frame(noisy(s)) for s in (1, 2, 3)]
+        held = [target[0], target[0], target[0]]   # every degraded frame is the first picture again
+        lab_eval.check_frame_alignment(target, held, w, h, w, h, "1x", 3, "held")
+
 
 def cv2_smooth(a):
     import cv2
