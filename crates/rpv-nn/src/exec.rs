@@ -1,7 +1,10 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
 use crate::{
-    Error, Model, NN_BUDGET, Op, Operand, Result, int8::Forms, inv, pack, plan::tensor_bytes,
-    variant::Key,
+    Error, Model, NN_BUDGET, Op, Operand, Result,
+    int8::Forms,
+    inv, pack,
+    plan::tensor_bytes,
+    variant::{Epi, Key},
 };
 use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
@@ -17,13 +20,14 @@ pub enum Precision {
 
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
-const SHADERS: [&[u8]; 6] = [
+const SHADERS: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -32,6 +36,7 @@ const UNSHUFFLE: usize = 2;
 const ELEMENTWISE: usize = 3;
 const CONCAT: usize = 4;
 const QUANT: usize = 5;
+const CONCATQ: usize = 6;
 
 /// One dispatch: pipeline, the buffers of bindings 0..=3 (sources), 4 (destination) and 5 (weights).
 struct Dispatch {
@@ -178,7 +183,20 @@ fn build_steps(
             let e = forms.result[i];
             let key = forms.key(model, i);
             let pipeline = SHADERS.len() + used.iter().position(|k| *k == key).unwrap();
-            let src = layout.packed_of[a];
+            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
+            let tail = forms.tail[i];
+            // A PReLU constant: word offset and stride (0 for a scalar).
+            let constant = |m: usize| {
+                let Operand::Const(c) = model.nodes[m].inputs[1] else {
+                    unreachable!()
+                };
+                [offsets[m][0], u32::from(model.consts[c].shape != [1])]
+            };
+            let [c0, c1] = if tail.epi == Epi::Prelu {
+                tail.consts.map(constant)
+            } else {
+                [[0; 2]; 2]
+            };
             let mut push = [0u8; PUSH_WORDS * 4];
             let words = [
                 iw,
@@ -187,23 +205,70 @@ fn build_steps(
                 offsets[i][2],
                 offsets[i][1],
                 forms.packed[e].unwrap_or(1.0).to_bits(),
+                c0[0],
+                c0[1],
+                c1[0],
+                c1[1],
             ];
             for (at, word) in words.iter().enumerate() {
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
             let dummy = |b: usize, used: bool| if used { b } else { src };
+            let extra = |at: usize| {
+                dummy(
+                    if tail.epi == Epi::Attn {
+                        buf(tail.sources[at])
+                    } else {
+                        0
+                    },
+                    tail.epi == Epi::Attn,
+                )
+            };
             steps.push(vec![Dispatch {
                 pipeline,
                 buffers: [
                     src,
                     dummy(layout.packed_of[e], key.pout),
-                    src,
-                    src,
+                    extra(0),
+                    extra(1),
                     dummy(layout.buffer_of[e], key.fout),
                     weights,
                 ],
                 push,
                 groups: [iw.div_ceil(8), ih.div_ceil(8), 1],
+                set: vk::DescriptorSet::null(),
+            }]);
+            continue;
+        }
+        if forms.concat_packed[i] {
+            // Written once in packed form: the first output quad and quad count of every input.
+            let mut push = [0u8; PUSH_WORDS * 4];
+            let mut words = vec![ow, oh, oq, forms.packed[v].unwrap().to_bits()];
+            let mut srcs = [buf(a); 4];
+            let mut start = 0;
+            for (j, o) in n.inputs.iter().enumerate() {
+                let Operand::Value(x) = o else { unreachable!() };
+                let quads = layout.shapes[*x][0] / 4;
+                srcs[j] = buf(*x);
+                words.extend([start, quads]);
+                start += quads;
+            }
+            words.resize(12, 0);
+            for (at, word) in words.iter().enumerate() {
+                push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            steps.push(vec![Dispatch {
+                pipeline: CONCATQ,
+                buffers: [
+                    srcs[0],
+                    srcs[1],
+                    srcs[2],
+                    srcs[3],
+                    layout.packed_of[v],
+                    weights,
+                ],
+                push,
+                groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
                 set: vk::DescriptorSet::null(),
             }]);
             continue;
@@ -365,7 +430,14 @@ impl Plan {
             Forms::floats(model)
         };
         let layout = model.plan_with(input, budget, &forms)?;
-        let (blob, offsets) = pack::weight_blob(model, int8, &forms.variant)?;
+        // The first convolution of a variant keeps the float layout of the weights (dequantised).
+        let packed_weights: Vec<bool> = forms
+            .variant
+            .iter()
+            .zip(&forms.fin)
+            .map(|(v, f)| *v && !f)
+            .collect();
+        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights)?;
         let weights = layout.buffer_bytes.len();
         let in_scales = model.in_scales(int8);
         let mut used: Vec<Key> = Vec::new();

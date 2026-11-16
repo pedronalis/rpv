@@ -7,13 +7,14 @@ mod shader_source;
 #[path = "src/variant.rs"]
 mod variant;
 
-const SHADERS: [&str; 6] = [
+const SHADERS: [&str; 7] = [
     "conv",
     "shuffle",
     "unshuffle",
     "elementwise",
     "concat",
     "quant",
+    "concatq",
 ];
 
 /// SPIR-V 1.6 is what makes naga emit OpSDot (`dot4I8Packed`) instead of its polyfill.
@@ -62,42 +63,45 @@ fn main() {
         )
         .unwrap();
     }
-    // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan).
+    // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
+    // `variants.txt` is `cin cout k [f] [prelu] [attn]`: `f` reads float input; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
     for line in std::fs::read_to_string("variants.txt").unwrap().lines() {
-        let v: Vec<u32> = line
-            .split_whitespace()
-            .map(|x| x.parse().unwrap())
-            .collect();
-        if v.is_empty() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() {
             continue;
         }
-        for (relu, fout, pout) in [
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
-            (true, false, true),
-            (false, true, true),
-            (true, true, true),
-        ] {
-            let key = variant::Key {
-                cin: v[0],
-                cout: v[1],
-                k: v[2],
-                relu,
-                fout,
-                pout,
-            };
-            let file = out.join(format!("nn-{}.spv", key.name()));
-            std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6))).unwrap();
-            table += &format!(
-                "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, relu: {relu}, fout: {fout}, pout: {pout} }}, include_bytes!({:?})),\n",
-                key.cin,
-                key.cout,
-                key.k,
-                file.to_str().unwrap()
-            );
+        let v: Vec<u32> = words[..3].iter().map(|x| x.parse().unwrap()).collect();
+        let mut epis = vec![variant::Epi::None, variant::Epi::Relu];
+        if words.contains(&"prelu") {
+            epis.push(variant::Epi::Prelu);
+        }
+        if words.contains(&"attn") {
+            epis.push(variant::Epi::Attn);
+        }
+        for epi in epis {
+            for (fout, pout) in [(true, false), (false, true), (true, true)] {
+                let key = variant::Key {
+                    cin: v[0],
+                    cout: v[1],
+                    k: v[2],
+                    fin: words.contains(&"f"),
+                    epi,
+                    fout,
+                    pout,
+                };
+                let file = out.join(format!("nn-{}.spv", key.name()));
+                std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6))).unwrap();
+                table += &format!(
+                    "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout} }}, include_bytes!({:?})),\n",
+                    key.cin,
+                    key.cout,
+                    key.k,
+                    key.fin,
+                    file.to_str().unwrap()
+                );
+            }
         }
     }
     std::fs::write(out.join("nn-variants.rs"), table + "];\n").unwrap();

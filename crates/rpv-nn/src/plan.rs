@@ -149,14 +149,23 @@ impl Model {
         let mut readers_packed = vec![0usize; n + 1];
         let mut packed_read = vec![false; n + 1];
         for (i, node) in self.nodes.iter().enumerate() {
+            if forms.skipped[i] {
+                continue;
+            }
             for o in &node.inputs {
                 if let Operand::Value(v) = o {
-                    if forms.variant[i] {
+                    if forms.variant[i] && !forms.fin[i] {
                         readers_packed[*v] = i;
                         packed_read[*v] = true;
-                    } else if !forms.skipped[i] {
+                    } else {
                         readers_float[*v] = i;
                     }
+                }
+            }
+            // A folded tail reads its extra sources at the step of the convolution.
+            if forms.tail[i].epi == crate::variant::Epi::Attn {
+                for x in forms.tail[i].sources {
+                    readers_float[x] = readers_float[x].max(i);
                 }
             }
         }

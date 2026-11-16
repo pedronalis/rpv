@@ -1,5 +1,5 @@
 use crate::sha256::sha256;
-use crate::{Error, Model, NN_BUDGET, Op};
+use crate::{Error, Model, NN_BUDGET, Op, variant::Epi};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -692,7 +692,7 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
-const SHADER_SOURCES: [(&str, &str, &[u8]); 6] = [
+const SHADER_SOURCES: [(&str, &str, &[u8]); 7] = [
     (
         "conv",
         include_str!("shaders/conv.wgsl"),
@@ -722,6 +722,11 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 6] = [
         "quant",
         include_str!("shaders/quant.wgsl"),
         include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
+    ),
+    (
+        "concatq",
+        include_str!("shaders/concatq.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
     ),
 ];
 
@@ -933,9 +938,15 @@ fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout)
             if f.skipped[i] || !node.inputs.contains(&super::Operand::Value(v)) {
                 continue;
             }
-            if f.variant[i] {
+            if f.variant[i] && !f.fin[i] {
                 packed_death = packed_death.max(i);
             } else {
+                float_death = float_death.max(i);
+            }
+        }
+        // A folded attention tail reads its two sources at the step of its convolution.
+        for i in (0..n).filter(|&i| f.tail[i].epi == Epi::Attn) {
+            if f.tail[i].sources.contains(&v) {
                 float_death = float_death.max(i);
             }
         }
@@ -1024,6 +1035,32 @@ fn every_network_convolution_has_a_variant_and_the_int8_plans_are_sane() {
                 "{name}: node {i} needs {key:?}"
             );
         }
+        // What folds: the five pilot networks' PReLUs and attention tails, their first convolution and their
+        // concatenation.
+        let count = |e: Epi| (0..m.nodes.len()).filter(|&i| f.tail[i].epi == e).count();
+        let kind = name.split('_').nth(1).unwrap();
+        let (prelu, attn) = match kind {
+            "A" | "E" => (0, 5),
+            "B" => (0, 4),
+            "C" => (7, 0),
+            "D" => (9, 0),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            (count(Epi::Prelu), count(Epi::Attn)),
+            (prelu, attn),
+            "{name}"
+        );
+        assert_eq!(
+            f.fin.iter().filter(|&&x| x).count(),
+            1,
+            "{name}: first convolution"
+        );
+        assert_eq!(
+            f.concat_packed.iter().filter(|&&x| x).count(),
+            usize::from(attn > 0),
+            "{name}: concat"
+        );
         let i = dims(&v["input_shape"]);
         for size in [[i[3], i[2]], [37, 53], [1280, 720]] {
             let p = m.plan_with(size, u64::MAX, &f).unwrap();
@@ -1049,12 +1086,12 @@ fn size_of(i: &[u32]) -> [u32; 2] {
     [i[3], i[2]]
 }
 
-/// A tiny model whose forms are known by hand: conv (first, float input) -> relu -> conv (16->16 k3, variant,
-/// the ReLU fused when it is the only reader).
+/// A tiny model whose forms are known by hand: conv (first, float input, no padding so it has no variant) ->
+/// relu -> conv (16->16 k3, variant, the ReLU fused when it is the only reader).
 #[test]
 fn forms_fuse_a_relu_and_pack_what_a_variant_reads() {
     let ops = json!([
-        {"op": "Conv2d", "in": ["x"], "out": "a", "cin": 3, "cout": 16, "k": 3, "stride": 1, "pad": 1,
+        {"op": "Conv2d", "in": ["x"], "out": "a", "cin": 3, "cout": 16, "k": 3, "stride": 1, "pad": 0,
          "dilation": 1, "groups": 1, "weight": "w1", "bias": null},
         {"op": "Act", "in": ["a"], "out": "r", "kind": "relu"},
         {"op": "Conv2d", "in": ["r"], "out": "b", "cin": 16, "cout": 16, "k": 3, "stride": 1, "pad": 1,
@@ -1083,12 +1120,12 @@ fn forms_fuse_a_relu_and_pack_what_a_variant_reads() {
     assert!(!f.quant_pass(4) && f.float[4] && f.producer[4] == 2);
     let key = f.key(&m, 2);
     assert_eq!(
-        (key.cin, key.cout, key.k, key.relu, key.fout, key.pout),
-        (16, 16, 3, true, true, true)
+        (key.cin, key.cout, key.k, key.epi, key.fout, key.pout),
+        (16, 16, 3, Epi::Relu, true, true)
     );
     // `c` is read by the Add only: float, not packed, no ReLU.
     let key = f.key(&m, 4);
-    assert_eq!((key.relu, key.fout, key.pout), (false, true, false));
+    assert_eq!((key.epi, key.fout, key.pout), (Epi::None, true, false));
 }
 
 /// A model of the given ops with random-ish weights; `shapes` lists (weight name, input channels).
@@ -1124,21 +1161,25 @@ fn tiny_model(ops: &Value, int8: &Value, convs: &[(&str, u32)]) -> Model {
     parse(&out).unwrap()
 }
 
-/// The immediates of every variant are the six words `build_steps` writes, and its bindings are among the
-/// ones the dispatch fills (0 packed input, 1 packed output, 4 float output, 5 weights).
+/// The immediates of every variant are the ten words `build_steps` writes, and its bindings are among the
+/// ones the dispatch fills (0 input, 1 packed output, 2 and 3 the sources of an attention tail, 4 float output,
+/// 5 weights).
 #[test]
 fn variant_immediates_and_bindings_match_the_dispatch() {
     use super::variant::{Key, wgsl};
-    for (relu, fout, pout) in [
-        (false, true, false),
-        (true, true, true),
-        (false, false, true),
+    for (fin, epi, fout, pout) in [
+        (false, Epi::None, true, false),
+        (false, Epi::Relu, true, true),
+        (false, Epi::Prelu, false, true),
+        (true, Epi::Prelu, false, true),
+        (false, Epi::Attn, true, true),
     ] {
         let key = Key {
             cin: 16,
             cout: 12,
             k: 3,
-            relu,
+            fin,
+            epi,
             fout,
             pout,
         };
@@ -1153,8 +1194,22 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
             panic!("P is not a struct")
         };
         let names: Vec<_> = members.iter().map(|m| m.name.as_deref().unwrap()).collect();
-        assert_eq!(names, ["w", "h", "w_off", "m_off", "b_off", "out_scale"]);
-        assert_eq!(*span, 24);
+        assert_eq!(
+            names,
+            [
+                "w",
+                "h",
+                "w_off",
+                "m_off",
+                "b_off",
+                "out_scale",
+                "c0",
+                "c0s",
+                "c1",
+                "c1s"
+            ]
+        );
+        assert_eq!(*span, 40);
         let mut bindings: Vec<u32> = module
             .global_variables
             .iter()
@@ -1162,6 +1217,9 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
             .collect();
         bindings.sort_unstable();
         let mut want = vec![0, 5];
+        if epi == Epi::Attn {
+            want.extend([2, 3]);
+        }
         if pout {
             want.push(1);
         }
