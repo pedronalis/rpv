@@ -248,3 +248,21 @@ Anime, CRF 28 e 32, contra o clássico:
 
 - **Teto de agentes: US$ 175** (gasto até aqui 126,41).
 - **~12 h de placa à noite, telas apagadas:** D e E continuadas do piloto simulando os 8 bits no treino (~4 h cada, 300 mil iterações à velocidade medida), e um segundo piloto de duas redes 1× maiores (~4 h, estimativa). Depois: recortes de D contra E na forma de 8 bits para o Pedro votar. O treino longo das 1× continua pedindo o sim dele com as horas medidas.
+
+## Etapa 9 na placa e no player inteiro (16/11)
+
+- **Placa real (41e0d82):** 30 de 30 provas da rede, recibo `ok 905a054e…` (`target/restauro/placa/recibo.txt`, saída em `target/restauro2/placa-step9.out`). Custo em 8 bits: 1× em 1920×1080 7,16 ms por quadro com o estágio (1,88 sem); 2× em 1280×720 18,04 ms no teste do motor.
+- **Player inteiro, Hyprland isolado 2560×1440 a 165 Hz, redes do piloto em 8 bits (D como 2×, C como 1×), 40 s, cache de shader aquecido.** Arnês: `target/restauro2-ritmo/` do checkout principal (`ui-timing-rede.py`, `runs.sh`); o isolado nasce com cache vazio e sem ele cada montagem de pipeline congela 8–11 s.
+  - 1× em 1080p (guin14): plano de 44 passos, 3 fatias, 4,35 ms; 953 de 954 quadros, `nn_late=0`, verificador verde.
+  - 2× em 720p (bokurano18), fatia de 2,0 ms: 59 passos, 9,99 ms, convoluções de 1,03–1,04 ms; duas não cabem na fatia por 0,07 ms, uma por atualização dá 9 atualizações contra 6,88 disponíveis a 23,976 fps: três atrasos seguidos, rede desligada, cai na 1× (1,96 ms, 1 fatia).
+  - Fatia de 2,25 e de 3,2 ms (builds de ensaio) e a referência sem rede rodaram entre 10:50 e 10:58, junto com o processo de outro projeto que causou o Xid das 10:51:59: **inválidas, repetir**. Vale só como pista: com 3,2 ms a rede rodou em 4 fatias e o ritmo piorou.
+- **Correção (595e15d, Sonnet alto; `GATE OK 595e15d` e prova de imagem refeitos por mim no renderizador por CPU):** convolução acima de 0,5 ms gravada em faixas de linhas (até 16), cada faixa um passo, por `cmd_dispatch_base`; medir, dividir, medir de novo na thread do plano; `RPV_NN_SLICE_MS` (0,5 a 6,0) troca a fatia de 2,0 ms para provas; a linha `rpv: neural plan` do `--log-timing` mostra custos e fatias depois da divisão. Teste `neural::banded_steps_give_the_bytes_of_the_unbanded_plan_int8_and_fp32` (altura ímpar, 2, 3 e 16 faixas, fp32 e 8 bits, inteiro e em duas submissões). **Falta:** revisão Opus (em voo), `placa.sh run`, 40 s e os 120 s oficiais nas duas resoluções.
+- **Fora desta correção, para a prova de ritmo julgar:** a troca de pipeline quando a rede entra ou sai roda na thread de desenho (0,1–1,8 s de parada conforme o cache) e os quadros logo depois contam para a regra dos três atrasos; não existe cache de pipeline Vulkan no player.
+
+## Laboratório: 8 bits no treino e fila da noite (16/11)
+
+- **Aprovado pelo Pedro em 16/11 ("Aceito tudo"):** teto de agentes US$ 175; ~12 h de placa à noite: D e E continuadas com a simulação de 8 bits (~4 h cada) e segundo piloto de duas redes 1× maiores (~4 h).
+- **Entregue na `feat/restauro2-lab` (b1dfcf6, 6ef0f00, Sonnet; 39 testes do laboratório e 52 da guarda refeitos por mim):** `lab/nn/qat.py` (entrada e pesos de cada convolução quantizados no treino com a mesma conta do exportador, passagem direta do gradiente; avaliação intocada), configs `Dq`, `Eq` (continuam de D e E em 100 mil até 300 mil), `F` (plana 1×, 24 canais × 6) e `G` (plana 1×, 16 × 12). Acrescentada por mim em 1ce6bed: `H` (SPANF3 2× de 32 canais), porque a E não cabe no tempo do quadro; ~1h20 além do aprovado, avisado ao Pedro.
+- **Não exercitado:** o treino com a simulação de 8 bits na placa (só fumaça em CPU) e a velocidade dele.
+- **Fila:** `target/phase9/lab/night.sh` (ordem `Dq G F H Eq`; uma rede que falha não derruba as outras). **Parada desde 16/11 11:15 pela trava de Xid nova** (10:51:59, processo `savagewind` de outro projeto); espera o OK do Pedro. Estado no `handoff.md`.
+- **Gasto de agentes do plano: US$ 131,86 de 175** (16/11 ~12:00, antes da revisão das faixas).
