@@ -136,6 +136,46 @@ fn luma_bytes(luma: &[u8], extent: [u32; 2], chroma: impl Fn(usize) -> (u8, u8))
     }
     bytes
 }
+/// Source pixels whose structure-tensor bucket the f32 shader may legitimately resolve
+/// differently from the f64 reference: the angle lies within 0.02 bins of a bucket edge, or the
+/// tensor has no direction (strength under 0.05 codes, or the two eigenvalues equal to 1e-3).
+fn ambiguous_pixels(codes: &[f64], [w, h]: [u32; 2]) -> Vec<bool> {
+    let (w, h) = (w as i64, h as i64);
+    let p = |x: i64, y: i64| codes[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let tensor = |x: i64, y: i64| {
+        let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+        let gx = 0.5 * (p(x + 1, y) - p(x - 1, y));
+        let gy = 0.5 * (p(x, y + 1) - p(x, y - 1));
+        [gx * gx, gx * gy, gy * gy]
+    };
+    let gauss = |d: i64| (-0.5 * (d * d) as f64).exp();
+    let z: f64 = (-2..=2).map(gauss).sum();
+    let mut out = vec![false; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let mut t = [0.0; 3];
+            for j in -2..=2 {
+                for i in -2..=2 {
+                    let k = gauss(i) * gauss(j) / (z * z);
+                    let v = tensor(x + i, y + j);
+                    (0..3).for_each(|c| t[c] += k * v[c]);
+                }
+            }
+            let sum = t[0] + t[2];
+            let spread = ((t[0] - t[2]).powi(2) + 4.0 * t[1] * t[1]).sqrt();
+            let strength = (sum / 2.0 + spread / 2.0).sqrt();
+            let theta = if spread > 0.0 {
+                0.5 * (2.0 * t[1]).atan2(t[0] - t[2])
+            } else {
+                0.0
+            };
+            let bins = (theta + std::f64::consts::FRAC_PI_2) / std::f64::consts::PI * 24.0;
+            let edge = (bins - bins.round()).abs() < 0.02;
+            out[(y * w + x) as usize] = edge || strength < 0.05 || spread <= 1e-3 * sum;
+        }
+    }
+    out
+}
 
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
@@ -174,20 +214,31 @@ fn edge_plane_matches_the_cpu_reference_on_the_fixtures_and_a_real_picture() {
         let drawn = draw(ctx.clone(), edge_settings(extent, depth, true), &bytes, 1);
         let got = plane_codes(drawn.plane.as_ref().unwrap(), extent);
         let want = edi_2x(&codes, extent[0], extent[1]).unwrap();
-        // UNORM16 storage steps 0.0039 codes and the fixtures agree to that step. The stroke
-        // picture has exactly axis-aligned edges, where the angle sits on a bucket boundary and
-        // f32 against the reference's f64 can pick the neighbouring bucket (likely cause of the
-        // 1-2% of values off, not isolated); the fixtures hold the strict bar, the picture a loose one.
+        // UNORM16 storage steps 0.0039 codes and every value agrees to that step except where
+        // the f32 gradient angle can land in the neighbouring bucket: within a hair of a bucket
+        // edge (axis-aligned strokes sit on 0/90 degrees, diagonals on +-45) or where the tensor
+        // has no direction (no gradient, or equal in every direction). Only those source pixels
+        // are excused; every other value keeps the fixtures' strict bar.
         let tolerance = 0.02;
-        let allowed = if name.starts_with("real") {
-            0.03
+        let excused = if name.starts_with("real") {
+            ambiguous_pixels(&codes, extent)
         } else {
-            0.001
+            vec![false; codes.len()]
         };
-        let off = got
+        let mut excused_values = 0;
+        let w2 = 2 * extent[0] as usize;
+        let mut kept: Vec<(f64, f64)> = vec![];
+        for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+            if excused[(i / w2 / 2) * extent[0] as usize + (i % w2) / 2] {
+                excused_values += 1;
+            } else {
+                kept.push((*g, *r));
+            }
+        }
+        let allowed = 0.001;
+        let off = kept
             .iter()
-            .zip(&want)
-            .filter(|(g, r)| (*g - *r).abs() > tolerance)
+            .filter(|(g, r)| (g - r).abs() > tolerance)
             .count();
         let worst = got
             .iter()
@@ -195,11 +246,12 @@ fn edge_plane_matches_the_cpu_reference_on_the_fixtures_and_a_real_picture() {
             .map(|(g, r)| (g - r).abs())
             .fold(0.0, f64::max);
         println!(
-            "{name} {extent:?}: {:.4}% within {tolerance} codes, {off} values off, largest {worst:.4} codes",
-            100.0 * (got.len() - off) as f64 / got.len() as f64
+            "{name} {extent:?}: {off} of {} checked values off by more than {tolerance} codes, {excused_values} of {} values excused as bucket-ambiguous, largest {worst:.4} codes",
+            kept.len(),
+            got.len()
         );
         assert!(
-            off as f64 <= allowed * got.len() as f64,
+            off as f64 <= allowed * kept.len() as f64,
             "{name}: {off} values off"
         );
         assert!(worst <= 8.0, "{name}: worst {worst}");
