@@ -244,7 +244,7 @@ fn option<'a>(args: &'a [String], name: &str) -> Res<&'a str> {
 /// What one vector's output is held to.
 #[derive(Clone, Copy)]
 enum Gate {
-    /// Every value within `rel * |want| + abs`.
+    /// Every value within `rel * |want| + abs * max(1, max |want|)` (the reference is only float32-accurate).
     Values { rel: f64, abs: f64 },
     /// PSNR (peak 1.0) at least `psnr` dB and at least `fraction` of the values within `rel * |want| + abs`.
     Network {
@@ -275,8 +275,10 @@ fn nan_max(a: f64, b: f64) -> f64 {
 /// Errors of `got` against `want`; the relative one skips values under 1e-3, where the absolute bound of the
 /// gate dominates. A NaN fails every gate.
 fn compare(got: &[f32], want: &[f32], gate: Gate) -> Figures {
+    let peak = want.iter().fold(1.0f64, |m, w| m.max(f64::from(w.abs())));
     let (rel_tol, abs_tol) = match gate {
-        Gate::Values { rel, abs } | Gate::Network { rel, abs, .. } => (rel, abs),
+        Gate::Values { rel, abs } => (rel, abs * peak),
+        Gate::Network { rel, abs, .. } => (rel, abs),
     };
     let (mut max_abs, mut max_rel, mut inside, mut squares) = (0.0f64, 0.0f64, 0usize, 0.0f64);
     for (g, w) in got.iter().zip(want) {
@@ -376,7 +378,7 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             let gate = if int8 && v["kind"] == "network" {
                 Gate::Network {
                     psnr: 60.0,
-                    fraction: 0.999,
+                    fraction: 0.99,
                     rel: 2e-3,
                     abs: 2e-3,
                 }
@@ -488,9 +490,9 @@ fn ops(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let worst = |pick: fn(&(f64, f64)) -> f64| figures.iter().map(pick).fold(0.0, nan_max);
     let (worst_abs, worst_rel) = (worst(|f| f.0), worst(|f| f.1));
     let gate_text = if int8 {
-        "networks: PSNR >= 60 dB and >= 99.9% of the values within 2e-3 * |want| + 2e-3; single convolutions: every value within 1e-4 * |want| + 1e-5"
+        "networks: PSNR >= 60 dB and >= 99% of the values within 2e-3 * |want| + 2e-3; single convolutions: every value within 1e-4 * |want| + 1e-5 * max(1, max |want|)"
     } else {
-        "|got - want| <= 1e-4 * |want| + 1e-5 per value"
+        "|got - want| <= 1e-4 * |want| + 1e-5 * max(1, max |want| of the vector) per value"
     };
     std::fs::write(
         option(args, "--report")?,

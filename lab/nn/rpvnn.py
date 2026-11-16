@@ -211,8 +211,12 @@ def _check_int8(model):
             raise FormatError(f"int8: no scale for the quantised input of {name}")
 
 
+def _codes(x, scale):
+    return torch.clamp(torch.round(x / scale), -127, 127)
+
+
 def _fake_quant(x, scale):
-    return torch.clamp(torch.round(x / scale), -127, 127) * scale
+    return _codes(x, scale) * scale
 
 
 def int8_plan(model):
@@ -270,10 +274,18 @@ def run(model, x, act_scales=None, record=None):
                 record[op["out"]] = max(record.get(op["out"], 0.0), float(args[0].abs().max()))
             q_in, q_w = plan.get(op["out"], (False, False))
             if q_in:
-                args[0] = _fake_quant(args[0], act_scales[op["out"]])
-            if q_w:
-                w = _fake_quant(w, weight_scales(w)[:, None, None, None])
-            y = F.conv2d(args[0], w, b, op["stride"], op["pad"], op["dilation"], op["groups"])
+                # FORMAT.md, "Quantised convolution": integer codes accumulated exactly (float64 holds the sum),
+                # then float32(acc) * (s_a * s_c) and the float32 bias.
+                s_a, s_c = act_scales[op["out"]], weight_scales(w)
+                acc = F.conv2d(_codes(args[0], s_a).double(), _codes(w, s_c[:, None, None, None]).double(), None,
+                               op["stride"], op["pad"], op["dilation"], op["groups"]).float()
+                y = acc * (torch.tensor(s_a, dtype=torch.float32, device=acc.device) * s_c).reshape(1, -1, 1, 1)
+                if b is not None:
+                    y = y + b.reshape(1, -1, 1, 1)
+            else:
+                if q_w:
+                    w = _fake_quant(w, weight_scales(w)[:, None, None, None])
+                y = F.conv2d(args[0], w, b, op["stride"], op["pad"], op["dilation"], op["groups"])
         elif kind == "PixelShuffle":
             y = F.pixel_shuffle(args[0], op["r"])
         elif kind == "PixelUnshuffle":

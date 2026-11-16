@@ -106,6 +106,8 @@ engine implements exactly this and nothing more. Every vector whose model has th
   - every later `Conv2d` quantises input (with the scale from `int8`, one per convolution, clamping what falls
     outside) and weights, and has an `int8` key.
 - Quantised convolution: `acc = sum(qx * qw)` over the receptive field, exact in int32 (zero padding is `q = 0`);
-  the result is `float32(acc) * (s_a * s_c)`, then the float32 `bias` is added. Everything after is float32. The
-  simulation multiplies the dequantised values in float32, which agrees with this up to float32 rounding of the
-  accumulation; the step that implements it sets its tolerance against `output-int8.f32`.
+  the result is `float32(acc) * float32(s_a * s_c)`, then the float32 `bias` is added (one float32 multiply and one
+  float32 add, no fused multiply-add). Everything after is float32. The simulation computes `acc` in float64 on the
+  integer codes (exact), so an engine that follows this line agrees with `output-int8.f32` except where a float32
+  operation outside the quantised convolutions (the first convolution, `tanh`) rounds differently and flips one
+  requantisation: one quantum on a few values.
