@@ -197,9 +197,12 @@ fn order_check(full: &[Full], native: u32, kernel: Kernel) -> Result<String, Str
     for f in full {
         let l = &f.luma;
         let (w, h) = (l.width as u32, l.height as u32);
-        let (step, strength) = l
+        let (step, ramp) = l
             .quantizer
             .map_or((0.0, 0.0), |q| (q.step, level::force(Some(q))));
+        // The ramp gives 0 on clean Blu-ray keyframes; force full strength so
+        // the comparison measures something (labelled in the output).
+        let strength = if ramp > 0.0 { ramp } else { 1.0 };
         let cleaned = if strength > 0.0 {
             clean(&l.plane, w, h, l.depth, step, strength).map_err(|e| e.to_string())?
         } else {
@@ -227,6 +230,47 @@ fn order_check(full: &[Full], native: u32, kernel: Kernel) -> Result<String, Str
                 eh.at(ki, 8, 0) * 876.0
             ));
         }
+        // Horizontal model check: mean |A·X − Y| over the interior with the
+        // exact solve, integer widths against the fractional span descale() uses.
+        let t: Vec<f64> = (0..w as usize)
+            .flat_map(|x| (0..h as usize).map(move |y| (x, y)))
+            .map(|(x, y)| l.plane[y * w as usize + x])
+            .collect();
+        let to10 = f64::from(1u32 << (10 - l.depth.min(10)));
+        let resid = |a: &descale::Matrix, y: &[f64], cols: usize| -> Result<f64, String> {
+            let x = descale::solve(a, y, cols).map_err(|e| e.to_string())?;
+            let back = a.apply(&x, cols);
+            let rows = y.len() / cols;
+            let inner = &y[descale::BORDER * cols..(rows - descale::BORDER) * cols];
+            let b = &back[descale::BORDER * cols..(rows - descale::BORDER) * cols];
+            Ok(
+                inner.iter().zip(b).map(|(p, q)| (p - q).abs()).sum::<f64>() / inner.len() as f64
+                    * to10,
+            )
+        };
+        let (iw, span_f) = descale::native_width(w, h, native);
+        let mut models = vec![format!(
+            "v{native}={:.4}",
+            resid(
+                &descale::matrix(native as usize, h as usize, kernel).map_err(|e| e.to_string())?,
+                &l.plane,
+                w as usize
+            )?
+        )];
+        for nw in [iw - 2, iw - 1, iw] {
+            let a = descale::matrix(nw as usize, w as usize, kernel).map_err(|e| e.to_string())?;
+            models.push(format!("h{nw}={:.4}", resid(&a, &t, h as usize)?));
+        }
+        let a = descale::matrix_span(iw as usize, w as usize, span_f, kernel)
+            .map_err(|e| e.to_string())?;
+        models.push(format!(
+            "h{iw}@{span_f:.2}={:.4}",
+            resid(&a, &t, h as usize)?
+        ));
+        out.push_str(&format!(
+            "\n  mean residual all interior pixels: {}",
+            models.join(" ")
+        ));
         // Real-content check of the truncated inverse and of the credits mask.
         let n = descale::Native {
             height: native,
@@ -235,7 +279,6 @@ fn order_check(full: &[Full], native: u32, kernel: Kernel) -> Result<String, Str
         let fast = descale::descale(&l.plane, w, h, l.depth, n).map_err(|e| e.to_string())?;
         let exact =
             descale::descale_exact(&l.plane, w, h, l.depth, n).map_err(|e| e.to_string())?;
-        let to10 = f64::from(1u32 << (10 - l.depth.min(10)));
         let (fw, fh) = (fast.width as usize, fast.height as usize);
         let mut inner: f64 = 0.0;
         let mut all: f64 = 0.0;
@@ -254,7 +297,7 @@ fn order_check(full: &[Full], native: u32, kernel: Kernel) -> Result<String, Str
             v.iter().filter(|&&x| f(x)).count() as f64 / v.len() as f64
         };
         out.push_str(&format!(
-            "\n  t={:.1}s step={step:.2} strength={strength:.3} {} | inverse-vs-exact max {inner:.4} (all {all:.4}) 10-bit codes | credit {:.4} | keep<0.5 {:.4}",
+            "\n  t={:.1}s step={step:.2} ramp={ramp:.3} strength={strength:.3} {} | inverse-vs-exact max {inner:.4} (all {all:.4}) 10-bit codes | credit {:.4} | keep<0.5 {:.4}",
             l.time,
             parts.join(" | "),
             share(&credit, |x| x > 0.5),
