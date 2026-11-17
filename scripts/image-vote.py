@@ -251,7 +251,8 @@ def main():
             keys.pop("quantizer", None)
             if pr["step"] is not None:
                 keys["quantizer-step"] = f"{pr['codec']}:{pr['step']}"
-                keys["strength"] = f"{pr['strength']}"
+                # A variant may pin the strength (parity against a dump of the first presented picture).
+                keys.setdefault("strength", f"{pr['strength']}")
             keys["master"] = ("yes" if mark else "no") if isinstance(mark, bool) else str(mark).lower()
             raw = frames / f"crop{n}_{len(results)}.rgb"
             cmd = [binary, "--frame", str(info["frame"]), "--size", f"{w}x{h}", "--depth", str(info["depth"]),
