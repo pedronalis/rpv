@@ -909,4 +909,12 @@ pub(crate) mod tests {
         let s = settings([3840, 2160], [7680, 4320]);
         assert!(Plan::new(s, 0).is_err());
     }
+    #[test]
+    fn smpte_240m_source_is_planned() {
+        let mut s = settings([65, 49], [129, 95]);
+        s.color.matrix = 7;
+        s.color.transfer = 7;
+        s.color.range = rpv_image::Range::Full;
+        Plan::new(s, 0).unwrap();
+    }
 }

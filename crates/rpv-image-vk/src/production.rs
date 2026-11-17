@@ -697,7 +697,12 @@ impl Pipeline {
                     }
                 };
             }
-            let conversion = match self.plan.settings.color.transfer {
+            // SMPTE 240M (code 7) decodes exactly as BT.709 (code 1), as the CPU reference.
+            let transfer = match self.plan.settings.color.transfer {
+                7 => 1,
+                code => code,
+            };
+            let conversion = match transfer {
                 1 => shader!("production-convert-1"),
                 4 => shader!("production-convert-4"),
                 5 => shader!("production-convert-5"),
@@ -717,7 +722,7 @@ impl Pipeline {
             };
             macro_rules! convert_2x {
                 ($($t:literal),*) => {
-                    match self.plan.settings.color.transfer {
+                    match transfer {
                         $($t => if self.plan.neural() {
                             shader!(concat!("production-neural-convert-", $t))
                         } else {
