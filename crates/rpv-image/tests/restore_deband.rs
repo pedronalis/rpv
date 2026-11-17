@@ -1,4 +1,4 @@
-use rpv_image::restore::{Deband, deband};
+use rpv_image::restore::{Deband, deband, deband_masked, detail_mask, detail_mask_chroma};
 
 fn filter() -> Deband {
     Deband {
@@ -111,4 +111,93 @@ fn invalid_plane_parameters_and_depth_are_rejected() {
         )
         .is_err()
     );
+}
+
+fn texture(w: u32, h: u32, base: f64, span: u32, depth_scale: f64) -> Vec<f64> {
+    let mut state = 0x2545f491_u32;
+    (0..w * h)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (base + f64::from(state % (span + 1))) * depth_scale
+        })
+        .collect()
+}
+
+#[test]
+fn detail_mask_leaves_a_low_amplitude_texture_untouched() {
+    // Four-code texture: today's deband (with its default grain) moves it.
+    for (depth, scale) in [(8, 1.0), (10, 4.0)] {
+        let (w, h) = (96, 64);
+        let input = texture(w, h, 100.0, 4, scale);
+        let mask = detail_mask(&input, w, h, depth).unwrap();
+        assert!(mask.iter().all(|&m| m), "depth {depth}");
+        let today = deband(&input, w, h, depth, 77, Deband::default()).unwrap();
+        assert_ne!(input, today);
+        let masked = deband_masked(&input, w, h, depth, 77, Deband::default(), &mask).unwrap();
+        assert_eq!(input, masked);
+    }
+}
+
+#[test]
+fn banded_gradient_is_debanded_exactly_as_today() {
+    for (depth, step) in [(8, 1.0), (10, 4.0)] {
+        for band in [24, 48] {
+            let (w, h) = (band * 8, 128);
+            let input: Vec<_> = (0..w * h)
+                .map(|i| (80.0 + (i % w / band) as f64) * step)
+                .collect();
+            let mask = detail_mask(&input, w, h, depth).unwrap();
+            assert!(mask.iter().all(|&m| !m));
+            for params in [filter(), Deband::default()] {
+                let today = deband(&input, w, h, depth, 0x5eed, params).unwrap();
+                let masked = deband_masked(&input, w, h, depth, 0x5eed, params, &mask).unwrap();
+                assert_eq!(today, masked);
+                let none = vec![false; input.len()];
+                assert_eq!(
+                    today,
+                    deband_masked(&input, w, h, depth, 0x5eed, params, &none).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_plane_debands_the_ramp_and_keeps_the_texture() {
+    let (w, h) = (256, 96);
+    let noise = texture(w, h, 100.0, 4, 1.0);
+    let input: Vec<_> = (0..w * h)
+        .map(|i| {
+            let x = i % w;
+            if x < 128 { 60.0 + (x / 32) as f64 } else { noise[i as usize] }
+        })
+        .collect();
+    let mask = detail_mask(&input, w, h, 8).unwrap();
+    let today = deband(&input, w, h, 8, 3, Deband::default()).unwrap();
+    let out = deband_masked(&input, w, h, 8, 3, Deband::default(), &mask).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if x < 120 {
+                assert_eq!(out[i], today[i], "ramp {x},{y}");
+            } else if x >= 130 {
+                assert_eq!(out[i], input[i], "texture {x},{y}");
+            }
+        }
+    }
+    // The chroma grid inherits detail from any of its 2x2 luma pixels.
+    let chroma = detail_mask_chroma(&mask, w, h).unwrap();
+    assert_eq!(chroma.len(), 128 * 48);
+    assert!(chroma[(10 * 128 + 70) as usize] && !chroma[(10 * 128 + 50) as usize]);
+}
+
+#[test]
+fn detail_mask_rejects_bad_input() {
+    assert!(detail_mask(&[0.0], 2, 1, 8).is_err());
+    assert!(detail_mask(&[300.0], 1, 1, 8).is_err());
+    assert!(detail_mask(&[0.0], 1, 1, 9).is_err());
+    assert!(deband_masked(&[0.0; 4], 2, 2, 8, 0, filter(), &[false; 3]).is_err());
+    assert!(detail_mask_chroma(&[false; 3], 2, 2).is_err());
 }
