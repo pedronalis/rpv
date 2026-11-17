@@ -98,4 +98,4 @@ A queixa sumiu quando o dump do motor nas 6 cenas é igual ao que o Pedro escolh
 
 Aprovado pelo Pedro em 17/11.
 
-**Revisão de 17/11 (Abordagem, Contratos e etapas 3–6): aguarda o OK do Pedro; nada dela foi executado.**
+**Revisão de 17/11 (Abordagem, Contratos e etapas 3–6) aprovada pelo Pedro em 17/11 ("sim"), com teto de US$ 55 de agentes para o plano inteiro.** Nota para a etapa 3: o motor de verdade é mais lento que o banco (2× em 1280×720 em 8 bits: 18,04 ms no motor contra 10,0 no banco; 1× em 1080p: 7,16 ms com o estágio), então a conta de partida do caso 720p é 2 × 18 = 36 ms só de restauração, acima do portão antes da rede. A etapa 3 mede e o caso que reprovar volta ao Pedro.
