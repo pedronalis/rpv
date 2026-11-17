@@ -781,7 +781,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     match on {
                         Some(crate::interp::Mode::Off) => "Desligada",
                         Some(crate::interp::Mode::Steady) => "Leve",
-                        Some(crate::interp::Mode::Camera) => "Só câmera",
+                        Some(crate::interp::Mode::Camera) => "Câmera",
                         Some(crate::interp::Mode::All) => "Completa",
                         None => "Indisponível",
                     },
@@ -1212,7 +1212,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::SubPosition => &["Embaixo", "Em cima"],
         Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
         Key::Pacing => &["Automático", "Mais próximo"],
-        Key::Interp => &["Desligada", "Leve", "Só câmera", "Completa"],
+        Key::Interp => &["Desligada", "Leve", "Câmera", "Completa"],
         Key::ImageNeural => &["Desligada", "Automática", "Anime", "Filme"],
     }
 }

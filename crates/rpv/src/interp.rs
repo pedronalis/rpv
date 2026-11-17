@@ -211,7 +211,7 @@ impl Interp {
             Mode::Off => None,
             _ if self.unavailable || !quality => Some("interpolação indisponível"),
             Mode::Steady => Some("interpolação leve"),
-            Mode::Camera => Some("interpolação só da câmera"),
+            Mode::Camera => Some("interpolação da câmera"),
             Mode::All => Some("interpolação completa"),
         }
     }
