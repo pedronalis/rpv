@@ -28,8 +28,12 @@ pub const INVERSE_HALF_TAPS: usize = 12;
 pub const SOURCE_HEIGHT: u32 = 1080;
 /// A frame drops at `h` when its drop is at least this.
 pub const FRAME_DROP: f64 = 1.5;
-/// The file's drop must exceed the height floor by this factor.
-pub const EXCESS: f64 = 1.35;
+/// The file's drop must exceed the height floor by this factor. The plan's
+/// starting value was 1.35 with 13 random frames and a 25% share; with 40
+/// keyframes chosen by line art and a 12.5% share (`needed`) the harmonic dip
+/// of film at 945 rises to 1.49 while the weakest positive sits at 1.77
+/// (acceptance set, 17/11): refitted to 1.65.
+pub const EXCESS: f64 = 1.65;
 /// Credits threshold of vs-jetpack's `based_diff_mask`, applied to the
 /// difference amplified ×16 (`x mask_max / 2 4 pow * thr < 0 1 ?`): in plain
 /// units the difference must reach `0.216 / 16 = 0.0135` of the nominal range.
@@ -662,8 +666,9 @@ pub struct Sample {
     rows: usize,
     cols: usize,
     values: Vec<f64>,
-    /// 1 on the frame's top 15% vertical gradients inside the border, else 0.
-    mask: Vec<f64>,
+    /// Indices (`row·cols + col`) of the frame's top 15% vertical gradients
+    /// inside the border.
+    edges: Vec<u32>,
     count: f64,
     /// Share of sampled pixels inside the border whose vertical step is at
     /// least `LINE_STEP` of the nominal range: the frame's amount of line art.
@@ -695,24 +700,23 @@ pub fn sample(input: &[f64], width: u32, height: u32, depth: u8, step: usize) ->
     let pos = 0.85 * (n - 1) as f64;
     let (lo, frac) = (pos.floor() as usize, pos - pos.floor());
     let thr = g[lo] + (g[(lo + 1).min(n - 1)] - g[lo]) * frac;
-    let mut mask = vec![0.0; h * cols];
-    let mut count = 0.0;
+    let mut edges = Vec::new();
     for r in BORDER..h - BORDER {
         for c in 0..cols {
             if grad(r, c) > thr {
-                mask[r * cols + c] = 1.0;
-                count += 1.0;
+                edges.push((r * cols + c) as u32);
             }
         }
     }
-    if count == 0.0 {
+    let count = edges.len() as f64;
+    if edges.is_empty() {
         return Err(Error::Invalid("descale flat frame"));
     }
     Ok(Sample {
         rows: h,
         cols,
         values,
-        mask,
+        edges,
         count,
         line_art: line,
     })
@@ -761,7 +765,7 @@ pub fn errors(samples: &[Sample], heights: RangeInclusive<u32>) -> Result<Errors
     let mut e = vec![0.0; kernels.len() * hs.len() * nf];
     // Frames in small groups so a group stays in cache across all heights.
     const GROUP: usize = 4;
-    let mut rec = Vec::new();
+    let mut x = Vec::new();
     for g0 in (0..nf).step_by(GROUP) {
         let group = &samples[g0..(g0 + GROUP).min(nf)];
         for (ki, &kernel) in kernels.iter().enumerate() {
@@ -770,19 +774,15 @@ pub fn errors(samples: &[Sample], heights: RangeInclusive<u32>) -> Result<Errors
                 let normal = Normal::new(&a, 1e-9)?;
                 for (gi, s) in group.iter().enumerate() {
                     let cols = s.cols;
-                    let x = exact_columns(&a, &normal, &s.values, cols);
-                    rec.resize(cols, 0.0);
+                    x.resize(a.native * cols, 0.0);
+                    a.apply_transposed(&s.values, cols, &mut x);
+                    normal.solve(&mut x, cols);
+                    // Reconstruct only the edge pixels the error is taken on.
                     let mut sum = 0.0;
-                    for r in BORDER..rows - BORDER {
-                        rec.fill(0.0);
-                        for (j, w) in a.row(r) {
-                            axpy(&mut rec, w, &x[j * cols..(j + 1) * cols]);
-                        }
-                        let y = &s.values[r * cols..(r + 1) * cols];
-                        let m = &s.mask[r * cols..(r + 1) * cols];
-                        for c in 0..cols {
-                            sum += m[c] * (rec[c] - y[c]).abs();
-                        }
+                    for &i in &s.edges {
+                        let (r, c) = (i as usize / cols, i as usize % cols);
+                        let rec: f64 = a.row(r).map(|(j, w)| w * x[j * cols + c]).sum();
+                        sum += (rec - s.values[i as usize]).abs();
                     }
                     e[(ki * hs.len() + hi) * nf + g0 + gi] = sum / s.count;
                 }
@@ -829,9 +829,12 @@ pub struct Detection {
     pub best: Measure,
 }
 
-/// Frames that must drop: `max(3, ⌈25%⌉)`.
+/// Frames that must drop: `max(3, ⌈12.5%⌉)` (5 of 40). A native picture dips
+/// strongly in the frames with sharp line art; the harmonic dip of
+/// non-upscaled film is weak but widespread, so the rule weighs strength in a
+/// few frames over prevalence.
 pub fn needed(frames: usize) -> usize {
-    3.max(frames.div_ceil(4))
+    3.max(frames.div_ceil(8))
 }
 
 /// Per-frame drop at height index `hi` for kernel `ki`: median of the errors

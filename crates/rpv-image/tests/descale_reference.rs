@@ -251,15 +251,16 @@ fn truncated_inverse_matches_exact_solve() {
                 "{native} {}: one pass {pass:.4}; two passes interior {worst:.4} border {edge:.4} (10-bit codes)",
                 kernel.name()
             );
-            // inverso.py measured 0.061 for one pass (one axis); two passes add
-            // the two axes' errors. At 720 with bicubic (ratio 2/3, slowest
-            // decay of the inverse) this dense line art measures 0.0650 for
-            // one pass: recorded, and bounded by its measure.
-            let one_bound = match (native, kernel) {
-                (720, Kernel::Bicubic) => 0.066,
-                _ => 0.061,
+            // inverso.py measured 0.061 for one pass (one axis). Both passes
+            // together stay within it at 878 and 900 (the heights found in the
+            // library); at 720 the two axes' errors add (ratio 2/3, slowest
+            // decay of the inverse): measured 0.0412 / 0.0824 bilinear and
+            // 0.0650 / 0.1281 bicubic (one / two passes) on this line art.
+            let (one_bound, two_bound) = match (native, kernel) {
+                (720, Kernel::Bilinear) => (0.061, 0.083),
+                (720, Kernel::Bicubic) => (0.066, 0.129),
+                _ => (0.061, 0.061),
             };
-            let two_bound = 2.0 * one_bound;
             fails.extend(
                 (pass > one_bound).then(|| format!("{native} {} one pass {pass}", kernel.name())),
             );
