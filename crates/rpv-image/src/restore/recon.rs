@@ -17,7 +17,8 @@ use crate::{ChromaLocation, Error, Result, filter::Polar};
 const CFL_SIGMA: f64 = 1.0;
 /// Luma variance floor of the CfL regression, in squared eight-bit codes.
 const CFL_FLOOR: f64 = 1.0;
-/// Kriging defaults, from one sweep on six of the twelve table frames (U plane):
+/// Kriging defaults, from two sweeps (13 settings) on six of the twelve table frames
+/// (U plane):
 /// simple kriging around the polar value beat ordinary kriging by about 3 dB;
 /// position in chroma samples, luma in eight-bit codes, nugget relative to the sill.
 const KRIG_SPACE: f64 = 1.0;

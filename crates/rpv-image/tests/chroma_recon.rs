@@ -159,6 +159,24 @@ fn invalid_geometry_depth_and_codes_are_rejected() {
 }
 
 #[test]
+fn ten_bit_is_eight_bit_times_four() {
+    let (w, h) = (24_u32, 16_u32);
+    let guide: Vec<f64> = (0..w * h).map(|i| ((i * 29 + 3) % 230) as f64).collect();
+    let chroma: Vec<f64> = (0..12 * 8).map(|i| ((i * 53 + 7) % 220) as f64).collect();
+    let (guide10, chroma10): (Vec<f64>, Vec<f64>) = (
+        guide.iter().map(|v| v * 4.0).collect(),
+        chroma.iter().map(|v| v * 4.0).collect(),
+    );
+    for (name, method) in METHODS {
+        let a = method(&chroma, &guide, [w, h], ChromaLocation::Left, 8).unwrap();
+        let b = method(&chroma10, &guide10, [w, h], ChromaLocation::Left, 10).unwrap();
+        for (x, y) in a.iter().zip(&b) {
+            assert!((4.0 * x - y).abs() < 1e-6, "{name}: {x} {y}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_kriging_variant_is_bounded() {
     let (w, h) = (24_u32, 16_u32);
     let guide: Vec<f64> = (0..w * h).map(|i| ((i * 29 + 3) % 230) as f64).collect();
@@ -180,7 +198,7 @@ fn ordinary_kriging_variant_is_bounded() {
 
 /// PSNR of the three reconstructions on real frames. Ground truth 4:4:4 is a 1080p
 /// 4:2:0 frame with its luma halved to the native chroma sites (Left); that truth is
-/// subsampled again to 4:2:0 and reconstructed. Frames: `frames.tsv` (name, WxH, path)
+/// subsampled again to 4:2:0 and reconstructed. Frames: `frames.tsv` (name, WxH, seek, path)
 /// and `<name>.yuv` (yuv420p) in `$RPV_CHROMA_FRAMES`; the table also goes to
 /// `$RPV_CHROMA_FRAMES/psnr.tsv`. Run with `--release -- --ignored --nocapture`.
 #[test]
