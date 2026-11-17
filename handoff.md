@@ -2,7 +2,7 @@
 
 - **Plano:** `docs/plans/2026-11-17-completa-anime.md` na `feat/restauro2` (f902d43), aprovado pelo Pedro em 17/11. Trocar o fluxo do acelerador por fluxo de RIFE (pesos prontos) só em anime; protótipo fora do player antes; portão na etapa 2 (o Pedro escolhe vendo lado a lado).
 - **Etapas 1 e 2 feitas** (feat/restauro2 a897d9c, 6059cff; tudo em `target/completa-anime/` da worktree, método em `README.txt`). A rede tira o rasgo nos 8 pares. Custo por par: rede na imagem inteira ~20 ms; na imagem reduzida (H) 6,8 ms, ou 5,7 ms na versão leve. Comparação para o Pedro: https://claude.ai/artifact/JBFCEQQZnU8eZtMHeFPhbE (ordem dos painéis em `page/key.json`).
-- **Portão da etapa 2: o Pedro reprovou as três opções** ("todos estão uma porcaria na movimentação"). Análise no plano (nota da etapa 2). **Próximo:** resposta dele à proposta "no anime, a Completa faz o que a Câmera faz"; nada no player antes do OK.
+- **Portão da etapa 2: o Pedro reprovou as três opções** ("todos estão uma porcaria na movimentação"). Análise no plano (nota da etapa 2). Depois testei GMFSS (rede de anime): o mesmo fantasma, 530 ms por imagem. Medi peças que deslizam inteiras: ~2% do episódio. **Próximo:** resposta dele à proposta "no anime, a Completa faz o que a Câmera faz" (+ manchinhas do estandarte); nada no player antes do OK.
 
 ## Interpolação: padrão "Leve" e lembrar o último (17/11)
 
