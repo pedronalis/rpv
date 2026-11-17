@@ -11,6 +11,7 @@ cases.json:
   "crops": [
     {"file": "/path/video.mkv", "time": 120.0,    # seconds; the first frame at or after it
      "crop": [x, y, w, h],                         # rectangle in output coordinates
+     "out": "1920x1440",                           # optional: this crop's picture size (default: top-level out)
      "master": "scan",                             # scan (default) | yes | no | auto (this frame only)
      "variants": [                                 # panels, in this order before the shuffle
        {"name": "hoje", "set": {}},
@@ -215,7 +216,7 @@ def main():
     frames = out_dir / "frames"
     page.mkdir(parents=True, exist_ok=True)
     frames.mkdir(parents=True, exist_ok=True)
-    out_w, out_h = (int(n) for n in spec.get("out", "2560x1440").split("x"))
+    spec_out = tuple(int(n) for n in spec.get("out", "2560x1440").split("x"))
     today = {k: v for k, v in read_conf(spec.get("conf", "~/.config/rpv/rpv.conf")).items() if k in CPU_KEYS}
     seed = int(spec.get("seed", 1))
     key = {"seed": seed, "binary": binary, "today": today, "crops": []}
@@ -224,6 +225,7 @@ def main():
     for n, crop in enumerate(spec["crops"], start=1):
         started = time.time()
         x, y, cw, ch = crop["crop"]
+        out_w, out_h = (int(n) for n in crop["out"].split("x")) if "out" in crop else spec_out
         info = extract(crop["file"], float(crop["time"]), frames, f"crop{n}")
         w, h = info["size"]
         results = []

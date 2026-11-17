@@ -338,6 +338,9 @@ fn run() -> Result<(), Fail> {
         };
         let floor = grain::floor(&[frame])?;
         y = restore::guard(&source.y, &y, w, h, depth, &floor)?;
+        // The blend can overshoot the code range at black or white; the player's textures clamp it.
+        let max = f64::from((1u32 << depth) - 1);
+        y.iter_mut().for_each(|v| *v = v.clamp(0.0, max));
     }
     // 6. Deband (Y, U, V, same frame seed), only while the compression strength is positive.
     if flag(set, "image-deband")? && strength > 0.0 {
