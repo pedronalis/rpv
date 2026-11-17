@@ -10,6 +10,7 @@ mod guard;
 pub use guard::guard;
 pub mod grain;
 pub mod level;
+pub mod recon;
 
 /// Radius-one bilateral, independent of codec block boundaries. `step` is in
 /// eight-bit codes; both sigma (step/4) and the hard delta cap scale with depth.
