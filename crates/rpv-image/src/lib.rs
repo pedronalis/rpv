@@ -2,6 +2,7 @@
 pub mod av1_grain;
 pub mod color;
 pub mod content;
+pub mod descale;
 pub mod edi;
 pub mod filter;
 pub mod master;
