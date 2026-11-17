@@ -1864,32 +1864,46 @@ unsafe fn image_barrier(
     }
 }
 /// Runs `build` for every job on a scoped thread of its own and returns the values in job
-/// order. On any failure (an error, a panic or a thread that could not start) every value
-/// built is passed to `destroy` and the first failure in job order is returned.
+/// order; a job whose thread could not start is built on the calling thread instead. On any
+/// failure (an error or a panic) every value built is passed to `destroy` and the first
+/// failure in job order is returned.
 fn build_concurrently<J: Copy + Send, T: Send>(
     jobs: &[J],
     build: impl Fn(J) -> Result<T> + Sync,
+    destroy: impl FnMut(T),
+) -> Result<Vec<T>> {
+    // The driver's shader compiler runs on these threads: give them a main-thread stack.
+    build_on_threads(jobs, 8 << 20, build, destroy)
+}
+fn build_on_threads<J: Copy + Send, T: Send>(
+    jobs: &[J],
+    stack: usize,
+    build: impl Fn(J) -> Result<T> + Sync,
     mut destroy: impl FnMut(T),
 ) -> Result<Vec<T>> {
+    let panicked = || Err(Error::Invalid("pipeline build panicked"));
     let results: Vec<Result<T>> = std::thread::scope(|scope| {
         let build = &build;
-        // The driver's shader compiler runs on these threads: give them a main-thread stack.
         let handles: Vec<_> = jobs
             .iter()
             .map(|&job| {
                 std::thread::Builder::new()
-                    .stack_size(8 << 20)
-                    .spawn_scoped(scope, move || build(job))
+                    .stack_size(stack)
+                    .spawn_scoped(scope, move || {
+                        lower_priority();
+                        build(job)
+                    })
             })
             .collect();
         // Every started thread is joined here, so none is left for the scope to re-panic on.
         handles
             .into_iter()
-            .map(|handle| match handle {
-                Ok(handle) => handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Invalid("pipeline build panicked"))),
-                Err(e) => Err(Error::Io(e)),
+            .zip(jobs)
+            .map(|(handle, &job)| match handle {
+                Ok(handle) => handle.join().unwrap_or_else(|_| panicked()),
+                // Out of threads: the job still gets built, it only costs time.
+                Err(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(job)))
+                    .unwrap_or_else(|_| panicked()),
             })
             .collect()
     });
@@ -1909,6 +1923,18 @@ fn build_concurrently<J: Copy + Send, T: Send>(
             built.into_iter().for_each(&mut destroy);
             Err(e)
         }
+    }
+}
+
+/// Nice +5 for a build worker, which otherwise inherits the render thread's priority and
+/// competes with presentation while a cold driver cache compiles.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: get/setpriority on this thread's own id take scalars and retain no memory.
+    unsafe {
+        let tid = libc::gettid() as libc::id_t;
+        let nice = libc::getpriority(libc::PRIO_PROCESS, tid);
+        libc::setpriority(libc::PRIO_PROCESS, tid, (nice + 5).min(19));
     }
 }
 
@@ -2799,5 +2825,49 @@ mod tests {
                 }
             }
         }
+        // A stack larger than the address space: no worker can start, so every job is
+        // built on the calling thread, in order, and a panic there is still an error.
+        let caller = std::thread::current().id();
+        let built = build_on_threads(
+            &jobs,
+            1 << 62,
+            |j| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(j * 10)
+            },
+            |_| panic!("nothing to destroy"),
+        );
+        assert_eq!(
+            built.unwrap(),
+            jobs.iter().map(|j| j * 10).collect::<Vec<_>>()
+        );
+        let mut destroyed = vec![];
+        let result = build_on_threads(
+            &jobs,
+            1 << 62,
+            |j| {
+                if j == 5 {
+                    panic!("simulated driver panic")
+                } else {
+                    Ok(j)
+                }
+            },
+            |j| destroyed.push(j),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("pipeline build panicked"))
+        ));
+        assert_eq!(destroyed.len(), jobs.len() - 1);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_workers_run_five_nice_steps_below_the_caller() {
+        let nice =
+            || unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
+        let caller = nice();
+        let built = build_concurrently(&[0, 1], |_| Ok(nice()), |_| {}).unwrap();
+        assert_eq!(built, [(caller + 5).min(19); 2]);
+        assert_eq!(nice(), caller);
     }
 }
