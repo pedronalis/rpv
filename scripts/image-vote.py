@@ -11,7 +11,7 @@ cases.json:
   "crops": [
     {"file": "/path/video.mkv", "time": 120.0,    # seconds; the first frame at or after it
      "crop": [x, y, w, h],                         # rectangle in output coordinates
-     "master": "auto",                             # yes | no | auto (edge stage mark)
+     "master": "scan",                             # scan (default) | yes | no | auto (this frame only)
      "variants": [                                 # panels, in this order before the shuffle
        {"name": "hoje", "set": {}},
        {"name": "ewa",  "set": {"image-scaler": "ewa-lanczossharp"}},
@@ -24,6 +24,7 @@ FFmpeg through PyAV (no scaling, no colour change); the frame and its QP map are
 decoded picture. Output in <out-dir>: page/ (index.html and PNGs named by position only),
 key.json (answer key, outside page/), frames/ (raw frames and QP maps), README.txt.
 """
+import hashlib
 import json
 import os
 import random
@@ -128,6 +129,45 @@ def extract(path, seconds, workdir, tag):
     return info
 
 
+SCAN_FRACTIONS = [0.10, 0.26, 0.42, 0.58, 0.74, 0.90]
+UPSCALED_BELOW_DB = -19.1
+
+
+def master_scan(binary, path, workdir):
+    """The player's flag: median master::high_band_db over six frames, enlarged below -19.1 dB.
+    Cached per file in the output folder. Returns (db or None, flag)."""
+    cache = workdir / ("master_" + hashlib.sha1(path.encode()).hexdigest()[:12] + ".json")
+    if cache.exists():
+        r = json.loads(cache.read_text())
+        return r["db"], r["enlarged"]
+    c = av.open(path)
+    s = c.streams.video[0]
+    s.thread_type = "NONE"
+    duration = float(c.duration) / 1_000_000
+    dbs = []
+    for k, frac in enumerate(SCAN_FRACTIONS):
+        c.seek(int(duration * frac / s.time_base), stream=s)
+        f = next(c.decode(s))
+        depth = 8 if f.format.name == "yuv420p" else 10
+        p = f.planes[0]
+        luma = np.frombuffer(bytes(p), dtype=np.uint8).reshape(-1, p.line_size)[:, : p.width * (1 if depth == 8 else 2)]
+        tmp = workdir / f"scan{k}.luma"
+        tmp.write_bytes(luma.tobytes())
+        r = subprocess.run([binary, "--high-band-db", str(tmp), str(f.width), str(f.height), str(depth)],
+                           capture_output=True, text=True)
+        tmp.unlink()
+        if r.returncode != 0:
+            die(f"master scan: {r.stderr.strip()}")
+        if r.stdout.strip() != "none":
+            dbs.append(float(r.stdout))
+    dbs.sort()
+    n = len(dbs)
+    db = (dbs[(n - 1) // 2] + dbs[n // 2]) / 2 if n else None
+    enlarged = db is not None and db < UPSCALED_BELOW_DB
+    cache.write_text(json.dumps({"db": db, "enlarged": enlarged, "frames": n}))
+    return db, enlarged
+
+
 def bicubic_reference(info, out_w, out_h):
     """swscale bicubic to the output size, BT.709 limited: a shift/range/channel-swap check."""
     f = info["avframe"]
@@ -164,6 +204,11 @@ def main():
         info = extract(crop["file"], float(crop["time"]), frames, f"crop{n}")
         w, h = info["size"]
         results = []
+        mark = crop.get("master", "scan")
+        master_db = None
+        if mark == "scan":
+            master_db, scanned = master_scan(binary, crop["file"], frames)
+            mark = scanned
         for v in crop["variants"]:
             keys = dict(today)
             for k, val in v.get("set", {}).items():
@@ -181,7 +226,6 @@ def main():
                 if "slice_qp" not in info:
                     die(f"crop {n}: no quantizer for this file ({info['codec']})")
                 keys["quantizer"] = f"{info['codec']}:{round(info['slice_qp'])}"
-            mark = crop.get("master", "auto")
             keys["master"] = ("yes" if mark else "no") if isinstance(mark, bool) else str(mark).lower()
             raw = frames / f"crop{n}_{len(results)}.rgb"
             cmd = [binary, "--frame", str(info["frame"]), "--size", f"{w}x{h}", "--depth", str(info["depth"]),
@@ -204,29 +248,34 @@ def main():
             Image.fromarray(results[idx]["pixels"], "RGB").save(page / name, optimize=False)
             panels.append({"position": pos, "file": name, "variant": results[idx]["name"],
                            "keys": results[idx]["keys"]})
+        base = results[0]["pixels"].astype(np.int16)  # the first variant is "hoje"
         diffs = {}
-        for i in range(len(results)):
-            for j in range(i + 1, len(results)):
-                d = float(np.abs(results[i]["pixels"].astype(np.int16) - results[j]["pixels"].astype(np.int16)).mean())
-                diffs[f"{results[i]['name']} | {results[j]['name']}"] = d
+        for panel, r_ in zip(panels, [results[i] for i in order]):
+            d = np.abs(r_["pixels"].astype(np.int16) - base)
+            panel["mean_abs_diff_vs_hoje"] = float(d.mean())
+            panel["max_abs_diff_vs_hoje"] = int(d.max())
+            panel["identical_to_hoje"] = bool(d.max() == 0)
+            panel["letter"] = chr(ord("A") + panel["position"] - 1)
+            diffs[r_["name"]] = panel["mean_abs_diff_vs_hoje"]
         entry = {"crop": n, "file": crop["file"], "time": crop["time"], "rect": [x, y, cw, ch],
-                 "codec": info["codec"], "slice_qp": info.get("slice_qp"), "qp_min_median_max": info.get("qp_stats"),
-                 "panels": panels, "mean_abs_diff": diffs,
-                 "identical_pairs": [k for k, d in diffs.items() if d == 0.0]}
+                 "master": mark, "master_db": master_db, "codec": info["codec"], "slice_qp": info.get("slice_qp"), "qp_min_median_max": info.get("qp_stats"),
+                 "panels": panels}
         ref = bicubic_reference(info, out_w, out_h)[y:y + ch, x:x + cw]
         entry["mean_abs_diff_vs_swscale_bicubic"] = {
             r_["name"]: float(np.abs(r_["pixels"].astype(np.int16) - ref.astype(np.int16)).mean())
             for r_ in results}
         key["crops"].append(entry)
         html.append(f'<section><h2>{n}</h2><div class="row">'
-                    + "".join(f'<img src="{p["file"]}" width="{cw}" height="{ch}" alt="">' for p in panels)
+                    + "".join(f'<figure><img src="{p["file"]}" width="{cw}" height="{ch}" alt="">'
+                              f'<figcaption>{p["letter"]}</figcaption></figure>' for p in panels)
                     + "</div></section>")
         seconds_per_crop.append(time.time() - started)
     (page / "index.html").write_text(
         '<!doctype html><html><head><meta charset="utf-8"><title></title><style>'
         "html,body{margin:0;background:#161616;color:#8a8a8a;font:14px sans-serif}"
         "body{padding:16px}section{margin:0 0 24px}h2{margin:0 0 8px;font-weight:400;font-size:14px}"
-        ".row{display:flex;gap:8px;align-items:flex-start}"
+        ".row{display:flex;gap:8px;align-items:flex-start;overflow-x:auto}"
+        "figure{margin:0;flex:none}figcaption{margin-top:4px;text-align:center}"
         "img{flex:none;image-rendering:pixelated;display:block}"
         "</style></head><body>" + "".join(html) + "</body></html>")
     key["seconds_per_crop"] = seconds_per_crop

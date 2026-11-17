@@ -85,6 +85,7 @@ fn flag(set: &BTreeMap<String, String>, key: &str) -> Result<bool, Fail> {
         Some(v) => Err(format!("{key}={v}: expected yes or no").into()),
     }
 }
+#[allow(dead_code)]
 fn not_merged(key: &str) -> Fail {
     format!("{key}: not merged yet (the stage arrives from another slice)").into()
 }
@@ -204,26 +205,21 @@ fn run() -> Result<(), Fail> {
     if !matches!(set.get("image-descale").map(String::as_str), None | Some("off")) {
         return Err(not_merged("image-descale"));
     }
-    // HOOK image-deband-detail: when merged, pass the detail mask to the deband call below.
-    if flag(set, "image-deband-detail")? {
-        return Err(not_merged("image-deband-detail"));
-    }
-    // HOOK image-dither=blue: when merged, replace noise::quantize in the output loop.
-    match set.get("image-dither").map(String::as_str) {
-        None | Some("white") => {}
-        Some("blue") => return Err(not_merged("image-dither=blue")),
+    let deband_detail = flag(set, "image-deband-detail")?;
+    let blue = match set.get("image-dither").map(String::as_str) {
+        None | Some("white") => false,
+        Some("blue") => true,
         Some(v) => return Err(format!("image-dither={v}").into()),
+    };
+    let chroma_dering = flag(set, "image-chroma-dering")?;
+    if chroma_dering && !flag(set, "image-dering")? {
+        return Err("image-chroma-dering needs image-dering".into());
     }
-    // HOOK image-chroma-dering: when merged, run it on U and V before the chroma stage.
-    if flag(set, "image-chroma-dering")? {
-        return Err(not_merged("image-chroma-dering"));
-    }
-    // HOOK image-chroma-recon=cfl|krig: when merged, replace the chroma reconstruction below.
-    match set.get("image-chroma-recon").map(String::as_str) {
-        None | Some("joint") => {}
-        Some(v @ ("cfl" | "krig")) => return Err(not_merged(&format!("image-chroma-recon={v}"))),
+    let recon = match set.get("image-chroma-recon").map(String::as_str) {
+        None | Some("joint") => "joint",
+        Some(v @ ("cfl" | "krig")) => v,
         Some(v) => return Err(format!("image-chroma-recon={v}").into()),
-    }
+    };
     let scaler = set.get("image-scaler").map_or("polar", String::as_str);
     if !matches!(scaler, "polar" | "ewa-lanczossharp" | "lanczos3") {
         return Err(format!("image-scaler={scaler}").into());
@@ -272,6 +268,11 @@ fn run() -> Result<(), Fail> {
     }
     // 2. Contour (luma only), whenever set.
     if flag(set, "image-dering")? {
+        if chroma_dering {
+            // Steered by the luma as it enters the contour stage.
+            u = restore::dering_chroma(&u, &y, w, h, depth, false)?;
+            v = restore::dering_chroma(&v, &y, w, h, depth, false)?;
+        }
         y = restore::dering(&y, w, h, depth, false)?;
         luma_stage = true;
     }
@@ -307,9 +308,18 @@ fn run() -> Result<(), Fail> {
     // 6. Deband (Y, U, V, same frame seed), only while the compression strength is positive.
     if flag(set, "image-deband")? && strength > 0.0 {
         let params = restore::Deband::for_transfer(1);
-        y = restore::deband(&y, w, h, depth, a.picture, params)?;
-        u = restore::deband(&u, cw, ch, depth, a.picture, params)?;
-        v = restore::deband(&v, cw, ch, depth, a.picture, params)?;
+        if deband_detail {
+            // Mask from the luma as it enters deband; U and V use the carried mask.
+            let mask = restore::detail_mask(&y, w, h, depth)?;
+            let cmask = restore::detail_mask_chroma(&mask, w, h)?;
+            y = restore::deband_masked(&y, w, h, depth, a.picture, params, &mask)?;
+            u = restore::deband_masked(&u, cw, ch, depth, a.picture, params, &cmask)?;
+            v = restore::deband_masked(&v, cw, ch, depth, a.picture, params, &cmask)?;
+        } else {
+            y = restore::deband(&y, w, h, depth, a.picture, params)?;
+            u = restore::deband(&u, cw, ch, depth, a.picture, params)?;
+            v = restore::deband(&v, cw, ch, depth, a.picture, params)?;
+        }
     }
     // 7. Chroma: guided joint bilateral on the restored luma, else the polar value.
     let color_spec = {
@@ -321,7 +331,17 @@ fn run() -> Result<(), Fail> {
     let siting = location.offset([1, 1])?;
     let guided = flag(set, "image-chroma-guided")?;
     let polar = Polar::default();
-    let (gu, gv) = if guided {
+    let (gu, gv) = if recon == "cfl" {
+        (
+            Some(restore::recon::chroma_cfl(&u, &y, [w, h], location, depth)?),
+            Some(restore::recon::chroma_cfl(&v, &y, [w, h], location, depth)?),
+        )
+    } else if recon == "krig" {
+        (
+            Some(restore::recon::chroma_krig(&u, &y, [w, h], location, depth)?),
+            Some(restore::recon::chroma_krig(&v, &y, [w, h], location, depth)?),
+        )
+    } else if guided {
         (
             Some(restore::chroma_guided(&u, &y, [w, h], location, depth)?),
             Some(restore::chroma_guided(&v, &y, [w, h], location, depth)?),
@@ -353,6 +373,9 @@ fn run() -> Result<(), Fail> {
     let edge = flag(set, "image-edge-upscale")?
         && enlarged
         && (one_and_a_half || master_mark && one_and_a_fifth);
+    if edge && recon != "joint" {
+        return Err("image-chroma-recon=cfl|krig is not defined for the edge 2x stage".into());
+    }
     let (vw, vh) = if edge { (w * 2, h * 2) } else { (w, h) };
     let polar_scale = !edge && [vw, vh] != [dw, dh] && dw >= vw && dh >= vh;
     let domain = if polar_scale {
@@ -500,16 +523,46 @@ fn run() -> Result<(), Fail> {
         let (ox, oy) = (cx + i as u32 % cwid, cy + i as u32 / cwid);
         let mapped = curve.map_ipt(*p, &ipt);
         let encoded = transform.encode_rgb(mapped);
-        for c in encoded {
-            bytes.push(noise::quantize(c, ox, oy, a.picture, 8)? as u8);
+        for (k, c) in encoded.into_iter().enumerate() {
+            bytes.push(if blue {
+                noise::quantize_blue(c, ox, oy, k, 8)?
+            } else {
+                noise::quantize(c, ox, oy, a.picture, 8)?
+            } as u8);
         }
     }
     std::fs::write(&a.output, bytes)?;
     Ok(())
 }
 
+/// `--high-band-db <luma file> <width> <height> <depth>`: the master measure of one frame's
+/// native luma plane (8-bit bytes or 16-bit little endian), `none` when it has no texture.
+fn high_band(args: &[String]) -> Result<(), Fail> {
+    let [file, w, h, depth] = args else {
+        return Err("--high-band-db <luma file> <width> <height> <depth>".into());
+    };
+    let (w, h, depth): (usize, usize, u32) = (w.parse()?, h.parse()?, depth.parse()?);
+    let bytes = std::fs::read(file)?;
+    let scale = f64::from(1u32 << (depth - 8));
+    let luma: Vec<f64> = if depth == 8 {
+        bytes.iter().map(|&b| f64::from(b)).collect()
+    } else {
+        bytes.chunks_exact(2).map(|c| f64::from(u16::from_le_bytes([c[0], c[1]])) / scale).collect()
+    };
+    match master::high_band_db(&luma, w, h)? {
+        Some(db) => println!("{db}"),
+        None => println!("none"),
+    }
+    Ok(())
+}
+
 fn main() -> std::process::ExitCode {
-    match run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("--high-band-db") => high_band(&args[1..]),
+        _ => run(),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rpv-image-variants: {e}");
