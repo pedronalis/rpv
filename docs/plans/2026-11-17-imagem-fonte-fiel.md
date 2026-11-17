@@ -92,7 +92,7 @@ Regra de partida nos 24 + 3 isolados (13 quadros, medido em 17/11; altura, queda
 
 ## Etapas
 
-- [ ] 0. **Worktrees e base.** Prova: `cargo test -p rpv-image --test filter_reference` verde pela guarda na `rpv-imagem3`. ~5 min de CPU, sem agente.
+- [x] 0. **Worktrees e base.** (17/11 16:27: 10 testes verdes em 30 s) Prova: `cargo test -p rpv-image --test filter_reference` verde pela guarda na `rpv-imagem3`. ~5 min de CPU, sem agente.
 - [ ] 1. **Referências de CPU e gerador de recortes**, três fatias em paralelo, cada uma na sua worktree, chaves desligadas por padrão. Agentes: ~US$ 30 (tetos por fatia: A 13, B 9, C 8).
   - 1A (Opus alto): `descale` (detecção, inverso, reampliação, máscara) e a sonda. Prova: `descale_reference` (sintético 720/878/900 nos dois núcleos acha altura e núcleo; 1080p nativo comprimido e película em 945 dão "nada"; inverso ≤ 0,061) e a sonda nos 24 arquivos de `aceitacao.tsv`. Parada: no máximo 3 passadas de limiar; se não fechar os 24, devolve a tabela de acertos e erros. ~25 min de CPU.
   - 1B (Opus alto): máscara do deband, dither azul, contorno em U/V, CfL e Krig. Prova: `restore_deband` (textura intocada, degradê limpo), `noise_reference` (energia de baixa frequência do azul abaixo do branco), `chroma_recon` (tabela de PSNR 4:4:4→4:2:0 dos três métodos em 12 quadros). ~10 min de CPU.

@@ -1,3 +1,11 @@
+## Imagem fiel à fonte — em andamento (17/11)
+
+- **Plano:** `docs/plans/2026-11-17-imagem-fonte-fiel.md` (main, cebbcf9), aprovado pelo Pedro em 17/11. Sete frentes de imagem; tudo em CPU e voto às cegas antes de entrar no player. Teto de agentes US$ 150 (US$ 35 até o Portão 1), separado dos outros planos.
+- **Base:** `feat/imagem3` a partir de `feat/restauro2` 1c92b66 (mesmo código do instalado 380f15d, `48ba7d82…`; só documentação entrou depois). Integração em `~/dev/worktrees/rpv-imagem3`; fatias da etapa 1 em `rpv-imagem3-a`, `-b`, `-c` (branches `feat/imagem3-a/-b/-c`). A `rpv-restauro2` é da sessão da Completa em anime: só leitura.
+- **Etapa 0 feita.** **Etapa 1 em voo desde 16:30:** 1A (desfazer a ampliação + sonda, Opus alto), 1B (deband com máscara, dither azul, croma, Opus alto), 1C (rivais da escala, limpeza por bloco, gerador de recortes, Sonnet médio). Nada instalado, nada na placa.
+- **Conjunto de aceitação da detecção:** `target/imagem-pesquisa/aceitacao.tsv` (24 arquivos) e `isolados.tsv` (3). Conferência dos 16 episódios extras lida: TO BE HERO X muda de altura a cada episódio (882, 778, 925), é falso.
+- **Próximo:** ao voltar cada fatia, somar o gasto (`gasto-sessao.py` nos transcritos dos agentes), juntar na `feat/imagem3`, retomar a 1C para ligar as variantes de A e B, conferir o "hoje" do gerador contra 1 dump do motor e publicar o voto (etapa 2).
+
 ## Completa boa em anime — em andamento (17/11)
 
 - **Plano:** `docs/plans/2026-11-17-completa-anime.md` na `feat/restauro2` (f902d43), aprovado pelo Pedro em 17/11. Trocar o fluxo do acelerador por fluxo de RIFE (pesos prontos) só em anime; protótipo fora do player antes; portão na etapa 2 (o Pedro escolhe vendo lado a lado).
