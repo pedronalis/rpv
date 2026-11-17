@@ -259,11 +259,15 @@ def main():
             for k, val in keys.items():
                 cmd += ["--set", f"{k}={val}"]
             cmd += ["--output", str(raw)]
+            t0 = time.time()
             r = subprocess.run(cmd, capture_output=True, text=True)
+            seconds = time.time() - t0
             if r.returncode != 0:
                 die(f"crop {n} variant {v['name']}: {r.stderr.strip()}")
             pixels = np.frombuffer(raw.read_bytes(), dtype=np.uint8).reshape(ch, cw, 3)
-            results.append({"name": v["name"], "pixels": pixels, "keys": keys})
+            share = [float(l.split("share=")[1]) for l in r.stderr.splitlines() if l.startswith("descale: keep<0.5")]
+            results.append({"name": v["name"], "pixels": pixels, "keys": keys, "seconds": round(seconds, 1),
+                            "keep_lt_half": share[0] if share else None})
             raw.unlink()
         # Shuffle the panel order with the fixed seed.
         order = list(range(len(results)))
@@ -273,7 +277,8 @@ def main():
             name = f"c{n}_p{pos}.png"
             Image.fromarray(results[idx]["pixels"], "RGB").save(page / name, optimize=False)
             panels.append({"position": pos, "file": name, "variant": results[idx]["name"],
-                           "keys": results[idx]["keys"]})
+                           "keys": results[idx]["keys"], "seconds": results[idx]["seconds"],
+                           "keep_lt_half": results[idx]["keep_lt_half"]})
         base = results[0]["pixels"].astype(np.int16)  # the first variant is "hoje"
         diffs = {}
         for panel, r_ in zip(panels, [results[i] for i in order]):

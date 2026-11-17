@@ -11,7 +11,7 @@
 //! dither are evaluated only for the crop rectangle. Output: raw rgb24, 8 bits.
 use rpv_image::{
     ChromaLocation, Filter, OutputTransfer, Target, ToneMap, color,
-    edi,
+    descale, edi,
     filter::{self, Domain, EwaLanczosSharp, Polar},
     master, metadata, noise,
     restore::{self, clean_qp::clean_qp, grain, level},
@@ -218,10 +218,23 @@ fn run() -> Result<(), Fail> {
         _ => return Err("image-quality=yes is required".into()),
     }
     // Sibling stages: only the switched-off value is accepted until the merge.
-    // HOOK image-descale: when merged, call the descale stage here (see the order below).
-    if !matches!(set.get("image-descale").map(String::as_str), None | Some("off")) {
-        return Err(not_merged("image-descale"));
-    }
+    // image-descale=<height>:<bilinear|bicubic>:<polar|edi>, luma only (vote-only).
+    let descale_spec = match set.get("image-descale").map(String::as_str) {
+        None | Some("off") => None,
+        Some(v) => {
+            let parts: Vec<&str> = v.split(':').collect();
+            let [height, kernel, path] = parts[..] else {
+                return Err("image-descale=<height>:<bilinear|bicubic>:<polar|edi>".into());
+            };
+            let kernel = descale::Kernel::parse(kernel).ok_or("image-descale kernel")?;
+            let edi = match path {
+                "polar" => false,
+                "edi" => true,
+                _ => return Err("image-descale path must be polar or edi".into()),
+            };
+            Some((descale::Native { height: height.parse()?, kernel }, edi))
+        }
+    };
     let deband_detail = flag(set, "image-deband-detail")?;
     let blue = match set.get("image-dither").map(String::as_str) {
         None | Some("white") => false,
@@ -240,6 +253,9 @@ fn run() -> Result<(), Fail> {
     let scaler = set.get("image-scaler").map_or("polar", String::as_str);
     if !matches!(scaler, "polar" | "ewa-lanczossharp" | "lanczos3") {
         return Err(format!("image-scaler={scaler}").into());
+    }
+    if descale_spec.is_some() && (recon != "joint" || scaler != "polar") {
+        return Err("image-descale is not combined with image-chroma-recon or image-scaler in the vote".into());
     }
     if flag(set, "image-grain")? {
         eprintln!("note: image-grain left out (it needs the scan's measured grain model)");
@@ -269,6 +285,7 @@ fn run() -> Result<(), Fail> {
         return Err("image-clean and image-clean-qp are alternatives".into());
     }
     let mut luma_stage = false;
+    let mut guard_floor: Option<[f64; 8]> = None;
     if let Some(path) = clean_qp_map {
         // The map is H.264 only. Each block carries the player's strength for its own quantizer
         // and the cleanup runs whenever the map exists, whatever the frame strength.
@@ -310,7 +327,9 @@ fn run() -> Result<(), Fail> {
         y = restore::dering(&y, w, h, depth, false)?;
         luma_stage = true;
     }
-    // 3. [descale goes here: HOOK image-descale]
+    // 3. Descale (luma only, vote): picture A stays the normal chain; the descaled luma B is
+    //    built after the remaining luma stages and mixed in at the end (see below).
+    let y_contour = descale_spec.map(|_| y.clone());
     // 4. Noise reducer (luma only), 1080p-class pictures.
     if flag(set, "image-denoise")? && full_hd {
         y = restore::denoise(&y, w, h, depth)?;
@@ -337,6 +356,7 @@ fn run() -> Result<(), Fail> {
             quantizer_step: q.map(|q| q.step),
         };
         let floor = grain::floor(&[frame])?;
+        guard_floor = Some(floor);
         y = restore::guard(&source.y, &y, w, h, depth, &floor)?;
         // The blend can overshoot the code range at black or white; the player's textures clamp it.
         let max = f64::from((1u32 << depth) - 1);
@@ -553,6 +573,124 @@ fn run() -> Result<(), Fail> {
         scaled.extend(columns.into_iter().map(back));
     }
 
+
+    // Descale mix, in linear RGB after scaling and before the tone map (the colour path scales
+    // RGB, so luma alone is not available at the output size): out = keep * A + (1 - keep) * B,
+    // B being the picture with the descaled luma and the normal chain's chroma.
+    if let (Some((native, use_edi)), Some(y_contour)) = (descale_spec, &y_contour) {
+        let max = f64::from((1u32 << depth) - 1);
+        let keep = descale::keep_source(y_contour, w, h, depth, native)?;
+        let d = descale::descale(y_contour, w, h, depth, native)?;
+        let (nw, nh, span) = (d.width, d.height, d.span);
+        let mut yb: Vec<f64> = d.plane.iter().map(|v| v.clamp(0.0, max)).collect();
+        if flag(set, "image-denoise")? && full_hd {
+            yb = restore::denoise(&yb, nw, nh, depth)?;
+        }
+        if let Some(floor) = guard_floor {
+            let native_source: Vec<f64> = descale::descale(&source.y, w, h, depth, native)?
+                .plane
+                .iter()
+                .map(|v| v.clamp(0.0, max))
+                .collect();
+            yb = restore::guard(&native_source, &yb, nw, nh, depth, &floor)?;
+            yb.iter_mut().for_each(|v| *v = v.clamp(0.0, max));
+        }
+        if flag(set, "image-deband")? && strength > 0.0 {
+            let params = restore::Deband::for_transfer(1);
+            yb = if deband_detail {
+                let mask = restore::detail_mask(&yb, nw, nh, depth)?;
+                restore::deband_masked(&yb, nw, nh, depth, a.picture, params, &mask)?
+            } else {
+                restore::deband(&yb, nw, nh, depth, a.picture, params)?
+            };
+        }
+        // Chroma of the normal chain at a source position (x, y in source pixels).
+        let chroma_at = |xs: f64, ys: f64| -> Result<[f64; 2], Fail> {
+            Ok(if let (Some(gu), Some(gv)) = (&gu, &gv) {
+                [
+                    polar.sample(gu, [w, h], [xs, ys], 1.0)?,
+                    polar.sample(gv, [w, h], [xs, ys], 1.0)?,
+                ]
+            } else {
+                let c = [(xs - siting[0]) * 0.5, (ys - siting[1]) * 0.5];
+                [polar.sample(&u, [cw, ch], c, 1.0)?, polar.sample(&v, [cw, ch], c, 1.0)?]
+            })
+        };
+        let to_linear = |luma: f64, c: [f64; 2]| transform.decode_rgb(transform.ycbcr_to_rgb([luma, c[0], c[1]]));
+        let src_x = |ox: u32| (f64::from(ox) + 0.5) * f64::from(w) / f64::from(dw) - 0.5;
+        let src_y = |oy: u32| (f64::from(oy) + 0.5) * f64::from(h) / f64::from(dh) - 0.5;
+        let mut b: Vec<[f64; 3]> = Vec::with_capacity(scaled.len());
+        if !use_edi {
+            for oy in cy..cy + chei {
+                for ox in cx..cx + cwid {
+                    let nat = [
+                        (f64::from(ox) + 0.5) * span / f64::from(dw) + (f64::from(nw) - span) / 2.0 - 0.5,
+                        (f64::from(oy) + 0.5) * f64::from(nh) / f64::from(dh) - 0.5,
+                    ];
+                    let luma = polar.sample(&yb, [nw, nh], nat, 1.0)?;
+                    b.push(to_linear(luma, chroma_at(src_x(ox), src_y(oy))?));
+                }
+            }
+        } else {
+            let eight: Vec<f64> = yb.iter().map(|v| v / scale8).collect();
+            let big: Vec<f64> = edi::edi_2x(&eight, nw, nh)?.into_iter().map(|v| v * scale8).collect();
+            let (gw, gh) = (nw * 2, nh * 2);
+            let gspan = span * 2.0;
+            let xcenter = |ox: u32| (f64::from(ox) + 0.5) * gspan / f64::from(dw) + (f64::from(gw) - gspan) / 2.0 - 0.5;
+            let ycenter = |oy: u32| (f64::from(oy) + 0.5) * f64::from(gh) / f64::from(dh) - 0.5;
+            let (sxr, syr) = (gspan / f64::from(dw), f64::from(gh) / f64::from(dh));
+            let xt: Vec<Vec<(usize, f64)>> = (cx..cx + cwid).map(|ox| lanczos3_taps(gw as usize, xcenter(ox), sxr)).collect();
+            let yt: Vec<Vec<(usize, f64)>> = (cy..cy + chei).map(|oy| lanczos3_taps(gh as usize, ycenter(oy), syr)).collect();
+            let rows_of = |t: &Vec<Vec<(usize, f64)>>| {
+                (t.iter().flatten().map(|p| p.0).min().unwrap(), t.iter().flatten().map(|p| p.0).max().unwrap())
+            };
+            let (gx0, gx1) = rows_of(&xt);
+            let (gy0, gy1) = rows_of(&yt);
+            let bw = gx1 - gx0 + 1;
+            let mut grid = Vec::with_capacity(bw * (gy1 - gy0 + 1));
+            for gy in gy0..=gy1 {
+                let ys = (gy as f64 + 0.5) * f64::from(h) / f64::from(gh) - 0.5;
+                for gx in gx0..=gx1 {
+                    let xs = ((gx as f64 + 0.5) - (f64::from(gw) - gspan) / 2.0) * f64::from(w) / gspan - 0.5;
+                    grid.push(to_linear(big[gy * gw as usize + gx], chroma_at(xs, ys)?));
+                }
+            }
+            // Horizontal pass on the needed rows, then vertical, in linear light.
+            let mut horiz = vec![[0.0; 3]; (gy1 - gy0 + 1) * cwid as usize];
+            for r in 0..=(gy1 - gy0) {
+                for (i, taps) in xt.iter().enumerate() {
+                    for (idx, wgt) in taps {
+                        let px = grid[r * bw + (idx - gx0)];
+                        for c in 0..3 {
+                            horiz[r * cwid as usize + i][c] += wgt * px[c];
+                        }
+                    }
+                }
+            }
+            for taps in &yt {
+                for i in 0..cwid as usize {
+                    let mut px = [0.0; 3];
+                    for (idx, wgt) in taps {
+                        for c in 0..3 {
+                            px[c] += wgt * horiz[(idx - gy0) * cwid as usize + i][c];
+                        }
+                    }
+                    b.push(px);
+                }
+            }
+        }
+        let mut below = 0usize;
+        for (i, px) in scaled.iter_mut().enumerate() {
+            let (ox, oy) = (cx + i as u32 % cwid, cy + i as u32 / cwid);
+            let k = bilinear(&keep, w, h, src_x(ox), src_y(oy));
+            below += usize::from(k < 0.5);
+            for c in 0..3 {
+                px[c] = k * px[c] + (1.0 - k) * b[i][c];
+            }
+        }
+        eprintln!("descale: keep<0.5 share={:.6}", below as f64 / scaled.len() as f64);
+    }
+
     // Tone map (identity-like for SDR to SDR), output encoding, dither to 8 bits.
     let _ = OutputTransfer::Bt1886;
     let mut bytes = Vec::with_capacity(scaled.len() * 3);
@@ -570,6 +708,42 @@ fn run() -> Result<(), Fail> {
     }
     std::fs::write(&a.output, bytes)?;
     Ok(())
+}
+
+/// Lanczos3 taps (index, weight) around `center`, widened by `scale` when reducing,
+/// normalised, indices clamped to the plane.
+fn lanczos3_taps(len: usize, center: f64, scale: f64) -> Vec<(usize, f64)> {
+    fn sinc(x: f64) -> f64 {
+        if x == 0.0 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) }
+    }
+    let s = scale.max(1.0);
+    let r = 3.0 * s;
+    let mut taps: Vec<(usize, f64)> = Vec::new();
+    let mut total = 0.0;
+    for i in (center - r).ceil() as i64..=(center + r).floor() as i64 {
+        let x = (i as f64 - center) / s;
+        let wgt = if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 };
+        let idx = i.clamp(0, len as i64 - 1) as usize;
+        match taps.iter_mut().find(|t| t.0 == idx) {
+            Some(t) => t.1 += wgt,
+            None => taps.push((idx, wgt)),
+        }
+        total += wgt;
+    }
+    taps.iter_mut().for_each(|t| t.1 /= total);
+    taps
+}
+
+/// Bilinear sample of a `w` x `h` plane at pixel-centre coordinates, clamped at the edges.
+fn bilinear(plane: &[f64], w: u32, h: u32, x: f64, y: f64) -> f64 {
+    let (x, y) = (x.clamp(0.0, f64::from(w - 1)), y.clamp(0.0, f64::from(h - 1)));
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w as usize - 1), (y0 + 1).min(h as usize - 1));
+    let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+    let at = |xx: usize, yy: usize| plane[yy * w as usize + xx];
+    let top = at(x0, y0) + fx * (at(x1, y0) - at(x0, y0));
+    let bottom = at(x0, y1) + fx * (at(x1, y1) - at(x0, y1));
+    top + fy * (bottom - top)
 }
 
 /// `--high-band-db <luma file> <width> <height> <depth>`: the master measure of one frame's
