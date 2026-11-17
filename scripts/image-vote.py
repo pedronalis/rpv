@@ -254,7 +254,7 @@ def main():
             d = np.abs(r_["pixels"].astype(np.int16) - base)
             panel["mean_abs_diff_vs_hoje"] = float(d.mean())
             panel["max_abs_diff_vs_hoje"] = int(d.max())
-            panel["identical_to_hoje"] = bool(d.max() == 0)
+            panel["identical_to_hoje"] = None if r_ is results[0] else bool(d.max() == 0)
             panel["letter"] = chr(ord("A") + panel["position"] - 1)
             diffs[r_["name"]] = panel["mean_abs_diff_vs_hoje"]
         entry = {"crop": n, "file": crop["file"], "time": crop["time"], "rect": [x, y, cw, ch],
