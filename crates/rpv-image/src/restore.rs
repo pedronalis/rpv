@@ -9,6 +9,7 @@ pub use dering::dering;
 mod guard;
 pub use guard::guard;
 pub mod grain;
+pub mod clean_qp;
 pub mod level;
 
 /// Radius-one bilateral, independent of codec block boundaries. `step` is in
