@@ -151,7 +151,8 @@ pub struct Settings {
     pub resume: bool,
     /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
     pub pacing: crate::pacing::Mode,
-    /// In-between pictures (`off`, `steady`, `camera`, `all`); `off` until Pedro chooses.
+    /// In-between pictures (`off`, `steady`, `camera`, `all`); `steady` until Pedro chooses;
+    /// the last one chosen is written back.
     pub interp: crate::interp::Mode,
 }
 
@@ -177,7 +178,7 @@ impl Default for Settings {
             autoplay_next: true,
             resume: true,
             pacing: crate::pacing::Mode::Auto,
-            interp: crate::interp::Mode::Off,
+            interp: crate::interp::Mode::Steady,
         }
     }
 }
@@ -1021,6 +1022,24 @@ mod tests {
         let s = Settings::parse("image-neural=anime\nimage-neural=loud");
         assert_eq!(s.image_neural, NeuralKey::Anime);
         assert_eq!(Settings::choices(Key::ImageNeural), 4);
+    }
+
+    #[test]
+    fn interp_defaults_to_steady_and_the_key_order_round_trips() {
+        use crate::interp::Mode;
+        let mut s = Settings::default();
+        assert_eq!(s.interp, Mode::Steady);
+        // The `u` key picks the next choice: steady, camera, all, off, steady.
+        for want in [Mode::Camera, Mode::All, Mode::Off, Mode::Steady] {
+            s.choose(
+                Key::Interp,
+                (s.active(Key::Interp) + 1) % Settings::choices(Key::Interp),
+            );
+            assert_eq!(s.interp, want);
+            let read = Settings::parse(&format!("interp={}", s.value(Key::Interp)));
+            assert_eq!(read.interp, want);
+        }
+        assert_eq!(Settings::parse("interp=off").interp, Mode::Off);
     }
 
     #[test]

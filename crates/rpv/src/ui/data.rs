@@ -1171,10 +1171,12 @@ mod tests {
             info_rows(&more)[4].detail.as_deref(),
             Some("143,86 Hz · VRR · 6 por quadro · SDR · 1 quadro perdido")
         );
-        more.screen.as_mut().unwrap().interp = Some("câmera interpolada");
+        more.screen.as_mut().unwrap().interp = Some("interpolação só da câmera");
         assert_eq!(
             info_rows(&more)[4].detail.as_deref(),
-            Some("143,86 Hz · VRR · 6 por quadro · câmera interpolada · SDR · 1 quadro perdido")
+            Some(
+                "143,86 Hz · VRR · 6 por quadro · interpolação só da câmera · SDR · 1 quadro perdido"
+            )
         );
         assert_eq!(missed_text(1204), "1.204 quadros perdidos");
         assert_eq!(missed_text(1_000_000), "1.000.000 quadros perdidos");

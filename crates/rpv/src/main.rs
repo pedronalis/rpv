@@ -934,8 +934,8 @@ impl App {
             }
             KeyAction::ToggleInterp => {
                 use rpv::interp::Mode;
-                self.interp.mode = self.interp.mode.cycle();
-                self.interp.reset();
+                // The panel's path: the engine changes and the choice is written to `rpv.conf`.
+                self.change_setting(el, rpv::settings::Key::Interp, None);
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
                 let mode = self.interp.mode;
                 Some(Notice::Interp(
@@ -1214,6 +1214,11 @@ impl App {
             Key::ImageQuality => Some(true),
             Key::ImageDeband if self.settings.image_quality => Some(true),
             Key::Hwdec => Some(false),
+            Key::Interp => {
+                self.interp.mode = self.settings.interp;
+                self.interp.reset();
+                return Ok(());
+            }
             // Read where they act: the subtitle placement every frame, the countdown at the
             // end, the saved position when a file opens.
             _ => None,

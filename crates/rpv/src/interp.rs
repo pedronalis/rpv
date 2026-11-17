@@ -43,15 +43,6 @@ impl Mode {
     pub fn between(self) -> bool {
         matches!(self, Self::Camera | Self::All)
     }
-    /// The next mode of the `u` key: off, steady, camera, all, then off.
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::Steady,
-            Self::Steady => Self::Camera,
-            Self::Camera => Self::All,
-            Self::All => Self::Off,
-        }
-    }
 }
 
 /// What a shown instant got; the profile's `kind`.
@@ -219,9 +210,9 @@ impl Interp {
         match self.mode {
             Mode::Off => None,
             _ if self.unavailable || !quality => Some("interpolação indisponível"),
-            Mode::Steady => Some("passo igual"),
-            Mode::Camera => Some("câmera interpolada"),
-            Mode::All => Some("tudo interpolado"),
+            Mode::Steady => Some("interpolação leve"),
+            Mode::Camera => Some("interpolação só da câmera"),
+            Mode::All => Some("interpolação completa"),
         }
     }
     pub fn reset(&mut self) {
@@ -642,14 +633,6 @@ mod tests {
         for m in [Mode::Off, Mode::Steady, Mode::Camera, Mode::All] {
             assert_eq!(Mode::parse(m.name()), Some(m));
         }
-    }
-
-    #[test]
-    fn the_key_turns_off_steady_camera_all() {
-        assert_eq!(Mode::Off.cycle(), Mode::Steady);
-        assert_eq!(Mode::Steady.cycle(), Mode::Camera);
-        assert_eq!(Mode::Camera.cycle(), Mode::All);
-        assert_eq!(Mode::All.cycle(), Mode::Off);
     }
 
     #[test]
