@@ -1,0 +1,51 @@
+# Completa boa em anime
+
+## Contexto
+
+Pedro testou a Completa no Arslan Senki 01 (BD 1080p) em 17/11: "está ruim, gerando muitos artefatos no movimento". Em 12/11 o mesmo modo já tinha deformado joelhos e mãos no Bokurano 18.
+
+Causa: a Completa deforma a imagem com o fluxo do acelerador de vídeo da NVIDIA (`crates/rpv-vkvideo/src/motion.rs`, `analyze`/`synth`). Esse fluxo vem em grade 4×4, foi feito para codificar vídeo e erra no traço e nas cores chapadas do anime. A Câmera não sofre com isso porque só move a imagem inteira junto com a câmera.
+
+Objetivo: a Completa gera movimento fluido em anime sem rasgar traço, medido nos pares onde o Pedro viu artefato. O player continua a 165 Hz sem perder quadro, com a restauração ligada.
+
+## Abordagem
+
+Trocar o fluxo do acelerador por fluxo de uma rede de interpolação já treinada (família RIFE 4.2x, pesos MIT, sem treino). A rede roda **uma vez por par** de quadros. A imagem de cada atualização da tela continua saindo do shader de síntese atual, porque rodar a rede a cada atualização custaria 7 vezes mais.
+
+Antes de mexer no player, um protótipo fora dele decide se vale a pena: o Pedro vê lado a lado e escolhe.
+
+## Contratos
+
+- Modo: `Mode::All` ("Completa"). Só muda quando o conteúdo do arquivo é anime, pelo detector que já existe (`neural::Content`, `neural::with_shelf`, lido em `playback_buffered.rs`). Em filme, a Completa continua como hoje.
+- Rede: arquivo `.rpvnn` (formato em `lab/nn/FORMAT.md`), exportado por `lab/nn/export.py`, rodado por `rpv-nn` (`crates/rpv-nn`).
+- Operações novas no `rpv-nn`: deformar por fluxo (amostragem bilinear), redimensionar bilinear, LeakyReLU, ConvTranspose2d (ou reescrita exata como conv + PixelShuffle). Cada uma tem prova de igualdade com o PyTorch.
+- Saída por par: fluxo nos dois sentidos mais a máscara de mistura. Isso entra no lugar do fluxo do acelerador em `Motion::synth`, e a síntese continua recebendo o instante `alpha`.
+- Tremida desenhada: em anime, a Completa passa a mantê-la como foi desenhada (hoje `keep_shake = mode != Mode::All`, em `interp.rs`).
+
+## Etapas
+
+- [ ] 1. **Base de hoje.** 6 pares do Arslan Senki 01 com personagem em movimento e 2 do Bokurano 18. Imagens intermediárias da Completa atual em t = 0,25 / 0,5 / 0,75, geradas pelo harness `film_pair_stills` (`target/f5-isolado/film_pair_stills.patch`) adaptado. Prova: PNGs em `target/completa-anime/base/`. Custo: ~5 min de CPU e ~1 min de placa, com o player do Pedro fechado.
+- [ ] 2. **Protótipo fora do player (lab, PyTorch na 3080 Ti).** RIFE 4.26 e 4.22-lite nos mesmos pares. Variante A: a rede roda a cada instante (referência de qualidade). Variante B: a rede roda uma vez por par e a imagem é deformada no instante (o que o player consegue pagar). Medir ms por par em 1080p fp16 e em meia resolução. Prova: artifact lado a lado sem rótulo (hoje · A · B), conferido por mim antes de publicar. Custo: download grátis dos pesos (~50 MB) e ~15 min de placa. **Portão: o Pedro escolhe. Se não vir melhora, o plano para aqui.**
+- [ ] 3. **Motor neural.** As operações novas e a exportação da rede escolhida. Prova: saída igual à do PyTorch nos 8 pares (erro < 1e-3 em fp32), validação Vulkan limpa e `cargo test -p rpv-nn` pelo guarda de CPU. Custo: ~10 min de CPU e ~5 min de placa. 🔍
+- [ ] 4. **Player.** Na Completa com anime, o par usa o fluxo da rede (na fila de análise que já existe, sem esperar). A tremida desenhada é mantida. Portão de custo em 1080p e 4K com toda a restauração ligada, incluindo a placa fria (2–3× mais lenta depois de ociosa). Se não couber, a rede roda em meia resolução (parâmetro `scale` do RIFE). Prova: portão de CPU verde e portão de custo. Custo: ~15 min de CPU e ~10 min de placa. 🔍
+- [ ] 5. **Player inteiro.** Ritmo de 60 s no hypr-isolado (Arslan Senki 01 e Bokurano 18, Completa) e dump do motor nos pares da etapa 1, publicados ao lado da base. Instalar a partir de `feat/restauro2` com cópia de volta. Prova: 0 cadência errada, dump conferido por mim e o Pedro confere na tela dele. Custo: ~5 min de placa.
+
+Cada etapa cabe em cerca de uma sessão. Executo na própria sessão (Opus) e sem subagente executor; o /code-review das etapas 3 e 4 custa ~US$ 3–5 cada.
+
+## Riscos
+
+- **Custo na placa:** RIFE 1080p fp16 leva ~6–9 ms por inferência com TensorRT numa 3070 Ti. Nosso motor Vulkan não usa tensor cores e pode ser 2–4× mais lento. A 24 pares/s, isso pode passar de metade da placa. Saída: meia resolução para o fluxo (4× mais barato); a etapa 2 mede antes de qualquer código no player.
+- **Variante B pior que A:** a rede foi treinada para cada instante. Esticar o fluxo do meio do par pode trazer artefato de volta. A etapa 2 mede; se só A servir, o plano volta ao Pedro com o custo de A.
+- **RIFE também erra em anime** com movimento muito grande. O portão da etapa 2 é o olho do Pedro, não um número.
+- **Desenho em 2s e 3s:** pares repetidos já são detectados (`PairVerdict::Duplicate`) e não passam pela rede.
+
+## Decisões
+
+- Tomadas: pesos prontos, sem treino (o portão N1 era sobre treinar na nuvem); a rede roda uma vez por par e a síntese por atualização continua no shader; a mudança vale só para anime, e a Completa em filme fica como está; protótipo antes do motor.
+- Descartadas: GMFSS (melhor em anime, lento demais para tempo real); TensorRT ou CUDA dentro do player (o player é Vulkan puro e sem dependência pesada); só uma máscara de confiança no fluxo atual (reduz o artefato desligando o movimento exatamente onde ele importa).
+
+## Verificação final
+
+A queixa sumiu quando o dump do motor nos pares do Arslan Senki não mostra traço rasgado ao lado da base, o ritmo do player inteiro fica verde e o Pedro, assistindo na Completa, não vê os artefatos.
+
+Aprovado pelo Pedro em 17/11.
