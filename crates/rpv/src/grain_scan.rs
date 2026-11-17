@@ -411,18 +411,15 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     let n = values.len();
     (n > 0).then(|| (values[(n - 1) / 2] + values[n / 2]) / 2.0)
 }
-/// Same native demux/software path as the home thumbnail, but only keyframes
-/// spread over the file, one decoder thread, with cancellation between packets.
-pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
-    static ACTIVE: Mutex<()> = Mutex::new(());
-    let _lease = loop {
-        check(cancel)?;
-        if let Ok(lease) = ACTIVE.try_lock() {
-            break lease;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let started = Instant::now();
+/// Decodes the keyframe a keyframe seek to each fraction of the duration lands on, on the
+/// native demux and software decoder, skipping repeats, and hands each one to
+/// `take` with its time in seconds; `take` returns `false` to stop.
+fn keyframes(
+    path: &Path,
+    fractions: &[f64],
+    cancel: &AtomicBool,
+    mut take: impl FnMut(f64, VideoFrame) -> Result<bool, String>,
+) -> Result<(), String> {
     let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
     let mut demux = crate::playback_source::rebase(source.demux);
     let info = demux
@@ -435,10 +432,8 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
         .duration()
         .ok_or("grain scan has no duration")?
         .as_secs_f64();
-    let mut frames = Vec::new();
-    let mut timestamps = Vec::new();
-    let mut pixels = 0;
-    for fraction in [0.10, 0.26, 0.42, 0.58, 0.74, 0.90] {
+    let mut seen = Vec::new();
+    for &fraction in fractions {
         check(cancel)?;
         demux
             .seek(
@@ -487,16 +482,75 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
             continue;
         };
         let time = crate::playback::seconds(frame.pts, info.time_base);
-        if timestamps.contains(&time) {
+        if seen.contains(&time) {
             continue;
         }
-        pixels += frame.width as usize * frame.height as usize * 3 / 2;
-        if pixels > 32_000_000 {
+        seen.push(time);
+        if !take(time, frame)? {
             break;
         }
-        timestamps.push(time);
-        frames.push(Owned::from_video(frame)?);
     }
+    Ok(())
+}
+/// One keyframe's luma plane in native code units, from the same path as `scan`.
+pub struct Luma {
+    pub time: f64,
+    pub plane: Vec<f64>,
+    pub width: usize,
+    pub height: usize,
+    pub depth: u8,
+    pub quantizer: Option<rpv_image::restore::level::Quantizer>,
+}
+/// The scan's frame source for out-of-player measures (the descale probe):
+/// keyframes at `fractions` of the duration, luma only, one at a time.
+pub fn luma_keyframes(
+    path: &Path,
+    fractions: &[f64],
+    cancel: &AtomicBool,
+    mut take: impl FnMut(Luma) -> Result<bool, String>,
+) -> Result<(), String> {
+    keyframes(path, fractions, cancel, |time, frame| {
+        let quantizer = frame.metadata().quantizer;
+        let mut owned = Owned::from_video(frame)?;
+        take(Luma {
+            time,
+            plane: std::mem::take(&mut owned.planes[0]),
+            width: owned.width,
+            height: owned.height,
+            depth: owned.depth,
+            quantizer,
+        })
+    })
+}
+/// Same native demux/software path as the home thumbnail, but only keyframes
+/// spread over the file, one decoder thread, with cancellation between packets.
+pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
+    static ACTIVE: Mutex<()> = Mutex::new(());
+    let _lease = loop {
+        check(cancel)?;
+        if let Ok(lease) = ACTIVE.try_lock() {
+            break lease;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let started = Instant::now();
+    let mut frames = Vec::new();
+    let mut timestamps = Vec::new();
+    let mut pixels = 0;
+    keyframes(
+        path,
+        &[0.10, 0.26, 0.42, 0.58, 0.74, 0.90],
+        cancel,
+        |time, frame| {
+            pixels += frame.width as usize * frame.height as usize * 3 / 2;
+            if pixels > 32_000_000 {
+                return Ok(false);
+            }
+            timestamps.push(time);
+            frames.push(Owned::from_video(frame)?);
+            Ok(true)
+        },
+    )?;
     check(cancel)?;
     if frames.is_empty() {
         return Err("grain scan decoded no keyframes".into());
