@@ -1,8 +1,13 @@
+## Completa boa em anime — em andamento (17/11)
+
+- **Plano:** `docs/plans/2026-11-17-completa-anime.md` na `feat/restauro2` (f902d43), aprovado pelo Pedro em 17/11. Trocar o fluxo do acelerador por fluxo de RIFE (pesos prontos) só em anime; protótipo fora do player antes; portão na etapa 2 (o Pedro escolhe vendo lado a lado).
+- **Próximo:** etapa 1 (imagens de base da Completa atual em `target/completa-anime/base/` da worktree).
+
 ## Interpolação: padrão "Leve" e lembrar o último (17/11)
 
 - **Pedido do Pedro:** padrão do player = o antigo "passo igual"; salvar o último modo usado; nomes melhores. Commits `feat/restauro2` 94f6b4b e 380f15d (worktree `~/dev/worktrees/rpv-restauro2`). Nomes escolhidos pelo Pedro: Desligada · Leve · Câmera · Completa (painel e aviso); painel de informações: "interpolação leve / da câmera / completa".
 - A tecla `u` agora salva no `rpv.conf` (usa o caminho do painel); a escolha no painel agora muda o player na hora (antes só valia ao reabrir).
-- **Em voo:** `target/restauro2/interp-padrao.sh` (log `interp-padrao.log`) espera o player fechar, roda o portão (fmt, clippy, testes), build e instala. Volta: `~/dev/worktrees/rpv-restauro2/target/installed-before-interp-padrao/` (o instalado de 44fe5de). Sem captura das telas: os rótulos novos não passam do comprimento dos antigos no mesmo lugar.
+- **Instalado 17/11 a partir de `feat/restauro2` 380f15d** (base: a instalada antes, 44fe5de da mesma branch): `GATE OK 380f15d`, SHA-256 rpv `48ba7d825828ae6be9563ee563038e6875b5ad438a4453d540ee175ba73f906b`, timing-check `926b23e83be84fd4238e385106f5c0f56ac7b9de1712a18889f982fe5544f87a`. Volta: `~/dev/worktrees/rpv-restauro2/target/installed-before-interp-padrao/` (o instalado de 44fe5de). Sem captura das telas: os rótulos novos não passam do comprimento dos antigos no mesmo lugar.
 - **Atenção às provas:** sem `interp=` no `rpv.conf`, o player agora abre com interpolação leve ligada. Prova de ritmo que precisa dela desligada deve passar `--interp off`.
 
 ## Restauração nível 2 — em andamento (15/11)
