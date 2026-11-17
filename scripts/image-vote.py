@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blind-vote crops through the CPU reference of the player's picture path.
 
-    scripts/image-vote.py <cases.json> <out-dir> [--binary <rpv-image-variants>]
+    scripts/image-vote.py <cases.json> <out-dir> [--binary <rpv-image-variants>] [--probe <rpv-compression-probe>]
 
 cases.json:
 {
@@ -67,13 +67,13 @@ def read_conf(path):
     return keys
 
 
-def find_binary(explicit):
+def find_binary(explicit, name="rpv-image-variants", package="rpv-image"):
     if explicit:
         return explicit
     root = Path(__file__).resolve().parent.parent / "target" / "cpu-proof-builds"
-    found = sorted(root.glob("*/release/rpv-image-variants"), key=lambda p: p.stat().st_mtime)
+    found = sorted(root.glob(f"*/release/{name}"), key=lambda p: p.stat().st_mtime)
     if not found:
-        die("rpv-image-variants not built (cargo build --release -p rpv-image --bin rpv-image-variants)")
+        die(f"{name} not built (cargo build --release -p {package} --bin {name})")
     return str(found[-1])
 
 
@@ -104,12 +104,13 @@ def extract(path, seconds, workdir, tag):
     frame_path = workdir / f"{tag}.yuv"
     frame_path.write_bytes(planes)
     info = {"size": (w, h), "depth": depth, "frame": frame_path, "pts_ms": int(round(f.time * 1000)),
-            "codec": s.codec_context.name}
+            "codec": s.codec_context.name, "time": float(f.time),
+            "frame_dur": 1 / float(s.average_rate or 24)}
     sd = None
     for key in list(f.side_data.keys()):
         if "ENCPARAMS" in str(key).upper().replace("_", ""):
             sd = key
-    if sd is not None and info["codec"] in ("h264", "hevc"):
+    if sd is not None and info["codec"] == "h264":
         b = bytes(sd)
         nb, off, bsz, _typ, qp = struct.unpack_from("<IxxxxQQIi", b, 0)
         offset = 6 * (depth - 8) if info["codec"] == "h264" else 0  # FFmpeg adds the bit-depth offset for H.264
@@ -122,7 +123,6 @@ def extract(path, seconds, workdir, tag):
             grid[np.isnan(grid)] = qp - offset
         map_path = workdir / f"{tag}.qpmap"
         map_path.write_bytes(b"RPVQ" + struct.pack("<III", cols, rows, BLOCK) + grid.astype("<f4").tobytes())
-        info["slice_qp"] = qp - offset
         info["qpmap"] = map_path
         info["qp_stats"] = [float(np.min(grid)), float(np.median(grid)), float(np.max(grid))]
     info["avframe"] = f
@@ -168,6 +168,24 @@ def master_scan(binary, path, workdir):
     return db, enlarged
 
 
+def probe_row(probe, path, info):
+    """The player's own reader at this picture: the last row of `--at`, as a dict."""
+    at = info["time"] - 1e-4
+    r = subprocess.run([probe, path, "--at", f"{at:.6f}"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        die(f"probe failed on {path}: {r.stderr.strip()}")
+    rows = r.stdout.strip().splitlines()
+    cols = rows[0].split(",")
+    last = dict(zip(cols, rows[-1].split(",")))
+    pts = int(last["pts"])
+    tb = av.open(path).streams.video[0].time_base
+    pts_s = pts * float(tb)
+    if abs(pts_s - info["time"]) > info["frame_dur"] / 2:
+        die(f"probe picture at {pts_s:.4f}s, extracted frame at {info['time']:.4f}s: not the same picture")
+    return {"codec": last["codec"].lower(), "step": None if last["step"] == "unknown" else float(last["step"]),
+            "strength": float(last["smoothed_force"]), "probe_pts": pts_s}
+
+
 def bicubic_reference(info, out_w, out_h):
     """swscale bicubic to the output size, BT.709 limited: a shift/range/channel-swap check."""
     f = info["avframe"]
@@ -178,16 +196,21 @@ def bicubic_reference(info, out_w, out_h):
 
 def main():
     args = sys.argv[1:]
-    binary = None
+    binary = probe = None
     if "--binary" in args:
         i = args.index("--binary")
         binary = args[i + 1]
+        del args[i:i + 2]
+    if "--probe" in args:
+        i = args.index("--probe")
+        probe = args[i + 1]
         del args[i:i + 2]
     if len(args) != 2:
         die(__doc__.split("\n\n")[0])
     spec = json.loads(Path(args[0]).read_text())
     out_dir = Path(args[1]).resolve()
     binary = find_binary(binary or spec.get("binary"))
+    probe = find_binary(probe or spec.get("probe"), "rpv-compression-probe", "rpv-probe")
     page = out_dir / "page"
     frames = out_dir / "frames"
     page.mkdir(parents=True, exist_ok=True)
@@ -204,6 +227,7 @@ def main():
         info = extract(crop["file"], float(crop["time"]), frames, f"crop{n}")
         w, h = info["size"]
         results = []
+        pr = probe_row(probe, crop["file"], info)
         mark = crop.get("master", "scan")
         master_db = None
         if mark == "scan":
@@ -218,14 +242,14 @@ def main():
                     keys[k] = val
             if keys.get("image-clean-qp") == "auto":
                 if "qpmap" not in info:
-                    die(f"crop {n}: no QP map for this file ({info['codec']})")
+                    die(f"crop {n} variant {v['name']}: image-clean-qp=auto needs an H.264 file; "
+                        f"this one is {info['codec']}")
                 keys["image-clean-qp"] = str(info["qpmap"])
                 keys.pop("image-clean", None)  # the per-block cleanup replaces the per-picture one
-            needs_q = keys.get("image-clean") == "yes" or "image-clean-qp" in keys
-            if needs_q:
-                if "slice_qp" not in info:
-                    die(f"crop {n}: no quantizer for this file ({info['codec']})")
-                keys["quantizer"] = f"{info['codec']}:{round(info['slice_qp'])}"
+            keys.pop("quantizer", None)
+            if pr["step"] is not None:
+                keys["quantizer-step"] = f"{pr['codec']}:{pr['step']}"
+                keys["strength"] = f"{pr['strength']}"
             keys["master"] = ("yes" if mark else "no") if isinstance(mark, bool) else str(mark).lower()
             raw = frames / f"crop{n}_{len(results)}.rgb"
             cmd = [binary, "--frame", str(info["frame"]), "--size", f"{w}x{h}", "--depth", str(info["depth"]),
@@ -258,7 +282,8 @@ def main():
             panel["letter"] = chr(ord("A") + panel["position"] - 1)
             diffs[r_["name"]] = panel["mean_abs_diff_vs_hoje"]
         entry = {"crop": n, "file": crop["file"], "time": crop["time"], "rect": [x, y, cw, ch],
-                 "master": mark, "master_db": master_db, "codec": info["codec"], "slice_qp": info.get("slice_qp"), "qp_min_median_max": info.get("qp_stats"),
+                 "master": mark, "master_db": master_db, "codec": pr["codec"], "step": pr["step"],
+                 "strength": pr["strength"], "probe_pts": pr["probe_pts"], "qp_min_median_max": info.get("qp_stats"),
                  "panels": panels}
         ref = bicubic_reference(info, out_w, out_h)[y:y + ch, x:x + cw]
         entry["mean_abs_diff_vs_swscale_bicubic"] = {

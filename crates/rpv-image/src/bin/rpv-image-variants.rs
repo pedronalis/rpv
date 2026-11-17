@@ -105,6 +105,8 @@ const KNOWN: &[&str] = &[
     "image-clean-qp",
     // Vote-only inputs the player gets from the file instead of the command line.
     "quantizer", // h264:<slice qp> | hevc:<slice qp>
+    "quantizer-step", // h264|hevc|av1|vp9:<step>, as the player's reader reports it; wins over quantizer
+    "strength",       // 0..1, replaces the strength computed from the quantizer
     "master",    // yes | no | auto (measured on this frame)
     // Sibling stages: accepted only switched off until their slice is merged.
     "image-descale",
@@ -169,6 +171,21 @@ fn read_map(path: &str) -> Result<([u32; 2], u32, Vec<f64>), Fail> {
 }
 
 fn quantizer(set: &BTreeMap<String, String>) -> Result<Option<level::Quantizer>, Fail> {
+    if let Some(v) = set.get("quantizer-step") {
+        let (codec, step) = v.split_once(':').ok_or("quantizer-step=<h264|hevc|av1|vp9>:<step>")?;
+        let codec = match codec {
+            "h264" => level::Codec::H264,
+            "hevc" => level::Codec::Hevc,
+            "av1" => level::Codec::Av1,
+            "vp9" => level::Codec::Vp9,
+            _ => return Err("quantizer-step codec must be h264, hevc, av1 or vp9".into()),
+        };
+        let step: f64 = step.parse()?;
+        if !step.is_finite() || step < 0.0 {
+            return Err("quantizer-step must be a finite step of zero or more".into());
+        }
+        return Ok(Some(level::Quantizer { codec, step }));
+    }
     let Some(v) = set.get("quantizer") else {
         return Ok(None);
     };
@@ -238,6 +255,12 @@ fn run() -> Result<(), Fail> {
     if let Some(q) = q {
         strength = level::State::default().update(a.picture, Some(q), 0.0);
     }
+    if let Some(v) = set.get("strength") {
+        strength = v.parse()?;
+        if !(0.0..=1.0).contains(&strength) {
+            return Err("strength must be within 0..1".into());
+        }
+    }
     let (mut y, mut u, mut v) = (source.y.clone(), source.u.clone(), source.v.clone());
 
     // 1. Cleanup (Y, U, V), needs the quantizer and a positive strength.
@@ -246,23 +269,34 @@ fn run() -> Result<(), Fail> {
         return Err("image-clean and image-clean-qp are alternatives".into());
     }
     let mut luma_stage = false;
-    if flag(set, "image-clean")? || clean_qp_map.is_some() {
-        let q = q.ok_or("image-clean needs --set quantizer=<codec>:<slice qp> (the player reads it from the file)")?;
-        if strength > 0.0 && q.step > 0.0 {
-            if let Some(path) = clean_qp_map {
-                let (map, block, qps) = read_map(path)?;
-                let steps: Vec<f64> = qps
-                    .iter()
-                    .map(|&p| level::Quantizer::h26x(q.codec, p.round() as i32).step)
-                    .collect();
-                y = clean_qp(&y, w, h, depth, &steps, map, block, strength)?;
-                u = clean_qp(&u, cw, ch, depth, &steps, map, block / 2, strength)?;
-                v = clean_qp(&v, cw, ch, depth, &steps, map, block / 2, strength)?;
-            } else {
-                y = restore::clean(&y, w, h, depth, q.step, strength)?;
-                u = restore::clean(&u, cw, ch, depth, q.step, strength)?;
-                v = restore::clean(&v, cw, ch, depth, q.step, strength)?;
-            }
+    if let Some(path) = clean_qp_map {
+        // The map is H.264 only. Each block carries the player's strength for its own quantizer
+        // and the cleanup runs whenever the map exists, whatever the frame strength.
+        let (map, block, qps) = read_map(path)?;
+        let steps: Vec<f64> = qps
+            .iter()
+            .map(|&p| level::Quantizer::h26x(level::Codec::H264, p.round() as i32).step)
+            .collect();
+        let strengths: Vec<f64> = steps
+            .iter()
+            .map(|&step| {
+                let q = level::Quantizer { codec: level::Codec::H264, step };
+                (level::force(Some(q)) * 8.0).round() / 8.0
+            })
+            .collect();
+        y = clean_qp(&y, w, h, depth, &steps, map, block, &strengths)?;
+        u = clean_qp(&u, cw, ch, depth, &steps, map, block / 2, &strengths)?;
+        v = clean_qp(&v, cw, ch, depth, &steps, map, block / 2, &strengths)?;
+        luma_stage = strengths.iter().any(|&s| s > 0.0);
+    } else if flag(set, "image-clean")? {
+        // An unknown quantizer means strength 0: the cleanup is skipped, as in the player.
+        if let Some(q) = q
+            && strength > 0.0
+            && q.step > 0.0
+        {
+            y = restore::clean(&y, w, h, depth, q.step, strength)?;
+            u = restore::clean(&u, cw, ch, depth, q.step, strength)?;
+            v = restore::clean(&v, cw, ch, depth, q.step, strength)?;
             luma_stage = true;
         }
     }

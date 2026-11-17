@@ -7,8 +7,10 @@ use crate::{Error, Result};
 /// blocks of `block` samples of this plane (16 for luma, 8 for 4:2:0 chroma). The step at a
 /// sample is sampled bilinearly between block centres, clamped at the map edge; the map
 /// covers the coded picture, so samples are located by position, never by stretching the
-/// map over the visible size. A uniform map gives exactly `clean` at that step. A sample whose
-/// step is zero passes through. `strength` is the picture's, as for `clean`.
+/// map over the visible size. `strengths` holds one strength in 0..=1 per block (the player's
+/// strength for that block's quantizer) and is sampled the same way. A map with one step and
+/// one strength gives exactly `clean` at that step and strength. A sample whose step or
+/// strength is zero passes through.
 pub fn clean_qp(
     input: &[f64],
     width: u32,
@@ -17,7 +19,7 @@ pub fn clean_qp(
     steps: &[f64],
     map: [u32; 2],
     block: u32,
-    strength: f64,
+    strengths: &[f64],
 ) -> Result<Vec<f64>> {
     if width == 0
         || height == 0
@@ -37,7 +39,7 @@ pub fn clean_qp(
         || u64::from(rows) * u64::from(block) < u64::from(height)
         || (columns as usize)
             .checked_mul(rows as usize)
-            .is_none_or(|n| n != steps.len())
+            .is_none_or(|n| n != steps.len() || n != strengths.len())
     {
         return Err(Error::Invalid("restore clean map"));
     }
@@ -45,8 +47,9 @@ pub fn clean_qp(
         || steps
             .iter()
             .any(|s| !s.is_finite() || !(0.0..=65536.0).contains(s))
-        || !strength.is_finite()
-        || !(0.0..=1.0).contains(&strength)
+        || strengths
+            .iter()
+            .any(|s| !s.is_finite() || !(0.0..=1.0).contains(s))
     {
         return Err(Error::Invalid("restore clean parameters"));
     }
@@ -58,7 +61,7 @@ pub fn clean_qp(
         return Err(Error::Invalid("restore code"));
     }
     let mut out = input.to_vec();
-    if strength == 0.0 {
+    if strengths.iter().all(|s| *s == 0.0) {
         return Ok(out);
     }
     // Block-centre coordinates of every column and row, with the two blocks and the weight.
@@ -75,6 +78,7 @@ pub fn clean_qp(
     let xs = axis(width, columns);
     let ys = axis(height, rows);
     let at = |x: usize, y: usize| steps[y * columns as usize + x];
+    let at_s = |x: usize, y: usize| strengths[y * columns as usize + x];
     for y in 0..height as i32 {
         let (y0, y1, ty) = ys[y as usize];
         for x in 0..width as i32 {
@@ -82,7 +86,10 @@ pub fn clean_qp(
             let top = at(x0, y0) + tx * (at(x1, y0) - at(x0, y0));
             let bottom = at(x0, y1) + tx * (at(x1, y1) - at(x0, y1));
             let step = top + ty * (bottom - top);
-            if step <= 0.0 {
+            let top = at_s(x0, y0) + tx * (at_s(x1, y0) - at_s(x0, y0));
+            let bottom = at_s(x0, y1) + tx * (at_s(x1, y1) - at_s(x0, y1));
+            let strength = top + ty * (bottom - top);
+            if step <= 0.0 || strength <= 0.0 {
                 continue;
             }
             let sigma = step * 0.25 * f64::from(1_u32 << (depth - 8));

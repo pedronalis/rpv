@@ -135,7 +135,7 @@ fn uniform_qp_map_gives_exactly_clean_at_that_step() {
         let input = noisy(40 * 24, depth);
         for (step, strength) in [(6.5, 1.0), (16.0, 0.5), (40.0, 0.125), (0.0, 1.0)] {
             let expected = clean(&input, 40, 24, depth, step, strength).unwrap();
-            let got = clean_qp(&input, 40, 24, depth, &[step; 6], [3, 2], 16, strength).unwrap();
+            let got = clean_qp(&input, 40, 24, depth, &[step; 6], [3, 2], 16, &[strength; 6]).unwrap();
             assert!(
                 expected.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{depth}/{step}/{strength}"
@@ -149,7 +149,7 @@ fn qp_map_is_sampled_between_block_centres_and_zero_steps_pass_through() {
     let input = noisy(64 * 16, 8);
     // Left block fine, right block coarse: output moves more on the right.
     let steps = [0.0, 0.0, 40.0, 40.0];
-    let out = clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, 1.0).unwrap();
+    let out = clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, &[1.0; 4]).unwrap();
     let moved = |range: std::ops::Range<usize>| -> f64 {
         (0..16)
             .flat_map(|y| range.clone().map(move |x| y * 64 + x))
@@ -166,7 +166,24 @@ fn qp_map_is_sampled_between_block_centres_and_zero_steps_pass_through() {
         .sum();
     assert!(moved(24..40) > 0.0 && moved(24..40) < full_moved);
     // Wrong map size, negative step, strength zero.
-    assert!(clean_qp(&input, 64, 16, 8, &steps, [3, 1], 16, 1.0).is_err());
-    assert!(clean_qp(&input, 64, 16, 8, &[-1.0, 0.0, 0.0, 0.0], [4, 1], 16, 1.0).is_err());
-    assert_eq!(clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, 0.0).unwrap(), input);
+    assert!(clean_qp(&input, 64, 16, 8, &steps, [3, 1], 16, &[1.0; 4]).is_err());
+    assert!(clean_qp(&input, 64, 16, 8, &[-1.0, 0.0, 0.0, 0.0], [4, 1], 16, &[1.0; 4]).is_err());
+    assert_eq!(clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, &[0.0; 4]).unwrap(), input);
+}
+
+#[test]
+fn qp_map_blocks_at_zero_strength_stay_untouched_away_from_the_transition() {
+    let input = noisy(64 * 16, 8);
+    let out = clean_qp(&input, 64, 16, 8, &[40.0; 4], [4, 1], 16, &[0.0, 0.0, 1.0, 1.0]).unwrap();
+    let moved = |range: std::ops::Range<usize>| -> f64 {
+        (0..16)
+            .flat_map(|y| range.clone().map(move |x| y * 64 + x))
+            .map(|i| (input[i] - out[i]).abs())
+            .sum()
+    };
+    assert_eq!(moved(0..24), 0.0, "zero strength up to the last zero-strength block centre");
+    assert!(moved(24..40) > 0.0, "the transition is interpolated");
+    let full = clean(&input, 64, 16, 8, 40.0, 1.0).unwrap();
+    assert!((48..64).all(|x| (0..16).all(|y| out[y * 64 + x] == full[y * 64 + x])));
+    assert!(clean_qp(&input, 64, 16, 8, &[40.0; 4], [4, 1], 16, &[1.0; 3]).is_err());
 }
