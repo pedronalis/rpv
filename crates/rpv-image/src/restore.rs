@@ -5,12 +5,13 @@ pub use chroma::{chroma_guided, chroma_guided_at};
 mod denoise;
 pub use denoise::denoise;
 mod dering;
-pub use dering::dering;
+pub use dering::{dering, dering_chroma};
 mod guard;
 pub use guard::guard;
 pub mod grain;
 pub mod clean_qp;
 pub mod level;
+pub mod recon;
 
 /// Radius-one bilateral, independent of codec block boundaries. `step` is in
 /// eight-bit codes; both sigma (step/4) and the hard delta cap scale with depth.
@@ -214,6 +215,108 @@ pub fn deband(
                 res += res.abs().min(params.grain * max / 1000.0) * noise;
             }
             out[(y * width + x) as usize] = res.clamp(0.0, max);
+        }
+    }
+    Ok(out)
+}
+
+/// Local 3x3 range, in eight-bit codes, above which a luma pixel counts as detail.
+pub const DETAIL_RANGE: f64 = 2.0;
+
+/// Detail mask of a luma plane (native 8/10-bit codes): true where the 3x3 range
+/// exceeds `DETAIL_RANGE` eight-bit codes (scaled by four at ten bits), then dilated
+/// by one pixel so isolated flat spots inside texture stay with the texture.
+/// Banding steps of one or two codes stay below the limit and remain debandable.
+pub fn detail_mask(luma: &[f64], width: u32, height: u32, depth: u8) -> Result<Vec<bool>> {
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || (width as usize)
+            .checked_mul(height as usize)
+            .is_none_or(|n| n != luma.len() || n > crate::noise::MAX_PIXELS)
+    {
+        return Err(Error::Limit("restore detail plane"));
+    }
+    if !matches!(depth, 8 | 10) {
+        return Err(Error::Invalid("restore detail depth"));
+    }
+    let max = f64::from((1_u32 << depth) - 1);
+    if luma
+        .iter()
+        .any(|v| !v.is_finite() || !(0.0..=max).contains(v))
+    {
+        return Err(Error::Invalid("restore code"));
+    }
+    let limit = DETAIL_RANGE * f64::from(1_u32 << (depth - 8));
+    let (w, h) = (width as i32, height as i32);
+    let index = |x: i32, y: i32| (y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize;
+    let mut raw = vec![false; luma.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let v = luma[index(x + dx, y + dy)];
+                    low = low.min(v);
+                    high = high.max(v);
+                }
+            }
+            raw[index(x, y)] = high - low > limit;
+        }
+    }
+    let mut mask = vec![false; luma.len()];
+    for y in 0..h {
+        for x in 0..w {
+            mask[index(x, y)] = (-1..=1).any(|dy| (-1..=1).any(|dx| raw[index(x + dx, y + dy)]));
+        }
+    }
+    Ok(mask)
+}
+
+/// A luma-grid mask carried to the 4:2:0 chroma grid (`width`, `height` are the luma
+/// extent): a chroma sample is detail when any of its 2x2 luma pixels is.
+pub fn detail_mask_chroma(mask: &[bool], width: u32, height: u32) -> Result<Vec<bool>> {
+    if width == 0
+        || height == 0
+        || (width as usize)
+            .checked_mul(height as usize)
+            .is_none_or(|n| n != mask.len())
+    {
+        return Err(Error::Limit("restore detail plane"));
+    }
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let mut out = vec![false; cw as usize * ch as usize];
+    for y in 0..height {
+        for x in 0..width {
+            if mask[(y * width + x) as usize] {
+                out[((y / 2) * cw + x / 2) as usize] = true;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `deband` that leaves detail alone: where `mask` is true the input is returned
+/// bit-exact (no averaging, no grain); everywhere else the output is exactly
+/// `deband(input, width, height, depth, frame, params)`. The mask comes from
+/// `detail_mask` on the plane's luma (or `detail_mask_chroma` for U and V).
+pub fn deband_masked(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    mask: &[bool],
+) -> Result<Vec<f64>> {
+    if mask.len() != input.len() {
+        return Err(Error::Limit("restore deband mask"));
+    }
+    let mut out = deband(input, width, height, depth, frame, params)?;
+    for ((o, &i), &detail) in out.iter_mut().zip(input).zip(mask) {
+        if detail {
+            *o = i;
         }
     }
     Ok(out)
