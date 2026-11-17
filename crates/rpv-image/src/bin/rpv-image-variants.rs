@@ -1,0 +1,519 @@
+//! Renders one crop of one frame through the CPU reference of the player's picture path.
+//!
+//! `rpv-image-variants --frame <quadro.yuv> --size WxH --depth 8|10 --out 2560x1440
+//!  --crop x,y,w,h --picture <n> [--set key=value]... --output <recorte.rgb>`
+//!
+//! "Today's picture" is whatever the `--set` keys name, in the player's order
+//! (`rpv-image-vk` `record_video`, `production.wgsl`): cleanup, contour, [descale],
+//! noise reducer, grain guard, deband, guided chroma, [grain], edge 2x stage for a marked
+//! enlarged master, scaling to the output in the scaling domain, tone map, output encoding
+//! and dither to 8 bits. Source-resolution stages run on the whole frame; scaling, tone and
+//! dither are evaluated only for the crop rectangle. Output: raw rgb24, 8 bits.
+use rpv_image::{
+    ChromaLocation, Filter, OutputTransfer, Target, ToneMap, color,
+    edi,
+    filter::{self, Domain, EwaLanczosSharp, Polar},
+    master, metadata, noise,
+    restore::{self, clean_qp::clean_qp, grain, level},
+    tone::{Curve, Ipt},
+};
+use std::collections::BTreeMap;
+
+type Fail = Box<dyn std::error::Error>;
+
+struct Args {
+    frame: String,
+    size: [u32; 2],
+    depth: u8,
+    out: [u32; 2],
+    crop: [u32; 4],
+    picture: u64,
+    set: BTreeMap<String, String>,
+    output: String,
+}
+
+fn pair(text: &str, sep: char) -> Result<[u32; 2], Fail> {
+    let (a, b) = text.split_once(sep).ok_or("expected AxB")?;
+    Ok([a.parse()?, b.parse()?])
+}
+fn parse() -> Result<Args, Fail> {
+    let mut it = std::env::args().skip(1);
+    let (mut frame, mut size, mut depth, mut out, mut crop, mut picture, mut output) =
+        (None, None, None, None, None, None, None);
+    let mut set = BTreeMap::new();
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--frame" => frame = Some(value()?),
+            "--size" => size = Some(pair(&value()?, 'x')?),
+            "--depth" => depth = Some(value()?.parse::<u8>()?),
+            "--out" => out = Some(pair(&value()?, 'x')?),
+            "--crop" => {
+                let v = value()?;
+                let p: Vec<u32> = v.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                crop = Some(<[u32; 4]>::try_from(p).map_err(|_| "--crop x,y,w,h")?);
+            }
+            "--picture" => picture = Some(value()?.parse::<u64>()?),
+            "--set" => {
+                let v = value()?;
+                let (k, val) = v.split_once('=').ok_or("--set key=value")?;
+                if set.insert(k.to_string(), val.to_string()).is_some() {
+                    return Err(format!("--set {k} given twice").into());
+                }
+            }
+            "--output" => output = Some(value()?),
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    let need = |name: &str| format!("missing {name}");
+    Ok(Args {
+        frame: frame.ok_or_else(|| need("--frame"))?,
+        size: size.ok_or_else(|| need("--size"))?,
+        depth: depth.ok_or_else(|| need("--depth"))?,
+        out: out.ok_or_else(|| need("--out"))?,
+        crop: crop.ok_or_else(|| need("--crop"))?,
+        picture: picture.ok_or_else(|| need("--picture"))?,
+        set,
+        output: output.ok_or_else(|| need("--output"))?,
+    })
+}
+
+fn flag(set: &BTreeMap<String, String>, key: &str) -> Result<bool, Fail> {
+    match set.get(key).map(String::as_str) {
+        None | Some("no" | "off" | "false" | "0") => Ok(false),
+        Some("yes" | "on" | "true" | "1") => Ok(true),
+        Some(v) => Err(format!("{key}={v}: expected yes or no").into()),
+    }
+}
+fn not_merged(key: &str) -> Fail {
+    format!("{key}: not merged yet (the stage arrives from another slice)").into()
+}
+
+/// Keys the binary knows. Anything else is an error: an ignored key would render as today.
+const KNOWN: &[&str] = &[
+    "image-quality",
+    "image-clean",
+    "image-dering",
+    "image-denoise",
+    "image-grain-guard",
+    "image-deband",
+    "image-chroma-guided",
+    "image-grain",
+    "image-edge-upscale",
+    "image-scaler",
+    "image-clean-qp",
+    // Vote-only inputs the player gets from the file instead of the command line.
+    "quantizer", // h264:<slice qp> | hevc:<slice qp>
+    "master",    // yes | no | auto (measured on this frame)
+    // Sibling stages: accepted only switched off until their slice is merged.
+    "image-descale",
+    "image-deband-detail",
+    "image-dither",
+    "image-chroma-dering",
+    "image-chroma-recon",
+];
+
+struct Planes {
+    y: Vec<f64>,
+    u: Vec<f64>,
+    v: Vec<f64>,
+}
+
+fn load(a: &Args) -> Result<Planes, Fail> {
+    let [w, h] = a.size;
+    let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+    let counts = [(w * h) as usize, cw * ch, cw * ch];
+    let bytes = std::fs::read(&a.frame)?;
+    let per = if a.depth == 8 { 1 } else { 2 };
+    if bytes.len() != counts.iter().sum::<usize>() * per {
+        return Err(format!("frame has {} bytes, expected {}", bytes.len(), counts.iter().sum::<usize>() * per).into());
+    }
+    let mut at = 0;
+    let mut plane = |n: usize| -> Vec<f64> {
+        let v = (0..n)
+            .map(|i| {
+                if per == 1 {
+                    f64::from(bytes[at + i])
+                } else {
+                    f64::from(u16::from_le_bytes([bytes[at + 2 * i], bytes[at + 2 * i + 1]]))
+                }
+            })
+            .collect();
+        at += n * per;
+        v
+    };
+    Ok(Planes {
+        y: plane(counts[0]),
+        u: plane(counts[1]),
+        v: plane(counts[2]),
+    })
+}
+
+/// A map of QP per codec block: magic "RPVQ", u32 columns, rows, block size, then f32 QPs
+/// (the SliceQPY scale, without the bit-depth offset), row-major, little endian.
+fn read_map(path: &str) -> Result<([u32; 2], u32, Vec<f64>), Fail> {
+    let b = std::fs::read(path)?;
+    if b.len() < 16 || &b[..4] != b"RPVQ" {
+        return Err("qp map: bad magic".into());
+    }
+    let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let (cols, rows, block) = (u(4), u(8), u(12));
+    if b.len() != 16 + 4 * (cols as usize) * (rows as usize) {
+        return Err("qp map: wrong size".into());
+    }
+    let qp = (0..(cols * rows) as usize)
+        .map(|i| f64::from(f32::from_le_bytes(b[16 + 4 * i..20 + 4 * i].try_into().unwrap())))
+        .collect();
+    Ok(([cols, rows], block, qp))
+}
+
+fn quantizer(set: &BTreeMap<String, String>) -> Result<Option<level::Quantizer>, Fail> {
+    let Some(v) = set.get("quantizer") else {
+        return Ok(None);
+    };
+    let (codec, qp) = v.split_once(':').ok_or("quantizer=<h264|hevc>:<qp>")?;
+    let codec = match codec {
+        "h264" => level::Codec::H264,
+        "hevc" => level::Codec::Hevc,
+        _ => return Err("quantizer codec must be h264 or hevc".into()),
+    };
+    Ok(Some(level::Quantizer::h26x(codec, qp.parse()?)))
+}
+
+fn run() -> Result<(), Fail> {
+    let a = parse()?;
+    for k in a.set.keys() {
+        if !KNOWN.contains(&k.as_str()) {
+            return Err(format!("unknown key {k}").into());
+        }
+    }
+    let set = &a.set;
+    let [w, h] = a.size;
+    let [dw, dh] = a.out;
+    let [cx, cy, cwid, chei] = a.crop;
+    if !matches!(a.depth, 8 | 10) || w < 2 || h < 2 || cwid == 0 || chei == 0 || cx + cwid > dw || cy + chei > dh {
+        return Err("size, depth or crop out of range".into());
+    }
+    // image-quality gates every other key, as in the player.
+    match set.get("image-quality").map(String::as_str) {
+        Some("yes") => {}
+        _ => return Err("image-quality=yes is required".into()),
+    }
+    // Sibling stages: only the switched-off value is accepted until the merge.
+    // HOOK image-descale: when merged, call the descale stage here (see the order below).
+    if !matches!(set.get("image-descale").map(String::as_str), None | Some("off")) {
+        return Err(not_merged("image-descale"));
+    }
+    // HOOK image-deband-detail: when merged, pass the detail mask to the deband call below.
+    if flag(set, "image-deband-detail")? {
+        return Err(not_merged("image-deband-detail"));
+    }
+    // HOOK image-dither=blue: when merged, replace noise::quantize in the output loop.
+    match set.get("image-dither").map(String::as_str) {
+        None | Some("white") => {}
+        Some("blue") => return Err(not_merged("image-dither=blue")),
+        Some(v) => return Err(format!("image-dither={v}").into()),
+    }
+    // HOOK image-chroma-dering: when merged, run it on U and V before the chroma stage.
+    if flag(set, "image-chroma-dering")? {
+        return Err(not_merged("image-chroma-dering"));
+    }
+    // HOOK image-chroma-recon=cfl|krig: when merged, replace the chroma reconstruction below.
+    match set.get("image-chroma-recon").map(String::as_str) {
+        None | Some("joint") => {}
+        Some(v @ ("cfl" | "krig")) => return Err(not_merged(&format!("image-chroma-recon={v}"))),
+        Some(v) => return Err(format!("image-chroma-recon={v}").into()),
+    }
+    let scaler = set.get("image-scaler").map_or("polar", String::as_str);
+    if !matches!(scaler, "polar" | "ewa-lanczossharp" | "lanczos3") {
+        return Err(format!("image-scaler={scaler}").into());
+    }
+    if flag(set, "image-grain")? {
+        eprintln!("note: image-grain left out (it needs the scan's measured grain model)");
+    }
+
+    let depth = a.depth;
+    let scale8 = f64::from(1u32 << (depth - 8));
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let source = load(&a)?;
+    let full_hd = u64::from(w) * u64::from(h) <= 1920 * 1088;
+    let q = quantizer(set)?;
+    let mut strength = 0.0;
+    if let Some(q) = q {
+        strength = level::State::default().update(a.picture, Some(q), 0.0);
+    }
+    let (mut y, mut u, mut v) = (source.y.clone(), source.u.clone(), source.v.clone());
+
+    // 1. Cleanup (Y, U, V), needs the quantizer and a positive strength.
+    let clean_qp_map = set.get("image-clean-qp");
+    if flag(set, "image-clean")? && clean_qp_map.is_some() {
+        return Err("image-clean and image-clean-qp are alternatives".into());
+    }
+    let mut luma_stage = false;
+    if flag(set, "image-clean")? || clean_qp_map.is_some() {
+        let q = q.ok_or("image-clean needs --set quantizer=<codec>:<slice qp> (the player reads it from the file)")?;
+        if strength > 0.0 && q.step > 0.0 {
+            if let Some(path) = clean_qp_map {
+                let (map, block, qps) = read_map(path)?;
+                let steps: Vec<f64> = qps
+                    .iter()
+                    .map(|&p| level::Quantizer::h26x(q.codec, p.round() as i32).step)
+                    .collect();
+                y = clean_qp(&y, w, h, depth, &steps, map, block, strength)?;
+                u = clean_qp(&u, cw, ch, depth, &steps, map, block / 2, strength)?;
+                v = clean_qp(&v, cw, ch, depth, &steps, map, block / 2, strength)?;
+            } else {
+                y = restore::clean(&y, w, h, depth, q.step, strength)?;
+                u = restore::clean(&u, cw, ch, depth, q.step, strength)?;
+                v = restore::clean(&v, cw, ch, depth, q.step, strength)?;
+            }
+            luma_stage = true;
+        }
+    }
+    // 2. Contour (luma only), whenever set.
+    if flag(set, "image-dering")? {
+        y = restore::dering(&y, w, h, depth, false)?;
+        luma_stage = true;
+    }
+    // 3. [descale goes here: HOOK image-descale]
+    // 4. Noise reducer (luma only), 1080p-class pictures.
+    if flag(set, "image-denoise")? && full_hd {
+        y = restore::denoise(&y, w, h, depth)?;
+        luma_stage = true;
+    }
+    // 5. Grain guard: needs a floor and an earlier luma stage in this very frame. The
+    //    player's floor comes from the background scan over the file; here it is measured
+    //    on this one frame (an estimate, listed in the README).
+    if flag(set, "image-grain-guard")? && full_hd && luma_stage {
+        fn plane(data: &[f64], width: u32, height: u32) -> grain::Plane<'_> {
+            grain::Plane {
+                data,
+                width: width as usize,
+                height: height as usize,
+            }
+        }
+        let frame = grain::Frame {
+            planes: [
+                plane(&source.y, w, h),
+                plane(&source.u, cw, ch),
+                plane(&source.v, cw, ch),
+            ],
+            depth,
+            quantizer_step: q.map(|q| q.step),
+        };
+        let floor = grain::floor(&[frame])?;
+        y = restore::guard(&source.y, &y, w, h, depth, &floor)?;
+    }
+    // 6. Deband (Y, U, V, same frame seed), only while the compression strength is positive.
+    if flag(set, "image-deband")? && strength > 0.0 {
+        let params = restore::Deband::for_transfer(1);
+        y = restore::deband(&y, w, h, depth, a.picture, params)?;
+        u = restore::deband(&u, cw, ch, depth, a.picture, params)?;
+        v = restore::deband(&v, cw, ch, depth, a.picture, params)?;
+    }
+    // 7. Chroma: guided joint bilateral on the restored luma, else the polar value.
+    let color_spec = {
+        let mut c = metadata::sdr_preset(depth);
+        c.chroma_location = Some(ChromaLocation::Left);
+        c
+    };
+    let location = ChromaLocation::Left;
+    let siting = location.offset([1, 1])?;
+    let guided = flag(set, "image-chroma-guided")?;
+    let polar = Polar::default();
+    let (gu, gv) = if guided {
+        (
+            Some(restore::chroma_guided(&u, &y, [w, h], location, depth)?),
+            Some(restore::chroma_guided(&v, &y, [w, h], location, depth)?),
+        )
+    } else {
+        (None, None)
+    };
+    // 8. [grain would add the measured grain here]
+
+    let transform = color::Transform::new(color_spec, Target::sdr(203.0))?;
+    let curve = Curve::new(ToneMap::Bt2390, 203.0, Target::sdr(203.0))?;
+    let ipt = Ipt::new(1)?;
+    let gamut = transform.gamut_matrix();
+    let to_source = color::inverse(gamut);
+
+    // The edge 2x stage runs only for a marked enlarged master (see `wants_edge`).
+    let master_mark = match set.get("master").map(String::as_str) {
+        Some("yes") => true,
+        Some("no") | None => false,
+        Some("auto") => {
+            let eight: Vec<f64> = source.y.iter().map(|v| v / scale8).collect();
+            master::high_band_db(&eight, w as usize, h as usize)?.is_some_and(|d| d < -19.1)
+        }
+        Some(v) => return Err(format!("master={v}").into()),
+    };
+    let enlarged = dw > w && dh > h;
+    let one_and_a_half = dw * 2 >= w * 3 && dh * 2 >= h * 3;
+    let one_and_a_fifth = dw * 5 >= w * 6 && dh * 5 >= h * 6;
+    let edge = flag(set, "image-edge-upscale")?
+        && enlarged
+        && (one_and_a_half || master_mark && one_and_a_fifth);
+    let (vw, vh) = if edge { (w * 2, h * 2) } else { (w, h) };
+    let polar_scale = !edge && [vw, vh] != [dw, dh] && dw >= vw && dh >= vh;
+    let domain = if polar_scale {
+        Domain::Gamma {
+            white: transform.reference().sdr_white_nits,
+        }
+    } else {
+        Domain::Linear
+    };
+
+    // Rows of the (possibly doubled) scaled source the crop needs, with a margin.
+    let src_row = |out: u32| filter::polar_center(out, vh, dh);
+    let r0 = (src_row(cy).floor() as i64 - 8).max(0) as u32;
+    let r1 = ((src_row(cy + chei - 1).ceil() as i64) + 9).min(i64::from(vh) - 1) as u32;
+    let rows = (r1 - r0 + 1) as usize;
+
+    // Picture rows [r0, r1] of the scaled source, in the scaling domain: [row][column] RGB.
+    let mut rgb: Vec<[f64; 3]> = Vec::with_capacity(rows * vw as usize);
+    let mut edge_luma: Option<Vec<f64>> = None;
+    if edge {
+        let eight: Vec<f64> = y.iter().map(|v| v / scale8).collect();
+        edge_luma = Some(edi::edi_2x(&eight, w, h)?.into_iter().map(|v| v * scale8).collect());
+    }
+    for sy in r0..=r1 {
+        for sx in 0..vw {
+            let (luma, c) = if let Some(big) = &edge_luma {
+                let luma = big[(sy * vw + sx) as usize];
+                // Chroma at the enlarged pixel: source position x/2 - 1/4.
+                let pos = [f64::from(sx) * 0.5 - 0.25, f64::from(sy) * 0.5 - 0.25];
+                let one = |p: &[f64]| {
+                    if guided {
+                        restore::chroma_guided_at(p, &y, [w, h], location, depth, pos, luma)
+                    } else {
+                        let center = [
+                            (pos[0] - siting[0]) * 0.5,
+                            (pos[1] - siting[1]) * 0.5,
+                        ];
+                        polar.sample(p, [cw, ch], center, 1.0)
+                    }
+                };
+                (luma, [one(&u)?, one(&v)?])
+            } else {
+                let i = (sy * w + sx) as usize;
+                let c = if let (Some(gu), Some(gv)) = (&gu, &gv) {
+                    [gu[i], gv[i]]
+                } else {
+                    let center = [
+                        (f64::from(sx) - siting[0]) * 0.5,
+                        (f64::from(sy) - siting[1]) * 0.5,
+                    ];
+                    [
+                        polar.sample(&u, [cw, ch], center, 1.0)?,
+                        polar.sample(&v, [cw, ch], center, 1.0)?,
+                    ]
+                };
+                (y[i], c)
+            };
+            let lin = transform.decode_rgb(transform.ycbcr_to_rgb([luma, c[0], c[1]]));
+            rgb.push(if domain == Domain::Linear {
+                lin
+            } else {
+                color::apply(to_source, lin).map(|c| domain.forward(c))
+            });
+        }
+    }
+    let back = |p: [f64; 3]| {
+        if domain == Domain::Linear {
+            p
+        } else {
+            color::apply(gamut, p.map(|c| domain.inverse(c)))
+        }
+    };
+
+    // Scaling for the crop only.
+    let mut scaled: Vec<[f64; 3]> = Vec::with_capacity((cwid * chei) as usize);
+    let rgb_at = |row: u32, x: u32| rgb[((row - r0) * vw + x) as usize];
+    if polar_scale && scaler != "lanczos3" {
+        let planes: [Vec<f64>; 3] = std::array::from_fn(|c| rgb.iter().map(|p| p[c]).collect());
+        let ewa = EwaLanczosSharp::default();
+        for oy in cy..cy + chei {
+            for ox in cx..cx + cwid {
+                let center = [
+                    filter::polar_center(ox, vw, dw),
+                    filter::polar_center(oy, vh, dh) - f64::from(r0),
+                ];
+                let mut px = [0.0; 3];
+                for c in 0..3 {
+                    px[c] = if scaler == "ewa-lanczossharp" {
+                        ewa.sample(&planes[c], [vw, rows as u32], center, filter::EWA_LANCZOS_ANTIRING)?
+                    } else {
+                        polar.sample(&planes[c], [vw, rows as u32], center, 1.0)?
+                    };
+                }
+                scaled.push(back(px));
+            }
+        }
+    } else {
+        // Separable: Lanczos3 when reducing, else Catmull-Rom (today's non-polar path); the
+        // lanczos3 rival uses Lanczos3 for the enlargement, in the same gamma domain.
+        let pick = |reduce: bool| {
+            if reduce || (scaler == "lanczos3" && polar_scale) {
+                Filter::Lanczos3
+            } else {
+                Filter::PolarCubic.separable()
+            }
+        };
+        let antiring = if scaler == "lanczos3" && polar_scale { 0.6 } else { 1.0 };
+        let wx = filter::weights(pick(dw < vw), vw, dw, 0.0)?;
+        let wy = filter::weights(pick(dh < vh), vh, dh, 0.0)?;
+        // Horizontal pass on the needed rows, then the vertical pass per output column.
+        let mut horizontal = vec![[0.0; 3]; rows * cwid as usize];
+        for row in r0..=r1 {
+            let line: [Vec<f64>; 3] =
+                std::array::from_fn(|c| (0..vw).map(|x| rgb_at(row, x)[c]).collect());
+            for ox in cx..cx + cwid {
+                for c in 0..3 {
+                    horizontal[(row - r0) as usize * cwid as usize + (ox - cx) as usize][c] =
+                        wx.sample(ox as usize, &line[c], antiring)?;
+                }
+            }
+        }
+        let mut columns = vec![[0.0; 3]; (cwid * chei) as usize];
+        for ox in cx..cx + cwid {
+            let mut column = vec![vec![0.0; vh as usize]; 3];
+            for row in r0..=r1 {
+                let hv = horizontal[(row - r0) as usize * cwid as usize + (ox - cx) as usize];
+                for c in 0..3 {
+                    column[c][row as usize] = hv[c];
+                }
+            }
+            for oy in cy..cy + chei {
+                for c in 0..3 {
+                    columns[((oy - cy) * cwid + (ox - cx)) as usize][c] =
+                        wy.sample(oy as usize, &column[c], antiring)?;
+                }
+            }
+        }
+        scaled.extend(columns.into_iter().map(back));
+    }
+
+    // Tone map (identity-like for SDR to SDR), output encoding, dither to 8 bits.
+    let _ = OutputTransfer::Bt1886;
+    let mut bytes = Vec::with_capacity(scaled.len() * 3);
+    for (i, p) in scaled.iter().enumerate() {
+        let (ox, oy) = (cx + i as u32 % cwid, cy + i as u32 / cwid);
+        let mapped = curve.map_ipt(*p, &ipt);
+        let encoded = transform.encode_rgb(mapped);
+        for c in encoded {
+            bytes.push(noise::quantize(c, ox, oy, a.picture, 8)? as u8);
+        }
+    }
+    std::fs::write(&a.output, bytes)?;
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rpv-image-variants: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
