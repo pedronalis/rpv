@@ -73,6 +73,7 @@ fn bitmap_worker_scales_source_canvas_into_letterboxed_video() {
         cues: vec![cue],
         screen: [3840, 2400],
         video: [3840, 2160],
+        shape: None,
     });
     let mut worker = SubtitleWorker::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -418,6 +419,7 @@ fn vtt_visibility_colors(style: &str, text: &str, time: i64) -> Vec<u32> {
         cues: vec![cue],
         screen: [1920, 1080],
         video: [1920, 1080],
+        shape: None,
     });
     let mut worker = rpv::rich_subtitle::SubtitleWorker::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

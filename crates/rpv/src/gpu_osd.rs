@@ -296,8 +296,9 @@ impl Gpu {
             q.pipeline.settings().output[1] as f32
         } else {
             self.video.as_ref().map_or(e.height as f32, |v| {
-                v.height as f32
-                    * (e.width as f32 / v.width as f32).min(e.height as f32 / v.height as f32)
+                // The picture's shown height, in today's float arithmetic for square pixels.
+                let [w, h] = rpv::display_shape::shape([v.width, v.height], v.shape);
+                h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
             })
         };
         let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);

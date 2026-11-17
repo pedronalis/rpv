@@ -41,6 +41,16 @@ impl Frame {
             Self::Gpu(f) => f.set_container_metadata(metadata),
         }
     }
+    pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
+        match self {
+            Self::Cpu(f) => f.set_display_shape(shape),
+            Self::Gpu(f) => f.set_display_shape(shape),
+        }
+    }
+    /// Shape the picture is drawn at (see [`crate::display_shape`]).
+    pub fn display_shape(&self) -> Option<[u32; 2]> {
+        self.metadata().display_shape
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -73,11 +83,16 @@ pub fn duration_of(path: &Path) -> Option<f64> {
 pub fn picture_at(path: &Path, at: f64) -> Option<Vec<u8>> {
     let frame = video::picture_at(path, at)?;
     let sample = sampler(&frame)?;
-    Some(crate::controls::picture_from(
-        frame.width,
-        frame.height,
-        sample,
-    ))
+    // Cut the card from the picture as it is seen: stretch the columns to the declared shape.
+    let visible = [frame.width, frame.height];
+    let [width, height] = crate::display_shape::seen_size(visible, frame.metadata().display_shape);
+    if width == visible[0] {
+        return Some(crate::controls::picture_from(width, height, sample));
+    }
+    Some(crate::controls::picture_from(width, height, |x, y| {
+        let column = (u64::from(x) * u64::from(visible[0]) / u64::from(width)) as u32;
+        sample(column.min(visible[0] - 1), y)
+    }))
 }
 
 /// Reads the RGB color of a decoded picture's pixel: the picture's matrix and range, its
@@ -619,6 +634,7 @@ impl Decoder {
     }
     fn queue_video(&mut self, mut frame: Frame) {
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
+        frame.set_display_shape(self.demux.display_shape(self.video_index));
         if self.video_time_base != self.time_base {
             let pts = (seconds(frame.pts(), self.video_time_base) * self.time_base.den as f64
                 / self.time_base.num as f64)

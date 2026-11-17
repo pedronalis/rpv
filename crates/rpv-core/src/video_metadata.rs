@@ -13,6 +13,9 @@ pub struct VideoMetadata {
     /// This decoded picture already carries the AV1 bitstream grain.
     pub stream_grain: bool,
     pub quantizer: Option<rpv_image::restore::level::Quantizer>,
+    /// Picture shape (width:height) the container declares for non-square pixels;
+    /// None draws the stored pixels square.
+    pub display_shape: Option<[u32; 2]>,
 }
 impl VideoMetadata {
     pub fn decoded(color: ColorInfo, depth: u8) -> Self {
@@ -35,6 +38,7 @@ impl VideoMetadata {
             container: None,
             quantizer: None,
             stream_grain: false,
+            display_shape: None,
         }
     }
     /// Preserve legacy raw codes without claiming that defaults were signaled.

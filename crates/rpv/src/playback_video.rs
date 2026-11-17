@@ -19,6 +19,11 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
         .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())?
         .clone();
     let mut decoder = Software::new(&info).ok()?;
+    let shape = demux.display_shape(info.index);
+    let shaped = |mut f: VideoFrame| {
+        f.set_display_shape(shape);
+        f
+    };
     demux
         .seek(Duration::from_secs_f64(at.max(0.0)), SeekMode::Keyframe)
         .ok()?;
@@ -32,7 +37,7 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
                 while let Ok(Some(f)) = decoder.receive() {
                     last = Some(f);
                 }
-                return last;
+                return last.map(shaped);
             }
         };
         if packet.stream != info.index || decoder.send(&packet).is_err() {
@@ -42,11 +47,11 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
             let reached = seconds(f.pts, info.time_base) >= at;
             last = Some(f);
             if reached {
-                return last;
+                return last.map(shaped);
             }
         }
     }
-    last
+    last.map(shaped)
 }
 enum Decoder {
     Cpu(Software),

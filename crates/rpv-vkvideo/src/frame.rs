@@ -52,6 +52,9 @@ impl GpuFrame {
     ) {
         self.metadata.container = metadata;
     }
+    pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
+        self.metadata.display_shape = shape;
+    }
     /// Test-only readback; a device error fails the comparison rather than substituting pixels.
     pub fn download(&self) -> VideoFrame {
         self.try_download().expect("Vulkan frame download failed")

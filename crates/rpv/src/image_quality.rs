@@ -279,10 +279,11 @@ pub fn request_with(
     } else {
         203.0
     };
-    let scale = (f64::from(canvas[0]) / f64::from(visible[0]))
-        .min(f64::from(canvas[1]) / f64::from(visible[1]));
-    let output = visible.map(|n| (f64::from(n) * scale).round() as u32);
-    let origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
+    // A declared shape scales the two axes by different ratios; the plan and its scaler
+    // take each axis on its own (weights, polar centres, edge and network triggers).
+    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, metadata.display_shape);
+    let output = [w as u32, h as u32];
+    let origin = [x as u32, y as u32];
     let full_hd = u64::from(source.extent[0]) * u64::from(source.extent[1]) <= 1920 * 1088;
     let mut key = Key {
         picture: frame.identity(),
@@ -372,6 +373,50 @@ mod tests {
                 (expected, expected)
             );
         }
+    }
+    #[test]
+    fn a_declared_shape_scales_each_axis_on_its_own() {
+        use rpv_image_vk::graph::Plan;
+        // Texhnolyze 01: 704x480 stored, 853:480 declared, on 2560x1440.
+        let mut texhnolyze = sized(PixelFormat::Yuv420p, [704, 480]);
+        texhnolyze.set_display_shape(Some([853, 480]));
+        let f = Frame::Cpu(texhnolyze);
+        let key = request(&f, [2560, 1440], 0).unwrap();
+        assert_eq!(key.settings.source.visible, [704, 480]);
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([2559, 1440], [0, 0])
+        );
+        // 3.64 across, 3.0 down: one polar pass from the stored pixels.
+        let plan = Plan::new(key.settings.clone(), 0).unwrap();
+        assert!(plan.polar_scale());
+        assert_eq!(plan.scaler_source(), [704, 480]);
+        // With the edge stage, 1.82 and 1.5 from the doubled picture.
+        let on = Options {
+            edge_upscale: true,
+            ..Options::default()
+        };
+        let key = request_with(&f, [2560, 1440], 0, on).unwrap();
+        assert!(key.settings.edge);
+        let plan = Plan::new(key.settings.clone(), 0).unwrap();
+        assert!(plan.polar_scale());
+        assert_eq!(plan.scaler_source(), [1408, 960]);
+        // Narrower on one axis, equal on the other: the separable path takes it.
+        let mut wide = sized(PixelFormat::Yuv420p, [1920, 1080]);
+        wide.set_display_shape(Some([4, 3]));
+        let key = request(&Frame::Cpu(wide), [1440, 1080], 0).unwrap();
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([1440, 1080], [0, 0])
+        );
+        assert!(!Plan::new(key.settings.clone(), 0).unwrap().polar_scale());
+        // Square pixels keep today's rectangle.
+        let square = Frame::Cpu(sized(PixelFormat::Yuv420p, [704, 480]));
+        let key = request(&square, [2560, 1440], 0).unwrap();
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([2112, 1440], [224, 0])
+        );
     }
     #[test]
     fn edge_stage_follows_key_enlargement_hdr_and_the_upscaled_master_mark() {

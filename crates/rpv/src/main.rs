@@ -232,7 +232,12 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
     Ok(opts)
 }
 
-type SubtitleRevision = ((u64, u64, bool, Option<u32>), [u32; 2], [u32; 2]);
+type SubtitleRevision = (
+    (u64, u64, bool, Option<u32>),
+    [u32; 2],
+    [u32; 2],
+    Option<[u32; 2]>,
+);
 
 struct App {
     opts: Opts,
@@ -1643,6 +1648,7 @@ impl App {
                         media.subtitle_revision(),
                         [screen.width, screen.height],
                         [frame.width(), frame.height()],
+                        frame.display_shape(),
                     );
                     if self.subtitle_revision != Some(revision) {
                         let id = self
@@ -1672,6 +1678,7 @@ impl App {
                                 cues: media.subtitle_cues().to_vec(),
                                 screen: revision.1,
                                 video: revision.2,
+                                shape: revision.3,
                             }));
                         self.subtitle_revision = Some(revision);
                     }
@@ -1700,10 +1707,11 @@ impl App {
                         &f.data
                     ))
                 );
-                let video_height = (frame.height() as f64
-                    * (screen.width as f64 / frame.width() as f64)
-                        .min(screen.height as f64 / frame.height() as f64))
-                .round() as u32;
+                let video_height = rpv::display_shape::rect(
+                    [screen.width, screen.height],
+                    [frame.width(), frame.height()],
+                    frame.display_shape(),
+                )[3] as u32;
                 if let Some(ui) = self.opts.ui_test.filter(|_| fixture.is_none()) {
                     // The test card replaces the subtitle and the interface, for captures.
                     let key = format!("ui:{}x{}:{ui:?}", screen.width, screen.height);

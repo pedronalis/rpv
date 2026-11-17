@@ -224,6 +224,9 @@ impl Demuxer for Rebased {
     fn video_metadata(&self, stream: u32) -> Option<video_metadata::FrameMetadata> {
         self.inner.video_metadata(stream)
     }
+    fn display_shape(&self, stream: u32) -> Option<[u32; 2]> {
+        self.inner.display_shape(stream)
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.inner.audio_coding(stream)
     }

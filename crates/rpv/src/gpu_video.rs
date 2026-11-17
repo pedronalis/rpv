@@ -21,6 +21,8 @@ pub(super) struct VideoGpu {
     set: vk::DescriptorSet,
     pub(super) width: u32,
     pub(super) height: u32,
+    /// Shape the container declares for these pictures (see `rpv::display_shape`).
+    pub(super) shape: Option<[u32; 2]>,
 }
 struct PlanarGpu {
     images: [vk::Image; 3],
@@ -291,6 +293,7 @@ impl Gpu {
                 set,
                 width,
                 height,
+                shape: None,
             })
         }
     }
@@ -380,13 +383,17 @@ impl Gpu {
         }
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
+        let shape = frame.display_shape();
+        // A new shape redraws the picture in another rectangle: start over as for a new size.
         if self
             .video
             .as_ref()
-            .is_none_or(|v| v.width != width || v.height != height)
+            .is_none_or(|v| v.width != width || v.height != height || v.shape != shape)
         {
             self.destroy_video();
-            self.video = Some(self.create_video(width, height)?);
+            let mut video = self.create_video(width, height)?;
+            video.shape = shape;
+            self.video = Some(video);
         }
         let upload = self.video_pts != Some(pts);
         if self
@@ -752,11 +759,9 @@ impl Gpu {
                     cb,
                     &vk::DependencyInfo::default().memory_barriers(&memory),
                 );
-                let scale = (e.width as f64 / width as f64).min(e.height as f64 / height as f64);
-                let w = (width as f64 * scale).round() as i32;
-                let h = (height as f64 * scale).round() as i32;
-                let x = (e.width as i32 - w) / 2;
-                let y = (e.height as i32 - h) / 2;
+                // Source stays the stored pixels; only the destination takes the shape.
+                let [x, y, w, h] =
+                    rpv::display_shape::rect([e.width, e.height], [width, height], shape);
                 let blit = [vk::ImageBlit::default()
                     .src_subresource(layers)
                     .src_offsets([
