@@ -171,7 +171,11 @@ fn mixed_plane_debands_the_ramp_and_keeps_the_texture() {
     let input: Vec<_> = (0..w * h)
         .map(|i| {
             let x = i % w;
-            if x < 128 { 60.0 + (x / 32) as f64 } else { noise[i as usize] }
+            if x < 128 {
+                60.0 + (x / 32) as f64
+            } else {
+                noise[i as usize]
+            }
         })
         .collect();
     let mask = detail_mask(&input, w, h, 8).unwrap();

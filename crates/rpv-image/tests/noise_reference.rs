@@ -227,7 +227,8 @@ fn low_frequency_share(v: &[f64]) -> f64 {
             }
             let (mut re, mut im) = (0.0, 0.0);
             for (i, x) in v.iter().enumerate() {
-                let phase = -2.0 * std::f64::consts::PI
+                let phase = -2.0
+                    * std::f64::consts::PI
                     * f64::from(kx * (i % 64) as i32 + ky * (i / 64) as i32)
                     / 64.0;
                 re += (x - mean) * phase.cos();
@@ -265,7 +266,10 @@ fn blue_dither_has_less_low_frequency_energy_than_white() {
             let white = low_frequency_share(&tile(|x, y| dither(x, y, source, 8) * 255.0));
             // White noise spreads evenly (about 196/4095 of the bins); blue is near empty there.
             assert!(white > 0.02, "white {white}");
-            assert!(blue < white / 20.0, "channel {channel}: blue {blue}, white {white}");
+            assert!(
+                blue < white / 20.0,
+                "channel {channel}: blue {blue}, white {white}"
+            );
         }
     }
     // Channels read uncorrelated parts of the table.
@@ -274,7 +278,11 @@ fn blue_dither_has_less_low_frequency_energy_than_white() {
         let b = tile(|x, y| dither_blue(x, y, channel, 8));
         let dot: f64 = a.iter().zip(&b).map(|(p, q)| p * q).sum();
         let norm: f64 = a.iter().map(|p| p * p).sum();
-        assert!((dot / norm).abs() < 0.02, "channel {channel} {}", dot / norm);
+        assert!(
+            (dot / norm).abs() < 0.02,
+            "channel {channel} {}",
+            dot / norm
+        );
     }
 }
 
@@ -294,7 +302,10 @@ fn blue_quantization_is_unbiased_bounded_and_keeps_black_and_white() {
                     }
                 }
                 let mean = sum / 4096.0;
-                assert!((mean - code).abs() < 1e-3, "depth {depth} code {code} mean {mean}");
+                assert!(
+                    (mean - code).abs() < 1e-3,
+                    "depth {depth} code {code} mean {mean}"
+                );
             }
             for y in 0..64 {
                 for x in 0..64 {

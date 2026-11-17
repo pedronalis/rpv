@@ -5,7 +5,7 @@ pub use chroma::{chroma_guided, chroma_guided_at};
 mod denoise;
 pub use denoise::denoise;
 mod dering;
-pub use dering::dering;
+pub use dering::{dering, dering_chroma};
 mod guard;
 pub use guard::guard;
 pub mod grain;
@@ -266,8 +266,7 @@ pub fn detail_mask(luma: &[f64], width: u32, height: u32, depth: u8) -> Result<V
     let mut mask = vec![false; luma.len()];
     for y in 0..h {
         for x in 0..w {
-            mask[index(x, y)] =
-                (-1..=1).any(|dy| (-1..=1).any(|dx| raw[index(x + dx, y + dy)]));
+            mask[index(x, y)] = (-1..=1).any(|dy| (-1..=1).any(|dx| raw[index(x + dx, y + dy)]));
         }
     }
     Ok(mask)
