@@ -1,6 +1,6 @@
 ## Interpolação: padrão "Leve" e lembrar o último (17/11)
 
-- **Pedido do Pedro:** padrão do player = o antigo "passo igual"; salvar o último modo usado; nomes melhores. Commit `feat/restauro2` 94f6b4b (worktree `~/dev/worktrees/rpv-restauro2`). Nomes novos: Desligada · Leve · Só câmera · Completa (painel e aviso); painel de informações: "interpolação leve / só da câmera / completa".
+- **Pedido do Pedro:** padrão do player = o antigo "passo igual"; salvar o último modo usado; nomes melhores. Commits `feat/restauro2` 94f6b4b e 380f15d (worktree `~/dev/worktrees/rpv-restauro2`). Nomes escolhidos pelo Pedro: Desligada · Leve · Câmera · Completa (painel e aviso); painel de informações: "interpolação leve / da câmera / completa".
 - A tecla `u` agora salva no `rpv.conf` (usa o caminho do painel); a escolha no painel agora muda o player na hora (antes só valia ao reabrir).
 - **Em voo:** `target/restauro2/interp-padrao.sh` (log `interp-padrao.log`) espera o player fechar, roda o portão (fmt, clippy, testes), build e instala. Volta: `~/dev/worktrees/rpv-restauro2/target/installed-before-interp-padrao/` (o instalado de 44fe5de). Sem captura das telas: os rótulos novos não passam do comprimento dos antigos no mesmo lugar.
 - **Atenção às provas:** sem `interp=` no `rpv.conf`, o player agora abre com interpolação leve ligada. Prova de ritmo que precisa dela desligada deve passar `--interp off`.
