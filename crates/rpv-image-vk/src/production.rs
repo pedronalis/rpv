@@ -747,7 +747,7 @@ impl Pipeline {
                 .settings
                 .guard
                 .then(|| shader!("production-pass-17"));
-            for (index, bytes) in [
+            let jobs: Vec<(usize, &[u8])> = [
                 conversion,
                 shader!("production-pass-1"),
                 shader!("production-pass-2"),
@@ -766,36 +766,47 @@ impl Pipeline {
             .map(Some)
             .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
             .enumerate()
-            {
-                let Some(bytes) = bytes else { continue };
-                let words =
-                    ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
-                let shader = d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?;
-                let result = d.create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(self.layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(shader)
-                                .name(c"main"),
-                        )],
-                    None,
-                );
-                d.destroy_shader_module(shader, None);
-                match result {
-                    Ok(p) => self.pipelines[index] = p[0],
-                    Err((partial, e)) => {
-                        for p in partial {
-                            d.destroy_pipeline(p, None);
+            .filter_map(|(index, bytes)| Some((index, bytes?)))
+            .collect();
+            let layout = self.layout;
+            // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
+            // cache no parameter needs host synchronization: the passes compile in parallel.
+            let built = build_concurrently(
+                &jobs,
+                |(_, bytes)| {
+                    let words =
+                        ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
+                    let shader = d.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                        None,
+                    )?;
+                    let result = d.create_compute_pipelines(
+                        vk::PipelineCache::null(),
+                        &[vk::ComputePipelineCreateInfo::default()
+                            .layout(layout)
+                            .stage(
+                                vk::PipelineShaderStageCreateInfo::default()
+                                    .stage(vk::ShaderStageFlags::COMPUTE)
+                                    .module(shader)
+                                    .name(c"main"),
+                            )],
+                        None,
+                    );
+                    d.destroy_shader_module(shader, None);
+                    match result {
+                        Ok(p) => Ok(p[0]),
+                        Err((partial, e)) => {
+                            for p in partial {
+                                d.destroy_pipeline(p, None);
+                            }
+                            Err(e.into())
                         }
-                        return Err(e.into());
                     }
-                }
+                },
+                |pipeline| d.destroy_pipeline(pipeline, None),
+            )?;
+            for (&(index, _), pipeline) in jobs.iter().zip(built) {
+                self.pipelines[index] = pipeline;
             }
             let sizes = [
                 vk::DescriptorPoolSize::default()
@@ -1852,6 +1863,55 @@ unsafe fn image_barrier(
         );
     }
 }
+/// Runs `build` for every job on a scoped thread of its own and returns the values in job
+/// order. On any failure (an error, a panic or a thread that could not start) every value
+/// built is passed to `destroy` and the first failure in job order is returned.
+fn build_concurrently<J: Copy + Send, T: Send>(
+    jobs: &[J],
+    build: impl Fn(J) -> Result<T> + Sync,
+    mut destroy: impl FnMut(T),
+) -> Result<Vec<T>> {
+    let results: Vec<Result<T>> = std::thread::scope(|scope| {
+        let build = &build;
+        // The driver's shader compiler runs on these threads: give them a main-thread stack.
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&job| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || build(job))
+            })
+            .collect();
+        // Every started thread is joined here, so none is left for the scope to re-panic on.
+        handles
+            .into_iter()
+            .map(|handle| match handle {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Invalid("pipeline build panicked"))),
+                Err(e) => Err(Error::Io(e)),
+            })
+            .collect()
+    });
+    let mut built = Vec::with_capacity(results.len());
+    let mut failure = None;
+    for result in results {
+        match result {
+            Ok(value) => built.push(value),
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    match failure {
+        None => Ok(built),
+        Some(e) => {
+            built.into_iter().for_each(&mut destroy);
+            Err(e)
+        }
+    }
+}
+
 impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe {
@@ -2694,6 +2754,50 @@ mod tests {
                 pipeline.record_encode(vk::CommandBuffer::null()),
                 Err(Error::Guard(_))
             ));
+        }
+    }
+    #[test]
+    fn concurrent_build_returns_in_order_and_destroys_everything_on_failure() {
+        let jobs: Vec<usize> = (0..18).collect();
+        let built = build_concurrently(&jobs, |j| Ok(j * 10), |_| panic!("nothing to destroy"));
+        assert_eq!(
+            built.unwrap(),
+            jobs.iter().map(|j| j * 10).collect::<Vec<_>>()
+        );
+        for failing in [0, 7, 17] {
+            for panics in [false, true] {
+                let mut destroyed = vec![];
+                let result = build_concurrently(
+                    &jobs,
+                    |j| {
+                        if j == failing && panics {
+                            panic!("simulated driver panic");
+                        } else if j == failing || j == 3 {
+                            Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+                        } else {
+                            Ok(j)
+                        }
+                    },
+                    |j| destroyed.push(j),
+                );
+                destroyed.sort_unstable();
+                let survivors: Vec<usize> = jobs
+                    .iter()
+                    .copied()
+                    .filter(|&j| j != failing && j != 3)
+                    .collect();
+                assert_eq!(destroyed, survivors);
+                let first = failing.min(3);
+                match result {
+                    Err(Error::Invalid("pipeline build panicked")) => {
+                        assert!(panics && first == failing)
+                    }
+                    Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) => {
+                        assert!(!panics || first == 3)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
         }
     }
 }
