@@ -1,3 +1,8 @@
+> **Leia primeiro: três pontos deste relatório foram corrigidos pelos testes do fim do arquivo ("Testes fechados depois da pesquisa").**
+> 1. A regra de detecção do item 1 (queda ≥ 1,5 em ≥ 3 quadros) dá falso positivo nas alturas 720, 810, 900, 945 e 990; vale a regra com piso por altura.
+> 2. O item 2 (cor do monitor) não foi confirmado pelo olho do Pedro numa cena clara; o modo sRGB do M32Q não liga por DDC. Vira chave desligada, fim da fila.
+> 3. O item 7: os arquivos a 29,97 fps são ~220 episódios de verdade (não "quase todos extras"), com quadros realmente gravados a 30 fps.
+
 # Pesquisa: qualidade de imagem do rpv sem mudar a obra (17/11)
 
 ## Topo (para o Pedro)
