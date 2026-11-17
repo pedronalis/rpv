@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Blind-vote crops through the CPU reference of the player's picture path.
+
+    scripts/image-vote.py <cases.json> <out-dir> [--binary <rpv-image-variants>]
+
+cases.json:
+{
+  "seed": 7,                                  # panel-order seed (default 1)
+  "conf": "~/.config/rpv/rpv.conf",           # today's keys (default shown)
+  "out": "2560x1440",                         # picture size the crop coordinates refer to
+  "crops": [
+    {"file": "/path/video.mkv", "time": 120.0,    # seconds; the first frame at or after it
+     "crop": [x, y, w, h],                         # rectangle in output coordinates
+     "master": "auto",                             # yes | no | auto (edge stage mark)
+     "variants": [                                 # panels, in this order before the shuffle
+       {"name": "hoje", "set": {}},
+       {"name": "ewa",  "set": {"image-scaler": "ewa-lanczossharp"}},
+       {"name": "qp",   "set": {"image-clean-qp": "auto"}}   # "auto" = this frame's QP map
+     ]}
+  ]
+}
+A variant's "set" overlays today's keys; a null value removes the key. The decoder is
+FFmpeg through PyAV (no scaling, no colour change); the frame and its QP map are the same
+decoded picture. Output in <out-dir>: page/ (index.html and PNGs named by position only),
+key.json (answer key, outside page/), frames/ (raw frames and QP maps), README.txt.
+"""
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import av
+import numpy as np
+from PIL import Image
+
+# Keys of rpv.conf that have a CPU reference, in the player's order of application.
+CPU_KEYS = [
+    "image-quality", "image-clean", "image-dering", "image-denoise", "image-grain-guard",
+    "image-deband", "image-chroma-guided", "image-grain", "image-edge-upscale",
+]
+LEFT_OUT = {
+    "image-grain": "measured grain needs the model the background scan builds over the file; "
+                   "it is left out of every variant",
+}
+BLOCK = 16
+
+
+def die(msg):
+    sys.exit(f"image-vote: {msg}")
+
+
+def read_conf(path):
+    keys = {}
+    p = Path(os.path.expanduser(path))
+    if not p.exists():
+        die(f"conf not found: {p}")
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            keys[k.strip()] = v.strip()
+    return keys
+
+
+def find_binary(explicit):
+    if explicit:
+        return explicit
+    root = Path(__file__).resolve().parent.parent / "target" / "cpu-proof-builds"
+    found = sorted(root.glob("*/release/rpv-image-variants"), key=lambda p: p.stat().st_mtime)
+    if not found:
+        die("rpv-image-variants not built (cargo build --release -p rpv-image --bin rpv-image-variants)")
+    return str(found[-1])
+
+
+def extract(path, seconds, workdir, tag):
+    """Decode the first frame at or after `seconds`; return planar bytes, size, depth, qp data."""
+    c = av.open(path)
+    s = c.streams.video[0]
+    s.thread_type = "NONE"
+    s.codec_context.options = {"export_side_data": "venc_params"}
+    c.seek(int(seconds / s.time_base), stream=s)
+    for f in c.decode(s):
+        if f.time is not None and f.time + 1e-6 < seconds:
+            continue
+        break
+    else:
+        die(f"no frame at {seconds}s in {path}")
+    fmt = f.format.name
+    if fmt not in ("yuv420p", "yuv420p10le"):
+        die(f"{path}: pixel format {fmt}, only yuv420p and yuv420p10le")
+    depth = 8 if fmt == "yuv420p" else 10
+    w, h = f.width, f.height
+    if w % 2 or h % 2:
+        die("odd frame size not supported")
+    planes = b"".join(
+        np.frombuffer(bytes(p), dtype=np.uint8).reshape(-1, p.line_size)[:, : p.width * (1 if depth == 8 else 2)].tobytes()
+        for p in f.planes
+    )
+    frame_path = workdir / f"{tag}.yuv"
+    frame_path.write_bytes(planes)
+    info = {"size": (w, h), "depth": depth, "frame": frame_path, "pts_ms": int(round(f.time * 1000)),
+            "codec": s.codec_context.name}
+    sd = None
+    for key in list(f.side_data.keys()):
+        if "ENCPARAMS" in str(key).upper().replace("_", ""):
+            sd = key
+    if sd is not None and info["codec"] in ("h264", "hevc"):
+        b = bytes(sd)
+        nb, off, bsz, _typ, qp = struct.unpack_from("<IxxxxQQIi", b, 0)
+        offset = 6 * (depth - 8) if info["codec"] == "h264" else 0  # FFmpeg adds the bit-depth offset for H.264
+        cols, rows = -(-w // BLOCK), -(-h // BLOCK)
+        grid = np.full((rows, cols), np.nan, dtype=np.float32)
+        for i in range(nb):
+            sx, sy, bw, bh, dq = struct.unpack_from("<iiiii", b, off + i * bsz)
+            grid[sy // BLOCK:-(-(sy + bh) // BLOCK), sx // BLOCK:-(-(sx + bw) // BLOCK)] = qp + dq - offset
+        if np.isnan(grid).any():
+            grid[np.isnan(grid)] = qp - offset
+        map_path = workdir / f"{tag}.qpmap"
+        map_path.write_bytes(b"RPVQ" + struct.pack("<III", cols, rows, BLOCK) + grid.astype("<f4").tobytes())
+        info["slice_qp"] = qp - offset
+        info["qpmap"] = map_path
+        info["qp_stats"] = [float(np.min(grid)), float(np.median(grid)), float(np.max(grid))]
+    info["avframe"] = f
+    return info
+
+
+def bicubic_reference(info, out_w, out_h):
+    """swscale bicubic to the output size, BT.709 limited: a shift/range/channel-swap check."""
+    f = info["avframe"]
+    r = f.reformat(width=out_w, height=out_h, format="rgb24", src_colorspace="ITU709",
+                   src_color_range="MPEG", dst_color_range="JPEG", interpolation="BICUBIC")
+    return r.to_ndarray()
+
+
+def main():
+    args = sys.argv[1:]
+    binary = None
+    if "--binary" in args:
+        i = args.index("--binary")
+        binary = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 2:
+        die(__doc__.split("\n\n")[0])
+    spec = json.loads(Path(args[0]).read_text())
+    out_dir = Path(args[1]).resolve()
+    binary = find_binary(binary or spec.get("binary"))
+    page = out_dir / "page"
+    frames = out_dir / "frames"
+    page.mkdir(parents=True, exist_ok=True)
+    frames.mkdir(parents=True, exist_ok=True)
+    out_w, out_h = (int(n) for n in spec.get("out", "2560x1440").split("x"))
+    today = {k: v for k, v in read_conf(spec.get("conf", "~/.config/rpv/rpv.conf")).items() if k in CPU_KEYS}
+    seed = int(spec.get("seed", 1))
+    key = {"seed": seed, "binary": binary, "today": today, "crops": []}
+    html = []
+    seconds_per_crop = []
+    for n, crop in enumerate(spec["crops"], start=1):
+        started = time.time()
+        x, y, cw, ch = crop["crop"]
+        info = extract(crop["file"], float(crop["time"]), frames, f"crop{n}")
+        w, h = info["size"]
+        results = []
+        for v in crop["variants"]:
+            keys = dict(today)
+            for k, val in v.get("set", {}).items():
+                if val is None:
+                    keys.pop(k, None)
+                else:
+                    keys[k] = val
+            if keys.get("image-clean-qp") == "auto":
+                if "qpmap" not in info:
+                    die(f"crop {n}: no QP map for this file ({info['codec']})")
+                keys["image-clean-qp"] = str(info["qpmap"])
+                keys.pop("image-clean", None)  # the per-block cleanup replaces the per-picture one
+            needs_q = keys.get("image-clean") == "yes" or "image-clean-qp" in keys
+            if needs_q:
+                if "slice_qp" not in info:
+                    die(f"crop {n}: no quantizer for this file ({info['codec']})")
+                keys["quantizer"] = f"{info['codec']}:{round(info['slice_qp'])}"
+            mark = crop.get("master", "auto")
+            keys["master"] = ("yes" if mark else "no") if isinstance(mark, bool) else str(mark).lower()
+            raw = frames / f"crop{n}_{len(results)}.rgb"
+            cmd = [binary, "--frame", str(info["frame"]), "--size", f"{w}x{h}", "--depth", str(info["depth"]),
+                   "--out", f"{out_w}x{out_h}", "--crop", f"{x},{y},{cw},{ch}", "--picture", str(info["pts_ms"])]
+            for k, val in keys.items():
+                cmd += ["--set", f"{k}={val}"]
+            cmd += ["--output", str(raw)]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                die(f"crop {n} variant {v['name']}: {r.stderr.strip()}")
+            pixels = np.frombuffer(raw.read_bytes(), dtype=np.uint8).reshape(ch, cw, 3)
+            results.append({"name": v["name"], "pixels": pixels, "keys": keys})
+            raw.unlink()
+        # Shuffle the panel order with the fixed seed.
+        order = list(range(len(results)))
+        random.Random(seed * 1000 + n).shuffle(order)
+        panels = []
+        for pos, idx in enumerate(order, start=1):
+            name = f"c{n}_p{pos}.png"
+            Image.fromarray(results[idx]["pixels"], "RGB").save(page / name, optimize=False)
+            panels.append({"position": pos, "file": name, "variant": results[idx]["name"],
+                           "keys": results[idx]["keys"]})
+        diffs = {}
+        for i in range(len(results)):
+            for j in range(i + 1, len(results)):
+                d = float(np.abs(results[i]["pixels"].astype(np.int16) - results[j]["pixels"].astype(np.int16)).mean())
+                diffs[f"{results[i]['name']} | {results[j]['name']}"] = d
+        entry = {"crop": n, "file": crop["file"], "time": crop["time"], "rect": [x, y, cw, ch],
+                 "codec": info["codec"], "slice_qp": info.get("slice_qp"), "qp_min_median_max": info.get("qp_stats"),
+                 "panels": panels, "mean_abs_diff": diffs,
+                 "identical_pairs": [k for k, d in diffs.items() if d == 0.0]}
+        ref = bicubic_reference(info, out_w, out_h)[y:y + ch, x:x + cw]
+        entry["mean_abs_diff_vs_swscale_bicubic"] = {
+            r_["name"]: float(np.abs(r_["pixels"].astype(np.int16) - ref.astype(np.int16)).mean())
+            for r_ in results}
+        key["crops"].append(entry)
+        html.append(f'<section><h2>{n}</h2><div class="row">'
+                    + "".join(f'<img src="{p["file"]}" width="{cw}" height="{ch}" alt="">' for p in panels)
+                    + "</div></section>")
+        seconds_per_crop.append(time.time() - started)
+    (page / "index.html").write_text(
+        '<!doctype html><html><head><meta charset="utf-8"><title></title><style>'
+        "html,body{margin:0;background:#161616;color:#8a8a8a;font:14px sans-serif}"
+        "body{padding:16px}section{margin:0 0 24px}h2{margin:0 0 8px;font-weight:400;font-size:14px}"
+        ".row{display:flex;gap:8px;align-items:flex-start}"
+        "img{flex:none;image-rendering:pixelated;display:block}"
+        "</style></head><body>" + "".join(html) + "</body></html>")
+    key["seconds_per_crop"] = seconds_per_crop
+    (out_dir / "key.json").write_text(json.dumps(key, indent=1, default=str))
+    left = {k: LEFT_OUT[k] for k in today if k in LEFT_OUT}
+    notes = [
+        "Left out of every variant:",
+        *[f"- {k}: {why}" for k, why in left.items()],
+        "- grain guard floor: the player reads it from the background scan over the file; here it is "
+        "measured on the crop's own frame only (an estimate)",
+        "",
+        "Today's keys (CPU reference): " + ", ".join(f"{k}={v}" for k, v in today.items()),
+        "Order: cleanup, contour, [descale], noise reducer, grain guard, deband, guided chroma, [grain], "
+        "edge 2x stage (marked enlarged master only), scaling, tone, encoding, dither.",
+    ]
+    (out_dir / "README.txt").write_text("\n".join(notes) + "\n")
+    print(f"{len(spec['crops'])} crops, {sum(seconds_per_crop)/len(seconds_per_crop):.1f} s per crop; page: {page/'index.html'}")
+
+
+if __name__ == "__main__":
+    main()
