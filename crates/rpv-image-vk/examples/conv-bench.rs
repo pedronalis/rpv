@@ -18,6 +18,13 @@ struct Layer {
     k: u32,
     /// SPABV2 attention: `(x + out3) * tanh(conv1x1(out3))` fused into the 1x1 pass.
     att: bool,
+    /// Output grid of this pass when it is not the net's (RIFE runs each block on its own grid).
+    grid: Option<[u32; 2]>,
+    /// Bilinear sample pass instead of a convolution, reading this fp32 source grid:
+    /// `cin == cout` = four times the channel quads, `k` unused.
+    sample: Option<[u32; 2]>,
+    /// Report group (`head`, `block0`, `samples`, ...); empty for the restoration nets.
+    tag: &'static str,
 }
 struct Net {
     name: &'static str,
@@ -30,6 +37,9 @@ fn conv(cin: u32, cout: u32, k: u32) -> Layer {
         cout,
         k,
         att: false,
+        grid: None,
+        sample: None,
+        tag: "",
     }
 }
 /// traiNNer-redux `spanf3` after `switch_to_deploy`, on the unshuffled grid.
@@ -51,6 +61,96 @@ fn compact(name: &'static str, grid: [u32; 2], f: u32, convs: usize, cout: u32) 
     layers.extend(vec![conv(f, f, 3); convs]);
     layers.push(conv(f, cout, 3));
     Net { name, grid, layers }
+}
+/// A sample pass of `q` channel quads from grid `src` to grid `dst`.
+fn sample(q: u32, src: [u32; 2], dst: [u32; 2]) -> Layer {
+    Layer {
+        grid: Some(dst),
+        sample: Some(src),
+        tag: "samples",
+        ..conv(4 * q, 4 * q, 0)
+    }
+}
+/// RIFE 4.26 (`IFNet_HDv3_v4_26`) for one frame pair on the padded grid `[w, h]`, cost shape
+/// only: a stride-2 convolution is a 3x3 on its output grid; `ConvTranspose2d(cin, cout, 4, 2,
+/// 1)` is a conv cin -> 4*cout on its input grid, 3x3 (`k = 3`, what the exporter emits today)
+/// or 2x2 (`k = 2`, a dedicated operation). The other frame's head features are reused.
+fn rife(name: &'static str, [w, h]: [u32; 2], k: u32) -> Net {
+    const BLOCKS: [(&str, u32, u32); 5] = [
+        ("block0", 192, 16),
+        ("block1", 128, 8),
+        ("block2", 96, 4),
+        ("block3", 64, 2),
+        ("block4", 32, 1),
+    ];
+    let at = |l: Layer, grid, tag| Layer {
+        grid: Some(grid),
+        tag,
+        ..l
+    };
+    let full = [w, h];
+    let half = [w / 2, h / 2];
+    let mut layers = vec![
+        at(conv(4, 16, 3), half, "head"),
+        at(conv(16, 16, 3), half, "head"),
+        at(conv(16, 16, 3), half, "head"),
+        at(conv(16, 16, k), half, "head"),
+    ];
+    for (i, (tag, c, s)) in BLOCKS.into_iter().enumerate() {
+        let scaled = [w / s, h / s];
+        if i == 0 {
+            layers.push(sample(4, full, scaled));
+        } else {
+            layers.extend([sample(1, full, full); 2]);
+            layers.push(sample(7, full, scaled));
+        }
+        let outer = [w / (2 * s), h / (2 * s)];
+        let inner = [w / (4 * s), h / (4 * s)];
+        let cin = if i == 0 { 16 } else { 28 };
+        layers.push(at(conv(cin, c / 2, 3), outer, tag));
+        layers.push(at(conv(c / 2, c, 3), inner, tag));
+        layers.extend([at(conv(c, c, 3), inner, tag); 8]);
+        layers.push(at(conv(c, 208, k), inner, tag));
+        if s != 1 {
+            layers.push(sample(4, scaled, full));
+        }
+        layers.extend([sample(1, full, full); 2]);
+    }
+    layers.push(sample(1, full, full));
+    Net {
+        name,
+        grid: full,
+        layers,
+    }
+}
+/// Per output pixel: a 2-channel offset, four bilinear taps of `q` quads from the source grid.
+fn sample_wgsl(q: u32, [sw, sh]: [u32; 2], [w, h]: [u32; 2]) -> String {
+    let (sx, sy) = (sw as f32 / w as f32, sh as f32 / h as f32);
+    format!(
+        "@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> offsets: array<vec2<f32>>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= {w}u || id.y >= {h}u) {{ return; }}
+let p = (vec2<f32>(id.xy) + 0.5) * vec2<f32>({sx:?}, {sy:?}) - 0.5 + offsets[id.y * {w}u + id.x];
+let f = floor(p);
+let t = p - f;
+let x0 = u32(clamp(i32(f.x), 0, {mx}));
+let x1 = u32(clamp(i32(f.x) + 1, 0, {mx}));
+let r0 = u32(clamp(i32(f.y), 0, {my})) * {sw}u;
+let r1 = u32(clamp(i32(f.y) + 1, 0, {my})) * {sw}u;
+let o = (id.y * {w}u + id.x) * {q}u;
+for (var c = 0u; c < {q}u; c++) {{
+let a = mix(src[(r0 + x0) * {q}u + c], src[(r0 + x1) * {q}u + c], t.x);
+let b = mix(src[(r1 + x0) * {q}u + c], src[(r1 + x1) * {q}u + c], t.x);
+dst[o + c] = mix(a, b, t.y);
+}}
+}}
+",
+        mx = sw - 1,
+        my = sh - 1,
+    )
 }
 
 /// `px` output pixels along x per invocation: each weight is loaded once and used `px` times.
@@ -157,6 +257,56 @@ fn spirv(source: &str) -> Vec<u32> {
         }),
     )
     .unwrap()
+}
+
+unsafe fn compute_pipeline(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    source: &str,
+) -> vk::Pipeline {
+    unsafe {
+        let module = d
+            .create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spirv(source)),
+                None,
+            )
+            .unwrap();
+        let pipeline = d
+            .create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .layout(layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(c"main"),
+                    )],
+                None,
+            )
+            .unwrap()[0];
+        d.destroy_shader_module(module, None);
+        pipeline
+    }
+}
+unsafe fn bind(d: &ash::Device, set: vk::DescriptorSet, buffers: [vk::Buffer; 3]) {
+    let infos = buffers.map(|buffer| {
+        vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)
+    });
+    let writes: Vec<_> = infos
+        .iter()
+        .enumerate()
+        .map(|(binding, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(info))
+        })
+        .collect();
+    unsafe { d.update_descriptor_sets(&writes, &[]) };
 }
 
 struct Gpu {
@@ -281,11 +431,33 @@ fn bench(
     short: bool,
 ) -> Timing {
     let d = &gpu.device;
-    let [w, h] = net.grid;
+    let w = net.grid[0];
     assert_eq!(w % px, 0);
     let quad = if int8 { 4 } else { 16 };
-    let widest = net.layers.iter().map(|l| l.cin.max(l.cout)).max().unwrap();
-    let feature_bytes = u64::from(w * h * (widest / 4) * quad);
+    let grid = |l: &Layer| l.grid.unwrap_or(net.grid);
+    let convs = || net.layers.iter().filter(|l| l.sample.is_none());
+    // Every convolution's output fits, plus the overrun of the last invocation of a row when
+    // the grid width is not a multiple of `px`.
+    let feature_bytes = convs()
+        .map(|l| {
+            let [lw, lh] = grid(l);
+            let quads = u64::from(l.cin.max(l.cout) / 4);
+            (u64::from(lw * lh) + u64::from(if lw % px == 0 { 0 } else { px })) * quads
+        })
+        .max()
+        .unwrap()
+        * u64::from(quad);
+    // Sample passes run in fp32 in both precisions, on buffers of their own.
+    let samples: Vec<_> = net.layers.iter().filter(|l| l.sample.is_some()).collect();
+    let sample_bytes = |area: fn(&Layer) -> [u32; 2], per_quad: u64| {
+        samples
+            .iter()
+            .map(|l| {
+                let [sw, sh] = area(l);
+                u64::from(sw * sh) * u64::from(l.cin / 4) * per_quad
+            })
+            .max()
+    };
     let count = net.layers.len() as u32;
     unsafe {
         let features = [
@@ -293,6 +465,19 @@ fn bench(
             gpu.buffer(feature_bytes, false),
         ];
         let readback = gpu.buffer(16, true);
+        let sample_buffers = sample_bytes(|l| l.sample.unwrap(), 16).map(|src| {
+            let dst = sample_bytes(|l| l.grid.unwrap(), 16).unwrap();
+            let offsets = samples
+                .iter()
+                .map(|l| u64::from(l.grid.unwrap()[0] * l.grid.unwrap()[1]) * 8)
+                .max()
+                .unwrap();
+            [
+                gpu.buffer(src, false),
+                gpu.buffer(dst, false),
+                gpu.buffer(offsets, false),
+            ]
+        });
         let bindings: Vec<_> = (0..3)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -338,8 +523,32 @@ fn bench(
         for (buffer, _) in features {
             d.cmd_fill_buffer(init, buffer, 0, vk::WHOLE_SIZE, feature_fill);
         }
+        if let Some([src, dst, offsets]) = sample_buffers {
+            d.cmd_fill_buffer(init, src.0, 0, vk::WHOLE_SIZE, 0.5f32.to_bits());
+            d.cmd_fill_buffer(init, dst.0, 0, vk::WHOLE_SIZE, 0);
+            // A fractional offset, so every tap of the bilinear filter is a real one.
+            d.cmd_fill_buffer(init, offsets.0, 0, vk::WHOLE_SIZE, 0.37f32.to_bits());
+        }
         let mut passes = Vec::new();
         for (i, l) in net.layers.iter().enumerate() {
+            let [lw, lh] = grid(l);
+            if let Some(source) = l.sample {
+                let [src, dst, offsets] = sample_buffers.unwrap();
+                let pipeline =
+                    compute_pipeline(d, layout, &sample_wgsl(l.cin / 4, source, [lw, lh]));
+                let set = d
+                    .allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(sets_pool)
+                            .set_layouts(&[set_layout]),
+                    )
+                    .unwrap()[0];
+                bind(d, set, [src.0, dst.0, offsets.0]);
+                // No weights; a small buffer keeps the teardown uniform.
+                let dummy = gpu.buffer(16, false);
+                passes.push((pipeline, set, dummy, [lw.div_ceil(8), lh.div_ceil(8)]));
+                continue;
+            }
             let taps = l.k * l.k * l.cin / 4;
             // fp32: one mat4x4 per (tap, input quad, output quad), every weight 1/fan-in so the
             // chain stays finite. int8: one packed word per (tap, input quad, output channel).
@@ -353,28 +562,7 @@ fn bench(
             };
             let weights = gpu.buffer(u64::from(bytes), false);
             d.cmd_fill_buffer(init, weights.0, 0, vk::WHOLE_SIZE, fill);
-            let module = d
-                .create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default()
-                        .code(&spirv(&wgsl(*l, net.grid, int8, px))),
-                    None,
-                )
-                .unwrap();
-            let pipeline = d
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
-                    None,
-                )
-                .unwrap()[0];
-            d.destroy_shader_module(module, None);
+            let pipeline = compute_pipeline(d, layout, &wgsl(*l, [lw, lh], int8, px));
             let set = d
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
@@ -382,29 +570,28 @@ fn bench(
                         .set_layouts(&[set_layout]),
                 )
                 .unwrap()[0];
-            let infos = [features[i % 2].0, features[(i + 1) % 2].0, weights.0].map(|buffer| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .range(vk::WHOLE_SIZE)
-            });
-            let writes: Vec<_> = infos
-                .iter()
-                .enumerate()
-                .map(|(binding, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(std::slice::from_ref(info))
-                })
-                .collect();
-            d.update_descriptor_sets(&writes, &[]);
-            passes.push((pipeline, set, weights));
+            bind(
+                d,
+                set,
+                [features[i % 2].0, features[(i + 1) % 2].0, weights.0],
+            );
+            passes.push((
+                pipeline,
+                set,
+                weights,
+                [lw.div_ceil(8 * px), lh.div_ceil(8)],
+            ));
         }
-        let dispatch = |cb, (pipeline, set, _): &(vk::Pipeline, vk::DescriptorSet, _)| {
+        type Pass = (
+            vk::Pipeline,
+            vk::DescriptorSet,
+            (vk::Buffer, vk::DeviceMemory),
+            [u32; 2],
+        );
+        let dispatch = |cb, (pipeline, set, _, [gx, gy]): &Pass| {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[*set], &[]);
-            d.cmd_dispatch(cb, w.div_ceil(8 * px), h.div_ceil(8), 1);
+            d.cmd_dispatch(cb, *gx, *gy, 1);
             gpu.barrier(cb);
         };
 
@@ -413,7 +600,8 @@ fn bench(
         gpu.barrier(init);
         dispatch(init, &passes[0]);
         let first = net.layers[0];
-        let pixel = u64::from((h / 2) * w + w / 2);
+        let [fw, fh] = grid(&first);
+        let pixel = u64::from((fh / 2) * fw + fw / 2);
         d.cmd_copy_buffer(
             init,
             features[1].0,
@@ -483,11 +671,16 @@ fn bench(
         d.destroy_descriptor_set_layout(set_layout, None);
         d.reset_command_pool(gpu.pool, vk::CommandPoolResetFlags::empty())
             .unwrap();
-        let weights = passes.iter().map(|(pipeline, _, weights)| {
+        let weights = passes.iter().map(|(pipeline, _, weights, _)| {
             d.destroy_pipeline(*pipeline, None);
             *weights
         });
-        for (buffer, memory) in weights.chain(features).chain([readback]) {
+        let sample_buffers = sample_buffers.into_iter().flatten();
+        for (buffer, memory) in weights
+            .chain(features)
+            .chain([readback])
+            .chain(sample_buffers)
+        {
             d.destroy_buffer(buffer, None);
             d.free_memory(memory, None);
         }
@@ -504,7 +697,16 @@ fn bench(
 fn main() {
     let report = std::env::args_os().nth(1).expect("report path");
     let validate = std::env::var_os("RPV_CONV_BENCH_VALIDATE").is_some();
-    let nets = [
+    // `rife`: docs/plans/2026-11-17-completa-anime.md step 3, the RIFE 4.26 cost shape in both
+    // padded cases and both transposed-convolution forms, then the restoration nets again.
+    let rife_run = std::env::args().nth(2).as_deref() == Some("rife");
+    let rife_nets = [
+        rife("RIFE 4.26 1920x1088 k3", [1920, 1088], 3),
+        rife("RIFE 4.26 1920x1088 k2", [1920, 1088], 2),
+        rife("RIFE 4.26 1280x768 k3", [1280, 768], 3),
+        rife("RIFE 4.26 1280x768 k2", [1280, 768], 2),
+    ];
+    let restore_nets = [
         span(
             "A spanf3 2x f48 b5 (1280x720 source)",
             [640, 360],
@@ -541,6 +743,11 @@ fn main() {
             4,
         ),
     ];
+    let nets: Vec<&Net> = if rife_run {
+        rife_nets.iter().chain(&restore_nets).collect()
+    } else {
+        restore_nets.iter().collect()
+    };
     unsafe {
         let entry = ash::Entry::load().unwrap();
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
@@ -608,9 +815,12 @@ fn main() {
         let mut rows = Vec::new();
         // Best median of network A per precision, over the pixels-per-invocation variants.
         let mut a_best = [f64::INFINITY; 2];
-        for net in &nets {
+        for net in nets {
             for (int8, px) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
-                let t = bench(&gpu, net, int8, px, ms_per_tick, mask, validate);
+                // RIFE at four pixels per invocation spills registers (~0.8 s per pass in the
+                // validation run, 10-20x the one-pixel figure): measured short, never the best.
+                let short = validate || (net.name.starts_with("RIFE") && px == 4);
+                let t = bench(&gpu, net, int8, px, ms_per_tick, mask, short);
                 let precision = if int8 { "int8" } else { "fp32" };
                 eprintln!(
                     "{} {precision} x{px}: median {:.3} ms, p95 {:.3}, max {:.3}, after 2 s idle {:.3}",
@@ -625,17 +835,31 @@ fn main() {
                     .iter()
                     .zip(&t.layers)
                     .map(|(l, ms)| {
-                        serde_json::json!({"cin": l.cin, "cout": l.cout, "k": l.k,
-                            "attention": l.att, "median_ms": ms})
+                        let mut row = serde_json::json!({"cin": l.cin, "cout": l.cout, "k": l.k,
+                            "attention": l.att, "median_ms": ms});
+                        if !l.tag.is_empty() {
+                            row["group"] = l.tag.into();
+                            row["grid"] = l.grid.unwrap_or(net.grid).into();
+                            if let Some(source) = l.sample {
+                                row["sample_from"] = source.into();
+                            }
+                        }
+                        row
                     })
                     .collect();
-                rows.push(serde_json::json!({
+                let mut row = serde_json::json!({
                     "net": net.name, "grid": net.grid, "precision": precision,
                     "pixels_per_invocation": px,
                     "convolutions": net.layers.len(),
                     "total_ms": {"median": t.total[0], "p95": t.total[1], "max": t.total[2]},
                     "after_2s_idle_ms": t.after_idle, "layers": layers,
-                }));
+                });
+                if short && !validate {
+                    row["warmup"] = 2.into();
+                    row["runs"] = 3.into();
+                    row["after_2s_idle_ms"] = serde_json::Value::Null;
+                }
+                rows.push(row);
             }
         }
         let [a_fp32, a_int8] = a_best;
@@ -650,7 +874,13 @@ fn main() {
             "validation_layer": validate,
             "warmup": if validate { 2 } else { WARMUP },
             "runs": if validate { 3 } else { RUNS },
-            "not_measured": "pixel (un)shuffle and the block's add; int8 attention has no tanh",
+            "not_measured": if rife_run {
+                "RIFE: biases, leaky_relu, the ResConv beta and add, sigmoid, pixel shuffle, \
+                 channel concats (except the 28-channel copy at s = 1), the input conversion; \
+                 samples use one constant fractional offset; restoration nets as before"
+            } else {
+                "pixel (un)shuffle and the block's add; int8 attention has no tanh"
+            },
             "rule": {"a_fp32_median_ms": a_fp32, "a_int8_median_ms": a_int8, "decision": decision},
             "nets": rows,
         });
