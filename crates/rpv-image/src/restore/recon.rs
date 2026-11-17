@@ -165,6 +165,7 @@ fn reduce_luma(guide: &[f64], [w, h]: [u32; 2], offset: [f64; 2]) -> Vec<f64> {
 }
 
 /// Chroma-from-luma reconstruction; arguments and result as `chroma_guided`.
+#[allow(clippy::needless_range_loop)]
 pub fn chroma_cfl(
     chroma: &[f64],
     guide: &[f64],
@@ -246,6 +247,7 @@ pub fn chroma_krig(
 }
 
 /// `chroma_krig` with explicit covariance and trend parameters.
+#[allow(clippy::needless_range_loop)]
 pub fn chroma_krig_with(
     chroma: &[f64],
     guide: &[f64],
