@@ -210,3 +210,107 @@ fn deband_default_texture_edges_and_parameter_guards() {
         assert_eq!(deband(&single, 1, 1, p).unwrap(), single);
     }
 }
+
+fn tile(f: impl Fn(u32, u32) -> f64) -> Vec<f64> {
+    (0..64 * 64).map(|i| f(i % 64, i / 64)).collect()
+}
+
+/// Share of the pattern's AC power at radial frequencies below 8 cycles per 64 px.
+fn low_frequency_share(v: &[f64]) -> f64 {
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let total: f64 = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() * 4096.0;
+    let mut low = 0.0;
+    for ky in -7_i32..=7 {
+        for kx in -7_i32..=7 {
+            if (kx == 0 && ky == 0) || kx * kx + ky * ky >= 64 {
+                continue;
+            }
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, x) in v.iter().enumerate() {
+                let phase = -2.0 * std::f64::consts::PI
+                    * f64::from(kx * (i % 64) as i32 + ky * (i / 64) as i32)
+                    / 64.0;
+                re += (x - mean) * phase.cos();
+                im += (x - mean) * phase.sin();
+            }
+            low += re * re + im * im;
+        }
+    }
+    low / total
+}
+
+#[test]
+fn blue_table_is_the_committed_permutation() {
+    let mut seen = vec![false; 4096];
+    let mut hash = 0xcbf29ce484222325_u64;
+    for y in 0..64 {
+        for x in 0..64 {
+            let r = blue_rank(x, y);
+            assert!(!seen[r as usize]);
+            seen[r as usize] = true;
+            for b in r.to_le_bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    assert_eq!(hash, 0x7b65b9e6d719362d);
+    assert_eq!(blue_rank(5, 9), blue_rank(5 + 64 * 3, 9 + 64));
+}
+
+#[test]
+fn blue_dither_has_less_low_frequency_energy_than_white() {
+    for channel in 0..3 {
+        let blue = low_frequency_share(&tile(|x, y| dither_blue(x, y, channel, 8) * 255.0));
+        for source in [1_u64, 0x1234_5678_9abc] {
+            let white = low_frequency_share(&tile(|x, y| dither(x, y, source, 8) * 255.0));
+            // White noise spreads evenly (about 196/4095 of the bins); blue is near empty there.
+            assert!(white > 0.02, "white {white}");
+            assert!(blue < white / 20.0, "channel {channel}: blue {blue}, white {white}");
+        }
+    }
+    // Channels read uncorrelated parts of the table.
+    let a = tile(|x, y| dither_blue(x, y, 0, 8));
+    for channel in 1..3 {
+        let b = tile(|x, y| dither_blue(x, y, channel, 8));
+        let dot: f64 = a.iter().zip(&b).map(|(p, q)| p * q).sum();
+        let norm: f64 = a.iter().map(|p| p * p).sum();
+        assert!((dot / norm).abs() < 0.02, "channel {channel} {}", dot / norm);
+    }
+}
+
+#[test]
+fn blue_quantization_is_unbiased_bounded_and_keeps_black_and_white() {
+    for depth in [8_u8, 10] {
+        let levels = f64::from((1_u32 << depth) - 1);
+        for channel in 0..3 {
+            for code in [0.1, 3.3, 17.5, 100.77, levels - 0.25] {
+                let value = code / levels;
+                let mut sum = 0.0;
+                for y in 0..64 {
+                    for x in 0..64 {
+                        let q = f64::from(quantize_blue(value, x, y, channel, depth).unwrap());
+                        assert!((q - code).abs() < 1.0);
+                        sum += q;
+                    }
+                }
+                let mean = sum / 4096.0;
+                assert!((mean - code).abs() < 1e-3, "depth {depth} code {code} mean {mean}");
+            }
+            for y in 0..64 {
+                for x in 0..64 {
+                    assert_eq!(quantize_blue(0.0, x, y, channel, depth).unwrap(), 0);
+                    assert_eq!(
+                        f64::from(quantize_blue(1.0, x, y, channel, depth).unwrap()),
+                        levels
+                    );
+                    let n = dither_blue(x, y, channel, depth) * levels;
+                    assert!(n.abs() < 0.5 && n != 0.0);
+                }
+            }
+        }
+    }
+    assert!(quantize_blue(0.5, 0, 0, 3, 8).is_err());
+    assert!(quantize_blue(0.5, 0, 0, 0, 7).is_err());
+    assert!(quantize_blue(f64::NAN, 0, 0, 0, 8).is_err());
+    assert_eq!(dither_blue(0, 0, 3, 8), 0.0);
+}
