@@ -158,6 +158,7 @@ Prova de placa 22/22 em 0f69553; capturas conferidas (traço diagonal um pouco m
 - **SMPTE 240M** (48fbd9c): matriz 7 (Kr 0,212, Kb 0,087) e transferência 7 tratada como a 1. O achado "full-range sem tratamento" era esta etiqueta; 3 arquivos da biblioteca.
 - **Compilação em paralelo** (07616bb): `create_pipelines` com uma thread por pipeline. Frio até a primeira imagem: 9,3–11,6 s → 2,8–3,8 s (Bokurano 18, Texhnolyze 01, 4K SDR, Tenet 4K HDR). O "Tenet sem imagem" e a "primeira abertura de 4K" eram esta espera, que vale para qualquer arquivo depois de cada atualização do player.
 - Provas: `GATE OK 07616bb`, `placa.sh run` 32 de 32, revisão Opus do paralelismo sem defeito, ritmo de 60 s (Bokurano 0 em 1436; Texhnolyze 2 em 1437, na partida). Instalado em 17/11 00:50. Acabamento anotado no `handoff.md`.
+- **Quadros pulados em H.264** (1ea092b, 17/11 09:36): o parser soltava cedo demais o B de referência de uma pirâmide de quatro B e o player descartava os anteriores como atrasados (Kurozuka 03: 15 quadros em 60 s). `collect` antes do laço de tamanho do DPB (Anexo C.4.5.3). Player inteiro: 0 quadros faltando, 0 trocas fora da cadência em 1576. Junto (44fe5de): os dois acabamentos da revisão do paralelismo. `GATE OK 44fe5de`, `placa.sh run` 32 de 32, revisão Opus sem defeito. Instalado.
 
 ## Alerta de Xid: liberação que persiste (15/11)
 
