@@ -2,7 +2,7 @@
 passes between them (colour conversion, block input passes, final pass) in the engine's order, with explicit int8
 codes at every packed tensor. It is the definition of what the engine computes.
 
-    rife_ref.py proof1 <bundle> <out.tsv>            # six clips of planes/q8b/pi.py against the float network (GPU)
+    rife_ref.py proof1 <bundle> <out.tsv>            # (env RIFE_PROOF1_RAW=1: file frames, no restoration) six clips of planes/q8b/pi.py against the float network (GPU)
     rife_ref.py proof2 <bundle> <out.txt>            # float bundle against the original PyTorch IFNet (GPU)
     rife_ref.py smoke  <bundle> [<bundle2>]          # two pairs, literal vs gain mask quad (GPU)
     rife_ref.py weights <bundle>                     # int8 code range of each block's first convolution per quad
@@ -245,10 +245,39 @@ def _lab():
     return L
 
 
+def restore_input(L, img, W, H):
+    """The restoration network's input tensor for an RGB frame: Y'CbCr coded / 255, 4:4:4, shape (1, 3, H, W)."""
+    return rgb2ycc(L.to_tensor(img, W, H)[0])[None]
+
+
 def restored(model, L, img, W, H):
     """The restoration network's output for an RGB frame: Y'CbCr coded / 255, unclamped (the engine's form)."""
-    t = L.to_tensor(img, W, H)[0]
-    return rpvnn.run(model, rgb2ycc(t)[None])[0]
+    return rpvnn.run(model, restore_input(L, img, W, H))[0]
+
+
+def raw_form(L, img, W, H):
+    """The file frame itself in the engine's form (what restored() returns, without the network)."""
+    return restore_input(L, img, W, H)[0]
+
+
+def raw_selfcheck(model, L, img, W, H):
+    """On one frame: the raw form equals the tensor restored() hands to the network (network not run)."""
+    seen = []
+    real = rpvnn.run
+
+    def spy(m, x, *a, **k):
+        seen.append(x.clone())
+        raise StopIteration
+
+    rpvnn.run = spy
+    try:
+        restored(model, L, img, W, H)
+    except StopIteration:
+        pass
+    finally:
+        rpvnn.run = real
+    assert len(seen) == 1 and torch.equal(seen[0][0], raw_form(L, img, W, H)), "raw form differs from the network input"
+    print("raw-form self-check ok", tuple(seen[0].shape), flush=True)
 
 
 def stats(h):
@@ -264,9 +293,11 @@ def pi_g(clip):
             yield f[5], float(f[6]), f[10]
 
 
-def proof1(bdir, out, clips=ORDER, only=None, int8=STAGES):
-    """pi.py's statistics of the reference against the float network (both on the restored pair); progress per clip."""
+def proof1(bdir, out, clips=ORDER, only=None, int8=STAGES, raw=None):
+    """pi.py's statistics of the reference against the float network (both on the restored pair); progress per clip.
+    raw (default: env RIFE_PROOF1_RAW=1): both sides get the file frame itself in the engine's form, no restoration."""
     L = _lab()
+    raw = bool(os.environ.get("RIFE_PROOF1_RAW")) if raw is None else raw
     bun = Bundle(bdir)
     model = rpvnn.read(RESTORE)
     net, head, _ = L.P.load("426", 1.0, torch.float32)
@@ -280,6 +311,8 @@ def proof1(bdir, out, clips=ORDER, only=None, int8=STAGES):
         ks = L.invented_pairs(c, fr)
         if only:
             ks = [k for k in ks if k in only]
+        if raw and ks:
+            raw_selfcheck(model, L, fr[ks[0]], W, H)
         ph, pw = padded(H, W)
         div, grid = L.P.grid_for(pw, ph)
         box = np.zeros((H, W), bool)
@@ -294,7 +327,8 @@ def proof1(bdir, out, clips=ORDER, only=None, int8=STAGES):
                 st = (F.max_pool2d(d, 5, 1, 2) <= 1).float()
                 m = (-F.max_pool2d(-st, 17, 1, 8))[0, 0].numpy() > 0.5
                 ne = st[0, 0].numpy() > 0.5
-                y0, y1 = restored(model, L, fr[k], W, H), restored(model, L, fr[k + 1], W, H)
+                form = (lambda i: raw_form(L, fr[i], W, H)) if raw else (lambda i: restored(model, L, fr[i], W, H))
+                y0, y1 = form(k), form(k + 1)
                 r0, r1 = ycc2rgb(y0)[None], ycc2rgb(y1)[None]
                 pad = lambda t: F.pad(t, (0, pw - W, 0, ph - H))  # noqa: E731
                 fl = L.gray(L.to_u8(L.rife(qf, net, head, pad(r0), pad(r1), 0.5, div, grid)[0][:, :, :H, :W], W, H))
