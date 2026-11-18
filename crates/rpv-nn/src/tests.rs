@@ -1499,7 +1499,7 @@ fn rife_manifest() -> Value {
                 "index": i, "file": format!("block{i}.rpvnn"), "sha256": sha, "s": SCALES[i], "cin": k.len(),
                 "timestep_code": 64, "output_channels": 208,
                 "channels": k.iter().enumerate().map(|(n, kind)| json!({
-                    "n": n, "kind": kind, "src": 0, "gain": if *kind == "mask" { 0.0625 } else { 1.0 }
+                    "n": n, "kind": kind, "src": super::rife::src(i, n), "gain": if *kind == "mask" { 0.0625 } else { 1.0 }
                 })).collect::<Vec<_>>(),
                 "quads": k.chunks(4).map(|q| json!({"kinds": q, "max": 1.0, "scale": 1.0 / 128.0})).collect::<Vec<_>>(),
             })
@@ -1565,6 +1565,12 @@ fn rife_manifest_rules() {
     refused(&|m| m["blocks"][1]["channels"][4]["kind"] = json!("img0"));
     refused(&|m| m["blocks"][1]["quads"][0]["kinds"][3] = json!("zero"));
     refused(&|m| m["blocks"][1]["channels"][9]["gain"] = json!(0.0));
+    // The source channels the passes bake: img0 written as 2, 1, 0; a permuted flow; out of range; none for 15.
+    refused(&|m| m["blocks"][1]["channels"][0]["src"] = json!(2));
+    refused(&|m| m["blocks"][2]["channels"][24]["src"] = json!(25));
+    refused(&|m| m["blocks"][3]["channels"][27]["src"] = json!(99));
+    refused(&|m| m["blocks"][0]["channels"][7]["src"] = json!(15));
+    refused(&|m| m["blocks"][4]["channels"][7]["src"] = Value::Null);
     refused(&|m| m["blocks"][1]["quads"][2]["scale"] = json!(-1.0));
     // A scale that makes the pass write another timestep code than the manifest's.
     refused(&|m| m["blocks"][0]["quads"][0]["scale"] = json!(0.0079));
@@ -1601,31 +1607,84 @@ fn rife_steps_and_picture_cache() {
     );
     assert_eq!(*steps.last().unwrap(), Step::Pass(6));
     let mut c = Cache::default();
+    // Every step recorded, in order (what `Rife::record` marks).
+    let all = |c: &mut Cache| {
+        for (n, s) in steps.iter().enumerate() {
+            c.recorded(*s, n + 1 == steps.len());
+        }
+    };
+    let counted = |pushed, heads, pairs| Counters {
+        pushed,
+        heads,
+        pairs,
+    };
     // (a, b) then (b, a): three pictures, three head runs, two pairs, the slot alternating.
     assert!(!c.push(false));
     assert_eq!(c.newest, 1);
+    all(&mut c);
     assert!(c.push(false));
+    all(&mut c);
     assert!(c.push(false));
-    assert_eq!(
-        c.counters,
-        Counters {
-            pushed: 3,
-            heads: 3,
-            pairs: 2
-        }
-    );
+    all(&mut c);
+    assert_eq!(c.counters, counted(3, 3, 2));
     assert!(!c.push(true), "a scene cut runs no pair");
+    all(&mut c);
+    assert_eq!(c.counters, counted(4, 4, 2));
     c.reset();
     assert!(!c.push(false), "nothing to pair after a seek");
+    all(&mut c);
     assert!(c.push(false));
-    assert_eq!(
-        c.counters,
-        Counters {
-            pushed: 6,
-            heads: 6,
-            pairs: 3
-        }
-    );
+    all(&mut c);
+    assert_eq!(c.counters, counted(6, 6, 3));
+    // An abandoned prefix (colour pass and part of the head, not the features copy) keeps no picture.
+    assert!(c.push(false));
+    let abandoned = c.generation;
+    for s in &steps[..push - 1] {
+        c.recorded(*s, false);
+    }
+    assert!(!c.push(false), "a push after an abandoned prefix pairs nothing");
+    assert_eq!(c.counters, counted(8, 6, 3), "nothing of the abandoned pair ran");
+    // A stale range is refused, the latest accepted; recording it twice (a measurement) counts once.
+    assert!(c.check(abandoned).is_err());
+    assert!(c.check(c.generation).is_ok());
+    all(&mut c);
+    all(&mut c);
+    assert_eq!(c.counters, counted(8, 7, 3));
+    assert!(c.push(false));
+    let before = c.generation;
+    c.reset();
+    assert!(c.check(before).is_err(), "a reset refuses the ranges handed out before it");
+    all(&mut c);
+    assert!(!c.push(false), "a seek keeps nothing, even if old steps were recorded");
+    assert_eq!(c.counters.pairs, 3);
+}
+
+/// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output); here it
+/// stays on the generic loop, as before ce9dd42 (no variant had that shape then).
+#[test]
+fn a_rife_shape_outside_a_bundle_part_keeps_the_generic_loop() {
+    let conv = |i: &str, o: &str, cin: u32, cout: u32, w: &str| {
+        json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1,
+            "dilation": 1, "groups": 1, "weight": w, "bias": null})
+    };
+    let ops = json!([
+        conv("x", "a", 3, 64, "w0"),
+        {"op": "Act", "in": ["a"], "out": "a1", "kind": "relu"},
+        conv("a1", "b", 64, 64, "w1"),
+        {"op": "Act", "in": ["b"], "out": "b1", "kind": "relu"},
+        conv("b1", "y", 64, 4, "w2"),
+    ]);
+    let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3,
+        "int8": {"b": 0.05, "y": 0.04}});
+    let m = parse(&container(&keys, &ops, &[("w0", 64, 3, 3), ("w1", 64, 64, 3), ("w2", 4, 64, 3)])).unwrap();
+    assert!(!m.bundle);
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    assert!(!f.variant[2], "64->64 k3 is not a variant outside a bundle part");
+    let generic = super::int8::Forms::int8(&m, false).unwrap();
+    assert_eq!(f.generic_steps(&m), 2, "as at ce9dd42^ (measured there)");
+    assert!(generic.generic_steps(&m) >= f.generic_steps(&m));
+    // The shape is listed, for bundle parts.
+    assert!(super::int8::shapes().any(|s| s == [64, 64, 3, 1]));
 }
 
 #[test]

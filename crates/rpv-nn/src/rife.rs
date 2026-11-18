@@ -69,8 +69,27 @@ fn part(v: &Value) -> Result<Part> {
     })
 }
 
+/// The largest manifest or part file read.
+const MAX_FILE: u64 = 64 << 20;
+
+/// The network channel the compiled input passes write as input channel `c` of block `i` (the j-th channel of a
+/// kind takes that kind's j-th value): img0, timestep (14), img1, 15 (none in block 0), the features or warped
+/// features, then block 1-4's eight features and flow quad in order.
+pub(crate) fn src(i: usize, c: usize) -> Value {
+    match c {
+        0..=2 => c.into(),
+        3 => 14.into(),
+        4..=6 => (c - 1).into(),
+        7 if i == 0 => Value::Null,
+        7 => 15.into(),
+        8..=15 => (c - 2).into(),
+        _ => c.into(),
+    }
+}
+
 /// The six parts of the manifest (head, blocks 0..=4), refused unless its SHA-256 is `expected` and everything
-/// the compiled passes bake in (scales, channel order, timestep code, the block output order) matches it.
+/// the compiled passes bake in (each channel's kind and source channel, gains, scales, timestep code, the block
+/// output order) matches it.
 pub(crate) fn parse_manifest(bytes: &[u8], expected: &[u8; 32]) -> Result<[Part; 6]> {
     if sha256(bytes) != *expected {
         return Err(Error::Sha256Mismatch);
@@ -119,7 +138,11 @@ pub(crate) fn parse_manifest(bytes: &[u8], expected: &[u8; 32]) -> Result<[Part;
             }
             for (c, ch) in channels[4 * q..4 * q + 4].iter().enumerate() {
                 let gain = ch["gain"].as_f64().filter(|g| g.is_finite() && *g > 0.0);
-                if ch["n"] != 4 * q + c || ch["kind"] != kinds[4 * q + c] || gain.is_none() {
+                if ch["n"] != 4 * q + c
+                    || ch["kind"] != kinds[4 * q + c]
+                    || ch["src"] != src(i, 4 * q + c)
+                    || gain.is_none()
+                {
                     return Err(differs());
                 }
                 p.params.push(gain.unwrap() as f32);
@@ -159,7 +182,7 @@ pub(crate) fn parse_manifest(bytes: &[u8], expected: &[u8; 32]) -> Result<[Part;
     Ok(parts.try_into().unwrap())
 }
 
-/// Pictures pushed, head runs and pairs, counted when [`Rife::push`] hands out their steps.
+/// Pictures pushed; head runs and pairs whose steps were recorded (the features copy, the final pass), once per push.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     pub pushed: u64,
@@ -167,28 +190,59 @@ pub struct Counters {
     pub pairs: u64,
 }
 
-/// Which slot holds the newest picture, and whether a previous one is kept.
+/// Which slot holds the newest picture, whether the other one holds a kept picture, and the generation of the
+/// last push (a range handed out earlier is refused).
 #[derive(Default)]
 pub(crate) struct Cache {
     pub(crate) newest: usize,
+    /// The other slot holds a picture whose features copy was recorded.
     previous: bool,
+    /// The last push's features copy is not recorded yet.
+    pending: bool,
+    /// The last push handed out a pair whose final pass is not recorded yet.
+    pair_pending: bool,
+    pub(crate) generation: u64,
     pub(crate) counters: Counters,
 }
 
 impl Cache {
-    /// A new picture takes the other slot; true when the pair (previous, new) runs.
+    /// A new picture takes the other slot; true when the pair (previous, new) is handed out. A picture counts as
+    /// kept only once its features copy is recorded, so a push after an abandoned prefix pairs nothing.
     pub(crate) fn push(&mut self, cut: bool) -> bool {
         self.newest ^= 1;
+        self.generation += 1;
         self.counters.pushed += 1;
-        self.counters.heads += 1;
         let pair = self.previous && !cut;
-        self.previous = true;
-        self.counters.pairs += u64::from(pair);
+        self.previous = false;
+        self.pending = true;
+        self.pair_pending = pair;
         pair
     }
 
+    /// `step` of the last push was recorded; `last`: it is the final pass.
+    pub(crate) fn recorded(&mut self, step: Step, last: bool) {
+        if step == Step::Features && self.pending {
+            (self.pending, self.previous) = (false, true);
+            self.counters.heads += 1;
+        }
+        if last && self.pair_pending {
+            self.pair_pending = false;
+            self.counters.pairs += 1;
+        }
+    }
+
+    /// Refuses the steps of an older push (or of one before a reset): they would run on swapped slots.
+    pub(crate) fn check(&self, generation: u64) -> Result<()> {
+        if generation == self.generation {
+            Ok(())
+        } else {
+            Err(inv("the steps of an older push"))
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
-        self.previous = false;
+        (self.previous, self.pending, self.pair_pending) = (false, false, false);
+        self.generation += 1;
     }
 }
 
@@ -241,8 +295,9 @@ pub struct Rife {
 impl Rife {
     /// Loads the manifest (its SHA-256 must be `manifest_sha256`) and the six files beside it (each checked
     /// against the manifest) for pictures of `size` (width, height), padded to multiples of 64. `source` is the
-    /// buffer the caller's restored pictures arrive in: Y'CbCr coded / 255, one float quad per pixel, row-major
-    /// (the restoration plan's output layout), bound once.
+    /// buffer the caller's restored pictures arrive in and its size, exactly width x height x 16 bytes: Y'CbCr
+    /// coded / 255, one float quad per pixel, row-major (the restoration plan's output layout); see
+    /// [`Rife::set_source`] when that buffer is rebuilt. Each file must be a regular file of at most 64 MiB.
     pub fn new(
         owner: Arc<dyn DeviceOwner>,
         manifest: &Path,
@@ -255,10 +310,18 @@ impl Rife {
             return Err(inv("picture size"));
         }
         let quads = |a: u32, b: u32| u64::from(a) * u64::from(b) * 16;
-        if source.1 < quads(w, h) {
-            return Err(inv("source buffer smaller than the picture"));
+        if source.1 != quads(w, h) {
+            return Err(inv("source buffer is not the picture's size"));
         }
-        let read = |p: &Path| std::fs::read(p).map_err(|e| inv(format!("{}: {e}", p.display())));
+        let read = |p: &Path| {
+            let e = |e: std::io::Error| inv(format!("{}: {e}", p.display()));
+            // Checked before opening: a FIFO would block, a huge file would be read whole before its hash fails.
+            let m = std::fs::metadata(p).map_err(e)?;
+            if !m.is_file() || m.len() > MAX_FILE {
+                return Err(inv(format!("{}: not a regular file of at most 64 MiB", p.display())));
+            }
+            std::fs::read(p).map_err(e)
+        };
         let parts = parse_manifest(&read(manifest)?, manifest_sha256)?;
         let dir = manifest.parent().unwrap_or(Path::new("."));
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
@@ -460,18 +523,46 @@ impl Rife {
     }
 
     /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns
-    /// the steps to record, in any number of consecutive ranges, before the next push: the colour pass, the
-    /// head and the copy of its features alone after a `cut`, after [`Rife::reset`] or on the first picture;
-    /// with them the pair (previous, new) otherwise, whose last step writes [`Rife::output`].
-    pub fn push(&mut self, cut: bool) -> Range<usize> {
-        if self.cache.push(cut) {
+    /// the push's generation and the steps to record with it, in any number of consecutive ranges: the colour
+    /// pass, the head and the copy of its features alone after a `cut`, after [`Rife::reset`], on the first
+    /// picture or when the previous push's features copy was never recorded; with them the pair (previous,
+    /// new) otherwise, whose last step writes [`Rife::output`].
+    pub fn push(&mut self, cut: bool) -> (u64, Range<usize>) {
+        let steps = if self.cache.push(cut) {
             0..self.steps.len()
         } else {
             0..self.push_steps
-        }
+        };
+        (self.cache.generation, steps)
     }
 
-    /// Forgets the previous picture (a seek): the next push runs no pair.
+    /// Binds a new source buffer (the restoration plan was rebuilt), `bytes` exactly width x height x 16.
+    ///
+    /// # Safety
+    /// No submitted command buffer that records the colour pass may still be pending.
+    pub unsafe fn set_source(&mut self, buffer: vk::Buffer, bytes: u64) -> Result<()> {
+        let [w, h] = self.size;
+        if bytes != u64::from(w) * u64::from(h) * 16 {
+            return Err(inv("source buffer is not the picture's size"));
+        }
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)];
+        let writes: Vec<_> = self.sets[0]
+            .iter()
+            .map(|&set| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(11)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&info)
+            })
+            .collect();
+        unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+        Ok(())
+    }
+
+    /// Forgets the previous picture (a seek): the next push runs no pair, and earlier ranges are refused.
     pub fn reset(&mut self) {
         self.cache.reset();
     }
@@ -543,7 +634,7 @@ impl Rife {
     }
 
     /// Records `steps` (with a barrier before each pass and one after the last step) into `cb`, for the
-    /// pictures of the last push. With `queries`, one timestamp before the first step and one after each,
+    /// pictures of the last push, whose `generation` it must be (else an error, nothing recorded). With `queries`, one timestamp before the first step and one after each,
     /// from the given index (the caller resets the pool); timed plan steps are recorded one by one, so each
     /// carries its own barriers. No submit, wait, readback, allocation or descriptor update.
     ///
@@ -551,6 +642,7 @@ impl Rife {
     /// As [`Plan::record`]; the caller's source buffer holds the pushed picture when the colour step runs.
     pub unsafe fn record(
         &mut self,
+        generation: u64,
         cb: vk::CommandBuffer,
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
@@ -558,6 +650,7 @@ impl Rife {
         if steps.start > steps.end || steps.end > self.steps.len() {
             return Err(inv("step range out of bounds"));
         }
+        self.cache.check(generation)?;
         let owner = self.owner.clone();
         let d = owner.device();
         let k = self.cache.newest;
@@ -628,6 +721,9 @@ impl Rife {
                         first + n,
                     );
                 }
+                for i in at..end {
+                    self.cache.recorded(self.steps[i], i + 1 == self.steps.len());
+                }
                 at = end;
             }
             barrier(d, cb);
@@ -636,7 +732,7 @@ impl Rife {
     }
 
     /// The median cost of each step in milliseconds, as [`Plan::measure_steps`] (every step, for the pictures
-    /// of the last push).
+    /// of the last push; it marks what [`Rife::record`] marks).
     pub fn measure_steps(
         &mut self,
         queue: vk::Queue,
@@ -645,7 +741,7 @@ impl Rife {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
-        let (n, owner) = (self.steps(), self.owner.clone());
+        let (n, owner, g) = (self.steps(), self.owner.clone(), self.cache.generation);
         measure(
             &*owner,
             n,
@@ -654,15 +750,21 @@ impl Rife {
             valid_bits,
             warmup,
             runs,
-            &mut |cb, q| unsafe { self.record(cb, 0..n, Some((q, 0))) },
+            &mut |cb, q| unsafe { self.record(g, cb, 0..n, Some((q, 0))) },
         )
     }
 
     /// Records `steps`, submits and waits. For tests and tools; the player records into its own command buffer.
-    pub fn run(&mut self, queue: vk::Queue, queue_family: u32, steps: Range<usize>) -> Result<()> {
+    pub fn run(
+        &mut self,
+        queue: vk::Queue,
+        queue_family: u32,
+        generation: u64,
+        steps: Range<usize>,
+    ) -> Result<()> {
         let owner = self.owner.clone();
         one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
-            self.record(cb, steps.clone(), None)
+            self.record(generation, cb, steps.clone(), None)
         })
     }
 }

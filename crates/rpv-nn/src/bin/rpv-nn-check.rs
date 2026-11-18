@@ -1035,12 +1035,12 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
         let new = || Rife::new(owner.clone(), &manifest, &msha, [w, h], source);
-        let push = |r: &mut Rife, input: &str, cut: bool| -> Res<()> {
+        let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
             let (data, shape) = tensor(input)?;
             upload(&*owner, q, f, source.0, &to_quads(&bytes_f32(&data), shape))?;
-            let steps = r.push(cut);
-            r.run(q, f, steps)?;
-            Ok(())
+            let (g, steps) = r.push(cut);
+            r.run(q, f, g, steps)?;
+            Ok(g)
         };
         let read = |r: &Rife, name: &str, shape: [usize; 3], byte: bool| -> Res<Vec<f32>> {
             let (buffer, len) = r.buffer(name).ok_or_else(|| format!("no buffer {name}"))?;
@@ -1053,7 +1053,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         {
             let mut r = new()?;
             push(&mut r, "input0_ycc", true)?;
-            push(&mut r, "input1_ycc", false)?;
+            let g = push(&mut r, "input1_ycc", false)?;
             // The whole chain, then what it computed on the way (the first stage that differs).
             let (want, shape) = tensor("final_ycc")?;
             let (m, x, share, pass) = picture(
@@ -1090,7 +1090,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     &to_quads(&bytes_f32(&data), shape),
                 )?;
             }
-            r.run(q, f, at("input0")?..steps.len())?;
+            r.run(q, f, g, at("input0")?..steps.len())?;
             let (want, shape) = tensor("final_ycc")?;
             let (m, x, share, _) = picture(
                 &read(&r, "final_ycc", shape, false)?,
@@ -1119,7 +1119,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             for i in 0..5 {
                 let s = at(&format!("input{i}"))?;
-                r.run(q, f, s..s + 1)?;
+                r.run(q, f, g, s..s + 1)?;
                 let (want, shape) = tensor(&format!("block{i}_codes"))?;
                 let got = read(&r, &format!("block{i}_codes"), shape, true)?;
                 let want: Vec<f32> = want.iter().map(|&b| f32::from(b as i8)).collect();
@@ -1137,7 +1137,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 );
             }
             let s = at("final")?;
-            r.run(q, f, s..s + 1)?;
+            r.run(q, f, g, s..s + 1)?;
             let (want, shape) = tensor("final_ycc")?;
             let (m, x, share, pass) = picture(
                 &read(&r, "final_ycc", shape, false)?,
@@ -1213,8 +1213,8 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             return Err(format!("{input}: {} floats, not 3 x {h} x {w}", picture.len()).into());
         }
         upload(&*owner, q, f, src.1, &to_quads(&picture, shape))?;
-        let steps = r.push(i == 0);
-        r.run(q, f, steps)?;
+        let (g, steps) = r.push(i == 0);
+        r.run(q, f, g, steps)?;
     }
     if let Ok(path) = option(args, "--dump") {
         let (buffer, len) = r.output();

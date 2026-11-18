@@ -156,9 +156,12 @@ impl Forms {
                 unreachable!()
             };
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
-            // A bundle part's output convolution runs a variant too (no other model's does).
+            // A bundle part's output convolution runs a variant too (no other model's does), and only a bundle
+            // part gets the variants ce9dd42 added (stride 2, even k, split output): other models keep their steps.
+            let original = stride == 1 && k % 2 == 1 && split_of(shape, role == ConvRole::FirstFloat) == 0;
             let plain = use_variants
                 && (i + 1 != model.output || model.bundle)
+                && (original || model.bundle)
                 && (stride == 1 || stride == 2)
                 && dilation == 1
                 && groups == 1
