@@ -5,13 +5,17 @@
 
 /// What a variant computes after the accumulation, in float32 and in the order of the separate ops it replaces:
 /// `Relu` a ReLU; `Prelu` the exporter's five-op PReLU (`relu(y) + relu(y * c0) * c1`, per-channel or scalar
-/// constants); `Attn` the SPAN attention tail (`(a + b) * tanh(y)`, `a` and `b` read as float tensors).
+/// constants); `Attn` the SPAN attention tail (`(a + b) * tanh(y)`, `a` and `b` read as float tensors); `Res` a
+/// residual tail `relu(y + h)` with `h` the convolution's own packed input (same shape, stride 1); `ResF` the same
+/// with `h` read as a float tensor (binding 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Epi {
     None,
     Relu,
     Prelu,
     Attn,
+    Res,
+    ResF,
 }
 
 /// `fin`: the convolution reads its float input (the first one of the model: float input times the dequantised
@@ -37,7 +41,10 @@ impl Key {
     /// The original form (stride 1, odd kernel, all outputs per invocation): its name, immediates and shader text
     /// are the ones every existing network was proven with.
     pub fn original(&self) -> bool {
-        self.stride == 1 && self.split == 0 && self.k % 2 == 1
+        self.stride == 1
+            && self.split == 0
+            && self.k % 2 == 1
+            && !matches!(self.epi, Epi::Res | Epi::ResF)
     }
 
     // Used by `build.rs`, which includes this file.
@@ -201,6 +208,7 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 );
             }
             Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
+            Epi::Res | Epi::ResF => unreachable!("residual tails use the other forms"),
         }
         if fout {
             s += &format!("dst[o + {j}u] = y{j};\n");
@@ -214,9 +222,11 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
     s + "}\n"
 }
 
-/// The other forms (stride 2, even kernel, split output), packed input only. Immediates as the original form, then
-/// the output width and height (words 10 and 11); the output grid follows the convolution's own formula
-/// `(d + 2 pad - k) / stride + 1` with `pad = k / 2`. Input pixel of output `o` and tap `t`: `o * stride + t - pad`.
+/// The other forms (stride 2, even kernel, split output, residual tails, float input). Immediates as the original
+/// form, then the output width and height (words 10 and 11) and the scale of the packed input (word 12, f32 bits;
+/// read by `Res`); the output grid follows the convolution's own formula `(d + 2 pad - k) / stride + 1` with
+/// `pad = k / 2`. Input pixel of output `o` and tap `t`: `o * stride + t - pad`. A float-input form (`fin`) keeps
+/// the original one's order (input channel, then tap, one fused multiply-add per term) and float weights.
 #[allow(dead_code)]
 fn wgsl_general(key: Key) -> String {
     let Key {
@@ -230,7 +240,6 @@ fn wgsl_general(key: Key) -> String {
         stride,
         split,
     } = key;
-    assert!(!fin, "{key:?}: the other forms read packed input");
     assert!(stride == 1 || stride == 2, "{key:?}: stride");
     let (cq, oq, coutp, pad) = (
         cin.div_ceil(4),
@@ -238,16 +247,27 @@ fn wgsl_general(key: Key) -> String {
         cout.div_ceil(4) * 4,
         k / 2,
     );
+    if matches!(epi, Epi::Res | Epi::ResF) {
+        assert!(stride == 1 && cin == cout && !fin, "{key:?}: a residual tail needs h's shape");
+    }
     let sq = if split == 0 { oq } else { split };
     assert!(oq % sq == 0, "{key:?}: output quads not divisible by the split");
     let mut s = String::from(
-        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32 }
-@group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(5) var<storage, read> wts: array<u32>;
-fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32, in_scale: f32 }
 var<immediate> p: P;
 ",
     );
+    s += if fin {
+        "@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> wts: array<vec4<f32>>;
+fn wf(i: u32) -> f32 { return wts[i / 4u][i % 4u]; }
+"
+    } else {
+        "@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(5) var<storage, read> wts: array<u32>;
+fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
+"
+    };
     if pout {
         s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
     }
@@ -255,6 +275,9 @@ var<immediate> p: P;
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
 ";
+    }
+    if epi == Epi::ResF {
+        s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
@@ -266,11 +289,13 @@ if (id.x >= p.ow || id.y >= p.oh) {{ return; }}
 let g = id.z * {sq}u;
 "
     );
+    let acc = if fin { "f32" } else { "i32" };
     for j in 0..sq {
-        s += &format!("var a{j} = vec4<i32>();\n");
+        s += &format!("var a{j} = vec4<{acc}>();\n");
     }
-    s += &format!(
-        "for (var ky = 0; ky < {k}; ky++) {{
+    let taps = |s: &mut String| {
+        *s += &format!(
+            "for (var ky = 0; ky < {k}; ky++) {{
 let y = i32(id.y) * {stride} + ky - {pad};
 if (y < 0 || y >= i32(p.h)) {{ continue; }}
 for (var kx = 0; kx < {k}; kx++) {{
@@ -278,22 +303,41 @@ let x = i32(id.x) * {stride} + kx - {pad};
 if (x < 0 || x >= i32(p.w)) {{ continue; }}
 let b = (u32(y) * p.w + u32(x)) * {cq}u;
 let tap = u32(ky * {k} + kx);
-for (var q = 0u; q < {cq}u; q++) {{
+"
+        );
+    };
+    if fin {
+        s += &format!("for (var ci = 0u; ci < {cin}u; ci++) {{\n");
+        taps(&mut s);
+        s += &format!(
+            "let v = vec4<f32>(src[b + ci / 4u][ci % 4u]);
+let wi = p.w_off / 4u + (tap * {cin}u + ci) * {oq}u + g;
+"
+        );
+        for j in 0..sq {
+            s += &format!("a{j} = fma(v, wts[wi + {j}u], a{j});\n");
+        }
+        s += "}\n}\n}\n";
+    } else {
+        taps(&mut s);
+        s += &format!(
+            "for (var q = 0u; q < {cq}u; q++) {{
 let v = src[b + q];
 let wi = p.w_off + (tap * {cq}u + q) * {coutp}u + g * 4u;
 "
-    );
-    for j in 0..sq {
-        let dot = |i: u32| format!("dot4I8Packed(wts[wi + {}u], v)", 4 * j + i);
-        s += &format!(
-            "a{j} += vec4<i32>({}, {}, {}, {});\n",
-            dot(0),
-            dot(1),
-            dot(2),
-            dot(3)
         );
+        for j in 0..sq {
+            let dot = |i: u32| format!("dot4I8Packed(wts[wi + {}u], v)", 4 * j + i);
+            s += &format!(
+                "a{j} += vec4<i32>({}, {}, {}, {});\n",
+                dot(0),
+                dot(1),
+                dot(2),
+                dot(3)
+            );
+        }
+        s += "}\n}\n}\n";
     }
-    s += "}\n}\n}\n";
     s += &format!("let o = (id.y * p.ow + id.x) * {oq}u + g;\n");
     for j in 0..sq {
         let vec4 = |at: &str, stride: &str| {
@@ -306,11 +350,15 @@ let wi = p.w_off + (tap * {cq}u + q) * {coutp}u + g * 4u;
                 lane(3)
             )
         };
-        s += &format!(
-            "var y{j} = vec4<f32>(a{j}) * {} + {};\n",
-            vec4("m_off", ""),
-            vec4("b_off", "")
-        );
+        if fin {
+            s += &format!("var y{j} = a{j} + {};\n", vec4("b_off", ""));
+        } else {
+            s += &format!(
+                "var y{j} = vec4<f32>(a{j}) * {} + {};\n",
+                vec4("m_off", ""),
+                vec4("b_off", "")
+            );
+        }
         match epi {
             Epi::None => {}
             Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),
@@ -323,6 +371,13 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 );
             }
             Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
+            // Same pixel and quad as the output: `h` has the output's shape (stride 1, cin == cout).
+            Epi::Res => {
+                s += &format!(
+                    "y{j} = max(y{j} + vec4<f32>(unpack4xI8(src[o + {j}u])) * p.in_scale, vec4<f32>());\n"
+                )
+            }
+            Epi::ResF => s += &format!("y{j} = max(y{j} + sa[o + {j}u], vec4<f32>());\n"),
         }
         if fout {
             s += &format!("dst[o + {j}u] = y{j};\n");

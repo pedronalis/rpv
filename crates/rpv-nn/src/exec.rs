@@ -247,7 +247,7 @@ fn build_steps(
             let groups = if key.original() {
                 [iw.div_ceil(8), ih.div_ceil(8), 1]
             } else {
-                words.extend([ow, oh]);
+                words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 let split = if key.split == 0 { oq } else { key.split };
                 [ow.div_ceil(8), oh.div_ceil(8), oq / split]
             };
@@ -255,15 +255,10 @@ fn build_steps(
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
             let dummy = |b: usize, used: bool| if used { b } else { src };
+            // Float sources: both of an attention tail, the first of a float residual tail.
             let extra = |at: usize| {
-                dummy(
-                    if tail.epi == Epi::Attn {
-                        buf(tail.sources[at])
-                    } else {
-                        0
-                    },
-                    tail.epi == Epi::Attn,
-                )
+                let used = tail.epi == Epi::Attn || (tail.epi == Epi::ResF && at == 0);
+                dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
                 pipeline,
@@ -1217,6 +1212,8 @@ pub struct SampleProbe {
     set: vk::DescriptorSet,
     push: [u8; PUSH_WORDS * 4],
     groups: [u32; 3],
+    /// Zero the device-side inputs before the pass (the conversion and the final pass read no host data).
+    zero: bool,
 }
 
 impl SampleProbe {
@@ -1246,15 +1243,26 @@ impl SampleProbe {
             set: vk::DescriptorSet::null(),
             push: [0; PUSH_WORDS * 4],
             groups: [grid[0].div_ceil(8), grid[1].div_ceil(8), 1],
+            zero: !(key.0 > 0 && key.0 < 900),
         };
         let pixels = |g: [u32; 2]| u64::from(g[0]) * u64::from(g[1]);
         let quad = if key.3 { 4 } else { 16 };
-        // Source (four quads per pixel), offsets (one vec2 per grid pixel, filled), destination.
-        let sizes = [
-            pixels(source) * 64,
-            pixels(grid) * 8,
-            pixels(grid) * u64::from(key.1) * quad,
-        ];
+        // Block pass: source (four quads per pixel), offsets (one vec2 per grid pixel, filled), destination.
+        // Colour conversion (0): picture, unused, picture. Final pass (900 + n): the five coarse outputs (13
+        // quads per texel of grid `w >> (4 - b)`), `n` pictures, destination; all on the device.
+        let block = key.0 > 0 && key.0 < 900;
+        let coarse: u64 = (0..5)
+            .map(|b| pixels([grid[0] >> (4 - b), grid[1] >> (4 - b)]) * 13 * 16)
+            .sum();
+        let sizes = match key.0 {
+            0 => [pixels(grid) * 16, 16, pixels(grid) * 16],
+            900.. => [coarse, pixels(grid) * 16 * u64::from(key.0 - 900), pixels(grid) * 16],
+            _ => [
+                pixels(source) * 64,
+                pixels(grid) * 8,
+                pixels(grid) * u64::from(key.1) * quad,
+            ],
+        };
         let local = [
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
@@ -1262,24 +1270,26 @@ impl SampleProbe {
         for (i, size) in sizes.into_iter().enumerate() {
             let buffer = create_buffer(d, size)?;
             probe.buffers.push((buffer, vk::DeviceMemory::null()));
-            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 { &host_flags() } else { &local };
+            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 && block { &host_flags() } else { &local };
             probe.buffers[i].1 = allocate_for(&*owner, buffer, prefs)?;
         }
         unsafe {
-            // A smooth flow of up to 8 px that varies across the picture, as an optical flow does.
-            let (buffer, memory) = probe.buffers[1];
-            let size = d.get_buffer_memory_requirements(buffer).size;
-            let ptr = d
-                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
-                .cast::<f32>();
-            let tau = std::f32::consts::TAU;
-            for i in 0..pixels(grid) as usize {
-                let u = (i % grid[0] as usize) as f32 / grid[0] as f32;
-                let v = (i / grid[0] as usize) as f32 / grid[1] as f32;
-                *ptr.add(2 * i) = 8.0 * (tau * (1.5 * u + 0.7 * v)).sin();
-                *ptr.add(2 * i + 1) = 6.0 * (tau * (1.1 * u - 0.9 * v)).cos();
+            if block {
+                // A smooth flow of up to 8 px that varies across the picture, as an optical flow does.
+                let (buffer, memory) = probe.buffers[1];
+                let size = d.get_buffer_memory_requirements(buffer).size;
+                let ptr = d
+                    .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                let tau = std::f32::consts::TAU;
+                for i in 0..pixels(grid) as usize {
+                    let u = (i % grid[0] as usize) as f32 / grid[0] as f32;
+                    let v = (i / grid[0] as usize) as f32 / grid[1] as f32;
+                    *ptr.add(2 * i) = 8.0 * (tau * (1.5 * u + 0.7 * v)).sin();
+                    *ptr.add(2 * i + 1) = 6.0 * (tau * (1.1 * u - 0.9 * v)).cos();
+                }
+                d.unmap_memory(memory);
             }
-            d.unmap_memory(memory);
             let bindings: Vec<_> = (0..BINDINGS)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -1387,6 +1397,12 @@ impl SampleProbe {
     ) -> Result<()> {
         let d = self.owner.device();
         unsafe {
+            if self.zero {
+                barrier(d, cb);
+                for &(buffer, _) in &self.buffers[..2] {
+                    d.cmd_fill_buffer(cb, buffer, 0, vk::WHOLE_SIZE, 0);
+                }
+            }
             if let Some((pool, first)) = queries {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
             }

@@ -261,6 +261,40 @@ impl Forms {
                     continue;
                 }
             }
+            // Residual: `Add(y, h)` with `h` this convolution's own input (same shape), then `Act relu`; `h` is read
+            // packed (the convolution's input) or, with RPV_NN_SKIP_FLOAT=1 (timing), as a float tensor.
+            if let Some(j) = only(v)
+                && matches!(model.nodes[j].op, Op::Add)
+                && let [Operand::Value(x), Operand::Value(y)] = model.nodes[j].inputs[..]
+                && let Operand::Value(h) = model.nodes[i].inputs[0]
+                && ((x == v && y == h) || (y == v && x == h))
+                && let Some(r) = only(j + 1)
+                && relu(r) == Some(j + 1)
+                && r + 1 != model.output
+                && !fin
+                && cin == cout
+                && stride == 1
+            {
+                let epi = if std::env::var_os("RPV_NN_SKIP_FLOAT").is_some_and(|x| x == "1") {
+                    Epi::ResF
+                } else {
+                    Epi::Res
+                };
+                if has_variant(shape, fin, epi) {
+                    fold(
+                        &mut f,
+                        Tail {
+                            epi,
+                            sources: [h, h],
+                            consts: [0; 2],
+                        },
+                        &[j, r],
+                        &[v, j + 1],
+                        r,
+                    );
+                    continue;
+                }
+            }
             let Some(j) = only(v) else { continue };
             match model.nodes[j].op {
                 Op::Act(Activation::Relu) => {
@@ -325,7 +359,7 @@ impl Forms {
                     }
                 }
             }
-            if f.tail[i].epi == Epi::Attn {
+            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF) {
                 for x in f.tail[i].sources {
                     float_read[x] = true;
                 }

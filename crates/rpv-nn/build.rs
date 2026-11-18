@@ -11,8 +11,18 @@ mod variant;
 mod sample;
 
 /// The fused block-input stand-ins RIFE 4.26 at full scale needs (`sample.rs`): blocks 0-4 (16, 20, 24, 28 and 8
-/// fetches; 32 for block 4 at a scale under 1, timed for comparison) and the final warp and blend (3, float).
-const SAMPLES: [sample::SampleKey; 7] = [
+/// fetches; 32 for block 4 at a scale under 1, timed for comparison), packed and float (for a block whose first
+/// convolution reads float input), the final pass with a 2- and a 4-picture guard (900 + pictures) and the colour
+/// conversion (0); the 3-fetch warp and blend stays for the first gate's table.
+const SAMPLES: [sample::SampleKey; 15] = [
+    (16, 4, false, false),
+    (20, 7, true, false),
+    (24, 7, true, false),
+    (28, 7, true, false),
+    (8, 7, false, false),
+    (902, 1, false, false),
+    (904, 1, false, false),
+    (0, 1, false, false),
     (16, 4, false, true),
     (20, 7, true, true),
     (24, 7, true, true),
@@ -79,7 +89,7 @@ fn main() {
         .unwrap();
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
-    // `variants.txt` is `cin cout k [f] [prelu] [attn] [s2] [x1|x4]`: `f` reads float input; `s2` stride 2;
+    // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
     // `xN` the split-output form with N output quads per invocation; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
@@ -100,6 +110,9 @@ fn main() {
         }
         if words.contains(&"attn") {
             epis.push(variant::Epi::Attn);
+        }
+        if words.contains(&"res") {
+            epis.extend([variant::Epi::Res, variant::Epi::ResF]);
         }
         for epi in epis {
             for (fout, pout) in [(true, false), (false, true), (true, true)] {
