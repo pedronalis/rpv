@@ -1,13 +1,15 @@
 //! Proof tool of the `rpv-nn` GPU executor. Run only through the main checkout's screen guard:
 //!   phase3-screen-guard.py env nice -n 19 <bin> ops --precision fp32|int8 --vectors <dir> --report <json>
 //!   rpv-nn-check model <file.rpvnn> --input <f32> --expect <f32> --size <W>x<H>
-//!   rpv-nn-check time <file.rpvnn> --size <W>x<H> --precision fp32|int8 --report <json>
+//!   rpv-nn-check time <file.rpvnn> --size <W>x<H> --precision fp32|int8 --report <json> [--runs W:R] [--idle]
+//!     [--dump <f32>]
+//!   rpv-nn-check time-sample --fetches <f> --quads <q> [--previous] [--float] --grid WxH --source WxH [--from WxH]
 //! `RPV_NN_GENERIC=1` keeps every int8 convolution on the generic loop (the checking path of the variants).
 //! `RPV_NN_VALIDATE=1` loads the Vulkan validation layer with synchronization validation; any warning or
 //! error it reports makes the run exit non-zero.
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
-use rpv_nn::{Error, Model, NN_BUDGET, Plan, Precision, sha256};
+use rpv_nn::{Error, Model, NN_BUDGET, Plan, Precision, SampleProbe, sha256};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -568,28 +570,28 @@ fn step_labels(bytes: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    let precision = precision_arg(args).unwrap_or(Precision::Fp32);
-    let (warmup, runs) = if precision == Precision::Int8 {
-        (50, 200)
-    } else {
-        (20, 100)
-    };
-    if !gpu.timestamps {
-        return Err("the queue has no timestamps".into());
+/// `--runs <warm-up>:<measured>` (default: int8 50:200, fp32 20:100).
+fn runs_arg(args: &[String], precision: Precision) -> Res<(usize, usize)> {
+    match option(args, "--runs") {
+        Ok(v) => {
+            let (a, b) = v.split_once(':').ok_or("--runs <warm-up>:<measured>")?;
+            Ok((a.parse()?, b.parse()?))
+        }
+        Err(_) if precision == Precision::Int8 => Ok((50, 200)),
+        Err(_) => Ok((20, 100)),
     }
-    let bytes = std::fs::read(&args[1])?;
-    let [w, h] = size_arg(option(args, "--size")?)?;
-    let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let model = Model::parse(&bytes, &sha256(&bytes))?;
-    let mut plan = Plan::new(owner, &model, [w, h], precision, NN_BUDGET)?;
-    let n = plan.steps();
-    // Real-looking input once; later runs reuse whatever the buffers hold.
-    let channels = model_input_channels(&bytes);
-    let input: Vec<f32> = (0..(channels * w * h) as usize)
-        .map(|i| ((i * 2654435761) % 1000) as f32 / 1000.0)
-        .collect();
-    plan.run_once(gpu.queue, gpu.family, &input, false)?;
+}
+
+/// Submits the command buffer `record` fills (`n` steps, `n + 1` timestamps) `warmup + runs` times; returns the
+/// per-step milliseconds of the measured runs and, with `idle`, the total of one more run after 2 s idle.
+fn timed(
+    gpu: &Gpu,
+    n: usize,
+    warmup: usize,
+    runs: usize,
+    idle: bool,
+    record: &mut dyn FnMut(vk::CommandBuffer, vk::QueryPool) -> Res<()>,
+) -> Res<(Vec<Vec<f64>>, Option<f64>)> {
     let d = &gpu.device;
     unsafe {
         let queries = d.create_query_pool(
@@ -611,11 +613,15 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         )?[0];
         d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
         d.cmd_reset_query_pool(cb, queries, 0, n as u32 + 1);
-        plan.record(cb, 0..n, Some((queries, 0)))?;
+        record(cb, queries)?;
         d.end_command_buffer(cb)?;
         let mut ticks = vec![0u64; n + 1];
         let mut samples: Vec<Vec<f64>> = Vec::new();
-        for run in 0..warmup + runs {
+        let mut after_idle = None;
+        for run in 0..warmup + runs + usize::from(idle) {
+            if run == warmup + runs {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
             d.queue_submit(
                 gpu.queue,
                 &[vk::SubmitInfo::default().command_buffers(&[cb])],
@@ -629,56 +635,129 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 &mut ticks[..],
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
-            if run >= warmup {
-                samples.push(
-                    ticks
-                        .windows(2)
-                        .map(|t| (t[1].wrapping_sub(t[0]) & gpu.tick_mask) as f64 * gpu.ms_per_tick)
-                        .collect(),
-                );
+            let ms: Vec<f64> = ticks
+                .windows(2)
+                .map(|t| (t[1].wrapping_sub(t[0]) & gpu.tick_mask) as f64 * gpu.ms_per_tick)
+                .collect();
+            if run == warmup + runs {
+                after_idle = Some(ms.iter().sum());
+            } else if run >= warmup {
+                samples.push(ms);
             }
         }
         d.destroy_fence(fence, None);
         d.destroy_command_pool(pool, None);
         d.destroy_query_pool(queries, None);
+        Ok((samples, after_idle))
+    }
+}
 
-        let median = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        let total = median(samples.iter().map(|s| s.iter().sum()).collect());
-        let mut per_step: Vec<(usize, f64)> = (0..n)
-            .map(|i| (i, median(samples.iter().map(|s| s[i]).collect())))
-            .collect();
-        per_step.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let labels = step_labels(&bytes);
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// `--idle` adds one reading after 2 s idle; `--dump <file>` writes the first run's output as f32.
+fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    let precision = precision_arg(args).unwrap_or(Precision::Fp32);
+    let (warmup, runs) = runs_arg(args, precision)?;
+    if !gpu.timestamps {
+        return Err("the queue has no timestamps".into());
+    }
+    let bytes = std::fs::read(&args[1])?;
+    let [w, h] = size_arg(option(args, "--size")?)?;
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let model = Model::parse(&bytes, &sha256(&bytes))?;
+    let mut plan = Plan::new(owner, &model, [w, h], precision, NN_BUDGET)?;
+    let n = plan.steps();
+    // Real-looking input once; later runs reuse whatever the buffers hold.
+    let channels = model_input_channels(&bytes);
+    let input: Vec<f32> = (0..(channels * w * h) as usize)
+        .map(|i| ((i * 2654435761) % 1000) as f32 / 1000.0)
+        .collect();
+    let output = plan.run_once(gpu.queue, gpu.family, &input, false)?;
+    if let Ok(path) = option(args, "--dump") {
+        std::fs::write(
+            path,
+            output.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )?;
+    }
+    let idle = args.iter().any(|a| a == "--idle");
+    let (samples, after_idle) = timed(gpu, n, warmup, runs, idle, &mut |cb, queries| {
+        Ok(unsafe { plan.record(cb, 0..n, Some((queries, 0))) }?)
+    })?;
+    let total = median(samples.iter().map(|s| s.iter().sum()).collect());
+    let mut per_step: Vec<(usize, f64)> = (0..n)
+        .map(|i| (i, median(samples.iter().map(|s| s[i]).collect())))
+        .collect();
+    per_step.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let labels = step_labels(&bytes);
+    println!(
+        "{w}x{h} {precision:?}: median {total:.3} ms per frame over {runs} runs ({n} steps, {} generic, {} MiB allocated){}",
+        plan.generic_steps(),
+        plan.allocated_bytes() >> 20,
+        after_idle.map_or(String::new(), |t| format!(", {t:.3} ms after 2 s idle"))
+    );
+    for (i, ms) in per_step.iter().take(3) {
         println!(
-            "{w}x{h} {precision:?}: median {total:.3} ms per frame over {runs} runs ({n} steps, {} generic, {} MiB allocated)",
-            plan.generic_steps(),
-            plan.allocated_bytes() >> 20
+            "  step {i} ({}): {ms:.3} ms",
+            labels.get(*i).map_or("?", String::as_str)
         );
-        for (i, ms) in per_step.iter().take(3) {
-            println!(
-                "  step {i} ({}): {ms:.3} ms",
-                labels.get(*i).map_or("?", String::as_str)
-            );
-        }
-        if let Ok(path) = option(args, "--report") {
-            let mut steps: Vec<_> = per_step.clone();
-            steps.sort_by_key(|s| s.0);
-            std::fs::write(
-                path,
-                serde_json::to_string_pretty(&json!({
-                    "model": args[1], "size": [w, h], "precision": format!("{precision:?}"),
-                    "device": gpu.name, "warmup_frames": warmup, "measured_frames": runs,
-                    "generic_loop_forced": std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1"),
-                    "generic_steps": plan.generic_steps(), "allocated_bytes": plan.allocated_bytes(),
-                    "median_frame_ms": total,
-                    "median_step_ms": steps.iter().map(|(i, ms)| json!({"step": i,
-                        "op": labels.get(*i).map_or("?", String::as_str), "ms": ms})).collect::<Vec<_>>(),
-                }))?,
-            )?;
-        }
+    }
+    if let Ok(path) = option(args, "--report") {
+        let mut steps: Vec<_> = per_step.clone();
+        steps.sort_by_key(|s| s.0);
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&json!({
+                "model": args[1], "size": [w, h], "precision": format!("{precision:?}"),
+                "device": gpu.name, "warmup_frames": warmup, "measured_frames": runs,
+                "generic_loop_forced": std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1"),
+                "generic_steps": plan.generic_steps(), "allocated_bytes": plan.allocated_bytes(),
+                "median_frame_ms": total, "after_2s_idle_ms": after_idle,
+                "median_step_ms": steps.iter().map(|(i, ms)| json!({"step": i,
+                    "op": labels.get(*i).map_or("?", String::as_str), "ms": ms})).collect::<Vec<_>>(),
+            }))?,
+        )?;
+    }
+    Ok(0)
+}
+
+/// `time-sample --fetches <f> --quads <q> [--previous] [--float] --grid WxH --source WxH [--from WxH]
+/// [--report <json>]`: the fused block-input stand-in, 50 + 200 runs.
+fn time_sample(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    if !gpu.timestamps {
+        return Err("the queue has no timestamps".into());
+    }
+    let f: u32 = option(args, "--fetches")?.parse()?;
+    let q: u32 = option(args, "--quads")?.parse()?;
+    let previous = args.iter().any(|a| a == "--previous");
+    let packed = !args.iter().any(|a| a == "--float");
+    let grid = size_arg(option(args, "--grid")?)?;
+    let source = size_arg(option(args, "--source")?)?;
+    let from = option(args, "--from").map_or(Ok(source), |v| size_arg(v))?;
+    let (warmup, runs) = runs_arg(args, Precision::Int8)?;
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let mut probe = SampleProbe::new(owner, (f, q, previous, packed), grid, source, from)?;
+    let idle = args.iter().any(|a| a == "--idle");
+    let (samples, after_idle) = timed(gpu, 1, warmup, runs, idle, &mut |cb, queries| {
+        Ok(unsafe { probe.record(cb, Some((queries, 0))) }?)
+    })?;
+    let ms = median(samples.iter().map(|s| s[0]).collect());
+    println!(
+        "sample f{f} q{q} previous {previous} packed {packed} grid {}x{}: median {ms:.3} ms",
+        grid[0], grid[1]
+    );
+    if let Ok(path) = option(args, "--report") {
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&json!({
+                "pass": "fused block input stand-in", "fetches": f, "quads": q, "previous": previous,
+                "packed": packed, "grid": grid, "source": source, "from": from, "device": gpu.name,
+                "warmup_frames": warmup, "measured_frames": runs, "median_ms": ms,
+                "after_2s_idle_ms": after_idle,
+            }))?,
+        )?;
     }
     Ok(0)
 }
@@ -702,6 +781,7 @@ fn main() {
             "ops" => ops(&args, &gpu),
             "model" => model(&args, &gpu),
             "time" => time(&args, &gpu),
+            "time-sample" => time_sample(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),
         }
     })()

@@ -26,9 +26,20 @@ pub struct Key {
     pub epi: Epi,
     pub fout: bool,
     pub pout: bool,
+    /// 1 or 2; a stride-2 variant reads every other input pixel and writes its own output grid.
+    pub stride: u32,
+    /// Output quads per invocation with the dispatch z over the quad groups (the split-output form of the bench);
+    /// 0: one invocation computes every output channel (the original form).
+    pub split: u32,
 }
 
 impl Key {
+    /// The original form (stride 1, odd kernel, all outputs per invocation): its name, immediates and shader text
+    /// are the ones every existing network was proven with.
+    pub fn original(&self) -> bool {
+        self.stride == 1 && self.split == 0 && self.k % 2 == 1
+    }
+
     // Used by `build.rs`, which includes this file.
     #[allow(dead_code)]
     pub fn name(&self) -> String {
@@ -41,7 +52,11 @@ impl Key {
             self.epi as u8,
             u8::from(self.fout),
             u8::from(self.pout)
-        )
+        ) + &if self.original() {
+            String::new()
+        } else {
+            format!("-s{}x{}", self.stride, self.split)
+        }
     }
 }
 
@@ -50,6 +65,9 @@ impl Key {
 /// (1 per channel, 0 scalar) of the two constants of a PReLU.
 #[allow(dead_code)]
 pub fn wgsl(key: Key) -> String {
+    if !key.original() {
+        return wgsl_general(key);
+    }
     let Key {
         cin,
         cout,
@@ -58,6 +76,7 @@ pub fn wgsl(key: Key) -> String {
         epi,
         fout,
         pout,
+        ..
     } = key;
     let (cq, oq, coutp, pad) = (
         cin.div_ceil(4),
@@ -170,6 +189,128 @@ let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
                 vec4("b_off", "")
             );
         }
+        match epi {
+            Epi::None => {}
+            Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),
+            Epi::Prelu => {
+                s += &format!(
+                    "let n{j} = max(y{j} * {}, vec4<f32>());
+y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
+                    vec4("c0", " * p.c0s"),
+                    vec4("c1", " * p.c1s")
+                );
+            }
+            Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
+        }
+        if fout {
+            s += &format!("dst[o + {j}u] = y{j};\n");
+        }
+        if pout {
+            s += &format!(
+                "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
+            );
+        }
+    }
+    s + "}\n"
+}
+
+/// The other forms (stride 2, even kernel, split output), packed input only. Immediates as the original form, then
+/// the output width and height (words 10 and 11); the output grid follows the convolution's own formula
+/// `(d + 2 pad - k) / stride + 1` with `pad = k / 2`. Input pixel of output `o` and tap `t`: `o * stride + t - pad`.
+#[allow(dead_code)]
+fn wgsl_general(key: Key) -> String {
+    let Key {
+        cin,
+        cout,
+        k,
+        fin,
+        epi,
+        fout,
+        pout,
+        stride,
+        split,
+    } = key;
+    assert!(!fin, "{key:?}: the other forms read packed input");
+    assert!(stride == 1 || stride == 2, "{key:?}: stride");
+    let (cq, oq, coutp, pad) = (
+        cin.div_ceil(4),
+        cout.div_ceil(4),
+        cout.div_ceil(4) * 4,
+        k / 2,
+    );
+    let sq = if split == 0 { oq } else { split };
+    assert!(oq % sq == 0, "{key:?}: output quads not divisible by the split");
+    let mut s = String::from(
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32 }
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(5) var<storage, read> wts: array<u32>;
+fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
+var<immediate> p: P;
+",
+    );
+    if pout {
+        s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
+    }
+    if epi == Epi::Attn {
+        s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
+";
+    }
+    if fout {
+        s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+    }
+    s += &format!(
+        "@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= p.ow || id.y >= p.oh) {{ return; }}
+let g = id.z * {sq}u;
+"
+    );
+    for j in 0..sq {
+        s += &format!("var a{j} = vec4<i32>();\n");
+    }
+    s += &format!(
+        "for (var ky = 0; ky < {k}; ky++) {{
+let y = i32(id.y) * {stride} + ky - {pad};
+if (y < 0 || y >= i32(p.h)) {{ continue; }}
+for (var kx = 0; kx < {k}; kx++) {{
+let x = i32(id.x) * {stride} + kx - {pad};
+if (x < 0 || x >= i32(p.w)) {{ continue; }}
+let b = (u32(y) * p.w + u32(x)) * {cq}u;
+let tap = u32(ky * {k} + kx);
+for (var q = 0u; q < {cq}u; q++) {{
+let v = src[b + q];
+let wi = p.w_off + (tap * {cq}u + q) * {coutp}u + g * 4u;
+"
+    );
+    for j in 0..sq {
+        let dot = |i: u32| format!("dot4I8Packed(wts[wi + {}u], v)", 4 * j + i);
+        s += &format!(
+            "a{j} += vec4<i32>({}, {}, {}, {});\n",
+            dot(0),
+            dot(1),
+            dot(2),
+            dot(3)
+        );
+    }
+    s += "}\n}\n}\n";
+    s += &format!("let o = (id.y * p.ow + id.x) * {oq}u + g;\n");
+    for j in 0..sq {
+        let vec4 = |at: &str, stride: &str| {
+            let lane = |i: u32| format!("wf(p.{at} + ((g + {j}u) * 4u + {i}u){stride})");
+            format!(
+                "vec4<f32>({}, {}, {}, {})",
+                lane(0),
+                lane(1),
+                lane(2),
+                lane(3)
+            )
+        };
+        s += &format!(
+            "var y{j} = vec4<f32>(a{j}) * {} + {};\n",
+            vec4("m_off", ""),
+            vec4("b_off", "")
+        );
         match epi {
             Epi::None => {}
             Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),

@@ -6,6 +6,21 @@ mod shader_source;
 #[allow(dead_code)]
 #[path = "src/variant.rs"]
 mod variant;
+#[allow(dead_code)]
+#[path = "src/sample.rs"]
+mod sample;
+
+/// The fused block-input stand-ins RIFE 4.26 at full scale needs (`sample.rs`): blocks 0-4 (16, 20, 24, 28 and 8
+/// fetches; 32 for block 4 at a scale under 1, timed for comparison) and the final warp and blend (3, float).
+const SAMPLES: [sample::SampleKey; 7] = [
+    (16, 4, false, true),
+    (20, 7, true, true),
+    (24, 7, true, true),
+    (28, 7, true, true),
+    (8, 7, false, true),
+    (32, 7, false, true),
+    (3, 1, false, false),
+];
 
 const SHADERS: [&str; 7] = [
     "conv",
@@ -64,7 +79,8 @@ fn main() {
         .unwrap();
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
-    // `variants.txt` is `cin cout k [f] [prelu] [attn]`: `f` reads float input; ReLU and no epilogue always exist.
+    // `variants.txt` is `cin cout k [f] [prelu] [attn] [s2] [x1|x4]`: `f` reads float input; `s2` stride 2;
+    // `xN` the split-output form with N output quads per invocation; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
     for line in std::fs::read_to_string("variants.txt").unwrap().lines() {
@@ -73,6 +89,11 @@ fn main() {
             continue;
         }
         let v: Vec<u32> = words[..3].iter().map(|x| x.parse().unwrap()).collect();
+        let stride = if words.contains(&"s2") { 2 } else { 1 };
+        let split = words
+            .iter()
+            .find_map(|w| w.strip_prefix('x').and_then(|n| n.parse().ok()))
+            .unwrap_or(0);
         let mut epis = vec![variant::Epi::None, variant::Epi::Relu];
         if words.contains(&"prelu") {
             epis.push(variant::Epi::Prelu);
@@ -90,11 +111,13 @@ fn main() {
                     epi,
                     fout,
                     pout,
+                    stride,
+                    split,
                 };
                 let file = out.join(format!("nn-{}.spv", key.name()));
                 std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6))).unwrap();
                 table += &format!(
-                    "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout} }}, include_bytes!({:?})),\n",
+                    "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout}, stride: {stride}, split: {split} }}, include_bytes!({:?})),\n",
                     key.cin,
                     key.cout,
                     key.k,
@@ -105,4 +128,14 @@ fn main() {
         }
     }
     std::fs::write(out.join("nn-variants.rs"), table + "];\n").unwrap();
+    println!("cargo:rerun-if-changed=src/sample.rs");
+    let mut table = String::from("pub(crate) static SAMPLES: &[(crate::sample::SampleKey, &[u8])] = &[\n");
+    for key in SAMPLES {
+        let (f, q, previous, packed) = key;
+        let file = out.join(format!("nn-sample-{f}-{q}-{}{}.spv", u8::from(previous), u8::from(packed)));
+        let label = file.to_str().unwrap().to_owned();
+        std::fs::write(&file, compile(&sample::sample_wgsl(key), &label, (1, 6))).unwrap();
+        table += &format!("(({f}, {q}, {previous}, {packed}), include_bytes!({label:?})),\n");
+    }
+    std::fs::write(out.join("nn-samples.rs"), table + "];\n").unwrap();
 }

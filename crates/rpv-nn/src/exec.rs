@@ -230,7 +230,7 @@ fn build_steps(
                 [[0; 2]; 2]
             };
             let mut push = [0u8; PUSH_WORDS * 4];
-            let words = [
+            let mut words = vec![
                 iw,
                 ih,
                 offsets[i][0],
@@ -242,6 +242,15 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
+            // The other forms write their own output grid, the split one over z = the output quad groups; the
+            // original form keeps its ten words and its input-sized grid.
+            let groups = if key.original() {
+                [iw.div_ceil(8), ih.div_ceil(8), 1]
+            } else {
+                words.extend([ow, oh]);
+                let split = if key.split == 0 { oq } else { key.split };
+                [ow.div_ceil(8), oh.div_ceil(8), oq / split]
+            };
             for (at, word) in words.iter().enumerate() {
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
@@ -267,7 +276,7 @@ fn build_steps(
                     weights,
                 ],
                 push,
-                groups: [iw.div_ceil(8), ih.div_ceil(8), 1],
+                groups,
                 base: [0; 3],
                 chain: false,
                 set: vk::DescriptorSet::null(),
@@ -1191,5 +1200,240 @@ impl rpv_image_vk::production::NeuralNet for Plan {
             Error::Vulkan(v) => rpv_image_vk::Error::Vulkan(v),
             _ => rpv_image_vk::Error::Invalid("neural network step range"),
         })
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/nn-samples.rs"));
+
+/// The timing stand-in of RIFE's fused block-input pass (`sample.rs`): one dispatch with buffers, pipeline and
+/// descriptor set of its own. It reproduces the fetches and writes of the pass, not its values.
+pub struct SampleProbe {
+    owner: Arc<dyn DeviceOwner>,
+    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    pipeline: vk::Pipeline,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    push: [u8; PUSH_WORDS * 4],
+    groups: [u32; 3],
+}
+
+impl SampleProbe {
+    /// `key`: `(fetches, output quads, half the fetches from the previous grid, packed output)`, one of the
+    /// compiled passes. `grid`: the block grid; `source`: the full-size grid of the pictures and features;
+    /// `previous`: the previous block's input grid (read only with `key.2`).
+    pub fn new(
+        owner: Arc<dyn DeviceOwner>,
+        key: (u32, u32, bool, bool),
+        grid: [u32; 2],
+        source: [u32; 2],
+        previous: [u32; 2],
+    ) -> Result<SampleProbe> {
+        let code = SAMPLES
+            .iter()
+            .find(|(k, _)| *k == key)
+            .ok_or_else(|| inv("no compiled sample pass for this key"))?
+            .1;
+        let d = owner.device();
+        let mut probe = SampleProbe {
+            owner: owner.clone(),
+            buffers: Vec::new(),
+            pipeline: vk::Pipeline::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pool: vk::DescriptorPool::null(),
+            set: vk::DescriptorSet::null(),
+            push: [0; PUSH_WORDS * 4],
+            groups: [grid[0].div_ceil(8), grid[1].div_ceil(8), 1],
+        };
+        let pixels = |g: [u32; 2]| u64::from(g[0]) * u64::from(g[1]);
+        let quad = if key.3 { 4 } else { 16 };
+        // Source (four quads per pixel), offsets (one vec2 per grid pixel, filled), destination.
+        let sizes = [
+            pixels(source) * 64,
+            pixels(grid) * 8,
+            pixels(grid) * u64::from(key.1) * quad,
+        ];
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        for (i, size) in sizes.into_iter().enumerate() {
+            let buffer = create_buffer(d, size)?;
+            probe.buffers.push((buffer, vk::DeviceMemory::null()));
+            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 { &host_flags() } else { &local };
+            probe.buffers[i].1 = allocate_for(&*owner, buffer, prefs)?;
+        }
+        unsafe {
+            // A smooth flow of up to 8 px that varies across the picture, as an optical flow does.
+            let (buffer, memory) = probe.buffers[1];
+            let size = d.get_buffer_memory_requirements(buffer).size;
+            let ptr = d
+                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
+                .cast::<f32>();
+            let tau = std::f32::consts::TAU;
+            for i in 0..pixels(grid) as usize {
+                let u = (i % grid[0] as usize) as f32 / grid[0] as f32;
+                let v = (i / grid[0] as usize) as f32 / grid[1] as f32;
+                *ptr.add(2 * i) = 8.0 * (tau * (1.5 * u + 0.7 * v)).sin();
+                *ptr.add(2 * i + 1) = 6.0 * (tau * (1.1 * u - 0.9 * v)).cos();
+            }
+            d.unmap_memory(memory);
+            let bindings: Vec<_> = (0..BINDINGS)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            probe.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            probe.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[probe.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(PUSH_WORDS as u32 * 4)]),
+                None,
+            )?;
+            let words: Vec<u32> = code
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let module = d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&words),
+                None,
+            )?;
+            let made = d.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .layout(probe.layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(c"main"),
+                    )],
+                None,
+            );
+            d.destroy_shader_module(module, None);
+            probe.pipeline = made.map_err(|(_, e)| e)?[0];
+            probe.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(BINDINGS)]),
+                None,
+            )?;
+            probe.set = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(probe.pool)
+                    .set_layouts(&[probe.set_layout]),
+            )?[0];
+            // Bindings 0..=5: source, (source), offsets, (source), destination, (source).
+            let of = [0, 0, 1, 0, 2, 0];
+            let infos: Vec<_> = of
+                .iter()
+                .map(|&b| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(probe.buffers[b].0)
+                        .range(vk::WHOLE_SIZE)
+                })
+                .collect();
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(probe.set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            d.update_descriptor_sets(&writes, &[]);
+        }
+        let words = [
+            grid[0],
+            grid[1],
+            source[0],
+            source[1],
+            previous[0],
+            previous[1],
+            0.05f32.to_bits(),
+        ];
+        for (at, word) in words.iter().enumerate() {
+            probe.push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(probe)
+    }
+
+    /// Records the pass with a barrier before and after it; with `queries`, a timestamp before and one after.
+    ///
+    /// # Safety
+    /// As [`Plan::record`].
+    pub unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        queries: Option<(vk::QueryPool, u32)>,
+    ) -> Result<()> {
+        let d = self.owner.device();
+        unsafe {
+            if let Some((pool, first)) = queries {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
+            }
+            barrier(d, cb);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &self.push,
+            );
+            let [x, y, z] = self.groups;
+            d.cmd_dispatch(cb, x, y, z);
+            if let Some((pool, first)) = queries {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, first + 1);
+            }
+            barrier(d, cb);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SampleProbe {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(buffer, memory) in &self.buffers {
+                d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            if self.pipeline != vk::Pipeline::null() {
+                d.destroy_pipeline(self.pipeline, None);
+            }
+            d.destroy_descriptor_pool(self.pool, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
     }
 }

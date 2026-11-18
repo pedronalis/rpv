@@ -2,34 +2,42 @@
 //! which forms (float, packed int8) each value exists. A value exists in a form only when something reads it so.
 use crate::{Activation, ConvRole, Model, Op, Operand, Result, inv, variant::Epi, variant::Key};
 
-/// Base shapes `(cin, cout, k)` with a variant (`variants.txt`, the file `build.rs` compiles): the packed ones, and
+/// Base shapes `(cin, cout, k, stride)` with a variant (`variants.txt`, the file `build.rs` compiles): the packed ones, and
 /// the ones of a first convolution (a line with `f`).
 const SHAPES: &str = include_str!("../variants.txt");
 
-fn lines(float_input: bool) -> impl Iterator<Item = [u32; 3]> {
+/// `(shape, split)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split).
+fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32)> {
     SHAPES
         .lines()
         .filter(move |l| l.split_whitespace().any(|w| w == "f") == float_input)
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
-            let v: Vec<u32> = l
-                .split_whitespace()
-                .take(3)
-                .map(|x| x.parse().unwrap())
-                .collect();
-            [v[0], v[1], v[2]]
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let v: Vec<u32> = words[..3].iter().map(|x| x.parse().unwrap()).collect();
+            let stride = if words.contains(&"s2") { 2 } else { 1 };
+            let split = words
+                .iter()
+                .find_map(|w| w.strip_prefix('x').and_then(|n| n.parse().ok()))
+                .unwrap_or(0);
+            ([v[0], v[1], v[2], stride], split)
         })
 }
 
-pub(crate) fn shapes() -> impl Iterator<Item = [u32; 3]> {
-    lines(false)
+pub(crate) fn shapes() -> impl Iterator<Item = [u32; 4]> {
+    lines(false).map(|(s, _)| s)
+}
+
+/// The split of the variant of `shape` (the first line that lists it).
+fn split_of(shape: [u32; 4], fin: bool) -> u32 {
+    lines(fin).find(|(s, _)| *s == shape).map_or(0, |(_, x)| x)
 }
 
 /// Whether a variant exists for the shape with this epilogue (every output form of it is compiled together).
-fn has_variant(shape: [u32; 3], fin: bool, epi: Epi) -> bool {
-    crate::exec::VARIANTS
-        .iter()
-        .any(|(k, _)| [k.cin, k.cout, k.k] == shape && k.fin == fin && k.epi == epi)
+fn has_variant(shape: [u32; 4], fin: bool, epi: Epi) -> bool {
+    crate::exec::VARIANTS.iter().any(|(k, _)| {
+        [k.cin, k.cout, k.k, k.stride] == shape && k.fin == fin && k.epi == epi
+    })
 }
 
 /// What a convolution's variant does after the accumulation, and what it reads for it.
@@ -121,8 +129,8 @@ impl Forms {
                 }
             }
         }
-        let shapes: Vec<[u32; 3]> = shapes().collect();
-        let first_shapes: Vec<[u32; 3]> = lines(true).collect();
+        let shapes: Vec<[u32; 4]> = shapes().collect();
+        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, _)| s).collect();
         for (i, role) in model.conv_roles() {
             let node = &model.nodes[i];
             let Op::Conv2d {
@@ -140,10 +148,10 @@ impl Forms {
             let Operand::Value(input) = node.inputs[0] else {
                 unreachable!()
             };
-            let shape = [cin, cout, u32::from(k)];
+            let shape = [cin, cout, u32::from(k), u32::from(stride)];
             let plain = use_variants
                 && i + 1 != model.output
-                && stride == 1
+                && (stride == 1 || stride == 2)
                 && dilation == 1
                 && groups == 1
                 && u32::from(pad) == u32::from(k) / 2;
@@ -194,10 +202,17 @@ impl Forms {
                 continue;
             }
             let v = i + 1;
-            let Op::Conv2d { cin, cout, k, .. } = model.nodes[i].op else {
+            let Op::Conv2d {
+                cin,
+                cout,
+                k,
+                stride,
+                ..
+            } = model.nodes[i].op
+            else {
                 unreachable!()
             };
-            let shape = [cin, cout, u32::from(k)];
+            let shape = [cin, cout, u32::from(k), u32::from(stride)];
             let fin = f.fin[i];
             let fold =
                 |f: &mut Forms, tail: Tail, nodes: &[usize], values: &[usize], last: usize| {
@@ -346,7 +361,14 @@ impl Forms {
 
     /// The variant key of convolution node `i`.
     pub(crate) fn key(&self, model: &Model, i: usize) -> Key {
-        let Op::Conv2d { cin, cout, k, .. } = model.nodes[i].op else {
+        let Op::Conv2d {
+            cin,
+            cout,
+            k,
+            stride,
+            ..
+        } = model.nodes[i].op
+        else {
             unreachable!()
         };
         let e = self.result[i];
@@ -358,6 +380,8 @@ impl Forms {
             epi: self.tail[i].epi,
             fout: self.float[e],
             pout: self.packed[e].is_some(),
+            stride: stride.into(),
+            split: split_of([cin, cout, k.into(), stride.into()], self.fin[i]),
         }
     }
 
