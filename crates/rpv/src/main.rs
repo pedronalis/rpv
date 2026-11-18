@@ -1069,12 +1069,15 @@ impl App {
     ) -> Result<(), String> {
         let e = |e: rpv_core::Error| e.to_string();
         // A file the removal may fix decodes in software: the decoder is chosen once, here.
-        let cadence = self
+        let cache = self
             .settings
             .cadence_dedup
             .then(rpv::grain_scan::cache_dir)
-            .flatten()
+            .flatten();
+        let cadence = cache
+            .clone()
             .and_then(|cache| rpv::cadence::open(&path, cache));
+        let removal = cadence.is_some();
         if let Some(cadence) = cadence {
             p.set_cadence(cadence).map_err(e)?;
         } else if self.settings.hwdec
@@ -1091,7 +1094,18 @@ impl App {
             }
             eprintln!("rpv: volume={volume:.2} mudo={muted}");
         }
-        p.advance(0.0).map_err(e)?;
+        if let Err(error) = p.advance(0.0) {
+            // The software decoder refused the first picture: cache `no` and open as today.
+            return match cache {
+                Some(cache) if removal && rpv::cadence::refuse(&path, &cache) => {
+                    drop(p);
+                    let p = rpv::playback::Playback::open_with(&path, &self.settings.preferences())
+                        .map_err(e)?;
+                    self.start(p, path, start)
+                }
+                _ => Err(e(error)),
+            };
+        }
         let (position, paused, subtitles) = match start {
             Start::Saved if self.settings.resume => {
                 match rpv::controls::load_position(&rpv::controls::state_path(), &path) {

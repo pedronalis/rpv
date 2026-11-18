@@ -459,3 +459,36 @@ fn the_verdict_starts_and_stops_the_removal_at_a_group() {
     assert_eq!(&out[..7], &input[..7]);
     assert_eq!(&out[out.len() - 18..], &input[22..]);
 }
+
+#[test]
+fn a_file_the_software_decoder_refuses_is_cached_no_and_opens_as_today() {
+    // Field-coded H.264 (JVT conformance camp_mot_fld0_full, 20 pictures at 30000/1001 in
+    // Matroska): inside the gate, refused by the software decoder at its first picture.
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cadence/field-pictures.mkv");
+    let cache = folder("refused").join("cache");
+    let open = open(&file, cache.clone()).expect("inside the gate");
+    let mut p = crate::playback::Playback::open(&file).unwrap();
+    p.set_cadence(open).unwrap();
+    assert!(
+        p.advance(0.0).is_err(),
+        "the software decoder took field pictures"
+    );
+    drop(p);
+    assert!(refuse(&file, &cache));
+    assert_eq!(cached(&file, &cache), Some(false));
+    assert!(
+        super::open(&file, cache).is_none(),
+        "the next open goes straight to today's path"
+    );
+}
+
+#[test]
+fn a_time_base_too_coarse_for_the_new_step_is_outside_the_gate() {
+    let step = 1001.0 / 30000.0;
+    assert!(too_coarse(base(30000, 1001), step), "one tick per picture");
+    assert!(too_coarse(base(90, 1), step));
+    assert!(!too_coarse(base(1000, 1), step), "Matroska milliseconds");
+    assert!(!too_coarse(base(30000, 1), step));
+    assert!(!too_coarse(base(90000, 1), step));
+}

@@ -3,8 +3,9 @@
 //!
 //! `rpv-cadence-probe [--tsv] <file>...` decodes all stretches of each file and prints the
 //! gate, each stretch's numbers and the verdict the player's rule reaches over them in order;
-//! `--tsv` prints one tab-separated line per file instead. `--decode <file.mkv>` times the
-//! player's software H.264 decoder alone (1 and 4 frame threads) over the whole file.
+//! `--tsv` prints one tab-separated line per file instead. `--gate <file>...` opens each file
+//! as the player does, then times the gate twice. `--decode <file.mkv>` times the player's software H.264 decoder alone (1
+//! and 4 frame threads) over the whole file.
 use rpv::cadence::{self, Outcome};
 use rpv_core::{Demuxer, StreamKind, VideoDecoder};
 use std::process::ExitCode;
@@ -18,6 +19,32 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--tsv" => tsv = true,
+            // The open thread's cost: the gate's wall time on each file, twice.
+            "--gate" => {
+                for path in args.by_ref() {
+                    // As at the player's open: its own demuxer has read the header already.
+                    let start = Instant::now();
+                    let player = rpv::playback::Playback::open(std::path::Path::new(&path));
+                    println!(
+                        "player open {:.1} ms {}",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        if player.is_ok() { "ok" } else { "failed" }
+                    );
+                    for read in ["first", "second"] {
+                        let start = Instant::now();
+                        let gate = cadence::gate(std::path::Path::new(&path));
+                        println!(
+                            "gate {read} read {:.1} ms {} {path}",
+                            start.elapsed().as_secs_f64() * 1e3,
+                            gate.map_or_else(
+                                |e| format!("outside: {e}"),
+                                |g| format!("step {:.3} ms", g.step * 1e3)
+                            )
+                        );
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             "--decode" => {
                 let path = std::path::PathBuf::from(args.next().unwrap_or_default());
                 for threads in [1, 4] {

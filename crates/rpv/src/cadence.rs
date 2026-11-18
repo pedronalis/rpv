@@ -79,6 +79,12 @@ fn stored_step(demux: &mut dyn Demuxer, stream: &StreamInfo) -> Option<f64> {
     (step > 0.0).then_some(step)
 }
 
+/// A tick longer than a sixteenth of the step rounds the re-timed pictures back to an uneven
+/// cadence (one tick per picture gives 33/67/33/33 ms).
+fn too_coarse(time_base: rpv_core::Rational, step: f64) -> bool {
+    crate::playback::seconds(1, time_base) > step / 16.0
+}
+
 /// Why a file is outside the gate, or the gate it passes.
 pub fn gate(path: &Path) -> Result<Gate, String> {
     let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
@@ -100,6 +106,12 @@ pub fn gate(path: &Path) -> Result<Gate, String> {
         return Err(format!("size {}x{}", stream.width, stream.height));
     }
     let step = stored_step(demux.as_mut(), &stream).ok_or("rate unknown")?;
+    if too_coarse(stream.time_base, step) {
+        return Err(format!(
+            "time base too coarse ({}/{})",
+            stream.time_base.num, stream.time_base.den
+        ));
+    }
     if (1.0 / step / RATE - 1.0).abs() > RATE_TOLERANCE {
         return Err(format!("rate {:.3}", 1.0 / step));
     }
@@ -374,8 +386,9 @@ fn save(root: &Path, key: &[u8; 16], yes: bool) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(root)?;
     let path = entry(root, key);
+    // Not the grain cache's `<hex>.tmp-<pid>-<n>`, written in the same directory.
     let temporary = path.with_extension(format!(
-        "tmp-{}-{}",
+        "cadence-tmp-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -394,6 +407,14 @@ fn save(root: &Path, key: &[u8; 16], yes: bool) -> std::io::Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// The software decoder refused the first picture of `path`: caches `no` so it plays as today
+/// from now on. `false` when the `no` could not be stored (the caller must not retry then).
+pub fn refuse(path: &Path, cache: &Path) -> bool {
+    let saved = identity(path).and_then(|key| save(cache, &key, false));
+    eprintln!("rpv: cadence-dedup refused by the software decoder, cached=no {saved:?}");
+    saved.is_ok() && cached(path, cache) == Some(false)
 }
 
 /// The cached verdict of `path`: one stat and one read of a 22-byte file, for the open path.
@@ -507,7 +528,13 @@ pub fn open(path: &Path, cache: PathBuf) -> Option<Open> {
         eprintln!("rpv: cadence-dedup cached=no");
         return None;
     }
-    let gate = gate(path)
+    let start = Instant::now();
+    let gate = gate(path);
+    eprintln!(
+        "rpv: cadence-dedup gate seconds={:.3}",
+        start.elapsed().as_secs_f64()
+    );
+    let gate = gate
         .map_err(|reason| eprintln!("rpv: cadence-dedup outside: {reason}"))
         .ok()?;
     let step = gate.step;
