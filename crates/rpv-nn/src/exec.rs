@@ -118,12 +118,12 @@ fn memory_type(
     })
 }
 
-fn host_flags() -> [vk::MemoryPropertyFlags; 2] {
+pub(crate) fn host_flags() -> [vk::MemoryPropertyFlags; 2] {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     [host | vk::MemoryPropertyFlags::DEVICE_LOCAL, host]
 }
 
-fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
+pub(crate) fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
     Ok(unsafe {
         d.create_buffer(
             &vk::BufferCreateInfo::default().size(size.max(16)).usage(
@@ -137,7 +137,7 @@ fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
 }
 
 /// Memory for `buffer` from the first preferred type; mapped contents are not touched.
-fn allocate_for(
+pub(crate) fn allocate_for(
     owner: &dyn DeviceOwner,
     buffer: vk::Buffer,
     preferences: &[vk::MemoryPropertyFlags],
@@ -161,7 +161,7 @@ fn allocate_for(
     }
 }
 
-fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+pub(crate) fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     unsafe {
         d.cmd_pipeline_barrier(
@@ -942,7 +942,7 @@ impl Drop for Scratch {
 
 /// One queue submission, under the device's submit lock when it has one; the wait for the fence
 /// is the caller's, outside the lock.
-unsafe fn submit(
+pub(crate) unsafe fn submit(
     owner: &dyn DeviceOwner,
     queue: vk::Queue,
     infos: &[vk::SubmitInfo<'_>],
@@ -953,6 +953,126 @@ unsafe fn submit(
         .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
     unsafe { owner.device().queue_submit(queue, infos, fence) }?;
     Ok(())
+}
+
+/// Records one command buffer with `record`, submits it and waits.
+pub(crate) fn one_shot(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    record: &mut dyn FnMut(vk::CommandBuffer) -> Result<()>,
+) -> Result<()> {
+    let d = owner.device();
+    unsafe {
+        let pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
+            None,
+        )?;
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None);
+        let result = (|| -> Result<()> {
+            let fence = *fence.as_ref().map_err(|e| Error::Vulkan(*e))?;
+            let cb = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            record(cb)?;
+            d.end_command_buffer(cb)?;
+            submit(
+                owner,
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                fence,
+            )?;
+            d.wait_for_fences(&[fence], true, u64::MAX)?;
+            Ok(())
+        })();
+        if let Ok(fence) = fence {
+            d.destroy_fence(fence, None);
+        }
+        d.destroy_command_pool(pool, None);
+        result
+    }
+}
+
+/// Copies `bytes` to the start of `buffer` (one usable as a transfer destination) through a host-visible
+/// staging buffer, and waits. For tools and tests.
+pub fn upload(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    buffer: vk::Buffer,
+    bytes: &[u8],
+) -> Result<()> {
+    staged(
+        owner,
+        queue,
+        queue_family,
+        buffer,
+        bytes.len() as u64,
+        Some(bytes),
+    )
+    .map(|_| ())
+}
+
+/// Reads the first `len` bytes of `buffer` back through a host-visible staging buffer. For tools and tests.
+pub fn download(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    buffer: vk::Buffer,
+    len: u64,
+) -> Result<Vec<u8>> {
+    staged(owner, queue, queue_family, buffer, len, None)
+}
+
+fn staged(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    buffer: vk::Buffer,
+    len: u64,
+    up: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let d = owner.device();
+    let stage = create_buffer(d, len)?;
+    let result = allocate_for(owner, stage, &host_flags()).and_then(|memory| {
+        let r = (|| unsafe {
+            let ptr = d
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            if let Some(bytes) = up {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            }
+            let region = [vk::BufferCopy::default().size(len)];
+            let copied = one_shot(owner, queue, queue_family, &mut |cb| {
+                let (from, to) = if up.is_some() {
+                    (stage, buffer)
+                } else {
+                    (buffer, stage)
+                };
+                d.cmd_copy_buffer(cb, from, to, &region);
+                Ok(())
+            });
+            let out = if up.is_none() {
+                std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+            d.unmap_memory(memory);
+            copied.map(|_| out)
+        })();
+        unsafe { d.free_memory(memory, None) };
+        r
+    });
+    unsafe { d.destroy_buffer(stage, None) };
+    result
 }
 
 impl Plan {
@@ -1151,6 +1271,33 @@ impl Plan {
         runs: usize,
     ) -> Result<Vec<f64>> {
         let n = self.steps();
+        let owner = self.owner.clone();
+        measure(
+            &*owner,
+            n,
+            queue,
+            queue_family,
+            valid_bits,
+            warmup,
+            runs,
+            &mut |cb, q| unsafe { self.record(cb, 0..n, Some((q, 0))) },
+        )
+    }
+}
+
+/// [`Plan::measure_steps`] of `n` steps recorded by `record` (with timestamps from query 0 of the pool).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure(
+    owner: &dyn DeviceOwner,
+    n: usize,
+    queue: vk::Queue,
+    queue_family: u32,
+    valid_bits: u32,
+    warmup: usize,
+    runs: usize,
+    record: &mut dyn FnMut(vk::CommandBuffer, vk::QueryPool) -> Result<()>,
+) -> Result<Vec<f64>> {
+    {
         if valid_bits == 0 || n == 0 || runs == 0 {
             return Err(inv("no timestamps to measure the steps with"));
         }
@@ -1159,7 +1306,6 @@ impl Plan {
         } else {
             (1u64 << valid_bits) - 1
         };
-        let owner = self.owner.clone();
         let ms_per_tick = f64::from(owner.limits().timestamp_period) / 1e6;
         let d = owner.device();
         let mut samples: Vec<Vec<f64>> = Vec::new();
@@ -1185,12 +1331,12 @@ impl Plan {
                 )?[0];
                 d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
                 d.cmd_reset_query_pool(cb, queries, 0, n as u32 + 1);
-                self.record(cb, 0..n, Some((queries, 0)))?;
+                record(cb, queries)?;
                 d.end_command_buffer(cb)?;
                 let mut ticks = vec![0u64; n + 1];
                 for run in 0..warmup + runs {
                     submit(
-                        &*owner,
+                        owner,
                         queue,
                         &[vk::SubmitInfo::default().command_buffers(&[cb])],
                         fence,

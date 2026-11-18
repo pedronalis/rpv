@@ -1,0 +1,688 @@
+//! The RIFE 4.26 runner (`lab/nn/FORMAT.md`, "RIFE bundle"): the six files of the bundle as plans, the passes
+//! between them (`rife_wgsl.rs`) and the pictures it keeps, as one ordered list of steps.
+//!
+//! The caller pushes one restored picture at a time (its buffer, bound once at creation, holds it when the
+//! first step runs); the runner keeps the RGB and the head features of the previous picture, so the colour pass
+//! and the head run once per picture and the pair (previous, new) runs the five blocks and the final pass.
+use crate::{
+    Error, Model, NN_BUDGET, Plan, Precision, Result,
+    exec::{allocate_for, barrier, create_buffer, host_flags, measure, one_shot},
+    inv,
+    rife_wgsl::{self, SCALES},
+    sha256,
+};
+use ash::vk;
+use rpv_image_vk::production::DeviceOwner;
+use serde_json::Value;
+use std::{ops::Range, path::Path, sync::Arc};
+
+/// The compiled passes in pipeline order: colour, input 0..=4, final (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 7] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv")),
+];
+const BINDINGS: u32 = 12;
+/// Picture width and height, padded width and height, `zero`.
+const PUSH_BYTES: usize = 20;
+/// Indices into `Rife::buffers`: RGB of the two slots, head features of the two slots, the output, the five
+/// blocks' pass parameters.
+const RGB: usize = 0;
+const FEAT: usize = 2;
+const OUT: usize = 4;
+const PRM: usize = 5;
+
+/// One file of the bundle and, for a block, the parameters of its input pass: per quad four gains, then the
+/// quad's scale four times.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Part {
+    pub(crate) file: String,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) params: Vec<f32>,
+}
+
+fn hex32(s: &str) -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(inv("manifest: sha256"));
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| inv("manifest: sha256"))?;
+    }
+    Ok(out)
+}
+
+fn part(v: &Value) -> Result<Part> {
+    let file = v["file"].as_str().ok_or_else(|| inv("manifest: file"))?;
+    // The files sit beside the manifest: a name is never a path.
+    if file.is_empty() || file.starts_with('.') || file.contains(['/', '\\']) {
+        return Err(inv("manifest: file name"));
+    }
+    Ok(Part {
+        file: file.into(),
+        sha256: hex32(v["sha256"].as_str().unwrap_or(""))?,
+        params: Vec::new(),
+    })
+}
+
+/// The six parts of the manifest (head, blocks 0..=4), refused unless its SHA-256 is `expected` and everything
+/// the compiled passes bake in (scales, channel order, timestep code, the block output order) matches it.
+pub(crate) fn parse_manifest(bytes: &[u8], expected: &[u8; 32]) -> Result<[Part; 6]> {
+    if sha256(bytes) != *expected {
+        return Err(Error::Sha256Mismatch);
+    }
+    let m: Value = serde_json::from_slice(bytes).map_err(|e| inv(format!("manifest: {e}")))?;
+    if m["pad_multiple"] != 64 {
+        return Err(inv("manifest: pad_multiple is not 64"));
+    }
+    let blocks = m["blocks"]
+        .as_array()
+        .filter(|b| b.len() == 5)
+        .ok_or_else(|| inv("manifest: five blocks"))?;
+    let mut parts = vec![part(&m["head"])?];
+    for (i, b) in blocks.iter().enumerate() {
+        let kinds = rife_wgsl::kinds(i);
+        let differs = || {
+            inv(format!(
+                "manifest: block {i} differs from the compiled passes"
+            ))
+        };
+        let is = |key: &str, v: usize| b[key].as_u64() == Some(v as u64);
+        if !(is("index", i)
+            && is("s", SCALES[i] as usize)
+            && is("cin", kinds.len())
+            && is("output_channels", 208)
+            && is("timestep_code", 64))
+        {
+            return Err(differs());
+        }
+        let channels = b["channels"]
+            .as_array()
+            .filter(|c| c.len() == kinds.len())
+            .ok_or_else(differs)?;
+        let quads = b["quads"]
+            .as_array()
+            .filter(|q| q.len() == kinds.len() / 4)
+            .ok_or_else(differs)?;
+        let mut p = part(b)?;
+        for (q, quad) in quads.iter().enumerate() {
+            let scale = quad["scale"]
+                .as_f64()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .ok_or_else(differs)? as f32;
+            if quad["kinds"] != Value::from(kinds[4 * q..4 * q + 4].to_vec()) {
+                return Err(differs());
+            }
+            for (c, ch) in channels[4 * q..4 * q + 4].iter().enumerate() {
+                let gain = ch["gain"].as_f64().filter(|g| g.is_finite() && *g > 0.0);
+                if ch["n"] != 4 * q + c || ch["kind"] != kinds[4 * q + c] || gain.is_none() {
+                    return Err(differs());
+                }
+                p.params.push(gain.unwrap() as f32);
+            }
+            if let Some(t) = kinds[4 * q..4 * q + 4]
+                .iter()
+                .position(|k| *k == "timestep")
+                && ((0.5 * p.params[8 * q + t]) / scale).round_ties_even() != 64.0
+            {
+                return Err(inv(format!("manifest: block {i} timestep code is not 64")));
+            }
+            p.params.extend([scale; 4]);
+        }
+        parts.push(p);
+    }
+    // The final and input passes read block outputs at channel 52 P + (4 sub + ch | 16 + sub | 20 + 8 sub + ch - 5).
+    let order = m["block_output_order"]
+        .as_array()
+        .filter(|o| o.len() == 208)
+        .ok_or_else(|| inv("manifest: block_output_order"))?;
+    for (n, e) in order.iter().enumerate() {
+        let get = |k: &str| e[k].as_u64().unwrap_or(99) as usize;
+        let (p, s, c) = (get("phase"), get("sub"), get("ch"));
+        let at = if c < 4 {
+            4 * s + c
+        } else if c == 4 {
+            16 + s
+        } else {
+            20 + 8 * s + c - 5
+        };
+        if p >= 4 || s >= 4 || c >= 13 || 52 * p + at != n {
+            return Err(inv(
+                "manifest: block_output_order differs from the compiled passes",
+            ));
+        }
+    }
+    Ok(parts.try_into().unwrap())
+}
+
+/// Pictures pushed, head runs and pairs, counted when [`Rife::push`] hands out their steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub pushed: u64,
+    pub heads: u64,
+    pub pairs: u64,
+}
+
+/// Which slot holds the newest picture, and whether a previous one is kept.
+#[derive(Default)]
+pub(crate) struct Cache {
+    pub(crate) newest: usize,
+    previous: bool,
+    pub(crate) counters: Counters,
+}
+
+impl Cache {
+    /// A new picture takes the other slot; true when the pair (previous, new) runs.
+    pub(crate) fn push(&mut self, cut: bool) -> bool {
+        self.newest ^= 1;
+        self.counters.pushed += 1;
+        self.counters.heads += 1;
+        let pair = self.previous && !cut;
+        self.previous = true;
+        self.counters.pairs += u64::from(pair);
+        pair
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.previous = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A pass: 0 colour, 1 + i block i's input, 6 final.
+    Pass(usize),
+    Head(usize),
+    /// The copy of the head output into the newest slot.
+    Features,
+    Block(usize, usize),
+}
+
+/// The steps for a head of `head` steps and blocks of `blocks` steps, and how many of them a pushed picture alone
+/// runs (colour, head, features); the rest is the pair.
+pub(crate) fn step_list(head: usize, blocks: [usize; 5]) -> (Vec<Step>, usize) {
+    let mut v = vec![Step::Pass(0)];
+    v.extend((0..head).map(Step::Head));
+    v.push(Step::Features);
+    let push = v.len();
+    for (i, &n) in blocks.iter().enumerate() {
+        v.push(Step::Pass(1 + i));
+        v.extend((0..n).map(|k| Step::Block(i, k)));
+    }
+    v.push(Step::Pass(6));
+    (v, push)
+}
+
+/// RIFE 4.26 on a device for one picture size. Owns its plans, buffers, pipelines and descriptor sets; the
+/// caller keeps the device alive and idle (no submitted work using the runner) until it is dropped.
+pub struct Rife {
+    owner: Arc<dyn DeviceOwner>,
+    head: Plan,
+    blocks: Vec<Plan>,
+    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    pipelines: Vec<vk::Pipeline>,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pool: vk::DescriptorPool,
+    /// Per pass, one set per slot of the newest picture.
+    sets: Vec<[vk::DescriptorSet; 2]>,
+    groups: Vec<[u32; 3]>,
+    steps: Vec<Step>,
+    push_steps: usize,
+    push: [u8; PUSH_BYTES],
+    size: [u32; 2],
+    cache: Cache,
+}
+
+impl Rife {
+    /// Loads the manifest (its SHA-256 must be `manifest_sha256`) and the six files beside it (each checked
+    /// against the manifest) for pictures of `size` (width, height), padded to multiples of 64. `source` is the
+    /// buffer the caller's restored pictures arrive in: Y'CbCr coded / 255, one float quad per pixel, row-major
+    /// (the restoration plan's output layout), bound once.
+    pub fn new(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: (vk::Buffer, u64),
+    ) -> Result<Rife> {
+        let [w, h] = size;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err(inv("picture size"));
+        }
+        let quads = |a: u32, b: u32| u64::from(a) * u64::from(b) * 16;
+        if source.1 < quads(w, h) {
+            return Err(inv("source buffer smaller than the picture"));
+        }
+        let read = |p: &Path| std::fs::read(p).map_err(|e| inv(format!("{}: {e}", p.display())));
+        let parts = parse_manifest(&read(manifest)?, manifest_sha256)?;
+        let dir = manifest.parent().unwrap_or(Path::new("."));
+        let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
+        let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+        let head = Plan::new(
+            owner.clone(),
+            &load(&parts[0])?,
+            [pw, ph],
+            Precision::Int8,
+            NN_BUDGET,
+        )?;
+        if head.input_shape() != [3, ph, pw]
+            || head.input_packed()
+            || head.input().1 != quads(pw, ph)
+            || head.output_size() != [16, ph / 2 + 1, pw / 2 + 1]
+        {
+            return Err(inv("head: plan shapes differ from the passes"));
+        }
+        let mut blocks = Vec::new();
+        for (i, &s) in SCALES.iter().enumerate() {
+            let (gw, gh) = (pw / s, ph / s);
+            let plan = Plan::new(
+                owner.clone(),
+                &load(&parts[1 + i])?,
+                [gw, gh],
+                Precision::Int8,
+                NN_BUDGET,
+            )?;
+            let cin = rife_wgsl::kinds(i).len() as u32;
+            if !plan.input_packed()
+                || plan.input_shape() != [cin, gh, gw]
+                || plan.input().1 != u64::from(gw * gh * cin)
+                || plan.output_size() != [208, gh / 4 + 1, gw / 4 + 1]
+            {
+                return Err(inv(format!(
+                    "block {i}: plan shapes differ from the passes"
+                )));
+            }
+            blocks.push(plan);
+        }
+        let mut words = [w, h, pw, ph, 0].into_iter().flat_map(|x| x.to_le_bytes());
+        let (head_steps, block_steps) = (
+            head.steps(),
+            blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
+        );
+        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap());
+        let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
+        let mut r = Rife {
+            owner: owner.clone(),
+            head,
+            blocks,
+            buffers: Vec::new(),
+            pipelines: Vec::new(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pool: vk::DescriptorPool::null(),
+            sets: Vec::new(),
+            groups: std::iter::once(g(pw, ph))
+                .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
+                .chain([g(w, h)])
+                .collect(),
+            steps,
+            push_steps,
+            push: std::array::from_fn(|_| words.next().unwrap()),
+            size,
+            cache: Cache::default(),
+        };
+        let d = owner.device();
+        let feat = r.head.output().1;
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        for bytes in [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)] {
+            r.buffers
+                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
+            let b = r.buffers.last_mut().unwrap();
+            b.1 = allocate_for(&*owner, b.0, &local)?;
+        }
+        for p in &parts[1..] {
+            let bytes = p.params.len() as u64 * 4;
+            r.buffers
+                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
+            let b = r.buffers.last_mut().unwrap();
+            b.1 = allocate_for(&*owner, b.0, &host_flags())?;
+            unsafe {
+                let ptr = d
+                    .map_memory(b.1, 0, bytes, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                std::ptr::copy_nonoverlapping(p.params.as_ptr(), ptr, p.params.len());
+                d.unmap_memory(b.1);
+            }
+        }
+        unsafe {
+            let bindings: Vec<_> = (0..BINDINGS)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            r.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            r.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[r.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(PUSH_BYTES as u32)]),
+                None,
+            )?;
+            for code in PASSES {
+                let words: Vec<u32> = code
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let module = d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words),
+                    None,
+                )?;
+                let made = d.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .layout(r.layout)
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(module)
+                                .name(c"main"),
+                        )],
+                    None,
+                );
+                d.destroy_shader_module(module, None);
+                r.pipelines.push(made.map_err(|(_, e)| e)?[0]);
+            }
+            let sets = 2 * PASSES.len() as u32;
+            r.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(sets)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(sets * BINDINGS)]),
+                None,
+            )?;
+            for pass in 0..PASSES.len() {
+                let mut pair = [vk::DescriptorSet::null(); 2];
+                for (k, set) in pair.iter_mut().enumerate() {
+                    *set = d.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(r.pool)
+                            .set_layouts(&[r.set_layout]),
+                    )?[0];
+                    // Slot k holds the newest picture, 1 - k the previous one.
+                    let b = |i: usize| r.buffers[i].0;
+                    let mut of = vec![(0, b(RGB + 1 - k)), (1, b(RGB + k))];
+                    let outputs = |n: usize| (0..n).map(|j| (4 + j as u32, r.blocks[j].output().0));
+                    match pass {
+                        0 => of = vec![(11, source.0), (10, b(RGB + k)), (9, r.head.input().0)],
+                        6 => of.extend(outputs(5).chain([(10, b(OUT))])),
+                        _ => {
+                            let i = pass - 1;
+                            of.extend([(2, b(FEAT + 1 - k)), (3, b(FEAT + k))]);
+                            of.extend(
+                                outputs(i).chain([(9, b(PRM + i)), (10, r.blocks[i].input().0)]),
+                            );
+                        }
+                    }
+                    let infos: Vec<_> = of
+                        .iter()
+                        .map(|&(_, buffer)| {
+                            vk::DescriptorBufferInfo::default()
+                                .buffer(buffer)
+                                .range(vk::WHOLE_SIZE)
+                        })
+                        .collect();
+                    let writes: Vec<_> = of
+                        .iter()
+                        .zip(&infos)
+                        .map(|(&(binding, _), info)| {
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(*set)
+                                .dst_binding(binding)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(std::slice::from_ref(info))
+                        })
+                        .collect();
+                    d.update_descriptor_sets(&writes, &[]);
+                }
+                r.sets.push(pair);
+            }
+        }
+        Ok(r)
+    }
+
+    /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns
+    /// the steps to record, in any number of consecutive ranges, before the next push: the colour pass, the
+    /// head and the copy of its features alone after a `cut`, after [`Rife::reset`] or on the first picture;
+    /// with them the pair (previous, new) otherwise, whose last step writes [`Rife::output`].
+    pub fn push(&mut self, cut: bool) -> Range<usize> {
+        if self.cache.push(cut) {
+            0..self.steps.len()
+        } else {
+            0..self.push_steps
+        }
+    }
+
+    /// Forgets the previous picture (a seek): the next push runs no pair.
+    pub fn reset(&mut self) {
+        self.cache.reset();
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.cache.counters
+    }
+
+    pub fn steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// A name per step: colour, head.N, features, inputI, blockI.N, final.
+    pub fn step_names(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .map(|s| match *s {
+                Step::Pass(0) => "colour".into(),
+                Step::Pass(6) => "final".into(),
+                Step::Pass(p) => format!("input{}", p - 1),
+                Step::Head(k) => format!("head.{k}"),
+                Step::Features => "features".into(),
+                Step::Block(i, k) => format!("block{i}.{k}"),
+            })
+            .collect()
+    }
+
+    /// The invented picture of the last pair (written only by the last step): Y'CbCr coded / 255, unclamped,
+    /// one float quad per pixel (the fourth zero), row-major, [`Rife::output_size`].
+    pub fn output(&self) -> (vk::Buffer, u64) {
+        let b = self.buffers[OUT];
+        (b.0, u64::from(self.size[0]) * u64::from(self.size[1]) * 16)
+    }
+
+    /// Channels, height, width of the output.
+    pub fn output_size(&self) -> [u32; 3] {
+        [3, self.size[1], self.size[0]]
+    }
+
+    /// For tools and tests, the buffer behind a stored vector's name: rgb0/rgb1 and head0/head1 (the previous
+    /// and the newest picture), blockI_codes (block I's input, clobbered when the block runs), blockI_k2 (its
+    /// output), final_ycc. In the activation layout (codes packed four per word).
+    pub fn buffer(&self, name: &str) -> Option<(vk::Buffer, u64)> {
+        let k = self.cache.newest;
+        let own = |i: usize, len: u64| Some((self.buffers[i].0, len));
+        let block = |s: &str| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|&i| i < 5)
+                .map(|i| &self.blocks[i])
+        };
+        let rgb = self.head.input().1;
+        let feat = self.head.output().1;
+        match name {
+            "rgb0" => own(RGB + 1 - k, rgb),
+            "rgb1" => own(RGB + k, rgb),
+            "head0" => own(FEAT + 1 - k, feat),
+            "head1" => own(FEAT + k, feat),
+            "final_ycc" => Some(self.output()),
+            _ => {
+                let rest = name.strip_prefix("block")?;
+                if let Some(i) = rest.strip_suffix("_codes") {
+                    Some(block(i)?.input())
+                } else {
+                    Some(block(rest.strip_suffix("_k2")?)?.output())
+                }
+            }
+        }
+    }
+
+    /// Records `steps` (with a barrier before each pass and one after the last step) into `cb`, for the
+    /// pictures of the last push. With `queries`, one timestamp before the first step and one after each,
+    /// from the given index (the caller resets the pool); timed plan steps are recorded one by one, so each
+    /// carries its own barriers. No submit, wait, readback, allocation or descriptor update.
+    ///
+    /// # Safety
+    /// As [`Plan::record`]; the caller's source buffer holds the pushed picture when the colour step runs.
+    pub unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+        queries: Option<(vk::QueryPool, u32)>,
+    ) -> Result<()> {
+        if steps.start > steps.end || steps.end > self.steps.len() {
+            return Err(inv("step range out of bounds"));
+        }
+        let owner = self.owner.clone();
+        let d = owner.device();
+        let k = self.cache.newest;
+        unsafe {
+            if let Some((pool, first)) = queries {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
+            }
+            let mut at = steps.start;
+            while at < steps.end {
+                let mut end = at + 1;
+                match self.steps[at] {
+                    Step::Pass(p) => {
+                        barrier(d, cb);
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[p]);
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.layout,
+                            0,
+                            &[self.sets[p][k]],
+                            &[],
+                        );
+                        d.cmd_push_constants(
+                            cb,
+                            self.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &self.push,
+                        );
+                        let [x, y, z] = self.groups[p];
+                        d.cmd_dispatch(cb, x, y, z);
+                    }
+                    Step::Features => {
+                        barrier(d, cb);
+                        let (src, len) = self.head.output();
+                        d.cmd_copy_buffer(
+                            cb,
+                            src,
+                            self.buffers[FEAT + k].0,
+                            &[vk::BufferCopy::default().size(len)],
+                        );
+                    }
+                    first @ (Step::Head(s) | Step::Block(_, s)) => {
+                        // Untimed, consecutive steps of one plan go in one call, with the plan's own barriers.
+                        while queries.is_none()
+                            && end < steps.end
+                            && match (first, self.steps[end]) {
+                                (Step::Head(_), Step::Head(_)) => true,
+                                (Step::Block(i, _), Step::Block(j, _)) => i == j,
+                                _ => false,
+                            }
+                        {
+                            end += 1;
+                        }
+                        let plan = match first {
+                            Step::Block(i, _) => &mut self.blocks[i],
+                            _ => &mut self.head,
+                        };
+                        plan.record(cb, s..s + (end - at), None)?;
+                    }
+                }
+                if let Some((pool, first)) = queries {
+                    let n = (end - steps.start) as u32;
+                    d.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        pool,
+                        first + n,
+                    );
+                }
+                at = end;
+            }
+            barrier(d, cb);
+        }
+        Ok(())
+    }
+
+    /// The median cost of each step in milliseconds, as [`Plan::measure_steps`] (every step, for the pictures
+    /// of the last push).
+    pub fn measure_steps(
+        &mut self,
+        queue: vk::Queue,
+        queue_family: u32,
+        valid_bits: u32,
+        warmup: usize,
+        runs: usize,
+    ) -> Result<Vec<f64>> {
+        let (n, owner) = (self.steps(), self.owner.clone());
+        measure(
+            &*owner,
+            n,
+            queue,
+            queue_family,
+            valid_bits,
+            warmup,
+            runs,
+            &mut |cb, q| unsafe { self.record(cb, 0..n, Some((q, 0))) },
+        )
+    }
+
+    /// Records `steps`, submits and waits. For tests and tools; the player records into its own command buffer.
+    pub fn run(&mut self, queue: vk::Queue, queue_family: u32, steps: Range<usize>) -> Result<()> {
+        let owner = self.owner.clone();
+        one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
+            self.record(cb, steps.clone(), None)
+        })
+    }
+}
+
+impl Drop for Rife {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(buffer, memory) in &self.buffers {
+                d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            for &p in &self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_descriptor_pool(self.pool, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}

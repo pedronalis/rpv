@@ -4,6 +4,9 @@ mod exec;
 mod int8;
 mod pack;
 mod plan;
+mod rife;
+#[allow(dead_code)] // the generators run in build.rs and the tests
+mod rife_wgsl;
 mod quant;
 mod sha256;
 #[cfg(test)]
@@ -11,7 +14,10 @@ mod tests;
 mod sample;
 mod variant;
 
-pub use exec::{BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts};
+pub use exec::{
+    BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
+};
+pub use rife::{Counters, Rife};
 use serde_json::Value;
 pub use sha256::sha256;
 use std::collections::HashMap;

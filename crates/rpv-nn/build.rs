@@ -9,6 +9,9 @@ mod variant;
 #[allow(dead_code)]
 #[path = "src/sample.rs"]
 mod sample;
+#[allow(dead_code)]
+#[path = "src/rife_wgsl.rs"]
+mod rife_wgsl;
 
 /// The fused block-input stand-ins RIFE 4.26 at full scale needs (`sample.rs`): blocks 0-4 (16, 20, 24, 28 and 8
 /// fetches; 32 for block 4 at a scale under 1, timed for comparison), packed and float (for a block whose first
@@ -159,4 +162,10 @@ fn main() {
         table += &format!("(({f}, {q}, {previous}, {packed}), include_bytes!({label:?})),\n");
     }
     std::fs::write(out.join("nn-samples.rs"), table + "];\n").unwrap();
+    // The RIFE passes between the bundle's files (`rife.rs` includes them by name).
+    println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
+    for (name, source) in rife_wgsl::passes() {
+        let label = format!("nn-rife-{name}.spv");
+        std::fs::write(out.join(&label), compile(&source, &label, (1, 0))).unwrap();
+    }
 }

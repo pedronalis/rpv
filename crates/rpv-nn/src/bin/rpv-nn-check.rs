@@ -5,13 +5,18 @@
 //!     stored input, int8, against the stored output (mean abs <= 1e-4, max abs <= 1e-2)
 //!   rpv-nn-check time <file.rpvnn> --size <W>x<H> --precision fp32|int8 --report <json> [--runs W:R] [--idle]
 //!     [--dump <f32>]
+//!   rpv-nn-check rife-equal --manifest <json> --vectors <dir> --report <tsv> [--cases a,b] [--cache <case>]
+//!   rpv-nn-check rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>]
+//!     [--report <json>] [--runs W:R]: the RIFE runner on two restored pictures
 //!   rpv-nn-check time-sample --fetches <f> --quads <q> [--previous] [--float] --grid WxH --source WxH [--from WxH]
 //! `RPV_NN_GENERIC=1` keeps every int8 convolution on the generic loop (the checking path of the variants).
 //! `RPV_NN_VALIDATE=1` loads the Vulkan validation layer with synchronization validation; any warning or
 //! error it reports makes the run exit non-zero.
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
-use rpv_nn::{Error, Model, NN_BUDGET, Plan, Precision, SampleProbe, sha256};
+use rpv_nn::{
+    Error, Model, NN_BUDGET, Plan, Precision, Rife, SampleProbe, download, sha256, upload,
+};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -855,6 +860,396 @@ fn bundle(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     Ok(i32::from(!all_ok))
 }
 
+/// A device-local buffer standing in for the restoration plan's output (the runner's source).
+struct Owned<'a>(&'a Gpu, vk::Buffer, vk::DeviceMemory);
+impl Drop for Owned<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.device.destroy_buffer(self.1, None);
+            self.0.device.free_memory(self.2, None);
+        }
+    }
+}
+
+fn source_buffer(gpu: &Gpu, size: u64) -> Res<Owned<'_>> {
+    let d = &gpu.device;
+    unsafe {
+        let buffer = d.create_buffer(
+            &vk::BufferCreateInfo::default().size(size).usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            ),
+            None,
+        )?;
+        let req = d.get_buffer_memory_requirements(buffer);
+        let mem = gpu.memory();
+        let fits = |i: &u32, flags| {
+            req.memory_type_bits & (1 << i) != 0
+                && mem.memory_types[*i as usize].property_flags.contains(flags)
+        };
+        let ty = (0..mem.memory_type_count)
+            .find(|i| fits(i, vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .or_else(|| {
+                (0..mem.memory_type_count).find(|i| fits(i, vk::MemoryPropertyFlags::empty()))
+            })
+            .ok_or("no memory type")?;
+        let memory = d.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty),
+            None,
+        )?;
+        d.bind_buffer_memory(buffer, memory, 0)?;
+        Ok(Owned(gpu, buffer, memory))
+    }
+}
+
+/// `(c, h, w)` values to the activation layout (one quad per pixel; with `byte`, int8 codes packed four per
+/// word, the same index at byte width), and back.
+fn to_quads(v: &[f32], [c, h, w]: [usize; 3]) -> Vec<u8> {
+    let q = c.div_ceil(4);
+    let mut out = vec![0f32; h * w * q * 4];
+    for ch in 0..c {
+        for p in 0..h * w {
+            out[(p * q + ch / 4) * 4 + ch % 4] = v[ch * h * w + p];
+        }
+    }
+    out.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn from_quads(bytes: &[u8], [c, h, w]: [usize; 3], byte: bool) -> Vec<f32> {
+    let q = c.div_ceil(4);
+    let at = |i: usize| {
+        if byte {
+            f32::from(bytes[i] as i8)
+        } else {
+            f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap())
+        }
+    };
+    let mut out = vec![0f32; c * h * w];
+    for ch in 0..c {
+        for p in 0..h * w {
+            out[ch * h * w + p] = at((p * q + ch / 4) * 4 + ch % 4);
+        }
+    }
+    out
+}
+
+fn bytes_f32(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Mean and max absolute difference (a NaN or a length mismatch gives NaN).
+fn mean_max(got: &[f32], want: &[f32]) -> (f64, f64) {
+    if got.len() != want.len() {
+        return (f64::NAN, f64::NAN);
+    }
+    let (mut sum, mut max) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        let d = (f64::from(*g) - f64::from(*w)).abs();
+        sum += d;
+        max = nan_max(max, d);
+    }
+    (sum / want.len().max(1) as f64, max)
+}
+
+/// A picture row: Y'CbCr x 255, mean absolute difference <= 0.1 level and at most 0.1% of the pixels with a
+/// channel more than 2 levels off. Returns (mean, max, share of such pixels, pass).
+fn picture(got: &[f32], want: &[f32], pixels: usize) -> (f64, f64, f64, bool) {
+    let (mean, max) = mean_max(got, want);
+    let (mean, max) = (mean * 255.0, max * 255.0);
+    let over = (0..pixels)
+        .filter(|&p| {
+            (0..3).any(|c| {
+                (f64::from(got[c * pixels + p]) - f64::from(want[c * pixels + p])).abs() * 255.0
+                    > 2.0
+            })
+        })
+        .count();
+    let share = over as f64 / pixels as f64;
+    (mean, max, share, mean <= 0.1 && share <= 1e-3)
+}
+
+/// `rife-equal --manifest <json> --vectors <dir> --report <tsv> [--cases a,b] [--cache <case>]`: per case the whole
+/// chain from the two restored pictures (colour, head and block outputs read back on the way), then each input
+/// pass and the final pass alone on the stored inputs; with `--cache`, the pairs (a, b), (b, a) on one runner
+/// against a fresh runner's (b, a).
+fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
+    let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
+    let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
+    let msha = hex32(
+        index["bundle_manifest_sha256"]
+            .as_str()
+            .ok_or("index: bundle_manifest_sha256")?,
+    )?;
+    let only: Option<Vec<&str>> = option(args, "--cases").ok().map(|c| c.split(',').collect());
+    let cache = option(args, "--cache").ok();
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let (q, f) = (gpu.queue, gpu.family);
+    let mut tsv = String::from("case\tstage\tmean_abs\tmax_abs\tshare\tgate\n");
+    let mut all_ok = true;
+    let mut row = |tsv: &mut String,
+                   case: &str,
+                   stage: &str,
+                   m: f64,
+                   x: f64,
+                   share: f64,
+                   gate: Option<bool>| {
+        let g = match gate {
+            None => "info",
+            Some(true) => "pass",
+            Some(false) => "FAIL",
+        };
+        all_ok &= gate != Some(false);
+        let line = format!("{case}\t{stage}\t{m:.3e}\t{x:.3e}\t{share:.3e}\t{g}\n");
+        print!("{line}");
+        tsv.push_str(&line);
+    };
+    for case in index["cases"].as_array().ok_or("index: cases")? {
+        let cname = case["name"].as_str().ok_or("case name")?;
+        if only.as_ref().is_some_and(|o| !o.contains(&cname)) {
+            continue;
+        }
+        let tensor = |name: &str| -> Res<(Vec<u8>, [usize; 3])> {
+            let t = case["tensors"]
+                .as_array()
+                .ok_or("tensors")?
+                .iter()
+                .find(|t| t["name"] == name)
+                .ok_or_else(|| format!("{cname}: no tensor {name}"))?;
+            let shape: Vec<usize> = serde_json::from_value(t["shape"].clone())?;
+            Ok((
+                std::fs::read(vdir.join(t["file"].as_str().ok_or("file")?))?,
+                [shape[0], shape[1], shape[2]],
+            ))
+        };
+        let size: Vec<u32> = serde_json::from_value(case["size"].clone())?;
+        let (h, w) = (size[0], size[1]);
+        let pixels = (w * h) as usize;
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let source = (src.1, u64::from(w * h) * 16);
+        let new = || Rife::new(owner.clone(), &manifest, &msha, [w, h], source);
+        let push = |r: &mut Rife, input: &str, cut: bool| -> Res<()> {
+            let (data, shape) = tensor(input)?;
+            upload(&*owner, q, f, source.0, &to_quads(&bytes_f32(&data), shape))?;
+            let steps = r.push(cut);
+            r.run(q, f, steps)?;
+            Ok(())
+        };
+        let read = |r: &Rife, name: &str, shape: [usize; 3], byte: bool| -> Res<Vec<f32>> {
+            let (buffer, len) = r.buffer(name).ok_or_else(|| format!("no buffer {name}"))?;
+            Ok(from_quads(
+                &download(&*owner, q, f, buffer, len)?,
+                shape,
+                byte,
+            ))
+        };
+        {
+            let mut r = new()?;
+            push(&mut r, "input0_ycc", true)?;
+            push(&mut r, "input1_ycc", false)?;
+            // The whole chain, then what it computed on the way (the first stage that differs).
+            let (want, shape) = tensor("final_ycc")?;
+            let (m, x, share, pass) = picture(
+                &read(&r, "final_ycc", shape, false)?,
+                &bytes_f32(&want),
+                pixels,
+            );
+            row(&mut tsv, cname, "chain", m, x, share, Some(pass));
+            let names: Vec<String> = ["rgb0", "rgb1", "head0", "head1"]
+                .iter()
+                .map(|s| s.to_string())
+                .chain((0..5).map(|i| format!("block{i}_k2")))
+                .collect();
+            for name in &names {
+                let stored = if name.starts_with("head") {
+                    format!("{name}_k2")
+                } else {
+                    name.clone()
+                };
+                let (want, shape) = tensor(&stored)?;
+                let (m, x) = mean_max(&read(&r, name, shape, false)?, &bytes_f32(&want));
+                row(&mut tsv, cname, &format!("chain.{name}"), m, x, 0.0, None);
+            }
+            let steps = r.step_names();
+            let at = |n: &str| steps.iter().position(|s| s == n).ok_or("step");
+            // The pair again from the stored head outputs: what the head's own differences change downstream.
+            for name in ["head0", "head1"] {
+                let (data, shape) = tensor(&format!("{name}_k2"))?;
+                upload(
+                    &*owner,
+                    q,
+                    f,
+                    r.buffer(name).ok_or("buffer")?.0,
+                    &to_quads(&bytes_f32(&data), shape),
+                )?;
+            }
+            r.run(q, f, at("input0")?..steps.len())?;
+            let (want, shape) = tensor("final_ycc")?;
+            let (m, x, share, _) = picture(
+                &read(&r, "final_ycc", shape, false)?,
+                &bytes_f32(&want),
+                pixels,
+            );
+            row(&mut tsv, cname, "chain-from-stored-head", m, x, share, None);
+            // Each pass alone on the stored inputs.
+            for name in names.iter() {
+                let stored = if name.starts_with("head") {
+                    format!("{name}_k2")
+                } else {
+                    name.clone()
+                };
+                let (data, shape) = tensor(&stored)?;
+                let (buffer, len) = r.buffer(name).ok_or("buffer")?;
+                let bytes = to_quads(&bytes_f32(&data), shape);
+                if bytes.len() as u64 != len {
+                    return Err(format!(
+                        "{cname} {name}: {} bytes stored, {len} in the runner",
+                        bytes.len()
+                    )
+                    .into());
+                }
+                upload(&*owner, q, f, buffer, &bytes)?;
+            }
+            for i in 0..5 {
+                let s = at(&format!("input{i}"))?;
+                r.run(q, f, s..s + 1)?;
+                let (want, shape) = tensor(&format!("block{i}_codes"))?;
+                let got = read(&r, &format!("block{i}_codes"), shape, true)?;
+                let want: Vec<f32> = want.iter().map(|&b| f32::from(b as i8)).collect();
+                let (m, x) = mean_max(&got, &want);
+                let share = got.iter().zip(&want).filter(|(g, w)| g != w).count() as f64
+                    / want.len() as f64;
+                row(
+                    &mut tsv,
+                    cname,
+                    &format!("input{i}"),
+                    m,
+                    x,
+                    share,
+                    Some(x <= 1.0 && share <= 1e-4),
+                );
+            }
+            let s = at("final")?;
+            r.run(q, f, s..s + 1)?;
+            let (want, shape) = tensor("final_ycc")?;
+            let (m, x, share, pass) = picture(
+                &read(&r, "final_ycc", shape, false)?,
+                &bytes_f32(&want),
+                pixels,
+            );
+            row(&mut tsv, cname, "final", m, x, share, Some(pass));
+        }
+        if cache == Some(cname) {
+            let first = {
+                let mut r = new()?;
+                for (input, cut) in [
+                    ("input0_ycc", true),
+                    ("input1_ycc", false),
+                    ("input0_ycc", false),
+                ] {
+                    push(&mut r, input, cut)?;
+                }
+                let (buffer, len) = r.output();
+                (download(&*owner, q, f, buffer, len)?, r.counters())
+            };
+            let mut r = new()?;
+            push(&mut r, "input1_ycc", true)?;
+            push(&mut r, "input0_ycc", false)?;
+            let (buffer, len) = r.output();
+            let fresh = download(&*owner, q, f, buffer, len)?;
+            let differ = first.0.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+            let c = first.1;
+            let pass = differ == 0
+                && first.0.len() == fresh.len()
+                && c.heads == 3
+                && c.pairs == 2
+                && c.pushed == 3;
+            println!("{cname} cache: {differ} bytes differ, counters {c:?}");
+            row(
+                &mut tsv,
+                cname,
+                "cache",
+                differ as f64,
+                c.heads as f64,
+                c.pairs as f64,
+                Some(pass),
+            );
+        }
+    }
+    std::fs::write(option(args, "--report")?, tsv)?;
+    println!("{}", if all_ok { "all pass" } else { "FAILED" });
+    Ok(i32::from(!all_ok))
+}
+
+/// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>] [--report <json>]
+/// [--runs W:R]`: pushes the two restored pictures (`(3, h, w)` floats) into one runner, runs the pair, writes
+/// the invented picture (`(3, h, w)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
+/// measured runs of every step (cache in use: one colour pass and one head per pair).
+fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
+    let [w, h] = size_arg(option(args, "--size")?)?;
+    let bytes = std::fs::read(&manifest)?;
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let (q, f) = (gpu.queue, gpu.family);
+    let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+    let mut r = Rife::new(
+        owner.clone(),
+        &manifest,
+        &sha256(&bytes),
+        [w, h],
+        (src.1, u64::from(w * h) * 16),
+    )?;
+    let shape = [3, h as usize, w as usize];
+    for (i, input) in ["--input0", "--input1"].iter().enumerate() {
+        let picture = floats(std::path::Path::new(option(args, input)?))?;
+        if picture.len() != 3 * (w * h) as usize {
+            return Err(format!("{input}: {} floats, not 3 x {h} x {w}", picture.len()).into());
+        }
+        upload(&*owner, q, f, src.1, &to_quads(&picture, shape))?;
+        let steps = r.push(i == 0);
+        r.run(q, f, steps)?;
+    }
+    if let Ok(path) = option(args, "--dump") {
+        let (buffer, len) = r.output();
+        let out = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
+        std::fs::write(
+            path,
+            out.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
+    }
+    if let Ok(path) = option(args, "--report") {
+        let (warmup, runs) = runs_arg(args, Precision::Int8)?;
+        let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), warmup, runs)?;
+        let names = r.step_names();
+        let report = json!({
+            "device": gpu.name,
+            "size": [w, h],
+            "warmup": warmup,
+            "runs": runs,
+            "counters": format!("{:?}", r.counters()),
+            "total_ms": ms.iter().sum::<f64>(),
+            "steps": names.iter().zip(&ms).map(|(n, m)| json!({"name": n, "ms": m})).collect::<Vec<_>>(),
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!(
+            "{} steps, {:.3} ms per pair",
+            ms.len(),
+            ms.iter().sum::<f64>()
+        );
+    }
+    println!("counters {:?}", r.counters());
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = (|| -> Res<i32> {
@@ -868,6 +1263,8 @@ fn main() {
             "time" => time(&args, &gpu),
             "time-sample" => time_sample(&args, &gpu),
             "bundle" => bundle(&args, &gpu),
+            "rife-equal" => rife_equal(&args, &gpu),
+            "rife-pair" => rife_pair(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),
         }
     })()

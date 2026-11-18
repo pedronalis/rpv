@@ -1487,3 +1487,213 @@ fn rife_bundle_parts_run_in_the_fast_path_on_the_crop_cases() {
         }
     }
 }
+
+/// A manifest with what the compiled RIFE passes bake in (gains 1, the mask's 1/16, scales 1/128).
+fn rife_manifest() -> Value {
+    use super::rife_wgsl::{SCALES, kinds};
+    let sha = "ab".repeat(32);
+    let blocks: Vec<Value> = (0..5)
+        .map(|i| {
+            let k = kinds(i);
+            json!({
+                "index": i, "file": format!("block{i}.rpvnn"), "sha256": sha, "s": SCALES[i], "cin": k.len(),
+                "timestep_code": 64, "output_channels": 208,
+                "channels": k.iter().enumerate().map(|(n, kind)| json!({
+                    "n": n, "kind": kind, "src": 0, "gain": if *kind == "mask" { 0.0625 } else { 1.0 }
+                })).collect::<Vec<_>>(),
+                "quads": k.chunks(4).map(|q| json!({"kinds": q, "max": 1.0, "scale": 1.0 / 128.0})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let order: Vec<Value> = (0..208)
+        .map(|n| {
+            let (p, r) = (n / 52, n % 52);
+            let (sub, ch) = if r < 16 {
+                (r / 4, r % 4)
+            } else if r < 20 {
+                (r - 16, 4)
+            } else {
+                ((r - 20) / 8, 5 + (r - 20) % 8)
+            };
+            json!({"phase": p, "sub": sub, "ch": ch})
+        })
+        .collect();
+    json!({"pad_multiple": 64, "head": {"file": "head.rpvnn", "sha256": sha}, "blocks": blocks,
+        "block_output_order": order})
+}
+
+fn rife_parse(m: &Value) -> crate::Result<[super::rife::Part; 6]> {
+    let bytes = serde_json::to_vec(m).unwrap();
+    super::rife::parse_manifest(&bytes, &sha256(&bytes))
+}
+
+#[test]
+fn rife_manifest_rules() {
+    let parts = rife_parse(&rife_manifest()).unwrap();
+    assert_eq!(parts[0].file, "head.rpvnn");
+    assert_eq!(parts[0].sha256, [0xab; 32]);
+    assert!(parts[0].params.is_empty());
+    assert_eq!(parts[1].params.len(), 4 * 8);
+    // Block 1, quad 1 (img1 x3, mask): gains 1, 1, 1, 1/16, then the scale four times.
+    assert_eq!(
+        parts[2].params[8..16],
+        [
+            1.0, 1.0, 1.0, 0.0625, 0.0078125, 0.0078125, 0.0078125, 0.0078125
+        ]
+    );
+    let bytes = serde_json::to_vec(&rife_manifest()).unwrap();
+    assert!(matches!(
+        super::rife::parse_manifest(&bytes, &[0; 32]),
+        Err(Error::Sha256Mismatch)
+    ));
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut m = rife_manifest();
+        edit(&mut m);
+        assert!(
+            matches!(rife_parse(&m), Err(Error::Invalid(_))),
+            "accepted {m}"
+        );
+    };
+    refused(&|m| m["pad_multiple"] = json!(32));
+    refused(&|m| m["head"]["file"] = json!("../head.rpvnn"));
+    refused(&|m| m["head"]["file"] = json!("x/head.rpvnn"));
+    refused(&|m| m["head"]["sha256"] = json!("ab"));
+    refused(&|m| m["blocks"][2]["s"] = json!(8));
+    refused(&|m| m["blocks"][3]["cin"] = json!(16));
+    refused(&|m| m["blocks"][0]["timestep_code"] = json!(63));
+    refused(&|m| m["blocks"][4]["output_channels"] = json!(204));
+    refused(&|m| m["blocks"][1]["channels"][4]["kind"] = json!("img0"));
+    refused(&|m| m["blocks"][1]["quads"][0]["kinds"][3] = json!("zero"));
+    refused(&|m| m["blocks"][1]["channels"][9]["gain"] = json!(0.0));
+    refused(&|m| m["blocks"][1]["quads"][2]["scale"] = json!(-1.0));
+    // A scale that makes the pass write another timestep code than the manifest's.
+    refused(&|m| m["blocks"][0]["quads"][0]["scale"] = json!(0.0079));
+    refused(&|m| {
+        m["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .map(|_| ())
+            .unwrap()
+    });
+    refused(&|m| m["block_output_order"].as_array_mut().unwrap().swap(3, 4));
+}
+
+#[test]
+fn rife_steps_and_picture_cache() {
+    use super::rife::{Cache, Counters, Step, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    assert_eq!(push, 5);
+    assert_eq!(
+        steps[..push],
+        [
+            Step::Pass(0),
+            Step::Head(0),
+            Step::Head(1),
+            Step::Head(2),
+            Step::Features
+        ]
+    );
+    assert_eq!(steps.len(), push + 5 + 9 + 1);
+    assert_eq!(
+        steps[push..push + 3],
+        [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
+    );
+    assert_eq!(*steps.last().unwrap(), Step::Pass(6));
+    let mut c = Cache::default();
+    // (a, b) then (b, a): three pictures, three head runs, two pairs, the slot alternating.
+    assert!(!c.push(false));
+    assert_eq!(c.newest, 1);
+    assert!(c.push(false));
+    assert!(c.push(false));
+    assert_eq!(
+        c.counters,
+        Counters {
+            pushed: 3,
+            heads: 3,
+            pairs: 2
+        }
+    );
+    assert!(!c.push(true), "a scene cut runs no pair");
+    c.reset();
+    assert!(!c.push(false), "nothing to pair after a seek");
+    assert!(c.push(false));
+    assert_eq!(
+        c.counters,
+        Counters {
+            pushed: 6,
+            heads: 6,
+            pairs: 3
+        }
+    );
+}
+
+#[test]
+fn rife_passes_compile_and_validate() {
+    use super::rife_wgsl::{kinds, passes};
+    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
+    for (i, (name, source)) in passes().iter().enumerate() {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if (1..6).contains(&i) {
+            // One packed word per quad of the block's input.
+            assert_eq!(
+                source.matches("dst[o + ").count(),
+                kinds(i - 1).len() / 4,
+                "{name}"
+            );
+        }
+        // No builtin that may fuse or reorder what FORMAT spells out.
+        assert!(
+            !source.contains("mix(") && !source.contains("smoothstep") && !source.contains("fma"),
+            "{name}"
+        );
+        let spv = std::fs::read(dir.join(format!("nn-rife-{name}.spv"))).unwrap();
+        assert!(
+            spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes(),
+            "{name}: header"
+        );
+        if let Ok(out) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(dir.join(format!("nn-rife-{name}.spv")))
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the RIFE bundle (lab/nn/rife/rife_export.py) and its vectors"]
+fn rife_bundle_manifest_parses_with_the_vectors_sha() {
+    let (b, v) = bundle_dirs();
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(v.join("index.json")).unwrap()).unwrap();
+    let bytes = std::fs::read(b.join("rife426.json")).unwrap();
+    assert_eq!(
+        hex(sha256(&bytes)),
+        index["bundle_manifest_sha256"].as_str().unwrap()
+    );
+    let parts = super::rife::parse_manifest(&bytes, &sha256(&bytes)).unwrap();
+    for p in &parts {
+        assert_eq!(
+            sha256(&std::fs::read(b.join(&p.file)).unwrap()),
+            p.sha256,
+            "{}",
+            p.file
+        );
+    }
+    assert_eq!(
+        parts.iter().map(|p| p.params.len()).collect::<Vec<_>>(),
+        [0, 32, 56, 56, 56, 56]
+    );
+}
