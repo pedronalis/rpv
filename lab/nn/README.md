@@ -55,3 +55,22 @@ stop it on a checkpoint; the scope has a runtime cap of 16 minutes and the train
 SIGKILL (parent-death signal); any failing check is a stop (exit 75, reason in `target/phase9/lab/<model>-last.json`);
 the lock is released only after the trainer scope is confirmed empty.
 A checkpoint cut by a kill is moved to `quarantine/` before the next start, so resume uses the previous one.
+
+## Redraw target and the R configs
+
+`teacher.py` writes `anime/hr-redraw`: every `anime/hr` tile redrawn by the public Real-ESRGAN anime network
+(`realesr-animevideov3.pth`, SRVGGNetCompact 64 x 16, 4x, BSD-3, in `/media/SSD/IA/rpv-nn/teacher/`), in fp32 on
+BT.709 limited-range RGB, clipped, averaged over each 4x4 block back to 512x512 and stored in the layout of `hr`.
+Lab only: the teacher never reaches `export.py` or an `.rpvnn`. It skips tiles already written, writes through a
+temporary name, stops after the current batch on SIGINT/SIGTERM, refuses to pass the 25 GB ceiling and, once every
+tile is there, records folder, count, teacher SHA-256 and recipe under the manifest's `hr_redraw` key (outside
+`total_bytes`; `prep.py --verify-manifest` counts the folder against the ceiling and the tiles).
+
+    python3 scripts/phase9-lab.py teacher            # progress and rate in target/phase9/lab/teacher.log
+    python3 scripts/phase9-lab.py teacher --verify   # recomputes 10 seeded tiles: at most 1 code value apart
+    python3 scripts/cpu-proof-guard.py --heavy -- env CUDA_VISIBLE_DEVICES= uv run --project lab/nn python -m unittest lab/nn/test_teacher.py
+
+`R2`, `R1a`, `R1b` fine-tune the EMA of `Dq` (300k), `C` and `F` (100k) on that target for 100k iterations with the
+int8 simulation from the start (`compact_qat`), lr 1e-4, the inputs still `lq2x` / `lq1x`. `measure` reports only
+their own measured rate (no FLOPs projection). `target/phase9/lab/redraw.sh` (not tracked) queues teacher, verify,
+a 500-iteration R1a smoke run and the three trainings.

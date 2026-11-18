@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -152,7 +153,7 @@ class Training(unittest.TestCase):
 
 class Configs(unittest.TestCase):
     def test_eval_finds_the_config_of_a_two_letter_experiment(self):
-        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1)):
+        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1)):
             config = export.load_config(HERE / "configs" / f"{name}.yml")
             self.assertEqual(config["name"], f"rpv-{name}")
             self.assertEqual(config["scale"], scale)
@@ -180,6 +181,50 @@ class Configs(unittest.TestCase):
         for name in ("F", "G"):
             self.assertEqual(flat(name)["train"]["total_iter"], 100000)
             self.assertNotIn("pretrain_network_g", flat(name)["path"])
+
+    def test_eval_picks_the_newest_checkpoint_of_an_r_experiment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "trainer/experiments/rpv-R1a/models"
+            folder.mkdir(parents=True)
+            for iteration in (5000, 20000, 9000):
+                (folder / f"net_g_ema_{iteration}.safetensors").write_bytes(b"")
+            with mock.patch.object(lab_eval, "HERE", Path(tmp)):
+                self.assertEqual(lab_eval.newest_checkpoint("R1a"), str(folder / "net_g_ema_20000.safetensors"))
+
+    def test_the_r_configs_differ_from_their_sources_only_in_the_pinned_keys(self):
+        def flat(node, prefix=""):
+            if isinstance(node, dict):
+                return {k: v for key, sub in node.items() for k, v in flat(sub, f"{prefix}{key}.").items()}
+            return {prefix[:-1]: node}
+        common = {"name", "datasets.train.dataroot_gt", "path.pretrain_network_g"}
+        for new, old, extra, pretrain in (
+                ("R2", "Dq", {"train.total_iter", "train.scheduler.milestones"}, "rpv-Dq/models/net_g_ema_300000"),
+                ("R1a", "C", {"network_g.type", "train.optim_g.lr"}, "rpv-C/models/net_g_ema_100000"),
+                ("R1b", "F", {"network_g.type", "train.optim_g.lr"}, "rpv-F/models/net_g_ema_100000")):
+            with self.subTest(new):
+                a, b = (flat(export.load_config(HERE / "configs" / f"{n}.yml")) for n in (new, old))
+                self.assertEqual({k for k in a.keys() | b.keys() if a.get(k, "absent") != b.get(k, "absent")},
+                                 common | extra)
+                self.assertEqual(a["name"], f"rpv-{new}")
+                self.assertEqual(a["datasets.train.dataroot_gt"], ["/media/SSD/IA/rpv-nn/anime/hr-redraw"])
+                self.assertEqual(a["path.pretrain_network_g"], f"experiments/{pretrain}.safetensors")
+                self.assertEqual((a["network_g.type"], a["train.total_iter"], a["train.optim_g.lr"]),
+                                 ("compact_qat", 100000, 1e-4))
+                self.assertEqual(a["train.scheduler.milestones"], [60000, 85000])
+                self.assertEqual([(x["type"], x["loss_weight"]) for x in a["train.losses"]],
+                                 [("charbonnierloss", 1.0), ("mssimloss", 0.1)])
+
+    def test_each_r_pretrain_checkpoint_exists_and_loads_strictly_into_compact_qat(self):
+        from traiNNer.archs import build_network
+        qat.register()
+        for name in ("R2", "R1a", "R1b"):
+            with self.subTest(name):
+                config = export.load_config(HERE / "configs" / f"{name}.yml")
+                path = HERE / "trainer" / config["path"]["pretrain_network_g"]
+                self.assertTrue(path.exists(), path)
+                net = build_network({**config["network_g"], "scale": config["scale"]})
+                self.assertTrue(any(isinstance(m, qat.QConv2d) for m in net.modules()))
+                net.load_state_dict(load_file(str(path)), strict=True)
 
 
 if __name__ == "__main__":

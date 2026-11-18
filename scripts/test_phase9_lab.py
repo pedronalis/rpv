@@ -92,6 +92,22 @@ class FakeTrainer:
             self.kill()
 
 
+class FakeTeacher(FakeTrainer):
+    """teacher.py: exits `teacher_code` by itself after `teacher_ticks` polls in all (it resumes where the previous
+    run stopped); on SIGINT ends the batch and exits 75."""
+
+    def poll(self):
+        if self.code is None:
+            self.env.teacher_ticks -= 1
+            if self.env.teacher_ticks <= 0:
+                self.code = self.env.teacher_code
+        return self.code
+
+    def interrupt(self):
+        self.interrupted = True
+        self.code = 75
+
+
 class FakeEnv:
     def __init__(self, experiment, total=3000):
         self.experiment, self.total = experiment, total
@@ -114,6 +130,7 @@ class FakeEnv:
         self.latch_paths = []
         self.hooks = []          # callables run on every sleep: hook(clock)
         self.locks, self.trainers = [], []
+        self.teacher_ticks, self.teacher_code, self.teacher_arguments = 10, 0, []
 
     def monitors(self):
         if isinstance(self.monitors_value, Exception):
@@ -159,6 +176,11 @@ class FakeEnv:
 
     def start_trainer(self, config, lock, log):
         self.trainers.append(FakeTrainer(self, self.experiment))
+        return self.trainers[-1]
+
+    def start_teacher(self, arguments, lock, log):
+        self.teacher_arguments.append(arguments)
+        self.trainers.append(FakeTeacher(self, self.experiment))
         return self.trainers[-1]
 
 
@@ -507,6 +529,73 @@ class Checkpoints(Base):
         self.assertEqual(lab.saved_iterations(self.experiment), [10000, 11000, 12000, 13000])
 
 
+class Teacher(Base):
+    """phase9-lab.py teacher [--verify]: the same admission, stop, chunks, lock and Xid watch as a model."""
+
+    def last(self):
+        return json.loads((lab.OUT / 'teacher-last.json').read_text())
+
+    def test_yields_without_starting_when_a_display_is_lit(self):
+        self.env.monitors_value = [dict(name='DP-4', dpmsStatus=True), DARK[1]]
+        self.assertEqual(lab.teacher(env=self.env), lab.EXIT_YIELD)
+        self.assertEqual((self.env.trainers, self.env.locks), ([], []))
+        self.assertEqual(self.last()['state'], 'yield')
+
+    def test_a_display_waking_mid_run_stops_it_and_frees_the_lock(self):
+        self.env.teacher_ticks = 10 ** 6
+        self.env.hooks.append(lambda env: env.clock >= 6 and setattr(env, 'monitors_value',
+                                                                       [dict(name='DP-4', dpmsStatus=True), DARK[1]]))
+        self.assertEqual(lab.teacher(env=self.env), lab.EXIT_YIELD)
+        child = self.env.trainers[0]
+        self.assertTrue(child.interrupted and child.cleaned and not child.killed)
+        self.assertTrue(self.env.locks[0].closed)
+        self.assertLessEqual(self.env.clock, 6.0 + lab.POLL_SECONDS * 2)
+        self.assertEqual(self.last()['state'], 'yield')
+        self.assertIn('a display is lit', self.last()['detail'])
+
+    def test_done_only_when_the_child_exits_0_by_itself(self):
+        for verify, arguments in ((False, []), (True, ['--verify'])):
+            with self.subTest(verify=verify):
+                self.setUp()
+                self.assertEqual(lab.teacher(verify, env=self.env), 0)
+                self.assertEqual(self.env.teacher_arguments, [arguments])
+                self.assertEqual(self.last()['state'], 'done')
+                self.assertTrue(self.env.locks[0].closed and self.env.trainers[0].cleaned)
+
+    def test_a_non_zero_exit_is_a_failure(self):
+        for code in (1, 75, -9):     # 75 by itself is the scope's runtime cap or an outside signal, not done
+            with self.subTest(code=code):
+                self.setUp()
+                self.env.teacher_code = code
+                self.assertEqual(lab.teacher(env=self.env), 1)
+                self.assertEqual(self.last()['state'], 'failed')
+                self.assertTrue(self.env.locks[0].closed)
+
+    def test_chunks_of_fifteen_minutes_until_done(self):
+        self.env.teacher_ticks = int(lab.CHUNK_SECONDS / lab.POLL_SECONDS) + 50
+        self.assertEqual(lab.teacher(env=self.env), 0)
+        self.assertEqual(len(self.env.trainers), 2)
+        self.assertTrue(self.env.trainers[0].interrupted and not self.env.trainers[1].interrupted)
+        self.assertTrue(all(lock.closed for lock in self.env.locks))
+
+    def test_xid_is_a_fault(self):
+        self.env.teacher_ticks = 10 ** 6
+        self.env.hooks.append(lambda env: env.clock >= 6 and len(self.rows) == 1 and
+                              self.rows.append(dict(MESSAGE=XID, __CURSOR='c2')))
+        self.assertEqual(lab.teacher(env=self.env), lab.EXIT_FAULT)
+        self.assertTrue(self.env.trainers[0].killed and self.env.trainers[0].cleaned)
+        self.assertTrue(self.env.locks[0].closed)
+        self.assertEqual(self.last()['state'], 'fault')
+        self.assertTrue(all(latch.exists() for latch in self.env.latch_paths))
+
+    def test_the_real_child_runs_teacher_py_in_the_same_scope(self):
+        with mock.patch.object(lab, 'Trainer') as trainer:
+            lab.RealEnv().start_teacher(['--verify'], FakeLock(), 'log')
+        arguments, _, _, cwd = trainer.call_args.args
+        self.assertEqual(arguments, [str(lab.LAB / 'teacher.py'), '--verify'])
+        self.assertEqual(cwd, lab.LAB)
+
+
 class Measure(unittest.TestCase):
     def test_performance_is_the_median_without_the_start_up_window(self):
         text = '\n'.join(f'[iter: {i}] [performance: {v} it/s] [eta: 1:00:00]'
@@ -530,10 +619,16 @@ class Measure(unittest.TestCase):
         self.assertNotIn('Dq', lab.project('C', 10.0, flops)[0])
         self.assertIn('F', lab.project('C', 10.0, flops)[0])
 
+    def test_r_models_are_measured_only_and_leave_the_others_unchanged(self):
+        flops = dict(A=100, B=50, C=10, D=20, E=80, F=15, G=20, H=60)
+        self.assertEqual(lab.project('R1a', 7.2, flops), ({'R1a': round(100000 / 7.2 / 3600, 2)}, {'R1a': 'measured'}))
+        hours, _ = lab.project('C', 10.0, flops)
+        self.assertEqual(set(hours), {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'})
+
 
 class Models(unittest.TestCase):
-    def test_all_ten_models_have_a_config_with_their_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H'))
+    def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b'))
         for model in lab.MODELS:
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
@@ -541,8 +636,11 @@ class Models(unittest.TestCase):
         self.assertIn('type: spanf3_qat', lab.config_path('Eq').read_text())
         for model in ('Dq', 'Eq'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '300000')
-        for model in ('F', 'G', 'H'):
+        for model in ('F', 'G', 'H', 'R2', 'R1a', 'R1b'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '100000')
+        for model in ('R2', 'R1a', 'R1b'):
+            self.assertIn('type: compact_qat', lab.config_path(model).read_text())
+            self.assertEqual(lab.config_value(lab.config_path(model), 'dataroot_gt'), '[/media/SSD/IA/rpv-nn/anime/hr-redraw]')
 
 
 if __name__ == '__main__':
