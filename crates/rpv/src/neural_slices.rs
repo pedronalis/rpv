@@ -46,6 +46,9 @@ pub const SETTLE_AFTER_LATE: u32 = 3;
 /// Backstop for a frame period shorter than the plan (no run can ever have all its refreshes): this
 /// many late frames in a row, of any kind, give the network up too.
 pub const SETTLE_AFTER_ANY_LATE: u32 = 48;
+/// Paired plan: this many pairs in a row that wanted the invented picture and never showed it give
+/// the plan up; covers the cold card (about 11 pairs) and the structural late pair after an open or seek.
+pub const SETTLE_AFTER_LATE_PAIRS: u32 = 48;
 
 /// Consecutive step ranges whose summed cost stays within `budget`; a step above it is alone.
 pub fn slices(costs: &[f64], budget: f64) -> Vec<Range<usize>> {
@@ -411,6 +414,11 @@ pub struct PairedScheduler {
     late_frame: Option<u64>,
     /// The frame whose invented instant was last counted (shown or late): once per frame.
     pair_frame: Option<u64>,
+    /// The pair of the frame on screen: a refresh wanted the invented picture, one adopted it.
+    pair_asked: bool,
+    pair_got: bool,
+    /// Pairs in a row that wanted the invented picture and never showed it.
+    missed_pairs: u32,
 }
 
 impl Default for PairedScheduler {
@@ -441,17 +449,24 @@ impl PairedScheduler {
             fair_late_in_a_row: 0,
             late_frame: None,
             pair_frame: None,
+            pair_asked: false,
+            pair_got: false,
+            missed_pairs: 0,
         }
     }
-    /// As [`Scheduler::settled_late`], from restored deadlines only: late pairs never count.
+    /// As [`Scheduler::settled_late`] from restored deadlines (late pairs never feed those), or
+    /// `SETTLE_AFTER_LATE_PAIRS` missed pairs in a row: the paired plan is refused for the file.
     pub fn settled_late(&self) -> bool {
-        self.fair_late_in_a_row >= SETTLE_AFTER_LATE || self.late_in_a_row >= SETTLE_AFTER_ANY_LATE
+        self.fair_late_in_a_row >= SETTLE_AFTER_LATE
+            || self.late_in_a_row >= SETTLE_AFTER_ANY_LATE
+            || self.missed_pairs >= SETTLE_AFTER_LATE_PAIRS
     }
     /// Frames whose restored picture was shown in time, and frames shown classic.
     pub fn counts(&self) -> (u64, u64) {
         (self.done, self.late)
     }
-    /// Invented pictures shown, and invented instants that showed the frame's own picture.
+    /// Per pair, at its first refresh that wanted the invented picture: shown, or late (a later
+    /// refresh of the same pair may still show it).
     pub fn pair_counts(&self) -> (u64, u64) {
         (self.pairs_shown, self.late_pairs)
     }
@@ -516,6 +531,13 @@ impl PairedScheduler {
         self.ahead = ahead;
         let mut store = self.stores.iter().position(|h| *h == Held::Ready(frame));
         if !again {
+            // The pair of the frame before has ended: a pair that never asked leaves the count.
+            if std::mem::take(&mut self.pair_got) {
+                self.missed_pairs = 0;
+            } else if self.pair_asked {
+                self.missed_pairs += 1;
+            }
+            self.pair_asked = false;
             let fresh = std::mem::take(&mut self.fresh);
             if store.is_some() {
                 if self.late_frame != Some(frame) {
@@ -589,6 +611,8 @@ impl PairedScheduler {
                 late_pair: false,
             }
         };
+        self.pair_asked |= invented;
+        self.pair_got |= pick.adopt == Adopt::Invented;
         self.adopted = pick.adopt;
         pick
     }
@@ -1351,6 +1375,8 @@ mod paired_tests {
         late_pairs: Vec<u64>,
         invented_shown: u64,
         settled_at: Option<u64>,
+        /// The most missed pairs in a row seen.
+        most_missed: u32,
     }
 
     /// `frames` file frames at 23.976 fps on a 165 Hz output, frame ids from 1, every pair distinct:
@@ -1411,6 +1437,7 @@ mod paired_tests {
             if pick.adopt == Adopt::Invented {
                 played.invented_shown += 1;
             }
+            played.most_missed = played.most_missed.max(s.missed_pairs);
             if s.settled_late() && played.settled_at.is_none() {
                 played.settled_at = Some(k);
             }
@@ -1481,36 +1508,148 @@ mod paired_tests {
             // the slack absorbs it: no late pair after the first frame
             assert!(p.late_pairs.iter().all(|&f| f <= 2), "{:?}", p.late_pairs);
         }
-        // one slice lost in five (0.80 slices a refresh, 0.87 needed): late pairs appear, the
-        // late frame counters do not move, nothing is read after being overwritten
+    }
+
+    #[test]
+    fn a_slice_lost_every_five_refreshes_is_late_at_every_first_refresh_and_does_not_settle() {
+        // 0.80 slices a refresh, 0.87 needed: the restored counters never settle; the invented
+        // picture is late at each pair's first asking refresh but often adopted later in the half
         let (s, p) = play(4, 200, |r| r % 5 == 4, None);
         eprintln!(
-            "6 slices, one lost in 5: late {:?}, late pairs {}, settled {:?}",
+            "6 slices, one lost in 5: most missed {}, invented refreshes {}, late {:?}, late pairs {}, settled {:?}",
+            p.most_missed,
+            p.invented_shown,
             p.late,
             p.late_pairs.len(),
             p.settled_at
         );
         assert!(p.late_pairs.len() > 10, "{:?}", s.pair_counts());
+        assert!(
+            s.fair_late_in_a_row < SETTLE_AFTER_LATE && s.late_in_a_row < SETTLE_AFTER_ANY_LATE
+        );
+        assert!(
+            p.invented_shown > 0 && p.most_missed < SETTLE_AFTER_LATE_PAIRS,
+            "{}",
+            p.most_missed
+        );
         assert!(!s.settled_late());
     }
 
     #[test]
-    fn a_run_slower_than_a_frame_misses_every_invented_picture_and_does_not_settle() {
-        // 8 slices a run against 6.88 refreshes a frame. Open question for step 5b: with the
-        // counters of `Scheduler` (late pairs left out) this never settles, because a restored
-        // miss falls back to one frame ahead and the next frames are in time again; every
-        // invented picture is late. The shadow model still checks every read.
+    fn a_cold_stretch_of_eleven_late_pairs_never_settles_and_the_count_goes_back_to_0() {
+        // a slice lost in five over the first 11 frames, then a warm card
+        let cold = (11.0 * 1001.0 / 24000.0 * 165.0) as u64;
+        let (s, p) = play(4, 200, |r| r < cold && r % 5 == 4, None);
+        eprintln!(
+            "cold: most missed {}, now {}",
+            p.most_missed, s.missed_pairs
+        );
+        assert!(p.most_missed >= 9, "{}", p.most_missed);
+        assert_eq!(p.settled_at, None);
+        assert_eq!(s.missed_pairs, 0);
+    }
+
+    #[test]
+    fn a_run_slower_than_a_frame_shows_some_invented_pictures_late_in_their_half_and_does_not_settle()
+     {
+        // 8 slices a run against 6.88 refreshes a frame: the restored counters never settle (a
+        // miss falls back to one frame ahead). The first asking refresh of every pair is late, but
+        // the invented picture often lands before the half frame ends and is adopted there, which
+        // sets the missed pair count back to 0: it never passes 9. The shadow checks every read.
         let (s, p) = play(6, 200, |_| false, None);
         eprintln!(
-            "8 slices: settled at {:?}, counts {:?}, pairs {:?}",
+            "8 slices: settled at {:?}, most missed {}, invented refreshes {}, counts {:?}, pairs {:?}",
             p.settled_at,
+            p.most_missed,
+            p.invented_shown,
             s.counts(),
             s.pair_counts()
         );
         assert_eq!(p.settled_at, None);
+        assert!(p.most_missed < SETTLE_AFTER_LATE_PAIRS, "{}", p.most_missed);
+        assert!(p.invented_shown > 0);
+        assert!(
+            s.fair_late_in_a_row < SETTLE_AFTER_LATE && s.late_in_a_row < SETTLE_AFTER_ANY_LATE
+        );
         let (done, late) = s.counts();
         assert!(done > 150 && late > 10, "{done} done, {late} late");
-        assert_eq!(s.pair_counts().0, 0, "no invented picture is ever in time");
+        assert_eq!(
+            s.pair_counts().0,
+            0,
+            "no invented picture is in time at its first refresh"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum P {
+        Missed,
+        Shown,
+        /// A cut or a duplicate: no refresh asks for the invented picture.
+        NoAsk,
+    }
+
+    /// One frame per entry, its restored picture always in time (the restored counters stay 0):
+    /// a refresh without the invented picture, then one that asks for it.
+    fn pairs(s: &mut PairedScheduler, first: u64, script: &[P]) -> u64 {
+        let mut f = first;
+        for &p in script {
+            s.stores[0] = Held::Ready(f);
+            s.frame(f, [Some(f + 1), Some(f + 2)], false, false, 0, R);
+            if matches!(p, P::Shown) {
+                s.invented = Held::Ready(f);
+            }
+            s.frame(
+                f,
+                [Some(f + 1), Some(f + 2)],
+                !matches!(p, P::NoAsk),
+                false,
+                0,
+                R,
+            );
+            f += 1;
+        }
+        // the next frame ends the last pair
+        s.stores[0] = Held::Ready(f);
+        s.frame(f, [Some(f + 1), Some(f + 2)], false, false, 0, R);
+        f
+    }
+
+    #[test]
+    fn forty_seven_missed_pairs_one_shown_forty_seven_missed_never_settle() {
+        let mut s = PairedScheduler::new();
+        let mut script = vec![P::Missed; 47];
+        script.push(P::Shown);
+        script.extend([P::Missed; 47]);
+        pairs(&mut s, 1, &script);
+        assert_eq!(s.missed_pairs, 47);
+        assert!(!s.settled_late());
+        pairs(&mut s, 200, &[P::Missed]);
+        assert!(s.settled_late(), "the 48th in a row settles");
+    }
+
+    #[test]
+    fn cuts_and_duplicates_between_missed_pairs_neither_count_nor_reset() {
+        let mut s = PairedScheduler::new();
+        let next = pairs(&mut s, 1, &[P::Missed; 30]);
+        let next = pairs(&mut s, next, &[P::NoAsk; 20]);
+        assert_eq!(s.missed_pairs, 30);
+        pairs(&mut s, next, &[P::Missed; 17]);
+        assert_eq!(s.missed_pairs, 47);
+        assert!(!s.settled_late());
+        pairs(&mut s, 500, &[P::NoAsk, P::Missed]);
+        assert!(s.settled_late());
+    }
+
+    #[test]
+    fn a_seek_starts_the_missed_pair_count_again() {
+        let mut s = PairedScheduler::new();
+        pairs(&mut s, 1, &[P::Missed; 40]);
+        assert_eq!(s.missed_pairs, 40);
+        s.reset();
+        assert_eq!(s.missed_pairs, 0);
+        pairs(&mut s, 1000, &[P::Missed; 40]);
+        assert_eq!(s.missed_pairs, 40);
+        assert!(!s.settled_late());
     }
 
     #[test]
