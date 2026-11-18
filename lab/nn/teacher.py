@@ -1,7 +1,7 @@
 """Redraw target: every clean tile of anime/hr redrawn by the public Real-ESRGAN anime network, back at 512x512.
 
     teacher.py [--root R] [--weights W]     generate what is missing in R/anime/hr-redraw, then record it in the manifest
-    teacher.py --verify [N]                 recompute N seeded tiles (default 10) and compare with the files
+    teacher.py --verify [N] [--seed S]      recompute N tiles drawn with seed S (default 10, 0) and compare
 
 Recipe per tile: coded Y'CbCr -> BT.709 limited-range RGB, realesr-animevideov3 (SRVGGNetCompact 64x16, 4x, BSD-3)
 in fp32, clip to [0, 1], mean of each 4x4 block, back to coded Y'CbCr (same PNG layout as anime/hr).
@@ -91,7 +91,10 @@ def write_tile(path, ycc):
     ok, data = cv2.imencode(".png", np.ascontiguousarray(ycc[..., ::-1]), [cv2.IMWRITE_PNG_COMPRESSION, 3])
     assert ok, path
     part = path.with_name(path.name + ".part")
-    part.write_bytes(data.tobytes())
+    with open(part, "wb") as file:   # fsync first: a reset after the rename of a new name can leave 0 bytes on ext4
+        file.write(data.tobytes())
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(part, path)
     return len(data)
 
@@ -101,6 +104,11 @@ def redraw(net, tiles, device):
     with torch.inference_mode():
         y = torch.nn.functional.avg_pool2d(net(x).clamp(0, 1), SCALE)
     return [lab_eval.rgb_to_ycc(r) for r in y.permute(0, 2, 3, 1).float().cpu().numpy()]
+
+
+def present(path):
+    """A 0-byte file is what a reset can leave behind: it counts as missing and is redrawn."""
+    return path.exists() and path.stat().st_size > 0
 
 
 def tree_bytes(root):
@@ -120,7 +128,7 @@ def generate(root, weights):
         stale.unlink()
     manifest = json.loads((root / "manifest.json").read_text())
     names = sorted(p.name for p in hr.iterdir() if p.suffix == ".png")
-    todo = [n for n in names if not (out / n).exists()]
+    todo = [n for n in names if not present(out / n)]
     teacher_sha = sha256(weights)
     recorded = manifest.get("hr_redraw", {}).get("teacher_sha256")
     if recorded not in (None, teacher_sha):
@@ -153,7 +161,7 @@ def generate(root, weights):
                 print(f"{len(names) - len(todo) + done}/{len(names)} tiles, {rate:.2f} tiles/s, "
                       f"{(len(todo) - done) / rate / 60:.1f} min left", flush=True)
                 shown = now
-    missing = [n for n in names if not (out / n).exists()]
+    missing = [n for n in names if not present(out / n)]
     if missing:
         raise SystemExit(f"{len(missing)} tiles still missing, first {missing[0]}")
     manifest = json.loads((root / "manifest.json").read_text())
@@ -165,7 +173,7 @@ def generate(root, weights):
     return 0
 
 
-def verify(root, weights, count):
+def verify(root, weights, count, seed=0):
     entry = json.loads((root / "manifest.json").read_text()).get("hr_redraw")
     if not entry:
         print("VERIFY FAIL: no hr_redraw entry in the manifest")
@@ -178,8 +186,8 @@ def verify(root, weights, count):
     device = device_of()
     net = load_teacher(weights, device)
     worst, differing = 0, 0
-    for name in random.Random(0).sample(names, min(count, len(names))):
-        if not (out / name).exists():
+    for name in random.Random(seed).sample(names, min(count, len(names))):
+        if not present(out / name):
             print(f"VERIFY FAIL: {name} missing")
             return 1
         diff = np.abs(redraw(net, [read_tile(hr / name)], device)[0].astype(np.int16) - read_tile(out / name).astype(np.int16))
@@ -194,10 +202,11 @@ def main(argv):
     ap.add_argument("--root", type=Path, default=ROOT)
     ap.add_argument("--weights", type=Path)
     ap.add_argument("--verify", type=int, nargs="?", const=10)
+    ap.add_argument("--seed", type=int, default=0, help="--verify's draw; another seed checks other tiles")
     a = ap.parse_args(argv)
     weights = a.weights or a.root / WEIGHTS
     if a.verify is not None:
-        return verify(a.root, weights, a.verify)
+        return verify(a.root, weights, a.verify, a.seed)
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda n, _frame: STOP.append(n))
     return generate(a.root, weights)

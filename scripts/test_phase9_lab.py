@@ -588,6 +588,12 @@ class Teacher(Base):
         self.assertEqual(self.last()['state'], 'fault')
         self.assertTrue(all(latch.exists() for latch in self.env.latch_paths))
 
+    def test_status_shows_the_teacher_state(self):
+        self.assertEqual(lab.teacher(env=self.env), 0)
+        with mock.patch.object(lab, 'MODELS', ()), mock.patch('builtins.print') as shown:
+            lab.status(self.env)
+        self.assertIn('teacher:', [call.args[0] for call in shown.call_args_list])
+
     def test_the_real_child_runs_teacher_py_in_the_same_scope(self):
         with mock.patch.object(lab, 'Trainer') as trainer:
             lab.RealEnv().start_teacher(['--verify'], FakeLock(), 'log')

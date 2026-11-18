@@ -545,6 +545,8 @@ def status(env=None):
         good = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
         last = OUT / f'{model}-last.json'
         print(f'{model}: {good}/{total}', last.read_text() if last.exists() else '')
+    if (OUT / 'teacher-last.json').exists():
+        print('teacher:', (OUT / 'teacher-last.json').read_text())
     try:
         reason = unavailable(env) or 'GPU free for the lab'
     except GpuFault as fault:

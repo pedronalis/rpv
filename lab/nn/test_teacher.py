@@ -156,6 +156,26 @@ class Generate(Base):
         self.assertEqual(self.read_manifest()["total_bytes"], self.manifest["total_bytes"])   # the rest is kept
         self.assertFalse(list(self.root.glob("*.part")))
 
+    def test_a_zero_byte_tile_left_by_a_reset_is_redrawn_before_the_manifest_entry(self):
+        self.assertEqual(self.run_main(), 0)
+        path = self.root / "anime/hr-redraw" / self.names[1]
+        good = path.read_bytes()
+        self.manifest = self.read_manifest()
+        del self.manifest["hr_redraw"]
+        self.write_manifest()
+        path.write_bytes(b"")
+        self.assertNotEqual(self.run_main("--verify", str(TILES)), 0)
+        with mock.patch.object(teacher, "redraw", side_effect=RuntimeError("reset")):
+            with self.assertRaises(RuntimeError):     # it is not skipped as present
+                self.run_main()
+        self.assertNotIn("hr_redraw", self.read_manifest())
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(path.read_bytes(), good)
+        self.assertEqual(self.read_manifest()["hr_redraw"]["bytes"],
+                         sum((self.root / "anime/hr-redraw" / n).stat().st_size for n in self.names))
+        path.write_bytes(b"")
+        self.assertEqual(prep.verify(), 1)
+
     def test_stale_temporaries_are_removed_at_start(self):
         out = self.root / "anime/hr-redraw"
         out.mkdir()
@@ -190,6 +210,15 @@ class Verify(Base):
         ycc[10, 10, 0] = (int(ycc[10, 10, 0]) + 5) % 256
         write_ycc(path, ycc)
         self.assertEqual(self.run_main("--verify", str(TILES)), 1)
+
+    def test_the_seed_draws_other_tiles(self):
+        self.assertEqual(self.run_main(), 0)
+        drawn = []
+        with mock.patch.object(teacher, "read_tile", side_effect=lambda path: drawn.append(path.name) or
+                               cv2.imread(str(path), cv2.IMREAD_COLOR)[..., ::-1]):
+            for seed in ("0", "1"):
+                self.assertEqual(self.run_main("--verify", "2", "--seed", seed), 0)
+        self.assertNotEqual(drawn[:4], drawn[4:])
 
     def test_a_different_teacher_fails(self):
         self.assertEqual(self.run_main(), 0)

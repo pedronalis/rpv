@@ -374,7 +374,7 @@ def verify():
         problems.append(f"bytes {total} (+ {redraw} hr-redraw) vs manifest {manifest['total_bytes']} / "
                         f"ceiling {manifest['ceiling_bytes']}")
     if "hr_redraw" in manifest:
-        have = set(os.listdir(REDRAW)) if REDRAW.exists() else set()
+        have = {f for f in os.listdir(REDRAW) if os.path.getsize(REDRAW / f)} if REDRAW.exists() else set()  # 0 bytes: a reset
         if len(have) != manifest["tiles"] or have != expected["hr"] or redraw != manifest["hr_redraw"]["bytes"]:
             problems.append(f"hr-redraw: {len(have)} files for {manifest['tiles']} tiles, {redraw} bytes vs "
                             f"{manifest['hr_redraw']['bytes']}")
