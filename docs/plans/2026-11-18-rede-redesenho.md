@@ -1,0 +1,46 @@
+# Rede do player que imita o redesenho
+
+Objetivo: a rede pequena do player passa a treinar para ficar igual ao **redesenho do Blu-ray limpo** (Real-ESRGAN de anime como professor de laboratório), partindo do arquivo comprimido. Piloto de três redes, voto às cegas do Pedro, e só então treino longo e player.
+
+Aprovado pelo Pedro em 18/11: ~4 h de placa para as etapas 1 e 2 (telas apagadas, cedendo ao uso do PC), professor público só no laboratório, teto de agentes US$ 25 para este plano, Opus executa o código e uma revisão do Opus confere a geração do alvo. Treino longo (etapa 4) e player (etapa 5) pedem novo sim.
+
+Código do laboratório na `feat/restauro2-lab` (`~/dev/worktrees/rpv-restauro2-lab`, ponta 1ce6bed no início). Regras de `AGENTS.md` valem inteiras. Estado anterior: `handoff.md`, seção "Restauração nível 2" (notas de 18/11).
+
+## Contratos
+
+- **Professor:** `realesr-animevideov3.pth` (SRVGGNetCompact, 64 canais, 16 blocos, 4×, BSD-3). Copiar de `~/dev/worktrees/rpv-imagem3/target/imagem3/redesenho/models/resr/` para `/media/SSD/IA/rpv-nn/teacher/` com SHA-256 registrado no manifesto. Definição da rede já escrita em `target/phase9/lab/vote2.py` (classe `SRVGG`). Só laboratório; nunca exportado para `.rpvnn`.
+- **Alvo:** `/media/SSD/IA/rpv-nn/anime/hr-redraw/<mesmo nome>.png` = professor aplicado ao recorte limpo de `anime/hr` (512×512; o PNG guarda Y'CbCr codificado, R=Y', G=Cb, B=Cr; vira RGB pela matriz BT.709 limitada de `eval.py::ycc_to_rgb`), saída 2048×2048 reduzida 4× por área para 512×512, convertida de volta por `eval.py::rgb_to_ycc` e gravada em 8 bits **no mesmo formato de `anime/hr`** (mesma ordem de canais). As entradas continuam `anime/lq1x` e `anime/lq2x`. Um alvo serve às redes 1× e 2×.
+- **Redes do piloto** (todas com a simulação de 8 bits de `lab/nn/qat.py` desde o início, 100 mil iterações, mesmas perdas de hoje: Charbonnier 1,0 + MS-SSIM 0,1, sem GAN):
+
+| Rede | Arquitetura | Parte de | Tempo no motor em 8 bits |
+|---|---|---|---|
+| R2 | `compact_qat`, 2×, 32 canais, 8 convoluções | Dq 300 mil | 9,6 ms em 720p (medido) |
+| R1a | `compact_qat`, 1×, 16 canais, 6 convoluções | C 100 mil | 4,4 ms em 1080p (medido) |
+| R1b | `compact_qat`, 1×, 24 canais, 6 convoluções | F 100 mil | não medido; medir na etapa 3 |
+
+- **Reaproveitar:** `scripts/phase9-lab.py` (guarda: telas apagadas, pedaços com checkpoint, latch de Xid), `target/phase9/lab/night.sh` (fila), `lab/nn/eval.py` e os arneses `target/phase9/lab/eval_panels.py` e `vote2.py`, `build_page.py` da `rpv-imagem3` (formato de voto aprovado: dois recortes por linha em 3×).
+- **Régua do piloto:** o voto do Pedro. Número de apoio: PSNR-Y da rede em 8 bits contra a saída do professor nos episódios de fora, e o tremor em 120 quadros.
+
+## Etapas
+
+- [ ] 1. 🔍 **Alvo do redesenho.** `lab/nn/teacher.py`: gera `hr-redraw` pela guarda do laboratório, em pedaços, pulando o que já existe; grava contagem e hash do professor no manifesto; `--verify` recalcula 10 recortes sorteados. Teste sem placa com pesos aleatórios pequenos. Prova: 10.803 arquivos, `--verify` igual, teste verde, teto de 25 GB respeitado (hoje 7,1 GB; o alvo soma ~2 GB). Custo: ~30 min de placa (medir no primeiro pedaço e avisar se passar de 1 h), sem PC parado.
+- [ ] 2. **Piloto.** Configs `R2.yml`, `R1a.yml`, `R1b.yml` (cópias de `Dq.yml`, `C.yml`, `F.yml` com `dataroot_gt` no alvo novo). Fumaça de 500 iterações da R1a. Fila pela `night.sh` com `R2 R1a R1b`. Prova: três `*-last.json` com `done iteration 100000`, sem linha `FAIL`. Custo: ~3 h 20 de placa com telas apagadas.
+- [ ] 3. **Avaliação e voto** (sessão principal, CPU, sem agente). Arnês com o painel do professor nos episódios de fora; página com linhas "rede × hoje" e "rede × redesenho" em meio tamanho (2×) e em 1080p (1×), x264 CRF 28 e 32. Tempo da R1b no motor (`rpv-nn-check model`, ~10 min de placa com tela acesa, pela guarda). Prova: relatório, captura da página conferida, voto do Pedro guardado. Custo: ~2 h de CPU.
+- [ ] 4. **Treino longo.** Só as redes que o voto aprovar, pelas horas que o Pedro aprovar (medido: 100 mil ≈ 1 h 10 a 1 h 25; 1 milhão ≈ 12 a 14 h por rede). Prova: avaliação final e nova página.
+- [ ] 5. **Player.** Pesos exportados em 8 bits e as etapas 9 a 11 do plano `2026-11-15-restauro-nivel-2.md` (rede ligada no player de uso diário, grão medido depois da rede num título granulado, ritmo de 120 s no Hyprland isolado, teste final com o Pedro). Fora do teto deste plano; orçar depois do voto.
+
+Portão de cada etapa de código: árvore commitada, `cargo`/`uv` pela `scripts/cpu-proof-guard.py --heavy`, testes do laboratório verdes.
+
+## Riscos
+
+- A rede 1× de 16 canais pode não ter capacidade para o redesenho. O voto da etapa 3 decide antes do treino longo.
+- O professor redesenha quadro a quadro e pode tremer; o aluno herda. Medir o tremor em 120 quadros e olhar 10 s no player antes de instalar.
+- A borda de cada recorte (uns 17 px) sai do professor com preenchimento artificial. Aceito no piloto; se aparecer costura, o treino longo corta a borda do alvo.
+- O professor apaga grão e textura fina própria da animação. A proteção de grão vem depois da rede; conferir num título granulado antes de instalar.
+- Disco `/media/SSD` com 71 GB livres: o alvo soma ~2 GB.
+
+## Decisões
+
+Tomadas: professor = Real-ESRGAN de anime (10 de 10 no voto do redesenho, 6 de 6 em 18/11); alvo = redesenho do recorte limpo, não do comprimido; arquiteturas planas `compact` (as SPANF3 perdem mais da metade do ganho em 8 bits); piloto curto e voto antes do treino longo; uma página de voto cobrindo 720p e 1080p.
+
+Descartadas: rodar o professor no player (10 a 20 vezes o tempo do quadro); treino longo com o alvo de fidelidade (perdeu do redesenho em 6 de 6); AnimeJaNai como professor (licença não comercial, e perdeu para o Real-ESRGAN no primeiro voto do redesenho); devolver grão como frente própria (voto do grão sem preferência clara).
