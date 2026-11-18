@@ -32,7 +32,7 @@ const SAMPLES: [sample::SampleKey; 15] = [
     (3, 1, false, false),
 ];
 
-const SHADERS: [&str; 7] = [
+const SHADERS: [&str; 8] = [
     "conv",
     "shuffle",
     "unshuffle",
@@ -40,6 +40,7 @@ const SHADERS: [&str; 7] = [
     "concat",
     "quant",
     "concatq",
+    "bundle",
 ];
 
 /// SPIR-V 1.6 is what makes naga emit OpSDot (`dot4I8Packed`) instead of its polyfill.
@@ -89,7 +90,7 @@ fn main() {
         .unwrap();
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
-    // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
+    // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
     // `xN` the split-output form with N output quads per invocation; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
@@ -113,6 +114,13 @@ fn main() {
         }
         if words.contains(&"res") {
             epis.extend([variant::Epi::Res, variant::Epi::ResF]);
+        }
+        // `lrelu`: the leaky ReLU of a bundle part, and with `res` its residual tail with the int8 skip.
+        if words.contains(&"lrelu") {
+            epis.push(variant::Epi::Lrelu);
+            if words.contains(&"res") {
+                epis.push(variant::Epi::ResL);
+            }
         }
         for epi in epis {
             for (fout, pout) in [(true, false), (false, true), (true, true)] {

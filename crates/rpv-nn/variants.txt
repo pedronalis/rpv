@@ -1,11 +1,11 @@
 48 48 3
 48 48 1 attn
 192 48 1
-32 32 3 prelu res
+32 32 3 prelu res lrelu
 32 32 1 attn
 128 32 1
 32 48 3
-16 16 3 prelu
+16 16 3 prelu lrelu
 16 3 3
 32 12 3
 40 40 3
@@ -17,25 +17,26 @@
 12 40 3 f
 3 16 3 f prelu
 3 32 3 f prelu
+3 16 3 f s2 lrelu
 16 16 2
-16 96 3 s2 x1
-96 192 3 s2 x1
-192 192 3 x1 res
+16 96 3 s2 x1 lrelu
+96 192 3 s2 x1 lrelu
+192 192 3 x1 res lrelu
 192 208 2 x1
-28 64 3 s2 x1
-64 128 3 s2 x4
-128 128 3 x4 res
+28 64 3 s2 x1 lrelu
+64 128 3 s2 x4 lrelu
+128 128 3 x4 res lrelu
 128 208 2 x4
-28 48 3 s2 x1
-48 96 3 s2 x1
-96 96 3 x4 res
+28 48 3 s2 x1 lrelu
+48 96 3 s2 x1 lrelu
+96 96 3 x4 res lrelu
 96 208 2 x4
-28 32 3 s2
-32 64 3 s2 x4
-64 64 3 x4 res
+28 32 3 s2 lrelu
+32 64 3 s2 x4 lrelu
+64 64 3 x4 res lrelu
 64 208 2 x4
-28 16 3 s2
-16 32 3 s2
+28 16 3 s2 lrelu
+16 32 3 s2 lrelu
 32 208 2 x4
 16 96 3 f s2 x1
 28 64 3 f s2 x1

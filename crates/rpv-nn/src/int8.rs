@@ -1,6 +1,6 @@
 //! How the int8 path runs a model: which convolutions use a packed variant, which ReLU is fused into one, and in
 //! which forms (float, packed int8) each value exists. A value exists in a form only when something reads it so.
-use crate::{Activation, ConvRole, Model, Op, Operand, Result, inv, variant::Epi, variant::Key};
+use crate::{Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant::Epi, variant::Key};
 
 /// Base shapes `(cin, cout, k, stride)` with a variant (`variants.txt`, the file `build.rs` compiles): the packed ones, and
 /// the ones of a first convolution (a line with `f`).
@@ -48,12 +48,15 @@ pub(crate) struct Tail {
     pub sources: [usize; 2],
     /// Prelu: the two `Mul` nodes whose constants it applies.
     pub consts: [usize; 2],
+    /// Lrelu, ResL: the slope's float32 bits.
+    pub slope: u32,
 }
 
 const NO_TAIL: Tail = Tail {
     epi: Epi::None,
     sources: [0; 2],
     consts: [0; 2],
+    slope: 0,
 };
 
 pub(crate) struct Forms {
@@ -77,6 +80,9 @@ pub(crate) struct Forms {
     pub absent: Vec<bool>,
     /// Per node: the value the node's step writes as its result (the tail's last value when fused).
     pub result: Vec<usize>,
+    /// Per node: an `Add` with the int8 skip of a bundle part (`residual_skip` "int8", int8 path): the operand
+    /// that is `h` (0 or 1) and the activation scale `h` is quantised with.
+    pub skip: Vec<Option<(usize, f32)>>,
 }
 
 /// Channels of every value.
@@ -114,6 +120,7 @@ impl Forms {
             packed: vec![None; n + 1],
             absent: vec![false; n + 1],
             result: (0..n).map(|i| i + 1).collect(),
+            skip: vec![None; n],
         }
     }
 
@@ -149,8 +156,9 @@ impl Forms {
                 unreachable!()
             };
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
+            // A bundle part's output convolution runs a variant too (no other model's does).
             let plain = use_variants
-                && i + 1 != model.output
+                && (i + 1 != model.output || model.bundle)
                 && (stride == 1 || stride == 2)
                 && dilation == 1
                 && groups == 1
@@ -158,12 +166,34 @@ impl Forms {
             f.variant[i] = plain
                 && match role {
                     ConvRole::Quantised => {
-                        input != 0 && cin.is_multiple_of(4) && shapes.contains(&shape)
+                        (input != 0 || model.input_codes)
+                            && cin.is_multiple_of(4)
+                            && shapes.contains(&shape)
                     }
                     ConvRole::FirstFloat => first_shapes.contains(&shape),
                     ConvRole::Copy => false,
                 };
             f.fin[i] = f.variant[i] && role == ConvRole::FirstFloat;
+        }
+        // The int8 skip (FORMAT, "RIFE bundle"): `Add(y, h)` (either order) with `y` a quantised convolution of `h`
+        // adds the codes of `h` that convolution read, times its activation scale.
+        if model.residual_skip == Some(Skip::Int8) {
+            let roles = model.conv_roles();
+            let quantised = |c: usize| roles.iter().any(|&(r, role)| r == c && role == ConvRole::Quantised);
+            for (j, node) in model.nodes.iter().enumerate() {
+                let (Op::Add, [Operand::Value(x), Operand::Value(y)]) = (&node.op, &node.inputs[..]) else {
+                    continue;
+                };
+                for (conv_out, other, at) in [(*x, *y, 1), (*y, *x, 0)] {
+                    if conv_out > 0
+                        && quantised(conv_out - 1)
+                        && model.nodes[conv_out - 1].inputs[0] == Operand::Value(other)
+                    {
+                        f.skip[j] = Some((at, model.nodes[conv_out - 1].int8.expect("parse checks the scale")));
+                        break;
+                    }
+                }
+            }
         }
         // The scale of a packed value: every variant that reads it must agree.
         for (i, node) in model.nodes.iter().enumerate() {
@@ -195,6 +225,10 @@ impl Forms {
         };
         let relu = |j: usize| match (&model.nodes[j].op, &model.nodes[j].inputs[..]) {
             (Op::Act(Activation::Relu), [Operand::Value(a)]) => Some(*a),
+            _ => None,
+        };
+        let lrelu = |j: usize| match (&model.nodes[j].op, &model.nodes[j].inputs[..]) {
+            (Op::Act(Activation::Lrelu(slope)), [Operand::Value(a)]) => Some((*a, *slope)),
             _ => None,
         };
         for i in 0..n {
@@ -253,6 +287,7 @@ impl Forms {
                             epi: Epi::Prelu,
                             sources: [0; 2],
                             consts: [m0, m1],
+                            slope: 0,
                         },
                         &[m0, r0, r1, m1, add],
                         &[v, m0 + 1, r0 + 1, m1 + 1, r1 + 1],
@@ -261,32 +296,35 @@ impl Forms {
                     continue;
                 }
             }
-            // Residual: `Add(y, h)` with `h` this convolution's own input (same shape), then `Act relu`; `h` is read
-            // packed (the convolution's input) or, with RPV_NN_SKIP_FLOAT=1 (timing), as a float tensor.
-            if let Some(j) = only(v)
+            // Residual (a bundle part with `residual_skip` only; no other model folds it): `Add(y, h)` with `h` this
+            // convolution's own input (same shape), then `Act relu` or `lrelu`; `h` is read packed (the codes the
+            // convolution read, "int8") or as a float tensor ("float", ReLU only).
+            if let Some(skip) = model.residual_skip
+                && let Some(j) = only(v)
                 && matches!(model.nodes[j].op, Op::Add)
                 && let [Operand::Value(x), Operand::Value(y)] = model.nodes[j].inputs[..]
                 && let Operand::Value(h) = model.nodes[i].inputs[0]
                 && ((x == v && y == h) || (y == v && x == h))
                 && let Some(r) = only(j + 1)
-                && relu(r) == Some(j + 1)
                 && r + 1 != model.output
                 && !fin
                 && cin == cout
                 && stride == 1
             {
-                let epi = if std::env::var_os("RPV_NN_SKIP_FLOAT").is_some_and(|x| x == "1") {
-                    Epi::ResF
-                } else {
-                    Epi::Res
+                let (epi, slope) = match (skip, relu(r), lrelu(r)) {
+                    (Skip::Int8, Some(a), _) if a == j + 1 => (Epi::Res, 0),
+                    (Skip::Float, Some(a), _) if a == j + 1 => (Epi::ResF, 0),
+                    (Skip::Int8, _, Some((a, s))) if a == j + 1 => (Epi::ResL, s),
+                    _ => (Epi::None, 0),
                 };
-                if has_variant(shape, fin, epi) {
+                if epi != Epi::None && has_variant(shape, fin, epi) {
                     fold(
                         &mut f,
                         Tail {
                             epi,
                             sources: [h, h],
                             consts: [0; 2],
+                            slope,
                         },
                         &[j, r],
                         &[v, j + 1],
@@ -302,6 +340,19 @@ impl Forms {
                         &mut f,
                         Tail {
                             epi: Epi::Relu,
+                            ..NO_TAIL
+                        },
+                        &[j],
+                        &[v],
+                        j,
+                    );
+                }
+                Op::Act(Activation::Lrelu(slope)) if has_variant(shape, fin, Epi::Lrelu) => {
+                    fold(
+                        &mut f,
+                        Tail {
+                            epi: Epi::Lrelu,
+                            slope,
                             ..NO_TAIL
                         },
                         &[j],
@@ -335,6 +386,7 @@ impl Forms {
                                 epi: Epi::Attn,
                                 sources: [a, b],
                                 consts: [0; 2],
+                                slope: 0,
                             },
                             &[j, s - 1, m],
                             &[v, j + 1, s],
@@ -389,6 +441,14 @@ impl Forms {
             f.float[v] = !f.absent[v]
                 && !(v > 0 && f.concat_packed[v - 1])
                 && (!by_variant || v == model.output || rs.is_empty() || float_read[v]);
+        }
+        // An int8-codes input read packed is the plan's input itself (the caller writes the codes packed); nothing
+        // packs it on the device, so it cannot also be read as float.
+        if model.input_codes && f.packed[0].is_some() {
+            if float_read[0] {
+                return Err(inv("an int8-codes input is read both packed and as float"));
+            }
+            f.float[0] = false;
         }
         Ok(f)
     }

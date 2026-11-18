@@ -50,6 +50,8 @@ fn inv(m: impl Into<String>) -> Error {
 pub enum Activation {
     Relu,
     Tanh,
+    /// Leaky ReLU (bundle parts): `x > 0 ? x : x slope`, the slope's float32 bits.
+    Lrelu(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +109,19 @@ pub struct Model {
     pub(crate) output: usize,
     /// The header has an `int8` key (the file has an int8 form).
     pub(crate) has_int8: bool,
+    /// `domain` "bundle-part" (`lab/nn/FORMAT.md`, "RIFE bundle"): the output convolution may run a variant.
+    pub(crate) bundle: bool,
+    /// `input_form` "int8-codes": the input holds int8 codes, no convolution counts as the first.
+    pub(crate) input_codes: bool,
+    /// `residual_skip` of a bundle part (None: no key, the residual add is not fused).
+    pub(crate) residual_skip: Option<Skip>,
+}
+
+/// What the residual add of a bundle part adds: the float `h`, or the int8 codes of `h` the convolution read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skip {
+    Float,
+    Int8,
 }
 
 /// How the int8 simulation treats a `Conv2d` (`int8_plan` in `lab/nn/rpvnn.py`).
@@ -194,7 +209,12 @@ impl Model {
             field(&h, key).map_err(|_| inv(format!("header key {key} missing")))?;
         }
         let scale = uint(&h, "scale").map_err(|_| inv("scale is not an integer"))?;
-        if text(&h, "domain")? != "ycbcr444-coded" || !(1..=2).contains(&scale) {
+        let bundle = match text(&h, "domain")? {
+            "ycbcr444-coded" => false,
+            "bundle-part" => true,
+            _ => return Err(inv("unsupported domain or scale")),
+        };
+        if !(1..=2).contains(&scale) {
             return Err(inv("unsupported domain or scale"));
         }
         let (inputs, outputs) = (names(&h, "inputs")?, names(&h, "outputs")?);
@@ -218,6 +238,29 @@ impl Model {
             Some(Value::Object(o)) => Some(o),
             Some(_) => return Err(inv("int8 is not an object")),
         };
+        // The keys only a bundle part reads (any other file ignores them, as it always did).
+        let (mut input_codes, mut residual_skip) = (false, None);
+        if bundle {
+            if scale != 1 || crop_to_scale {
+                return Err(inv("bundle part: scale must be 1 and crop_to_scale false"));
+            }
+            input_codes = match h.get("input_form").map(Value::as_str) {
+                None | Some(Some("float")) => false,
+                Some(Some("int8-codes")) => true,
+                _ => return Err(inv("bundle part: unknown input_form")),
+            };
+            if input_codes && (int8.is_none() || !input_channels.is_multiple_of(4)) {
+                return Err(inv(
+                    "bundle part: int8-codes input needs the int8 key and a multiple of 4 input channels",
+                ));
+            }
+            residual_skip = match h.get("residual_skip").map(Value::as_str) {
+                None => None,
+                Some(Some("float")) => Some(Skip::Float),
+                Some(Some("int8")) => Some(Skip::Int8),
+                _ => return Err(inv("bundle part: unknown residual_skip")),
+            };
+        }
 
         // Constant tensors, in file order.
         let mut entries: Vec<&Value> = field(&h, "tensors")?
@@ -392,6 +435,16 @@ impl Model {
                     let a = match text(op, "kind")? {
                         "relu" => Activation::Relu,
                         "tanh" => Activation::Tanh,
+                        "lrelu" => {
+                            let slope = match op.get("slope") {
+                                Some(v @ Value::Number(_)) => v.as_f64().unwrap_or(f64::NAN),
+                                _ => f64::NAN,
+                            };
+                            if !(slope.is_finite() && slope > 0.0 && slope < 1.0) {
+                                return Err(inv("Act lrelu: slope is not a number in (0, 1)"));
+                            }
+                            Activation::Lrelu((slope as f32).to_bits())
+                        }
                         _ => return Err(inv("Act: unknown kind")),
                     };
                     (Op::Act(a), first)
@@ -466,6 +519,9 @@ impl Model {
             input_channels,
             output,
             has_int8: int8.is_some(),
+            bundle,
+            input_codes,
+            residual_skip,
         };
         if let Some(keys) = int8 {
             let conv_outs: Vec<&str> = h["ops"]
@@ -491,7 +547,8 @@ impl Model {
 
     /// Role of every `Conv2d` (node index, role) in graph order.
     pub(crate) fn conv_roles(&self) -> Vec<(usize, ConvRole)> {
-        let mut first = true;
+        // An int8-codes input: every convolution reads codes, none counts as the first.
+        let mut first = !self.input_codes;
         let mut roles = Vec::new();
         for (i, n) in self.nodes.iter().enumerate() {
             let Op::Conv2d { k, .. } = n.op else { continue };

@@ -212,9 +212,14 @@ impl Model {
         let mut packed_of = vec![usize::MAX; n + 1];
         let mut owner: Vec<usize> = vec![usize::MAX; objects.len()];
         let mut free: Vec<usize> = Vec::new();
-        // The input is the first object and lives in buffer 0 before the first step.
+        // The input is the first object and lives in buffer 0 before the first step (its packed form when an
+        // int8-codes input is only read packed).
         buffer_bytes.push(objects[0].bytes);
-        buffer_of[0] = 0;
+        if objects[0].packed {
+            packed_of[0] = 0;
+        } else {
+            buffer_of[0] = 0;
+        }
         owner[0] = 0;
         let mut next = 1;
         for step in 0..n {

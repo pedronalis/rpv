@@ -7,7 +7,9 @@
 /// `Relu` a ReLU; `Prelu` the exporter's five-op PReLU (`relu(y) + relu(y * c0) * c1`, per-channel or scalar
 /// constants); `Attn` the SPAN attention tail (`(a + b) * tanh(y)`, `a` and `b` read as float tensors); `Res` a
 /// residual tail `relu(y + h)` with `h` the convolution's own packed input (same shape, stride 1); `ResF` the same
-/// with `h` read as a float tensor (binding 2).
+/// with `h` read as a float tensor (binding 2). `Lrelu` a leaky ReLU `y > 0 ? y : y slope` (bundle parts; the slope's
+/// bits in the immediate `c0`); `ResL` the residual tail of a bundle part with the int8 skip, `lrelu(y + q_h s_a)`.
+/// New epilogues go last: the number is part of a variant's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Epi {
     None,
@@ -16,6 +18,8 @@ pub enum Epi {
     Attn,
     Res,
     ResF,
+    Lrelu,
+    ResL,
 }
 
 /// `fin`: the convolution reads its float input (the first one of the model: float input times the dequantised
@@ -44,7 +48,7 @@ impl Key {
         self.stride == 1
             && self.split == 0
             && self.k % 2 == 1
-            && !matches!(self.epi, Epi::Res | Epi::ResF)
+            && !matches!(self.epi, Epi::Res | Epi::ResF | Epi::ResL)
     }
 
     // Used by `build.rs`, which includes this file.
@@ -208,7 +212,10 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 );
             }
             Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
-            Epi::Res | Epi::ResF => unreachable!("residual tails use the other forms"),
+            Epi::Lrelu => {
+                s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+            }
+            Epi::Res | Epi::ResF | Epi::ResL => unreachable!("residual tails use the other forms"),
         }
         if fout {
             s += &format!("dst[o + {j}u] = y{j};\n");
@@ -247,7 +254,7 @@ fn wgsl_general(key: Key) -> String {
         cout.div_ceil(4) * 4,
         k / 2,
     );
-    if matches!(epi, Epi::Res | Epi::ResF) {
+    if matches!(epi, Epi::Res | Epi::ResF | Epi::ResL) {
         assert!(stride == 1 && cin == cout && !fin, "{key:?}: a residual tail needs h's shape");
     }
     let sq = if split == 0 { oq } else { split };
@@ -378,6 +385,16 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 )
             }
             Epi::ResF => s += &format!("y{j} = max(y{j} + sa[o + {j}u], vec4<f32>());\n"),
+            Epi::Lrelu => {
+                s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+            }
+            // `z = y + q_h s_a` (the codes this convolution read, its activation scale), then the leaky ReLU.
+            Epi::ResL => {
+                s += &format!(
+                    "let z{j} = y{j} + vec4<f32>(unpack4xI8(src[o + {j}u])) * p.in_scale;
+y{j} = select(z{j} * bitcast<f32>(p.c0), z{j}, z{j} > vec4<f32>());\n"
+                )
+            }
         }
         if fout {
             s += &format!("dst[o + {j}u] = y{j};\n");

@@ -1264,3 +1264,226 @@ fn band_counts_are_the_cost_over_the_grain_rounded_up_and_capped() {
     // a cap of 0 still leaves the step whole
     assert_eq!(band_counts(&[3.0], 0.5, 0), [1]);
 }
+
+// ---- bundle parts (`lab/nn/FORMAT.md`, "RIFE bundle") ----
+
+/// A container of the given header keys and ops; `convs` lists (weight name, cout, cin, k), stored in that order.
+fn container(keys: &Value, ops: &Value, convs: &[(&str, u32, u32, u32)]) -> Vec<u8> {
+    let header_len = 4096usize;
+    let (mut tensors, mut data, mut offset, mut end) = (Vec::new(), Vec::new(), header_len, header_len);
+    for &(name, cout, cin, k) in convs {
+        let len = (cout * cin * k * k) as usize;
+        tensors.push(json!({"name": name, "dtype": "f32", "shape": [cout, cin, k, k], "offset": offset, "len": len * 4}));
+        for i in 0..len {
+            data.extend_from_slice(&((((i * 7919) % 201) as f32 - 100.0) / 100.0).to_le_bytes());
+        }
+        offset += len * 4;
+        end = offset;
+        offset = offset.next_multiple_of(512);
+        data.resize(offset - header_len, 0);
+    }
+    let mut header = json!({"ops": ops, "tensors": tensors, "inputs": ["x"], "outputs": ["y"],
+        "train_manifest_sha256": "0", "scale": 1});
+    for (k, v) in keys.as_object().unwrap() {
+        header[k] = v.clone();
+    }
+    let text = serde_json::to_vec(&header).unwrap();
+    assert!(text.len() <= header_len - 12);
+    let mut out = b"RPVNN\0\x01\0".to_vec();
+    out.extend_from_slice(&((header_len - 12) as u32).to_le_bytes());
+    out.extend_from_slice(&text);
+    out.resize(header_len, b' ');
+    out.extend_from_slice(&data);
+    out.truncate(end);
+    out
+}
+
+/// A block-shaped part: codes in, conv 32->32 + lrelu, a residual conv (`Add(conv(h), h)` + lrelu), the k2 output.
+fn part_ops(slope: Value) -> Value {
+    let conv = |i: &str, o: &str, w: &str, cout: u32, k: u32| json!({"op": "Conv2d", "in": [i], "out": o,
+        "cin": 32, "cout": cout, "k": k, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+    json!([
+        conv("x", "a", "w0", 32, 3),
+        {"op": "Act", "in": ["a"], "out": "a1", "kind": "lrelu", "slope": slope},
+        conv("a1", "b", "w1", 32, 3),
+        {"op": "Add", "in": ["b", "a1"], "out": "r"},
+        {"op": "Act", "in": ["r"], "out": "r1", "kind": "lrelu", "slope": 0.2},
+        conv("r1", "y", "w2", 208, 2),
+    ])
+}
+const PART_CONVS: [(&str, u32, u32, u32); 3] = [("w0", 32, 32, 3), ("w1", 32, 32, 3), ("w2", 208, 32, 2)];
+fn part_keys(extra: Value) -> Value {
+    let mut k = json!({"domain": "bundle-part", "crop_to_scale": false, "input_channels": 32,
+        "input_form": "int8-codes", "residual_skip": "int8", "int8": {"a": 1.0, "b": 0.05, "y": 0.04}});
+    for (n, v) in extra.as_object().unwrap() {
+        if v.is_null() {
+            k.as_object_mut().unwrap().remove(n);
+        } else {
+            k[n] = v.clone();
+        }
+    }
+    k
+}
+fn part(extra: Value) -> crate::Result<Model> {
+    parse(&container(&part_keys(extra), &part_ops(json!(0.2)), &PART_CONVS))
+}
+
+#[test]
+fn bundle_part_keys_are_checked() {
+    let refused = |extra: Value, ops: Value, fragment: &str| {
+        reject_bytes(&container(&part_keys(extra), &ops, &PART_CONVS), fragment)
+    };
+    let ops = part_ops(json!(0.2));
+    refused(json!({"input_form": "codes"}), ops.clone(), "unknown input_form");
+    refused(json!({"residual_skip": "half"}), ops.clone(), "unknown residual_skip");
+    refused(json!({"crop_to_scale": true}), ops.clone(), "crop_to_scale false");
+    refused(json!({"domain": "rgb"}), ops.clone(), "unsupported domain");
+    for slope in [json!(0.0), json!(1.0), json!("0.2"), Value::Null] {
+        refused(json!({}), part_ops(slope), "slope");
+    }
+    // int8-codes needs the int8 key (and four-channel quads, which 32 has).
+    let mut no_int8 = part_keys(json!({}));
+    no_int8.as_object_mut().unwrap().remove("int8");
+    reject_bytes(&container(&no_int8, &ops, &PART_CONVS), "int8-codes input needs");
+    let m = part(json!({})).unwrap();
+    assert!(m.bundle && m.input_codes && m.residual_skip == Some(crate::Skip::Int8));
+    assert_eq!(m.nodes[1].op, Op::Act(crate::Activation::Lrelu(0.2f32.to_bits())));
+    // No convolution counts as the first: every one reads codes.
+    assert!(m.conv_roles().iter().all(|(_, r)| *r == super::ConvRole::Quantised));
+    // Any other domain ignores the bundle keys, as it always did.
+    let other = parse(&container(
+        &part_keys(json!({"domain": "ycbcr444-coded", "crop_to_scale": true})),
+        &ops,
+        &PART_CONVS,
+    ))
+    .unwrap();
+    assert!(!other.bundle && !other.input_codes && other.residual_skip.is_none());
+    assert_eq!(other.conv_roles()[0].1, super::ConvRole::FirstFloat);
+}
+
+#[test]
+fn bundle_part_forms_fold_lrelu_and_the_int8_skip() {
+    let m = part(json!({})).unwrap();
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    assert_eq!(f.generic_steps(&m), 0);
+    assert!(f.variant[0] && f.variant[2] && f.variant[5], "the output convolution runs a variant");
+    assert_eq!((f.tail[0].epi, f.tail[2].epi, f.tail[5].epi), (Epi::Lrelu, Epi::ResL, Epi::None));
+    assert_eq!((f.tail[0].slope, f.tail[2].slope), (0.2f32.to_bits(), 0.2f32.to_bits()));
+    assert!(f.skipped[1] && f.skipped[3] && f.skipped[4]);
+    // The input is only read packed: no float form, the plan's input buffer is the packed one.
+    assert!(!f.float[0] && f.packed[0] == Some(1.0));
+    let p = m.plan_with([37, 21], u64::MAX, &f).unwrap();
+    assert_eq!((p.buffer_of[0], p.packed_of[0]), (usize::MAX, 0));
+    assert_eq!(p.output_shape, [208, 22, 38]);
+    assert_forms_sane(&m, &f, &p);
+    for i in (0..m.nodes.len()).filter(|&i| f.variant[i]) {
+        let key = f.key(&m, i);
+        assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "node {i}: {key:?}");
+    }
+    // The generic loop adds the codes of h too: the Add knows its skip operand and scale.
+    let g = super::int8::Forms::int8(&m, false).unwrap();
+    assert_eq!(g.skip[3], Some((1, 0.05)));
+    assert!(g.float[0] && g.packed[0].is_none());
+    // The float path has no int8 skip.
+    assert_eq!(super::int8::Forms::floats(&m).skip[3], None);
+    // Without the key nothing folds into the residual add and the skip is the float h (before ce9dd42's shape).
+    let plain = part(json!({"residual_skip": null})).unwrap();
+    let f = super::int8::Forms::int8(&plain, true).unwrap();
+    assert_eq!((f.tail[2].epi, f.skip[3]), (Epi::None, None));
+    assert!(!f.skipped[3] && !f.skipped[4]);
+}
+
+/// The same residual pattern in a non-bundle model is not folded (5071bd0 folded it by pattern alone).
+#[test]
+fn a_residual_add_outside_a_bundle_part_is_not_folded() {
+    let ops = json!([
+        {"op": "Conv2d", "in": ["x"], "out": "a", "cin": 3, "cout": 32, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w0", "bias": null},
+        {"op": "Act", "in": ["a"], "out": "a1", "kind": "relu"},
+        {"op": "Conv2d", "in": ["a1"], "out": "b", "cin": 32, "cout": 32, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w1", "bias": null},
+        {"op": "Add", "in": ["b", "a1"], "out": "r"},
+        {"op": "Act", "in": ["r"], "out": "r1", "kind": "relu"},
+        {"op": "Conv2d", "in": ["r1"], "out": "y", "cin": 32, "cout": 32, "k": 3, "stride": 1, "pad": 1,
+         "dilation": 1, "groups": 1, "weight": "w2", "bias": null},
+    ]);
+    let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3,
+        "residual_skip": "int8", "int8": {"b": 0.05, "y": 0.04}});
+    let m = parse(&container(&keys, &ops, &[("w0", 32, 3, 3), ("w1", 32, 32, 3), ("w2", 32, 32, 3)])).unwrap();
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    assert!(f.variant[2] && !f.variant[5], "the output convolution keeps the generic loop");
+    assert_eq!((f.tail[2].epi, f.skip[3]), (Epi::None, None));
+}
+
+fn bundle_dirs() -> (PathBuf, PathBuf) {
+    let at = |var: &str, default: &str| {
+        std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/completa-anime/motor").join(default)
+        })
+    };
+    let (b, v) = (at("RPV_NN_BUNDLE", "bundle"), at("RPV_NN_BUNDLE_VECTORS", "vectors-4b"));
+    assert!(
+        b.join("rife426.json").is_file() && v.join("index.json").is_file(),
+        "no bundle at {} or vectors at {}; write them with lab/nn/rife/rife_export.py and rife_vectors.py",
+        b.display(),
+        v.display()
+    );
+    (b, v)
+}
+
+/// The six files of the RIFE 4.26 bundle on the crop cases (ignored: need the bundle and its vectors, see
+/// `bundle_dirs`): each file matches the manifest, every convolution runs a variant with the expected tail, the
+/// int8 skip is on every residual add, and the plan's input and output shapes are the stored tensors'.
+/// Equality of the outputs is `rpv-nn-check bundle` (GPU).
+#[test]
+#[ignore]
+fn rife_bundle_parts_run_in_the_fast_path_on_the_crop_cases() {
+    let (bdir, vdir) = bundle_dirs();
+    let man: Value = serde_json::from_slice(&std::fs::read(bdir.join("rife426.json")).unwrap()).unwrap();
+    let idx: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json")).unwrap()).unwrap();
+    let crops: Vec<&Value> = idx["cases"].as_array().unwrap().iter().filter(|c| !c["crop"].is_null()).collect();
+    assert_eq!(crops.len(), 3);
+    let mut files = vec![("head".to_owned(), &man["head"])];
+    for b in man["blocks"].as_array().unwrap() {
+        files.push((format!("block{}", b["index"]), b));
+    }
+    for (name, entry) in files {
+        let bytes = std::fs::read(bdir.join(format!("{name}.rpvnn"))).unwrap();
+        assert_eq!(hex(sha256(&bytes)), entry["sha256"].as_str().unwrap(), "{name}: sha256");
+        let m = parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let head = name == "head";
+        assert!(m.bundle && m.input_codes == !head, "{name}");
+        let f = super::int8::Forms::int8(&m, true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(f.generic_steps(&m), 0, "{name}: a convolution has no variant");
+        let convs: Vec<usize> = m.conv_roles().iter().map(|r| r.0).collect();
+        assert!(convs.iter().all(|&i| f.variant[i]), "{name}: every convolution runs a variant");
+        assert!(f.fin[0] == head, "{name}: float input only for the head's cnn0");
+        let count = |e: Epi| convs.iter().filter(|&&i| f.tail[i].epi == e).count();
+        let adds = (0..m.nodes.len()).filter(|&i| matches!(m.nodes[i].op, Op::Add)).count();
+        if head {
+            assert_eq!((count(Epi::Lrelu), count(Epi::None), adds), (3, 1, 0), "{name}");
+        } else {
+            assert_eq!((count(Epi::Lrelu), count(Epi::ResL), count(Epi::None)), (2, 8, 1), "{name}");
+            assert_eq!(f.skip.iter().filter(|s| s.is_some()).count(), 8, "{name}: int8 skips");
+            assert!(!f.float[0] && f.packed[0] == Some(1.0), "{name}: packed codes in");
+        }
+        for i in (0..m.nodes.len()).filter(|&i| f.variant[i]) {
+            let key = f.key(&m, i);
+            assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "{name}: node {i} needs {key:?}");
+        }
+        for case in &crops {
+            let shape = |t: &str| -> Vec<u32> {
+                let t = case["tensors"].as_array().unwrap().iter().find(|x| x["name"] == t).unwrap();
+                dims(&t["shape"])
+            };
+            let (i, o) = if head {
+                (shape("rgb0"), shape("head0_k2"))
+            } else {
+                (shape(&format!("{name}_codes")), shape(&format!("{name}_k2")))
+            };
+            let p = m.plan_with([i[2], i[1]], NN_BUDGET, &f).unwrap();
+            assert_eq!((p.shapes[0].to_vec(), p.output_shape.to_vec()), (i, o), "{name} {}", case["name"]);
+            assert_forms_sane(&m, &f, &p);
+        }
+    }
+}

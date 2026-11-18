@@ -1,6 +1,8 @@
 //! Proof tool of the `rpv-nn` GPU executor. Run only through the main checkout's screen guard:
 //!   phase3-screen-guard.py env nice -n 19 <bin> ops --precision fp32|int8 --vectors <dir> --report <json>
-//!   rpv-nn-check model <file.rpvnn> --input <f32> --expect <f32> --size <W>x<H>
+//!   rpv-nn-check model <file.rpvnn> --input <f32> [--expect <f32>] --size <W>x<H> [--precision p] [--dump <f32>]
+//!   rpv-nn-check bundle --bundle <dir> --vectors <dir> --report <tsv>: each file of the RIFE bundle on each case's
+//!     stored input, int8, against the stored output (mean abs <= 1e-4, max abs <= 1e-2)
 //!   rpv-nn-check time <file.rpvnn> --size <W>x<H> --precision fp32|int8 --report <json> [--runs W:R] [--idle]
 //!     [--dump <f32>]
 //!   rpv-nn-check time-sample --fetches <f> --quads <q> [--previous] [--float] --grid WxH --source WxH [--from WxH]
@@ -525,7 +527,12 @@ fn model(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let bytes = std::fs::read(&args[1])?;
     let [w, h] = size_arg(option(args, "--size")?)?;
     let input = floats(option(args, "--input")?.as_ref())?;
-    let want = floats(option(args, "--expect")?.as_ref())?;
+    // Without --expect the run only writes --dump.
+    let want = match option(args, "--expect") {
+        Ok(path) => Some(floats(path.as_ref())?),
+        Err(_) if option(args, "--dump").is_ok() => None,
+        Err(e) => return Err(e),
+    };
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let mut plan = Plan::new(
         owner,
@@ -535,6 +542,13 @@ fn model(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         NN_BUDGET,
     )?;
     let got = plan.run_once(gpu.queue, gpu.family, &input, false)?;
+    if let Ok(path) = option(args, "--dump") {
+        std::fs::write(path, got.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    let Some(want) = want else {
+        println!("dumped {} values", got.len());
+        return Ok(0);
+    };
     if got.len() != want.len() {
         return Err(format!("output has {} values, expected {}", got.len(), want.len()).into());
     }
@@ -770,6 +784,77 @@ fn model_input_channels(bytes: &[u8]) -> u32 {
         .unwrap_or(3) as u32
 }
 
+/// The RIFE bundle's six files on every case of a `rife_vectors.py` folder (`index.json`): the head on `rgb0` and
+/// `rgb1`, block i on `block{i}_codes`, int8, against `head{n}_k2` / `block{i}_k2`. One TSV row per run.
+fn bundle(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    let bdir = std::path::PathBuf::from(option(args, "--bundle")?);
+    let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
+    let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let mut tsv = String::from("file\tcase\tinput\tmean_abs\tmax_abs\tgeneric_steps\tinput_packed\tpass\n");
+    let mut all_ok = true;
+    let files: Vec<String> = std::iter::once("head".to_owned())
+        .chain((0..5).map(|i| format!("block{i}")))
+        .collect();
+    for file in &files {
+        let bytes = std::fs::read(bdir.join(format!("{file}.rpvnn")))?;
+        let model = Model::parse(&bytes, &sha256(&bytes))?;
+        for case in index["cases"].as_array().ok_or("index: cases")? {
+            let cname = case["name"].as_str().ok_or("case name")?;
+            let tensor = |name: &str| -> Res<(std::path::PathBuf, Vec<u32>)> {
+                let t = case["tensors"]
+                    .as_array()
+                    .ok_or("tensors")?
+                    .iter()
+                    .find(|t| t["name"] == name)
+                    .ok_or_else(|| format!("{cname}: no tensor {name}"))?;
+                Ok((
+                    vdir.join(t["file"].as_str().ok_or("file")?),
+                    serde_json::from_value(t["shape"].clone())?,
+                ))
+            };
+            let runs: Vec<(String, String)> = if file == "head" {
+                vec![("rgb0".into(), "head0_k2".into()), ("rgb1".into(), "head1_k2".into())]
+            } else {
+                vec![(format!("{file}_codes"), format!("{file}_k2"))]
+            };
+            for (inp, out) in runs {
+                let ((ipath, ishape), (opath, oshape)) = (tensor(&inp)?, tensor(&out)?);
+                let input: Vec<f32> = if ipath.extension().is_some_and(|e| e == "i8") {
+                    std::fs::read(&ipath)?.iter().map(|&b| f32::from(b as i8)).collect()
+                } else {
+                    floats(&ipath)?
+                };
+                let want = floats(&opath)?;
+                let mut plan = Plan::new(owner.clone(), &model, [ishape[2], ishape[1]], Precision::Int8, NN_BUDGET)?;
+                if plan.input_shape() != [ishape[0], ishape[1], ishape[2]]
+                    || plan.output_size() != [oshape[0], oshape[1], oshape[2]]
+                {
+                    return Err(format!("{file} {cname}: plan {:?} -> {:?}, stored {ishape:?} -> {oshape:?}",
+                        plan.input_shape(), plan.output_size()).into());
+                }
+                let got = plan.run_once(gpu.queue, gpu.family, &input, false)?;
+                let (mut sum, mut max) = (0.0f64, 0.0f64);
+                for (g, w) in got.iter().zip(&want) {
+                    let d = (f64::from(*g) - f64::from(*w)).abs();
+                    sum += d;
+                    max = if d.is_nan() || max.is_nan() { f64::NAN } else { max.max(d) };
+                }
+                let mean = sum / want.len() as f64;
+                let pass = got.len() == want.len() && mean <= 1e-4 && max <= 1e-2 && plan.generic_steps() == 0;
+                all_ok &= pass;
+                let row = format!("{file}\t{cname}\t{inp}\t{mean:.3e}\t{max:.3e}\t{}\t{}\t{}\n",
+                    plan.generic_steps(), plan.input_packed(), if pass { "pass" } else { "FAIL" });
+                print!("{row}");
+                tsv += &row;
+            }
+        }
+    }
+    std::fs::write(option(args, "--report")?, tsv)?;
+    println!("{}", if all_ok { "all pass" } else { "FAILED" });
+    Ok(i32::from(!all_ok))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = (|| -> Res<i32> {
@@ -782,6 +867,7 @@ fn main() {
             "model" => model(&args, &gpu),
             "time" => time(&args, &gpu),
             "time-sample" => time_sample(&args, &gpu),
+            "bundle" => bundle(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),
         }
     })()

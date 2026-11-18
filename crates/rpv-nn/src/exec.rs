@@ -1,6 +1,6 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
 use crate::{
-    Error, Model, NN_BUDGET, Op, Operand, Result,
+    Activation, Error, Model, NN_BUDGET, Op, Operand, Result,
     int8::Forms,
     inv, pack,
     plan::tensor_bytes,
@@ -20,7 +20,7 @@ pub enum Precision {
 
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
-const SHADERS: [&[u8]; 7] = [
+const SHADERS: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
@@ -28,6 +28,7 @@ const SHADERS: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -37,6 +38,8 @@ const ELEMENTWISE: usize = 3;
 const CONCAT: usize = 4;
 const QUANT: usize = 5;
 const CONCATQ: usize = 6;
+/// Leaky ReLU and the residual add with the int8 skip of a bundle part, outside a variant.
+const BUNDLE: usize = 7;
 
 /// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
 pub const BAND_GRAIN_MS: f64 = 0.5;
@@ -96,6 +99,8 @@ pub struct Plan {
     allocated: u64,
     generic: usize,
     banded: bool,
+    /// The input buffer holds packed int8 codes (an int8-codes bundle part whose first convolution runs a variant).
+    input_packed: bool,
 }
 
 fn memory_type(
@@ -224,10 +229,11 @@ fn build_steps(
                 };
                 [offsets[m][0], u32::from(model.consts[c].shape != [1])]
             };
-            let [c0, c1] = if tail.epi == Epi::Prelu {
-                tail.consts.map(constant)
-            } else {
-                [[0; 2]; 2]
+            // A leaky ReLU's slope goes in the first constant's word.
+            let [c0, c1] = match tail.epi {
+                Epi::Prelu => tail.consts.map(constant),
+                Epi::Lrelu | Epi::ResL => [[tail.slope, 0], [0; 2]],
+                _ => [[0; 2]; 2],
             };
             let mut push = [0u8; PUSH_WORDS * 4];
             let mut words = vec![
@@ -372,13 +378,36 @@ fn build_steps(
                     &[iw, ih, iq, ow, oh, oq, oc, r.into()],
                 )]
             }
+            Op::Act(Activation::Lrelu(slope)) => {
+                vec![one(BUNDLE, same, &[iw, ow, oh, oq, oc, 0, slope])]
+            }
             Op::Act(kind) => vec![one(
                 ELEMENTWISE,
                 same,
-                &[iw, ow, oh, oq, oc, kind as u32, 0, 0],
+                &[
+                    iw,
+                    ow,
+                    oh,
+                    oq,
+                    oc,
+                    if kind == Activation::Relu { 0 } else { 1 },
+                    0,
+                    0,
+                ],
             )],
             Op::Add | Op::Mul => {
                 let add = matches!(n.op, Op::Add);
+                // The int8 skip: `h` (operand `at`) quantised with the convolution's activation scale.
+                if let Some((at, scale)) = forms.skip[i] {
+                    let Operand::Value(h) = n.inputs[at] else {
+                        unreachable!()
+                    };
+                    let Operand::Value(y) = n.inputs[1 - at] else {
+                        unreachable!()
+                    };
+                    let b = [buf(y), buf(h), buf(y), buf(y)];
+                    vec![one(BUNDLE, b, &[iw, ow, oh, oq, oc, 1, scale.to_bits()])]
+                } else {
                 match n.inputs[1] {
                     Operand::Value(b) => vec![one(
                         ELEMENTWISE,
@@ -402,6 +431,7 @@ fn build_steps(
                             ],
                         )]
                     }
+                }
                 }
             }
             Op::Concat => {
@@ -507,6 +537,7 @@ impl Plan {
             allocated: 0,
             generic: if int8 { forms.generic_steps(model) } else { 0 },
             banded: false,
+            input_packed: layout.buffer_of[0] == usize::MAX,
         };
         let d = owner.device();
         let limits = owner.limits();
@@ -557,10 +588,18 @@ impl Plan {
             std::ptr::copy_nonoverlapping(blob.as_ptr(), ptr, blob.len());
             d.unmap_memory(memory);
         }
-        plan.input = (
-            plan.buffers[layout.buffer_of[0]].0,
-            tensor_bytes(layout.shapes[0])?,
-        );
+        plan.input = if plan.input_packed {
+            let [c, h, w] = layout.shapes[0];
+            (
+                plan.buffers[layout.packed_of[0]].0,
+                u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4,
+            )
+        } else {
+            (
+                plan.buffers[layout.buffer_of[0]].0,
+                tensor_bytes(layout.shapes[0])?,
+            )
+        };
         plan.output = (
             plan.buffers[layout.buffer_of[model.output]].0,
             tensor_bytes(layout.output_shape)?,
@@ -757,11 +796,17 @@ impl Plan {
         Ok(())
     }
 
-    /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan). A run clobbers
-    /// this buffer (it is recycled for intermediate activations); refill it before every run. It is never the
-    /// output buffer.
+    /// The input buffer and the bytes the caller fills (activation layout, see `rpv-nn`'s plan; packed int8
+    /// codes, one word per quad, when [`Plan::input_packed`]). A run clobbers this buffer (it is recycled for
+    /// intermediate activations); refill it before every run. It is never the output buffer.
     pub fn input(&self) -> (vk::Buffer, u64) {
         self.input
+    }
+
+    /// Whether the input buffer takes packed int8 codes (four per 32-bit word, the first channel in the lowest
+    /// byte): an `input_form` "int8-codes" bundle part on the int8 path whose first convolution runs a variant.
+    pub fn input_packed(&self) -> bool {
+        self.input_packed
     }
 
     /// The output buffer and its bytes, cropped to `output_size`, tightly packed in the activation layout.
@@ -927,7 +972,22 @@ impl Plan {
         }
         let owner = self.owner.clone();
         let d = owner.device();
-        let words = pack::pack_quads(input, self.input_shape);
+        let mut words: Vec<u32> = pack::pack_quads(input, self.input_shape)
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        if self.input_packed {
+            // Int8 codes, four per word (the first in the lowest byte).
+            words = words
+                .chunks(4)
+                .map(|q| {
+                    q.iter().enumerate().fold(0u32, |w, (i, &b)| {
+                        let code = f32::from_bits(b).round_ties_even().clamp(-127.0, 127.0) as i8;
+                        w | (u32::from(code as u8) << (8 * i))
+                    })
+                })
+                .collect();
+        }
         let mut scratch = Scratch {
             owner: owner.clone(),
             pool: vk::CommandPool::null(),
@@ -949,7 +1009,7 @@ impl Plan {
             let (stage_in, stage_out) = (scratch.staging[0], scratch.staging[1]);
             let ptr = d
                 .map_memory(stage_in.1, 0, self.input.1, vk::MemoryMapFlags::empty())?
-                .cast::<f32>();
+                .cast::<u32>();
             std::ptr::copy_nonoverlapping(words.as_ptr(), ptr, words.len());
             d.unmap_memory(stage_in.1);
 
