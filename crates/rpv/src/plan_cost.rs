@@ -32,6 +32,9 @@ pub struct Key {
     pub precision: rpv_nn::Precision,
     pub device: String,
     pub driver: u32,
+    /// The paired plan (restoration 1x + RIFE), cut by its own slice budget: its entry is another
+    /// file. An unpaired key's digest is the one of before the field.
+    pub paired: bool,
 }
 impl Key {
     fn digest(&self) -> [u8; 32] {
@@ -45,6 +48,10 @@ impl Key {
         });
         bytes.extend(self.driver.to_le_bytes());
         bytes.extend(self.device.as_bytes());
+        if self.paired {
+            // 0xFF never occurs in the UTF-8 device name: no unpaired key ends this way.
+            bytes.extend(b"\xffpaired");
+        }
         rpv_nn::sha256(&bytes)
     }
 }
@@ -206,6 +213,7 @@ mod tests {
             precision: rpv_nn::Precision::Int8,
             device: "NVIDIA GeForce RTX 3080 Ti".into(),
             driver: 0x1234_5678,
+            paired: false,
         }
     }
     fn entry() -> Entry {
@@ -406,5 +414,33 @@ mod tests {
         assert!(!worth_storing(&[0.5, f64::NAN], 2.0));
         assert!(!worth_storing(&[], 2.0));
         assert!(worth_storing(&[2.5], 6.0), "the budget is the one in force");
+    }
+
+    #[test]
+    fn a_paired_entry_and_an_unpaired_one_never_cross() {
+        let unpaired = key();
+        let paired = Key {
+            paired: true,
+            ..key()
+        };
+        let cache = Cache::new(dir("paired"));
+        assert_ne!(cache.path(&unpaired), cache.path(&paired));
+        cache.save(&paired, &entry()).unwrap();
+        assert_eq!(cache.load(&paired), Some(entry()));
+        assert_eq!(
+            cache.load(&unpaired),
+            None,
+            "a paired entry never serves the unpaired plan"
+        );
+        // the unpaired digest is the one of before the field: installed entries stay valid
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(unpaired.model);
+        bytes.extend(1280u32.to_le_bytes());
+        bytes.extend(720u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend(unpaired.driver.to_le_bytes());
+        bytes.extend(unpaired.device.as_bytes());
+        assert_eq!(unpaired.digest(), rpv_nn::sha256(&bytes));
+        let _ = std::fs::remove_dir_all(dir("paired"));
     }
 }

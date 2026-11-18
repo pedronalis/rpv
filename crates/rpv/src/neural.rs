@@ -158,6 +158,58 @@ impl StrengthLatch {
     }
 }
 
+/// Source lines the "rife2x" mode serves: 1080p, where the restoration is the 1x network.
+pub const RIFE2X_LINES: std::ops::RangeInclusive<u32> = 801..=1088;
+/// The paired runner (restoration 1x + RIFE) exists in this build. Step 5b provides it; until then
+/// no caller can report the paired plan ready and "rife2x" is never the effective mode.
+pub const RIFE2X_RUNNER: bool = false;
+
+/// The paired plan for this file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairedPlan {
+    /// Not built (no runner, no network file, or not asked for).
+    Missing,
+    Ready,
+    /// Refused for this file: no room on the device, a step above the slice, or late too often.
+    Refused,
+}
+
+/// Everything the effective interpolation mode looks at.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope {
+    /// The interpolation setting.
+    pub setting: crate::interp::Mode,
+    /// The latched content kind ([`ContentLatch`]).
+    pub content: Content,
+    pub hdr: bool,
+    /// Visible source lines.
+    pub source_lines: u32,
+    pub paired: PairedPlan,
+}
+
+/// The interpolation that runs: one of the classic modes, or "rife2x" (the setting "all" on 1080p
+/// SDR anime with the paired plan).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effective {
+    Classic(crate::interp::Mode),
+    Rife2x,
+}
+
+/// The one decision of the effective mode: "all" on anime is "rife2x" in its scope and the camera
+/// mode outside it (HDR, 4K, up to 800 lines, the paired plan missing or refused); every other
+/// setting and content is unchanged.
+pub fn effective_mode(s: &Scope) -> Effective {
+    use crate::interp::Mode;
+    if s.setting != Mode::All || s.content != Content::Anime {
+        return Effective::Classic(s.setting);
+    }
+    if !s.hdr && RIFE2X_LINES.contains(&s.source_lines) && s.paired == PairedPlan::Ready {
+        Effective::Rife2x
+    } else {
+        Effective::Classic(Mode::Camera)
+    }
+}
+
 /// The three network files of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -705,5 +757,102 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod effective_tests {
+    use super::*;
+    use crate::interp::Mode;
+
+    fn anime_1080p() -> Scope {
+        Scope {
+            setting: Mode::All,
+            content: Content::Anime,
+            hdr: false,
+            source_lines: 1080,
+            paired: PairedPlan::Ready,
+        }
+    }
+
+    #[test]
+    fn all_on_sdr_1080p_anime_with_the_paired_plan_is_rife2x() {
+        assert_eq!(effective_mode(&anime_1080p()), Effective::Rife2x);
+        for lines in [801, 1088] {
+            let s = Scope {
+                source_lines: lines,
+                ..anime_1080p()
+            };
+            assert_eq!(effective_mode(&s), Effective::Rife2x, "{lines}");
+        }
+    }
+
+    #[test]
+    fn all_on_anime_outside_the_scope_is_the_camera_mode() {
+        let base = anime_1080p();
+        for s in [
+            Scope {
+                source_lines: 720,
+                ..base
+            },
+            Scope {
+                source_lines: 800,
+                ..base
+            },
+            Scope {
+                source_lines: 2160,
+                ..base
+            },
+            Scope {
+                source_lines: 1089,
+                ..base
+            },
+            Scope { hdr: true, ..base },
+            Scope {
+                paired: PairedPlan::Missing,
+                ..base
+            },
+            Scope {
+                paired: PairedPlan::Refused,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                effective_mode(&s),
+                Effective::Classic(Mode::Camera),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_on_film_or_unknown_content_stays_all() {
+        for content in [Content::Film, Content::Unknown] {
+            for paired in [PairedPlan::Ready, PairedPlan::Missing] {
+                let s = Scope {
+                    content,
+                    paired,
+                    ..anime_1080p()
+                };
+                assert_eq!(effective_mode(&s), Effective::Classic(Mode::All), "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_settings_are_never_changed() {
+        for setting in [Mode::Off, Mode::Steady, Mode::Camera] {
+            for content in [Content::Anime, Content::Film, Content::Unknown] {
+                for lines in [720, 1080, 2160] {
+                    let s = Scope {
+                        setting,
+                        content,
+                        source_lines: lines,
+                        ..anime_1080p()
+                    };
+                    assert_eq!(effective_mode(&s), Effective::Classic(setting), "{s:?}");
+                }
+            }
+        }
     }
 }

@@ -104,6 +104,8 @@ struct Done {
 }
 struct Job {
     net: Net,
+    /// The paired plan (restoration 1x + RIFE): its own slice budget. Step 5b sets it.
+    paired: bool,
     extent: [u32; 2],
     done: std::sync::mpsc::Receiver<Done>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -169,6 +171,8 @@ struct Request {
     check_device: bool,
     /// Where the costs of a plan are kept and under which key; none: measure every time.
     costs: Option<(plan_cost::Cache, plan_cost::Key)>,
+    /// The paired plan: its slice budget decides what is worth storing.
+    paired: bool,
 }
 fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     use std::sync::atomic::Ordering::Relaxed;
@@ -216,7 +220,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         };
         let store = |counts: &[u32], costs: &[f64]| {
             if let Some((cache, key)) = &r.costs
-                && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms())
+                && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms(r.paired))
             {
                 let entry = plan_cost::Entry {
                     counts: counts.to_vec(),
@@ -360,7 +364,7 @@ impl Gpu {
             Ok((plan, costs)) => {
                 // A single step above the slice cannot be spread: it would hold up every
                 // refresh it runs in, so the network is not used for this file.
-                let budget = neural_slices::slice_budget_ms();
+                let budget = neural_slices::slice_budget_ms(job.paired);
                 if let Some(big) = costs.iter().find(|c| **c > budget) {
                     neural::say_once(format!(
                         "network off, a step of {big:.2} ms is above the {budget} ms slice"
@@ -416,6 +420,8 @@ impl Gpu {
             return;
         };
         self.quality_neural.plans = None;
+        // Step 5b builds the paired plan (restoration 1x + RIFE) and sets this.
+        let paired = false;
         let timestamp_bits = unsafe {
             self.instance
                 .get_physical_device_queue_family_properties(self.pdev)
@@ -437,6 +443,7 @@ impl Gpu {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default(),
                         driver: properties.driver_version,
+                        paired,
                     },
                 )
             });
@@ -450,6 +457,7 @@ impl Gpu {
             extent,
             check_device: self.quality_neural.device_ok.is_none(),
             costs,
+            paired,
         };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -462,6 +470,7 @@ impl Gpu {
             Ok(thread) => {
                 self.quality_neural.job = Some(Job {
                     net,
+                    paired,
                     extent,
                     done,
                     stop,
