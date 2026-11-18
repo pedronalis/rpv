@@ -16,7 +16,7 @@ Código do laboratório na `feat/restauro2-lab` (`~/dev/worktrees/rpv-restauro2-
 |---|---|---|---|
 | R2 | `compact_qat`, 2×, 32 canais, 8 convoluções | Dq 300 mil | 9,6 ms em 720p (medido) |
 | R1a | `compact_qat`, 1×, 16 canais, 6 convoluções | C 100 mil | 4,4 ms em 1080p (medido) |
-| R1b | `compact_qat`, 1×, 24 canais, 6 convoluções | F 100 mil | não medido; medir na etapa 3 |
+| R1b | `compact_qat`, 1×, 24 canais, 6 convoluções | F 100 mil | 9,6 a 10,1 ms em 1080p (medido 18/11 com três formas rápidas a mais em `variants.txt`; sem elas, 250 ms) |
 
 - **Reaproveitar:** `scripts/phase9-lab.py` (guarda: telas apagadas, pedaços com checkpoint, latch de Xid), `target/phase9/lab/night.sh` (fila), `lab/nn/eval.py` e os arneses `target/phase9/lab/eval_panels.py` e `vote2.py`, `build_page.py` da `rpv-imagem3` (formato de voto aprovado: dois recortes por linha em 3×).
 - **Régua do piloto:** o voto do Pedro. Número de apoio: PSNR-Y da rede em 8 bits contra a saída do professor nos episódios de fora, e o tremor em 120 quadros.
