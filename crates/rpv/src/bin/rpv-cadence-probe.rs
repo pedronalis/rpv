@@ -22,8 +22,9 @@ fn main() -> ExitCode {
                 let path = std::path::PathBuf::from(args.next().unwrap_or_default());
                 for threads in [1, 4] {
                     match decode_rate(&path, threads) {
-                        Ok((pictures, seconds)) => println!(
-                            "decode {threads} threads: {pictures} pictures in {seconds:.2} s, {:.1} per second",
+                        Ok((pictures, seconds, reducing)) => println!(
+                            "decode {threads} threads: {pictures} pictures in {seconds:.2} s, {:.1} per second, \
+                             of which reducing {reducing:.2} s",
                             pictures as f64 / seconds
                         ),
                         Err(e) => {
@@ -52,14 +53,18 @@ fn main() -> ExitCode {
             Ok(gate) => gate,
             Err(reason) => {
                 if tsv {
-                    println!("{name}\toutside: {reason}\t-\t-\t-\t-\t-");
+                    println!("{name}\toutside: {reason}\t-\t-\t-\t-\t-\t-");
                 } else {
                     println!("{name}\n  outside the gate: {reason}");
                 }
                 continue;
             }
         };
-        let stretches = match cadence::measure(path, &gate, true, &cancel) {
+        let mut times = Vec::new();
+        let measured = cadence::measure(path, &gate, true, &cancel, |_| {
+            times.push(start.elapsed().as_secs_f64())
+        });
+        let stretches = match measured {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{name}: {e}");
@@ -69,9 +74,10 @@ fn main() -> ExitCode {
         };
         let seconds = start.elapsed().as_secs_f64();
         let rule = cadence::verdict(&stretches) == Some(true);
-        let used = (1..=stretches.len())
-            .find(|&n| cadence::verdict(&stretches[..n]).is_some())
-            .unwrap_or(stretches.len());
+        // The scan's provisional yes: after how many stretches and seconds.
+        let provisional = (1..=stretches.len()).find(|&n| cadence::provisional(&stretches[..n]));
+        let used = provisional.map_or("-".to_owned(), |n| n.to_string());
+        let early = provisional.map_or("-".to_owned(), |n| format!("{:.1}", times[n - 1]));
         let decided: Vec<_> = stretches
             .iter()
             .filter(|s| s.outcome() != Outcome::Undecided)
@@ -85,7 +91,7 @@ fn main() -> ExitCode {
         let rate = 1.0 / gate.step;
         if tsv {
             println!(
-                "{name}\t{rate:.3}\t{}\t{used}\t{:.1}\t{:.1}\t{}\t{seconds:.1}",
+                "{name}\t{rate:.3}\t{}\t{used}\t{:.1}\t{:.1}\t{}\t{seconds:.1}\t{early}",
                 if rule { "yes" } else { "no" },
                 lowest * 100.0,
                 highest * 100.0,
@@ -115,7 +121,7 @@ fn main() -> ExitCode {
             );
         }
         println!(
-            "  verdict {} (decided after {used} stretches) seconds {seconds:.1}",
+            "  verdict {} (provisional yes after {used} stretches, {early} s) seconds {seconds:.1}",
             if rule { "yes" } else { "no" }
         );
     }
@@ -127,7 +133,7 @@ fn main() -> ExitCode {
 }
 
 /// Pictures out of the software H.264 decoder and the seconds it took, demux excluded.
-fn decode_rate(path: &std::path::Path, threads: usize) -> rpv_core::Result<(usize, f64)> {
+fn decode_rate(path: &std::path::Path, threads: usize) -> rpv_core::Result<(usize, f64, f64)> {
     let mut demux = rpv_mkv::MkvDemuxer::open(path)?;
     let info = demux
         .streams()
@@ -144,16 +150,22 @@ fn decode_rate(path: &std::path::Path, threads: usize) -> rpv_core::Result<(usiz
     let mut decoder = rpv_h264sw::Decoder::new(&info)?;
     decoder.set_threads(threads)?;
     let start = Instant::now();
-    let mut pictures = 0;
+    let (mut pictures, mut reducing) = (0, 0.0);
+    let mut take = |frame: rpv_core::VideoFrame| {
+        let at = Instant::now();
+        std::hint::black_box(cadence::reduce(&frame));
+        reducing += at.elapsed().as_secs_f64();
+        pictures += 1;
+    };
     for p in &packets {
         decoder.send(p)?;
-        while decoder.receive()?.is_some() {
-            pictures += 1;
+        while let Some(frame) = decoder.receive()? {
+            take(frame);
         }
     }
     decoder.finish()?;
-    while decoder.receive()?.is_some() {
-        pictures += 1;
+    while let Some(frame) = decoder.receive()? {
+        take(frame);
     }
-    Ok((pictures, start.elapsed().as_secs_f64()))
+    Ok((pictures, start.elapsed().as_secs_f64(), reducing))
 }

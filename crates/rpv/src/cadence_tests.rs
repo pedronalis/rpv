@@ -146,18 +146,21 @@ fn the_verdict_needs_two_passes_and_no_failure() {
     let open = Stretch::of(0.0, &cadence([0.1; 5], 48));
     assert_eq!(verdict(&[]), None);
     assert_eq!(verdict(&[pass.clone()]), None);
-    assert_eq!(verdict(&[pass.clone(), pass.clone()]), Some(true));
-    assert_eq!(
-        verdict(&[open.clone(), pass.clone(), open.clone(), pass.clone()]),
-        Some(true)
-    );
-    assert_eq!(verdict(&[pass.clone(), fail.clone()]), Some(false));
+    // Two passes allow the removal, the final word waits for all six.
+    assert!(provisional(&[pass.clone(), pass.clone()]));
+    assert_eq!(verdict(&[pass.clone(), pass.clone()]), None);
+    let mut six = vec![pass.clone(), open.clone(), pass.clone()];
+    six.extend([open.clone(), open.clone(), open.clone()]);
+    assert_eq!(verdict(&six), Some(true));
+    // A failure anywhere decides no at once, also after a provisional yes.
+    let late = [pass.clone(), pass.clone(), fail.clone()];
+    assert!(!provisional(&late));
+    assert_eq!(verdict(&late), Some(false));
     assert_eq!(verdict(&[fail.clone()]), Some(false));
-    let five = vec![open.clone(); 5];
-    assert_eq!(verdict(&five), None);
-    let mut six = five;
-    six.push(pass);
-    assert_eq!(verdict(&six), Some(false));
+    let mut one = vec![open.clone(); 5];
+    one.push(pass);
+    assert!(!provisional(&one));
+    assert_eq!(verdict(&one), Some(false));
 }
 
 struct Packets {
@@ -295,4 +298,164 @@ fn a_codec_without_a_scan_decoder_never_passes_the_gate() {
     if let Ok(gate) = gate(&path) {
         panic!("a Theora fixture passed the gate: {gate:?}");
     }
+}
+
+/// A picture of the stage tests: its stored index and the drawing it shows.
+type Picture = (usize, u8);
+
+fn luma(p: &Picture) -> Option<Vec<u8>> {
+    Some(vec![p.1; 16])
+}
+
+/// `count` stored pictures of 24 fps drawings with one repeat in every five (at `phase`), at
+/// `step` seconds and ticks of `tick` seconds.
+fn pulldown(count: usize, phase: usize, step: f64, tick: f64) -> Vec<(i64, Picture)> {
+    let mut drawing = 0usize;
+    (0..count)
+        .map(|i| {
+            if i % 5 != phase || i == 0 {
+                drawing += 1;
+            }
+            let pts = (i as f64 * step / tick).round() as i64;
+            (pts, (i, (drawing * 37 % 200) as u8 + 20))
+        })
+        .collect()
+}
+
+fn run(dedup: &mut Dedup<Picture>, input: &[(i64, Picture)]) -> Vec<(i64, Picture)> {
+    let mut out = Vec::new();
+    for &(pts, p) in input {
+        out.extend(dedup.push(pts, p, luma));
+    }
+    out.extend(dedup.flush());
+    out
+}
+
+fn state(value: u8) -> Arc<AtomicU8> {
+    Arc::new(AtomicU8::new(value))
+}
+
+fn base(tick_den: i64, tick_num: i64) -> rpv_core::Rational {
+    rpv_core::Rational {
+        num: tick_num,
+        den: tick_den,
+    }
+}
+
+#[test]
+fn clean_pulldown_leaves_four_evenly_spaced_pictures_without_drift() {
+    for (step, num, den) in [
+        (1001.0 / 30000.0, 1001, 30000),
+        (634.0 / 19001.0, 634, 19001),
+        (1001.0 / 30000.0, 1, 1000),
+        (634.0 / 19001.0, 1, 1000),
+    ] {
+        let tick = num as f64 / den as f64;
+        let input = pulldown(10_000, 3, step, tick);
+        let mut dedup = Dedup::new(state(YES), step, base(den, num));
+        let out = run(&mut dedup, &input);
+        assert_eq!(out.len(), 8_000, "{num}/{den}");
+        // Every drawing once, in order: only the repeats left.
+        assert!(
+            out.windows(2)
+                .all(|w| w[0].1.1 != w[1].1.1 && w[0].1.0 < w[1].1.0)
+        );
+        let new = 1.25 * step / tick;
+        for w in out.windows(2) {
+            let d = (w[1].0 - w[0].0) as f64;
+            assert!(
+                (d - new).abs() <= 1.5,
+                "{num}/{den}: step {d} ticks against {new}"
+            );
+        }
+        // No drift: the last kept picture sits where 8000 even steps put it.
+        let last = out.last().unwrap().0 as f64 * tick;
+        assert!(
+            (last - 7_999.0 * 1.25 * step).abs() <= 1.5 * tick,
+            "{num}/{den}: end {last}"
+        );
+    }
+}
+
+#[test]
+fn exactly_one_picture_leaves_groups_with_no_repeat_or_two() {
+    let step = 1001.0 / 30000.0;
+    let tick = 0.001;
+    // Group 1: five new drawings, the closest to its predecessor (a 2-code change) leaves.
+    // Group 2: two repeats, the first leaves and the second stays. Group 3: one repeat.
+    let values: [u8; 15] = [
+        10, 60, 110, 112, 200, 50, 50, 50, 120, 30, 90, 140, 140, 200, 30,
+    ];
+    let input: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| ((i as f64 * step / tick).round() as i64, (i, v)))
+        .collect();
+    let mut dedup = Dedup::new(state(YES), step, base(1000, 1));
+    let out = run(&mut dedup, &input);
+    let kept: Vec<usize> = out.iter().map(|o| o.1.0).collect();
+    assert_eq!(kept, [0, 1, 2, 4, 5, 7, 8, 9, 10, 11, 13, 14]);
+}
+
+#[test]
+fn a_no_verdict_and_an_irregular_group_leave_the_pictures_untouched() {
+    let step = 1001.0 / 30000.0;
+    let input = pulldown(400, 2, step, 0.001);
+    for value in [NO, UNKNOWN] {
+        let mut dedup = Dedup::new(state(value), step, base(1000, 1));
+        assert_eq!(run(&mut dedup, &input), input);
+    }
+    // A missing stored picture: that group spans five steps and passes unchanged.
+    let mut gap = pulldown(16, 3, step, 0.001);
+    gap.remove(7);
+    let mut dedup = Dedup::new(state(YES), step, base(1000, 1));
+    let out = run(&mut dedup, &gap);
+    assert_eq!(&out[4..9], &gap[5..10]);
+    assert_eq!(out.len(), 4 + 5 + 4);
+}
+
+#[test]
+fn the_first_picture_comes_out_at_once_and_seek_and_end_keep_their_times() {
+    let step = 1001.0 / 30000.0;
+    let input = pulldown(13, 3, step, 0.001);
+    let mut dedup = Dedup::new(state(YES), step, base(1000, 1));
+    // One-picture pump: the anchor picture is queued before the group is complete.
+    assert_eq!(dedup.push(input[0].0, input[0].1, luma), vec![input[0]]);
+    assert!(dedup.push(input[1].0, input[1].1, luma).is_empty());
+    assert!(dedup.push(input[2].0, input[2].1, luma).is_empty());
+    // Seek: the held pictures are gone and the next one anchors again.
+    dedup.reset();
+    assert_eq!(dedup.push(input[6].0, input[6].1, luma), vec![input[6]]);
+    for &(pts, p) in &input[7..13] {
+        dedup.push(pts, p, luma);
+    }
+    // End of file: the partial group (pictures 11 and 12) leaves with its stored times.
+    assert_eq!(dedup.flush(), input[11..13].to_vec());
+}
+
+#[test]
+fn the_verdict_starts_and_stops_the_removal_at_a_group() {
+    let step = 634.0 / 19001.0;
+    let input = pulldown(40, 3, step, 0.001);
+    let verdict = state(UNKNOWN);
+    let mut dedup = Dedup::new(verdict.clone(), step, base(1000, 1));
+    let mut out = Vec::new();
+    for (n, &(pts, p)) in input.iter().enumerate() {
+        match n {
+            7 => verdict.store(PROVISIONAL, Ordering::Release),
+            // Mid-group: that group still loses its repeat, the next ones pass.
+            19 => verdict.store(NO, Ordering::Release),
+            _ => (),
+        }
+        out.extend(dedup.push(pts, p, luma));
+    }
+    out.extend(dedup.flush());
+    let kept: Vec<usize> = out.iter().map(|o| o.1.0).collect();
+    let mut want: Vec<usize> = (0..7).collect();
+    // Groups 7..12, 12..17 and 17..22 each lose the picture equal to its predecessor.
+    want.extend((7..22).filter(|i| i % 5 != 3));
+    want.extend(22..40);
+    assert_eq!(kept, want);
+    assert_eq!(&out[..7], &input[..7]);
+    assert_eq!(&out[out.len() - 18..], &input[22..]);
 }

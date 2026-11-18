@@ -290,13 +290,32 @@ pub(crate) enum Software {
 }
 impl Software {
     pub(crate) fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
+        Self::with_threads(info, 1)
+    }
+    /// `threads` frame or tile threads; 1 is the grain scan's single core.
+    pub(crate) fn with_threads(
+        info: &rpv_core::StreamInfo,
+        threads: usize,
+    ) -> rpv_core::Result<Self> {
         Ok(match info.codec {
-            Codec::H264 => Self::H264(Box::new(rpv_h264sw::Decoder::new(info)?)),
-            Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, 1)?)),
-            Codec::Av1 => Self::Av1(Box::new(rpv_av1sw::Decoder::new(info)?)),
+            Codec::H264 => {
+                let mut d = rpv_h264sw::Decoder::new(info)?;
+                if threads > 1 {
+                    d.set_threads(threads)?;
+                }
+                Self::H264(Box::new(d))
+            }
+            Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, threads)?)),
+            Codec::Av1 => {
+                let mut d = rpv_av1sw::Decoder::new(info)?;
+                if threads > 1 {
+                    d.set_threads(threads);
+                }
+                Self::Av1(Box::new(d))
+            }
             Codec::Vp9 => {
                 let mut d = rpv_vp9sw::Decoder::new();
-                d.set_threads(1);
+                d.set_threads(threads);
                 Self::Vp9(Box::new(d))
             }
             _ => return Err(rpv_core::Error::Unsupported("grain scan codec".into())),

@@ -1068,7 +1068,16 @@ impl App {
         start: Start,
     ) -> Result<(), String> {
         let e = |e: rpv_core::Error| e.to_string();
-        if self.settings.hwdec
+        // A file the removal may fix decodes in software: the decoder is chosen once, here.
+        let cadence = self
+            .settings
+            .cadence_dedup
+            .then(rpv::grain_scan::cache_dir)
+            .flatten()
+            .and_then(|cache| rpv::cadence::open(&path, cache));
+        if let Some(cadence) = cadence {
+            p.set_cadence(cadence).map_err(e)?;
+        } else if self.settings.hwdec
             && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
         {
             p.use_device(ctx).map_err(e)?;

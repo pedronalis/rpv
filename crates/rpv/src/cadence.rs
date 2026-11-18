@@ -244,24 +244,19 @@ impl Stretch {
     }
 }
 
-/// The verdict of stretches taken in order: a failed stretch ends it with `no`, two passed
-/// end it with `yes`; running out of stretches is `no`. `None` while undecided.
+/// The final verdict of the stretches measured so far: a failed stretch is `no` at once;
+/// after all [`MAX_STRETCHES`], `yes` needs at least two passed. `None` until then.
 pub fn verdict(stretches: &[Stretch]) -> Option<bool> {
-    let mut passed = 0;
-    for (n, s) in stretches.iter().enumerate() {
-        match s.outcome() {
-            Outcome::Fail => return Some(false),
-            Outcome::Pass => passed += 1,
-            Outcome::Undecided => (),
-        }
-        if passed >= 2 {
-            return Some(true);
-        }
-        if n + 1 >= MAX_STRETCHES {
-            return Some(false);
-        }
+    if stretches.iter().any(|s| s.outcome() == Outcome::Fail) {
+        return Some(false);
     }
-    None
+    (stretches.len() >= MAX_STRETCHES).then(|| provisional(stretches))
+}
+
+/// Two passed stretches and no failed one so far: the player may start the removal.
+pub fn provisional(stretches: &[Stretch]) -> bool {
+    let count = |o| stretches.iter().filter(|s| s.outcome() == o).count();
+    count(Outcome::Pass) >= 2 && count(Outcome::Fail) == 0
 }
 
 /// Decodes up to [`STRETCH`] consecutive pictures from the keyframe before `at` seconds and
@@ -275,7 +270,7 @@ fn stretch(
     demux
         .seek(Duration::from_secs_f64(at.max(0.0)), SeekMode::Keyframe)
         .map_err(|e| e.to_string())?;
-    let mut decoder = Software::new(stream).map_err(|e| e.to_string())?;
+    let mut decoder = Software::with_threads(stream, THREADS).map_err(|e| e.to_string())?;
     let mut first = None;
     let mut previous: Option<Vec<u8>> = None;
     let mut differences = Vec::with_capacity(STRETCH);
@@ -323,13 +318,14 @@ fn stretch(
     Ok((first.unwrap_or(at), differences))
 }
 
-/// The stretches of `gate`'s file in order, stopping as soon as [`verdict`] decides, or all
-/// [`MAX_STRETCHES`] when `all` is set (the probe).
+/// The stretches of `gate`'s file in order, stopping at a failed one unless `all` is set (the
+/// probe); `each` sees the stretches after every one.
 pub fn measure(
     path: &Path,
     gate: &Gate,
     all: bool,
     cancel: &AtomicBool,
+    mut each: impl FnMut(&[Stretch]),
 ) -> Result<Vec<Stretch>, String> {
     let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
     let mut demux = crate::playback_source::rebase(source.demux);
@@ -342,6 +338,7 @@ pub fn measure(
         check(cancel)?;
         let (at, differences) = stretch(demux.as_mut(), &gate.stream, duration * fraction, cancel)?;
         stretches.push(Stretch::of(at, &differences));
+        each(&stretches);
         if !all && verdict(&stretches).is_some() {
             break;
         }
@@ -404,15 +401,19 @@ pub fn cached(path: &Path, cache: &Path) -> Option<bool> {
     load(cache, &identity(path).ok()?)
 }
 
-/// What [`Scan`] publishes: not decided yet, `yes` or `no`.
+/// What [`Scan`] publishes: not decided yet, final `yes` or `no`, or `yes` so far.
 pub const UNKNOWN: u8 = 0;
 pub const YES: u8 = 1;
 pub const NO: u8 = 2;
+pub const PROVISIONAL: u8 = 3;
+/// The frame threads of the player's software decoders (`playback_video_cpu`).
+const THREADS: usize = 4;
 
 /// The background verdict of one open file; dropping it cancels the scan.
 pub struct Scan {
     cancel: Arc<AtomicBool>,
-    /// [`UNKNOWN`] until the scan decides, then [`YES`] or [`NO`]; a failed scan is [`NO`].
+    /// [`UNKNOWN`], [`PROVISIONAL`] after two passed stretches, then [`YES`] or [`NO`]; a failed
+    /// scan is [`NO`].
     pub verdict: Arc<AtomicU8>,
 }
 impl Drop for Scan {
@@ -435,7 +436,19 @@ impl Scan {
                     if let Some(yes) = load(&cache, &key) {
                         return Ok((yes, Vec::new()));
                     }
-                    let stretches = measure(&path, &gate, false, &stopped)?;
+                    let stretches = measure(&path, &gate, false, &stopped, |so_far| {
+                        if published.load(Ordering::Acquire) == UNKNOWN
+                            && provisional(so_far)
+                            && !stopped.load(Ordering::Acquire)
+                        {
+                            published.store(PROVISIONAL, Ordering::Release);
+                            eprintln!(
+                                "rpv: cadence-dedup provisional=yes after={} seconds={:.1}",
+                                so_far.len(),
+                                start.elapsed().as_secs_f64()
+                            );
+                        }
+                    })?;
                     check(&stopped)?;
                     let yes = verdict(&stretches) == Some(true);
                     // Never publish a verdict under an identity changed during the scan.
@@ -473,6 +486,157 @@ impl Scan {
             cancel,
             verdict: decided,
         })
+    }
+}
+
+/// The cadence state of a file opened with `cadence-dedup=auto`.
+pub struct Open {
+    /// What [`Dedup`] reads at each group: [`YES`] from the cache, else the scan's.
+    pub state: Arc<AtomicU8>,
+    /// The stored picture step, seconds.
+    pub step: f64,
+    /// The running scan, cancelled when dropped; none for a cached verdict.
+    pub scan: Option<Scan>,
+}
+
+/// At open: `None` plays the file as today (cached `no`, outside the gate); otherwise the
+/// file decodes in software and a verdict not cached yet is measured in the background.
+pub fn open(path: &Path, cache: PathBuf) -> Option<Open> {
+    let cached = cached(path, &cache);
+    if cached == Some(false) {
+        eprintln!("rpv: cadence-dedup cached=no");
+        return None;
+    }
+    let gate = gate(path)
+        .map_err(|reason| eprintln!("rpv: cadence-dedup outside: {reason}"))
+        .ok()?;
+    let step = gate.step;
+    if cached == Some(true) {
+        eprintln!("rpv: cadence-dedup cached=yes step={:.3}ms", step * 1e3);
+        return Some(Open {
+            state: Arc::new(AtomicU8::new(YES)),
+            step,
+            scan: None,
+        });
+    }
+    let scan = Scan::spawn(path.to_owned(), cache, gate)
+        .map_err(|e| eprintln!("rpv: cadence-dedup scan: {e}"))
+        .ok()?;
+    eprintln!("rpv: cadence-dedup scan started step={:.3}ms", step * 1e3);
+    Some(Open {
+        state: scan.verdict.clone(),
+        step,
+        scan: Some(scan),
+    })
+}
+
+/// Pictures in a removal group.
+const GROUP: usize = 5;
+
+struct Held<T> {
+    pts: i64,
+    difference: f64,
+    /// `None` once queued ahead of the group (its first picture, without a predecessor).
+    item: Option<T>,
+}
+
+/// The removal: fixed groups of five pictures in presentation order, the one closest to its
+/// predecessor leaves and the four kept are spread evenly over the group's stored span.
+pub struct Dedup<T> {
+    state: Arc<AtomicU8>,
+    step: f64,
+    /// Seconds per tick of the times pushed.
+    tick: f64,
+    held: Vec<Held<T>>,
+    previous: Option<Vec<u8>>,
+}
+impl<T> Dedup<T> {
+    pub fn new(state: Arc<AtomicU8>, step: f64, time_base: rpv_core::Rational) -> Self {
+        Self {
+            state,
+            step,
+            tick: time_base.num as f64 / time_base.den as f64,
+            held: Vec::with_capacity(GROUP),
+            previous: None,
+        }
+    }
+    fn active(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), YES | PROVISIONAL)
+    }
+    /// Takes the next picture and returns those to queue now, with their times.
+    pub fn push(
+        &mut self,
+        pts: i64,
+        item: T,
+        luma: impl FnOnce(&T) -> Option<Vec<u8>>,
+    ) -> Vec<(i64, T)> {
+        // The verdict is read only where a group starts.
+        if self.held.is_empty() && !self.active() {
+            self.previous = None;
+            return vec![(pts, item)];
+        }
+        let Some(luma) = luma(&item) else {
+            let mut out = self.flush();
+            out.push((pts, item));
+            return out;
+        };
+        let difference = self
+            .previous
+            .as_ref()
+            .map_or(f64::INFINITY, |p| difference(p, &luma));
+        self.previous = Some(luma);
+        let mut out = Vec::new();
+        let mut held = Held {
+            pts,
+            difference,
+            item: Some(item),
+        };
+        // Without a predecessor it never leaves and, as the group's first, keeps its time:
+        // queued at once, start-up and a paused seek show it as fast as without the removal.
+        if difference.is_infinite() {
+            out.extend(held.item.take().map(|i| (pts, i)));
+        }
+        self.held.push(held);
+        if self.held.len() == GROUP {
+            out.extend(self.close());
+        }
+        out
+    }
+    fn close(&mut self) -> Vec<(i64, T)> {
+        let group = std::mem::take(&mut self.held);
+        let (t0, t4) = (group[0].pts, group[GROUP - 1].pts);
+        let stored = (t4 - t0) as f64 * self.tick;
+        if (stored - 4.0 * self.step).abs() > self.step / 2.0 {
+            return group
+                .into_iter()
+                .filter_map(|h| Some((h.pts, h.item?)))
+                .collect();
+        }
+        let leave = (0..GROUP)
+            .min_by(|&a, &b| group[a].difference.total_cmp(&group[b].difference))
+            .unwrap();
+        // span = 5/4 (t4 - t0); kept j sits at t0 + j span / 4.
+        let quarter = (t4 - t0) as f64 * 5.0 / 16.0;
+        group
+            .into_iter()
+            .enumerate()
+            .filter(|&(n, _)| n != leave)
+            .enumerate()
+            .filter_map(|(j, (_, h))| Some((t0 + (j as f64 * quarter).round() as i64, h.item?)))
+            .collect()
+    }
+    /// End of file or of a stream segment: the partial group leaves unchanged.
+    pub fn flush(&mut self) -> Vec<(i64, T)> {
+        self.previous = None;
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .filter_map(|h| Some((h.pts, h.item?)))
+            .collect()
+    }
+    /// Seek: the held group is discarded and the grouping anchors at the next picture.
+    pub fn reset(&mut self) {
+        self.held.clear();
+        self.previous = None;
     }
 }
 
