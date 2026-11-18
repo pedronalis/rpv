@@ -312,3 +312,86 @@ fn polar_domains_round_trip_and_pin_their_endpoints() {
     }
     assert_eq!(Domain::Linear.forward(-3.0), -3.0);
 }
+
+#[test]
+fn ewa_lanczossharp_kernel_zeros_table_and_bessel_anchors() {
+    // J1 anchors: J1(0)=0, J1(1)=0.44005058574493355, first zero 3.8317059702075125.
+    assert!(bessel_j1(0.0).abs() < 1e-15);
+    assert!((bessel_j1(1.0) - 0.440_050_585_744_933_55).abs() < 1e-14);
+    assert!(bessel_j1(3.831_705_970_207_512_5).abs() < 1e-13);
+    assert_eq!(jinc(0.0), 1.0);
+    assert!(jinc(JINC_FIRST_ZERO).abs() < 1e-13);
+    assert!(jinc(EWA_LANCZOS_RADIUS).abs() < 1e-13);
+    assert_eq!(ewa_lanczossharp(0.0), 1.0);
+    assert_eq!(ewa_lanczossharp(EWA_LANCZOS_RADIUS), 0.0);
+    // The kernel (blur applied to its own argument) crosses zero at blur * first zero.
+    assert!(ewa_lanczossharp(EWA_LANCZOS_BLUR * JINC_FIRST_ZERO).abs() < 1e-12);
+    let ewa = EwaLanczosSharp::default();
+    assert_eq!(ewa.knots().len(), EWA_INTERVALS + 1);
+    assert_eq!(ewa.weight(0.0), 1.0);
+    assert_eq!(ewa.weight(EWA_LANCZOS_RADIUS * EWA_LANCZOS_RADIUS), 0.0);
+    for i in 1..300 {
+        let r = i as f64 * EWA_LANCZOS_RADIUS / 300.0;
+        assert!((ewa.weight(r * r) - ewa_lanczossharp(r)).abs() < 2e-4, "{r}");
+    }
+    // The catalogue's polar table is untouched by the new kernel.
+    assert_eq!(Polar::default().knots().len(), POLAR_INTERVALS + 1);
+    assert_eq!(Polar::default().weight(0.0), 1.0);
+}
+#[test]
+fn ewa_lanczossharp_weights_sum_to_one_and_flat_fields_stay_flat() {
+    let ewa = EwaLanczosSharp::default();
+    // The 8x8 window holds every tap inside the radius at any sub-sample phase.
+    for fy in 0..10 {
+        for fx in 0..10 {
+            let frac = [fx as f64 / 10.0, fy as f64 / 10.0];
+            let mut sum = 0.0;
+            let mut outside = 0.0;
+            for j in -6..=7 {
+                for i in -6..=7 {
+                    let (dx, dy) = (f64::from(i) - frac[0], f64::from(j) - frac[1]);
+                    let w = ewa.weight(dx * dx + dy * dy);
+                    sum += w;
+                    if !(-3..=4).contains(&i) || !(-3..=4).contains(&j) {
+                        outside += w.abs();
+                    }
+                }
+            }
+            assert_eq!(outside, 0.0, "{frac:?}");
+            assert!(sum > 1.0, "{frac:?} {sum}");
+            let mut field = vec![0.37; 100];
+            let v = ewa.sample(&field, [10, 10], [4.0 + frac[0], 4.0 + frac[1]], 0.6);
+            assert!((v.unwrap() - 0.37).abs() < 1e-12);
+            // Normalized weights (what `sample` applies) sum to one: a ramp's mean is kept.
+            field.iter_mut().enumerate().for_each(|(i, p)| *p = (i % 10) as f64);
+            let r = ewa
+                .sample(&field, [10, 10], [4.0 + frac[0], 4.0 + frac[1]], 0.0)
+                .unwrap();
+            assert!((r - (4.0 + frac[0])).abs() < 0.02, "{frac:?} {r}");
+        }
+    }
+}
+#[test]
+fn ewa_lanczossharp_step_edge_overshoot_is_bounded_by_antiring() {
+    let ewa = EwaLanczosSharp::default();
+    let n = 16usize;
+    let step: Vec<f64> = (0..n * n).map(|i| if i % n < 8 { 0.0 } else { 1.0 }).collect();
+    let (mut raw, mut ring, mut mixed) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..160 {
+        let c = [4.0 + k as f64 * 0.05, 8.3];
+        let over = |a: f64| {
+            let v = ewa.sample(&step, [16, 16], c, a).unwrap();
+            (-v).max(v - 1.0).max(0.0)
+        };
+        raw = raw.max(over(0.0));
+        ring = ring.max(over(1.0));
+        mixed = mixed.max(over(0.6));
+    }
+    assert!(raw > 0.01, "the unclamped kernel rings: {raw}");
+    // Full antiring keeps the step inside the data range plus a small fade margin.
+    assert!(ring <= 0.25 * raw + 1e-9, "{ring} {raw}");
+    // The mix is the linear blend of the two results, so the overshoot never exceeds
+    // (1 - antiring) of the raw one plus antiring of the clamped one.
+    assert!(mixed <= 0.4 * raw + 0.6 * ring + 1e-9, "{mixed}");
+    assert!(mixed < raw);
+}

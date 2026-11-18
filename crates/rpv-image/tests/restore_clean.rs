@@ -1,4 +1,4 @@
-use rpv_image::restore::{clean, level};
+use rpv_image::restore::{clean, clean_qp::clean_qp, level};
 
 #[test]
 fn zero_strength_is_bit_exact_at_both_depths() {
@@ -114,4 +114,76 @@ fn real_x265_reduces_stroke_ringing_without_increasing_texture_error() {
         }
     }
     assert!(output.iter().zip(input).any(|(a, b)| (a - b).abs() > 0.0));
+}
+
+fn noisy(n: usize, depth: u8) -> Vec<f64> {
+    let max = f64::from((1_u32 << depth) - 1);
+    let mut state = 0x9e3779b9_u32;
+    (0..n)
+        .map(|i| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let base = if i % 40 < 20 { 0.3 } else { 0.7 };
+            (base + (f64::from(state >> 8) / 16777215.0 - 0.5) * 0.08) * max
+        })
+        .collect()
+}
+
+#[test]
+fn uniform_qp_map_gives_exactly_clean_at_that_step() {
+    // 40x24 samples, 16x16 blocks: a 3x2 map covers the picture past its edge.
+    for depth in [8, 10] {
+        let input = noisy(40 * 24, depth);
+        for (step, strength) in [(6.5, 1.0), (16.0, 0.5), (40.0, 0.125), (0.0, 1.0)] {
+            let expected = clean(&input, 40, 24, depth, step, strength).unwrap();
+            let got = clean_qp(&input, 40, 24, depth, &[step; 6], [3, 2], 16, &[strength; 6]).unwrap();
+            assert!(
+                expected.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{depth}/{step}/{strength}"
+            );
+        }
+    }
+}
+
+#[test]
+fn qp_map_is_sampled_between_block_centres_and_zero_steps_pass_through() {
+    let input = noisy(64 * 16, 8);
+    // Left block fine, right block coarse: output moves more on the right.
+    let steps = [0.0, 0.0, 40.0, 40.0];
+    let out = clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, &[1.0; 4]).unwrap();
+    let moved = |range: std::ops::Range<usize>| -> f64 {
+        (0..16)
+            .flat_map(|y| range.clone().map(move |x| y * 64 + x))
+            .map(|i| (input[i] - out[i]).abs())
+            .sum()
+    };
+    assert_eq!(moved(0..16), 0.0, "a zero step at the block centre passes through");
+    assert!(moved(48..64) > 0.0);
+    // Between centres the step is interpolated: the block-edge columns are partly cleaned.
+    let full = clean(&input, 64, 16, 8, 40.0, 1.0).unwrap();
+    let full_moved: f64 = (0..16)
+        .flat_map(|y| (24..40).map(move |x| y * 64 + x))
+        .map(|i| (input[i] - full[i]).abs())
+        .sum();
+    assert!(moved(24..40) > 0.0 && moved(24..40) < full_moved);
+    // Wrong map size, negative step, strength zero.
+    assert!(clean_qp(&input, 64, 16, 8, &steps, [3, 1], 16, &[1.0; 4]).is_err());
+    assert!(clean_qp(&input, 64, 16, 8, &[-1.0, 0.0, 0.0, 0.0], [4, 1], 16, &[1.0; 4]).is_err());
+    assert_eq!(clean_qp(&input, 64, 16, 8, &steps, [4, 1], 16, &[0.0; 4]).unwrap(), input);
+}
+
+#[test]
+fn qp_map_blocks_at_zero_strength_stay_untouched_away_from_the_transition() {
+    let input = noisy(64 * 16, 8);
+    let out = clean_qp(&input, 64, 16, 8, &[40.0; 4], [4, 1], 16, &[0.0, 0.0, 1.0, 1.0]).unwrap();
+    let moved = |range: std::ops::Range<usize>| -> f64 {
+        (0..16)
+            .flat_map(|y| range.clone().map(move |x| y * 64 + x))
+            .map(|i| (input[i] - out[i]).abs())
+            .sum()
+    };
+    assert_eq!(moved(0..24), 0.0, "zero strength up to the last zero-strength block centre");
+    assert!(moved(24..40) > 0.0, "the transition is interpolated");
+    let full = clean(&input, 64, 16, 8, 40.0, 1.0).unwrap();
+    assert!((48..64).all(|x| (0..16).all(|y| out[y * 64 + x] == full[y * 64 + x])));
+    assert!(clean_qp(&input, 64, 16, 8, &[40.0; 4], [4, 1], 16, &[1.0; 3]).is_err());
 }

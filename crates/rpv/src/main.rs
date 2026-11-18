@@ -39,6 +39,8 @@ struct Opts {
     pacing: Option<rpv::pacing::Mode>,
     /// `--interp`: in-between pictures (off until Pedro chooses the default on his screen).
     interp: Option<rpv::interp::Mode>,
+    /// `--cadence-dedup auto|off`, over `rpv.conf`'s `cadence-dedup=`.
+    cadence_dedup: Option<bool>,
 }
 
 impl Opts {
@@ -75,6 +77,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     }
     if let Some(mode) = opts.interp {
         settings.interp = mode;
+    }
+    if let Some(on) = opts.cadence_dedup {
+        settings.cadence_dedup = on;
     }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
@@ -119,6 +124,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         test_pattern: false,
         pacing: None,
         interp: None,
+        cadence_dedup: None,
     };
     let mut args = args;
     while let Some(a) = args.next() {
@@ -186,6 +192,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                 )?)
             }
             "--test-pattern" => opts.test_pattern = true,
+            "--cadence-dedup" => {
+                opts.cadence_dedup = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--cadence-dedup precisa de auto ou off")?,
+                )
+            }
             "--pacing" => {
                 opts.pacing = Some(
                     args.next()
@@ -1054,7 +1068,19 @@ impl App {
         start: Start,
     ) -> Result<(), String> {
         let e = |e: rpv_core::Error| e.to_string();
-        if self.settings.hwdec
+        // A file the removal may fix decodes in software: the decoder is chosen once, here.
+        let cache = self
+            .settings
+            .cadence_dedup
+            .then(rpv::grain_scan::cache_dir)
+            .flatten();
+        let cadence = cache
+            .clone()
+            .and_then(|cache| rpv::cadence::open(&path, cache));
+        let removal = cadence.is_some();
+        if let Some(cadence) = cadence {
+            p.set_cadence(cadence).map_err(e)?;
+        } else if self.settings.hwdec
             && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
         {
             p.use_device(ctx).map_err(e)?;
@@ -1068,7 +1094,18 @@ impl App {
             }
             eprintln!("rpv: volume={volume:.2} mudo={muted}");
         }
-        p.advance(0.0).map_err(e)?;
+        if let Err(error) = p.advance(0.0) {
+            // The software decoder refused the first picture: cache `no` and open as today.
+            return match cache {
+                Some(cache) if removal && rpv::cadence::refuse(&path, &cache) => {
+                    drop(p);
+                    let p = rpv::playback::Playback::open_with(&path, &self.settings.preferences())
+                        .map_err(e)?;
+                    self.start(p, path, start)
+                }
+                _ => Err(e(error)),
+            };
+        }
         let (position, paused, subtitles) = match start {
             Start::Saved if self.settings.resume => {
                 match rpv::controls::load_position(&rpv::controls::state_path(), &path) {
@@ -2702,6 +2739,20 @@ mod subtitle_clock_tests {
         assert!(!run_settings(file.clone(), &opts).image_clean);
         let opts = parse_args_from(["m.mkv"].map(str::to_owned).into_iter()).unwrap();
         assert!(run_settings(file, &opts).image_clean);
+    }
+    #[test]
+    fn cadence_cli_overrides_the_file_and_leaves_the_image_settings_alone() {
+        let args = |a: &[&str]| parse_args_from(a.iter().map(|s| s.to_string())).unwrap();
+        let s = run_settings(
+            Default::default(),
+            &args(&["--duration", "1", "--cadence-dedup", "auto", "m.mkv"]),
+        );
+        assert!(s.cadence_dedup && !s.image_quality);
+        let file = rpv::settings::Settings::parse("cadence-dedup=auto");
+        assert!(!run_settings(file.clone(), &args(&["--duration", "1", "m.mkv"])).cadence_dedup);
+        assert!(run_settings(file.clone(), &args(&["m.mkv"])).cadence_dedup);
+        assert!(!run_settings(file, &args(&["--cadence-dedup", "off", "m.mkv"])).cadence_dedup);
+        assert!(parse_args_from(["--cadence-dedup", "x"].map(str::to_owned).into_iter()).is_err());
     }
     #[test]
     fn dering_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {

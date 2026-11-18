@@ -69,7 +69,7 @@ pub fn cache_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .map(|p| p.join("rpv/grao"))
 }
-fn identity(path: &Path) -> std::io::Result<[u8; 16]> {
+pub(crate) fn identity(path: &Path) -> std::io::Result<[u8; 16]> {
     let path = fs::canonicalize(path)?;
     let metadata = fs::metadata(&path)?;
     if !metadata.is_file() {
@@ -264,14 +264,14 @@ impl Scan {
         self.receive.try_recv().ok()
     }
 }
-fn check(cancel: &AtomicBool) -> Result<(), String> {
+pub(crate) fn check(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         Err("grain scan cancelled".into())
     } else {
         Ok(())
     }
 }
-fn low_priority() {
+pub(crate) fn low_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: these calls lower only this worker's own CPU/I/O priority.
     unsafe {
@@ -282,27 +282,50 @@ fn low_priority() {
         libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
     }
 }
-enum Software {
+pub(crate) enum Software {
     H264(Box<rpv_h264sw::Decoder>),
     Hevc(Box<rpv_hevcsw::Decoder>),
     Av1(Box<rpv_av1sw::Decoder>),
     Vp9(Box<rpv_vp9sw::Decoder>),
 }
 impl Software {
-    fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
+    pub(crate) fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
+        Self::with_threads(info, 1)
+    }
+    /// `threads` frame or tile threads; 1 is the grain scan's single core.
+    pub(crate) fn with_threads(
+        info: &rpv_core::StreamInfo,
+        threads: usize,
+    ) -> rpv_core::Result<Self> {
         Ok(match info.codec {
-            Codec::H264 => Self::H264(Box::new(rpv_h264sw::Decoder::new(info)?)),
-            Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, 1)?)),
-            Codec::Av1 => Self::Av1(Box::new(rpv_av1sw::Decoder::new(info)?)),
+            Codec::H264 => {
+                let mut d = rpv_h264sw::Decoder::new(info)?;
+                if threads > 1 {
+                    d.set_threads(threads)?;
+                }
+                Self::H264(Box::new(d))
+            }
+            Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, threads)?)),
+            Codec::Av1 => {
+                let mut d = rpv_av1sw::Decoder::new(info)?;
+                if threads > 1 {
+                    d.set_threads(threads);
+                }
+                Self::Av1(Box::new(d))
+            }
             Codec::Vp9 => {
                 let mut d = rpv_vp9sw::Decoder::new();
-                d.set_threads(1);
+                d.set_threads(threads);
                 Self::Vp9(Box::new(d))
             }
             _ => return Err(rpv_core::Error::Unsupported("grain scan codec".into())),
         })
     }
-    fn decoder(&mut self) -> &mut dyn VideoDecoder {
+    /// The codecs [`Software::new`] takes.
+    pub(crate) fn supports(codec: &Codec) -> bool {
+        matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9)
+    }
+    pub(crate) fn decoder(&mut self) -> &mut dyn VideoDecoder {
         match self {
             Self::H264(d) => d.as_mut(),
             Self::Hevc(d) => d.as_mut(),
@@ -310,7 +333,7 @@ impl Software {
             Self::Vp9(d) => d.as_mut(),
         }
     }
-    fn finish(&mut self) -> rpv_core::Result<()> {
+    pub(crate) fn finish(&mut self) -> rpv_core::Result<()> {
         match self {
             Self::H264(d) => d.finish(),
             Self::Hevc(d) => d.drain(),
@@ -411,18 +434,15 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     let n = values.len();
     (n > 0).then(|| (values[(n - 1) / 2] + values[n / 2]) / 2.0)
 }
-/// Same native demux/software path as the home thumbnail, but only keyframes
-/// spread over the file, one decoder thread, with cancellation between packets.
-pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
-    static ACTIVE: Mutex<()> = Mutex::new(());
-    let _lease = loop {
-        check(cancel)?;
-        if let Ok(lease) = ACTIVE.try_lock() {
-            break lease;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let started = Instant::now();
+/// Decodes the keyframe a keyframe seek to each fraction of the duration lands on, on the
+/// native demux and software decoder, skipping repeats, and hands each one to
+/// `take` with its time in seconds; `take` returns `false` to stop.
+fn keyframes(
+    path: &Path,
+    fractions: &[f64],
+    cancel: &AtomicBool,
+    mut take: impl FnMut(f64, VideoFrame) -> Result<bool, String>,
+) -> Result<(), String> {
     let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
     let mut demux = crate::playback_source::rebase(source.demux);
     let info = demux
@@ -435,10 +455,8 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
         .duration()
         .ok_or("grain scan has no duration")?
         .as_secs_f64();
-    let mut frames = Vec::new();
-    let mut timestamps = Vec::new();
-    let mut pixels = 0;
-    for fraction in [0.10, 0.26, 0.42, 0.58, 0.74, 0.90] {
+    let mut seen = Vec::new();
+    for &fraction in fractions {
         check(cancel)?;
         demux
             .seek(
@@ -487,16 +505,75 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
             continue;
         };
         let time = crate::playback::seconds(frame.pts, info.time_base);
-        if timestamps.contains(&time) {
+        if seen.contains(&time) {
             continue;
         }
-        pixels += frame.width as usize * frame.height as usize * 3 / 2;
-        if pixels > 32_000_000 {
+        seen.push(time);
+        if !take(time, frame)? {
             break;
         }
-        timestamps.push(time);
-        frames.push(Owned::from_video(frame)?);
     }
+    Ok(())
+}
+/// One keyframe's luma plane in native code units, from the same path as `scan`.
+pub struct Luma {
+    pub time: f64,
+    pub plane: Vec<f64>,
+    pub width: usize,
+    pub height: usize,
+    pub depth: u8,
+    pub quantizer: Option<rpv_image::restore::level::Quantizer>,
+}
+/// The scan's frame source for out-of-player measures (the descale probe):
+/// keyframes at `fractions` of the duration, luma only, one at a time.
+pub fn luma_keyframes(
+    path: &Path,
+    fractions: &[f64],
+    cancel: &AtomicBool,
+    mut take: impl FnMut(Luma) -> Result<bool, String>,
+) -> Result<(), String> {
+    keyframes(path, fractions, cancel, |time, frame| {
+        let quantizer = frame.metadata().quantizer;
+        let mut owned = Owned::from_video(frame)?;
+        take(Luma {
+            time,
+            plane: std::mem::take(&mut owned.planes[0]),
+            width: owned.width,
+            height: owned.height,
+            depth: owned.depth,
+            quantizer,
+        })
+    })
+}
+/// Same native demux/software path as the home thumbnail, but only keyframes
+/// spread over the file, one decoder thread, with cancellation between packets.
+pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
+    static ACTIVE: Mutex<()> = Mutex::new(());
+    let _lease = loop {
+        check(cancel)?;
+        if let Ok(lease) = ACTIVE.try_lock() {
+            break lease;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let started = Instant::now();
+    let mut frames = Vec::new();
+    let mut timestamps = Vec::new();
+    let mut pixels = 0;
+    keyframes(
+        path,
+        &[0.10, 0.26, 0.42, 0.58, 0.74, 0.90],
+        cancel,
+        |time, frame| {
+            pixels += frame.width as usize * frame.height as usize * 3 / 2;
+            if pixels > 32_000_000 {
+                return Ok(false);
+            }
+            timestamps.push(time);
+            frames.push(Owned::from_video(frame)?);
+            Ok(true)
+        },
+    )?;
     check(cancel)?;
     if frames.is_empty() {
         return Err("grain scan decoded no keyframes".into());

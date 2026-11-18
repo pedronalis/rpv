@@ -220,6 +220,7 @@ impl Screen {
                     resume: true,
                     pacing: Default::default(),
                     interp: Default::default(),
+                    cadence_dedup: false,
                 };
                 SettingsView {
                     audio: vec![

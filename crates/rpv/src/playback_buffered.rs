@@ -91,6 +91,8 @@ impl Drop for Pump {
 
 pub struct Playback {
     grain_scan: Option<crate::grain_scan::Scan>,
+    /// The `cadence-dedup` verdict still measured for this file; dropping it cancels it.
+    cadence_scan: Option<crate::cadence::Scan>,
     grain_model: Option<rpv_image::restore::grain::Model>,
     grain_floor: [f64; 8],
     /// The scan's mark: the file was enlarged before it was encoded.
@@ -130,6 +132,7 @@ impl Playback {
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             grain_scan: None,
+            cadence_scan: None,
             grain_model: None,
             grain_floor: [0.0; 8],
             upscaled_master: false,
@@ -216,6 +219,16 @@ impl Playback {
             .as_mut()
             .ok_or_else(disconnected)?
             .use_device(ctx)
+    }
+    /// `cadence-dedup` on this file: call at open, before the first picture and without
+    /// [`Self::use_device`], whose pictures the removal cannot measure.
+    pub fn set_cadence(&mut self, open: crate::cadence::Open) -> Result<()> {
+        self.direct
+            .as_mut()
+            .ok_or_else(disconnected)?
+            .set_cadence(open.state, open.step);
+        self.cadence_scan = open.scan;
+        Ok(())
     }
     /// Call after preroll/restore, while the media clock is paused.
     pub fn start_buffering(&mut self) -> Result<()> {
