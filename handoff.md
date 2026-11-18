@@ -1,3 +1,25 @@
+## Travadas em 1080p com a restauração completa — em diagnóstico (18/11 16:20)
+
+- **Queixa do Pedro (18/11 13:25):** "a tela do rpv voltou a dar aquelas flickadas de ficar se movendo e também está travando depois de um tempo", vendo Mushoku Tensei S01E03 (1080p HEVC 10 bits) com `interp=camera` e as nove chaves de imagem ligadas.
+- **Não é:** a piscada do scanout direto (`direct_scanout` segue 0, nenhum modeset no log do Hyprland durante a sessão dele), nem versão nova (reclamou no build de 17/11, 380f15d), nem carga da máquina (a rodada limpa foi a mais carregada).
+- **Medido fora da tela dele** (Hyprland isolado 2560×1440 a 165 Hz, cópia byte a byte do build de 17/11, o mesmo episódio a partir de 0 s, 150 s; `target/trava-18nov/`, `run.sh` e `analyse.py`):
+
+| interp | chaves de imagem | apresentações/s (certo: 166) | atualizações sem quadro novo |
+|---|---|---|---|
+| camera | só `image-deband` | 166 | 4 |
+| camera | todas menos `image-edge-upscale` | 140 | 4494 (piora com o tempo) |
+| camera | todas menos `image-edge-upscale` e `image-denoise` | 145 | 3339 (uma por quadro-fonte) |
+| camera | todas (o ajuste dele) | 100 | 9402, 3,8 s parado na partida |
+| steady | todas | 107 | 8462, 4 s parado aos 102 s |
+| steady | todas menos `image-edge-upscale` | 163 | 20 intervalos longos só nos primeiros 30 s |
+| off | todas | 110 | 8656 (2,4 por quadro-fonte) |
+
+- **Causa:** `image-edge-upscale` em 1080p custa cerca de 14 ms de placa por quadro-fonte (medido antes: 14,3 ms contra 4,8 ms em 1080p para 1440p) e segura a apresentação por 2,4 atualizações a cada quadro-fonte, em qualquer modo de interpolação. **A prova de ritmo de 16/11 só usou arquivos 720p** (Bokurano 18 e Kurozuka 03 são 1280×720; a nota antiga dizia "Bokurano 18 1080p", errado), então a chave nunca tinha sido medida em 1080p. Sem ela, em `camera`, os outros estágios ainda custam uma atualização por quadro-fonte (15%); em `steady` cabem.
+- **Remédio aplicado 18/11 16:12** (o combinado de 16/11: "se o ritmo reprovar, tirar a linha e avisar"): linha `image-edge-upscale=yes` removida do `~/.config/rpv/rpv.conf` do Pedro, com o player fechado. Cópia do ajuste anterior: `target/trava-18nov/rpv.conf.antes-18nov`. Binário intacto.
+- **Em voo:** `target/trava-18nov/controls4.sh` (seis rodadas na cópia do build instalado hoje, `bin-novo/`, `6b7c0335…`, com `--cadence-dedup auto`: o ajuste que ficou em `camera`, o de antes, `steady` sem a chave, `camera` só com o nível 1, 720p com tudo, e só a chave). Espera a tela isolada: uma conversa parada do projeto `lauda` deixou um Hyprland isolado de pé desde 15:34 (some sozinho às 17:34; não derrubar processo de outro projeto).
+- **Aberto:** (1) conferir o ajuste que ficou no build de hoje; (2) achar qual estágio do nível 2 custa a atualização por quadro-fonte em `camera`; (3) conserto de código, fora desta sessão: a restauração não pode segurar a apresentação (ou a chave se desliga sozinha quando não cabe no intervalo da tela), e a ampliação do traço volta a valer só onde foi provada (720p); (4) a partida leva 4,7 a 9,8 s em todas as rodadas, inclusive a limpa.
+- **Plano "Rede que imita o redesenho":** etapa 1 fechada (alvo de 10.803 recortes, 7 min de placa, `--verify` com diferença 0); etapa 2 parada em R2 23.000 de 100.000 enquanto as telas dele estão acesas (filas `redraw.sh`, `redraw-eval.sh`, `redraw-own.sh` armadas na `rpv-restauro2-lab`); etapa 3 ensaiada (`target/phase9/lab/vote3-select.py` e a página de ensaio em `target/phase9/vote3/dry-voto/`). Gasto de agentes do plano: US$ 7,88 de 25.
+
 ## Imagem fiel à fonte — plano fechado (18/11 15:10)
 
 - **Limpeza de disco pedida pelo Pedro (18/11 15:25, "apaga o que dá para apagar"), cerca de 17 GB reais (btrfs comprime; os tamanhos aparentes somavam 33 GB):** caches de compilação `target/cpu-proof-builds` de `rpv-imagem3` e `rpv-imagem3-a/b/c` (recompilar a `feat/imagem3` leva um build limpo); na main `target/downstream-proof-build-image` e `-audio`, os `oracle.bin` de `target/phase3-8/ink-*` (os testes de tinta de legenda refazem), binários congelados, PNG e MKV de `target/phase7` (manifestos, logs e `normative/` ficaram), `target/h264-software-20261109/yamato-segmented/{chunks,episode.h264}`, `rpv-bench-sw-video/target/bench-sw/clips`, e as cópias de volta antigas `target/installed-before-{ritmo,acabamento,mistura,restauro,contorno,painel-restauro}` mais `smoke-acabamento-538f92b` e `smoke-ritmo-8d9d769` (os caminhos de volta citados abaixo para instalações de 13 a 16/11 não existem mais). Intactos: tudo da outra sessão (`rpv-restauro2*`), `rpv-ritmo/target/motion-f3*`, `bokurano18-matrix.mkv`, a volta atual (`installed-before-cadencia`) e a de 380f15d (`rpv-restauro2/target/installed-before-interp-padrao`).
