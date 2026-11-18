@@ -111,3 +111,78 @@ engine implements exactly this and nothing more. Every vector whose model has th
   integer codes (exact), so an engine that follows this line agrees with `output-int8.f32` except where a float32
   operation outside the quantised convolutions (the first convolution, `tanh`) rounds differently and flips one
   requantisation: one quantum on a few values.
+
+## RIFE bundle
+
+RIFE 4.26 (scale 1.0, t = 0.5) as six files plus a manifest, written by `rife/rife_export.py`; `rife/rife_ref.py` is the
+reference of everything below and `rife/rife_vectors.py` writes its vectors. `rife426.json` holds the file names and
+SHA-256, the block grids `s` (16, 8, 4, 2, 1), each block's input channel order and quad scales, the timestep code and
+the block output order. Pictures have 801 to 1088 lines; every size (`W`, `H`) is padded with zeros on the right and the
+bottom to `ph = ceil(H / 64) 64`, `pw = ceil(W / 64) 64`. Nothing assumes 1920 x 1088.
+
+Per pair (k, k + 1), in this order; every value is float32 unless it is a code:
+
+1. Colour pass: the restored picture (`ycbcr444-coded`, unclamped) to RGB clamped to [0, 1]:
+   `y = (Y 255 - 16) / 219`, `cb = (Cb 255 - 128) / 224`, `cr = (Cr 255 - 128) / 224`, `r = y + 1.5748 cr`,
+   `g = y - 0.187324 cb - 0.468124 cr`, `b = y + 1.8556 cb`, then zero padding to (pw, ph).
+2. Head (`head.rpvnn`) on each picture; picture k + 1's output is kept for the next pair. Output: k2 form, 16 channels,
+   `(ph / 2 + 1) x (pw / 2 + 1)`. Feature `c` (0-3) at full-size pixel (y, x) is channel `4 P + c` of texel
+   (`(y >> 1) + (y & 1)`, `(x >> 1) + (x & 1)`), `P = 2 (y & 1) + (x & 1)`.
+3. For each block i = 0..4: the input pass writes int8 codes, then `block{i}.rpvnn` runs on them. Output: k2 form, 208
+   channels, `(h / 4 + 1) x (w / 4 + 1)` for the block grid `h = ph / s`, `w = pw / s`. The block's 13 values (0-3 flow,
+   4 mask, 5-12 features) at block-grid pixel (y, x): `i = y & 1`, `a = (y >> 1) & 1`, row `(y >> 2) + a` (columns alike
+   with `j`, `b`), `P = 2 a + b`, `sub = 2 i + j`, channel `52 P + 4 sub + ch` for flow, `52 P + 16 + sub` for the mask,
+   `52 P + 20 + 8 sub + (ch - 5)` for the features (`block_output_order` lists the 208 channels). So each phase holds a
+   flow quad per sub-pixel and one mask quad.
+4. Final pass, at full size (W x H, not padded).
+
+Sampling (`bil`): bilinear in pixel coordinates with the border rule: `x = clamp(x, 0, W' - 1)`, `y` alike (W', H' the
+size of the sampled plane), `x0 = floor(x)`, `fx = x - x0`, `x1 = min(x0 + 1, W' - 1)`; `mix(a, b, t) = a (1 - t) + b t`;
+`mix(mix(v00, v01, fx), mix(v10, v11, fx), fy)` (horizontal first). This is `grid_sample(align_corners=True, border)`
+written out; the network's upsampling `up_j(p) = bil(block j's values, (p + 0.5) / s_j - 0.5)` is
+`interpolate(bilinear, align_corners=False)`.
+
+Block input pass, block i at block-grid pixel (X, Y):
+
+- Points: s = 1 uses the pixel itself; s >= 2 averages four full-size points
+  `(s X + s/2 - 1 + ox, s Y + s/2 - 1 + oy)`, (oy, ox) in the order (0,0), (0,1), (1,0), (1,1), `acc += 0.25 v`.
+- Block 0 reads, at each point, the colour-pass pictures and the head features directly (the points are integer).
+- Blocks 1-4: flow `F(p) = sum over j < i, increasing, of s_j up_j(flow)`; mask and features `up_{i-1}`; `wf0`/`img0`
+  are `bil(feat0 / picture k, p + F[0:2])`, `wf1`/`img1` `bil(..., p + F[2:4])`; the flow channels are `F / s_i`.
+- Channels: the manifest's `channels` list (`n` the position, `kind`, `src` the network's channel, `gain`); each quad of
+  4 holds one kind of value. `timestep` is 0.5, `zero` is 0. Code `q = clamp(roundeven((x gain) / s_quad), -127, 127)`
+  in float32, `s_quad` the quad's `scale`. The mask shares a quad with a picture; its gain (1/16 for blocks 1-3, 1/32
+  for block 4, a power of two) brings its range to the pictures'. The timestep's code is `timestep_code`.
+- The flow used for the warps (here and in the final pass) is the float sum above, never the codes.
+
+Block file: `input_form` "int8-codes" (the input tensor holds the codes; `conv0.0` has int8 scale 1.0, so its read is the
+codes themselves; the inverse quad scales, the gains and the channel order are folded into its weights, then quantised
+per output channel like every weight). `conv0.0` and `conv0.1` are 3x3 stride 2, then eight residual convolutions
+`h = lrelu(conv(h) beta + h)` (beta folded into weight and bias), then `last`: Conv2d k = 2, pad 1, float output, no
+shuffle (the transposed 4x4 stride 2 convolution rewritten: `W[P n + c, ic, ty, tx] = Wt[ic, c, 3 - a - 2 ty, 3 - b - 2 tx]`,
+bias repeated per phase, transposed output (2m + a, 2q + b) at k2 texel (m + a, q + b)). The head has the same tail
+(n = 4); its `cnn0` is the first convolution of the file: float RGB input, quantised weights, stride 2.
+
+Header keys of a bundle part (any other file keeps the rules above): `domain` "bundle-part" (scale 1, `crop_to_scale`
+false, input and output are whatever the manifest says); `input_form` "float" or "int8-codes" (int8 needs the `int8`
+key and `input_channels` a multiple of 4; no convolution then counts as the first); `residual_skip` "float" or "int8".
+`Act` also takes `kind` "lrelu" with `slope` (0.2): `x > 0 ? x : x float32(slope)`.
+
+Residual tail with the int8 skip: selected by the header key `residual_skip` "int8" only (no environment switch). It
+applies to `Add(y, h)` where `y` is the output of a quantised `Conv2d` whose input is `h` (either operand order). The
+skip is then `q_h s_a`: the same codes `q_h = clamp(roundeven(h / s_a), -127, 127)` that convolution read, with that
+convolution's activation scale `s_a`, not the float `h`. In order: `y = float32(acc) float32(s_a s_c) + bias`;
+`z = y + q_h s_a`; `out = lrelu(z)`; the next convolution packs `clamp(roundeven(out / s_next), -127, 127)`. The
+activation sits before the pack and after the skip add. The engine's fused tail has only ReLU, PReLU and attention
+epilogues: leaky ReLU is engine work, and so is the int8 skip in the generic path.
+
+Final pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
+`up_4(mask)`; `w0 = bil(picture k, (x, y) + F[0:2])`, `w1 = bil(picture k + 1, (x, y) + F[2:4])` on the padded
+colour-pass pictures; `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
+channel differences `|L(k) - L(k + 1)|` on rounded 8-bit levels `L = roundeven(clamp(rgb, 0, 1) 255)` of the
+colour-pass pictures, then the 3x3 maximum clipped at the picture edge (W x H, outside pixels ignored);
+`t = clamp((d - 1) / 2, 0, 1)`, `wg = 1 - t t (3 - 2 t)` (= `1 - smoothstep(1, 3, d)`), `out = rife (1 - wg) +
+0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
+`(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
+
+Proofs and engine tolerances are in `target/completa-anime/motor/HANDOFF-4b1.md`.

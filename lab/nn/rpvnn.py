@@ -12,6 +12,8 @@ import torch.nn.functional as F
 MAGIC = b"RPVNN\0\x01\0"
 ALIGN = 256
 DOMAIN = "ycbcr444-coded"
+# FORMAT.md, "RIFE bundle": a file that is one stage of a bundle; its input and output are defined by the manifest.
+PART = "bundle-part"
 # op -> (required keys, expected number of inputs: int, or None for "two or more")
 OPS = {
     "Conv2d": ({"cin", "cout", "k", "stride", "pad", "dilation", "groups", "weight"}, 1),
@@ -45,9 +47,11 @@ def _align(n):
     return -(-n // ALIGN) * ALIGN
 
 
-def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3, int8=None):
+def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3, int8=None,
+         extra=None):
     """Serialise to bytes. `tensors`: name -> float32 array. Offsets are absolute from the file start. `int8`: the
-    header's `int8` object (conv output name -> activation scale), or None for a file without an int8 form."""
+    header's `int8` object (conv output name -> activation scale), or None for a file without an int8 form.
+    `extra`: more header keys (a bundle part's `domain`, `input_form`, `residual_skip`), or None."""
     arrays = {k: np.ascontiguousarray(v, dtype="<f4") for k, v in tensors.items()}
     size = ALIGN  # 12 + header length is a multiple of ALIGN; grow until the JSON fits
     while True:
@@ -60,6 +64,8 @@ def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True,
                   "crop_to_scale": crop_to_scale, "input_channels": input_channels}
         if int8 is not None:
             header["int8"] = int8
+        if extra:
+            header.update(extra)
         text = json.dumps(header, separators=(",", ":")).encode()
         if 12 + len(text) <= size:
             break
@@ -93,8 +99,10 @@ def parse(data):
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise FormatError(f"header is not UTF-8 JSON: {e}") from None
     scale = header["scale"]
-    if header["domain"] != DOMAIN or type(scale) is not int or scale not in (1, 2):
+    if header["domain"] not in (DOMAIN, PART) or type(scale) is not int or scale not in (1, 2):
         raise FormatError("unsupported domain or scale")
+    if header["domain"] == PART:
+        _check_part(header)
     if len(header["inputs"]) != 1 or len(header["outputs"]) != 1:
         raise FormatError("a model has exactly one input and one output")
     tensors, end = {}, 12 + hlen
@@ -166,8 +174,12 @@ def _check_graph(model):
                 raise FormatError("Conv2d: bias shape")
             out_c = op["cout"]
         elif op["op"] == "Act":
-            if op["kind"] not in ("relu", "tanh"):
+            if op["kind"] not in ("relu", "tanh", "lrelu"):
                 raise FormatError("Act: unknown kind")
+            if op["kind"] == "lrelu":
+                a = op.get("slope")
+                if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or not 0 < a < 1:
+                    raise FormatError("Act lrelu: slope is not a number in (0, 1)")
             out_c = first
         elif op["op"] in ("PixelShuffle", "PixelUnshuffle"):
             r = op["r"]
@@ -194,6 +206,19 @@ def _check_graph(model):
         raise FormatError("output is not produced")
     if "int8" in h:
         _check_int8(model)
+
+
+def _check_part(header):
+    """The keys only a bundle part may carry (FORMAT.md, "RIFE bundle")."""
+    if header["scale"] != 1 or header.get("crop_to_scale", True):
+        raise FormatError("bundle part: scale must be 1 and crop_to_scale false")
+    form = header.get("input_form", "float")
+    if form not in ("float", "int8-codes"):
+        raise FormatError("bundle part: unknown input_form")
+    if form == "int8-codes" and ("int8" not in header or header.get("input_channels", 3) % 4):
+        raise FormatError("bundle part: int8-codes input needs the int8 key and a multiple of 4 input channels")
+    if header.get("residual_skip", "float") not in ("float", "int8"):
+        raise FormatError("bundle part: unknown residual_skip")
 
 
 def _check_int8(model):
@@ -223,7 +248,8 @@ def int8_plan(model):
     """Conv2d output name -> (quantise the input, quantise the weights) of the int8 simulation (FORMAT.md,
     "Int8 execution"). The first convolution keeps its input in fp32; a constant residual-copy
     convolution (1x1, no bias, every weight 0 or 1) stays entirely in fp32; all the others are fully int8."""
-    plan, first = {}, True
+    # input_form "int8-codes" (bundle parts): the graph input already holds int8 codes, so no convolution reads float
+    plan, first = {}, model.header.get("input_form", "float") != "int8-codes"
     for op in model.header["ops"]:
         if op["op"] != "Conv2d":
             continue
@@ -258,6 +284,9 @@ def run(model, x, act_scales=None, record=None):
     torch.backends.cuda.matmul.allow_tf32 = False
     h, consts = model.header, model.on(x.device)
     plan = int8_plan(model) if act_scales is not None else {}
+    # residual_skip "int8" (FORMAT.md, "RIFE bundle"): Add(conv(h), h) with a quantised conv reads h as its int8 codes
+    conv_in = {op["out"]: op["in"][0] for op in h["ops"] if op["op"] == "Conv2d"}
+    skip_q = act_scales is not None and h.get("residual_skip", "float") == "int8"
     h0, w0 = x.shape[-2:]
     last = {}
     for i, op in enumerate(h["ops"]):
@@ -293,7 +322,11 @@ def run(model, x, act_scales=None, record=None):
             y = F.pad(args[0], (0, -pw % r, 0, -ph % r), mode="reflect") if (ph % r or pw % r) else args[0]
             y = F.pixel_unshuffle(y, r)
         elif kind == "Act":
-            y = torch.relu(args[0]) if op["kind"] == "relu" else torch.tanh(args[0])
+            if op["kind"] == "lrelu":   # x if x > 0 else x * slope, slope in float32
+                y = torch.where(args[0] > 0, args[0], args[0] * torch.tensor(op["slope"], dtype=torch.float32,
+                                                                             device=args[0].device))
+            else:
+                y = torch.relu(args[0]) if op["kind"] == "relu" else torch.tanh(args[0])
         elif kind in ("Add", "Mul"):
             a, b = args
             if op["in"][1] in consts and op["in"][1] not in env:
@@ -302,6 +335,13 @@ def run(model, x, act_scales=None, record=None):
                 b = b.reshape(1, -1, 1, 1)
             elif a.shape != b.shape:
                 raise FormatError(f"{kind}: activations differ in shape")
+            elif kind == "Add" and skip_q:
+                n0, n1 = op["in"]
+                for c_out, other, pos in ((n0, n1, 1), (n1, n0, 0)):
+                    if conv_in.get(c_out) == other and plan.get(c_out, (False, False))[0]:
+                        sk = _fake_quant(args[pos], torch.tensor(act_scales[c_out], dtype=torch.float32))
+                        a, b = (a, sk) if pos == 1 else (sk, b)
+                        break
             y = a + b if kind == "Add" else a * b
         else:
             y = torch.cat(args, dim=1)
