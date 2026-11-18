@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod cadence;
 pub mod controls;
 pub mod display_shape;
 mod ffmpeg;

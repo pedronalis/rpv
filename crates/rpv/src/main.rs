@@ -39,6 +39,8 @@ struct Opts {
     pacing: Option<rpv::pacing::Mode>,
     /// `--interp`: in-between pictures (off until Pedro chooses the default on his screen).
     interp: Option<rpv::interp::Mode>,
+    /// `--cadence-dedup auto|off`, over `rpv.conf`'s `cadence-dedup=`.
+    cadence_dedup: Option<bool>,
 }
 
 impl Opts {
@@ -75,6 +77,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     }
     if let Some(mode) = opts.interp {
         settings.interp = mode;
+    }
+    if let Some(on) = opts.cadence_dedup {
+        settings.cadence_dedup = on;
     }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
@@ -119,6 +124,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         test_pattern: false,
         pacing: None,
         interp: None,
+        cadence_dedup: None,
     };
     let mut args = args;
     while let Some(a) = args.next() {
@@ -186,6 +192,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                 )?)
             }
             "--test-pattern" => opts.test_pattern = true,
+            "--cadence-dedup" => {
+                opts.cadence_dedup = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--cadence-dedup precisa de auto ou off")?,
+                )
+            }
             "--pacing" => {
                 opts.pacing = Some(
                     args.next()
@@ -2702,6 +2716,20 @@ mod subtitle_clock_tests {
         assert!(!run_settings(file.clone(), &opts).image_clean);
         let opts = parse_args_from(["m.mkv"].map(str::to_owned).into_iter()).unwrap();
         assert!(run_settings(file, &opts).image_clean);
+    }
+    #[test]
+    fn cadence_cli_overrides_the_file_and_leaves_the_image_settings_alone() {
+        let args = |a: &[&str]| parse_args_from(a.iter().map(|s| s.to_string())).unwrap();
+        let s = run_settings(
+            Default::default(),
+            &args(&["--duration", "1", "--cadence-dedup", "auto", "m.mkv"]),
+        );
+        assert!(s.cadence_dedup && !s.image_quality);
+        let file = rpv::settings::Settings::parse("cadence-dedup=auto");
+        assert!(!run_settings(file.clone(), &args(&["--duration", "1", "m.mkv"])).cadence_dedup);
+        assert!(run_settings(file.clone(), &args(&["m.mkv"])).cadence_dedup);
+        assert!(!run_settings(file, &args(&["--cadence-dedup", "off", "m.mkv"])).cadence_dedup);
+        assert!(parse_args_from(["--cadence-dedup", "x"].map(str::to_owned).into_iter()).is_err());
     }
     #[test]
     fn dering_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {

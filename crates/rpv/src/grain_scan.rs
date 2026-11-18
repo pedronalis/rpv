@@ -69,7 +69,7 @@ pub fn cache_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .map(|p| p.join("rpv/grao"))
 }
-fn identity(path: &Path) -> std::io::Result<[u8; 16]> {
+pub(crate) fn identity(path: &Path) -> std::io::Result<[u8; 16]> {
     let path = fs::canonicalize(path)?;
     let metadata = fs::metadata(&path)?;
     if !metadata.is_file() {
@@ -264,14 +264,14 @@ impl Scan {
         self.receive.try_recv().ok()
     }
 }
-fn check(cancel: &AtomicBool) -> Result<(), String> {
+pub(crate) fn check(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         Err("grain scan cancelled".into())
     } else {
         Ok(())
     }
 }
-fn low_priority() {
+pub(crate) fn low_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: these calls lower only this worker's own CPU/I/O priority.
     unsafe {
@@ -282,14 +282,14 @@ fn low_priority() {
         libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
     }
 }
-enum Software {
+pub(crate) enum Software {
     H264(Box<rpv_h264sw::Decoder>),
     Hevc(Box<rpv_hevcsw::Decoder>),
     Av1(Box<rpv_av1sw::Decoder>),
     Vp9(Box<rpv_vp9sw::Decoder>),
 }
 impl Software {
-    fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
+    pub(crate) fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
         Ok(match info.codec {
             Codec::H264 => Self::H264(Box::new(rpv_h264sw::Decoder::new(info)?)),
             Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, 1)?)),
@@ -302,7 +302,11 @@ impl Software {
             _ => return Err(rpv_core::Error::Unsupported("grain scan codec".into())),
         })
     }
-    fn decoder(&mut self) -> &mut dyn VideoDecoder {
+    /// The codecs [`Software::new`] takes.
+    pub(crate) fn supports(codec: &Codec) -> bool {
+        matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9)
+    }
+    pub(crate) fn decoder(&mut self) -> &mut dyn VideoDecoder {
         match self {
             Self::H264(d) => d.as_mut(),
             Self::Hevc(d) => d.as_mut(),
@@ -310,7 +314,7 @@ impl Software {
             Self::Vp9(d) => d.as_mut(),
         }
     }
-    fn finish(&mut self) -> rpv_core::Result<()> {
+    pub(crate) fn finish(&mut self) -> rpv_core::Result<()> {
         match self {
             Self::H264(d) => d.finish(),
             Self::Hevc(d) => d.drain(),

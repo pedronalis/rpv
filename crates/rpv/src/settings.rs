@@ -32,10 +32,11 @@ pub enum Key {
     Resume,
     Pacing,
     Interp,
+    CadenceDedup,
 }
 
 impl Key {
-    pub const ALL: [Key; 19] = [
+    pub const ALL: [Key; 20] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -55,6 +56,7 @@ impl Key {
         Key::Resume,
         Key::Pacing,
         Key::Interp,
+        Key::CadenceDedup,
     ];
 
     /// The key as written in the file.
@@ -79,6 +81,7 @@ impl Key {
             Key::Resume => "resume",
             Key::Pacing => "pacing",
             Key::Interp => "interp",
+            Key::CadenceDedup => "cadence-dedup",
         }
     }
 
@@ -154,6 +157,9 @@ pub struct Settings {
     /// In-between pictures (`off`, `steady`, `camera`, `all`); `steady` until Pedro chooses;
     /// the last one chosen is written back.
     pub interp: crate::interp::Mode,
+    /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
+    /// rest; file only, outside the panel.
+    pub cadence_dedup: bool,
 }
 
 impl Default for Settings {
@@ -179,6 +185,7 @@ impl Default for Settings {
             resume: true,
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
+            cadence_dedup: false,
         }
     }
 }
@@ -197,6 +204,14 @@ fn flag(value: &str) -> Option<bool> {
         "yes" | "true" | "on" | "1" => Some(true),
         "no" | "false" | "off" | "0" => Some(false),
         _ => None,
+    }
+}
+
+/// `auto` or `off` (and the usual spellings of yes and no).
+pub fn auto(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Some(true),
+        other => flag(other),
     }
 }
 
@@ -284,6 +299,7 @@ impl Settings {
                     s.interp =
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
+                Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
             }
         }
         s
@@ -334,6 +350,7 @@ impl Settings {
             }
             .into(),
             Key::Interp => self.interp.name().into(),
+            Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
         }
     }
 
@@ -376,6 +393,7 @@ impl Settings {
             Key::Resume => off(self.resume),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
+            Key::CadenceDedup => off(self.cadence_dedup),
         }
     }
 
@@ -420,6 +438,7 @@ impl Settings {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }
             Key::Interp => self.interp = INTERP[index],
+            Key::CadenceDedup => self.cadence_dedup = on,
         }
     }
 
@@ -683,6 +702,17 @@ mod tests {
         }
         let s = super::Settings::parse("image-clean=yes\nimage-clean=no\nimage-clean=invalid");
         assert!(!s.image_clean);
+    }
+    #[test]
+    fn cadence_dedup_defaults_off_and_reads_auto() {
+        assert!(!super::Settings::default().cadence_dedup);
+        assert!(super::Settings::parse("cadence-dedup = auto # 24 in 30").cadence_dedup);
+        let s = super::Settings::parse("cadence-dedup=auto\ncadence-dedup=off\ncadence-dedup=x");
+        assert!(!s.cadence_dedup);
+        assert_eq!(
+            super::Settings::default().value(super::Key::CadenceDedup),
+            "off"
+        );
     }
     #[test]
     fn dering_flag_defaults_off_and_preserves_file_syntax() {

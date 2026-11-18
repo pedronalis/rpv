@@ -1208,6 +1208,7 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         | Key::ImageChromaGuided
         | Key::Resume => &["Ligado", "Desligado"],
         Key::Hwdec => &["Automático", "Nunca"],
+        Key::CadenceDedup => &["Automático", "Desligado"],
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
         Key::SubPosition => &["Embaixo", "Em cima"],
         Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
