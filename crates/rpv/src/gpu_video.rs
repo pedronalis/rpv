@@ -381,6 +381,10 @@ impl Gpu {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
+        // A seek or an open on the classic path: "rife2x" starts over, as on the quality one.
+        if self.video_pts.is_none() {
+            self.paired_event(rpv::neural_slices::PairedEvent::Seek);
+        }
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         let shape = frame.display_shape();

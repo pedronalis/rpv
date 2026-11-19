@@ -617,10 +617,82 @@ impl PairedScheduler {
     }
 }
 
+/// Whether the paired plan's worker starts at this refresh (the scope wants "rife2x"): the plan is
+/// not `held`, not `tried` for this file and size, and no worker is `building`. A size change drops
+/// the held plan and clears `tried` first; a new file clears `tried` only, so a ready plan of the
+/// same size is kept, not rebuilt.
+pub fn paired_builds(held: bool, tried: bool, building: bool) -> bool {
+    !held && !tried && !building
+}
+
+/// What happens to the paired state ("rife2x"'s plan and the run state it leases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairedEvent {
+    /// The refresh's effective mode: "rife2x" or not.
+    Mode { rife2x: bool },
+    /// Image quality is disabled or falls back: the paired picture chain is gone.
+    QualityOff,
+    /// A seek or an open, on any draw path.
+    Seek,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairedAction {
+    /// Nothing to do (no slice is waited for).
+    Keep,
+    /// The run state starts over once no slice uses it (scheduler, RIFE frames, decoder frame and
+    /// pool picture leases); the plan stays, engaged as `engaged` says.
+    Reset { engaged: bool },
+    /// Engaged with its state as it is.
+    Engage,
+    /// The plan is dropped once no slice uses it.
+    Drop,
+}
+/// The one decision of the paired state's lifetime, for a plan that exists and is `engaged`
+/// (submitting slices) or not. Leaving "rife2x" resets the run state and submits nothing more;
+/// quality off drops the plan; a seek resets.
+pub fn paired_action(engaged: bool, event: PairedEvent) -> PairedAction {
+    match event {
+        PairedEvent::Mode { rife2x: true } if engaged => PairedAction::Keep,
+        PairedEvent::Mode { rife2x: true } => PairedAction::Engage,
+        PairedEvent::Mode { rife2x: false } if engaged => PairedAction::Reset { engaged: false },
+        PairedEvent::Mode { rife2x: false } => PairedAction::Keep,
+        PairedEvent::QualityOff => PairedAction::Drop,
+        PairedEvent::Seek => PairedAction::Reset { engaged },
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_file_of_the_same_size_keeps_the_ready_paired_plan() {
+        // Episode 2 at the same size: `tried` cleared by the new file, the plan held.
+        assert!(!paired_builds(true, false, false));
+        // A size change dropped it: built once for the new size, not while its worker runs.
+        assert!(paired_builds(false, false, false));
+        assert!(!paired_builds(false, false, true));
+        assert!(!paired_builds(false, true, false));
+    }
+
+    #[test]
+    fn leaving_rife2x_resets_the_run_quality_off_drops_the_plan_and_a_seek_resets_on_any_path() {
+        use PairedAction as A;
+        use PairedEvent as E;
+        // Setting or scope no longer "rife2x": the run state goes, nothing more is submitted.
+        assert_eq!(paired_action(true, E::Mode { rife2x: false }), A::Reset { engaged: false });
+        // Already out: no wait at every refresh.
+        assert_eq!(paired_action(false, E::Mode { rife2x: false }), A::Keep);
+        assert_eq!(paired_action(false, E::Mode { rife2x: true }), A::Engage);
+        assert_eq!(paired_action(true, E::Mode { rife2x: true }), A::Keep);
+        // Image quality disabled or fallen back: the plan goes, engaged or not.
+        assert_eq!(paired_action(true, E::QualityOff), A::Drop);
+        assert_eq!(paired_action(false, E::QualityOff), A::Drop);
+        // A seek seen by the classic draw resets as the quality one does, engaged or not.
+        assert_eq!(paired_action(true, E::Seek), A::Reset { engaged: true });
+        assert_eq!(paired_action(false, E::Seek), A::Reset { engaged: false });
+    }
 
     fn drive(s: &mut Scheduler, next: u64) -> Option<Step> {
         s.completed();

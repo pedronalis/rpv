@@ -1282,6 +1282,8 @@ impl Drop for Gpu {
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
                 std::mem::forget(self.quality_neural.plans.take());
+                // RIFE, its passes, the dump copies and the frames it leases.
+                std::mem::forget(self.quality_neural.paired.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }

@@ -85,7 +85,7 @@ pub(super) struct NeuralState {
     slices: Option<SliceSlots>,
     /// "rife2x": RIFE with its passes and scheduler, the worker building them, and what was
     /// decided for this file and frame size.
-    paired: Option<Paired>,
+    pub(super) paired: Option<Paired>,
     paired_job: Option<PairedJob>,
     paired_size: Option<[u32; 2]>,
     paired_tried: bool,
@@ -112,6 +112,9 @@ pub(super) struct Paired {
     frame_in: rpv_nn::FrameIn,
     /// With the dump: the runner's source after each input pass (dropped before the runner).
     inputs: Option<DumpInputs>,
+    /// "rife2x" is the effective mode: the scheduler runs and slices are submitted. Out of it the
+    /// run state is reset and nothing is submitted; the plan stays for when it comes back.
+    engaged: bool,
 }
 /// `RPV_RIFE2X_DUMP`: the runner's source buffer right after each input pass (width x height float
 /// quads), copied in that slice into one of two host buffers tagged with the frame's identity, so a
@@ -304,6 +307,19 @@ struct SliceSlots {
     /// The last slice submitted and not yet seen complete: its slot, and whether it is the
     /// first of its run (it reads the parameter buffer the next draw rewrites).
     pending: Option<(usize, bool)>,
+    /// Per slot: its fence is signaled or belongs to a submit that was accepted. A fence reset for a
+    /// submit that then failed is never signaled: no wait may block on it.
+    waitable: [bool; SLICE_SLOTS],
+}
+impl SliceSlots {
+    /// The fences a wait may block on (see `waitable`).
+    fn waitable_fences(&self) -> Vec<vk::Fence> {
+        self.fences
+            .iter()
+            .zip(self.waitable)
+            .filter_map(|(&f, ok)| ok.then_some(f))
+            .collect()
+    }
 }
 const SLICE_SLOTS: usize = 3;
 /// What the worker hands back.
@@ -789,6 +805,8 @@ impl Gpu {
         self.quality_neural.paired_tried = false;
         self.quality_neural.paired_refused = false;
         self.quality_neural.paired_said = false;
+        // A plan of the next file's size is kept; the old file's run state is not.
+        self.paired_event(neural_slices::PairedEvent::Seek);
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -855,7 +873,10 @@ impl Gpu {
     /// Waits for every slice in flight: before anything they use is replaced or destroyed.
     fn wait_slices(&mut self) {
         if let Some(slots) = self.quality_neural.slices.as_mut() {
-            let _ = unsafe { self.device.wait_for_fences(&slots.fences, true, u64::MAX) };
+            let fences = slots.waitable_fences();
+            if !fences.is_empty() {
+                let _ = unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) };
+            }
             slots.pending = None;
         }
         if let Some(q) = self.quality.as_mut() {
@@ -918,14 +939,17 @@ impl Gpu {
                     fences,
                     next: 0,
                     pending: None,
+                    waitable: [true; SLICE_SLOTS],
                 })
             }
         };
         let slot = slots.next;
         let (cb, fence) = (slots.cmds[slot], slots.fences[slot]);
         unsafe {
-            // This slot's previous slice is SLICE_SLOTS submits old.
-            self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            // This slot's previous slice is SLICE_SLOTS submits old (none if its submit failed).
+            if slots.waitable[slot] {
+                self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            }
             self.device
                 .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
@@ -952,6 +976,9 @@ impl Gpu {
             .decode_context
             .as_ref()
             .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let slots = self.quality_neural.slices.as_mut().unwrap();
+        // Until the submit is accepted nothing will signal the fence once it is reset.
+        slots.waitable[slot] = false;
         unsafe {
             self.device.reset_fences(&[fence])?;
             self.device.queue_submit2(
@@ -963,6 +990,7 @@ impl Gpu {
             )?;
         }
         let slots = self.quality_neural.slices.as_mut().unwrap();
+        slots.waitable[slot] = true;
         slots.next = (slot + 1) % SLICE_SLOTS;
         slots.pending = Some((slot, first));
         Ok(())
@@ -999,7 +1027,7 @@ impl Gpu {
                 neural::PairedPlan::Missing
             },
         };
-        let idle = !n.paired_tried && n.paired_job.is_none();
+        let idle = neural_slices::paired_builds(n.paired.is_some(), n.paired_tried, n.paired_job.is_some());
         // The scan's answer arrives with the grain model: before it, an unknown content may still
         // become anime.
         if neural::RIFE2X_RUNNER
@@ -1020,9 +1048,34 @@ impl Gpu {
                 self.paired_build(size);
             }
         }
-        match neural::applied_mode(neural::RIFE2X_RUNNER, &scope) {
+        let applied = match neural::applied_mode(neural::RIFE2X_RUNNER, &scope) {
             neural::Effective::Rife2x => (rpv::interp::Mode::All, true),
             neural::Effective::Classic(m) => (m, false),
+        };
+        self.paired_event(neural_slices::PairedEvent::Mode { rife2x: applied.1 });
+        applied
+    }
+    /// Applies `event` to the paired plan, if any ([`neural_slices::paired_action`]): every reset and
+    /// drop waits for the slices in flight first.
+    pub(super) fn paired_event(&mut self, event: neural_slices::PairedEvent) {
+        use neural_slices::PairedAction as A;
+        let Some(engaged) = self.quality_neural.paired.as_ref().map(|p| p.engaged) else {
+            return;
+        };
+        match neural_slices::paired_action(engaged, event) {
+            A::Keep => {}
+            A::Engage => {
+                if let Some(p) = self.quality_neural.paired.as_mut() {
+                    p.engaged = true;
+                }
+            }
+            A::Reset { engaged } => {
+                self.paired_reset();
+                if let Some(p) = self.quality_neural.paired.as_mut() {
+                    p.engaged = engaged;
+                }
+            }
+            A::Drop => self.paired_drop(),
         }
     }
     /// Starts the worker for the paired plan. No models directory, no listed hash or no manifest:
@@ -1113,7 +1166,7 @@ impl Gpu {
                         .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
                         .ok()
                 });
-                self.quality_neural.paired = Some(Paired {
+                self.paired_replace(Some(Paired {
                     scheduler: PairedScheduler::with_budget(
                         budget,
                         neural_slices::AFTER_NEW_PICTURE_MS,
@@ -1126,7 +1179,9 @@ impl Gpu {
                     rife,
                     frame_in,
                     inputs,
-                });
+                    // Engaged by the next `paired_mode` when the mode is "rife2x".
+                    engaged: false,
+                }));
             }
         }
     }
@@ -1137,10 +1192,15 @@ impl Gpu {
     }
     /// Drops the paired state once no slice in flight uses it.
     fn paired_drop(&mut self) {
+        self.paired_replace(None);
+    }
+    /// The one place the paired plan is replaced or dropped on a live device: the slices in flight,
+    /// which use it, complete first.
+    fn paired_replace(&mut self, new: Option<Paired>) {
         if self.quality_neural.paired.is_some() {
             self.wait_slices();
-            self.quality_neural.paired = None;
         }
+        self.quality_neural.paired = new;
     }
     /// Seek or open: RIFE starts over, and the frames leased go back once no slice uses them.
     fn paired_reset(&mut self) {
@@ -1159,7 +1219,7 @@ impl Gpu {
     /// only the decoded frame, held until its slice completes, and the passes' own buffers); then
     /// the paired side, while "rife2x" runs.
     pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
-        self.quality_neural.paired.as_ref()?;
+        self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
         let seq = self.present_id + 1;
         let mut dump = None;
         if self.slice_complete()
@@ -1360,7 +1420,7 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
-        let Some(p) = self.quality_neural.paired.as_mut() else {
+        let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
             return;
         };
         let Some(start) = p.scheduler.wants() else {
@@ -1408,9 +1468,10 @@ impl Gpu {
             .quality_neural
             .paired
             .as_mut()
+            .filter(|p| p.engaged)
             .and_then(|p| p.scheduler.step(new_picture))
         else {
-            if self.quality_neural.paired.is_some() {
+            if self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
                 trace(seq, format_args!("noslice new {new_picture}"));
             }
             return;
@@ -1537,6 +1598,7 @@ impl Gpu {
         self.restore_hdr()?;
         eprintln!("rpv: image-quality unsupported: {error}; using compatibility renderer");
         self.wait_slices();
+        self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
         self.quality_enabled = false;
         self.subtitles.take();
@@ -1550,6 +1612,10 @@ impl Gpu {
     pub(super) fn draw_quality(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        }
+        // A seek or an open: "rife2x" starts over (the classic path does the same).
+        if self.video_pts.is_none() {
+            self.paired_event(neural_slices::PairedEvent::Seek);
         }
         // The presenting submits are complete. A slice runs after its refresh's present and is
         // seen complete here only when its fence says so (the first slice of a run is waited
@@ -1589,9 +1655,6 @@ impl Gpu {
             .get(&(self.present_id + 1))
             .map(|m| m.0.saturating_mul(1000));
         let reset_peak = self.video_pts.is_none();
-        if reset_peak {
-            self.paired_reset();
-        }
         // Grain and cleanup must reset the same compression history on seek/open.
         let delta = if reset_peak {
             0.0
