@@ -163,9 +163,27 @@ enum Choice {
     },
 }
 
+/// The invented pictures of "rife2x", from the GPU side (`neural_slices::PairedScheduler`).
+pub trait Invented {
+    /// Drives the scheduler for this refresh: the file frame on screen, the two decoded after it
+    /// (`Frame::identity()`), whether the picture rule wants the invented picture, and whether the
+    /// refresh is held. Returns the invented frame of the pair (`on_screen`, `ahead[0]`) when the
+    /// scheduler adopts it.
+    fn pick(
+        &mut self,
+        on_screen: u64,
+        ahead: [Option<u64>; 2],
+        invented: bool,
+        paused: bool,
+    ) -> Option<GpuFrame>;
+}
+
 #[derive(Default)]
 pub struct Interp {
     pub mode: Mode,
+    /// "rife2x" (`mode` stays `All` for the label and the analysis): the file frame or the picture
+    /// RIFE invented, never `Motion::synth`.
+    pub rife2x: bool,
     motion: Option<Motion>,
     /// The device `motion` was built on.
     device: Option<Arc<DeviceContext>>,
@@ -231,6 +249,54 @@ impl Interp {
         // An analysis in flight finishes and is dropped: its pictures are no longer known.
     }
 
+    /// The motion engine, for the copy of RIFE's output into one of its pool frames.
+    pub fn motion_mut(&mut self) -> Option<&mut Motion> {
+        self.motion.as_mut()
+    }
+
+    /// "rife2x": the file frame on screen, or the picture RIFE invented between it and the next
+    /// drawing; the pair analysis in `pump` keeps running for the cut, duplicate and difference.
+    fn frame_2x(
+        &mut self,
+        media: &Playback,
+        t: f64,
+        held: bool,
+        invented: Option<&mut dyn Invented>,
+    ) -> (Option<Frame>, Kind) {
+        self.last_step = (0.0, [0.0; 2]);
+        self.last_instant_ns = None;
+        let on_screen = media.current.as_ref().map(Frame::identity);
+        let mut next = media.upcoming().map(Frame::identity);
+        let ahead = [next.next(), next.next()];
+        if held {
+            if let (Some(source), Some(on)) = (invented, on_screen) {
+                source.pick(on, ahead, false, true);
+            }
+            return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
+        }
+        let t_ns = (t * 1e9).round() as i64;
+        while self.pics.len() >= 2 && self.pics[1].ns <= t_ns {
+            self.pics.pop_front();
+            self.links.pop_front();
+        }
+        let want = self.want_2x(t_ns, false);
+        // The pair the rule names is (the file frame shown right before the next drawing, that
+        // drawing): a held drawing's repeats are not in `pics`, so the frame after the one on
+        // screen must be `pics[1]` itself.
+        let b = self.pics.get(1).map(|p| p.frame.identity());
+        let frame = match (invented, on_screen) {
+            (Some(source), Some(on)) => source
+                .pick(on, ahead, want == Want2x::Invented, false)
+                .filter(|_| ahead[0].is_some() && ahead[0] == b),
+            _ => None,
+        };
+        let (_, kind) = want.settle(frame.is_some());
+        match frame {
+            Some(f) => (Some(Frame::Gpu(f)), kind),
+            None => (self.own(media).map(Frame::Gpu), kind),
+        }
+    }
+
     /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
     /// `interval_ns` is the time between refreshes.
     /// `held`: paused or starting; the picture is the player's own.
@@ -241,6 +307,7 @@ impl Interp {
         t: f64,
         interval_ns: u64,
         held: bool,
+        invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Kind) {
         self.last_taps = 1;
         if self.mode == Mode::Off || self.unavailable {
@@ -259,6 +326,9 @@ impl Interp {
             self.motion = None;
             self.reset();
             return (None, Kind::HoldOff);
+        }
+        if self.rife2x {
+            return self.frame_2x(media, t, held, invented);
         }
         if held {
             return (self.own(media).map(Frame::Gpu), Kind::HoldOff);

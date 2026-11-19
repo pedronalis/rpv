@@ -692,7 +692,7 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
-const SHADER_SOURCES: [(&str, &str, &[u8]); 7] = [
+const SHADER_SOURCES: [(&str, &str, &[u8]); 9] = [
     (
         "conv",
         include_str!("shaders/conv.wgsl"),
@@ -727,6 +727,16 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 7] = [
         "concatq",
         include_str!("shaders/concatq.wgsl"),
         include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
+    ),
+    (
+        "frame_in",
+        include_str!("shaders/frame_in.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_in.spv")),
+    ),
+    (
+        "frame_out",
+        include_str!("shaders/frame_out.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv")),
     ),
 ];
 

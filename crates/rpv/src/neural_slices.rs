@@ -264,10 +264,13 @@ impl Scheduler {
 // a frame of the player's pool, and goes through the classic picture chain like any file frame.
 // Wired to the card by the wiring slice; unused in the binary until then.
 
-/// Card time of the step that turns a file frame into RIFE's float source (modelled until measured).
+/// Card time of the step that turns a file frame into RIFE's float source. Measured on the RTX 3080
+/// Ti at 1920x1080: 0.28 ms at 8 bits, 0.56 ms at 10 bits. Kept at the model's 0.3 until the test
+/// `an_abandoned_run_is_followed_by_a_run_that_does_not_pair` is decided: its 0.5 ms after-new
+/// budget is below the measured 0.56, so the input step no longer fits there alone.
 pub const INPUT_STEP_MS: f64 = 0.3;
 /// Card time of the step that turns RIFE's float output into a frame of the player's pool.
-pub const OUTPUT_STEP_MS: f64 = 0.3;
+pub const OUTPUT_STEP_MS: f64 = 0.09;
 /// Slice budget on the refresh right after one whose draw processed a new picture. The full
 /// budget: against the measured chain costs only 3.0 ms leaves no late pair; at 1.5 ms a run takes
 /// a whole frame (6.89 refreshes) and 64% of the pairs are late (`s5c/SIM.md`).

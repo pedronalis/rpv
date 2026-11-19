@@ -1560,8 +1560,24 @@ impl App {
                     (None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
-                    self.interp
-                        .frame(ctx.as_ref(), media, shown_at, gpu.refresh_period_ns(), held)
+                    let period = gpu.refresh_period_ns();
+                    if rpv::neural::RIFE2X_RUNNER {
+                        let metadata = source.metadata().resolve(frame_bits(source)).metadata;
+                        // PQ or HLG.
+                        let hdr = matches!(metadata.color.value.transfer, 16 | 18);
+                        let (mode, rife2x) = gpu.paired_mode(self.settings.interp, hdr, source);
+                        if (mode, rife2x) != (self.interp.mode, self.interp.rife2x) {
+                            self.interp.mode = mode;
+                            self.interp.rife2x = rife2x;
+                            self.interp.reset();
+                        }
+                    }
+                    let invented = gpu.paired_source();
+                    let picked =
+                        self.interp
+                            .frame(ctx.as_ref(), media, shown_at, period, held, invented);
+                    gpu.paired_start(media.current.iter().chain(media.upcoming()));
+                    picked
                 };
                 if let Some(profile) = &mut self.interp_profile
                     && self.interp.mode != rpv::interp::Mode::Off
@@ -1868,6 +1884,8 @@ impl App {
                     )
                 });
                 presentation_took = presentation_start.elapsed();
+                // "rife2x": the refresh's slice goes after its draw.
+                gpu.paired_submit(self.interp.motion_mut());
                 result
             } else {
                 gpu.draw_test_pattern(self.bar_x)

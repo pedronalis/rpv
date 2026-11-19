@@ -211,6 +211,30 @@ pub fn effective_mode(s: &Scope) -> Effective {
     }
 }
 
+/// The manifest of the RIFE 4.26 bundle in the models directory (its `.rpvnn` files sit beside it).
+pub const RIFE2X_MANIFEST: &str = "rife426.json";
+/// The listed SHA-256 of the RIFE manifest (the manifest lists the hash of each of its files).
+pub fn rife2x_hash() -> Option<[u8; 32]> {
+    listed_hash(LISTED, RIFE2X_MANIFEST)
+}
+/// The mode the player applies: with the runner off, the setting as it is (every mode as before);
+/// with it on, [`effective_mode`].
+pub fn applied_mode(runner: bool, s: &Scope) -> Effective {
+    if runner {
+        effective_mode(s)
+    } else {
+        Effective::Classic(s.setting)
+    }
+}
+/// The scope would be "rife2x" with the paired plan ready: the plan is worth building.
+pub fn rife2x_wanted(runner: bool, s: &Scope) -> bool {
+    let ready = Scope {
+        paired: PairedPlan::Ready,
+        ..*s
+    };
+    applied_mode(runner, &ready) == Effective::Rife2x
+}
+
 /// The three network files of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -765,6 +789,27 @@ mod tests {
 mod effective_tests {
     use super::*;
     use crate::interp::Mode;
+
+    #[test]
+    fn with_the_runner_off_the_setting_applies_and_a_refused_plan_lands_on_the_camera() {
+        let s = anime_1080p();
+        assert_eq!(applied_mode(false, &s), Effective::Classic(Mode::All));
+        assert!(!rife2x_wanted(false, &s));
+        assert_eq!(applied_mode(true, &s), Effective::Rife2x);
+        for paired in [PairedPlan::Missing, PairedPlan::Refused] {
+            let s = Scope { paired, ..s };
+            assert_eq!(applied_mode(true, &s), Effective::Classic(Mode::Camera));
+            assert!(rife2x_wanted(true, &s));
+        }
+        assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
+        assert!(!rife2x_wanted(true, &Scope { source_lines: 720, ..s }));
+        assert!(!rife2x_wanted(true, &Scope { content: Content::Film, ..s }));
+    }
+
+    #[test]
+    fn the_rife_manifest_hash_is_listed() {
+        assert!(rife2x_hash().is_some());
+    }
 
     fn anime_1080p() -> Scope {
         Scope {
