@@ -926,10 +926,12 @@ impl Gpu {
         };
         self.quality_neural.paired_tried = true;
         let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
+            eprintln!("rpv: rife2x off, no models directory");
             return;
         };
         let manifest = dir.join(neural::RIFE2X_MANIFEST);
         if !manifest.is_file() {
+            eprintln!("rpv: rife2x off, no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
             return;
         }
         let bits = unsafe {
