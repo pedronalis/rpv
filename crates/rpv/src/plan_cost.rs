@@ -32,8 +32,8 @@ pub struct Key {
     pub precision: rpv_nn::Precision,
     pub device: String,
     pub driver: u32,
-    /// The paired plan (restoration 1x + RIFE), cut by its own slice budget: its entry is another
-    /// file. An unpaired key's digest is the one of before the field.
+    /// The "rife2x" RIFE plan, cut by its own slice budget: its entry is another file. An unpaired
+    /// key's digest is the one of before the field.
     pub paired: bool,
 }
 impl Key {
@@ -129,6 +129,37 @@ pub fn costs_fit(entry: &Entry, steps_after_split: usize) -> bool {
 /// one step above it; saving that would refuse the network again at the next open, from the cache.
 pub fn worth_storing(costs: &[f64], budget_ms: f64) -> bool {
     !costs.is_empty() && costs.iter().all(|&c| c <= budget_ms)
+}
+
+/// The "rife2x" plan's step costs: from the cache entry of `cache` when it has one cost per step of
+/// the plan (and the entry's path), else `measure`d and stored only when no step is above
+/// `budget_ms` (`neural_slices::paired_step_above`): a refusal by cost is not cached and is
+/// measured again at the next file.
+pub fn paired_costs<E>(
+    cache: Option<&(Cache, Key)>,
+    steps: usize,
+    budget_ms: f64,
+    measure: impl FnOnce() -> Result<Vec<f64>, E>,
+) -> Result<(Vec<f64>, Option<PathBuf>), E> {
+    if let Some((c, key)) = cache
+        && let Source::Cached(entry) = source(c.load(key), steps)
+        && costs_fit(&entry, steps)
+    {
+        return Ok((entry.costs, Some(c.path(key))));
+    }
+    let costs = measure()?;
+    if let Some((c, key)) = cache
+        && costs.len() == steps
+        && !costs.is_empty()
+        && crate::neural_slices::paired_step_above(&costs, budget_ms).is_none()
+    {
+        let entry = Entry {
+            counts: vec![1; steps],
+            costs: costs.clone(),
+        };
+        let _ = c.save(key, &entry);
+    }
+    Ok((costs, None))
 }
 
 pub struct Cache {
@@ -414,6 +445,41 @@ mod tests {
         assert!(!worth_storing(&[0.5, f64::NAN], 2.0));
         assert!(!worth_storing(&[], 2.0));
         assert!(worth_storing(&[2.5], 6.0), "the budget is the one in force");
+    }
+
+    #[test]
+    fn the_rife2x_costs_are_measured_once_per_key_and_a_refusal_is_not_stored() {
+        let cache = Cache::new(dir("rife2x"));
+        let paired = Key {
+            paired: true,
+            ..key()
+        };
+        let pair = (cache, paired);
+        let measured = std::cell::Cell::new(0);
+        let measure = |costs: Vec<f64>| {
+            measured.set(measured.get() + 1);
+            Ok::<_, ()>(costs)
+        };
+        // A busy card: one step above the 3 ms slice. Refused by the caller, not stored.
+        let (costs, entry) = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 3.5])).unwrap();
+        assert_eq!((costs, entry), (vec![1.0, 3.5], None));
+        assert!(pair.0.load(&pair.1).is_none(), "a refusal by cost is not cached");
+        // The next file measures again; this time it passes and is stored.
+        let (costs, entry) = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 2.5])).unwrap();
+        assert_eq!((costs, entry), (vec![1.0, 2.5], None));
+        assert_eq!(measured.get(), 2);
+        // Then it comes from the cache, without measuring.
+        let (costs, entry) =
+            paired_costs(Some(&pair), 2, 3.0, || measure(vec![9.0, 9.0])).unwrap();
+        assert_eq!(costs, vec![1.0, 2.5]);
+        assert_eq!(entry, Some(pair.0.path(&pair.1)));
+        assert_eq!(measured.get(), 2, "measured once per bundle, size and card");
+        // A plan of another step count does not take it.
+        let (costs, _) = paired_costs(Some(&pair), 3, 3.0, || measure(vec![1.0; 3])).unwrap();
+        assert_eq!(costs, vec![1.0; 3]);
+        // The unpaired key of the same model never sees the paired entry.
+        assert!(pair.0.load(&key()).is_none());
+        let _ = std::fs::remove_dir_all(dir("rife2x"));
     }
 
     #[test]

@@ -227,7 +227,8 @@ pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
         return None;
     }
     match s.content {
-        Content::Film => Some("the scan calls this file film (an anime shelf never overrides film)".into()),
+        // On an anime shelf the scope's content is anime whatever the scan says (`rife2x_content`).
+        Content::Film => Some("the scan calls this file film".into()),
         Content::Unknown if scanned => Some("the scan did not call this file anime".into()),
         Content::Unknown => None,
         Content::Anime if s.hdr => Some("the file is HDR".into()),
@@ -239,6 +240,30 @@ pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
         )),
         Content::Anime => None,
     }
+}
+
+/// What "rife2x" does beside the file's restoration decision (open decision: a restoration network
+/// keeps "rife2x" off, since both would share the slices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// The decision is not known yet: nothing is built or engaged.
+    Wait,
+    /// A restoration network is decided: "rife2x" is refused for the file before it engages.
+    Off,
+    /// No restoration network: "rife2x" as its scope says.
+    Go,
+}
+/// `restoration`: whether this file's restoration decision is a network, none until it is made.
+pub fn rife2x_beside(restoration: Option<bool>) -> Beside {
+    match restoration {
+        None => Beside::Wait,
+        Some(true) => Beside::Off,
+        Some(false) => Beside::Go,
+    }
+}
+/// Whether a restoration choice runs a network.
+pub fn runs_network(choice: Choice) -> bool {
+    matches!(choice, Choice::Restore1x(_) | Choice::Upscale2x)
 }
 
 /// The manifest of the RIFE 4.26 bundle in the models directory (its `.rpvnn` files sit beside it).
@@ -441,7 +466,7 @@ pub fn grain_left(
 mod tests {
 
     #[test]
-    fn the_anime_shelf_puts_a_file_the_scan_calls_film_in_the_rife2x_scope_only() {
+    fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off() {
         use crate::interp::Mode;
         let scope = |content| Scope {
             setting: Mode::All,
@@ -463,20 +488,44 @@ mod tests {
                 memory_ok: true,
             })
         };
-        // Shelf + scan film: rife2x in scope; the restoration stays the film one.
+        // What the GPU path does: before the restoration decision nothing is built (the plan stays
+        // missing: camera); a restoration network refuses rife2x before it engages (camera, one
+        // `rife2x off` line); no network: rife2x as the scope says.
+        let gpu = |c, restoration: Choice| {
+            let s = scope(c);
+            if !rife2x_wanted(true, &s) {
+                return effective_mode(&s);
+            }
+            let paired = match rife2x_beside(Some(runs_network(restoration))) {
+                Beside::Off => PairedPlan::Refused,
+                Beside::Go => PairedPlan::Ready,
+                Beside::Wait => PairedPlan::Missing,
+            };
+            effective_mode(&Scope { paired, ..s })
+        };
+        assert_eq!(rife2x_beside(None), Beside::Wait);
+        assert_eq!(
+            effective_mode(&Scope { paired: PairedPlan::Missing, ..scope(Content::Anime) }),
+            Effective::Classic(Mode::Camera)
+        );
+        // Shelf + scan film: rife2x in scope, but the restoration is the film network: camera.
         let c = rife2x_content(ContentLatch::default().update(with_shelf(Content::Film, true)), true);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert!(rife2x_outside(&scope(c), true).is_none());
         assert_eq!(restoration(Content::Film, true), Choice::Restore1x(Content::Film));
+        assert_eq!(gpu(c, restoration(Content::Film, true)), Effective::Classic(Mode::Camera));
         // No shelf + scan film: as before, classic "all", with its line.
         let c = rife2x_content(Content::Film, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
         assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
         assert_eq!(restoration(Content::Film, false), Choice::Restore1x(Content::Film));
-        // No shelf + scan anime: rife2x; restoration unchanged.
+        // No shelf + scan anime: rife2x in scope; restoration unchanged, and its anime network
+        // keeps rife2x off the same way; without a restoration network rife2x runs.
         let c = rife2x_content(Content::Anime, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert_eq!(restoration(Content::Anime, false), Choice::Restore1x(Content::Anime));
+        assert_eq!(gpu(c, restoration(Content::Anime, false)), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(c, Choice::None), Effective::Rife2x);
         // On the shelf the scope does not wait for the scan.
         assert_eq!(effective_mode(&scope(rife2x_content(Content::Unknown, true))), Effective::Rife2x);
     }

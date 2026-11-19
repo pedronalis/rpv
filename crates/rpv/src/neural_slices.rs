@@ -6,7 +6,7 @@ use std::ops::Range;
 /// Network work allowed in one refresh.
 pub const SLICE_BUDGET_MS: f64 = 2.0;
 
-/// Network work allowed in one refresh for the paired plan (restoration 1x + RIFE, "rife2x"):
+/// Network work allowed in one refresh for the paired plan (RIFE alone, "rife2x"):
 /// measured 18/11, 14.66 ms a frame fit 6 slices of 3.0 ms with no late frame.
 pub const PAIRED_SLICE_BUDGET_MS: f64 = 3.0;
 
@@ -29,7 +29,7 @@ fn budget_for(override_ms: Option<f64>, paired: bool) -> f64 {
     })
 }
 
-/// The slice budget of a plan: `paired` for the restoration 1x + RIFE plan. The override is read
+/// The slice budget of a plan: `paired` for the "rife2x" RIFE plan. The override is read
 /// once per process.
 pub fn slice_budget_ms(paired: bool) -> f64 {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
@@ -372,7 +372,7 @@ struct PairedRun {
 }
 
 /// Keeps the newest four.
-fn remember(list: &mut std::collections::VecDeque<u64>, id: u64) {
+fn remember<T>(list: &mut std::collections::VecDeque<T>, id: T) {
     list.push_back(id);
     if list.len() > 4 {
         list.pop_front();
@@ -398,8 +398,8 @@ pub struct PairedScheduler {
     after_new_ms: f64,
     /// The previous refresh's draw processed a new picture.
     after_new: bool,
-    /// Pairs whose invented picture is ready, by their first frame (the newest few).
-    ready: std::collections::VecDeque<u64>,
+    /// Pairs `(before, id)` whose invented picture is ready (the newest few).
+    ready: std::collections::VecDeque<(u64, u64)>,
     /// Frames whose run completed (the newest few).
     ran: std::collections::VecDeque<u64>,
     shown: Option<u64>,
@@ -479,7 +479,7 @@ impl PairedScheduler {
         let run = self.run.take()?;
         remember(&mut self.ran, run.id);
         run.pair.then(|| {
-            remember(&mut self.ready, run.before);
+            remember(&mut self.ready, (run.before, run.id));
             Ready {
                 before: run.before,
                 id: run.id,
@@ -515,7 +515,9 @@ impl PairedScheduler {
         {
             self.run = None;
         }
-        let ready = self.ready.contains(&frame);
+        // Ready for exactly the pair on screen: a picture made for another next frame (one dropped
+        // or reordered) is not this pair's, and counts as missed.
+        let ready = ahead[0].is_some_and(|next| self.ready.contains(&(frame, next)));
         if invented && !paused && self.pair_frame != Some(frame) {
             self.pair_frame = Some(frame);
             if ready {
@@ -617,8 +619,31 @@ impl PairedScheduler {
     }
 }
 
+/// The run `start` with the earlier frame's time `before_pts` (none: not among the frames the
+/// player holds) and the run frame's `run_pts`: the invented picture's time, halfway; without the
+/// earlier time the run is a cut (it loads its frame, makes no picture), never a picture at the
+/// run frame's own time.
+pub fn timed_start(start: Start, before_pts: Option<i64>, run_pts: i64) -> (Start, Option<i64>) {
+    match before_pts {
+        Some(b) => (start, Some(b + (run_pts - b) / 2)),
+        None => (Start { cut: true, ..start }, None),
+    }
+}
+/// The per-step median of runs measured one at a time (each `samples` entry: one cost per step),
+/// as one measuring call over all of them takes it.
+pub fn median_steps(samples: &[Vec<f64>]) -> Vec<f64> {
+    let n = samples.first().map_or(0, Vec::len);
+    (0..n)
+        .map(|i| {
+            let mut v: Vec<f64> = samples.iter().map(|s| s[i]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        })
+        .collect()
+}
 /// Whether the paired plan's worker starts at this refresh (the scope wants "rife2x"): the plan is
-/// not `held`, not `tried` for this file and size, and no worker is `building`. A size change drops
+/// not `held`, not `tried` for this file and size, and no worker is `building` (its own or the
+/// restoration one: one measures on the queue at a time). A size change drops
 /// the held plan and clears `tried` first; a new file clears `tried` only, so a ready plan of the
 /// same size is kept, not rebuilt.
 pub fn paired_builds(held: bool, tried: bool, building: bool) -> bool {
@@ -674,6 +699,50 @@ mod tests {
         assert!(paired_builds(false, false, false));
         assert!(!paired_builds(false, false, true));
         assert!(!paired_builds(false, true, false));
+    }
+
+    #[test]
+    fn a_pair_is_ready_only_for_the_exact_next_frame_and_a_mismatch_counts_as_missed() {
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.frame(1, [Some(2), Some(3)], false, false);
+        let start = s.wants().unwrap();
+        assert_eq!((start.id, start.before), (2, 1));
+        s.begin(Start { cut: false, ..start }, 1, &[1.0], 0..1, true);
+        assert!(s.step(false).is_some());
+        assert_eq!(s.completed(), Some(Ready { before: 1, id: 2 }));
+        // Frame 2 was dropped: the frame after 1 is now 3, the picture (1, 2) is not this pair's.
+        let pick = s.frame(1, [Some(3), Some(4)], true, false);
+        assert_eq!(pick.adopt, Adopt::Classic);
+        assert!(pick.late_pair);
+        assert_eq!(s.pair_counts(), (0, 1), "counted missed, not shown");
+        // The exact pair is ready and shown.
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.frame(1, [Some(2), Some(3)], false, false);
+        let start = s.wants().unwrap();
+        s.begin(Start { cut: false, ..start }, 1, &[1.0], 0..1, true);
+        s.step(false);
+        s.completed();
+        assert_eq!(s.frame(1, [Some(2), Some(3)], true, false).adopt, Adopt::Invented);
+        assert_eq!(s.pair_counts(), (1, 0));
+        // No frame after the one on screen: no pair to be ready for.
+        assert_eq!(s.frame(1, [None, None], true, false).adopt, Adopt::Classic);
+    }
+
+    #[test]
+    fn without_the_earlier_frames_time_a_run_makes_no_picture() {
+        let start = Start { id: 7, cut: false, before: 6 };
+        assert_eq!(timed_start(start, Some(1000), 2000), (start, Some(1500)));
+        let (cut, pts) = timed_start(start, None, 2000);
+        assert!(cut.cut, "a cut: the push pairs nothing");
+        assert_eq!((cut.id, cut.before), (7, 6));
+        assert_eq!(pts, None, "never the run frame's own time");
+    }
+
+    #[test]
+    fn runs_measured_one_at_a_time_take_the_median_of_one_call() {
+        let samples: Vec<Vec<f64>> = (0..15).map(|i| vec![i as f64, 30.0 - i as f64]).collect();
+        assert_eq!(median_steps(&samples), vec![7.0, 23.0]);
+        assert!(median_steps(&[]).is_empty());
     }
 
     #[test]
@@ -1584,11 +1653,11 @@ mod paired_tests {
             let ahead = [Some(f + 1), Some(f + 2)];
             s.frame(f, ahead, false, false);
             if matches!(p, P::OnTime) {
-                remember(&mut s.ready, f);
+                remember(&mut s.ready, (f, f + 1));
             }
             s.frame(f, ahead, !matches!(p, P::NoAsk), matches!(p, P::Paused));
             if matches!(p, P::LateThenReady) {
-                remember(&mut s.ready, f);
+                remember(&mut s.ready, (f, f + 1));
                 assert_eq!(s.frame(f, ahead, true, false).adopt, Adopt::Invented);
             }
             f += 1;
