@@ -272,9 +272,61 @@ pub fn paired_plan(held: bool, refused: bool, beside: Beside) -> PairedPlan {
         PairedPlan::Missing
     }
 }
-/// Whether a restoration choice runs a network.
-pub fn runs_network(choice: Choice) -> bool {
-    matches!(choice, Choice::Restore1x(_) | Choice::Upscale2x)
+/// The one decision of what "rife2x" reads of this file's restoration decision. `runs`: the
+/// decision of the last draw (none while the models load). A network is passed on at once (the
+/// owner's rule: while one runs or may still run, "rife2x" is off). "No network" is passed on only
+/// once it is final for the file: a frame of the file was drawn (`file_drawn`; the start screen's
+/// black picture is not one), and, when the setting lets the content decide (`auto`), the content
+/// is latched or the scan has answered (`scanned`). Before that: none, "not yet".
+// shortcut: a file whose kind is film at strength 0 counts as final (a remux never rises); if its
+// strength rises later the decision becomes a network: the file's one `rife2x` off (`beside_step`).
+pub fn rife2x_restoration(
+    runs: Option<bool>,
+    key: NeuralKey,
+    latched: Content,
+    scanned: bool,
+    file_drawn: bool,
+) -> Option<bool> {
+    match runs? {
+        _ if !file_drawn => None,
+        true => Some(true),
+        false if key == NeuralKey::Auto && latched == Content::Unknown && !scanned => None,
+        false => Some(false),
+    }
+}
+/// What the player does with [`Beside`] for a file in the "rife2x" scope: at most one off and one
+/// on per file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BesideStep {
+    /// Nothing built or engaged yet.
+    Wait,
+    /// Set aside while a restoration network runs or may run: the plan and a build in flight go
+    /// (room for the network), nothing is latched; allowed again if that network is refused.
+    Aside,
+    /// Refused for the file: a network came after "rife2x" was let through.
+    Refuse,
+    /// Let through: built when idle, engaged as the scope says.
+    Go,
+    /// Let through after being set aside (the network was refused): built again, once.
+    Again,
+}
+/// `went`: "rife2x" was let through for this file; `aside`: it is set aside for a network.
+pub fn beside_step(beside: Beside, went: bool, aside: bool) -> BesideStep {
+    match beside {
+        Beside::Wait => BesideStep::Wait,
+        Beside::Off if went => BesideStep::Refuse,
+        Beside::Off => BesideStep::Aside,
+        Beside::Go if aside => BesideStep::Again,
+        Beside::Go => BesideStep::Go,
+    }
+}
+/// A paired plan kept from the previous file (`held`, not built for this one: `built_here`
+/// false) leaves once this file's scope is final and outside "rife2x": a setting other than "all",
+/// or a reason of the file ([`rife2x_outside`], none until the scan answers). Kept across
+/// same-size anime files; a plan built for this file stays for when the setting comes back.
+pub fn kept_plan_leaves(held: bool, built_here: bool, s: &Scope, scanned: bool) -> bool {
+    held && !built_here
+        && (s.setting != crate::interp::Mode::All || rife2x_outside(s, scanned).is_some())
 }
 
 /// The manifest of the RIFE 4.26 bundle in the models directory (its `.rpvnn` files sit beside it).
@@ -499,32 +551,49 @@ mod tests {
                 memory_ok: true,
             })
         };
-        // What the GPU path does: before the restoration decision nothing is built (the plan stays
-        // missing: camera); a restoration network refuses rife2x before it engages (camera, one
-        // `rife2x off` line); no network: rife2x as the scope says.
-        let gpu = |c, restoration: Choice| {
+        // What the GPU path does, through the real sequence of one file: each draw's decision
+        // (`decide`: a network or not), as `rife2x_restoration` hands it over, then `beside_step`
+        // and `paired_plan`, with a plan held from the previous file (`Aside` drops it).
+        let none = Available::default();
+        let all = Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true };
+        let gpu = |c, key, scan: Option<Content>, shelf, drawn, models| {
             let s = scope(c);
             if !rife2x_wanted(true, &s) {
                 return effective_mode(&s);
             }
-            // The plan is held (built, or kept from the previous file); `Off` refuses it.
-            let beside = rife2x_beside(Some(runs_network(restoration)));
-            let paired = paired_plan(true, beside == Beside::Off, beside);
-            effective_mode(&Scope { paired, ..s })
+            let latched =
+                ContentLatch::default().update(scan.map_or(Content::Unknown, |x| with_shelf(x, shelf)));
+            let choice = decide(&Situation {
+                key,
+                detected: latched,
+                source: [1920, 1080],
+                output: [2560, 1440],
+                hdr: false,
+                strength: 1.0,
+                models,
+                memory_ok: true,
+            });
+            let runs = Some(choice != Choice::None);
+            let beside = rife2x_beside(rife2x_restoration(runs, key, latched, scan.is_some(), drawn));
+            let held = !matches!(beside_step(beside, false, false), BesideStep::Aside);
+            effective_mode(&Scope { paired: paired_plan(held, false, beside), ..s })
         };
-        // Before this file's decision a held plan is not ready: camera, nothing engages.
-        let waiting = paired_plan(true, false, rife2x_beside(None));
-        assert_eq!(waiting, PairedPlan::Missing);
-        assert_eq!(
-            effective_mode(&Scope { paired: waiting, ..scope(Content::Anime) }),
-            Effective::Classic(Mode::Camera)
-        );
+        let (auto, anime) = (NeuralKey::Auto, Content::Anime);
+        // Before this file's decision is final nothing engages: the start screen's draw (no frame
+        // of the file), and under `auto` the draws before the scan, whose "no network" is not final.
+        assert_eq!(gpu(anime, NeuralKey::Anime, None, true, false, none), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(anime, auto, None, true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(anime, auto, None, true, true, none), Effective::Classic(Mode::Camera));
+        // Then final: no network file, rife2x; a network, camera.
+        assert_eq!(gpu(anime, auto, Some(Content::Unknown), true, true, none), Effective::Rife2x);
+        assert_eq!(gpu(anime, auto, Some(anime), true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(anime, NeuralKey::Off, None, true, true, all), Effective::Rife2x);
         // Shelf + scan film: rife2x in scope, but the restoration is the film network: camera.
         let c = rife2x_content(ContentLatch::default().update(with_shelf(Content::Film, true)), true);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert!(rife2x_outside(&scope(c), true).is_none());
         assert_eq!(restoration(Content::Film, true), Choice::Restore1x(Content::Film));
-        assert_eq!(gpu(c, restoration(Content::Film, true)), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(c, auto, Some(Content::Film), true, true, all), Effective::Classic(Mode::Camera));
         // No shelf + scan film: as before, classic "all", with its line.
         let c = rife2x_content(Content::Film, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
@@ -535,10 +604,93 @@ mod tests {
         let c = rife2x_content(Content::Anime, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert_eq!(restoration(Content::Anime, false), Choice::Restore1x(Content::Anime));
-        assert_eq!(gpu(c, restoration(Content::Anime, false)), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(c, Choice::None), Effective::Rife2x);
+        assert_eq!(gpu(c, auto, Some(anime), false, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(gpu(c, auto, Some(anime), false, true, none), Effective::Rife2x);
         // On the shelf the scope does not wait for the scan.
         assert_eq!(effective_mode(&scope(rife2x_content(Content::Unknown, true))), Effective::Rife2x);
+    }
+
+    #[test]
+    fn no_network_reaches_rife2x_only_once_it_is_final_for_the_file() {
+        use Content::{Film as F, Unknown as U};
+        use NeuralKey::{Auto, Film, Off};
+        const A: Content = Content::Anime;
+        const KA: NeuralKey = NeuralKey::Anime;
+        // Models still loading, or no frame of the file drawn yet: not yet.
+        assert_eq!(rife2x_restoration(None, Auto, A, true, true), None);
+        assert_eq!(rife2x_restoration(Some(false), KA, A, true, false), None);
+        assert_eq!(rife2x_restoration(Some(true), KA, A, true, false), None);
+        // `auto` before the scan with nothing latched: "no network" may still become one.
+        assert_eq!(rife2x_restoration(Some(false), Auto, U, false, true), None);
+        // Final: the scan answered, the content latched, or the setting forces the kind.
+        assert_eq!(rife2x_restoration(Some(false), Auto, U, true, true), Some(false));
+        assert_eq!(rife2x_restoration(Some(false), Auto, F, false, true), Some(false));
+        assert_eq!(rife2x_restoration(Some(false), Off, U, false, true), Some(false));
+        assert_eq!(rife2x_restoration(Some(false), Film, U, false, true), Some(false));
+        // A network is passed on at once.
+        assert_eq!(rife2x_restoration(Some(true), Auto, U, false, true), Some(true));
+    }
+
+    #[test]
+    fn a_refused_restoration_network_lets_rife2x_back_once_and_never_flaps() {
+        use BesideStep::*;
+        // The per-file walk the player does (`went`, `aside`), one decision per refresh.
+        let walk = |decisions: &[Beside]| {
+            let (mut went, mut aside, mut refused, mut steps) = (false, false, false, vec![]);
+            for &b in decisions {
+                if refused {
+                    break;
+                }
+                let step = beside_step(b, went, aside);
+                match step {
+                    Wait => {}
+                    Aside => aside = true,
+                    Refuse => refused = true,
+                    Go => went = true,
+                    Again => (went, aside) = (true, false),
+                }
+                if steps.last() != Some(&step) {
+                    steps.push(step);
+                }
+            }
+            steps
+        };
+        // Network wanted, then refused (memory, slow, device): set aside, then allowed again.
+        assert_eq!(
+            walk(&[Beside::Wait, Beside::Off, Beside::Off, Beside::Go, Beside::Go]),
+            [Wait, Aside, Again, Go]
+        );
+        // A network after rife2x went (or came back): refused for the file, no more switches.
+        assert_eq!(
+            walk(&[Beside::Off, Beside::Go, Beside::Off, Beside::Go]),
+            [Aside, Again, Refuse]
+        );
+        assert_eq!(walk(&[Beside::Go, Beside::Off, Beside::Go]), [Go, Refuse]);
+        // Aside is not the refusal: the scope's plan is missing, not refused.
+        assert_eq!(paired_plan(false, false, Beside::Off), PairedPlan::Missing);
+    }
+
+    #[test]
+    fn a_plan_kept_from_the_last_file_leaves_once_this_file_is_final_outside_rife2x() {
+        use crate::interp::Mode;
+        let s = |setting, content, hdr, lines| Scope {
+            setting,
+            content,
+            hdr,
+            source_lines: lines,
+            paired: PairedPlan::Missing,
+        };
+        // Film, HDR, out of the size range, another setting: it leaves.
+        assert!(kept_plan_leaves(true, false, &s(Mode::All, Content::Film, false, 1080), true));
+        assert!(kept_plan_leaves(true, false, &s(Mode::All, Content::Anime, true, 1080), true));
+        assert!(kept_plan_leaves(true, false, &s(Mode::All, Content::Anime, false, 2160), true));
+        assert!(kept_plan_leaves(true, false, &s(Mode::Camera, Content::Anime, false, 1080), false));
+        // Not final yet (the scan has not answered), or an anime file of the scope: it stays.
+        assert!(!kept_plan_leaves(true, false, &s(Mode::All, Content::Unknown, false, 1080), false));
+        assert!(!kept_plan_leaves(true, false, &s(Mode::All, Content::Anime, false, 1080), true));
+        // Built for this file: it stays for when the setting comes back; nothing held: nothing.
+        assert!(!kept_plan_leaves(true, true, &s(Mode::Camera, Content::Anime, false, 1080), true));
+        assert!(!kept_plan_leaves(false, false, &s(Mode::All, Content::Film, false, 1080), true));
     }
 
     #[test]

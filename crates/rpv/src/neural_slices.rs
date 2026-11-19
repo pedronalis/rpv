@@ -691,11 +691,47 @@ pub fn paired_action(engaged: bool, event: PairedEvent) -> PairedAction {
         PairedEvent::Seek => PairedAction::Reset { engaged },
     }
 }
+/// [`paired_action`] for the plan as it is (`plan`: its `engaged`, none without a plan). Without a
+/// plan only a drop applies: it stops a build in flight, whose result is then discarded
+/// ([`paired_result_kept`]), so quality falling back during a build frees what it made.
+pub fn paired_event_action(plan: Option<bool>, event: PairedEvent) -> PairedAction {
+    match plan {
+        Some(engaged) => paired_action(engaged, event),
+        None => match paired_action(false, event) {
+            PairedAction::Drop => PairedAction::Drop,
+            _ => PairedAction::Keep,
+        },
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_off_during_a_paired_build_stops_it_and_discards_its_result() {
+        // No plan installed yet, a build in flight: quality off still drops (the drop stops the
+        // build), and the stopped build's result is not kept when it arrives.
+        assert_eq!(paired_event_action(None, PairedEvent::QualityOff), PairedAction::Drop);
+        assert!(!paired_result_kept(true, true));
+        // Without a plan nothing else acts; with one, the lifetime decision is unchanged.
+        assert_eq!(paired_event_action(None, PairedEvent::Seek), PairedAction::Keep);
+        assert_eq!(
+            paired_event_action(None, PairedEvent::Mode { rife2x: true }),
+            PairedAction::Keep
+        );
+        for engaged in [false, true] {
+            for event in [
+                PairedEvent::QualityOff,
+                PairedEvent::Seek,
+                PairedEvent::Mode { rife2x: false },
+                PairedEvent::Mode { rife2x: true },
+            ] {
+                assert_eq!(paired_event_action(Some(engaged), event), paired_action(engaged, event));
+            }
+        }
+    }
 
     #[test]
     fn the_next_file_of_the_same_size_keeps_the_ready_paired_plan() {

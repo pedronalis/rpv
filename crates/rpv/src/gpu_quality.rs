@@ -92,8 +92,16 @@ pub(super) struct NeuralState {
     paired_refused: bool,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     paired_said: bool,
-    /// Whether this file's restoration decision is a network (none until `neural_net` decides).
+    /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
+    /// network, no network once final for the file, none until then.
     restoration: Option<bool>,
+    /// A frame of the open file is drawn (set by `paired_mode`, which runs only for one): the start
+    /// screen's black picture does not decide for the file.
+    file_drawing: bool,
+    /// "rife2x" was let through for this file / set aside for a restoration network
+    /// ([`neural::beside_step`]): at most one off and one on per file.
+    paired_went: bool,
+    paired_aside: bool,
     /// `neural_net`'s answer of this refresh, handed over by its decision.
     restoration_net: Option<Net>,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
@@ -111,6 +119,9 @@ pub(super) struct Paired {
     dump: Option<neural_slices::DumpCadence>,
     /// The cost of every RIFE step, measured when it was built.
     costs: Vec<f64>,
+    /// The cost entry those costs came from, when from the cache: removed if the plan cannot keep
+    /// up, so the next file measures again.
+    cost_entry: Option<std::path::PathBuf>,
     frame_out: rpv_nn::FrameOut,
     rife: rpv_nn::Rife,
     frame_in: rpv_nn::FrameIn,
@@ -420,6 +431,9 @@ impl NeuralState {
             paired_refused: false,
             paired_said: false,
             restoration: None,
+            file_drawing: false,
+            paired_went: false,
+            paired_aside: false,
             restoration_net: None,
             new_picture: false,
         }
@@ -784,9 +798,16 @@ impl Gpu {
     /// the plan is being made (or the device checked) on the worker, the answer is `None`: the
     /// classic picture is shown, and the answer changes when the plan is ready.
     fn neural_net(&mut self, key: &Key, loss: f64) -> Option<Net> {
-        if let Some(runs) = self.neural_net_decided(key, loss) {
-            self.quality_neural.restoration = Some(runs);
-        }
+        let runs = self.neural_net_decided(key, loss);
+        // Reads the latch as the decision left it (an unknown verdict never latches).
+        let latched = self.quality_neural.content.update(Content::Unknown);
+        self.quality_neural.restoration = neural::rife2x_restoration(
+            runs,
+            self.quality_options.neural,
+            latched,
+            self.quality_grain_model.is_some(),
+            self.quality_neural.file_drawing,
+        );
         self.quality_neural.restoration_net.take()
     }
     /// [`Self::neural_net`]'s decision: whether a restoration network is decided for the file (none
@@ -880,6 +901,9 @@ impl Gpu {
         self.quality_neural.paired_refused = false;
         self.quality_neural.paired_said = false;
         self.quality_neural.restoration = None;
+        self.quality_neural.file_drawing = false;
+        self.quality_neural.paired_went = false;
+        self.quality_neural.paired_aside = false;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
     }
@@ -1079,6 +1103,8 @@ impl Gpu {
         frame: &Frame,
     ) -> (rpv::interp::Mode, bool) {
         self.paired_poll_job();
+        // This refresh draws a frame of the file: its draws decide the file's restoration.
+        self.quality_neural.file_drawing = true;
         // A processor frame runs on its device copy, of the frame's size.
         let size = Some([frame.width(), frame.height()]);
         if self.quality_neural.paired_size != size {
@@ -1086,15 +1112,13 @@ impl Gpu {
             self.quality_neural.paired_tried = false;
             self.quality_neural.paired_refused = false;
             // A build for the old size ends at its next check; its result is discarded.
-            if let Some(job) = &self.quality_neural.paired_job {
-                job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
             self.paired_drop();
         }
         let latched = self.quality_neural.content.update(self.quality_content);
+        let scanned = self.quality_grain_model.is_some();
         let n = &self.quality_neural;
         let beside = neural::rife2x_beside(n.restoration);
-        let scope = neural::Scope {
+        let mut scope = neural::Scope {
             setting,
             content: neural::rife2x_content(latched, self.quality_anime_shelf),
             hdr,
@@ -1103,37 +1127,73 @@ impl Gpu {
             // decision leaves room for it.
             paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
         };
-        // One worker measures on the queue at a time: the paired build waits for the restoration one.
-        let idle = neural_slices::paired_builds(
-            n.paired.is_some(),
-            n.paired_tried,
-            n.paired_job.is_some() || n.job.is_some(),
-        );
         // The scan's answer arrives with the grain model: before it, an unknown content may still
         // become anime.
         if neural::RIFE2X_RUNNER
             && !n.paired_said
-            && let Some(why) = neural::rife2x_outside(&scope, self.quality_grain_model.is_some())
+            && let Some(why) = neural::rife2x_outside(&scope, scanned)
         {
             eprintln!("rpv: image-neural: rife2x off, {why}");
             self.quality_neural.paired_said = true;
         }
+        // A plan kept from the previous file (or its build, still running) does not stay beside a
+        // file it cannot serve.
+        let n = &self.quality_neural;
+        let kept = n.paired.is_some()
+            || n.paired_job.as_ref().is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
+        if neural::kept_plan_leaves(kept, n.paired_tried, &scope, scanned) {
+            eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
+            self.paired_drop();
+            scope.paired = neural::paired_plan(false, self.quality_neural.paired_refused, beside);
+        }
         let n = &self.quality_neural;
         if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !n.paired_refused {
-            match beside {
-                // Before this file's restoration decision nothing is built or engaged.
-                neural::Beside::Wait => {}
-                // A restoration network would compete with RIFE for the slices (open decision):
-                // refused once, before anything engages.
-                neural::Beside::Off => {
+            use neural::BesideStep as B;
+            let mut build = false;
+            match neural::beside_step(beside, n.paired_went, n.paired_aside) {
+                // Before this file's restoration decision is final nothing is built or engaged.
+                B::Wait => {}
+                // A restoration network would compete with RIFE for the slices (decided by the
+                // owner: image quality wins). The plan and a build go; if that network is refused
+                // for the file, rife2x comes back once.
+                B::Aside => {
+                    if !self.quality_neural.paired_aside {
+                        eprintln!(
+                            "rpv: image-neural: rife2x set aside, a restoration network runs on this file"
+                        );
+                        self.quality_neural.paired_aside = true;
+                    }
+                    self.paired_drop();
+                    return (rpv::interp::Mode::Camera, false);
+                }
+                // A network after rife2x went: refused for the file, no more switches.
+                B::Refuse => {
                     self.paired_refuse("a restoration network runs on this file".into());
                     return (rpv::interp::Mode::Camera, false);
                 }
-                neural::Beside::Go => {
-                    if let (Some(size), true) = (size, idle) {
-                        self.paired_build(size);
-                    }
+                B::Again => {
+                    eprintln!(
+                        "rpv: image-neural: rife2x allowed again, this file's restoration network was refused"
+                    );
+                    let n = &mut self.quality_neural;
+                    (n.paired_went, n.paired_aside, n.paired_tried) = (true, false, false);
+                    build = true;
                 }
+                B::Go => {
+                    self.quality_neural.paired_went = true;
+                    build = true;
+                }
+            }
+            let n = &self.quality_neural;
+            // One worker measures on the queue at a time: the paired build waits for the
+            // restoration one.
+            let idle = neural_slices::paired_builds(
+                n.paired.is_some(),
+                n.paired_tried,
+                n.paired_job.is_some() || n.job.is_some(),
+            );
+            if let (Some(size), true, true) = (size, build, idle) {
+                self.paired_build(size);
             }
         }
         let applied = match neural::applied_mode(neural::RIFE2X_RUNNER, &scope) {
@@ -1147,10 +1207,8 @@ impl Gpu {
     /// drop waits for the slices in flight first.
     pub(super) fn paired_event(&mut self, event: neural_slices::PairedEvent) {
         use neural_slices::PairedAction as A;
-        let Some(engaged) = self.quality_neural.paired.as_ref().map(|p| p.engaged) else {
-            return;
-        };
-        match neural_slices::paired_action(engaged, event) {
+        let plan = self.quality_neural.paired.as_ref().map(|p| p.engaged);
+        match neural_slices::paired_event_action(plan, event) {
             A::Keep => {}
             A::Engage => {
                 if let Some(p) = self.quality_neural.paired.as_mut() {
@@ -1229,12 +1287,10 @@ impl Gpu {
         let budget = neural_slices::slice_budget_ms(true);
         match got {
             Err(e) => self.paired_refuse(e),
-            Ok((rife, frame_in, frame_out, costs, entry)) => {
+            Ok((rife, frame_in, frame_out, costs, mut entry)) => {
                 if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
                     // Costs from the cache that refuse the plan (another budget): measured next time.
-                    if let Some(path) = &entry {
-                        plan_cost::remove(path);
-                    }
+                    forget_costs(&mut entry);
                     let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
                     self.paired_refuse(why);
                     return;
@@ -1272,6 +1328,7 @@ impl Gpu {
                     run: None,
                     dump,
                     costs,
+                    cost_entry: entry,
                     frame_out,
                     rife,
                     frame_in,
@@ -1285,14 +1342,14 @@ impl Gpu {
     fn paired_refuse(&mut self, why: String) {
         neural::say_once(format!("rife2x off, {why}"));
         self.quality_neural.paired_refused = true;
-        // A build in flight ends at its next check and is discarded, never installed.
+        self.paired_drop();
+    }
+    /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
+    /// check and is discarded when it arrives (`paired_poll_job`), never installed.
+    fn paired_drop(&mut self) {
         if let Some(job) = &self.quality_neural.paired_job {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.paired_drop();
-    }
-    /// Drops the paired state once no slice in flight uses it.
-    fn paired_drop(&mut self) {
         self.paired_replace(None);
     }
     /// The one place the paired plan is replaced or dropped on a live device: the slices in flight,
@@ -1346,12 +1403,15 @@ impl Gpu {
         {
             eprintln!("rpv: rife2x dump failed: {e}");
         }
-        if self
+        if let Some(p) = self
             .quality_neural
             .paired
-            .as_ref()
-            .is_some_and(|p| p.scheduler.settled_late())
+            .as_mut()
+            .filter(|p| p.scheduler.settled_late())
         {
+            // A plan made from cached costs that cannot keep up: measured next time, as the
+            // restoration path does.
+            forget_costs(&mut p.cost_entry);
             self.paired_refuse("it could not keep up with the frames".into());
         }
         self.quality_neural
@@ -1565,6 +1625,16 @@ impl Gpu {
     /// After the refresh's draw: the scheduler's slice, in its own submit, with Interp's motion
     /// engine for the copy of the invented picture into one of its pool frames.
     pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>) {
+        // A stopped build is collected and discarded here too: after quality falls back nothing
+        // calls `paired_mode`, and its result would hold its memory until exit.
+        if self
+            .quality_neural
+            .paired_job
+            .as_ref()
+            .is_some_and(|j| j.stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.paired_poll_job();
+        }
         let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
         let seq = self.present_id;
         let Some(step) = self
@@ -1981,9 +2051,7 @@ impl Gpu {
                     ));
                     self.quality_neural.slow.push((*n, *e));
                     // A plan made from cached costs that cannot keep up: measure next time.
-                    if let Some(path) = self.quality_neural.cost_entry.take() {
-                        plan_cost::remove(&path);
-                    }
+                    forget_costs(&mut self.quality_neural.cost_entry);
                 }
                 if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
                     return self.quality_fallback(e, frame, overlay);
@@ -2184,6 +2252,13 @@ impl Quality {
 /// compatibility renderer while a smaller picture works. With the network set, the network is
 /// cleared and refused for this (network, extent), and the classic picture is built; then, with
 /// the edge stage set, the edge stage is blocked for this geometry and forbidden.
+/// A plan made from cached costs proved wrong for the file: its entry goes, so the next open
+/// measures again. One helper for the restoration and the paired plans.
+fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
+    if let Some(path) = entry.take() {
+        plan_cost::remove(&path);
+    }
+}
 fn build_settled<T, E>(
     key: &mut Key,
     wanted: Option<Net>,
@@ -2242,6 +2317,23 @@ mod tests {
             planes: vec![],
         }));
         image_quality::request(&f, canvas, 0).unwrap()
+    }
+    #[test]
+    fn a_plan_that_cannot_keep_up_forgets_its_cached_costs() {
+        // The restoration and the paired refusals on "could not keep up" share this helper.
+        let dir = std::env::temp_dir().join(format!("rpv-forget-costs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("entry");
+        std::fs::write(&path, b"costs").unwrap();
+        let mut entry = Some(path.clone());
+        forget_costs(&mut entry);
+        assert!(entry.is_none());
+        assert!(!path.exists());
+        // Measured, not cached: nothing to remove.
+        let mut measured = None;
+        forget_costs(&mut measured);
+        assert!(measured.is_none());
+        let _ = std::fs::remove_dir(&dir);
     }
     #[test]
     fn a_network_plan_that_does_not_fit_ends_classic_with_image_quality_on() {
