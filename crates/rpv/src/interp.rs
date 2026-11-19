@@ -285,13 +285,15 @@ impl Interp {
         // screen must be `pics[1]` itself.
         let b = self.pics.get(1).map(|p| p.frame.identity());
         let frame = match (invented, on_screen) {
-            (Some(source), Some(on)) => source
-                .pick(on, ahead, want == Want2x::Invented, false)
-                .filter(|_| ahead[0].is_some() && ahead[0] == b),
+            (Some(source), Some(on)) => source.pick(on, ahead, want == Want2x::Invented, false),
             _ => None,
         };
-        let (_, kind) = want.settle(frame.is_some());
-        match frame {
+        let (show, kind) = shown_2x(
+            want,
+            frame.is_some(),
+            ahead[0].is_some() && ahead[0] == b,
+        );
+        match frame.filter(|_| show) {
             Some(f) => (Some(Frame::Gpu(f)), kind),
             None => (self.own(media).map(Frame::Gpu), kind),
         }
@@ -673,6 +675,14 @@ pub enum Want2x {
     Stored(Kind),
     /// The picture the network invented between the file frame before `b` and `b`.
     Invented,
+}
+
+/// "rife2x" at one refresh: whether the invented picture is shown, and the kind, from the rule's
+/// want, whether the scheduler adopted the invented picture, and whether the pair it adopted is
+/// the rule's (the frame after the one on screen is `pics[1]`).
+pub fn shown_2x(want: Want2x, adopted: bool, rule_pair: bool) -> (bool, Kind) {
+    let (pick, kind) = want.settle(adopted && rule_pair);
+    (pick == Pick2x::Invented, kind)
 }
 
 /// The picture shown.
@@ -1229,5 +1239,15 @@ mod rife2x_tests {
                 2 * (kept[2] - t) <= kept[2] - kept[1]
             );
         }
+    }
+
+    #[test]
+    fn rife2x_shows_the_invented_picture_only_when_wanted_adopted_and_the_rules_pair() {
+        let (late, ready) = (Want2x::Invented.settle(false).1, Want2x::Invented.settle(true).1);
+        assert!(late != ready);
+        assert!(shown_2x(Want2x::Stored(Kind::HoldCut), true, true) == (false, Kind::HoldCut));
+        assert!(shown_2x(Want2x::Invented, true, true) == (true, ready));
+        assert!(shown_2x(Want2x::Invented, false, true) == (false, late));
+        assert!(shown_2x(Want2x::Invented, true, false) == (false, late));
     }
 }

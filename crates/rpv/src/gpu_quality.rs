@@ -1074,6 +1074,12 @@ impl Gpu {
         let Some(run) = run else {
             return;
         };
+        // A frame whose decode has not completed waits for a later refresh, as `start_ahead`.
+        let decoded = unsafe { self.device.get_semaphore_counter_value(run.ready.0) }
+            .is_ok_and(|v| v >= run.ready.1);
+        if !decoded {
+            return;
+        }
         let (generation, steps) = p.rife.push(start.cut);
         let pair = steps.end == p.rife.steps();
         p.scheduler.begin(start, generation, &p.costs, steps, pair);
