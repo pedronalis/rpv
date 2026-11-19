@@ -205,6 +205,10 @@ impl Playback {
     pub fn upscaled_master(&self) -> bool {
         self.upscaled_master
     }
+    /// The open file sits under an anime folder: known at open.
+    pub fn anime_shelf(&self) -> bool {
+        self.anime_shelf
+    }
     /// Arrives with the grain model too; unknown until then.
     pub fn content(&self) -> crate::neural::Content {
         self.content

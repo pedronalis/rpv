@@ -101,6 +101,8 @@ pub struct Gpu {
     quality_upscaled_master: bool,
     /// The file's anime-or-film verdict from the background scan (unknown until it answers).
     quality_content: rpv::neural::Content,
+    /// The open file sits under an anime folder (the "rife2x" scope reads it).
+    quality_anime_shelf: bool,
     /// Source and canvas sizes where the edge stage did not fit and was dropped.
     quality_edge_blocked: Option<([u32; 2], [u32; 2])>,
     quality_grain_ramp: rpv_image::restore::grain::Ramp,
@@ -484,6 +486,7 @@ impl Gpu {
             quality_grain_floor: [0.0; 8],
             quality_upscaled_master: false,
             quality_content: rpv::neural::Content::Unknown,
+            quality_anime_shelf: false,
             quality_edge_blocked: None,
             quality_grain_ramp: Default::default(),
             quality_grain_level: Default::default(),

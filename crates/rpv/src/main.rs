@@ -1034,6 +1034,7 @@ impl App {
             gpu.set_grain_floor([0.0; 8]);
             gpu.set_upscaled_master(false);
             gpu.set_content(rpv::neural::Content::Unknown);
+            gpu.set_anime_shelf(false);
             gpu.neural_new_file();
         }
         let Some(p) = self.playback.take() else {
@@ -1471,6 +1472,7 @@ impl App {
             gpu.set_grain_floor(media.grain_floor());
             gpu.set_upscaled_master(media.upscaled_master());
             gpu.set_content(media.content());
+            gpu.set_anime_shelf(media.anime_shelf());
             let held = self.paused || self.preroll;
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.

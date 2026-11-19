@@ -90,6 +90,8 @@ pub(super) struct NeuralState {
     paired_size: Option<[u32; 2]>,
     paired_tried: bool,
     paired_refused: bool,
+    /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
+    paired_said: bool,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
     new_picture: bool,
 }
@@ -108,6 +110,99 @@ pub(super) struct Paired {
     frame_out: rpv_nn::FrameOut,
     rife: rpv_nn::Rife,
     frame_in: rpv_nn::FrameIn,
+    /// With the dump: the runner's source after each input pass (dropped before the runner).
+    inputs: Option<DumpInputs>,
+}
+/// `RPV_RIFE2X_DUMP`: the runner's source buffer right after each input pass (width x height float
+/// quads), copied in that slice into one of two host buffers tagged with the frame's identity, so a
+/// dumped pair also writes the two inputs exactly as the runner received them.
+struct DumpInputs {
+    device: ash::Device,
+    host: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    ids: [Option<u64>; 2],
+    next: usize,
+    bytes: u64,
+}
+impl DumpInputs {
+    fn new(device: &ash::Device, bytes: u64, kind: impl Fn(u32) -> Res<u32>) -> Res<DumpInputs> {
+        let mut out = DumpInputs {
+            device: device.clone(),
+            host: Vec::new(),
+            ids: [None; 2],
+            next: 0,
+            bytes,
+        };
+        for _ in 0..2 {
+            let info = vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST);
+            let buffer = unsafe { device.create_buffer(&info, None) }?;
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let memory = kind(req.memory_type_bits).and_then(|kind| {
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(kind);
+                Ok(unsafe { device.allocate_memory(&info, None) }?)
+            });
+            let memory = match memory {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { device.destroy_buffer(buffer, None) };
+                    return Err(e);
+                }
+            };
+            out.host.push((buffer, memory));
+            unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
+        }
+        Ok(out)
+    }
+    /// Records the copy of `source` (just written by the input pass of frame `id`) into the next
+    /// host buffer.
+    unsafe fn record(&mut self, cb: vk::CommandBuffer, source: vk::Buffer, id: u64) {
+        let k = self.next;
+        self.next ^= 1;
+        self.ids[k] = Some(id);
+        let d = &self.device;
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        // The next input pass rewrites the source after this read; the host reads the copy.
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::HOST_READ)];
+        let region = [vk::BufferCopy::default().size(self.bytes)];
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            d.cmd_copy_buffer(cb, source, self.host[k].0, &region);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+    }
+    /// The input of frame `id`, if it is one of the last two copied (their slices have completed).
+    fn read(&self, id: u64) -> Res<Option<Vec<u8>>> {
+        let Some(k) = self.ids.iter().position(|&i| i == Some(id)) else {
+            return Ok(None);
+        };
+        let memory = self.host[k].1;
+        let d = &self.device;
+        let at = unsafe { d.map_memory(memory, 0, self.bytes, vk::MemoryMapFlags::empty()) }?;
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, self.bytes as usize) }.to_vec();
+        unsafe { d.unmap_memory(memory) };
+        Ok(Some(bytes))
+    }
+}
+impl Drop for DumpInputs {
+    fn drop(&mut self) {
+        for &(buffer, memory) in &self.host {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
+        }
+    }
 }
 type PairedParts = (rpv_nn::Rife, rpv_nn::FrameIn, rpv_nn::FrameOut, Vec<f64>);
 struct PairedJob {
@@ -258,6 +353,7 @@ impl NeuralState {
             paired_size: None,
             paired_tried: false,
             paired_refused: false,
+            paired_said: false,
             new_picture: false,
         }
     }
@@ -692,6 +788,7 @@ impl Gpu {
         self.quality_neural.content.reset();
         self.quality_neural.paired_tried = false;
         self.quality_neural.paired_refused = false;
+        self.quality_neural.paired_said = false;
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -887,11 +984,11 @@ impl Gpu {
             self.quality_neural.paired_refused = false;
             self.paired_drop();
         }
-        let content = self.quality_neural.content.update(self.quality_content);
+        let latched = self.quality_neural.content.update(self.quality_content);
         let n = &self.quality_neural;
         let scope = neural::Scope {
             setting,
-            content,
+            content: neural::rife2x_content(latched, self.quality_anime_shelf),
             hdr,
             source_lines: frame.height(),
             paired: if n.paired.is_some() {
@@ -903,6 +1000,16 @@ impl Gpu {
             },
         };
         let idle = !n.paired_tried && n.paired_job.is_none();
+        // The scan's answer arrives with the grain model: before it, an unknown content may still
+        // become anime.
+        if neural::RIFE2X_RUNNER
+            && !n.paired_said
+            && let Some(why) = neural::rife2x_outside(&scope, self.quality_grain_model.is_some())
+        {
+            eprintln!("rpv: image-neural: rife2x off, {why}");
+            self.quality_neural.paired_said = true;
+        }
+        let n = &self.quality_neural;
         if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !n.paired_refused {
             // A restoration network plan would compete with RIFE for the slices (open decision).
             if n.plans.is_some() {
@@ -990,6 +1097,22 @@ impl Gpu {
                     costs.len(),
                     costs.iter().sum::<f64>(),
                 );
+                // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
+                let dump = neural_slices::DumpCadence::new(
+                    std::env::var_os("RPV_RIFE2X_DUMP"),
+                    std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
+                );
+                let inputs = dump.as_ref().and_then(|_| {
+                    let host = vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT;
+                    let kind = |bits| {
+                        self.memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
+                            .or_else(|_| self.memory_type(bits, host))
+                    };
+                    DumpInputs::new(&self.device, frame_in.buffer().1, kind)
+                        .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
+                        .ok()
+                });
                 self.quality_neural.paired = Some(Paired {
                     scheduler: PairedScheduler::with_budget(
                         budget,
@@ -997,15 +1120,12 @@ impl Gpu {
                     ),
                     frames: PairFrames::default(),
                     run: None,
-                    // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
-                    dump: neural_slices::DumpCadence::new(
-                        std::env::var_os("RPV_RIFE2X_DUMP"),
-                        std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
-                    ),
+                    dump,
                     costs,
                     frame_out,
                     rife,
                     frame_in,
+                    inputs,
                 });
             }
         }
@@ -1147,6 +1267,17 @@ impl Gpu {
             run.width,
             run.height,
         )?;
+        // The two inputs of the pair as the runner received them: float quads, width x height.
+        let inputs = self.quality_neural.paired.as_ref().and_then(|p| p.inputs.as_ref());
+        for (tag, id) in [("a", before), ("b", run.identity())] {
+            match inputs.map(|i| i.read(id)).transpose()?.flatten() {
+                Some(bytes) => std::fs::write(
+                    dir.join(format!("{before_pts}-{}.in-{tag}.f32", run.pts)),
+                    bytes,
+                )?,
+                None => eprintln!("rpv: rife2x dump: no input of frame {tag} ({id})"),
+            }
+        }
         Ok(())
     }
     /// The dump's copy of `FrameOut`'s buffer into `host` (bound here to `memory`), submitted and
@@ -1316,6 +1447,9 @@ impl Gpu {
                     ten,
                     run.crop,
                 )?;
+                if let Some(inputs) = p.inputs.as_mut() {
+                    inputs.record(cb, p.frame_in.buffer().0, run.identity());
+                }
                 waits.push(decode_wait(&run));
                 p.frames.input = Some(run.clone());
             }
@@ -1383,6 +1517,9 @@ impl Gpu {
 
     pub fn set_content(&mut self, content: Content) {
         self.quality_content = content;
+    }
+    pub fn set_anime_shelf(&mut self, shelf: bool) {
+        self.quality_anime_shelf = shelf;
     }
 
     fn quality_fallback(

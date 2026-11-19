@@ -211,6 +211,36 @@ pub fn effective_mode(s: &Scope) -> Effective {
     }
 }
 
+/// The content the "rife2x" scope reads: anime on an anime shelf, known when the file opens, even
+/// when the scan calls it film (the scan's film verdict picks the restoration network, which keeps
+/// [`with_shelf`] and [`ContentLatch`]); off the shelf, the latched scan verdict.
+pub fn rife2x_content(latched: Content, anime_shelf: bool) -> Content {
+    if anime_shelf { Content::Anime } else { latched }
+}
+
+/// Why "all" stays out of "rife2x" for a reason of the file itself (its content, HDR or size), for
+/// the one `rife2x off` line of the file; none while "rife2x" may still come (the scan has not
+/// answered: `scanned` false) or when the setting is not "all". The plan's own refusals (no
+/// models, memory, a step above the slice, late) say theirs where they happen.
+pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
+    if s.setting != crate::interp::Mode::All {
+        return None;
+    }
+    match s.content {
+        Content::Film => Some("the scan calls this file film (an anime shelf never overrides film)".into()),
+        Content::Unknown if scanned => Some("the scan did not call this file anime".into()),
+        Content::Unknown => None,
+        Content::Anime if s.hdr => Some("the file is HDR".into()),
+        Content::Anime if !RIFE2X_LINES.contains(&s.source_lines) => Some(format!(
+            "{} source lines, outside {}..={}",
+            s.source_lines,
+            RIFE2X_LINES.start(),
+            RIFE2X_LINES.end()
+        )),
+        Content::Anime => None,
+    }
+}
+
 /// The manifest of the RIFE 4.26 bundle in the models directory (its `.rpvnn` files sit beside it).
 pub const RIFE2X_MANIFEST: &str = "rife426.json";
 /// The listed SHA-256 of the RIFE manifest (the manifest lists the hash of each of its files).
@@ -409,6 +439,87 @@ pub fn grain_left(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_anime_shelf_puts_a_file_the_scan_calls_film_in_the_rife2x_scope_only() {
+        use crate::interp::Mode;
+        let scope = |content| Scope {
+            setting: Mode::All,
+            content,
+            hdr: false,
+            source_lines: 1080,
+            paired: PairedPlan::Ready,
+        };
+        let restoration = |scan, shelf| {
+            let mut latch = ContentLatch::default();
+            decide(&Situation {
+                key: NeuralKey::Auto,
+                detected: latch.update(with_shelf(scan, shelf)),
+                source: [1920, 1080],
+                output: [2560, 1440],
+                hdr: false,
+                strength: 1.0,
+                models: Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true },
+                memory_ok: true,
+            })
+        };
+        // Shelf + scan film: rife2x in scope; the restoration stays the film one.
+        let c = rife2x_content(ContentLatch::default().update(with_shelf(Content::Film, true)), true);
+        assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
+        assert!(rife2x_outside(&scope(c), true).is_none());
+        assert_eq!(restoration(Content::Film, true), Choice::Restore1x(Content::Film));
+        // No shelf + scan film: as before, classic "all", with its line.
+        let c = rife2x_content(Content::Film, false);
+        assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
+        assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
+        assert_eq!(restoration(Content::Film, false), Choice::Restore1x(Content::Film));
+        // No shelf + scan anime: rife2x; restoration unchanged.
+        let c = rife2x_content(Content::Anime, false);
+        assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
+        assert_eq!(restoration(Content::Anime, false), Choice::Restore1x(Content::Anime));
+        // On the shelf the scope does not wait for the scan.
+        assert_eq!(effective_mode(&scope(rife2x_content(Content::Unknown, true))), Effective::Rife2x);
+    }
+
+    #[test]
+    fn every_scope_reason_that_keeps_all_off_rife2x_is_named() {
+        use crate::interp::Mode;
+        let base = Scope {
+            setting: Mode::All,
+            content: Content::Anime,
+            hdr: false,
+            source_lines: 1080,
+            paired: PairedPlan::Missing,
+        };
+        let with = |f: &dyn Fn(&mut Scope)| {
+            let mut s = base;
+            f(&mut s);
+            s
+        };
+        // Every scope effective_mode keeps out of rife2x with the plan ready has its reason, once
+        // the scan answered; the plan's own state is not a reason of the file.
+        for s in [
+            with(&|s| s.content = Content::Film),
+            with(&|s| s.content = Content::Unknown),
+            with(&|s| s.hdr = true),
+            with(&|s| s.source_lines = 2160),
+            with(&|s| s.source_lines = 720),
+        ] {
+            let ready = Scope { paired: PairedPlan::Ready, ..s };
+            assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
+            assert!(rife2x_outside(&s, true).is_some(), "{s:?}");
+        }
+        assert!(rife2x_outside(&base, true).is_none());
+        assert_eq!(effective_mode(&Scope { paired: PairedPlan::Ready, ..base }), Effective::Rife2x);
+        // The scan has not answered yet: no verdict, no line.
+        assert!(rife2x_outside(&with(&|s| s.content = Content::Unknown), false).is_none());
+        assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
+        // Another setting is not a refusal.
+        assert!(rife2x_outside(&with(&|s| { s.setting = Mode::Camera; s.content = Content::Film }), true).is_none());
+        assert!(rife2x_outside(&with(&|s| s.source_lines = 1088), true).is_none());
+        assert!(rife2x_outside(&with(&|s| s.source_lines = 801), true).is_none());
+        assert!(rife2x_outside(&with(&|s| s.source_lines = 800), true).is_some());
+    }
     use super::*;
     const ALL: Available = Available {
         restore2x_anime: true,
