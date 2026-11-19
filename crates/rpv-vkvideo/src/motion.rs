@@ -1602,6 +1602,61 @@ impl Motion {
         })
     }
 
+    /// Records into `cmd` the copy of a picture in the layout `synth` writes (luma, then Cb, Cr
+    /// interleaved at `packed`'s offset; bytes, or 16-bit words with the 10-bit code in the high
+    /// bits, as `model.format`) into a free image of the pool, and returns it as a frame like
+    /// `synth`'s: format, colour and metadata of `model` (which must have the engine's size), no
+    /// crop, `pts`, a fresh identity. The pool does not hand the image out again while the frame
+    /// or a clone of it lives. `ready` names value 0 of the engine's timeline, always reached:
+    /// readiness is the caller's fence.
+    ///
+    /// # Safety
+    /// `cmd` is recording and is submitted; `src` holds the picture when the copy runs (its writer
+    /// recorded before it in `cmd`, or in an earlier completed submission); the frame is handed to
+    /// anything that reads it only after `cmd`'s fence has signaled.
+    pub unsafe fn frame_from_buffer(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        src: vk::Buffer,
+        model: &GpuFrame,
+        pts: i64,
+    ) -> Result<GpuFrame> {
+        let ten = match model.format {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM => false,
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => true,
+            _ => return Err(Error::Invalid("motion buffer frame format".into())),
+        };
+        if model.width != self.width || model.height != self.height {
+            return Err(Error::Invalid("motion buffer frame extent".into()));
+        }
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
+        let image = self.output_image(model.format)?;
+        self.record_copy(cmd, src, &image, u64::from(uv_offset));
+        image.initialized.store(true, Ordering::Release);
+        Ok(GpuFrame {
+            identity: rpv_core::next_picture_id(),
+            pts,
+            width: self.width,
+            height: self.height,
+            format: model.format,
+            color: model.color,
+            image: image.handle,
+            luma: image.luma,
+            chroma: image.chroma,
+            ready: (self.timeline.handle, 0),
+            lease: Lease {
+                image,
+                timeline: self.timeline.clone(),
+                _pool: self.pool.clone(),
+            },
+            crop: [0; 2],
+            metadata: Box::new(model.metadata()),
+        })
+    }
+
     /// Images of the pool nobody holds, and room for more.
     fn free_images(&self) -> Result<usize> {
         let pool = self

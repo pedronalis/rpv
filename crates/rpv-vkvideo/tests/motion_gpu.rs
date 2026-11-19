@@ -1686,3 +1686,143 @@ fn blend_matches_the_cpu_reference_on_a_real_pan() {
         w * h
     );
 }
+
+/// Step 5d wrapper: a picture in the layout `synth` writes, in a plain buffer, becomes a pool frame
+/// that reads back equal to the uploaded frame it was packed from (8 and 10 bits, 1080p).
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_buffer_in_the_synth_layout_becomes_an_equal_frame() {
+    use ash::vk;
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    for ten in [false, true] {
+        let size = if ten { 2 } else { 1 };
+        let max = if ten { 1023u32 } else { 255 };
+        // Packed layout with the codes as stored (10-bit high-aligned), and the same picture as P010/NV12.
+        let uv = (w * h * size).next_multiple_of(4);
+        let mut bytes = vec![0u8; uv + w.div_ceil(2) * h.div_ceil(2) * 2 * size];
+        let mut put = |at: usize, v: u32| {
+            if ten {
+                bytes[at * 2..at * 2 + 2].copy_from_slice(&((v << 6) as u16).to_le_bytes());
+            } else {
+                bytes[at] = v as u8;
+            }
+        };
+        for i in 0..w * h {
+            put(i, (i as u32 * 7 + i as u32 / 13) % (max + 1));
+        }
+        for j in 0..w / 2 * h / 2 * 2 {
+            put(uv / size + j, (j as u32 * 5 + 3) % (max + 1));
+        }
+        let frame = VideoFrame::new(VideoFrameParts {
+            pts: 7,
+            width: w as u32,
+            height: h as u32,
+            format: if ten {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            },
+            color: rpv_core::ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![
+                Plane {
+                    stride: w * size,
+                    data: bytes[..w * h * size].to_vec(),
+                },
+                Plane {
+                    stride: w * size,
+                    data: bytes[uv..].to_vec(),
+                },
+            ],
+        });
+        let model = motion.upload(&frame).unwrap();
+        let d = &ctx.device;
+        let made = unsafe {
+            let buffer = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(bytes.len() as u64)
+                        .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                    None,
+                )
+                .unwrap();
+            let req = d.get_buffer_memory_requirements(buffer);
+            let m = ctx.instance.get_physical_device_memory_properties(ctx.pdev);
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let ty = (0..m.memory_type_count)
+                .find(|&i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && m.memory_types[i as usize].property_flags.contains(host)
+                })
+                .unwrap();
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .unwrap();
+            d.bind_buffer_memory(buffer, memory, 0).unwrap();
+            let ptr = d
+                .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u8>();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            d.unmap_memory(memory);
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                    None,
+                )
+                .unwrap();
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let made = motion.frame_from_buffer(cmd, buffer, &model, 42).unwrap();
+            d.end_command_buffer(cmd).unwrap();
+            let fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .unwrap();
+            {
+                let _lock = ctx.submit_lock.lock().unwrap();
+                let queue = d.get_device_queue(ctx.compute_family, 0);
+                d.queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                    fence,
+                )
+                .unwrap();
+            }
+            d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+            d.destroy_buffer(buffer, None);
+            d.free_memory(memory, None);
+            made
+        };
+        assert_eq!(made.pts, 42);
+        assert_ne!(made.identity(), model.identity());
+        assert_eq!(made.format, model.format);
+        let (a, b) = (made.download(), model.download());
+        assert_eq!(a.planes.len(), b.planes.len());
+        for (p, q) in a.planes.iter().zip(&b.planes) {
+            assert!(p.data == q.data, "plane differs (ten={ten})");
+        }
+        eprintln!("buffer frame ten={ten}: equal to the uploaded frame");
+    }
+}
