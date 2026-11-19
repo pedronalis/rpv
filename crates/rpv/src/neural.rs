@@ -261,6 +261,17 @@ pub fn rife2x_beside(restoration: Option<bool>) -> Beside {
         Some(false) => Beside::Go,
     }
 }
+/// The paired plan as the scope sees it: a `held` plan is ready only when the restoration
+/// decision leaves room for it (one kept from the previous file waits for this file's decision).
+pub fn paired_plan(held: bool, refused: bool, beside: Beside) -> PairedPlan {
+    if held && beside == Beside::Go {
+        PairedPlan::Ready
+    } else if refused {
+        PairedPlan::Refused
+    } else {
+        PairedPlan::Missing
+    }
+}
 /// Whether a restoration choice runs a network.
 pub fn runs_network(choice: Choice) -> bool {
     matches!(choice, Choice::Restore1x(_) | Choice::Upscale2x)
@@ -496,16 +507,16 @@ mod tests {
             if !rife2x_wanted(true, &s) {
                 return effective_mode(&s);
             }
-            let paired = match rife2x_beside(Some(runs_network(restoration))) {
-                Beside::Off => PairedPlan::Refused,
-                Beside::Go => PairedPlan::Ready,
-                Beside::Wait => PairedPlan::Missing,
-            };
+            // The plan is held (built, or kept from the previous file); `Off` refuses it.
+            let beside = rife2x_beside(Some(runs_network(restoration)));
+            let paired = paired_plan(true, beside == Beside::Off, beside);
             effective_mode(&Scope { paired, ..s })
         };
-        assert_eq!(rife2x_beside(None), Beside::Wait);
+        // Before this file's decision a held plan is not ready: camera, nothing engages.
+        let waiting = paired_plan(true, false, rife2x_beside(None));
+        assert_eq!(waiting, PairedPlan::Missing);
         assert_eq!(
-            effective_mode(&Scope { paired: PairedPlan::Missing, ..scope(Content::Anime) }),
+            effective_mode(&Scope { paired: waiting, ..scope(Content::Anime) }),
             Effective::Classic(Mode::Camera)
         );
         // Shelf + scan film: rife2x in scope, but the restoration is the film network: camera.

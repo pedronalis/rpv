@@ -629,6 +629,12 @@ pub fn timed_start(start: Start, before_pts: Option<i64>, run_pts: i64) -> (Star
         None => (Start { cut: true, ..start }, None),
     }
 }
+/// Whether a finished paired build is installed: it is for the size the state is decided for and
+/// was not stopped (quit, a size change since, or a refusal while it ran: never installed beside a
+/// restoration network, nor for a size gone and back).
+pub fn paired_result_kept(size_matches: bool, stopped: bool) -> bool {
+    size_matches && !stopped
+}
 /// The per-step median of runs measured one at a time (each `samples` entry: one cost per step),
 /// as one measuring call over all of them takes it.
 pub fn median_steps(samples: &[Vec<f64>]) -> Vec<f64> {
@@ -736,6 +742,16 @@ mod tests {
         assert!(cut.cut, "a cut: the push pairs nothing");
         assert_eq!((cut.id, cut.before), (7, 6));
         assert_eq!(pts, None, "never the run frame's own time");
+    }
+
+    #[test]
+    fn a_refused_or_stopped_paired_build_is_discarded_never_installed() {
+        assert!(paired_result_kept(true, false));
+        // Refused while it ran (a restoration network decided): discarded.
+        assert!(!paired_result_kept(true, true));
+        // Size A, then B, then A again: the first A build was stopped at the change.
+        assert!(!paired_result_kept(true, true));
+        assert!(!paired_result_kept(false, false));
     }
 
     #[test]

@@ -791,7 +791,11 @@ impl Gpu {
         }
         self.quality_neural.want = None;
         self.neural_poll();
-        let models = self.quality_neural.models.as_ref()?.get()?.available();
+        // No loader: no network for this file; a loader still loading: not decided yet.
+        let Some(loader) = self.quality_neural.models.as_ref() else {
+            return Some(false);
+        };
+        let models = loader.get()?.available();
         let s = key.settings.source;
         let choice = neural::decide(&Situation {
             key: self.quality_options.neural,
@@ -1090,13 +1094,7 @@ impl Gpu {
             source_lines: frame.height(),
             // A plan kept from the previous file engages only once this file's restoration
             // decision leaves room for it.
-            paired: if n.paired.is_some() && beside == neural::Beside::Go {
-                neural::PairedPlan::Ready
-            } else if n.paired_refused {
-                neural::PairedPlan::Refused
-            } else {
-                neural::PairedPlan::Missing
-            },
+            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
         };
         // One worker measures on the queue at a time: the paired build waits for the restoration one.
         let idle = neural_slices::paired_builds(
@@ -1217,7 +1215,8 @@ impl Gpu {
         };
         let job = self.quality_neural.paired_job.take().unwrap();
         let _ = job.thread.join();
-        if Some(job.size) != self.quality_neural.paired_size {
+        let stopped = job.stop.load(std::sync::atomic::Ordering::Relaxed);
+        if !neural_slices::paired_result_kept(Some(job.size) == self.quality_neural.paired_size, stopped) {
             return;
         }
         let budget = neural_slices::slice_budget_ms(true);
@@ -1279,6 +1278,10 @@ impl Gpu {
     fn paired_refuse(&mut self, why: String) {
         neural::say_once(format!("rife2x off, {why}"));
         self.quality_neural.paired_refused = true;
+        // A build in flight ends at its next check and is discarded, never installed.
+        if let Some(job) = &self.quality_neural.paired_job {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.paired_drop();
     }
     /// Drops the paired state once no slice in flight uses it.
