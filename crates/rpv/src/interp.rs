@@ -515,7 +515,13 @@ impl Interp {
                 Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
                 Frame::Cpu(c) => c.format.bit_depth() > 8,
             };
-            motion.prepare(ten, matches!(next, Frame::Cpu(_)))?;
+            motion.prepare(
+                ten,
+                match next {
+                    Frame::Gpu(g) => Some(g.extent()),
+                    Frame::Cpu(_) => None,
+                },
+            )?;
             self.motion = Some(motion);
             self.device = Some(ctx.clone());
             self.size = size;

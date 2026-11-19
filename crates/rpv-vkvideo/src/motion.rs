@@ -1133,7 +1133,7 @@ impl Motion {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        let image = self.output_image(a.format)?;
+        let image = self.output_image(a.format, a.extent())?;
         let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
         let output = self.slots[i].output.as_ref().unwrap();
         self.bind(
@@ -1296,7 +1296,7 @@ impl Motion {
             )?);
         }
         self.blend_buffers()?;
-        let image = self.output_image(centre.format)?;
+        let image = self.output_image(centre.format, centre.extent())?;
         let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
         let output = self.slots[i].output.as_ref().unwrap();
         let (sa, sb) = self.blend_scratch.as_ref().unwrap();
@@ -1420,7 +1420,7 @@ impl Motion {
                     .memory_barriers(&written)
                     .image_memory_barriers(&layout),
             );
-            let regions = [
+            let mut regions = vec![
                 vk::BufferImageCopy::default()
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -1445,6 +1445,36 @@ impl Motion {
                         depth: 1,
                     }),
             ];
+            // Stored like a decoded picture (1088 lines for 1080): the image chain reads the
+            // padding as it reads a decoded one's, so it holds the last visible row and column,
+            // which is what the chain's edge clamp reads at the picture's own extent.
+            if self
+                .own_extent(image.format)
+                .is_ok_and(|own| own != image.extent)
+            {
+                let bytes = if image.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                    1
+                } else {
+                    2
+                };
+                let e = image.extent;
+                padding_regions(
+                    &mut regions,
+                    vk::ImageAspectFlags::PLANE_0,
+                    0,
+                    bytes,
+                    [self.width, self.height],
+                    [e.width, e.height],
+                );
+                padding_regions(
+                    &mut regions,
+                    vk::ImageAspectFlags::PLANE_1,
+                    uv_offset,
+                    2 * bytes,
+                    [self.width.div_ceil(2), self.height.div_ceil(2)],
+                    [e.width / 2, e.height / 2],
+                );
+            }
             d.cmd_copy_buffer_to_image(cmd, src, image.handle, vk::ImageLayout::GENERAL, &regions);
             let done = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -1457,18 +1487,26 @@ impl Motion {
 
     /// Allocates now what the first pictures of a file would (pictures, upload and output
     /// buffers), so its first refreshes do not pay for allocations.
-    /// `uploads`: the pictures come from the processor (see [`Motion::upload`]).
-    pub fn prepare(&mut self, ten: bool, uploads: bool) -> Result<()> {
+    /// `decoded`: the storage extent of the decoder's pictures ([`GpuFrame::extent`]); `None` when
+    /// the pictures come from the processor (see [`Motion::upload`]).
+    pub fn prepare(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
+        let uploads = decoded.is_none();
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
             vk::Format::G8_B8R8_2PLANE_420_UNORM
         };
+        let own = self.own_extent(format)?;
+        let storage = decoded.unwrap_or([own.width, own.height]);
         // In-between ring and the picture on screen; uploaded read-ahead too.
-        let held = (0..if uploads { 14 } else { 8 })
-            .map(|_| self.output_image(format))
+        let mut held = (0..if uploads { 14 } else { 8 })
+            .map(|_| self.output_image(format, storage))
             .collect::<Result<Vec<_>>>()?;
-        drop(held);
+        // The flat pair below is stored at the module's own extent: held, the images prepared
+        // at another storage extent are not reclaimed to make room for it.
+        if storage == [own.width, own.height] {
+            held.clear();
+        }
         self.blend_buffers()?;
         let (_, total) = self.packed(if ten { 2 } else { 1 });
         let total = u64::from(total.next_multiple_of(4));
@@ -1573,7 +1611,8 @@ impl Motion {
         } else {
             vk::Format::G8_B8R8_2PLANE_420_UNORM
         };
-        let image = self.output_image(format)?;
+        let own = self.own_extent(format)?;
+        let image = self.output_image(format, [own.width, own.height])?;
         let (cmd, src) = (self.uploads[i].0, staging.handle);
         self.record(cmd)?;
         self.record_copy(cmd, src, &image, uv_offset);
@@ -1624,15 +1663,29 @@ impl Motion {
         Ok(())
     }
 
-    fn output_image(&self, format: vk::Format) -> Result<Arc<Image>> {
+    /// The picture's own extent, as the processor's pictures are stored.
+    fn own_extent(&self, format: vk::Format) -> Result<vk::Extent2D> {
+        crate::resource::planar_extent(
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+            format,
+        )
+    }
+    /// `storage`: the extent of the source pictures' images. An output stored like its sources
+    /// has the same image-chain geometry, so a switch between them does not rebuild the chain.
+    fn output_image(&self, format: vk::Format, storage: [u32; 2]) -> Result<Arc<Image>> {
+        let own = self.own_extent(format)?;
         let mut pool = self
             .pool
             .lock()
             .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+        // Never below its own extent (an odd source stores one column or row fewer).
         let extent = crate::resource::planar_extent(
             vk::Extent2D {
-                width: self.width,
-                height: self.height,
+                width: storage[0].max(own.width),
+                height: storage[1].max(own.height),
             },
             format,
         )?;
@@ -1649,14 +1702,7 @@ impl Motion {
                 "all motion image leases are still in use".into(),
             ));
         }
-        let i = Image::plain(
-            &self.ctx,
-            vk::Extent2D {
-                width: self.width,
-                height: self.height,
-            },
-            format,
-        )?;
+        let i = Image::plain(&self.ctx, extent, format)?;
         pool.push(i.clone());
         Ok(i)
     }
@@ -1720,6 +1766,49 @@ fn near(h: &[u32], at: f32) -> u32 {
         .map(|i| h[i as usize])
         .sum()
 }
+/// Copies of a packed plane's last row and column (`base`: its offset in the buffer, `texel`: its
+/// bytes per texel, rows `w` texels long) into the plane's padding up to `storage`.
+fn padding_regions(
+    regions: &mut Vec<vk::BufferImageCopy>,
+    aspect: vk::ImageAspectFlags,
+    base: u64,
+    texel: u32,
+    [w, h]: [u32; 2],
+    [sw, sh]: [u32; 2],
+) {
+    let region = |offset: u64, row: u32, at: [u32; 2], size: [u32; 2]| {
+        vk::BufferImageCopy::default()
+            .buffer_offset(base + offset * u64::from(texel))
+            .buffer_row_length(row)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: at[0] as i32,
+                y: at[1] as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: size[0],
+                height: size[1],
+                depth: 1,
+            })
+    };
+    let last_row = u64::from(h - 1) * u64::from(w);
+    for y in h..sh {
+        regions.push(region(last_row, 0, [0, y], [w, 1]));
+    }
+    for x in w..sw {
+        // Rows `w` texels apart from the last texel of the first: the last column.
+        regions.push(region(u64::from(w - 1), w, [x, 0], [1, h]));
+        for y in h..sh {
+            regions.push(region(last_row + u64::from(w - 1), 0, [x, y], [1, 1]));
+        }
+    }
+}
+
 fn reclaim<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
     pool.retain(|i| {
