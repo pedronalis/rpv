@@ -168,8 +168,10 @@ fn bindings(blocks: usize, dst: &str) -> String {
     s + &format!("@group(0) @binding(10) var<storage, read_write> dst: array<{dst}>;\n")
 }
 
-/// Colour pass: the restored picture (Y'CbCr coded / 255, unclamped) to RGB clamped to [0, 1], zero outside the
-/// picture, at the padded size; written to bindings 10 (kept by the runner) and 9 (the head's input).
+/// Colour pass: the restored picture (Y'CbCr coded / 255, unclamped) to RGB clamped to [0, 1] at the padded size;
+/// outside the `w` x `h` picture the last row and column repeat (each padded texel reads source texel
+/// `(min(x, w - 1), min(y, h - 1))`, the corner from the corner pixel; zeros there darkened the invented picture's
+/// bottom rows). Written to bindings 10 (kept by the runner) and 9 (the head's input).
 pub fn colour_wgsl() -> String {
     String::from(HEADER)
         + "@group(0) @binding(11) var<storage, read> src: array<vec4<f32>>;
@@ -178,17 +180,14 @@ pub fn colour_wgsl() -> String {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 if (id.x >= p.pw || id.y >= p.ph) { return; }
-var o = vec4<f32>(0.0);
-if (id.x < p.w && id.y < p.h) {
-let c = src[id.y * p.w + id.x];
+let c = src[min(id.y, p.h - 1u) * p.w + min(id.x, p.w - 1u)];
 let y = (nc(c.x * 255.0) - 16.0) / 219.0;
 let cb = (nc(c.y * 255.0) - 128.0) / 224.0;
 let cr = (nc(c.z * 255.0) - 128.0) / 224.0;
 let r = y + nc(1.5748 * cr);
 let g = (y - nc(0.187324 * cb)) - nc(0.468124 * cr);
 let b = y + nc(1.8556 * cb);
-o = clamp(vec4<f32>(r, g, b, 0.0), vec4<f32>(0.0), vec4<f32>(1.0));
-}
+let o = clamp(vec4<f32>(r, g, b, 0.0), vec4<f32>(0.0), vec4<f32>(1.0));
 let k = id.y * p.pw + id.x;
 dst[k] = o;
 head[k] = o;

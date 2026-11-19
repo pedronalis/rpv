@@ -117,14 +117,16 @@ engine implements exactly this and nothing more. Every vector whose model has th
 RIFE 4.26 (scale 1.0, t = 0.5) as six files plus a manifest, written by `rife/rife_export.py`; `rife/rife_ref.py` is the
 reference of everything below and `rife/rife_vectors.py` writes its vectors. `rife426.json` holds the file names and
 SHA-256, the block grids `s` (16, 8, 4, 2, 1), each block's input channel order and quad scales, the timestep code and
-the block output order. Pictures have 801 to 1088 lines; every size (`W`, `H`) is padded with zeros on the right and the
-bottom to `ph = ceil(H / 64) 64`, `pw = ceil(W / 64) 64`. Nothing assumes 1920 x 1088.
+the block output order. Pictures have 801 to 1088 lines; every size (`W`, `H`) is padded on the right and the bottom
+(the picture's last column and row repeated, see the colour pass) to `ph = ceil(H / 64) 64`, `pw = ceil(W / 64) 64`. Nothing assumes 1920 x 1088.
 
 Per pair (k, k + 1), in this order; every value is float32 unless it is a code:
 
 1. Colour pass: the restored picture (`ycbcr444-coded`, unclamped) to RGB clamped to [0, 1]:
    `y = (Y 255 - 16) / 219`, `cb = (Cb 255 - 128) / 224`, `cr = (Cr 255 - 128) / 224`, `r = y + 1.5748 cr`,
-   `g = y - 0.187324 cb - 0.468124 cr`, `b = y + 1.8556 cb`, then zero padding to (pw, ph).
+   `g = y - 0.187324 cb - 0.468124 cr`, `b = y + 1.8556 cb`, then padding to (pw, ph) by repeating the edge of the
+   W x H picture: pixel (y, x) outside it takes the value at (min(y, H - 1), min(x, W - 1)) (`replicate`; the corner
+   from the corner pixel). Zero padding darkened and smeared the invented picture's last rows on moving pairs.
 2. Head (`head.rpvnn`) on each picture; picture k + 1's output is kept for the next pair. Output: k2 form, 16 channels,
    `(ph / 2 + 1) x (pw / 2 + 1)`. Feature `c` (0-3) at full-size pixel (y, x) is channel `4 P + c` of texel
    (`(y >> 1) + (y & 1)`, `(x >> 1) + (x & 1)`), `P = 2 (y & 1) + (x & 1)`.
@@ -178,7 +180,8 @@ epilogues: leaky ReLU is engine work, and so is the int8 skip in the generic pat
 
 Final pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
 `up_4(mask)`; `w0 = bil(picture k, (x, y) + F[0:2])`, `w1 = bil(picture k + 1, (x, y) + F[2:4])` on the padded
-colour-pass pictures; `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
+colour-pass pictures (a warp that leaves the picture at the bottom or the right reads the repeated edge rows
+and columns, clamped at ph - 1 / pw - 1); `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
 channel differences `|L(k) - L(k + 1)|` on rounded 8-bit levels `L = roundeven(clamp(rgb, 0, 1) 255)` of the
 colour-pass pictures, then the 3x3 maximum clipped at the picture edge (W x H, outside pixels ignored);
 `t = clamp((d - 1) / 2, 0, 1)`; the guard is also released where the network's flow moves something through the

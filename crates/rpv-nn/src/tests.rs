@@ -1867,6 +1867,14 @@ fn rife_passes_compile_and_validate() {
             !source.contains("mix(") && !source.contains("smoothstep") && !source.contains("fma"),
             "{name}"
         );
+        if i == 0 {
+            // Every padded texel reads the w x h source at its clamped coordinate (edge repeated, no zero branch).
+            assert!(
+                source.contains("src[min(id.y, p.h - 1u) * p.w + min(id.x, p.w - 1u)]")
+                    && !source.contains("id.x < p.w"),
+                "{name}: padding must repeat the picture's edge"
+            );
+        }
         let spv = std::fs::read(dir.join(format!("nn-rife-{name}.spv"))).unwrap();
         assert!(
             spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes(),

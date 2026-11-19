@@ -58,9 +58,10 @@ def padded(H, W, m=64):
 
 
 def colour(ycc, ph, pw):
-    """Colour pass: the network's RGB picture at the padded size, zero outside the picture."""
+    """Colour pass: the network's RGB picture at the padded size; outside the picture the last row and column of the
+    W x H picture repeat (the corner from the corner pixel). Zeros there darkened the invented picture's bottom rows."""
     rgb = ycc2rgb(ycc)
-    return F.pad(rgb, (0, pw - rgb.shape[-1], 0, ph - rgb.shape[-2]))
+    return F.pad(rgb[None], (0, pw - rgb.shape[-1], 0, ph - rgb.shape[-2]), mode="replicate")[0]
 
 
 # ---- sampling in pixel coordinates (FORMAT.md, "RIFE bundle", Sampling)
@@ -334,7 +335,7 @@ def proof1(bdir, out, clips=ORDER, only=None, int8=STAGES, raw=None):
                 form = (lambda i: raw_form(L, fr[i], W, H)) if raw else (lambda i: restored(model, L, fr[i], W, H))
                 y0, y1 = form(k), form(k + 1)
                 r0, r1 = ycc2rgb(y0)[None], ycc2rgb(y1)[None]
-                pad = lambda t: F.pad(t, (0, pw - W, 0, ph - H))  # noqa: E731
+                pad = lambda t: F.pad(t, (0, pw - W, 0, ph - H), mode="replicate")  # noqa: E731  (as colour())
                 fl = L.gray(L.to_u8(L.rife(qf, net, head, pad(r0), pad(r1), 0.5, div, grid)[0][:, :, :H, :W], W, H))
                 ref_u8 = L.to_u8(run(bun, y0, y1, int8=int8)["final_rgb"][None], W, H)
                 rg = L.gray(ref_u8)
