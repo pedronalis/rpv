@@ -1438,7 +1438,10 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     let ctx = Arc::new(DeviceContext::headless().unwrap());
     let frames = decode(&path, &ctx);
     let (a, b) = (&frames[10], &frames[11]);
-    assert_eq!([a.width, a.height, a.crop[0], a.crop[1]], [1920, 1080, 0, 0]);
+    assert_eq!(
+        [a.width, a.height, a.crop[0], a.crop[1]],
+        [1920, 1080, 0, 0]
+    );
     assert_eq!(a.extent(), [1920, 1088]);
     let mut motion = Motion::new(&ctx, 1920, 1080, 33_366_667).unwrap();
     motion.prepare(false, Some(a.extent())).unwrap();
@@ -1458,10 +1461,7 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
         .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], false)
         .unwrap();
     let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
-    for (name, out, own) in [
-        ("synth", &synth, &own_synth),
-        ("blend", &blend, &own_blend),
-    ] {
+    for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
         assert_eq!(out.extent(), a.extent(), "{name}");
         assert_eq!(own.extent(), [1920, 1080], "{name}");
         if name == "blend" {
@@ -1490,7 +1490,11 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
             let p = &v.planes[k];
             let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
             for y in rows {
-                assert_eq!(&p.data[y * p.stride..(y + 1) * p.stride], last, "{name} plane {k} row {y}");
+                assert_eq!(
+                    &p.data[y * p.stride..(y + 1) * p.stride],
+                    last,
+                    "{name} plane {k} row {y}"
+                );
             }
         }
     }

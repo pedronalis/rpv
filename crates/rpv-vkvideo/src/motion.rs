@@ -1498,13 +1498,14 @@ impl Motion {
         };
         let own = self.own_extent(format)?;
         let storage = decoded.unwrap_or([own.width, own.height]);
+        let stored = stored_extent([own.width, own.height], storage);
         // In-between ring and the picture on screen; uploaded read-ahead too.
         let mut held = (0..if uploads { 14 } else { 8 })
             .map(|_| self.output_image(format, storage))
             .collect::<Result<Vec<_>>>()?;
         // The flat pair below is stored at the module's own extent: held, the images prepared
         // at another storage extent are not reclaimed to make room for it.
-        if storage == [own.width, own.height] {
+        if stored == [own.width, own.height] {
             held.clear();
         }
         self.blend_buffers()?;
@@ -1564,6 +1565,18 @@ impl Motion {
         self.timeline
             .wait(picture.ready.1)
             .inspect_err(|_| self.uncertain = true)?;
+        // The flat pair's own-extent images would otherwise hold pool slots for the whole file.
+        drop((pair, picture, a, b));
+        let keep = crate::resource::planar_extent(
+            vk::Extent2D {
+                width: stored[0],
+                height: stored[1],
+            },
+            format,
+        )?;
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|i| Arc::strong_count(i) > 1 || i.extent == keep);
+        }
         Ok(())
     }
 
@@ -1681,14 +1694,8 @@ impl Motion {
             .pool
             .lock()
             .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
-        // Never below its own extent (an odd source stores one column or row fewer).
-        let extent = crate::resource::planar_extent(
-            vk::Extent2D {
-                width: storage[0].max(own.width),
-                height: storage[1].max(own.height),
-            },
-            format,
-        )?;
+        let [width, height] = stored_extent([own.width, own.height], storage);
+        let extent = crate::resource::planar_extent(vk::Extent2D { width, height }, format)?;
         if let Some(i) = pool
             .iter()
             .find(|i| Arc::strong_count(i) == 1 && i.extent == extent && i.format == format)
@@ -1809,6 +1816,19 @@ fn padding_regions(
     }
 }
 
+/// The extent an output is stored at: its sources' storage when that only adds codec block
+/// padding (under 32 texels each way: H.264 frame 16, field-coded 32), never below its own
+/// extent (an odd source stores one column or row fewer). A picture far smaller than its
+/// storage (AV1 at the sequence maximum, VP9 at the reservation) keeps its own extent: its
+/// padding would take one copy region per texel column.
+fn stored_extent(own: [u32; 2], storage: [u32; 2]) -> [u32; 2] {
+    if (0..2).all(|i| storage[i].saturating_sub(own[i]) < 32) {
+        [storage[0].max(own[0]), storage[1].max(own[1])]
+    } else {
+        own
+    }
+}
+
 fn reclaim<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
     pool.retain(|i| {
@@ -1893,6 +1913,15 @@ fn pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outputs_follow_block_padding_but_not_a_larger_reservation() {
+        assert_eq!(stored_extent([1920, 1080], [1920, 1088]), [1920, 1088]);
+        assert_eq!(stored_extent([1440, 1080], [1440, 1088]), [1440, 1088]);
+        assert_eq!(stored_extent([1920, 1080], [1920, 1080]), [1920, 1080]);
+        assert_eq!(stored_extent([1280, 720], [1920, 1080]), [1280, 720]);
+        assert_eq!(stored_extent([1920, 1081], [1920, 1080]), [1920, 1081]);
+        assert_eq!(stored_extent([1921, 1080], [1920, 1088]), [1921, 1088]);
+    }
     fn stats(diff_mean: f32, diff_max: f32, consistent: f32) -> PairStats {
         PairStats {
             global: [0.0; 2],
