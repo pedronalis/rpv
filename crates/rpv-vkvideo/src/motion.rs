@@ -1746,7 +1746,8 @@ impl Motion {
         Ok(())
     }
     /// The one place a live engine drops pool images: [`Motion::idle`] first, then idle images not
-    /// of `kind` leave, then images of `kind` are made until `count` are idle or the pool is full.
+    /// of `kind` leave, then images of `kind` are made until `count` are idle, leaving a free slot
+    /// for each leased image not of `kind` (at least one of `kind` is made).
     /// `target` is `kind` only once that succeeded; after a failure it is none (no claim), so the
     /// next fed frame settles again and keeps what was made.
     fn settle(&mut self, kind: (vk::Format, vk::Extent2D), count: usize) -> Result<()> {
@@ -2051,8 +2052,11 @@ fn sweep<T>(pool: &[Arc<T>], fit: impl Fn(&T) -> bool) -> Sweep {
 }
 /// The safe drop, in its order: `idle` (the card finished every submission; on failure nothing is
 /// touched), then idle entries that do not `fit` leave, then entries are made by `make` until
-/// `count` fitting ones are idle or the pool holds `cap`. Returns whether entries that do not fit
-/// remain (leased). A failed `make` keeps what was made (it fits) and returns the error.
+/// `count` fitting ones are idle, leaving one free slot per leased entry that does not fit (the
+/// old kind's pictures still to be made from those leases), but at least one fitting entry.
+/// The preallocation skipped is not made later: the new kind allocates as it needs under the cap.
+/// Returns whether entries that do not fit remain (leased). A failed `make` keeps what was made
+/// (it fits) and returns the error.
 fn settle_pool<T>(
     pool: &Mutex<Vec<Arc<T>>>,
     idle: impl FnOnce() -> Result<()>,
@@ -2070,9 +2074,13 @@ fn settle_pool<T>(
         .iter()
         .filter(|i| Arc::strong_count(i) == 1 && fit(&***i))
         .count();
+    let leased_other = pool.iter().filter(|i| !fit(&***i)).count();
+    let room = cap.saturating_sub(pool.len());
+    let floor = usize::from(ready == 0);
     let new = count
         .saturating_sub(ready)
-        .min(cap.saturating_sub(pool.len()));
+        .min(room.saturating_sub(leased_other).max(floor))
+        .min(room);
     for _ in 0..new {
         pool.push(make()?);
     }
@@ -2292,6 +2300,60 @@ mod tests {
         assert_eq!(*pool.lock().unwrap(), images(1080, 2));
         assert!(!settle_pool(&pool, || Ok(()), hevc, 8, 24, make(1080)).unwrap());
         assert_eq!(pool.lock().unwrap().len(), 8);
+        // A card-to-software hand-over with ten old-kind pictures still leased: the preallocation
+        // leaves them ten free slots (14 asked, 4 made), so the ten in-betweens still to come from
+        // them all find room, and the new kind's requests after them all succeed.
+        let pool = Mutex::new(images(1088, 10));
+        let old_leased: Vec<_> = pool.lock().unwrap().to_vec();
+        assert!(settle_pool(&pool, || Ok(()), hevc, 14, 24, make(1080)).unwrap());
+        let mut p = pool.into_inner().unwrap();
+        assert_eq!(p.len(), 14);
+        let mut tail = vec![];
+        for _ in 0..10 {
+            assert_eq!(take(&p, h264, 24), Take::Room);
+            p.push(Arc::new(1088));
+            tail.push(p.last().unwrap().clone());
+        }
+        // Shown and given back; the screen moved on to the new kind.
+        drop((tail, old_leased));
+        let mut new_kind = vec![];
+        for _ in 0..12 {
+            let k = match take(&p, hevc, 24) {
+                Take::Idle(k) => k,
+                Take::Room => {
+                    p.push(Arc::new(1080));
+                    p.len() - 1
+                }
+                // `output_image` at the cap for the pool's kind: the safe drop, then room.
+                Take::Full { idle_other: true } => {
+                    let pool = Mutex::new(std::mem::take(&mut p));
+                    assert!(!settle_pool(&pool, || Ok(()), hevc, 0, 24, make(1080)).unwrap());
+                    p = pool.into_inner().unwrap();
+                    assert_eq!(take(&p, hevc, 24), Take::Room);
+                    p.push(Arc::new(1080));
+                    p.len() - 1
+                }
+                full => panic!("a new-kind request failed: {full:?}"),
+            };
+            new_kind.push(p[k].clone());
+        }
+        assert!(p.iter().all(|k| **k == 1080));
+        assert_eq!(sweep(&p, hevc), Sweep::Clear);
+        // Every slot leased by the old kind: the new kind still gets one image.
+        let pool = Mutex::new(images(1088, 24));
+        let all_leased: Vec<_> = pool.lock().unwrap().to_vec();
+        settle_pool(&pool, || Ok(()), hevc, 14, 24, make(1080)).unwrap();
+        assert_eq!(pool.lock().unwrap().len(), 24, "no room: nothing made");
+        drop(all_leased);
+        let pool = Mutex::new(images(1088, 20));
+        let leased: Vec<_> = pool.lock().unwrap().to_vec();
+        settle_pool(&pool, || Ok(()), hevc, 14, 24, make(1080)).unwrap();
+        assert_eq!(
+            pool.lock().unwrap().len(),
+            21,
+            "the floor: one image of the new kind"
+        );
+        drop(leased);
         // At the cap: room only through the safe drop, for a request of the pool's kind.
         let mut full = images(1080, 22);
         full.extend(images(1088, 2));
