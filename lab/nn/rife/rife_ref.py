@@ -197,7 +197,11 @@ def final(bun, pics, rgb, tmps, H, W, guard=True):
         d = (la - lb).abs().amax(0)
         d = F.max_pool2d(d[None, None], 3, 1, 1)[0, 0]
         t = ((d - 1) / 2).clamp(0, 1)
-        wg = 1 - t * t * (3 - 2 * t)
+        # Released where the network's flow moves something through the pixel: the longer of the two flow
+        # vectors, in pixels (thin lines crossing a flat area keep their pixels; static captions stay guarded).
+        mv = torch.sqrt(torch.maximum(fl[0] * fl[0] + fl[1] * fl[1], fl[2] * fl[2] + fl[3] * fl[3]))
+        u = ((mv - 1) / 2).clamp(0, 1)
+        wg = (1 - t * t * (3 - 2 * t)) * (1 - u * u * (3 - 2 * u))
         out = out * (1 - wg) + 0.5 * (a + b) * wg
     return out
 

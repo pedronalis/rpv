@@ -321,8 +321,9 @@ flow = flow + {wt} * (fl{n} / {s}.0);
 }
 
 /// Final pass at full size (`w` x `h`): flow and mask from the five blocks, the two warps, the blend, the static
-/// guard on the colour-pass pictures (3x3 maximum clipped at the picture edge), and the conversion back to
-/// Y'CbCr coded / 255 (unclamped), one quad per pixel (`w` lane 0).
+/// guard on the colour-pass pictures (3x3 maximum clipped at the picture edge) released where the flow moves
+/// (weight times `1 - s(m)`, `m` the longer of the two flow vectors at the pixel in pixels, `s` the 1..3 cubic
+/// step), and the conversion back to Y'CbCr coded / 255 (unclamped), one quad per pixel (`w` lane 0).
 pub fn final_wgsl() -> String {
     let mut out = String::from(HEADER) + &bindings(5, "vec4<f32>") + &planes(false);
     for j in 0..5 {
@@ -369,7 +370,9 @@ d = max(d, max(e.x, max(e.y, e.z)));
 }
 }
 let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
-let wg = 1.0 - nc(nc(t * t) * (3.0 - 2.0 * t));
+let mv = sqrt(max(nc(fl.x * fl.x) + nc(fl.y * fl.y), nc(fl.z * fl.z) + nc(fl.w * fl.w)));
+let u = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+let wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
 let a = pic0(id.x, id.y);
 let b = pic1(id.x, id.y);
 let o = nc4(rife * (1.0 - wg)) + nc4((0.5 * (a + b)) * wg);
