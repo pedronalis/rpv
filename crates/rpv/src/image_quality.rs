@@ -695,4 +695,42 @@ mod tests {
         assert!(!after.requires_pipeline(&before.settings));
         assert_eq!(after.metadata.quantizer, metadata.quantizer);
     }
+    #[test]
+    fn a_picture_stored_like_its_source_shares_the_pipeline_and_a_new_stream_does_not() {
+        // The geometry `request_with` takes from a card-decoded 1080-line H.264 picture: stored
+        // 1088 lines tall. That the motion module's pictures are stored like their sources is
+        // `motion_gpu`'s `pictures_made_from_decoded_ones_are_stored_like_them`.
+        let stored = |visible: [u32; 2], extent: [u32; 2], crop: [u32; 2]| {
+            let mut key = request(
+                &Frame::Cpu(sized(PixelFormat::Nv12, visible)),
+                [2560, 1440],
+                0,
+            )
+            .unwrap();
+            key.settings.source.extent = extent;
+            key.settings.source.crop = crop;
+            key
+        };
+        for (visible, extent) in [
+            ([1920, 1080], [1920, 1088]),
+            ([1440, 1080], [1440, 1088]),
+            ([1920, 1080], [1920, 1080]),
+            ([1280, 720], [1280, 720]),
+        ] {
+            let decoded = stored(visible, extent, [0, 0]);
+            let between = stored(visible, extent, [0, 0]);
+            assert!(!between.requires_pipeline(&decoded.settings), "{visible:?}");
+            assert!(!decoded.requires_pipeline(&between.settings), "{visible:?}");
+        }
+        let decoded = stored([1920, 1080], [1920, 1088], [0, 0]);
+        // Stored at its own extent, as the in-between pictures were: rebuilt at every switch.
+        assert!(stored([1920, 1080], [1920, 1080], [0, 0]).requires_pipeline(&decoded.settings));
+        // A real change of the stream still rebuilds: size, crop, format.
+        assert!(stored([1440, 1080], [1440, 1088], [0, 0]).requires_pipeline(&decoded.settings));
+        assert!(stored([1920, 1072], [1920, 1088], [0, 8]).requires_pipeline(&decoded.settings));
+        let mut ten = stored([1920, 1080], [1920, 1088], [0, 0]);
+        ten.settings.source.packing = Packing::P010;
+        ten.settings.source.depth = 10;
+        assert!(ten.requires_pipeline(&decoded.settings));
+    }
 }

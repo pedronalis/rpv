@@ -611,12 +611,12 @@ impl Interp {
                 Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
                 Frame::Cpu(c) => c.format.bit_depth() > 8,
             };
-            // Card frames: the pool at their image extent, which the invented pictures keep.
+            // Card frames: the pool at the storage the pictures made from them will have.
             let model = match next {
-                Frame::Gpu(g) => Some((g.extent(), g.crop)),
+                Frame::Gpu(g) => Some(g),
                 Frame::Cpu(_) => None,
             };
-            motion.prepare_like(ten, matches!(next, Frame::Cpu(_)), model)?;
+            motion.prepare_like(ten, model)?;
             self.motion = Some(motion);
             self.device = Some(ctx.clone());
             self.size = size;

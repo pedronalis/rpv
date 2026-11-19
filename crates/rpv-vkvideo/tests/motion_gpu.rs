@@ -849,7 +849,7 @@ fn f3_pan_renders() {
     let size = w * h * 3; // 10-bit 4:2:0: 1.5 samples per pixel, 2 bytes each
     let full = 1023.0;
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let cpu = |n: usize, bytes: &[u8]| {
         use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
         let (y, uv) = bytes.split_at(w * h * 2);
@@ -1038,7 +1038,7 @@ fn chroma_follows_a_subpixel_correction() {
         })
     };
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let a = motion.upload(&frame(0)).unwrap();
     let b = motion.upload(&frame(1)).unwrap();
     let pair = motion.analyze(&a, &b).unwrap();
@@ -1421,6 +1421,81 @@ fn blend_of_a_uniform_pan_is_the_centre() {
             }
             println!("ten={ten} plane {k}: worst {worst:.3} levels from the centre");
             assert!(worst <= 1.0, "ten={ten} plane {k}: {worst} levels");
+        }
+    }
+}
+
+/// A card-decoded 1080-line H.264 picture is stored 1088 lines tall. The in-between and blended
+/// pictures made from it are stored the same way (the image chain then takes both with one
+/// geometry), their visible pixels are those made from the same pictures at their own extent,
+/// and their padding repeats the last visible row of each plane.
+#[test]
+#[ignore = "Vulkan video, flow accelerator and Pedro's media; run under the GPU guard"]
+fn pictures_made_from_decoded_ones_are_stored_like_them() {
+    let claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven \
+                    DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv";
+    let path = excerpt("claymore01-600-1.mkv", claymore, "600", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    let (a, b) = (&frames[10], &frames[11]);
+    assert_eq!(
+        [a.width, a.height, a.crop[0], a.crop[1]],
+        [1920, 1080, 0, 0]
+    );
+    assert_eq!(a.extent(), [1920, 1088]);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 33_366_667).unwrap();
+    motion.prepare(false, Some(a.extent())).unwrap();
+    let pair = motion.analyze(a, b).unwrap();
+    let synth = motion
+        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], false)
+        .unwrap();
+    let blend = motion.blend(a, &[(b, [1.5, -0.5], 1.0)]).unwrap();
+    // The same pictures at their own extent: how every in-between was stored before.
+    let (ua, ub) = (
+        motion.upload(&a.download()).unwrap(),
+        motion.upload(&b.download()).unwrap(),
+    );
+    assert_eq!(ua.extent(), [1920, 1080]);
+    let own_pair = motion.analyze(&ua, &ub).unwrap();
+    let own_synth = motion
+        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], false)
+        .unwrap();
+    let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
+    for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
+        assert_eq!(out.extent(), a.extent(), "{name}");
+        assert_eq!(own.extent(), [1920, 1080], "{name}");
+        if name == "blend" {
+            assert_eq!(digest(out), digest(own), "{name}: visible pixels");
+        } else {
+            // Analysis reads the decoded and the uploaded pictures a little differently (it did
+            // before this change too), so the in-between is held to the file's usual tolerance.
+            let (o, m) = (levels(out), levels(own));
+            for (k, margin) in [(0usize, 12usize), (1, 6), (2, 6)] {
+                let pw = if k == 0 { 1920 } else { 960 };
+                let ph = o[k].len() / pw;
+                let mut worst = 0.0f32;
+                for y in margin..ph - margin {
+                    for x in margin..pw - margin {
+                        worst = worst.max((o[k][y * pw + x] - m[k][y * pw + x]).abs());
+                    }
+                }
+                println!("synth plane {k}: worst {worst:.3} levels from the own-extent one");
+                assert!(worst <= 1.0, "synth plane {k}: {worst} levels");
+            }
+        }
+        let mut whole = out.clone();
+        [whole.width, whole.height] = out.extent();
+        let v = whole.download();
+        for (k, rows) in [(0usize, 1080..1088), (1, 540..544), (2, 540..544)] {
+            let p = &v.planes[k];
+            let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
+            for y in rows {
+                assert_eq!(
+                    &p.data[y * p.stride..(y + 1) * p.stride],
+                    last,
+                    "{name} plane {k} row {y}"
+                );
+            }
         }
     }
 }
