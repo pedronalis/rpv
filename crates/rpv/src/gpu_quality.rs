@@ -1557,6 +1557,10 @@ impl Gpu {
                 self.quality_neural.next_seen = None;
                 // A slice in flight uses what the replacement destroys.
                 self.wait_slices();
+                let (old_source, began) = (
+                    self.quality.as_ref().map(|q| q.pipeline.settings().source),
+                    std::time::Instant::now(),
+                );
                 let built = build_settled(
                     &mut key,
                     wanted_net,
@@ -1578,6 +1582,15 @@ impl Gpu {
                 if let Err(e) = built {
                     return self.quality_fallback(e, frame, overlay);
                 }
+                // RPV_RIFE2X_TRACE: what made the pipeline change, and what the rebuild cost.
+                trace(
+                    self.present_id + 1,
+                    format_args!(
+                        "pipeline {:.1} ms from {old_source:?} to {:?}",
+                        began.elapsed().as_secs_f64() * 1e3,
+                        key.settings.source
+                    ),
+                );
             }
             // Display time for the fair-late rule: the monotonic clock, and the output's refresh
             // period as the presentation timing or the observed intervals know it (0: not yet).

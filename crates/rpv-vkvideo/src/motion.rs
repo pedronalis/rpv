@@ -1133,7 +1133,7 @@ impl Motion {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        let image = self.output_image(a.format)?;
+        let image = self.output_image_like(a)?;
         let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
         let output = self.slots[i].output.as_ref().unwrap();
         self.bind(
@@ -1296,7 +1296,7 @@ impl Motion {
             )?);
         }
         self.blend_buffers()?;
-        let image = self.output_image(centre.format)?;
+        let image = self.output_image_like(centre)?;
         let (cmd, set) = (self.slots[i].cmd, self.slots[i].set);
         let output = self.slots[i].output.as_ref().unwrap();
         let (sa, sb) = self.blend_scratch.as_ref().unwrap();
@@ -1446,6 +1446,63 @@ impl Motion {
                     }),
             ];
             d.cmd_copy_buffer_to_image(cmd, src, image.handle, vk::ImageLayout::GENERAL, &regions);
+            // An image larger than the picture (a file frame's coded extent): its padding repeats
+            // the last column, then the last row, so nothing reading the whole extent sees garbage.
+            let (columns, rows) = pad_regions(
+                [self.width, self.height],
+                [image.extent.width, image.extent.height],
+            );
+            for pad in [columns, rows] {
+                if pad.is_empty() {
+                    continue;
+                }
+                let copied = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&copied),
+                );
+                let regions: Vec<_> = pad
+                    .iter()
+                    .map(|&(plane, src, dst, size)| {
+                        let layers = vk::ImageSubresourceLayers::default()
+                            .aspect_mask(if plane == 0 {
+                                vk::ImageAspectFlags::PLANE_0
+                            } else {
+                                vk::ImageAspectFlags::PLANE_1
+                            })
+                            .layer_count(1);
+                        let at = |o: [u32; 2]| vk::Offset3D {
+                            x: o[0] as i32,
+                            y: o[1] as i32,
+                            z: 0,
+                        };
+                        vk::ImageCopy::default()
+                            .src_subresource(layers)
+                            .dst_subresource(layers)
+                            .src_offset(at(src))
+                            .dst_offset(at(dst))
+                            .extent(vk::Extent3D {
+                                width: size[0],
+                                height: size[1],
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                d.cmd_copy_image(
+                    cmd,
+                    image.handle,
+                    vk::ImageLayout::GENERAL,
+                    image.handle,
+                    vk::ImageLayout::GENERAL,
+                    &regions,
+                );
+            }
             let done = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1633,7 +1690,7 @@ impl Motion {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
         let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
-        let image = self.output_image(model.format)?;
+        let image = self.output_image_like(model)?;
         self.record_copy(cmd, src, &image, u64::from(uv_offset));
         image.initialized.store(true, Ordering::Release);
         Ok(GpuFrame {
@@ -1680,10 +1737,6 @@ impl Motion {
     }
 
     fn output_image(&self, format: vk::Format) -> Result<Arc<Image>> {
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
         let extent = crate::resource::planar_extent(
             vk::Extent2D {
                 width: self.width,
@@ -1691,6 +1744,28 @@ impl Motion {
             },
             format,
         )?;
+        self.output_image_sized(format, extent)
+    }
+    /// A pool image for a picture made from `model`, at `model`'s image extent (see
+    /// [`output_extent`]): the image-quality pipeline keys on that extent, so a picture whose
+    /// extent differs from the file frames' rebuilds it, twice, on every invented picture.
+    fn output_image_like(&self, model: &GpuFrame) -> Result<Arc<Image>> {
+        let engine = crate::resource::planar_extent(
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+            model.format,
+        )?;
+        let [width, height] =
+            output_extent([engine.width, engine.height], model.extent(), model.crop);
+        self.output_image_sized(model.format, vk::Extent2D { width, height })
+    }
+    fn output_image_sized(&self, format: vk::Format, extent: vk::Extent2D) -> Result<Arc<Image>> {
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
         if let Some(i) = pool
             .iter()
             .find(|i| Arc::strong_count(i) == 1 && i.extent == extent && i.format == format)
@@ -1704,14 +1779,7 @@ impl Motion {
                 "all motion image leases are still in use".into(),
             ));
         }
-        let i = Image::plain(
-            &self.ctx,
-            vk::Extent2D {
-                width: self.width,
-                height: self.height,
-            },
-            format,
-        )?;
+        let i = Image::plain(&self.ctx, extent, format)?;
         pool.push(i.clone());
         Ok(i)
     }
@@ -1774,6 +1842,39 @@ fn near(h: &[u32], at: f32) -> u32 {
         .filter(|&i| i >= 0 && (i as usize) < h.len())
         .map(|i| h[i as usize])
         .sum()
+}
+/// The extent of a pool image for a picture made from a frame of image extent `model` and crop
+/// `crop`: the frame's own when its picture starts at the origin and fits (a card-decoded frame
+/// at its coded size, 1920x1088 for 1080p H.264), so the picture keys the image-quality pipeline
+/// as the file frames do; otherwise the engine's `engine`.
+fn output_extent(engine: [u32; 2], model: [u32; 2], crop: [u32; 2]) -> [u32; 2] {
+    if crop == [0, 0] && model[0] >= engine[0] && model[1] >= engine[1] {
+        model
+    } else {
+        engine
+    }
+}
+/// The copies that fill a 4:2:0 image of `extent` around a picture of `size` at its origin:
+/// first every padding column from the last picture column (picture rows), then every padding
+/// row from the last row (full width). Each copy: plane, source offset, destination offset, size.
+type PadCopy = (u32, [u32; 2], [u32; 2], [u32; 2]);
+fn pad_regions(size: [u32; 2], extent: [u32; 2]) -> (Vec<PadCopy>, Vec<PadCopy>) {
+    let (mut columns, mut rows) = (vec![], vec![]);
+    for plane in 0..2 {
+        let d = if plane == 0 { 1 } else { 2 };
+        let [w, h] = [size[0].div_ceil(d), size[1].div_ceil(d)];
+        let [ew, eh] = [extent[0] / d, extent[1] / d];
+        if w == 0 || h == 0 {
+            continue;
+        }
+        for x in w..ew {
+            columns.push((plane, [w - 1, 0], [x, 0], [1, h]));
+        }
+        for y in h..eh {
+            rows.push((plane, [0, h - 1], [0, y], [ew, 1]));
+        }
+    }
+    (columns, rows)
 }
 fn reclaim<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
@@ -1858,6 +1959,46 @@ fn pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_made_from_a_coded_frame_keeps_its_extent_and_pads_from_its_edges() {
+        use super::{output_extent, pad_regions};
+        // 1080p H.264 decodes into 1920x1088: the invented picture must key the image pipeline
+        // as the file frames do, or every invented picture rebuilds it (5h: 2.4-3.8 s stalls).
+        assert_eq!(
+            output_extent([1920, 1080], [1920, 1088], [0, 0]),
+            [1920, 1088]
+        );
+        // Processor copies and HEVC 1080p: already the engine's size.
+        assert_eq!(
+            output_extent([1920, 1080], [1920, 1080], [0, 0]),
+            [1920, 1080]
+        );
+        // A cropped origin or a smaller image keeps the engine's size.
+        assert_eq!(
+            output_extent([1920, 1080], [1920, 1088], [0, 8]),
+            [1920, 1080]
+        );
+        assert_eq!(
+            output_extent([1920, 1080], [1280, 720], [0, 0]),
+            [1920, 1080]
+        );
+        let (columns, rows) = pad_regions([1920, 1080], [1920, 1088]);
+        assert!(columns.is_empty());
+        assert_eq!(rows.len(), 8 + 4);
+        assert_eq!(rows[0], (0, [0, 1079], [0, 1080], [1920, 1]));
+        assert_eq!(rows[8], (1, [0, 539], [0, 540], [960, 1]));
+        let (columns, rows) = pad_regions([1918, 1080], [1920, 1080]);
+        assert_eq!(
+            columns,
+            vec![
+                (0, [1917, 0], [1918, 0], [1, 1080]),
+                (0, [1917, 0], [1919, 0], [1, 1080]),
+                (1, [958, 0], [959, 0], [1, 540]),
+            ]
+        );
+        assert!(rows.is_empty());
+        assert_eq!(pad_regions([1920, 1080], [1920, 1080]), (vec![], vec![]));
+    }
     use super::*;
     fn stats(diff_mean: f32, diff_max: f32, consistent: f32) -> PairStats {
         PairStats {
