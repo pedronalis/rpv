@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G|H|R2|R1a|R1b|R2L>  chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G|H|R2|R1a|R1b|R2L|R1L>  chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
@@ -36,7 +36,7 @@ LAB = ROOT / 'lab/nn'
 RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
 MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
           'R2', 'R1a', 'R1b',                                      # Dq, C, F fine-tuned on the redraw target (anime/hr-redraw)
-          'R2L')                                                   # the long training of R2, from its pilot EMA
+          'R2L', 'R1L')                                            # the long trainings of R2 and R1b, from their pilot EMAs
 
 
 def main_checkout():
