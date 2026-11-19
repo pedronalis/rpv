@@ -163,7 +163,7 @@ pub const RIFE2X_LINES: std::ops::RangeInclusive<u32> = 801..=1088;
 /// The RIFE runner (RIFE alone on the file's frames, `neural_slices::PairedScheduler`) is wired in
 /// this build; the wiring slice sets it. Until then no caller can report the paired plan ready and
 /// "rife2x" is never the effective mode.
-pub const RIFE2X_RUNNER: bool = false;
+pub const RIFE2X_RUNNER: bool = true;
 
 /// The paired plan for this file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
