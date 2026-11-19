@@ -221,8 +221,12 @@ pub struct Motion {
     flow_value: u64,
     pool: Pool,
     /// The format and extent the pool is prepared for: what the file's pictures take
-    /// ([`Motion::prepare`], [`Motion::retarget`]); `free_images` counts for it.
+    /// ([`Motion::prepare`], [`Motion::retarget`]); none before preparation and after a failed one.
+    /// Only [`Motion::settle`] drops images, and only those that do not fit it.
     target: Option<(vk::Format, vk::Extent2D)>,
+    /// The pool holds, or may hold, images of another kind than `target` (still leased at a kind
+    /// change, or made for a request of another kind): each fed frame checks whether they can go.
+    stale: bool,
     uncertain: bool,
     /// Working images of `blend` (shared by all blends, which therefore run one after another)
     /// and the value its last submission signals.
@@ -396,6 +400,7 @@ impl Motion {
             flow_value: 0,
             pool: Arc::new(Mutex::new(Vec::new())),
             target: None,
+            stale: false,
             uncertain: false,
             blend_scratch: None,
             blend_done: 0,
@@ -856,7 +861,7 @@ impl Motion {
                 self.lumas.push((f.identity(), p));
             }
         }
-        reclaim(&mut self.flows, |_| true);
+        keep_two_idle(&mut self.flows);
         let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
             Some(f) => f.clone(),
             None => {
@@ -1451,18 +1456,7 @@ impl Motion {
     /// the pictures come from the processor (see [`Motion::upload`]).
     pub fn prepare(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
         let uploads = decoded.is_none();
-        let (format, storage, keep) = self.pool_target(ten, decoded)?;
-        let own = self.own_extent(format)?;
-        let stored = stored_extent([own.width, own.height], storage);
-        // In-between ring and the picture on screen; uploaded read-ahead too.
-        let mut held = (0..if uploads { 14 } else { 8 })
-            .map(|_| self.output_image(format, storage))
-            .collect::<Result<Vec<_>>>()?;
-        // The flat pair below is stored at the module's own extent: held, the images prepared
-        // at another storage extent are not reclaimed to make room for it.
-        if stored == [own.width, own.height] {
-            held.clear();
-        }
+        let kind = self.pool_target(ten, decoded)?;
         self.blend_buffers()?;
         let (_, total) = self.packed(if ten { 2 } else { 1 });
         let total = u64::from(total.next_multiple_of(4));
@@ -1514,22 +1508,15 @@ impl Motion {
                 plane(w.div_ceil(2), h.div_ceil(2)),
             ],
         });
+        // Taken before any target is set: every request fits, none drops anything.
         let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
         let pair = self.analyze(&a, &b)?;
         let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], false)?;
-        self.timeline
-            .wait(picture.ready.1)
-            .inspect_err(|_| self.uncertain = true)?;
-        // The flat pair's own-extent images would otherwise hold pool slots for the whole file.
-        // The synthesis slot still leases the pair until its next use: released now, so the
-        // pool keeps no idle image `free_images` would count but no picture could take.
-        self.release_finished();
         drop((pair, picture, a, b));
-        if let Ok(mut pool) = self.pool.lock() {
-            drop_unfit(&mut pool, |i: &Image| i.extent == keep);
-        }
-        self.target = Some((format, keep));
-        Ok(())
+        // The flat pair is stored at the module's own extent: where the file's pictures are stored
+        // otherwise, its images leave here (after the card finished them), and the pool is
+        // preallocated for the file. Where they fit, they count towards the preallocation.
+        self.settle(kind, prepared_count(uploads))
     }
 
     /// A picture decoded on the processor, copied to the device in the layout `synth` writes, so
@@ -1571,6 +1558,7 @@ impl Motion {
         }
         let staging = self.uploads[i].1.as_ref().unwrap();
         staging.write(&bytes)?;
+        let (cmd, src) = (self.uploads[i].0, staging.handle);
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
@@ -1578,7 +1566,6 @@ impl Motion {
         };
         let own = self.own_extent(format)?;
         let image = self.output_image(format, [own.width, own.height])?;
-        let (cmd, src) = (self.uploads[i].0, staging.handle);
         self.record(cmd)?;
         self.record_copy(cmd, src, &image, uv_offset);
         unsafe { self.ctx.device.end_command_buffer(cmd) }.map_err(vk_error)?;
@@ -1671,23 +1658,23 @@ impl Motion {
     pub fn buffer_frame_written(frame: &GpuFrame) -> bool {
         frame.lease.image.initialized.load(Ordering::Acquire)
     }
-    /// Images an output of the file's pictures can take: idle ones of the prepared format and
-    /// extent, and room for more (an idle image of another kind is room: `reclaim` drops it first).
+    /// Images an output of the file's pictures can take: every one not leased. Idle ones of the
+    /// prepared kind are taken, room is allocated, and at the cap idle ones of another kind leave
+    /// through [`Motion::settle`] first ([`Motion::output_image`]).
     fn free_images(&self) -> Result<usize> {
         let pool = self
             .pool
             .lock()
             .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
-        let target = self.target;
-        Ok(free_count(&pool, |i: &Image| fits(i, target), POOL_IMAGES))
+        Ok(free_count(&pool, POOL_IMAGES))
     }
-    /// The format, the storage passed to `output_image` and the stored extent of the file's
-    /// pictures (`decoded`: the decoder's storage, none for processor copies).
+    /// The format and stored extent of the file's pictures (`decoded`: the decoder's storage,
+    /// none for processor copies), as `output_image` stores them.
     fn pool_target(
         &self,
         ten: bool,
         decoded: Option<[u32; 2]>,
-    ) -> Result<(vk::Format, [u32; 2], vk::Extent2D)> {
+    ) -> Result<(vk::Format, vk::Extent2D)> {
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
@@ -1695,38 +1682,87 @@ impl Motion {
         };
         let own = self.own_extent(format)?;
         let storage = decoded.unwrap_or([own.width, own.height]);
+        Ok((format, self.stored_planar(format, storage)?))
+    }
+    /// The planar extent an output of `format` made from pictures stored at `storage` takes.
+    fn stored_planar(&self, format: vk::Format, storage: [u32; 2]) -> Result<vk::Extent2D> {
+        let own = self.own_extent(format)?;
         let [width, height] = stored_extent([own.width, own.height], storage);
-        let keep = crate::resource::planar_extent(vk::Extent2D { width, height }, format)?;
-        Ok((format, storage, keep))
+        crate::resource::planar_extent(vk::Extent2D { width, height }, format)
     }
     /// As [`Motion::retarget`], for pictures made from `model`'s file frames.
     pub fn retarget_like(&mut self, ten: bool, model: Option<&GpuFrame>) -> Result<()> {
         self.retarget(ten, model.map(GpuFrame::extent))
     }
-    /// A new file, or a new frame source, on a prepared engine: when its pictures take another
-    /// format or stored extent (1088 lines for card-decoded H.264, 1080 for HEVC or processor
-    /// copies), the idle images of the old kind leave and the pool is preallocated for the new one
-    /// as far as the images still leased leave room. Same kind: nothing. No warm-up (the
-    /// pipelines are built).
+    /// Every fed frame. A new file, or a new frame source, on a prepared engine: when its pictures
+    /// take another format or stored extent (1088 lines for card-decoded H.264, 1080 for HEVC or
+    /// processor copies), the pool settles for the new kind ([`Motion::settle`]: the card
+    /// finishes, idle images of the old kind leave, the new kind is preallocated). No warm-up (the
+    /// pipelines are built). Same kind: nothing, unless images of another kind are left
+    /// (`stale`), which leave once none of them is leased.
     pub fn retarget(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
-        let (format, storage, keep) = self.pool_target(ten, decoded)?;
-        if self.target == Some((format, keep)) {
+        let kind = self.pool_target(ten, decoded)?;
+        if self.target != Some(kind) {
+            return self.settle(kind, prepared_count(decoded.is_none()));
+        }
+        if !self.stale {
             return Ok(());
         }
-        self.target = Some((format, keep));
-        let room = {
-            let mut pool = self
+        let due = {
+            let pool = self
                 .pool
                 .lock()
                 .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
-            drop_unfit(&mut pool, |i: &Image| i.format == format && i.extent == keep);
-            POOL_IMAGES.saturating_sub(pool.len())
+            sweep(&pool, |i: &Image| fits(i, kind))
         };
-        let count = if decoded.is_none() { 14 } else { 8 };
-        let held = (0..count.min(room))
-            .map(|_| self.output_image(format, storage))
-            .collect::<Result<Vec<_>>>()?;
-        drop(held);
+        match due {
+            Sweep::Wait => Ok(()),
+            Sweep::Clear => {
+                self.stale = false;
+                Ok(())
+            }
+            Sweep::Drop => self.settle(kind, 0),
+        }
+    }
+    /// The card finished everything this engine submitted or still holds to submit: the
+    /// statistics pass of an analysis in flight is submitted (it reads the pair's pictures, which
+    /// the engine does not lease), then the compute counter reaches the last value, then the
+    /// syntheses' sources are given back. An engine that lost a submission never gets here.
+    fn idle(&mut self) -> Result<()> {
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        if let Some((_, _, _, value, Some(_))) = &self.pending {
+            self.flow_timeline
+                .wait(*value)
+                .inspect_err(|_| self.uncertain = true)?;
+            // Reached: submits the statistics pass and keeps the analysis for `poll`.
+            self.poll()?;
+        }
+        self.timeline
+            .wait(self.value)
+            .inspect_err(|_| self.uncertain = true)?;
+        self.release_finished();
+        Ok(())
+    }
+    /// The one place a live engine drops pool images: [`Motion::idle`] first, then idle images not
+    /// of `kind` leave, then images of `kind` are made until `count` are idle or the pool is full.
+    /// `target` is `kind` only once that succeeded; after a failure it is none (no claim), so the
+    /// next fed frame settles again and keeps what was made.
+    fn settle(&mut self, kind: (vk::Format, vk::Extent2D), count: usize) -> Result<()> {
+        self.target = None;
+        self.stale = false;
+        let (pool, ctx) = (self.pool.clone(), self.ctx.clone());
+        let left = settle_pool(
+            &pool,
+            || self.idle(),
+            |i: &Image| fits(i, kind),
+            count,
+            POOL_IMAGES,
+            || Image::plain(&ctx, kind.1, kind.0),
+        )?;
+        self.target = Some(kind);
+        self.stale = left;
         Ok(())
     }
     /// The blend's working buffers (about 48 bytes per pixel), up to 1080p.
@@ -1754,30 +1790,36 @@ impl Motion {
     }
     /// `storage`: the extent of the source pictures' images. An output stored like its sources
     /// has the same image-chain geometry, so a switch between them does not rebuild the chain.
-    fn output_image(&self, format: vk::Format, storage: [u32; 2]) -> Result<Arc<Image>> {
-        let own = self.own_extent(format)?;
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
-        let [width, height] = stored_extent([own.width, own.height], storage);
-        let extent = crate::resource::planar_extent(vk::Extent2D { width, height }, format)?;
-        if let Some(i) = pool
-            .iter()
-            .find(|i| Arc::strong_count(i) == 1 && i.extent == extent && i.format == format)
-        {
-            return Ok(i.clone());
+    /// Drops nothing itself: an idle image of the kind asked for, else a new one under the cap;
+    /// at the cap, a request of the pool's kind lets idle images of other kinds go through
+    /// [`Motion::settle`] first. A new image of another kind marks the pool `stale`.
+    fn output_image(&mut self, format: vk::Format, storage: [u32; 2]) -> Result<Arc<Image>> {
+        let kind = (format, self.stored_planar(format, storage)?);
+        let ours = self.target.is_none_or(|t| t == kind);
+        for settled in [false, true] {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+            match take(&pool, |i: &Image| fits(i, kind), POOL_IMAGES) {
+                Take::Idle(k) => return Ok(pool[k].clone()),
+                Take::Room => {
+                    let i = Image::plain(&self.ctx, kind.1, kind.0)?;
+                    pool.push(i.clone());
+                    self.stale |= !ours;
+                    return Ok(i);
+                }
+                Take::Full { idle_other } if ours && idle_other && !settled => {
+                    drop(pool);
+                    self.settle(kind, 0)?;
+                }
+                // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
+                Take::Full { .. } => break,
+            }
         }
-        reclaim(&mut pool, |i: &Image| i.extent == extent && i.format == format);
-        // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
-        if pool.len() >= POOL_IMAGES {
-            return Err(Error::Invalid(
-                "all motion image leases are still in use".into(),
-            ));
-        }
-        let i = Image::plain(&self.ctx, extent, format)?;
-        pool.push(i.clone());
-        Ok(i)
+        Err(Error::Invalid(
+            "all motion image leases are still in use".into(),
+        ))
     }
 }
 impl Drop for Motion {
@@ -1791,6 +1833,10 @@ impl Drop for Motion {
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
+            // Idle pool images too: only the pool owns them, and the card may still use them.
+            if let Ok(mut pool) = self.pool.lock() {
+                std::mem::forget(std::mem::take(&mut *pool));
+            }
             return;
         }
         unsafe {
@@ -1941,10 +1987,8 @@ fn stored_extent(own: [u32; 2], storage: [u32; 2]) -> [u32; 2] {
     }
 }
 
-/// Makes room before an allocation: idle entries that do not `fit` the one asked for leave (a dead
-/// slot otherwise, after a file of another kind), and idle fitting ones beyond two.
-fn reclaim<T>(pool: &mut Vec<Arc<T>>, fit: impl Fn(&T) -> bool) {
-    drop_unfit(pool, &fit);
+/// Idle entries beyond two leave (the flow pool: any idle one serves the next pair).
+fn keep_two_idle<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
     pool.retain(|i| {
         let keep = Arc::strong_count(i) > 1 || seen < 2;
@@ -1952,24 +1996,96 @@ fn reclaim<T>(pool: &mut Vec<Arc<T>>, fit: impl Fn(&T) -> bool) {
         keep
     });
 }
-/// Idle entries that do not `fit` leave; leased ones stay (they leave once idle, at a reclaim).
-fn drop_unfit<T>(pool: &mut Vec<Arc<T>>, fit: impl Fn(&T) -> bool) {
-    pool.retain(|i| Arc::strong_count(i) > 1 || fit(&**i));
+/// Entries a request of the pool's kind can take: every one not leased (idle ones of its kind are
+/// taken, room is allocated, idle ones of another kind leave first at the cap).
+fn free_count<T>(pool: &[Arc<T>], cap: usize) -> usize {
+    cap.saturating_sub(pool.iter().filter(|i| Arc::strong_count(i) > 1).count())
 }
-/// Entries an allocation that `fit`s can take: idle fitting ones, plus room under `cap` (idle
-/// ones that do not fit count as room, `reclaim` drops them first).
-fn free_count<T>(pool: &[Arc<T>], fit: impl Fn(&T) -> bool, cap: usize) -> usize {
-    let busy = pool.iter().filter(|i| Arc::strong_count(i) > 1).count();
-    let idle_fit = pool
+/// What a request for an entry that `fit`s finds; it drops nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    /// This idle entry fits.
+    Idle(usize),
+    /// None fits; there is room for a new one under the cap.
+    Room,
+    /// None fits and the pool is at its cap; `idle_other`: idle entries that do not fit exist.
+    Full { idle_other: bool },
+}
+fn take<T>(pool: &[Arc<T>], fit: impl Fn(&T) -> bool, cap: usize) -> Take {
+    let idle = |i: &Arc<T>| Arc::strong_count(i) == 1;
+    if let Some(k) = pool.iter().position(|i| idle(i) && fit(&**i)) {
+        Take::Idle(k)
+    } else if pool.len() < cap {
+        Take::Room
+    } else {
+        Take::Full {
+            idle_other: pool.iter().any(|i| idle(i) && !fit(&**i)),
+        }
+    }
+}
+/// What a fed frame of the pool's kind does with entries of another kind (`stale`).
+#[derive(Debug, PartialEq, Eq)]
+enum Sweep {
+    /// None left: the flag clears.
+    Clear,
+    /// Some still leased: an output of their kind may still be asked for (its sources are those
+    /// leases), so the idle ones stay to serve it.
+    Wait,
+    /// All idle: none can be asked for again; they leave through the safe drop.
+    Drop,
+}
+fn sweep<T>(pool: &[Arc<T>], fit: impl Fn(&T) -> bool) -> Sweep {
+    let (mut leased, mut idle) = (0, 0);
+    for i in pool.iter().filter(|i| !fit(&***i)) {
+        if Arc::strong_count(i) > 1 {
+            leased += 1;
+        } else {
+            idle += 1;
+        }
+    }
+    match (leased, idle) {
+        (0, 0) => Sweep::Clear,
+        (0, _) => Sweep::Drop,
+        _ => Sweep::Wait,
+    }
+}
+/// The safe drop, in its order: `idle` (the card finished every submission; on failure nothing is
+/// touched), then idle entries that do not `fit` leave, then entries are made by `make` until
+/// `count` fitting ones are idle or the pool holds `cap`. Returns whether entries that do not fit
+/// remain (leased). A failed `make` keeps what was made (it fits) and returns the error.
+fn settle_pool<T>(
+    pool: &Mutex<Vec<Arc<T>>>,
+    idle: impl FnOnce() -> Result<()>,
+    fit: impl Fn(&T) -> bool,
+    count: usize,
+    cap: usize,
+    mut make: impl FnMut() -> Result<Arc<T>>,
+) -> Result<bool> {
+    idle()?;
+    let mut pool = pool
+        .lock()
+        .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+    pool.retain(|i| Arc::strong_count(i) > 1 || fit(&**i));
+    let ready = pool
         .iter()
         .filter(|i| Arc::strong_count(i) == 1 && fit(&***i))
         .count();
-    let idle_unfit = pool.len() - busy - idle_fit;
-    idle_fit + cap.saturating_sub(pool.len() - idle_unfit)
+    let new = count
+        .saturating_sub(ready)
+        .min(cap.saturating_sub(pool.len()));
+    for _ in 0..new {
+        pool.push(make()?);
+    }
+    Ok(pool.iter().any(|i| !fit(&**i)))
 }
-/// Whether an image is of the kind the pool is prepared for (any, before preparation).
-fn fits(i: &Image, target: Option<(vk::Format, vk::Extent2D)>) -> bool {
-    target.is_none_or(|(f, e)| i.format == f && i.extent == e)
+/// Whether an image is of `kind` (format, stored planar extent).
+fn fits(i: &Image, kind: (vk::Format, vk::Extent2D)) -> bool {
+    i.format == kind.0 && i.extent == kind.1
+}
+/// Images preallocated for a file: in-between ring and the picture on screen, plus the uploaded
+/// read-ahead when the processor decodes.
+fn prepared_count(uploads: bool) -> usize {
+    if uploads { 14 } else { 8 }
 }
 
 /// `frame`'s 4:2:0 planes as `synth` packs them: luma rows, then U/V interleaved; 10-bit
@@ -2098,34 +2214,96 @@ mod tests {
     }
     #[test]
     fn a_file_stored_otherwise_leaves_no_dead_slot_in_the_pool() {
-        use super::{drop_unfit, free_count, reclaim};
-        use std::sync::Arc;
-        let images = |kind: u32, n: usize| (0..n).map(move |_| Arc::new(kind));
-        // A card-decoded H.264 file: 1088-line pictures, 2 still leased when the next file opens.
-        let mut pool: Vec<Arc<u32>> = images(1088, 10).collect();
-        let leased: Vec<_> = pool[..2].to_vec();
-        // The next file, HEVC at the same size (1080 lines): preparing the pool for it drops the
-        // idle images of the other kind; the leased ones stay until they are given back.
-        drop_unfit(&mut pool, |k| *k == 1080);
-        assert_eq!(pool.len(), 2);
-        pool.extend(images(1080, 8));
-        let hevc = |k: &u32| *k == 1080;
-        assert_eq!(free_count(&pool, hevc, 24), 22);
-        // Given back, they are idle of another kind: room, which the next allocation takes.
+        use super::{Sweep, Take, free_count, keep_two_idle, settle_pool, sweep, take};
+        use rpv_core::{Error, Result};
+        use std::{
+            cell::RefCell,
+            sync::{Arc, Mutex},
+        };
+        let images = |kind: u32, n: usize| (0..n).map(move |_| Arc::new(kind)).collect::<Vec<_>>();
+        let (h264, hevc) = (|k: &u32| *k == 1088, |k: &u32| *k == 1080);
+        let make = |kind: u32| move || -> Result<Arc<u32>> { Ok(Arc::new(kind)) };
+        // A card-decoded H.264 file: ten 1088-line pictures, two still leased (on screen) when the
+        // next file, HEVC at the same size (1080 lines), is fed.
+        let pool = Mutex::new(images(1088, 10));
+        let leased: Vec<_> = pool.lock().unwrap()[..2].to_vec();
+        // The kind change: the wait comes first and sees the pool untouched; idle images of the
+        // old kind leave only after it; eight of the new kind are made; the leased two remain.
+        let order = RefCell::new(vec![]);
+        let wait = || {
+            order
+                .borrow_mut()
+                .push(pool.try_lock().map(|p| p.len()).unwrap_or(0));
+            Ok(())
+        };
+        let left = settle_pool(&pool, wait, hevc, 8, 24, make(1080)).unwrap();
+        assert_eq!(*order.borrow(), [10], "waited before anything left");
+        assert!(left, "the leased old-kind images remain");
+        assert_eq!(pool.lock().unwrap().len(), 2 + 8);
+        // A wait that fails (a lost submission) drops nothing and makes nothing.
+        let failed = || Err(Error::Invalid("lost".into()));
+        assert!(settle_pool(&pool, failed, h264, 8, 24, make(1088)).is_err());
+        assert_eq!(pool.lock().unwrap().len(), 10);
+        let mut p = pool.into_inner().unwrap();
+        // A request of the old kind (an in-between of a picture still queued): it drops nothing,
+        // takes room, and the new kind's eight preallocated images are still there after it.
+        assert_eq!(take(&p, h264, 24), Take::Room);
+        p.push(Arc::new(1088));
+        let tail = p.last().unwrap().clone();
+        assert_eq!(p.len(), 11);
+        assert!(matches!(take(&p, hevc, 24), Take::Idle(k) if *p[k] == 1080));
+        // Given back, that image serves the next request of its kind instead of a new one: the
+        // old kind's tail costs the images it needs, once.
+        drop(tail);
+        assert!(matches!(take(&p, h264, 24), Take::Idle(10)));
+        // While an old-kind image is leased, its idle ones wait; once none is, they go, through
+        // the same safe drop, at a later fed frame.
+        assert_eq!(sweep(&p, hevc), Sweep::Wait);
         drop(leased);
-        assert_eq!(free_count(&pool, hevc, 24), 24);
-        reclaim(&mut pool, hevc);
-        assert!(pool.iter().all(|k| **k == 1080));
-        // The case that turned interpolation off: the pool at its cap, two idle images of the
-        // old kind. Before, reclaim kept any two idle images and the allocation found no room.
-        let mut full: Vec<Arc<u32>> = images(1080, 22).chain(images(1088, 2)).collect();
+        assert_eq!(sweep(&p, hevc), Sweep::Drop);
+        let pool = Mutex::new(p);
+        assert!(!settle_pool(&pool, || Ok(()), hevc, 0, 24, make(1080)).unwrap());
+        let p = pool.into_inner().unwrap();
+        assert!(p.iter().all(|k| **k == 1080));
+        assert_eq!(sweep(&p, hevc), Sweep::Clear);
+        // The fast path of a fed frame of the same kind: settling again finds nothing to drop and
+        // nothing to make (`retarget` does not even get here: `target` unchanged, `stale` false).
+        let pool = Mutex::new(p);
+        let made = RefCell::new(0);
+        let count = || {
+            *made.borrow_mut() += 1;
+            Ok(Arc::new(1080))
+        };
+        assert!(!settle_pool(&pool, || Ok(()), hevc, 8, 24, count).unwrap());
+        assert_eq!((*made.borrow(), pool.lock().unwrap().len()), (0, 8));
+        // An allocation that fails half-way keeps what it made (it fits) and reports the error;
+        // the next try makes only the rest.
+        let pool = Mutex::new(images(1088, 3));
+        let budget = RefCell::new(2);
+        let scarce = || {
+            let mut b = budget.borrow_mut();
+            if *b == 0 {
+                return Err(Error::Invalid("out of memory".into()));
+            }
+            *b -= 1;
+            Ok(Arc::new(1080))
+        };
+        assert!(settle_pool(&pool, || Ok(()), hevc, 8, 24, scarce).is_err());
+        assert_eq!(*pool.lock().unwrap(), images(1080, 2));
+        assert!(!settle_pool(&pool, || Ok(()), hevc, 8, 24, make(1080)).unwrap());
+        assert_eq!(pool.lock().unwrap().len(), 8);
+        // At the cap: room only through the safe drop, for a request of the pool's kind.
+        let mut full = images(1080, 22);
+        full.extend(images(1088, 2));
         let busy: Vec<_> = full[..22].to_vec();
-        assert_eq!(free_count(&full, hevc, 24), 2);
-        reclaim(&mut full, hevc);
-        assert_eq!(full.len(), 22, "the two dead slots are room again");
-        // Idle images of the right kind stay (two, as before).
+        assert_eq!(take(&full, hevc, 24), Take::Full { idle_other: true });
+        // Every image not leased is free for the pool's kind, whatever its kind.
+        assert_eq!(free_count(&full, 24), 2);
         drop(busy);
-        reclaim(&mut full, hevc);
+        assert_eq!(free_count(&full, 24), 24);
+        assert_eq!(free_count(&full[..3], 24), 24);
+        // The flow pool keeps two idle entries.
+        keep_two_idle(&mut full);
         assert_eq!(full.len(), 2);
     }
     use super::*;

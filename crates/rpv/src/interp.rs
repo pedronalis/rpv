@@ -625,7 +625,9 @@ impl Interp {
         } else if let Some(motion) = self.motion.as_mut() {
             // Every frame fed, so every open and every change of frame source reaches it: a file
             // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC
-            // or processor copies 1080) or of another depth gets its pool; same kind, nothing.
+            // or processor copies 1080) or of another depth gets its pool; same kind, nothing
+            // (images of an old kind left over leave once none of them is leased). Only this
+            // call drops pool images; `own`, `device_frame` and the engine's outputs never do.
             motion.retarget_like(ten, model)?;
         }
         // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
