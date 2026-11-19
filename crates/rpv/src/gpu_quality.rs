@@ -98,10 +98,13 @@ pub(super) struct NeuralState {
     /// A frame of the open file is drawn (set by `paired_mode`, which runs only for one): the start
     /// screen's black picture does not decide for the file.
     file_drawing: bool,
-    /// "rife2x" was let through for this file / set aside for a restoration network
+    /// "rife2x" is set aside for a restoration network / was set aside once in this file
     /// ([`neural::beside_step`]): at most one off and one on per file.
-    paired_went: bool,
     paired_aside: bool,
+    paired_turned: bool,
+    /// The file's background scan is over: answered, failed or never started (from the playback,
+    /// each refresh). Until then an unknown content may still become anime.
+    scan_over: bool,
     /// `neural_net`'s answer of this refresh, handed over by its decision.
     restoration_net: Option<Net>,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
@@ -432,8 +435,9 @@ impl NeuralState {
             paired_said: false,
             restoration: None,
             file_drawing: false,
-            paired_went: false,
             paired_aside: false,
+            paired_turned: false,
+            scan_over: false,
             restoration_net: None,
             new_picture: false,
         }
@@ -801,12 +805,22 @@ impl Gpu {
         let runs = self.neural_net_decided(key, loss);
         // Reads the latch as the decision left it (an unknown verdict never latches).
         let latched = self.quality_neural.content.update(Content::Unknown);
+        // The restoration files present: none without a loader; a loader still loading leaves
+        // `runs` none, so its answer is not read.
+        let models = self
+            .quality_neural
+            .models
+            .as_ref()
+            .and_then(|l| l.get())
+            .map(neural::Models::available)
+            .unwrap_or_default();
         self.quality_neural.restoration = neural::rife2x_restoration(
             runs,
             self.quality_options.neural,
             latched,
-            self.quality_grain_model.is_some(),
+            self.quality_neural.scan_over,
             self.quality_neural.file_drawing,
+            models,
         );
         self.quality_neural.restoration_net.take()
     }
@@ -902,8 +916,9 @@ impl Gpu {
         self.quality_neural.paired_said = false;
         self.quality_neural.restoration = None;
         self.quality_neural.file_drawing = false;
-        self.quality_neural.paired_went = false;
         self.quality_neural.paired_aside = false;
+        self.quality_neural.paired_turned = false;
+        self.quality_neural.scan_over = false;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
     }
@@ -1115,7 +1130,7 @@ impl Gpu {
             self.paired_drop();
         }
         let latched = self.quality_neural.content.update(self.quality_content);
-        let scanned = self.quality_grain_model.is_some();
+        let scanned = self.quality_neural.scan_over;
         let n = &self.quality_neural;
         let beside = neural::rife2x_beside(n.restoration);
         let mut scope = neural::Scope {
@@ -1127,8 +1142,8 @@ impl Gpu {
             // decision leaves room for it.
             paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
         };
-        // The scan's answer arrives with the grain model: before it, an unknown content may still
-        // become anime.
+        // Before the scan is over (an answer, an error or no scan at all), an unknown content may
+        // still become anime.
         if neural::RIFE2X_RUNNER
             && !n.paired_said
             && let Some(why) = neural::rife2x_outside(&scope, scanned)
@@ -1136,12 +1151,12 @@ impl Gpu {
             eprintln!("rpv: image-neural: rife2x off, {why}");
             self.quality_neural.paired_said = true;
         }
-        // A plan kept from the previous file (or its build, still running) does not stay beside a
-        // file it cannot serve.
+        // A plan (or its build, still running), kept from the previous file or built for this one,
+        // does not stay beside a file it cannot serve; the setting alone never drops it.
         let n = &self.quality_neural;
         let kept = n.paired.is_some()
             || n.paired_job.as_ref().is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
-        if neural::kept_plan_leaves(kept, n.paired_tried, &scope, scanned) {
+        if neural::kept_plan_leaves(kept, &scope, scanned) {
             eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
             self.paired_drop();
             scope.paired = neural::paired_plan(false, self.quality_neural.paired_refused, beside);
@@ -1150,23 +1165,24 @@ impl Gpu {
         if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !n.paired_refused {
             use neural::BesideStep as B;
             let mut build = false;
-            match neural::beside_step(beside, n.paired_went, n.paired_aside) {
+            match neural::beside_step(beside, n.paired_aside, n.paired_turned) {
                 // Before this file's restoration decision is final nothing is built or engaged.
                 B::Wait => {}
                 // A restoration network would compete with RIFE for the slices (decided by the
-                // owner: image quality wins). The plan and a build go; if that network is refused
-                // for the file, rife2x comes back once.
+                // owner: image quality wins), whether rife2x already ran or not. The plan and a
+                // build go; if that network is refused for the file, rife2x comes back once.
                 B::Aside => {
                     if !self.quality_neural.paired_aside {
                         eprintln!(
                             "rpv: image-neural: rife2x set aside, a restoration network runs on this file"
                         );
-                        self.quality_neural.paired_aside = true;
+                        let n = &mut self.quality_neural;
+                        (n.paired_aside, n.paired_turned) = (true, true);
                     }
                     self.paired_drop();
                     return (rpv::interp::Mode::Camera, false);
                 }
-                // A network after rife2x went: refused for the file, no more switches.
+                // A second network after rife2x came back: refused for the file, no more switches.
                 B::Refuse => {
                     self.paired_refuse("a restoration network runs on this file".into());
                     return (rpv::interp::Mode::Camera, false);
@@ -1176,13 +1192,10 @@ impl Gpu {
                         "rpv: image-neural: rife2x allowed again, this file's restoration network was refused"
                     );
                     let n = &mut self.quality_neural;
-                    (n.paired_went, n.paired_aside, n.paired_tried) = (true, false, false);
+                    (n.paired_aside, n.paired_tried) = (false, false);
                     build = true;
                 }
-                B::Go => {
-                    self.quality_neural.paired_went = true;
-                    build = true;
-                }
+                B::Go => build = true,
             }
             let n = &self.quality_neural;
             // One worker measures on the queue at a time: the paired build waits for the
@@ -1751,6 +1764,10 @@ impl Gpu {
             q.lease = n.gpu;
             q.lease_armed = false;
         }
+    }
+    /// Whether the file's background scan is over (answered, failed or never started).
+    pub fn set_scan_over(&mut self, over: bool) {
+        self.quality_neural.scan_over = over;
     }
     pub fn set_grain_model(&mut self, model: Option<rpv_image::restore::grain::Model>) {
         if model.is_none() && self.quality_grain_model.is_some() {

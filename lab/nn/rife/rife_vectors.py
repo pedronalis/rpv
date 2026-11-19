@@ -35,7 +35,7 @@ def tensors(res, small):
     """name -> (tensor, dtype, what) of one chain run."""
     out = {"input0_ycc": (res["ycc"][0], "f32", "restored picture k, Y'CbCr coded / 255, unclamped (W x H)"),
            "input1_ycc": (res["ycc"][1], "f32", "restored picture k+1"),
-           "rgb0": (res["rgb"][0], "f32", "colour pass output, RGB 0-1, padded size, zero outside"),
+           "rgb0": (res["rgb"][0], "f32", "colour pass output, RGB 0-1, padded size, the last row / column repeated outside"),
            "rgb1": (res["rgb"][1], "f32", "colour pass output of picture k+1"),
            "head0_k2": (res["head"][0], "f32", "head.rpvnn output on rgb0 (k2 form, 16 x (ph/2+1) x (pw/2+1))"),
            "head1_k2": (res["head"][1], "f32", "head.rpvnn output on rgb1")}

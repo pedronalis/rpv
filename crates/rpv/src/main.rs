@@ -1147,6 +1147,8 @@ impl App {
         p.start_buffering().map_err(e)?;
         if let Some(cache) = rpv::grain_scan::cache_dir() {
             p.start_grain_scan(&path, cache);
+        } else {
+            p.no_grain_scan();
         }
         self.playback = Some(p);
         self.interp.unavailable = false;
@@ -1469,6 +1471,7 @@ impl App {
         self.pace_screen = None;
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
+            gpu.set_scan_over(media.scan_over());
             gpu.set_grain_floor(media.grain_floor());
             gpu.set_upscaled_master(media.upscaled_master());
             gpu.set_content(media.content());
