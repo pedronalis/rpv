@@ -1,6 +1,7 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
 //! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
 mod exec;
+mod frame;
 mod int8;
 mod pack;
 mod plan;
@@ -17,6 +18,7 @@ mod variant;
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
 };
+pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
 pub use rife::{Counters, Rife};
 use serde_json::Value;
 pub use sha256::sha256;

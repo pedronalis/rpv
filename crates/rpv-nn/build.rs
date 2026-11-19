@@ -35,7 +35,7 @@ const SAMPLES: [sample::SampleKey; 15] = [
     (3, 1, false, false),
 ];
 
-const SHADERS: [&str; 8] = [
+const SHADERS: [&str; 10] = [
     "conv",
     "shuffle",
     "unshuffle",
@@ -44,6 +44,8 @@ const SHADERS: [&str; 8] = [
     "quant",
     "concatq",
     "bundle",
+    "frame_in",
+    "frame_out",
 ];
 
 /// SPIR-V 1.6 is what makes naga emit OpSDot (`dot4I8Packed`) instead of its polyfill.

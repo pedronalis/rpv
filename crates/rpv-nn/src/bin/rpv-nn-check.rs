@@ -1280,3 +1280,7 @@ fn main() {
     };
     std::process::exit(code);
 }
+
+#[cfg(test)]
+#[path = "rpv-nn-check/frame_tests.rs"]
+mod frame_tests;
