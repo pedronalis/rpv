@@ -126,8 +126,10 @@ def latch_fault(message):
 def acknowledged():
     # Realtime (usec) of the last kernel Xid the owner released by hand. Only he decides it: the boot journal
     # keeps the old record, and without this every later watch latches again on the fault he already judged.
-    try:return int((LOCK.parent/'xid-acknowledged').read_text().split()[0])
+    # A stamp after now releases nothing: it cannot name a fault already judged (wrong unit, typing slip).
+    try:stamp=int((LOCK.parent/'xid-acknowledged').read_text().split()[0])
     except (OSError,ValueError,IndexError):return 0
+    return stamp if stamp<=time.time()*1e6 else 0
 
 
 def journal_records(cursor=None):

@@ -374,10 +374,13 @@ class Faults(Base):
             with self.assertRaises(lab.offscreen.GpuFault):
                 offscreen_watch(self.env)
             self.assertTrue(all(latch.exists() for latch in self.env.latch_paths))
-        ack.write_text('not a number\n')                               # unreadable release: nothing is released
-        self.rows[2:] = []
-        with self.assertRaises(lab.offscreen.GpuFault):
-            offscreen_watch(self.env)
+        for unreadable in ('not a number\n', f'{10**18}\n'):            # garbled, or after now: nothing is released
+            ack.write_text(unreadable)
+            self.rows[2:] = []
+            for latch in self.env.latch_paths:
+                latch.unlink(missing_ok=True)
+            with self.assertRaises(lab.offscreen.GpuFault):
+                offscreen_watch(self.env)
 
     def test_a_crash_is_reported_not_swallowed(self):
         self.env.die_after = 2
