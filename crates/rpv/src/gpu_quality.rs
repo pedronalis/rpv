@@ -1038,11 +1038,15 @@ impl Gpu {
     /// the paired side, while "rife2x" runs.
     pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
         self.quality_neural.paired.as_ref()?;
+        let seq = self.present_id + 1;
         let mut dump = None;
         if self.slice_complete()
             && let Some(p) = self.quality_neural.paired.as_mut()
         {
             let ready = p.scheduler.completed();
+            if let Some(r) = &ready {
+                trace(seq, format_args!("ready {} {}", r.before, r.id));
+            }
             let pair = ready.as_ref().and_then(|r| {
                 let writing = p.frames.writing.as_ref()?;
                 let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
@@ -1229,6 +1233,7 @@ impl Gpu {
         let Some(start) = p.scheduler.wants() else {
             return;
         };
+        let seq = self.present_id + 1;
         let (mut run, mut before_pts) = (None, None);
         for f in frames.take(3) {
             if f.identity() == start.id {
@@ -1239,6 +1244,7 @@ impl Gpu {
             }
         }
         let Some(run) = run.and_then(&mut device) else {
+            trace(seq, format_args!("nostart {} device", start.id));
             return;
         };
         let Some(p) = self.quality_neural.paired.as_mut() else {
@@ -1249,10 +1255,12 @@ impl Gpu {
         let decoded = unsafe { self.device.get_semaphore_counter_value(run.ready.0) }
             .is_ok_and(|v| v >= run.ready.1);
         if !decoded {
+            trace(seq, format_args!("nostart {} decode", start.id));
             return;
         }
         let (generation, steps) = p.rife.push(start.cut);
         let pair = steps.end == p.rife.steps();
+        trace(seq, format_args!("begin {} before {} cut {} steps {:?} pair {pair}", start.id, start.before, start.cut, steps));
         p.scheduler.begin(start, generation, &p.costs, steps, pair);
         let before_pts = before_pts.unwrap_or(run.pts);
         let pts = before_pts + (run.pts - before_pts) / 2;
@@ -1262,14 +1270,19 @@ impl Gpu {
     /// engine for the copy of the invented picture into one of its pool frames.
     pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>) {
         let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
+        let seq = self.present_id;
         let Some(step) = self
             .quality_neural
             .paired
             .as_mut()
             .and_then(|p| p.scheduler.step(new_picture))
         else {
+            if self.quality_neural.paired.is_some() {
+                trace(seq, format_args!("noslice new {new_picture}"));
+            }
             return;
         };
+        trace(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
             self.paired_refuse(format!("a slice could not be submitted: {e}"));
         }
@@ -1986,5 +1999,13 @@ mod tests {
         f.writing = Some((3, 4, frame.clone()));
         f.completed(Some(Ready { before: 5, id: 6 }));
         assert_eq!(Rc::strong_count(&frame), 1);
+    }
+}
+
+/// Proof trace (`RPV_RIFE2X_TRACE=1`): one stderr line per paired event, by refresh.
+fn trace(seq: u64, what: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RPV_RIFE2X_TRACE").is_some()) {
+        eprintln!("rpv: rife2x trace {seq} {what}");
     }
 }
