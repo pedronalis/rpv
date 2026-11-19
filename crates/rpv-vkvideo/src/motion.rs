@@ -1516,14 +1516,33 @@ impl Motion {
     /// buffers), so its first refreshes do not pay for allocations.
     /// `uploads`: the pictures come from the processor (see [`Motion::upload`]).
     pub fn prepare(&mut self, ten: bool, uploads: bool) -> Result<()> {
+        self.prepare_like(ten, uploads, None)
+    }
+    /// As [`Motion::prepare`], with the pool images at the extent the pictures made from the file
+    /// frames will have: `model` is a file frame's image extent and crop (a card-decoded frame's
+    /// coded extent, 1920x1088 for 1080p H.264); none for frames copied to the device.
+    pub fn prepare_like(
+        &mut self,
+        ten: bool,
+        uploads: bool,
+        model: Option<([u32; 2], [u32; 2])>,
+    ) -> Result<()> {
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
             vk::Format::G8_B8R8_2PLANE_420_UNORM
         };
+        let engine = crate::resource::planar_extent(
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+            format,
+        )?;
+        let [width, height] = prepared_extent([engine.width, engine.height], model);
         // In-between ring and the picture on screen; uploaded read-ahead too.
         let held = (0..if uploads { 14 } else { 8 })
-            .map(|_| self.output_image(format))
+            .map(|_| self.output_image_sized(format, vk::Extent2D { width, height }))
             .collect::<Result<Vec<_>>>()?;
         drop(held);
         self.blend_buffers()?;
@@ -1847,6 +1866,11 @@ fn near(h: &[u32], at: f32) -> u32 {
 /// `crop`: the frame's own when its picture starts at the origin and fits (a card-decoded frame
 /// at its coded size, 1920x1088 for 1080p H.264), so the picture keys the image-quality pipeline
 /// as the file frames do; otherwise the engine's `engine`.
+/// The extent `prepare_like` makes its pool images at: as [`output_extent`] for `model`, the
+/// engine's without one.
+fn prepared_extent(engine: [u32; 2], model: Option<([u32; 2], [u32; 2])>) -> [u32; 2] {
+    model.map_or(engine, |(extent, crop)| output_extent(engine, extent, crop))
+}
 fn output_extent(engine: [u32; 2], model: [u32; 2], crop: [u32; 2]) -> [u32; 2] {
     if crop == [0, 0] && model[0] >= engine[0] && model[1] >= engine[1] {
         model
@@ -1961,6 +1985,11 @@ fn pack(
 mod tests {
     #[test]
     fn a_picture_made_from_a_coded_frame_keeps_its_extent_and_pads_from_its_edges() {
+        // The pool is prepared at the extent the pictures will have: no image of another size
+        // is made on the first invented pictures.
+        assert_eq!(prepared_extent([1920, 1080], Some(([1920, 1088], [0, 0]))), [1920, 1088]);
+        assert_eq!(prepared_extent([1920, 1080], Some(([1920, 1088], [0, 8]))), [1920, 1080]);
+        assert_eq!(prepared_extent([1920, 1080], None), [1920, 1080]);
         use super::{output_extent, pad_regions};
         // 1080p H.264 decodes into 1920x1088: the invented picture must key the image pipeline
         // as the file frames do, or every invented picture rebuilds it (5h: 2.4-3.8 s stalls).
