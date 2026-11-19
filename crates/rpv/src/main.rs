@@ -1576,7 +1576,9 @@ impl App {
                     let picked =
                         self.interp
                             .frame(ctx.as_ref(), media, shown_at, period, held, invented);
-                    gpu.paired_start(media.current.iter().chain(media.upcoming()));
+                    gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
+                        self.interp.device_frame(f)
+                    });
                     picked
                 };
                 if let Some(profile) = &mut self.interp_profile

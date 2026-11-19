@@ -265,12 +265,45 @@ impl Scheduler {
 // Wired to the card by the wiring slice; unused in the binary until then.
 
 /// Card time of the step that turns a file frame into RIFE's float source. Measured on the RTX 3080
-/// Ti at 1920x1080: 0.28 ms at 8 bits, 0.56 ms at 10 bits. Kept at the model's 0.3 until the test
-/// `an_abandoned_run_is_followed_by_a_run_that_does_not_pair` is decided: its 0.5 ms after-new
-/// budget is below the measured 0.56, so the input step no longer fits there alone.
-pub const INPUT_STEP_MS: f64 = 0.3;
+/// Ti at 1920x1080: 0.28 ms at 8 bits, 0.56 ms at 10 bits (the larger is kept).
+pub const INPUT_STEP_MS: f64 = 0.56;
 /// Card time of the step that turns RIFE's float output into a frame of the player's pool.
 pub const OUTPUT_STEP_MS: f64 = 0.09;
+/// The proof dump of "rife2x" (`RPV_RIFE2X_DUMP=<dir>`): every `every`-th completed pair, the first
+/// included (`RPV_RIFE2X_DUMP_EVERY`, default 100).
+pub struct DumpCadence {
+    pub dir: std::path::PathBuf,
+    every: u64,
+    pairs: u64,
+}
+impl DumpCadence {
+    /// `None` (no dump) without a directory; a count that is not a positive integer is 100.
+    pub fn new(dir: Option<std::ffi::OsString>, every: Option<&str>) -> Option<Self> {
+        let every = every
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(100);
+        Some(Self {
+            dir: dir.filter(|d| !d.is_empty())?.into(),
+            every,
+            pairs: 0,
+        })
+    }
+    /// One more pair completed: whether it is dumped.
+    pub fn pair(&mut self) -> bool {
+        self.pairs += 1;
+        (self.pairs - 1).is_multiple_of(self.every)
+    }
+}
+/// The paired plan's step above `budget_ms`, if any: the input pass, a RIFE step (`rife`, as
+/// measured) or the output pass. Any one refuses the plan: a step above the budget would go alone
+/// on a full refresh and overrun the slice every run.
+pub fn paired_step_above(rife: &[f64], budget_ms: f64) -> Option<f64> {
+    std::iter::once(INPUT_STEP_MS)
+        .chain(rife.iter().copied())
+        .chain(std::iter::once(OUTPUT_STEP_MS))
+        .find(|c| *c > budget_ms)
+}
 /// Slice budget on the refresh right after one whose draw processed a new picture. The full
 /// budget: against the measured chain costs only 3.0 ms leaves no late pair; at 1.5 ms a run takes
 /// a whole frame (6.89 refreshes) and 64% of the pairs are late (`s5c/SIM.md`).
@@ -1562,7 +1595,7 @@ mod paired_tests {
 
     #[test]
     fn an_abandoned_run_is_followed_by_a_run_that_does_not_pair() {
-        let mut s = PairedScheduler::with_budget(3.0, 0.5);
+        let mut s = PairedScheduler::with_budget(3.0, 0.6);
         let mut engine = Engine::new(2);
         let rife = [1.0; 6];
         s.frame(1, [Some(2), Some(3)], false, false);
@@ -1654,5 +1687,52 @@ mod paired_tests {
             "the picture stays"
         );
         assert_eq!((s.pair_counts(), s.missed_pairs), ((0, 0), 0));
+    }
+
+    #[test]
+    fn a_budget_below_a_single_step_refuses_the_plan_and_never_stalls_a_run() {
+        // The forced-refusal proof (`RPV_NN_SLICE_MS=0.5`): the 10-bit input pass alone is above.
+        let rife = [0.3; 6];
+        assert_eq!(paired_step_above(&rife, 0.5), Some(INPUT_STEP_MS));
+        assert_eq!(paired_step_above(&rife, 3.0), None);
+        assert_eq!(paired_step_above(&[0.3, 3.5], 3.0), Some(3.5));
+        // Had it run anyway, every step would go alone on a full refresh: no panic, no stall.
+        for (full, after_new) in [(0.5, 0.5), (0.01, 0.01), (3.0, 0.01)] {
+            let mut s = PairedScheduler::with_budget(full, after_new);
+            let mut engine = Engine::new(2);
+            let costs = [1.0; 6];
+            s.frame(1, [Some(2), Some(3)], false, false);
+            let start = s.wants().unwrap();
+            let (g, steps, pair) = engine.push(start.cut, 6);
+            s.begin(start, g, &costs, steps.clone(), pair);
+            let (mut slices, mut first, mut end) = (0, false, steps.start);
+            for refresh in 0..64 {
+                if let Some(step) = s.step(refresh % 3 == 0) {
+                    engine.record(step.generation, &step.rife);
+                    slices += 1;
+                    first |= step.first;
+                    end = step.rife.end;
+                }
+            }
+            // Every step handed out (the input pass and each RIFE step), nothing left.
+            assert!(first && end == steps.end, "budget {full}/{after_new}: the run ended");
+            assert!(s.step(false).is_none());
+            assert!(slices <= 8, "budget {full}/{after_new}: {slices} slices");
+        }
+    }
+
+    #[test]
+    fn the_dump_takes_every_nth_pair_and_never_without_its_directory() {
+        assert!(DumpCadence::new(None, Some("1")).is_none());
+        assert!(DumpCadence::new(Some("".into()), None).is_none());
+        let taken = |every: Option<&str>| {
+            let mut d = DumpCadence::new(Some("/d".into()), every).unwrap();
+            (0..250).filter(|_| d.pair()).count()
+        };
+        assert_eq!(taken(None), 3, "pairs 1, 101, 201");
+        assert_eq!(taken(Some("10")), 25);
+        assert_eq!(taken(Some("1")), 250);
+        assert_eq!(taken(Some("0")), 3);
+        assert_eq!(taken(Some("x")), 3);
     }
 }

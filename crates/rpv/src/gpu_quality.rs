@@ -98,8 +98,11 @@ pub(super) struct NeuralState {
 pub(super) struct Paired {
     scheduler: PairedScheduler,
     frames: PairFrames<rpv_vkvideo::GpuFrame>,
-    /// The run started last: its file frame, the frame before it, the invented picture's timestamp.
-    run: Option<(rpv_vkvideo::GpuFrame, u64, i64)>,
+    /// The run started last: its file frame (a processor one as its device copy), the frame before
+    /// it, the invented picture's timestamp and the frame before's.
+    run: Option<(rpv_vkvideo::GpuFrame, u64, i64, i64)>,
+    /// `RPV_RIFE2X_DUMP`, read when the plan is built.
+    dump: Option<neural_slices::DumpCadence>,
     /// The cost of every RIFE step, measured when it was built.
     costs: Vec<f64>,
     frame_out: rpv_nn::FrameOut,
@@ -876,10 +879,8 @@ impl Gpu {
         frame: &Frame,
     ) -> (rpv::interp::Mode, bool) {
         self.paired_poll_job();
-        let size = match frame {
-            Frame::Gpu(g) => Some([g.width, g.height]),
-            Frame::Cpu(_) => None,
-        };
+        // A processor frame runs on its device copy, of the frame's size.
+        let size = Some([frame.width(), frame.height()]);
         if self.quality_neural.paired_size != size {
             self.quality_neural.paired_size = size;
             self.quality_neural.paired_tried = false;
@@ -975,8 +976,8 @@ impl Gpu {
         match got {
             Err(e) => self.paired_refuse(e),
             Ok((rife, frame_in, frame_out, costs)) => {
-                if let Some(big) = costs.iter().find(|c| **c > budget) {
-                    let why = format!("a RIFE step of {big:.2} ms is above the {budget} ms slice");
+                if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
+                    let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
                     self.paired_refuse(why);
                     return;
                 }
@@ -994,6 +995,11 @@ impl Gpu {
                     ),
                     frames: PairFrames::default(),
                     run: None,
+                    // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
+                    dump: neural_slices::DumpCadence::new(
+                        std::env::var_os("RPV_RIFE2X_DUMP"),
+                        std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
+                    ),
                     costs,
                     frame_out,
                     rife,
@@ -1032,11 +1038,25 @@ impl Gpu {
     /// the paired side, while "rife2x" runs.
     pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
         self.quality_neural.paired.as_ref()?;
+        let mut dump = None;
         if self.slice_complete()
             && let Some(p) = self.quality_neural.paired.as_mut()
         {
             let ready = p.scheduler.completed();
+            let pair = ready.as_ref().and_then(|r| {
+                let writing = p.frames.writing.as_ref()?;
+                let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
+                ((writing.0, writing.1) == (r.before, r.id)).then(|| (r.before, run.0.clone(), run.3))
+            });
+            if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
+                dump = pair;
+            }
             p.frames.completed(ready);
+        }
+        if let Some((before, run, before_pts)) = dump
+            && let Err(e) = unsafe { self.paired_dump(before, &run, before_pts) }
+        {
+            eprintln!("rpv: rife2x dump failed: {e}");
         }
         if self
             .quality_neural
@@ -1051,9 +1071,158 @@ impl Gpu {
             .as_mut()
             .map(|p| p as &mut dyn rpv::interp::Invented)
     }
-    /// After `Interp::frame`: the run the scheduler wants, on one of the decoded `frames` (the one
-    /// on screen first).
-    pub fn paired_start<'a>(&mut self, frames: impl Iterator<Item = &'a Frame>) {
+    /// `RPV_RIFE2X_DUMP`: the invented picture of the pair (`before`, `run`), as `FrameOut` wrote it,
+    /// to `<dir>/<pts a>-<pts b>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
+    /// own command after the slice fence, waited for (a dump may cost a late pair).
+    unsafe fn paired_dump(
+        &mut self,
+        before: u64,
+        run: &rpv_vkvideo::GpuFrame,
+        before_pts: i64,
+    ) -> Res<()> {
+        let Some(ctx) = self.decode_context.clone() else {
+            return Ok(());
+        };
+        let p = self.quality_neural.paired.as_ref().unwrap();
+        let dir = p.dump.as_ref().unwrap().dir.clone();
+        let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        let (uv_offset, total) = rpv_nn::FrameOut::layout([run.width, run.height], ten);
+        let d = &self.device;
+        let host = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(total)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )
+        }?;
+        let req = unsafe { d.get_buffer_memory_requirements(host) };
+        let memory = self
+            .memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .and_then(|kind| {
+                Ok(unsafe {
+                    d.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(kind),
+                        None,
+                    )
+                }?)
+            });
+        let memory = match memory {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(host, None) };
+                return Err(e);
+            }
+        };
+        let read = unsafe { self.paired_dump_copy(&ctx, host, memory, total) };
+        unsafe {
+            d.destroy_buffer(host, None);
+            d.free_memory(memory, None);
+        }
+        let bytes = read?;
+        let bits = if ten { 10 } else { 8 };
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{before_pts}-{}.yuv", run.pts)), &bytes)?;
+        use std::io::Write;
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("index.tsv"))?;
+        writeln!(
+            index,
+            "{before_pts}\t{}\t{before}\t{}\t{}\t{}\t{bits}\t{uv_offset}\t{total}",
+            run.pts,
+            run.identity(),
+            run.width,
+            run.height,
+        )?;
+        Ok(())
+    }
+    /// The dump's copy of `FrameOut`'s buffer into `host` (bound here to `memory`), submitted and
+    /// waited for; its bytes.
+    unsafe fn paired_dump_copy(
+        &self,
+        ctx: &Arc<rpv_vkvideo::DeviceContext>,
+        host: vk::Buffer,
+        memory: vk::DeviceMemory,
+        total: u64,
+    ) -> Res<Vec<u8>> {
+        let d = &self.device;
+        let p = self.quality_neural.paired.as_ref().unwrap();
+        unsafe { d.bind_buffer_memory(host, memory, 0) }?;
+        let cb = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }?[0];
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        let done = (|| -> Res<()> {
+            unsafe {
+                d.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let before_copy = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&before_copy),
+                );
+                let region = [vk::BufferCopy::default().size(total)];
+                d.cmd_copy_buffer(cb, p.frame_out.buffer().0, host, &region);
+                let to_host = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&to_host));
+                d.end_command_buffer(cb)?;
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                {
+                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    d.queue_submit2(
+                        self.queue,
+                        &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                        fence,
+                    )?;
+                }
+                d.wait_for_fences(&[fence], true, 2_000_000_000)?;
+            }
+            Ok(())
+        })();
+        unsafe {
+            d.destroy_fence(fence, None);
+            d.free_command_buffers(self.pool, &[cb]);
+        }
+        done?;
+        let bytes = unsafe {
+            let at = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
+            let bytes = std::slice::from_raw_parts(at as *const u8, total as usize).to_vec();
+            d.unmap_memory(memory);
+            bytes
+        };
+        Ok(bytes)
+    }
+    /// After `Interp::frame`: the run the scheduler wants, on one of the `frames` (the one on
+    /// screen first); `device` gives the device frame a run reads (a processor frame's copy,
+    /// uploaded on this refresh at the latest; `None`: no run this refresh).
+    pub fn paired_start<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a Frame>,
+        mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
         let Some(p) = self.quality_neural.paired.as_mut() else {
             return;
         };
@@ -1062,19 +1231,21 @@ impl Gpu {
         };
         let (mut run, mut before_pts) = (None, None);
         for f in frames.take(3) {
-            if let Frame::Gpu(g) = f {
-                if g.identity() == start.id {
-                    run = Some(g.clone());
-                }
-                if g.identity() == start.before {
-                    before_pts = Some(g.pts);
-                }
+            if f.identity() == start.id {
+                run = Some(f);
+            }
+            if f.identity() == start.before {
+                before_pts = Some(f.pts());
             }
         }
-        let Some(run) = run else {
+        let Some(run) = run.and_then(&mut device) else {
             return;
         };
-        // A frame whose decode has not completed waits for a later refresh, as `start_ahead`.
+        let Some(p) = self.quality_neural.paired.as_mut() else {
+            return;
+        };
+        // A frame whose decode (or upload: its own `ready`) has not completed waits for a later
+        // refresh, as `start_ahead`.
         let decoded = unsafe { self.device.get_semaphore_counter_value(run.ready.0) }
             .is_ok_and(|v| v >= run.ready.1);
         if !decoded {
@@ -1083,8 +1254,9 @@ impl Gpu {
         let (generation, steps) = p.rife.push(start.cut);
         let pair = steps.end == p.rife.steps();
         p.scheduler.begin(start, generation, &p.costs, steps, pair);
-        let pts = before_pts.map_or(run.pts, |b| b + (run.pts - b) / 2);
-        p.run = Some((run, start.before, pts));
+        let before_pts = before_pts.unwrap_or(run.pts);
+        let pts = before_pts + (run.pts - before_pts) / 2;
+        p.run = Some((run, start.before, pts, before_pts));
     }
     /// After the refresh's draw: the scheduler's slice, in its own submit, with Interp's motion
     /// engine for the copy of the invented picture into one of its pool frames.
@@ -1107,7 +1279,7 @@ impl Gpu {
         step: PairedStep,
         motion: Option<&mut rpv_vkvideo::Motion>,
     ) -> Res<()> {
-        let Some((run, before, pts)) = self
+        let Some((run, before, pts, _)) = self
             .quality_neural
             .paired
             .as_ref()
