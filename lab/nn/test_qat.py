@@ -153,7 +153,7 @@ class Training(unittest.TestCase):
 
 class Configs(unittest.TestCase):
     def test_eval_finds_the_config_of_a_two_letter_experiment(self):
-        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1)):
+        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1), ("R1S", 1)):
             config = export.load_config(HERE / "configs" / f"{name}.yml")
             self.assertEqual(config["name"], f"rpv-{name}")
             self.assertEqual(config["scale"], scale)
@@ -215,7 +215,7 @@ class Configs(unittest.TestCase):
                                  [("charbonnierloss", 1.0), ("mssimloss", 0.1)])
 
     def test_the_long_config_differs_from_its_pilot_only_in_length_and_start(self):
-        for long, pilot in (("R2L", "R2"), ("R1L", "R1b")):
+        for long, pilot in (("R2L", "R2"), ("R1L", "R1b"), ("R1S", "R1a")):
             with self.subTest(long):
                 a, b = (export.load_config(HERE / "configs" / f"{n}.yml") for n in (long, pilot))
                 self.assertEqual((a["name"], a["path"]["pretrain_network_g"], a["train"]["total_iter"]),
@@ -228,7 +228,7 @@ class Configs(unittest.TestCase):
     def test_each_r_pretrain_checkpoint_exists_and_loads_strictly_into_compact_qat(self):
         from traiNNer.archs import build_network
         qat.register()
-        for name in ("R2", "R1a", "R1b", "R2L", "R1L"):
+        for name in ("R2", "R1a", "R1b", "R2L", "R1L", "R1S"):
             with self.subTest(name):
                 config = export.load_config(HERE / "configs" / f"{name}.yml")
                 path = HERE / "trainer" / config["path"]["pretrain_network_g"]
