@@ -123,6 +123,15 @@ def latch_fault(message):
         except FileExistsError:pass
 
 
+def acknowledged():
+    # Realtime (usec) of the last kernel Xid the owner released by hand. Only he decides it: the boot journal
+    # keeps the old record, and without this every later watch latches again on the fault he already judged.
+    # A stamp after now releases nothing: it cannot name a fault already judged (wrong unit, typing slip).
+    try:stamp=int((LOCK.parent/'xid-acknowledged').read_text().split()[0])
+    except (OSError,ValueError,IndexError):return 0
+    return stamp if stamp<=time.time()*1e6 else 0
+
+
 def journal_records(cursor=None):
     command=['journalctl','-k','-b','--no-pager','-o','json']
     if cursor:command+=['--after-cursor='+cursor]
@@ -142,8 +151,11 @@ class KernelWatch:
             message=row.get('MESSAGE','')
             if not isinstance(message,str):raise RuntimeError('invalid kernel journal message')
             if re.search(r'NVRM:.*Xid|Xid\s*\(',message,re.I):
-                latch_fault('phase7 offscreen kernel fault: '+message)
-                raise GpuFault(message)
+                try:released=int(row['__REALTIME_TIMESTAMP'])<=acknowledged()
+                except (KeyError,TypeError,ValueError):released=False
+                if not released:
+                    latch_fault('phase7 offscreen kernel fault: '+message)
+                    raise GpuFault(message)
             self.cursor=row['__CURSOR']
 
 
