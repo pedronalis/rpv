@@ -695,7 +695,11 @@ pub fn pair_2x(want: Want2x, next: Option<u64>, b: Option<u64>) -> Want2x {
     }
 }
 
-pub const SCENE_CHANGE_DIFF: f32 = 38.25;
+/// The mean luma difference above which a pair is a change of scene and gets no invented picture.
+/// The prototype's limit is 0.15 of full-range grey; the player's mean difference is on
+/// limited-range luma, measured ratio 1.167 to 1.169 (about 255/219) on 2245 pairs of two files
+/// (`s5n`), so the matching value is 32.7.
+pub const SCENE_CHANGE_DIFF: f32 = 32.7;
 
 /// The two distinct pictures around an instant in "rife2x", on the timeline the player shows
 /// (repeated pictures of 29.97 fps animation already removed and the rest evened by `cadence`).
@@ -1212,8 +1216,8 @@ mod rife2x_tests {
     #[test]
     fn a_difference_above_the_scene_limit_gets_no_invented_picture() {
         let at = STEP - 1;
-        let above = span(0, STEP, 0, Some(motion(38.3)));
-        assert_eq!(motion(38.3).verdict(), PairVerdict::Motion);
+        let above = span(0, STEP, 0, Some(motion(32.75)));
+        assert_eq!(motion(32.75).verdict(), PairVerdict::Motion);
         assert_eq!(
             want_2x(above, false, at, false),
             Want2x::Stored(Kind::HoldCut)

@@ -242,8 +242,8 @@ pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
     }
 }
 
-/// What "rife2x" does beside the file's restoration decision (open decision: a restoration network
-/// keeps "rife2x" off, since both would share the slices).
+/// What "rife2x" does beside the file's restoration decision (decided by the owner on 19/11: image
+/// quality wins; a file with a restoration network keeps "rife2x" off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Beside {
     /// The decision is not known yet: nothing is built or engaged.

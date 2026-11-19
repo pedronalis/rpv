@@ -181,8 +181,10 @@ Final pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing
 colour-pass pictures; `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
 channel differences `|L(k) - L(k + 1)|` on rounded 8-bit levels `L = roundeven(clamp(rgb, 0, 1) 255)` of the
 colour-pass pictures, then the 3x3 maximum clipped at the picture edge (W x H, outside pixels ignored);
-`t = clamp((d - 1) / 2, 0, 1)`, `wg = 1 - t t (3 - 2 t)` (= `1 - smoothstep(1, 3, d)`), `out = rife (1 - wg) +
-0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
+`t = clamp((d - 1) / 2, 0, 1)`; the guard is also released where the network's flow moves something through the
+pixel: `v = sqrt(max(F[0]^2 + F[1]^2, F[2]^2 + F[3]^2))`, the longer of the two flow vectors in pixels,
+`u = clamp((v - 1) / 2, 0, 1)`; `wg = (1 - t t (3 - 2 t)) (1 - u u (3 - 2 u))` (= `(1 - smoothstep(1, 3, d))
+(1 - smoothstep(1, 3, v))`), `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
 
 Proofs and engine tolerances are in `target/completa-anime/motor/HANDOFF-4b1.md`.
