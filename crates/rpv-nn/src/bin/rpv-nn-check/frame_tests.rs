@@ -316,6 +316,7 @@ fn round_trip(ten: bool, coded: [u32; 2], crop: [u32; 2], size: [u32; 2]) -> [f6
                     cb,
                     luma.view,
                     chroma.view,
+                    coded,
                     vk::ImageLayout::GENERAL,
                     ten,
                     crop,

@@ -1617,11 +1617,12 @@ fn rife_steps_and_picture_cache() {
     );
     assert_eq!(*steps.last().unwrap(), Step::Pass(6));
     let mut c = Cache::default();
-    // Every step recorded, in order (what `Rife::record` marks).
+    // Every step the push handed out, recorded in order and submitted (what the player does).
     let all = |c: &mut Cache| {
-        for (n, s) in steps.iter().enumerate() {
-            c.recorded(*s, n + 1 == steps.len());
-        }
+        let n = if c.pair_handed_out() { steps.len() } else { push };
+        let g = c.generation;
+        record(c, &steps, push, g, 0..n).unwrap();
+        c.confirm(g);
     };
     let counted = |pushed, heads, pairs| Counters {
         pushed,
@@ -1649,24 +1650,168 @@ fn rife_steps_and_picture_cache() {
     // An abandoned prefix (colour pass and part of the head, not the features copy) keeps no picture.
     assert!(c.push(false));
     let abandoned = c.generation;
-    for s in &steps[..push - 1] {
-        c.recorded(*s, false);
-    }
+    record(&mut c, &steps, push, abandoned, 0..push - 1).unwrap();
+    c.confirm(abandoned);
     assert!(!c.push(false), "a push after an abandoned prefix pairs nothing");
     assert_eq!(c.counters, counted(8, 6, 3), "nothing of the abandoned pair ran");
-    // A stale range is refused, the latest accepted; recording it twice (a measurement) counts once.
-    assert!(c.check(abandoned).is_err());
-    assert!(c.check(c.generation).is_ok());
-    all(&mut c);
+    // A stale range is refused, the latest accepted.
+    assert!(record(&mut c, &steps, push, abandoned, 0..1).is_err());
     all(&mut c);
     assert_eq!(c.counters, counted(8, 7, 3));
     assert!(c.push(false));
     let before = c.generation;
     c.reset();
-    assert!(c.check(before).is_err(), "a reset refuses the ranges handed out before it");
-    all(&mut c);
+    assert!(
+        record(&mut c, &steps, push, before, 0..1).is_err(),
+        "a reset refuses the ranges handed out before it"
+    );
     assert!(!c.push(false), "a seek keeps nothing, even if old steps were recorded");
     assert_eq!(c.counters.pairs, 3);
+}
+
+/// What `Rife::record` does to the cache: the range admitted (else nothing recorded), each step marked, the
+/// next range's start moved.
+fn record(
+    c: &mut super::rife::Cache,
+    steps: &[super::rife::Step],
+    push: usize,
+    generation: u64,
+    range: std::ops::Range<usize>,
+) -> crate::Result<()> {
+    c.admit(generation, &range, steps.len(), push, false)?;
+    for i in range.clone() {
+        c.recorded(steps[i], i + 1 == steps.len());
+    }
+    c.advance(range.end);
+    Ok(())
+}
+
+#[test]
+fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
+    use super::rife::{Cache, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let n = steps.len();
+    let mut c = Cache::default();
+    // Before any push: nothing is admitted.
+    let g = c.generation;
+    assert!(record(&mut c, &steps, push, g, 0..1).is_err());
+    // First picture after open: its own steps only.
+    assert!(!c.push(false));
+    let g = c.generation;
+    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after open");
+    assert_eq!(c.counters.heads, 0, "a refused range records nothing");
+    record(&mut c, &steps, push, g, 0..push).unwrap();
+    assert!(record(&mut c, &steps, push, g, push..push + 1).is_err());
+    c.confirm(g);
+    // A cut push pairs nothing even with a stored picture.
+    assert!(!c.push(true));
+    let g = c.generation;
+    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after a cut");
+    record(&mut c, &steps, push, g, 0..push).unwrap();
+    c.confirm(g);
+    // With a pair the whole range is admitted.
+    assert!(c.push(false));
+    let g = c.generation;
+    record(&mut c, &steps, push, g, 0..n).unwrap();
+    c.confirm(g);
+    // After a reset, the next push is a first picture again.
+    c.reset();
+    assert!(!c.push(false));
+    let g = c.generation;
+    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after a reset");
+    assert!(record(&mut c, &steps, push, g, 0..push).is_ok());
+    assert_eq!(c.counters.pairs, 1);
+}
+
+#[test]
+fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
+    use super::rife::{Cache, Stored, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let n = steps.len();
+    let stored = |c: &mut Cache| {
+        c.push(false);
+        let g = c.generation;
+        record(c, &steps, push, g, 0..push).unwrap();
+        c.confirm(g);
+    };
+    // Recorded and abandoned (a failed submit, a dropped command buffer): no pair, no later range.
+    let mut c = Cache::default();
+    c.push(false);
+    let g = c.generation;
+    record(&mut c, &steps, push, g, 0..push).unwrap();
+    assert_eq!(c.stored, Stored::Recorded);
+    c.abandon();
+    assert_eq!(c.stored, Stored::Nothing);
+    assert!(record(&mut c, &steps, push, g, push..push).is_err(), "nothing after an abandon");
+    c.confirm(g);
+    assert!(!c.push(false), "an abandoned picture does not pair");
+    // Recorded, neither confirmed nor abandoned: no pair either.
+    let mut c = Cache::default();
+    c.push(false);
+    let g = c.generation;
+    record(&mut c, &steps, push, g, 0..push).unwrap();
+    assert!(!c.push(false), "an unconfirmed picture does not pair");
+    // A confirmation of an older push stores nothing of the new one.
+    let g2 = c.generation;
+    record(&mut c, &steps, push, g2, 0..push).unwrap();
+    c.confirm(g);
+    assert_eq!(c.stored, Stored::Recorded);
+    // Recorded and confirmed: it pairs, in ranges over several submits.
+    let mut c = Cache::default();
+    stored(&mut c);
+    assert!(c.push(false), "a confirmed picture pairs");
+    let g = c.generation;
+    record(&mut c, &steps, push, g, 0..push + 2).unwrap();
+    c.confirm(g);
+    // A later slice of the pair fails: the confirmed picture stays, the pair is gone.
+    record(&mut c, &steps, push, g, push + 2..n - 1).unwrap();
+    c.abandon();
+    assert_eq!(c.stored, Stored::Confirmed);
+    assert!(record(&mut c, &steps, push, g, n - 1..n).is_err());
+    assert_eq!(c.counters.pairs, 0);
+    assert!(c.push(false), "the stored picture still pairs with the next one");
+}
+
+#[test]
+fn rife_ranges_that_skip_or_go_back_are_refused() {
+    use super::rife::{Cache, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let n = steps.len();
+    let mut c = Cache::default();
+    c.push(false);
+    let g = c.generation;
+    record(&mut c, &steps, push, g, 0..push).unwrap();
+    c.confirm(g);
+    assert!(c.push(false));
+    let g = c.generation;
+    assert!(record(&mut c, &steps, push, g, 1..push).is_err(), "skips the first step");
+    record(&mut c, &steps, push, g, 0..2).unwrap();
+    record(&mut c, &steps, push, g, 2..2).unwrap();
+    assert!(record(&mut c, &steps, push, g, 3..push).is_err(), "skips a step");
+    assert!(record(&mut c, &steps, push, g, 1..push).is_err(), "goes back");
+    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "starts over");
+    #[allow(clippy::reversed_empty_ranges)]
+    let backwards = 3..2;
+    assert!(c.admit(g, &backwards, n, push, false).is_err(), "backwards range");
+    assert!(c.admit(g, &(2..n + 1), n, push, false).is_err(), "past the steps");
+    // A tool's replay runs steps already run, wholly before the next range.
+    assert!(c.admit(g, &(0..2), n, push, true).is_ok());
+    assert!(c.admit(g, &(1..3), n, push, true).is_err(), "a replay of steps not yet run");
+    record(&mut c, &steps, push, g, 2..n).unwrap();
+    assert_eq!(c.counters.pairs, 1);
+}
+
+#[test]
+fn frame_in_refuses_a_crop_past_the_views() {
+    use super::frame::frame_in_crop;
+    let size = [1920, 1080];
+    assert!(frame_in_crop(size, [1920, 1088], [0, 0]).is_ok());
+    assert!(frame_in_crop(size, [1920, 1088], [0, 8]).is_ok(), "the last rows of a 1088 frame");
+    assert!(frame_in_crop(size, [1920, 1088], [0, 10]).is_err(), "two rows past the bottom");
+    assert!(frame_in_crop(size, [1920, 1088], [2, 0]).is_err(), "two columns past the right");
+    assert!(frame_in_crop(size, [1918, 1080], [0, 0]).is_err(), "views smaller than the picture");
+    assert!(frame_in_crop(size, [u32::MAX, 1088], [u32::MAX - 1, 0]).is_err(), "overflow");
+    assert!(frame_in_crop(size, [1920, 1088], [0, 7]).is_err(), "odd crop");
 }
 
 /// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output); here it

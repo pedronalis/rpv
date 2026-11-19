@@ -228,25 +228,26 @@ impl FrameIn {
 
     /// Records the pass. `luma` and `chroma`: the frame's plane views (`R8`/`R8G8` for 8-bit frames,
     /// `R16`/`R16G16` with the 10-bit code in the high bits for 10-bit ones; `ten` says which), in `layout`,
-    /// sampled-image usable. `crop`: the picture's top-left in the frame, even (a 1088-coded frame shows 1080
-    /// rows from there).
+    /// sampled-image usable; `extent`: the luma view's width and height (chroma half of it, rounded up).
+    /// `crop`: the picture's top-left in the frame, even (a 1088-coded frame shows 1080 rows from there);
+    /// refused, nothing recorded, when the picture from there passes the views ([`frame_in_crop`]).
     ///
     /// # Safety
     /// The views stay valid and in `layout` until the command buffer completes; the frame's writes are visible
     /// (the caller waits on its ready semaphore); at most `FRAME_IN_SETS - 1` earlier recordings are pending;
     /// no pending command reads the source buffer.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn record(
         &mut self,
         cb: vk::CommandBuffer,
         luma: vk::ImageView,
         chroma: vk::ImageView,
+        extent: [u32; 2],
         layout: vk::ImageLayout,
         ten: bool,
         crop: [u32; 2],
     ) -> Result<()> {
-        if crop[0] % 2 != 0 || crop[1] % 2 != 0 {
-            return Err(inv("frame crop must be even"));
-        }
+        frame_in_crop(self.size, extent, crop)?;
         let set = self.pass.sets[self.next];
         self.next = (self.next + 1) % FRAME_IN_SETS;
         let infos = [luma, chroma].map(|v| {
@@ -281,6 +282,20 @@ impl FrameIn {
                 .record(cb, set, &push, [w.div_ceil(8), h.div_ceil(8)]);
         }
         Ok(())
+    }
+}
+
+/// Whether a picture of `size` read from `crop` (its top-left, even) lies inside views whose luma plane is
+/// `extent`; the chroma plane, half of it rounded up, then holds it too.
+pub(crate) fn frame_in_crop(size: [u32; 2], extent: [u32; 2], crop: [u32; 2]) -> Result<()> {
+    if !crop[0].is_multiple_of(2) || !crop[1].is_multiple_of(2) {
+        return Err(inv("frame crop must be even"));
+    }
+    let inside = (0..2).all(|i| crop[i].checked_add(size[i]).is_some_and(|end| end <= extent[i]));
+    if inside {
+        Ok(())
+    } else {
+        Err(inv("frame crop passes the views"))
     }
 }
 

@@ -366,6 +366,13 @@ impl SliceSlots {
     }
 }
 const SLICE_SLOTS: usize = 3;
+// `FrameIn` rewrites one of its `FRAME_IN_SETS` descriptor sets per recording, in turn, so the set it
+// rewrites was last used `FRAME_IN_SETS` recordings ago. It records only in a paired slice, at most once
+// per slice command buffer, and `slice_begin` waits for a slot's last submit before reusing it (a fence
+// also covers every earlier submit on the queue); a failed submit drops the runner. A recording that old
+// is in a slice at least `FRAME_IN_SETS` slices back, complete once `SLICE_SLOTS <= FRAME_IN_SETS`: at
+// most `SLICE_SLOTS - 1` recordings are pending, never a set in use.
+const _: () = assert!(SLICE_SLOTS <= rpv_nn::FRAME_IN_SETS);
 /// What the worker hands back.
 struct Done {
     /// Set when the worker ran the device check: whether it passed.
@@ -1574,6 +1581,11 @@ impl Gpu {
         };
         trace(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
+            // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
+            // at the slot's next use): the runner forgets it before the plan is dropped.
+            if let Some(p) = self.quality_neural.paired.as_mut() {
+                p.rife.abandon();
+            }
             self.paired_refuse(format!("a slice could not be submitted: {e}"));
         }
     }
@@ -1600,6 +1612,7 @@ impl Gpu {
                     cb,
                     run.luma,
                     run.chroma,
+                    run.extent(),
                     vk::ImageLayout::GENERAL,
                     ten,
                     run.crop,
@@ -1619,7 +1632,13 @@ impl Gpu {
                 p.frames.writing = Some((before, run.identity(), made));
             }
         }
-        unsafe { self.slice_send(slot, cb, fence, &waits, false) }
+        let generation = step.generation;
+        unsafe { self.slice_send(slot, cb, fence, &waits, false) }?;
+        // Submitted: the picture whose features copy it carries is stored.
+        if let Some(p) = self.quality_neural.paired.as_mut() {
+            p.rife.confirm(generation);
+        }
+        Ok(())
     }
     /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
     /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode

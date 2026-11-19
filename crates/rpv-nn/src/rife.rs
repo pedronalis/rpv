@@ -190,15 +190,30 @@ pub struct Counters {
     pub pairs: u64,
 }
 
-/// Which slot holds the newest picture, whether the other one holds a kept picture, and the generation of the
-/// last push (a range handed out earlier is refused).
+/// What the newest slot holds of the last push's picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stored {
+    /// Its features copy is not recorded, or was abandoned.
+    #[default]
+    Nothing,
+    /// Its features copy is recorded in a command buffer not yet confirmed as submitted.
+    Recorded,
+    /// The command buffer that carries its features copy was submitted: the next push may pair with it.
+    Confirmed,
+}
+
+/// Which slot holds the newest picture and what it holds, whether the last push handed out a pair, the step
+/// its next range starts at, and the generation of the last push (a range handed out earlier is refused).
+/// Every rule [`Rife::record`] applies is decided here, without a device.
 #[derive(Default)]
 pub(crate) struct Cache {
     pub(crate) newest: usize,
-    /// The other slot holds a picture whose features copy was recorded.
-    previous: bool,
-    /// The last push's features copy is not recorded yet.
-    pending: bool,
+    pub(crate) stored: Stored,
+    /// The last push handed out the pair (previous, new): its steps past the push's own may be recorded.
+    pair: bool,
+    /// The step the next range of the last push starts at; none after an abandon or a reset (and before the
+    /// first push).
+    next: Option<usize>,
     /// The last push handed out a pair whose final pass is not recorded yet.
     pair_pending: bool,
     pub(crate) generation: u64,
@@ -206,23 +221,59 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// A new picture takes the other slot; true when the pair (previous, new) is handed out. A picture counts as
-    /// kept only once its features copy is recorded, so a push after an abandoned prefix pairs nothing.
+    /// A new picture takes the other slot; true when the pair (previous, new) is handed out. The previous
+    /// picture pairs only once the command buffer carrying its features copy is confirmed as submitted: a push
+    /// after an abandoned, unconfirmed or never recorded features copy pairs nothing.
     pub(crate) fn push(&mut self, cut: bool) -> bool {
         self.newest ^= 1;
         self.generation += 1;
         self.counters.pushed += 1;
-        let pair = self.previous && !cut;
-        self.previous = false;
-        self.pending = true;
-        self.pair_pending = pair;
+        let pair = self.stored == Stored::Confirmed && !cut;
+        self.stored = Stored::Nothing;
+        (self.pair, self.next, self.pair_pending) = (pair, Some(0), pair);
         pair
+    }
+
+    /// Whether `steps` (of `len`, the first `push` the pushed picture's own) of push `generation` may be
+    /// recorded now: in bounds, of the last push, not abandoned or reset, the pair's steps only with a pair,
+    /// and starting where the previous range ended (no step skipped or repeated). `replay`: steps already run
+    /// again, for tools, wholly before that point instead.
+    pub(crate) fn admit(
+        &self,
+        generation: u64,
+        steps: &Range<usize>,
+        len: usize,
+        push: usize,
+        replay: bool,
+    ) -> Result<()> {
+        if steps.start > steps.end || steps.end > len {
+            return Err(inv("step range out of bounds"));
+        }
+        if generation != self.generation {
+            return Err(inv("the steps of an older push"));
+        }
+        let Some(next) = self.next else {
+            return Err(inv("the steps of an abandoned or reset push"));
+        };
+        if !self.pair && steps.end > push {
+            return Err(inv(
+                "the pair's steps without a pair (first picture, reset or cut)",
+            ));
+        }
+        if replay {
+            if steps.end > next {
+                return Err(inv("a replay of steps not yet run"));
+            }
+        } else if steps.start != next {
+            return Err(inv("a step range that skips or repeats steps"));
+        }
+        Ok(())
     }
 
     /// `step` of the last push was recorded; `last`: it is the final pass.
     pub(crate) fn recorded(&mut self, step: Step, last: bool) {
-        if step == Step::Features && self.pending {
-            (self.pending, self.previous) = (false, true);
+        if step == Step::Features && self.stored == Stored::Nothing {
+            self.stored = Stored::Recorded;
             self.counters.heads += 1;
         }
         if last && self.pair_pending {
@@ -231,18 +282,48 @@ impl Cache {
         }
     }
 
-    /// Refuses the steps of an older push (or of one before a reset): they would run on swapped slots.
-    pub(crate) fn check(&self, generation: u64) -> Result<()> {
-        if generation == self.generation {
-            Ok(())
-        } else {
-            Err(inv("the steps of an older push"))
+    /// A range admitted (not a replay) was recorded: the next one starts at `end`.
+    pub(crate) fn advance(&mut self, end: usize) {
+        self.next = Some(end);
+    }
+
+    /// Every range of push `generation` recorded so far was submitted: its features copy, if recorded, is
+    /// stored. A confirmation for an older push changes nothing.
+    pub(crate) fn confirm(&mut self, generation: u64) {
+        if generation == self.generation && self.stored == Stored::Recorded {
+            self.stored = Stored::Confirmed;
         }
     }
 
+    /// A recorded range of the last push will never run (a failed submit, a dropped command buffer): an
+    /// unconfirmed features copy is forgotten and no later range of that push is admitted. A confirmed
+    /// picture stays (its copy ran; the abandoned steps never write its slot).
+    pub(crate) fn abandon(&mut self) {
+        if self.stored == Stored::Recorded {
+            self.stored = Stored::Nothing;
+        }
+        (self.next, self.pair_pending) = (None, false);
+    }
+
     pub(crate) fn reset(&mut self) {
-        (self.previous, self.pending, self.pair_pending) = (false, false, false);
+        self.stored = Stored::Nothing;
+        (self.pair, self.next, self.pair_pending) = (false, None, false);
         self.generation += 1;
+    }
+
+    /// The last push handed out a pair.
+    pub(crate) fn pair_handed_out(&self) -> bool {
+        self.pair
+    }
+
+    /// A range of the last push may still be recorded (not abandoned or reset).
+    pub(crate) fn admitted(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// The last push's next range starts at `step`.
+    pub(crate) fn starts_at(&self, step: usize) -> bool {
+        self.next == Some(step)
     }
 }
 
@@ -525,8 +606,8 @@ impl Rife {
     /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns
     /// the push's generation and the steps to record with it, in any number of consecutive ranges: the colour
     /// pass, the head and the copy of its features alone after a `cut`, after [`Rife::reset`], on the first
-    /// picture or when the previous push's features copy was never recorded; with them the pair (previous,
-    /// new) otherwise, whose last step writes [`Rife::output`].
+    /// picture or when the previous push's features copy was not confirmed ([`Rife::confirm`]); with them the
+    /// pair (previous, new) otherwise, whose last step writes [`Rife::output`].
     pub fn push(&mut self, cut: bool) -> (u64, Range<usize>) {
         let steps = if self.cache.push(cut) {
             0..self.steps.len()
@@ -565,6 +646,19 @@ impl Rife {
     /// Forgets the previous picture (a seek): the next push runs no pair, and earlier ranges are refused.
     pub fn reset(&mut self) {
         self.cache.reset();
+    }
+
+    /// The command buffer carrying every range of push `generation` recorded so far was submitted: its picture
+    /// is stored and the next push may pair with it. Call it after each successful submit.
+    pub fn confirm(&mut self, generation: u64) {
+        self.cache.confirm(generation);
+    }
+
+    /// A recorded range of the last push will never run (its submit failed, or its command buffer was dropped
+    /// or reset unsubmitted): an unconfirmed picture is forgotten, the next push pairs nothing with it, and no
+    /// later range of that push is recorded.
+    pub fn abandon(&mut self) {
+        self.cache.abandon();
     }
 
     pub fn counters(&self) -> Counters {
@@ -634,7 +728,10 @@ impl Rife {
     }
 
     /// Records `steps` (with a barrier before each pass and one after the last step) into `cb`, for the
-    /// pictures of the last push, whose `generation` it must be (else an error, nothing recorded). With `queries`, one timestamp before the first step and one after each,
+    /// pictures of the last push, whose `generation` it must be. Refused with an error, nothing recorded: a
+    /// range of an older, abandoned or reset push, the pair's steps when the push handed out no pair, and a
+    /// range that does not start where the previous one of the push ended. The picture counts as stored only
+    /// after [`Rife::confirm`]. With `queries`, one timestamp before the first step and one after each,
     /// from the given index (the caller resets the pool); timed plan steps are recorded one by one, so each
     /// carries its own barriers. No submit, wait, readback, allocation or descriptor update.
     ///
@@ -647,10 +744,29 @@ impl Rife {
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
     ) -> Result<()> {
-        if steps.start > steps.end || steps.end > self.steps.len() {
-            return Err(inv("step range out of bounds"));
+        let (len, push) = (self.steps.len(), self.push_steps);
+        self.cache.admit(generation, &steps, len, push, false)?;
+        let end = steps.end;
+        match unsafe { self.record_steps(cb, steps, queries) } {
+            Ok(()) => {
+                self.cache.advance(end);
+                Ok(())
+            }
+            Err(e) => {
+                // Part of the range is in `cb`, which the caller drops.
+                self.cache.abandon();
+                Err(e)
+            }
         }
-        self.cache.check(generation)?;
+    }
+
+    /// [`Rife::record`]'s commands, for a range already admitted.
+    unsafe fn record_steps(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+        queries: Option<(vk::QueryPool, u32)>,
+    ) -> Result<()> {
         let owner = self.owner.clone();
         let d = owner.device();
         let k = self.cache.newest;
@@ -731,8 +847,10 @@ impl Rife {
         Ok(())
     }
 
-    /// The median cost of each step in milliseconds, as [`Plan::measure_steps`] (every step, for the pictures
-    /// of the last push; it marks what [`Rife::record`] marks).
+    /// The median cost of each step in milliseconds, as [`Plan::measure_steps`]: every step of a full pair, on
+    /// written slots. When the last push handed out no pair, its own steps run first (submitted and waited
+    /// for) and the same picture is pushed again, so the pair reads two stored pictures; each call then
+    /// records the whole pair again. It marks what [`Rife::record`] marks.
     pub fn measure_steps(
         &mut self,
         queue: vk::Queue,
@@ -741,8 +859,18 @@ impl Rife {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
+        if !self.cache.pair_handed_out() {
+            let g = self.cache.generation;
+            self.run(queue, queue_family, g, 0..self.push_steps)?;
+            self.push(false);
+        }
+        if !self.cache.admitted() {
+            return Err(inv("the steps of an abandoned or reset push"));
+        }
+        // The measurement records the whole pair again on each call.
+        self.cache.advance(0);
         let (n, owner, g) = (self.steps(), self.owner.clone(), self.cache.generation);
-        measure(
+        let result = measure(
             &*owner,
             n,
             queue,
@@ -751,10 +879,17 @@ impl Rife {
             warmup,
             runs,
             &mut |cb, q| unsafe { self.record(g, cb, 0..n, Some((q, 0))) },
-        )
+        );
+        match &result {
+            Ok(_) => self.cache.confirm(g),
+            Err(_) => self.cache.abandon(),
+        }
+        result
     }
 
-    /// Records `steps`, submits and waits. For tests and tools; the player records into its own command buffer.
+    /// Records `steps`, submits, waits and confirms (abandons on an error). For tests and tools; the player
+    /// records into its own command buffer. A range that does not start where the push's previous one ended
+    /// is a replay, run again on what the earlier runs left: it must end at or before that point.
     pub fn run(
         &mut self,
         queue: vk::Queue,
@@ -763,9 +898,21 @@ impl Rife {
         steps: Range<usize>,
     ) -> Result<()> {
         let owner = self.owner.clone();
-        one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
-            self.record(generation, cb, steps.clone(), None)
-        })
+        let (len, push) = (self.steps.len(), self.push_steps);
+        let replay = !self.cache.starts_at(steps.start);
+        let result = one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
+            if replay {
+                self.cache.admit(generation, &steps, len, push, true)?;
+                self.record_steps(cb, steps.clone(), None)
+            } else {
+                self.record(generation, cb, steps.clone(), None)
+            }
+        });
+        match &result {
+            Ok(()) => self.cache.confirm(generation),
+            Err(_) => self.cache.abandon(),
+        }
+        result
     }
 }
 
