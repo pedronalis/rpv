@@ -158,10 +158,11 @@ impl StrengthLatch {
     }
 }
 
-/// Source lines the "rife2x" mode serves: 1080p, where the restoration is the 1x network.
+/// Source lines the "rife2x" mode serves: 1080p.
 pub const RIFE2X_LINES: std::ops::RangeInclusive<u32> = 801..=1088;
-/// The paired runner (restoration 1x + RIFE) exists in this build. Step 5b provides it; until then
-/// no caller can report the paired plan ready and "rife2x" is never the effective mode.
+/// The RIFE runner (RIFE alone on the file's frames, `neural_slices::PairedScheduler`) is wired in
+/// this build; the wiring slice sets it. Until then no caller can report the paired plan ready and
+/// "rife2x" is never the effective mode.
 pub const RIFE2X_RUNNER: bool = false;
 
 /// The paired plan for this file.

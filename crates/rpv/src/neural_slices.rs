@@ -46,8 +46,9 @@ pub const SETTLE_AFTER_LATE: u32 = 3;
 /// Backstop for a frame period shorter than the plan (no run can ever have all its refreshes): this
 /// many late frames in a row, of any kind, give the network up too.
 pub const SETTLE_AFTER_ANY_LATE: u32 = 48;
-/// Paired plan: this many pairs in a row that wanted the invented picture and never showed it give
-/// the plan up; covers the cold card (about 11 pairs) and the structural late pair after an open or seek.
+/// Paired plan: this many late pairs in a row (the first refresh that asks for a pair's invented
+/// picture does not have it) give the plan up; covers the cold card (about 11 pairs) and the
+/// structural late pair after an open or seek.
 pub const SETTLE_AFTER_LATE_PAIRS: u32 = 48;
 
 /// Consecutive step ranges whose summed cost stays within `budget`; a step above it is alone.
@@ -259,71 +260,47 @@ impl Scheduler {
     }
 }
 
-// "rife2x": the paired plan (restoration 1x + RIFE 4.26) with two deliveries per run. Wired to the
-// card by step 5b; unused in the binary until then.
+// "rife2x": RIFE alone on the file's own frames. The invented picture leaves the engine once, into
+// a frame of the player's pool, and goes through the classic picture chain like any file frame.
+// Wired to the card by the wiring slice; unused in the binary until then.
 
-/// One slice of a paired run: `restore` steps of the restoration plan, then `rife` steps of the
-/// RIFE runner (absolute step indices), recorded in this order in one command buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairedSlice {
-    pub restore: Range<usize>,
-    pub rife: Range<usize>,
-}
+/// Card time of the step that turns a file frame into RIFE's float source (modelled until measured).
+pub const INPUT_STEP_MS: f64 = 0.3;
+/// Card time of the step that turns RIFE's float output into a frame of the player's pool.
+pub const OUTPUT_STEP_MS: f64 = 0.3;
+/// Slice budget on the refresh right after one whose draw processed a new picture. The full
+/// budget: against the measured chain costs only 3.0 ms leaves no late pair; at 1.5 ms a run takes
+/// a whole frame (6.89 refreshes) and 64% of the pairs are late (`s5c/SIM.md`).
+pub const AFTER_NEW_PICTURE_MS: f64 = 3.0;
 
-/// The slices of one run: the restoration's costs, then the costs of the RIFE steps `rife_steps`
-/// (the range `Rife::push` returned; `rife` holds the cost of every RIFE step), cut by
-/// [`slices`] as one sequence.
-pub fn paired_slices(
-    restore: &[f64],
-    rife: &[f64],
-    rife_steps: Range<usize>,
-    budget: f64,
-) -> Vec<PairedSlice> {
-    let n = restore.len();
-    let costs: Vec<f64> = restore
-        .iter()
-        .chain(&rife[rife_steps.clone()])
-        .copied()
-        .collect();
-    let at = |i: usize| i.max(n) - n + rife_steps.start;
-    slices(&costs, budget)
-        .into_iter()
-        .map(|r| PairedSlice {
-            restore: r.start.min(n)..r.end.min(n),
-            rife: at(r.start)..at(r.end),
-        })
-        .collect()
-}
-
-/// A slice to record, with the generation of the RIFE push it belongs to (`Rife::record` refuses
-/// any other).
+/// A slice to record in this refresh, in a command buffer of its own after the refresh's draw, with
+/// the generation of the RIFE push it belongs to (`Rife::record` refuses any other).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedStep {
     pub generation: u64,
-    pub restore: Range<usize>,
+    /// RIFE steps, in the engine's own numbering (possibly empty).
     pub rife: Range<usize>,
-    /// The first slice of the run: the input is converted from the frame's planes with it.
+    /// The input step comes first: the run's file frame into RIFE's float source.
     pub first: bool,
+    /// The output step comes last: RIFE's output into a pool frame the caller leases for this pair
+    /// and nothing rewrites while it is leased.
+    pub last: bool,
 }
 
-/// A copy to record in this refresh's command buffer, before its slice.
+/// The invented picture of the pair `(before, id)` is complete in the pool frame the slice with
+/// `last` wrote: one per pair, from [`PairedScheduler::completed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Copy2x {
-    /// The restoration output (the restored `frame`) into restored store `store` (0 or 1).
-    Restored { store: usize, frame: u64 },
-    /// The RIFE output (the picture invented between `frame` and the frame after it) into the
-    /// invented store.
-    Invented { frame: u64 },
+pub struct Ready {
+    pub before: u64,
+    pub id: u64,
 }
 
-/// What the screen reads at this refresh.
+/// What the screen shows at this refresh. Both go through the classic picture chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Adopt {
-    /// Restored store `i`.
-    Store(usize),
-    /// The invented store.
+    /// The invented picture of the pair on screen.
     Invented,
-    /// The classic picture.
+    /// The frame's own picture.
     Classic,
 }
 
@@ -334,8 +311,8 @@ pub struct Pick {
     pub late_pair: bool,
 }
 
-/// A run to start: push the restored `id` into RIFE, with `cut` (no pair) when the run before was
-/// not for the frame right before `id`.
+/// A run to start: push file frame `id` into RIFE, with `cut` (no pair) when the run before was not
+/// for the frame right before `id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     pub id: u64,
@@ -344,80 +321,61 @@ pub struct Start {
     pub before: u64,
 }
 
-/// What a store holds: a picture whose copy is recorded but not seen complete, or complete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Held {
-    Empty,
-    Writing(u64),
-    Ready(u64),
-}
-impl Held {
-    fn frame(self) -> Option<u64> {
-        match self {
-            Held::Empty => None,
-            Held::Writing(f) | Held::Ready(f) => Some(f),
-        }
-    }
-}
-
 #[derive(Debug)]
 struct PairedRun {
     id: u64,
     before: u64,
     generation: u64,
-    slices: Vec<PairedSlice>,
-    /// The run hands out the pair (before, id): its last step writes the RIFE output.
+    /// The engine's first step of this push.
+    rife_start: usize,
+    /// The input step, the push's RIFE steps, and the output step when the push pairs.
+    costs: Vec<f64>,
     pair: bool,
     next: usize,
     flying: bool,
-    /// The slice that ends the restoration (its output is complete when it is).
-    restore_end: usize,
-    began_ns: u64,
 }
 
-/// One paired run at a time, for the nearest frame at most two ahead of the one on screen that has
-/// no restored picture: the invented picture between frames `k` and `k + 1` is due half a frame
-/// before `k + 1`, so in steady state the run for `k + 1` runs while `k - 1` is on screen.
+/// Keeps the newest four.
+fn remember(list: &mut std::collections::VecDeque<u64>, id: u64) {
+    list.push_back(id);
+    if list.len() > 4 {
+        list.pop_front();
+    }
+}
+
+/// One RIFE run at a time, for the nearest frame at most two ahead of the one on screen that has
+/// not had one: the invented picture between frames `k` and `k + 1` comes from the run for `k + 1`
+/// and is due half a frame after `k` is shown, so in steady state the run for `k + 2` goes while
+/// `k` is on screen.
 ///
-/// Each run delivers twice: the restored frame (due when that frame is shown; a miss is classic and
-/// drops the run, as [`Scheduler`]) and the invented picture (due at its instant; a miss is a late
-/// pair, the run goes on and the late frame counters do not move). Restored pictures go through two
-/// alternating stores and the invented one through a store of its own, each written only by a copy
-/// this scheduler orders and only while no shown or coming instant reads it.
+/// Slices are packed per refresh, greedily and in order, never splitting a step: none on a refresh
+/// whose draw processes a new picture, `after_new_ms` on the refresh right after one, the full
+/// budget otherwise (a step above the full budget goes alone on such a refresh).
 ///
-/// Per refresh, in this order: [`Self::completed`] (the previous command buffers are complete),
-/// [`Self::frame`] (what the screen adopts), [`Self::copies`] (recorded first), [`Self::wants`]
-/// then [`Self::begin`] (after `Rife::push`), [`Self::step`] (recorded after the copies).
+/// Per refresh, in this order: [`Self::completed`] once the previous slice's command buffer is
+/// complete (it hands out at most one [`Ready`]), [`Self::frame`] (what the screen adopts),
+/// [`Self::wants`] then [`Self::begin`] (after `Rife::push`), [`Self::step`] (after the draw).
 #[derive(Debug)]
 pub struct PairedScheduler {
     run: Option<PairedRun>,
-    stores: [Held; 2],
-    invented: Held,
-    /// The restoration output holds this frame, complete and not copied yet.
-    restored_out: Option<u64>,
-    /// The RIFE output holds the picture after this frame, complete and not copied yet.
-    invented_out: Option<u64>,
+    full_ms: f64,
+    after_new_ms: f64,
+    /// The previous refresh's draw processed a new picture.
+    after_new: bool,
+    /// Pairs whose invented picture is ready, by their first frame (the newest few).
+    ready: std::collections::VecDeque<u64>,
+    /// Frames whose run completed (the newest few).
+    ran: std::collections::VecDeque<u64>,
     shown: Option<u64>,
     ahead: [Option<u64>; 2],
-    /// The frames seen on screen or ahead, in order (the newest few): what is behind the one on
-    /// screen is never read again.
+    /// The frames seen on screen or ahead, in order (the newest few).
     order: std::collections::VecDeque<u64>,
-    adopted: Adopt,
     last_begun: Option<u64>,
-    fresh: bool,
-    done: u64,
-    late: u64,
     late_pairs: u64,
     pairs_shown: u64,
-    late_in_a_row: u32,
-    fair_late_in_a_row: u32,
-    late_frame: Option<u64>,
-    /// The frame whose invented instant was last counted (shown or late): once per frame.
+    /// The frame whose first asking refresh was last counted: once per pair.
     pair_frame: Option<u64>,
-    /// The pair of the frame on screen: a refresh wanted the invented picture, one adopted it.
-    pair_asked: bool,
-    pair_got: bool,
-    /// Pairs in a row that wanted the invented picture and never showed it.
+    /// Pairs in a row whose first asking refresh did not have the invented picture.
     missed_pairs: u32,
 }
 
@@ -428,97 +386,80 @@ impl Default for PairedScheduler {
 }
 
 impl PairedScheduler {
+    /// The paired budget and [`AFTER_NEW_PICTURE_MS`].
     pub fn new() -> Self {
+        Self::with_budget(PAIRED_SLICE_BUDGET_MS, AFTER_NEW_PICTURE_MS)
+    }
+    /// `full_ms`: the slice budget of an ordinary refresh (`slice_budget_ms(true)`); `after_new_ms`:
+    /// the budget of the refresh right after a new picture (at most `full_ms`).
+    pub fn with_budget(full_ms: f64, after_new_ms: f64) -> Self {
         Self {
             run: None,
-            stores: [Held::Empty; 2],
-            invented: Held::Empty,
-            restored_out: None,
-            invented_out: None,
+            full_ms,
+            after_new_ms: after_new_ms.min(full_ms),
+            after_new: false,
+            ready: Default::default(),
+            ran: Default::default(),
             shown: None,
             ahead: [None; 2],
-            order: std::collections::VecDeque::new(),
-            adopted: Adopt::Classic,
+            order: Default::default(),
             last_begun: None,
-            fresh: true,
-            done: 0,
-            late: 0,
             late_pairs: 0,
             pairs_shown: 0,
-            late_in_a_row: 0,
-            fair_late_in_a_row: 0,
-            late_frame: None,
             pair_frame: None,
-            pair_asked: false,
-            pair_got: false,
             missed_pairs: 0,
         }
     }
-    /// As [`Scheduler::settled_late`] from restored deadlines (late pairs never feed those), or
-    /// `SETTLE_AFTER_LATE_PAIRS` missed pairs in a row: the paired plan is refused for the file.
+    /// `SETTLE_AFTER_LATE_PAIRS` late pairs in a row: the paired plan is refused for the file.
     pub fn settled_late(&self) -> bool {
-        self.fair_late_in_a_row >= SETTLE_AFTER_LATE
-            || self.late_in_a_row >= SETTLE_AFTER_ANY_LATE
-            || self.missed_pairs >= SETTLE_AFTER_LATE_PAIRS
+        self.missed_pairs >= SETTLE_AFTER_LATE_PAIRS
     }
-    /// Frames whose restored picture was shown in time, and frames shown classic.
-    pub fn counts(&self) -> (u64, u64) {
-        (self.done, self.late)
-    }
-    /// Per pair, at its first refresh that wanted the invented picture: shown, or late (a later
-    /// refresh of the same pair may still show it).
+    /// Per pair, at its first refresh that wanted the invented picture: ready, or late.
     pub fn pair_counts(&self) -> (u64, u64) {
         (self.pairs_shown, self.late_pairs)
     }
-    /// A seek, an open, a resize: every run, output and store is forgotten (call `Rife::reset` too).
+    /// A seek, an open, a resize: every run and picture is forgotten (call `Rife::reset` too, and
+    /// release the pool frames of pairs not handed out yet once their slices are complete).
     pub fn reset(&mut self) {
-        let counts = (self.done, self.late, self.late_pairs, self.pairs_shown);
-        *self = Self::new();
-        (self.done, self.late, self.late_pairs, self.pairs_shown) = counts;
+        let keep = (self.after_new, self.late_pairs, self.pairs_shown);
+        *self = Self::with_budget(self.full_ms, self.after_new_ms);
+        (self.after_new, self.late_pairs, self.pairs_shown) = keep;
     }
-    /// `frame` is on screen or still to come: what it is stored in may be read.
-    fn busy(&self, frame: u64) -> bool {
+    /// `frame` comes after the one on screen.
+    fn ahead_of_screen(&self, frame: u64) -> bool {
         let at = |f: u64| self.order.iter().position(|&o| o == f);
         match (at(frame), self.shown.and_then(at)) {
-            (Some(f), Some(s)) => f >= s,
+            (Some(f), Some(s)) => f > s,
             _ => false,
         }
     }
-    /// Call at the start of a refresh, after the previous command buffers completed.
-    pub fn completed(&mut self) {
-        for held in self.stores.iter_mut().chain([&mut self.invented]) {
-            if let Held::Writing(f) = *held {
-                *held = Held::Ready(f);
+    /// Call at the start of a refresh, once the previous slice's command buffer is complete. Hands
+    /// out the pair whose run's last step has just completed.
+    pub fn completed(&mut self) -> Option<Ready> {
+        let run = self.run.as_mut()?;
+        if !std::mem::take(&mut run.flying) || run.next < run.costs.len() {
+            return None;
+        }
+        let run = self.run.take()?;
+        remember(&mut self.ran, run.id);
+        run.pair.then(|| {
+            remember(&mut self.ready, run.before);
+            Ready {
+                before: run.before,
+                id: run.id,
             }
-        }
-        let Some(run) = &mut self.run else { return };
-        if !run.flying {
-            return;
-        }
-        run.flying = false;
-        if run.next == run.restore_end + 1 {
-            self.restored_out = Some(run.id);
-        }
-        if run.next == run.slices.len() {
-            if run.pair {
-                self.invented_out = Some(run.before);
-            }
-            self.run = None;
-        }
+        })
     }
     /// What frame `frame`, being drawn now, adopts. `ahead`: the two decoded frames after it, in
     /// order. `invented`: the picture rule wants the picture between `frame` and the next one at this
-    /// instant. `paused`, `now_ns`, `refresh_ns` as [`Scheduler::show`].
+    /// instant (never for a cut, a duplicate or a held frame). A paused refresh is never counted.
     pub fn frame(
         &mut self,
         frame: u64,
         ahead: [Option<u64>; 2],
         invented: bool,
         paused: bool,
-        now_ns: u64,
-        refresh_ns: u64,
     ) -> Pick {
-        let again = self.shown == Some(frame);
         self.shown = Some(frame);
         for id in std::iter::once(frame).chain(ahead.into_iter().flatten()) {
             if !self.order.contains(&id) {
@@ -529,185 +470,113 @@ impl PairedScheduler {
             self.order.pop_front();
         }
         self.ahead = ahead;
-        let mut store = self.stores.iter().position(|h| *h == Held::Ready(frame));
-        if !again {
-            // The pair of the frame before has ended: a pair that never asked leaves the count.
-            if std::mem::take(&mut self.pair_got) {
-                self.missed_pairs = 0;
-            } else if self.pair_asked {
-                self.missed_pairs += 1;
-            }
-            self.pair_asked = false;
-            let fresh = std::mem::take(&mut self.fresh);
-            if store.is_some() {
-                if self.late_frame != Some(frame) {
-                    self.done += 1;
-                    self.late_in_a_row = 0;
-                    self.fair_late_in_a_row = 0;
-                }
-            } else {
-                if !fresh {
-                    let fair = refresh_ns > 0
-                        && self.run.as_ref().is_some_and(|r| {
-                            let needed = (r.slices.len() as u64).saturating_mul(refresh_ns);
-                            r.id == frame && now_ns.saturating_sub(r.began_ns) >= needed
-                        });
-                    self.late += 1;
-                    self.late_in_a_row += 1;
-                    if fair {
-                        self.fair_late_in_a_row += 1;
-                    }
-                    self.late_frame = Some(frame);
-                }
-                // Classic for the whole frame, as `Scheduler`: its restoration is forgotten unless
-                // paused on it (then the run goes on and `refresh_due` says when to draw again).
-                if !paused {
-                    if self.run.as_ref().is_some_and(|r| r.id == frame) {
-                        self.run = None;
-                    }
-                    if self.restored_out == Some(frame) {
-                        self.restored_out = None;
-                    }
-                    for held in &mut self.stores {
-                        if held.frame() == Some(frame) {
-                            *held = Held::Empty;
-                        }
-                    }
-                }
-            }
-        } else if store.is_some() && !paused && self.adopted == Adopt::Classic {
-            // Shown classic once: classic until the next frame.
-            store = None;
-        }
-        // A run for a frame behind the one on screen is stale.
-        if self.run.as_ref().is_some_and(|r| !self.busy(r.id)) {
+        // A run for the frame on screen or behind has no instant left; one whose every step is
+        // handed out is left to complete, so that its pool frame comes back with its `Ready`.
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|r| !self.ahead_of_screen(r.id) && r.next < r.costs.len())
+        {
             self.run = None;
         }
-        let own = store.map_or(Adopt::Classic, Adopt::Store);
-        let pick = if invented {
-            let ready = self.invented == Held::Ready(frame);
-            if self.pair_frame != Some(frame) {
-                self.pair_frame = Some(frame);
-                if ready {
-                    self.pairs_shown += 1;
-                } else {
-                    self.late_pairs += 1;
-                }
-            }
+        let ready = self.ready.contains(&frame);
+        if invented && !paused && self.pair_frame != Some(frame) {
+            self.pair_frame = Some(frame);
             if ready {
-                Pick {
-                    adopt: Adopt::Invented,
-                    late_pair: false,
-                }
+                self.pairs_shown += 1;
+                self.missed_pairs = 0;
             } else {
-                Pick {
-                    adopt: own,
-                    late_pair: true,
-                }
+                self.late_pairs += 1;
+                self.missed_pairs += 1;
             }
-        } else {
-            Pick {
-                adopt: own,
-                late_pair: false,
-            }
-        };
-        self.pair_asked |= invented;
-        self.pair_got |= pick.adopt == Adopt::Invented;
-        self.adopted = pick.adopt;
-        pick
+        }
+        Pick {
+            adopt: if invented && ready {
+                Adopt::Invented
+            } else {
+                Adopt::Classic
+            },
+            late_pair: invented && !ready,
+        }
     }
-    /// Paused on a frame drawn classic whose restored picture has since been stored: draw again.
-    pub fn refresh_due(&self) -> bool {
-        self.adopted == Adopt::Classic
-            && self
-                .shown
-                .is_some_and(|f| self.stores.contains(&Held::Ready(f)))
-    }
-    /// The copies to record first in this refresh: finished outputs into stores no shown or coming
-    /// instant reads. Outputs of frames no longer on screen or ahead are dropped.
-    pub fn copies(&mut self) -> Vec<Copy2x> {
-        let mut out = Vec::new();
-        if self.restored_out.is_some_and(|f| !self.busy(f)) {
-            self.restored_out = None;
-        }
-        if self.invented_out.is_some_and(|f| !self.busy(f)) {
-            self.invented_out = None;
-        }
-        if let Some(frame) = self.restored_out
-            && let Some(store) =
-                (0..2).find(|&i| self.stores[i].frame().is_none_or(|f| !self.busy(f)))
-        {
-            self.stores[store] = Held::Writing(frame);
-            self.restored_out = None;
-            out.push(Copy2x::Restored { store, frame });
-        }
-        // The invented store shows its picture while its first frame is on screen.
-        if let Some(frame) = self.invented_out
-            && self.invented.frame().is_none_or(|f| !self.busy(f))
-        {
-            self.invented = Held::Writing(frame);
-            self.invented_out = None;
-            out.push(Copy2x::Invented { frame });
-        }
-        out
-    }
-    /// The run to start, if any: none while a run is in flight or an output waits for its store.
+    /// The run to start, if any: none while a run is in flight.
     pub fn wants(&self) -> Option<Start> {
-        if self.run.is_some() || self.restored_out.is_some() || self.invented_out.is_some() {
+        if self.run.is_some() {
             return None;
         }
         let mut before = self.shown?;
         for id in self.ahead.into_iter().flatten() {
-            if self.stores.iter().any(|h| h.frame() == Some(id)) {
-                before = id;
-                continue;
+            if !self.ran.contains(&id) {
+                return Some(Start {
+                    id,
+                    cut: self.last_begun != Some(before),
+                    before,
+                });
             }
-            return Some(Start {
-                id,
-                cut: self.last_begun != Some(before),
-                before,
-            });
+            before = id;
         }
         None
     }
-    /// Starts the run `start` at monotonic `now_ns`, with the `generation` `Rife::push` returned,
-    /// its `slices` ([`paired_slices`]) and whether the push handed out the pair.
+    /// Starts the run `start` with the `generation` and the step range `steps` `Rife::push` returned,
+    /// the cost of every RIFE step (`rife`) and whether the push pairs.
     pub fn begin(
         &mut self,
         start: Start,
         generation: u64,
-        slices: Vec<PairedSlice>,
+        rife: &[f64],
+        steps: Range<usize>,
         pair: bool,
-        now_ns: u64,
     ) {
-        let Some(restore_end) = slices.iter().rposition(|s| !s.restore.is_empty()) else {
-            return;
-        };
+        let mut costs = vec![INPUT_STEP_MS];
+        costs.extend_from_slice(&rife[steps.clone()]);
+        if pair {
+            costs.push(OUTPUT_STEP_MS);
+        }
         self.last_begun = Some(start.id);
         self.run = Some(PairedRun {
             id: start.id,
             before: start.before,
             generation,
-            slices,
+            rife_start: steps.start,
+            costs,
             pair,
             next: 0,
             flying: false,
-            restore_end,
-            began_ns: now_ns,
         });
     }
-    /// The slice to record in this refresh, after [`Self::copies`].
-    pub fn step(&mut self) -> Option<PairedStep> {
+    /// The slice of this refresh, recorded after its draw. `new_picture`: this refresh's draw
+    /// processes a new picture. Call once per refresh, run or not.
+    pub fn step(&mut self, new_picture: bool) -> Option<PairedStep> {
+        let budget = if self.after_new {
+            self.after_new_ms
+        } else {
+            self.full_ms
+        };
+        self.after_new = new_picture;
         let run = self.run.as_mut()?;
-        let slice = run.slices.get(run.next)?.clone();
-        let first = run.next == 0;
-        run.next += 1;
-        run.flying = true;
+        if new_picture || budget <= 0.0 {
+            return None;
+        }
+        let (start, mut end, mut sum) = (run.next, run.next, 0.0);
+        while end < run.costs.len() && sum + run.costs[end] <= budget {
+            sum += run.costs[end];
+            end += 1;
+        }
+        if end == start && end < run.costs.len() && budget >= self.full_ms {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        (run.next, run.flying) = (end, true);
+        // Run index i (1..=n) is RIFE step i - 1 of the push.
+        let n = run.costs.len() - usize::from(run.pair);
+        let at = |i: usize| i.clamp(1, n) - 1 + run.rife_start;
         Some(PairedStep {
             generation: run.generation,
-            restore: slice.restore,
-            rife: slice.rife,
-            first,
+            rife: at(start)..at(end),
+            first: start == 0,
+            last: run.pair && end == run.costs.len(),
         })
     }
 }
@@ -1191,8 +1060,35 @@ mod tests {
 #[allow(clippy::single_range_in_vec_init)]
 mod paired_tests {
     use super::*;
+    use std::collections::HashMap;
 
     const R: u64 = 6_060_606;
+    /// One file frame at 23.976 fps, in ns.
+    const FRAME_NS: f64 = 1001.0e9 / 24000.0;
+    /// Card time of a refresh whose draw processes no new picture.
+    const IDLE_NS: u64 = 50_000;
+    /// RIFE 4.26 step times at 1080p on Pedro's card, in order (`s2b/reports/rife-time.json`).
+    const RIFE_MS: [f64; 160] = [
+        0.124192, 0.098304, 0.0, 0.151552, 0.0, 0.151552, 0.0, 0.089088, 0.091008, 0.01024,
+        0.01024, 0.0, 0.043008, 0.0, 0.080896, 0.0, 0.0, 0.08192, 0.0, 0.0, 0.08192, 0.0, 0.0,
+        0.08192, 0.0, 0.0, 0.080896, 0.0, 0.0, 0.080896, 0.0, 0.0, 0.08192, 0.0, 0.0, 0.08192, 0.0,
+        0.0, 0.037888, 0.08704, 0.027648, 0.0, 0.060416, 0.0, 0.114688, 0.0, 0.0, 0.114688, 0.0,
+        0.0, 0.114688, 0.0, 0.0, 0.113664, 0.0, 0.0, 0.115712, 0.0, 0.0, 0.113664, 0.0, 0.0,
+        0.114688, 0.0, 0.0, 0.113664, 0.0, 0.0, 0.059392, 0.24576, 0.072704, 0.0, 0.086016, 0.0,
+        0.121856, 0.0, 0.0, 0.121856, 0.0, 0.0, 0.121856, 0.0, 0.0, 0.121856, 0.0, 0.0, 0.120832,
+        0.0, 0.0, 0.121856, 0.0, 0.0, 0.121856, 0.0, 0.0, 0.120832, 0.0, 0.0, 0.109568, 0.381952,
+        0.139264, 0.0, 0.096256, 0.0, 0.1792, 0.0, 0.0, 0.178176, 0.0, 0.0, 0.178176, 0.0, 0.0,
+        0.1792, 0.0, 0.0, 0.1792, 0.0, 0.0, 0.1792, 0.0, 0.0, 0.1792, 0.0, 0.0, 0.1792, 0.0, 0.0,
+        0.278528, 0.27136, 0.26624, 0.0, 0.083968, 0.0, 0.155648, 0.0, 0.0, 0.154624, 0.0, 0.0,
+        0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624,
+        0.0, 0.0, 0.1536, 0.0, 0.0, 0.536576, 0.206848,
+    ];
+    /// Steps of a push without a pair: `colour`, `head.0`..`head.6`, `features`.
+    const PUSH_STEPS: usize = 9;
+
+    fn ns(ms: f64) -> u64 {
+        (ms * 1e6).round() as u64
+    }
 
     #[test]
     fn the_paired_plan_gets_3_0_ms_the_others_2_0_and_the_override_wins() {
@@ -1205,67 +1101,39 @@ mod paired_tests {
         assert_eq!(budget_for(parse_override(Some("9")), true), 3.0);
     }
 
-    #[test]
-    fn a_paired_run_is_cut_as_one_sequence_with_the_rife_steps_in_their_own_numbering() {
-        let restore = [1.0, 1.0, 1.5];
-        let rife = [0.5, 1.0, 1.0, 2.0, 0.5];
-        let cut = paired_slices(&restore, &rife, 0..5, 3.0);
-        assert_eq!(
-            cut,
-            vec![
-                PairedSlice {
-                    restore: 0..2,
-                    rife: 0..0
-                },
-                PairedSlice {
-                    restore: 2..3,
-                    rife: 0..2
-                },
-                PairedSlice {
-                    restore: 3..3,
-                    rife: 2..4
-                },
-                PairedSlice {
-                    restore: 3..3,
-                    rife: 4..5
-                },
-            ]
-        );
-        // the push alone: only its steps
-        let cut = paired_slices(&restore, &rife, 0..2, 3.0);
-        assert_eq!(cut.last().unwrap().rife.end, 2);
-    }
-
     /// RIFE's push bookkeeping as `rpv_nn::rife` keeps it: a pair only when the previous push's
     /// features step was recorded and the push is not a cut; steps of an older push are refused.
     struct Engine {
         generation: u64,
         previous: bool,
         pending: bool,
+        push: usize,
     }
-    /// Every step costs one slice: restoration 2 steps, RIFE `PUSH` steps alone, `rife` in all.
-    const RESTORE: usize = 2;
-    const PUSH: usize = 1;
     impl Engine {
-        fn new() -> Self {
+        fn new(push: usize) -> Self {
             Self {
                 generation: 0,
                 previous: false,
                 pending: false,
+                push,
             }
         }
         fn push(&mut self, cut: bool, rife: usize) -> (u64, Range<usize>, bool) {
             self.generation += 1;
             let pair = self.previous && !cut;
             (self.previous, self.pending) = (false, true);
-            (self.generation, if pair { 0..rife } else { 0..PUSH }, pair)
+            (
+                self.generation,
+                if pair { 0..rife } else { 0..self.push },
+                pair,
+            )
         }
         fn record(&mut self, generation: u64, steps: &Range<usize>) {
             assert_eq!(
                 generation, self.generation,
                 "a stale generation was handed out"
             );
-            if steps.contains(&(PUSH - 1)) && self.pending {
+            if steps.contains(&(self.push - 1)) && self.pending {
                 (self.pending, self.previous) = (false, true);
             }
         }
@@ -1275,547 +1143,513 @@ mod paired_tests {
         }
     }
 
-    /// A buffer's content: the frame it holds, the refresh it was written in, complete or not.
-    type Tag = Option<(u64, u64, bool)>;
-
-    /// The buffers as the card would hold them, written only by executing the scheduler's orders.
-    /// Every read checks the content is the one wanted and was written in an earlier refresh.
+    /// The card as the scheduler's orders leave it: every step in order after the input step, the
+    /// output step only at the end of a pair, one pool frame per pair, one `Ready` per pool frame
+    /// and only for a slice recorded in an earlier refresh, the invented picture adopted only once
+    /// handed out.
     #[derive(Default)]
     struct Shadow {
-        restore_out: Tag,
-        rife_out: Tag,
-        stores: [Tag; 2],
-        invented: Tag,
-        /// The run being recorded: its frame and the frame before it.
-        run: Option<(u64, u64)>,
-        adopted: Option<Adopt>,
+        /// The run being recorded: its pair, whether it pairs, its next RIFE step, input recorded.
+        run: Option<(Ready, bool, usize, bool)>,
+        /// Pool frames by the pair's first frame: written in refresh, handed out.
+        pool: HashMap<u64, (u64, bool)>,
         refresh: u64,
     }
     impl Shadow {
-        fn adopt(&mut self, adopt: Adopt, frame: u64) {
-            let r = self.refresh;
-            match adopt {
-                Adopt::Store(i) => {
-                    let (f, w, done) = self.stores[i].expect("adopted an empty store");
-                    assert!(
-                        f == frame && done && w < r,
-                        "store {i}: {f} at {w}, wanted {frame} at {r}"
-                    );
-                }
-                Adopt::Invented => {
-                    let (f, w, done) = self.invented.expect("adopted an empty invented store");
-                    assert!(
-                        f == frame && done && w < r,
-                        "invented: {f} at {w}, wanted {frame} at {r}"
-                    );
-                }
-                Adopt::Classic => {}
-            }
-            self.adopted = Some(adopt);
+        fn begin(&mut self, start: Start, steps: &Range<usize>, pair: bool) {
+            let ready = Ready {
+                before: start.before,
+                id: start.id,
+            };
+            self.run = Some((ready, pair, steps.start, false));
         }
-        fn copy(&mut self, copy: Copy2x) {
-            let r = self.refresh;
-            match copy {
-                Copy2x::Restored { store, frame } => {
-                    assert_ne!(
-                        self.adopted,
-                        Some(Adopt::Store(store)),
-                        "wrote the store on screen"
-                    );
-                    let (f, w, done) = self
-                        .restore_out
-                        .expect("copied an empty restoration output");
-                    assert!(
-                        f == frame && done && w < r,
-                        "restoration output {f} at {w}, copy of {frame}"
-                    );
-                    self.stores[store] = Some((frame, r, true));
-                }
-                Copy2x::Invented { frame } => {
-                    assert_ne!(
-                        self.adopted,
-                        Some(Adopt::Invented),
-                        "wrote the invented store on screen"
-                    );
-                    let (f, w, done) = self.rife_out.expect("copied an empty RIFE output");
-                    assert!(
-                        f == frame && done && w < r,
-                        "RIFE output {f} at {w}, copy of {frame}"
-                    );
-                    self.invented = Some((frame, r, true));
-                }
+        /// Records `step` and returns its card time.
+        fn step(&mut self, step: &PairedStep, rife: &[f64], engine: &mut Engine) -> u64 {
+            let (of, pair, next, input) = self.run.as_mut().expect("a step without a run");
+            engine.record(step.generation, &step.rife);
+            assert_eq!(step.first, !*input, "the input step comes first, once");
+            *input = true;
+            assert_eq!(step.rife.start, *next, "RIFE steps in order");
+            *next = step.rife.end;
+            if step.last {
+                assert!(
+                    *pair && step.rife.end == rife.len(),
+                    "output before the pair"
+                );
+                let fresh = self.pool.insert(of.before, (self.refresh, false));
+                assert!(fresh.is_none(), "a second pool frame for {of:?}");
             }
+            rife[step.rife.clone()].iter().map(|&c| ns(c)).sum::<u64>()
+                + if step.first { ns(INPUT_STEP_MS) } else { 0 }
+                + if step.last { ns(OUTPUT_STEP_MS) } else { 0 }
         }
-        fn step(&mut self, step: &PairedStep, rife: usize, engine: &mut Engine) {
-            let r = self.refresh;
-            let (id, before) = self.run.expect("a step without a run");
-            if !step.restore.is_empty() {
-                self.restore_out = Some((id, r, step.restore.end == RESTORE));
-            }
-            if !step.rife.is_empty() {
-                engine.record(step.generation, &step.rife);
-                if step.rife.start == 0 {
-                    // the colour pass reads the restored picture (same command buffer: in order)
-                    let (f, _, done) = self.restore_out.expect("RIFE read no restored picture");
-                    assert!(f == id && done, "RIFE read {f}, wanted {id} complete");
-                }
-                if step.rife.end == rife {
-                    self.rife_out = Some((before, r, true));
-                }
+        fn ready(&mut self, ready: Ready) {
+            let (w, out) = self
+                .pool
+                .get_mut(&ready.before)
+                .expect("Ready without output");
+            assert!(
+                !*out && *w < self.refresh,
+                "{ready:?}: written {w}, now {}",
+                self.refresh
+            );
+            *out = true;
+        }
+        fn adopt(&self, adopt: Adopt, frame: u64) {
+            if adopt == Adopt::Invented {
+                assert!(
+                    self.pool.get(&frame).is_some_and(|&(_, out)| out),
+                    "{frame}"
+                );
             }
         }
     }
 
-    /// What a run of the scheduler showed, per file frame and per refresh.
+    /// What a simulated run showed and cost.
     #[derive(Debug, Default)]
-    struct Played {
-        /// Frames shown classic, by frame.
-        late: Vec<u64>,
-        /// Frames whose invented instant showed their own picture.
+    struct Sim {
+        /// File frames (from 1) whose pair was late, or on time, at its first asking refresh.
         late_pairs: Vec<u64>,
-        invented_shown: u64,
-        settled_at: Option<u64>,
-        /// The most missed pairs in a row seen.
-        most_missed: u32,
+        on_time: Vec<u64>,
+        /// Per refresh: the draw's lag (queued at the refresh to done) and its card time.
+        lags: Vec<u64>,
+        draws: Vec<u64>,
+        /// Per paired run: slices, and refreshes from its `begin` to the one handing out `Ready`.
+        slices: Vec<u64>,
+        refreshes: Vec<u64>,
+        settled: bool,
     }
 
-    /// `frames` file frames at 23.976 fps on a 165 Hz output, frame ids from 1, every pair distinct:
-    /// per refresh the frame on screen and, in its second half, the invented picture. `rife`: RIFE
-    /// steps of a paired run (one slice each, after the 2 restoration slices); `lost(r)`: no slice
-    /// in refresh `r`; `seek_at`: a seek at that refresh.
-    fn play(
-        rife: usize,
-        frames: u64,
-        lost: impl Fn(u64) -> bool,
-        seek_at: Option<u64>,
-    ) -> (PairedScheduler, Played) {
-        let mut s = PairedScheduler::new();
-        let mut engine = Engine::new();
+    /// `frames` file frames at 23.976 fps on a 165 Hz output, frame ids from 1, every pair
+    /// distinct, the run fed `RIFE_MS`. One card queue, first in first out: per refresh the draw
+    /// (`new_ns` cycled when the picture on screen changes, else `IDLE_NS`), then the slice;
+    /// `completed` only once the last slice is done by the refresh's start. `seek_at`: a seek at
+    /// that refresh (frame ids jump by 1000).
+    fn sim(after_new_ms: f64, new_ns: &[u64], frames: u64, seek_at: Option<u64>) -> Sim {
+        let mut s = PairedScheduler::with_budget(PAIRED_SLICE_BUDGET_MS, after_new_ms);
+        let mut engine = Engine::new(PUSH_STEPS);
         let mut shadow = Shadow::default();
-        let mut played = Played::default();
-        let restore_costs = [3.0; RESTORE];
-        let rife_costs = vec![3.0; rife];
-        let (refresh_s, frame_s) = (1.0 / 165.0, 1001.0 / 24000.0);
-        let mut offset = 0u64;
-        let mut last_new = 0u64;
-        for r in 0.. {
+        let mut out = Sim::default();
+        let (mut queue, mut fence, mut news, mut offset) = (0u64, 0u64, 0usize, 0u64);
+        let mut on_screen = None;
+        let mut run: Option<(u64, u64)> = None;
+        for r in 0u64.. {
             if seek_at == Some(r) {
                 s.reset();
                 engine.reset();
                 shadow.run = None;
-                offset = 1000;
+                (offset, run) = (1000, None);
             }
-            let t = r as f64 * refresh_s;
-            let pos = t / frame_s;
+            let t = r * R;
+            let pos = t as f64 / FRAME_NS;
             let k = pos.floor() as u64 + 1;
             if k > frames {
                 break;
             }
             let frame = k + offset;
             let invented = pos.fract() >= 0.5;
-            let now = r * R;
             shadow.refresh = r;
-            s.completed();
-            let pick = s.frame(
-                frame,
-                [Some(frame + 1), Some(frame + 2)],
-                invented,
-                false,
-                now,
-                R,
-            );
-            shadow.adopt(pick.adopt, frame);
-            if frame != last_new {
-                last_new = frame;
-                if !matches!(pick.adopt, Adopt::Store(_) | Adopt::Invented) {
-                    played.late.push(frame);
+            if fence <= t
+                && let Some(ready) = s.completed()
+            {
+                shadow.ready(ready);
+                if let Some((began, slices)) = run.take() {
+                    out.slices.push(slices);
+                    out.refreshes.push(r - began);
                 }
             }
-            if pick.late_pair && played.late_pairs.last() != Some(&frame) {
-                played.late_pairs.push(frame);
+            let before = s.pair_counts();
+            let pick = s.frame(frame, [Some(frame + 1), Some(frame + 2)], invented, false);
+            shadow.adopt(pick.adopt, frame);
+            let after = s.pair_counts();
+            if after.1 > before.1 {
+                out.late_pairs.push(k);
             }
-            if pick.adopt == Adopt::Invented {
-                played.invented_shown += 1;
+            if after.0 > before.0 {
+                out.on_time.push(k);
             }
-            played.most_missed = played.most_missed.max(s.missed_pairs);
-            if s.settled_late() && played.settled_at.is_none() {
-                played.settled_at = Some(k);
-            }
-            for c in s.copies() {
-                shadow.copy(c);
-            }
+            out.settled |= s.settled_late();
+            let new_picture = on_screen != Some((frame, pick.adopt));
+            on_screen = Some((frame, pick.adopt));
+            let draw = if new_picture {
+                news += 1;
+                new_ns[(news - 1) % new_ns.len()]
+            } else {
+                IDLE_NS
+            };
+            queue = queue.max(t) + draw;
+            out.lags.push(queue - t);
+            out.draws.push(draw);
             if let Some(start) = s.wants() {
-                let (generation, steps, pair) = engine.push(start.cut, rife);
-                let slices = paired_slices(&restore_costs, &rife_costs, steps, 3.0);
-                s.begin(start, generation, slices, pair, now);
-                shadow.run = Some((start.id, start.before));
+                let (generation, steps, pair) = engine.push(start.cut, RIFE_MS.len());
+                shadow.begin(start, &steps, pair);
+                s.begin(start, generation, &RIFE_MS, steps, pair);
+                run = Some((r, 0));
             }
-            if !lost(r)
-                && let Some(step) = s.step()
-            {
-                shadow.step(&step, rife, &mut engine);
+            if let Some(step) = s.step(new_picture) {
+                queue += shadow.step(&step, &RIFE_MS, &mut engine);
+                fence = queue;
+                if let Some((_, n)) = &mut run {
+                    *n += 1;
+                }
             }
         }
-        (s, played)
+        out
+    }
+
+    /// The draws' lags with the same card times and no slice: what the player tolerates today.
+    fn baseline(draws: &[u64]) -> Vec<u64> {
+        let mut queue = 0;
+        (0..)
+            .zip(draws)
+            .map(|(r, &d)| {
+                queue = (r * R).max(queue) + d;
+                queue - r * R
+            })
+            .collect()
+    }
+
+    fn p99(v: &[u64]) -> u64 {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v[(v.len() * 99).div_ceil(100) - 1]
+    }
+
+    /// A `SIM.md` row, and whether the case has no late pair after the first 2 file frames and no
+    /// draw lag above the baseline maximum.
+    fn row(case: &str, after_new_ms: f64, sim: &Sim) -> (String, bool) {
+        let mean = |v: &[u64]| v.iter().sum::<u64>() as f64 / v.len().max(1) as f64;
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let late = sim.late_pairs.iter().filter(|&&k| k > 2).count();
+        let on = sim.on_time.iter().filter(|&&k| k > 2).count();
+        let base = baseline(&sim.draws);
+        let base_max = *base.iter().max().unwrap();
+        let above = sim.lags.iter().filter(|&&l| l > base_max).count();
+        let line = format!(
+            "| {case} | {after_new_ms:.1} | {:.2} | {:.2} | {late} | {:.1}% | {:.2} | {:.2} | {:.2} | {:.2} | {above} |",
+            mean(&sim.slices),
+            mean(&sim.refreshes),
+            100.0 * on as f64 / (on + late).max(1) as f64,
+            ms(*sim.lags.iter().max().unwrap()),
+            ms(p99(&sim.lags)),
+            ms(base_max),
+            ms(p99(&base)),
+        );
+        (line, late == 0 && above == 0 && !sim.settled)
     }
 
     #[test]
-    fn five_or_six_slices_a_run_show_every_restored_and_invented_picture_in_time() {
-        for rife in [3, 4] {
-            let (s, p) = play(rife, 200, |_| false, None);
-            eprintln!(
-                "{} slices: {:?} counts {:?} pairs {:?}",
-                RESTORE + rife,
-                p.late,
-                s.counts(),
-                s.pair_counts()
-            );
-            assert!(
-                p.late.iter().all(|&f| f <= 2),
-                "{} slices: late {:?}",
-                RESTORE + rife,
-                p.late
-            );
-            assert!(
-                p.late_pairs.iter().all(|&f| f <= 2),
-                "{} slices: late pairs {:?}",
-                RESTORE + rife,
-                p.late_pairs
-            );
-            assert!(
-                s.counts().0 >= 197 && s.pair_counts().0 >= 197,
-                "{:?} {:?}",
-                s.counts(),
-                s.pair_counts()
-            );
-            assert!(!s.settled_late());
+    fn rife_runs_fit_between_new_pictures_at_constant_chain_costs() {
+        for cost in [7.62, 5.8, 8.87] {
+            for after in [0.0, 1.5, 3.0] {
+                let (line, ok) = row(
+                    &format!("{cost} ms"),
+                    after,
+                    &sim(after, &[ns(cost)], 400, None),
+                );
+                eprintln!("{line}");
+                if cost == 7.62 && after == AFTER_NEW_PICTURE_MS {
+                    assert!(ok, "{line}");
+                }
+            }
         }
     }
 
     #[test]
-    fn a_slice_lost_every_ten_refreshes_makes_late_pairs_but_never_settles() {
-        for rife in [3, 4] {
-            let (s, p) = play(rife, 200, |r| r % 10 == 9, None);
+    #[ignore = "needs RPV_SIM_GPU_CSV: the per refresh card times of a player run (gpu.csv)"]
+    fn rife_runs_against_the_measured_chain_costs() {
+        let path = std::env::var("RPV_SIM_GPU_CSV").expect("RPV_SIM_GPU_CSV");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let col = |name: &str| head.iter().position(|&h| h == name).unwrap();
+        let (new, total) = (col("new_frame"), col("total_ns"));
+        let costs: Vec<u64> = lines
+            .skip(330)
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split(',').collect();
+                (c[new] == "1").then(|| c[total].parse().unwrap())
+            })
+            .collect();
+        eprintln!(
+            "{} new-picture draws replayed in order, cycled",
+            costs.len()
+        );
+        for after in [0.0, 1.5, 3.0] {
             eprintln!(
-                "{} slices, one lost in 10: late {:?}, late pairs {} {:?}",
-                RESTORE + rife,
-                p.late,
-                p.late_pairs.len(),
-                s.pair_counts()
+                "{}",
+                row("measured", after, &sim(after, &costs, 400, None)).0
             );
-            assert!(!s.settled_late(), "{} slices settled", RESTORE + rife);
-            assert_eq!(p.settled_at, None);
-            // the slack absorbs it: no late pair after the first frame
-            assert!(p.late_pairs.iter().all(|&f| f <= 2), "{:?}", p.late_pairs);
         }
     }
 
     #[test]
-    fn a_slice_lost_every_five_refreshes_is_late_at_every_first_refresh_and_does_not_settle() {
-        // 0.80 slices a refresh, 0.87 needed: the restored counters never settle; the invented
-        // picture is late at each pair's first asking refresh but often adopted later in the half
-        let (s, p) = play(4, 200, |r| r % 5 == 4, None);
-        eprintln!(
-            "6 slices, one lost in 5: most missed {}, invented refreshes {}, late {:?}, late pairs {}, settled {:?}",
-            p.most_missed,
-            p.invented_shown,
-            p.late,
-            p.late_pairs.len(),
-            p.settled_at
-        );
-        assert!(p.late_pairs.len() > 10, "{:?}", s.pair_counts());
-        assert!(
-            s.fair_late_in_a_row < SETTLE_AFTER_LATE && s.late_in_a_row < SETTLE_AFTER_ANY_LATE
-        );
-        assert!(
-            p.invented_shown > 0 && p.most_missed < SETTLE_AFTER_LATE_PAIRS,
-            "{}",
-            p.most_missed
-        );
-        assert!(!s.settled_late());
-    }
-
-    #[test]
-    fn a_cold_stretch_of_eleven_late_pairs_never_settles_and_the_count_goes_back_to_0() {
-        // a slice lost in five over the first 11 frames, then a warm card
-        let cold = (11.0 * 1001.0 / 24000.0 * 165.0) as u64;
-        let (s, p) = play(4, 200, |r| r < cold && r % 5 == 4, None);
-        eprintln!(
-            "cold: most missed {}, now {}",
-            p.most_missed, s.missed_pairs
-        );
-        assert!(p.most_missed >= 9, "{}", p.most_missed);
-        assert_eq!(p.settled_at, None);
-        assert_eq!(s.missed_pairs, 0);
-    }
-
-    #[test]
-    fn a_run_slower_than_a_frame_shows_some_invented_pictures_late_in_their_half_and_does_not_settle()
-     {
-        // 8 slices a run against 6.88 refreshes a frame: the restored counters never settle (a
-        // miss falls back to one frame ahead). The first asking refresh of every pair is late, but
-        // the invented picture often lands before the half frame ends and is adopted there, which
-        // sets the missed pair count back to 0: it never passes 9. The shadow checks every read.
-        let (s, p) = play(6, 200, |_| false, None);
-        eprintln!(
-            "8 slices: settled at {:?}, most missed {}, invented refreshes {}, counts {:?}, pairs {:?}",
-            p.settled_at,
-            p.most_missed,
-            p.invented_shown,
-            s.counts(),
-            s.pair_counts()
-        );
-        assert_eq!(p.settled_at, None);
-        assert!(p.most_missed < SETTLE_AFTER_LATE_PAIRS, "{}", p.most_missed);
-        assert!(p.invented_shown > 0);
-        assert!(
-            s.fair_late_in_a_row < SETTLE_AFTER_LATE && s.late_in_a_row < SETTLE_AFTER_ANY_LATE
-        );
-        let (done, late) = s.counts();
-        assert!(done > 150 && late > 10, "{done} done, {late} late");
+    fn a_run_is_the_input_step_its_push_and_one_output_step_with_one_ready_and_no_restored_order() {
+        let mut s = PairedScheduler::new();
+        let rife = [1.0; 6];
+        s.frame(1, [Some(2), Some(3)], false, false);
+        let start = s.wants().unwrap();
+        assert_eq!((start.id, start.before, start.cut), (2, 1, true));
+        // a push without a pair: the input step and the push's steps, no output, no Ready
+        s.begin(start, 1, &rife, 0..2, false);
+        let step = s.step(false).unwrap();
+        assert_eq!((step.rife, step.first, step.last), (0..2, true, false));
+        assert_eq!(s.completed(), None);
+        let start = s.wants().unwrap();
+        assert_eq!((start.id, start.before, start.cut), (3, 2, false));
+        s.begin(start, 2, &rife, 0..6, true);
+        let mut got = vec![];
+        while let Some(step) = s.step(false) {
+            got.push((step.generation, step.rife, step.first, step.last));
+            let ready = s.completed();
+            assert_eq!(ready.is_some(), got.last().unwrap().3);
+        }
+        // 0.3 + 1 + 1 | 1 + 1 + 1 | 1 + 0.3
         assert_eq!(
-            s.pair_counts().0,
-            0,
-            "no invented picture is in time at its first refresh"
+            got,
+            vec![
+                (2, 0..2, true, false),
+                (2, 2..5, false, false),
+                (2, 5..6, false, true)
+            ]
         );
+        assert_eq!(s.completed(), None, "one Ready per pair");
+        assert!(s.wants().is_none(), "both frames ahead have had their run");
+        let pick = s.frame(2, [Some(3), Some(4)], true, false);
+        assert_eq!(pick.adopt, Adopt::Invented);
+        assert_eq!(s.pair_counts(), (1, 0));
+    }
+
+    #[test]
+    fn no_slice_on_a_new_picture_refresh_and_the_after_new_budget_holds() {
+        let cost = |st: &PairedStep| {
+            RIFE_MS[st.rife.clone()].iter().sum::<f64>()
+                + if st.first { INPUT_STEP_MS } else { 0.0 }
+                + if st.last { OUTPUT_STEP_MS } else { 0.0 }
+        };
+        for after in [0.0, 1.5, 3.0] {
+            let mut s = PairedScheduler::with_budget(3.0, after);
+            s.frame(1, [Some(2), Some(3)], false, false);
+            let start = s.wants().unwrap();
+            s.begin(start, 1, &RIFE_MS, 0..RIFE_MS.len(), true);
+            assert!(
+                s.step(true).is_none(),
+                "a new picture's refresh, zero-cost steps too"
+            );
+            match s.step(false) {
+                None => assert_eq!(after, 0.0),
+                Some(st) => {
+                    let c = cost(&st);
+                    assert!(c <= after + 1e-9 && c > after - 0.6, "{after}: {c}");
+                }
+            }
+            let c = cost(&s.step(false).unwrap());
+            assert!(c <= 3.0 + 1e-9 && c > 2.4, "{c}");
+            assert!(s.step(true).is_none());
+        }
+        // a step above the full budget goes alone on a full refresh, never after a new picture
+        let mut s = PairedScheduler::with_budget(3.0, 1.5);
+        s.frame(1, [Some(2), Some(3)], false, false);
+        s.begin(s.wants().unwrap(), 1, &[4.0, 1.0], 0..2, true);
+        assert_eq!(s.step(false).unwrap().rife, 0..0, "the input step alone");
+        s.step(true);
+        assert!(s.step(false).is_none(), "4.0 ms does not fit 1.5 ms");
+        assert_eq!(s.step(false).unwrap().rife, 0..1);
     }
 
     #[derive(Clone, Copy)]
     enum P {
-        Missed,
-        Shown,
+        Late,
+        OnTime,
+        /// Late at the first asking refresh, ready at the next one of the same half frame.
+        LateThenReady,
         /// A cut or a duplicate: no refresh asks for the invented picture.
         NoAsk,
+        /// Asked while paused.
+        Paused,
     }
 
-    /// One frame per entry, its restored picture always in time (the restored counters stay 0):
-    /// a refresh without the invented picture, then one that asks for it.
+    /// One frame per entry: a refresh without the invented picture, then one that asks for it.
     fn pairs(s: &mut PairedScheduler, first: u64, script: &[P]) -> u64 {
         let mut f = first;
         for &p in script {
-            s.stores[0] = Held::Ready(f);
-            s.frame(f, [Some(f + 1), Some(f + 2)], false, false, 0, R);
-            if matches!(p, P::Shown) {
-                s.invented = Held::Ready(f);
+            let ahead = [Some(f + 1), Some(f + 2)];
+            s.frame(f, ahead, false, false);
+            if matches!(p, P::OnTime) {
+                remember(&mut s.ready, f);
             }
-            s.frame(
-                f,
-                [Some(f + 1), Some(f + 2)],
-                !matches!(p, P::NoAsk),
-                false,
-                0,
-                R,
-            );
+            s.frame(f, ahead, !matches!(p, P::NoAsk), matches!(p, P::Paused));
+            if matches!(p, P::LateThenReady) {
+                remember(&mut s.ready, f);
+                assert_eq!(s.frame(f, ahead, true, false).adopt, Adopt::Invented);
+            }
             f += 1;
         }
-        // the next frame ends the last pair
-        s.stores[0] = Held::Ready(f);
-        s.frame(f, [Some(f + 1), Some(f + 2)], false, false, 0, R);
         f
     }
 
     #[test]
-    fn forty_seven_missed_pairs_one_shown_forty_seven_missed_never_settle() {
+    fn a_pair_is_late_at_its_first_asking_refresh_even_when_the_picture_comes_later_in_its_half() {
         let mut s = PairedScheduler::new();
-        let mut script = vec![P::Missed; 47];
-        script.push(P::Shown);
-        script.extend([P::Missed; 47]);
-        pairs(&mut s, 1, &script);
-        assert_eq!(s.missed_pairs, 47);
+        pairs(&mut s, 1, &[P::LateThenReady; 47]);
+        assert_eq!(s.pair_counts(), (0, 47));
         assert!(!s.settled_late());
-        pairs(&mut s, 200, &[P::Missed]);
+        pairs(&mut s, 100, &[P::LateThenReady]);
         assert!(s.settled_late(), "the 48th in a row settles");
     }
 
     #[test]
-    fn cuts_and_duplicates_between_missed_pairs_neither_count_nor_reset() {
+    fn forty_seven_late_pairs_one_on_time_forty_seven_late_never_settle() {
         let mut s = PairedScheduler::new();
-        let next = pairs(&mut s, 1, &[P::Missed; 30]);
-        let next = pairs(&mut s, next, &[P::NoAsk; 20]);
-        assert_eq!(s.missed_pairs, 30);
-        pairs(&mut s, next, &[P::Missed; 17]);
-        assert_eq!(s.missed_pairs, 47);
+        let mut script = vec![P::Late; 47];
+        script.push(P::OnTime);
+        script.extend([P::Late; 47]);
+        pairs(&mut s, 1, &script);
+        assert_eq!((s.missed_pairs, s.pair_counts()), (47, (1, 94)));
         assert!(!s.settled_late());
-        pairs(&mut s, 500, &[P::NoAsk, P::Missed]);
+        pairs(&mut s, 200, &[P::Late]);
         assert!(s.settled_late());
     }
 
     #[test]
-    fn a_seek_starts_the_missed_pair_count_again() {
+    fn cuts_duplicates_and_pauses_between_late_pairs_neither_count_nor_reset() {
         let mut s = PairedScheduler::new();
-        pairs(&mut s, 1, &[P::Missed; 40]);
-        assert_eq!(s.missed_pairs, 40);
+        let next = pairs(&mut s, 1, &[P::Late; 30]);
+        let next = pairs(&mut s, next, &[P::NoAsk, P::Paused, P::NoAsk, P::Paused]);
+        assert_eq!(s.missed_pairs, 30);
+        pairs(&mut s, next, &[P::Late; 17]);
+        assert_eq!(s.missed_pairs, 47);
+        assert!(!s.settled_late());
+        pairs(&mut s, 500, &[P::NoAsk, P::Paused, P::Late]);
+        assert!(s.settled_late());
+    }
+
+    #[test]
+    fn a_seek_starts_the_late_pair_count_again() {
+        let mut s = PairedScheduler::new();
+        pairs(&mut s, 1, &[P::Late; 40]);
         s.reset();
         assert_eq!(s.missed_pairs, 0);
-        pairs(&mut s, 1000, &[P::Missed; 40]);
+        pairs(&mut s, 1000, &[P::Late; 40]);
         assert_eq!(s.missed_pairs, 40);
         assert!(!s.settled_late());
     }
 
     #[test]
     fn a_seek_in_the_middle_leaves_nothing_of_the_old_position() {
-        // the shadow checks every read after the seek too; frame ids jump by 1000
-        let (s, p) = play(4, 100, |_| false, Some(300));
-        assert!(!s.settled_late());
-        let after: Vec<_> = p.late.iter().filter(|&&f| f > 1000).collect();
-        assert!(after.len() <= 2, "late after the seek: {after:?}");
+        // the engine refuses any stale generation and the shadow checks every order across the seek
+        let p = sim(AFTER_NEW_PICTURE_MS, &[ns(7.62)], 100, Some(300));
+        assert!(!p.settled);
+        assert!(p.late_pairs.len() <= 4, "{:?}", p.late_pairs);
         let mut s = PairedScheduler::new();
-        s.frame(1, [Some(2), Some(3)], false, false, 0, R);
-        let start = s.wants().unwrap();
-        s.begin(
-            start,
-            1,
-            vec![PairedSlice {
-                restore: 0..2,
-                rife: 0..1,
-            }],
-            false,
-            0,
-        );
-        s.step();
-        s.completed();
+        s.frame(1, [Some(2), Some(3)], false, false);
+        s.begin(s.wants().unwrap(), 1, &[1.0; 6], 0..6, true);
+        s.step(false);
         s.reset();
-        assert!(s.step().is_none() && s.copies().is_empty() && s.wants().is_none());
-        let pick = s.frame(2, [Some(3), Some(4)], false, false, 10 * R, R);
-        assert_eq!(pick.adopt, Adopt::Classic);
-        assert_eq!(s.counts().1, 0, "the first frame after a seek is not late");
-        let start = s.wants().unwrap();
-        assert!(start.cut, "the first run after a seek pairs nothing");
+        assert!(s.step(false).is_none() && s.completed().is_none() && s.wants().is_none());
+        assert_eq!(
+            s.frame(2, [Some(3), Some(4)], true, false).adopt,
+            Adopt::Classic
+        );
+        assert!(
+            s.wants().unwrap().cut,
+            "the first run after a seek pairs nothing"
+        );
     }
 
     #[test]
     fn an_abandoned_run_is_followed_by_a_run_that_does_not_pair() {
-        let mut s = PairedScheduler::new();
-        let mut engine = Engine::new();
-        let slices_for = |steps: Range<usize>| paired_slices(&[3.0; 2], &[3.0; 4], steps, 3.0);
-        s.frame(1, [Some(2), Some(3)], false, false, 0, R);
+        let mut s = PairedScheduler::with_budget(3.0, 0.5);
+        let mut engine = Engine::new(2);
+        let rife = [1.0; 6];
+        s.frame(1, [Some(2), Some(3)], false, false);
         let start = s.wants().unwrap();
-        assert_eq!((start.id, start.cut), (2, true));
-        let (g2, steps, pair) = engine.push(start.cut, 4);
-        s.begin(start, g2, slices_for(steps), pair, 0);
-        // one restoration slice only: frame 2 comes before the features were recorded
-        let step = s.step().unwrap();
+        let (g2, steps, pair) = engine.push(start.cut, 6);
+        s.begin(start, g2, &rife, steps, pair);
+        // only the input step: frame 2 comes before its features were recorded
+        s.step(true);
+        let step = s.step(false).unwrap();
+        assert_eq!((step.rife.clone(), step.first), (0..0, true));
         engine.record(step.generation, &step.rife);
-        s.completed();
+        assert_eq!(s.completed(), None);
         assert_eq!(
-            s.frame(2, [Some(3), Some(4)], false, false, 7 * R, R).adopt,
+            s.frame(2, [Some(3), Some(4)], false, false).adopt,
             Adopt::Classic
         );
         assert!(
-            s.step().is_none(),
-            "the run of the frame shown classic is dropped"
+            s.step(false).is_none(),
+            "the run of the frame on screen is dropped"
         );
         let start = s.wants().unwrap();
-        assert_eq!(start.id, 3);
-        assert!(!start.cut, "3 follows 2: the engine decides");
-        let (g3, steps, pair) = engine.push(start.cut, 4);
+        assert_eq!(
+            (start.id, start.before, start.cut),
+            (3, 2, false),
+            "the engine decides"
+        );
+        let (g3, steps, pair) = engine.push(start.cut, 6);
         assert!(!pair, "2's features were never recorded: no pair");
-        s.begin(start, g3, slices_for(steps), pair, 7 * R);
-        while let Some(step) = s.step() {
-            assert_eq!(step.generation, g3);
+        s.begin(start, g3, &rife, steps, pair);
+        while let Some(step) = s.step(false) {
+            assert!(step.generation == g3 && !step.last);
             engine.record(step.generation, &step.rife);
-            s.completed();
-            s.copies();
+            assert_eq!(s.completed(), None, "no pair, no Ready");
         }
-        // the instant between 2 and 3 has no invented picture: a late pair, not a late frame
-        let pick = s.frame(2, [Some(3), Some(4)], true, false, 10 * R, R);
-        assert!(pick.late_pair);
+        let pick = s.frame(2, [Some(3), Some(4)], true, false);
+        assert!(pick.late_pair && pick.adopt == Adopt::Classic);
         assert_eq!(s.pair_counts(), (0, 1));
-        assert_eq!(s.counts(), (0, 1));
-        // 3 is restored and shown; the run for 4 pairs (3, 4)
-        s.completed();
-        assert!(matches!(
-            s.frame(3, [Some(4), Some(5)], false, false, 14 * R, R)
-                .adopt,
-            Adopt::Store(_)
-        ));
-        s.copies();
+        s.frame(3, [Some(4), Some(5)], false, false);
         let start = s.wants().unwrap();
         assert_eq!((start.id, start.before, start.cut), (4, 3, false));
-        assert!(engine.push(start.cut, 4).2);
+        assert!(
+            engine.push(start.cut, 6).2,
+            "3's features were recorded: (3, 4) pairs"
+        );
     }
 
-    #[test]
-    fn pause_on_a_stored_instant_keeps_the_picture_and_never_recomputes() {
-        let mut s = PairedScheduler::new();
-        let one = || {
-            vec![PairedSlice {
-                restore: 0..2,
-                rife: 0..1,
-            }]
-        };
-        s.frame(1, [Some(2), Some(3)], false, false, 0, R);
-        let start = s.wants().unwrap();
-        s.begin(start, 1, one(), false, 0);
-        s.step();
-        s.completed();
-        assert_eq!(s.copies(), vec![Copy2x::Restored { store: 0, frame: 2 }]);
-        s.completed();
-        let pick = s.frame(2, [Some(3), Some(4)], false, true, 7 * R, R);
-        assert_eq!(pick.adopt, Adopt::Store(0));
-        // the frames ahead are restored once each, then nothing runs
-        let mut steps = 0;
-        for i in 0..30 {
-            s.completed();
-            assert_eq!(
-                s.frame(2, [Some(3), Some(4)], false, true, (8 + i) * R, R)
+    /// `n` refreshes on frame `f`, every slice complete by the next refresh.
+    fn refreshes(
+        s: &mut PairedScheduler,
+        f: u64,
+        invented: bool,
+        paused: bool,
+        n: usize,
+    ) -> (Vec<u64>, Vec<Ready>, Vec<Adopt>) {
+        let (mut begun, mut ready, mut adopts) = (vec![], vec![], vec![]);
+        for _ in 0..n {
+            ready.extend(s.completed());
+            adopts.push(
+                s.frame(f, [Some(f + 1), Some(f + 2)], invented, paused)
                     .adopt,
-                Adopt::Store(0)
             );
-            for c in s.copies() {
-                assert!(
-                    !matches!(c, Copy2x::Restored { store: 0, .. }),
-                    "wrote the store on screen"
-                );
-            }
             if let Some(start) = s.wants() {
-                s.begin(start, 2 + i, one(), false, 0);
+                begun.push(start.id);
+                let pair = !start.cut;
+                let steps = if pair { 0..6 } else { 0..2 };
+                s.begin(start, begun.len() as u64, &[1.0; 6], steps, pair);
             }
-            steps += usize::from(s.step().is_some());
+            s.step(false);
         }
-        assert_eq!(steps, 2, "the two frames ahead once each, then nothing");
-        assert_eq!(s.counts(), (1, 0));
+        (begun, ready, adopts)
     }
 
     #[test]
-    fn pause_with_an_unfinished_run_goes_on_and_updates_once() {
+    fn pause_runs_each_frame_ahead_once_keeps_the_picture_and_never_counts() {
         let mut s = PairedScheduler::new();
-        s.frame(1, [Some(2), Some(3)], false, false, 0, R);
-        let start = s.wants().unwrap();
-        s.begin(
-            start,
-            1,
-            vec![
-                PairedSlice {
-                    restore: 0..1,
-                    rife: 0..0,
-                },
-                PairedSlice {
-                    restore: 1..2,
-                    rife: 0..1,
-                },
-            ],
-            false,
-            0,
-        );
-        s.step();
-        s.completed();
+        let (begun, ready, adopts) = refreshes(&mut s, 1, false, true, 30);
         assert_eq!(
-            s.frame(2, [Some(3), Some(4)], false, true, R, R).adopt,
-            Adopt::Classic
+            begun,
+            vec![2, 3],
+            "the two frames ahead once each, then nothing"
         );
-        assert_eq!(s.counts(), (0, 1));
-        assert!(s.step().is_some(), "the paused frame's run goes on");
-        s.completed();
-        s.frame(2, [Some(3), Some(4)], false, true, 2 * R, R);
-        assert_eq!(s.copies(), vec![Copy2x::Restored { store: 0, frame: 2 }]);
-        s.completed();
-        assert!(s.refresh_due());
-        assert_eq!(
-            s.frame(2, [Some(3), Some(4)], false, true, 3 * R, R).adopt,
-            Adopt::Store(0)
+        assert_eq!(ready, vec![Ready { before: 2, id: 3 }]);
+        assert!(adopts.iter().all(|&a| a == Adopt::Classic));
+        let (begun, ready, adopts) = refreshes(&mut s, 2, true, true, 30);
+        assert_eq!(begun, vec![4]);
+        assert_eq!(ready, vec![Ready { before: 3, id: 4 }]);
+        assert!(
+            adopts.iter().all(|&a| a == Adopt::Invented),
+            "the picture stays"
         );
-        assert!(!s.refresh_due());
-        assert_eq!(s.counts(), (0, 1), "counted late once, never also done");
+        assert_eq!((s.pair_counts(), s.missed_pairs), ((0, 0), 0));
     }
 }
