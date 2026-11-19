@@ -1704,9 +1704,15 @@ impl Gpu {
         }
         let generation = step.generation;
         unsafe { self.slice_send(slot, cb, fence, &waits, false) }?;
-        // Submitted: the picture whose features copy it carries is stored.
+        // Submitted: the picture whose features copy it carries is stored, and the pool image the
+        // invented picture is copied into has a known layout from now on.
         if let Some(p) = self.quality_neural.paired.as_mut() {
             p.rife.confirm(generation);
+            if step.last
+                && let Some((_, _, made)) = &p.frames.writing
+            {
+                rpv_vkvideo::Motion::buffer_frame_submitted(made);
+            }
         }
         Ok(())
     }

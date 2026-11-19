@@ -220,6 +220,9 @@ pub struct Motion {
     flow_timeline: Arc<Timeline>,
     flow_value: u64,
     pool: Pool,
+    /// The format and extent the pool is prepared for: what the file's pictures take
+    /// ([`Motion::prepare`], [`Motion::retarget`]); `free_images` counts for it.
+    target: Option<(vk::Format, vk::Extent2D)>,
     uncertain: bool,
     /// Working images of `blend` (shared by all blends, which therefore run one after another)
     /// and the value its last submission signals.
@@ -392,6 +395,7 @@ impl Motion {
             flow_timeline: Timeline::new(ctx)?,
             flow_value: 0,
             pool: Arc::new(Mutex::new(Vec::new())),
+            target: None,
             uncertain: false,
             blend_scratch: None,
             blend_done: 0,
@@ -852,7 +856,7 @@ impl Motion {
                 self.lumas.push((f.identity(), p));
             }
         }
-        reclaim(&mut self.flows);
+        reclaim(&mut self.flows, |_| true);
         let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
             Some(f) => f.clone(),
             None => {
@@ -1420,61 +1424,12 @@ impl Motion {
                     .memory_barriers(&written)
                     .image_memory_barriers(&layout),
             );
-            let mut regions = vec![
-                vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::PLANE_0)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D {
-                        width: self.width,
-                        height: self.height,
-                        depth: 1,
-                    }),
-                vk::BufferImageCopy::default()
-                    .buffer_offset(uv_offset)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::PLANE_1)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D {
-                        width: self.width.div_ceil(2),
-                        height: self.height.div_ceil(2),
-                        depth: 1,
-                    }),
-            ];
-            // Stored like a decoded picture (1088 lines for 1080): the image chain reads the
-            // padding as it reads a decoded one's, so it holds the last visible row and column,
-            // which is what the chain's edge clamp reads at the picture's own extent.
-            if self
-                .own_extent(image.format)
-                .is_ok_and(|own| own != image.extent)
-            {
-                let bytes = if image.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-                    1
-                } else {
-                    2
-                };
-                let e = image.extent;
-                padding_regions(
-                    &mut regions,
-                    vk::ImageAspectFlags::PLANE_0,
-                    0,
-                    bytes,
-                    [self.width, self.height],
-                    [e.width, e.height],
-                );
-                padding_regions(
-                    &mut regions,
-                    vk::ImageAspectFlags::PLANE_1,
-                    uv_offset,
-                    2 * bytes,
-                    [self.width.div_ceil(2), self.height.div_ceil(2)],
-                    [e.width / 2, e.height / 2],
-                );
-            }
+            let regions = copy_regions(
+                image.format,
+                [self.width, self.height],
+                [image.extent.width, image.extent.height],
+                uv_offset,
+            );
             d.cmd_copy_buffer_to_image(cmd, src, image.handle, vk::ImageLayout::GENERAL, &regions);
             let done = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -1496,13 +1451,8 @@ impl Motion {
     /// the pictures come from the processor (see [`Motion::upload`]).
     pub fn prepare(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
         let uploads = decoded.is_none();
-        let format = if ten {
-            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-        } else {
-            vk::Format::G8_B8R8_2PLANE_420_UNORM
-        };
+        let (format, storage, keep) = self.pool_target(ten, decoded)?;
         let own = self.own_extent(format)?;
-        let storage = decoded.unwrap_or([own.width, own.height]);
         let stored = stored_extent([own.width, own.height], storage);
         // In-between ring and the picture on screen; uploaded read-ahead too.
         let mut held = (0..if uploads { 14 } else { 8 })
@@ -1575,16 +1525,10 @@ impl Motion {
         // pool keeps no idle image `free_images` would count but no picture could take.
         self.release_finished();
         drop((pair, picture, a, b));
-        let keep = crate::resource::planar_extent(
-            vk::Extent2D {
-                width: stored[0],
-                height: stored[1],
-            },
-            format,
-        )?;
         if let Ok(mut pool) = self.pool.lock() {
-            pool.retain(|i| Arc::strong_count(i) > 1 || i.extent == keep);
+            drop_unfit(&mut pool, |i: &Image| i.extent == keep);
         }
+        self.target = Some((format, keep));
         Ok(())
     }
 
@@ -1694,8 +1638,8 @@ impl Motion {
         }
         let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
         let image = self.output_image(model.format, model.extent())?;
+        // Its layout is known only once `cmd` is submitted: [`Motion::buffer_frame_submitted`].
         self.record_copy(cmd, src, &image, u64::from(uv_offset));
-        image.initialized.store(true, Ordering::Release);
         Ok(GpuFrame {
             identity: rpv_core::next_picture_id(),
             pts,
@@ -1717,14 +1661,73 @@ impl Motion {
         })
     }
 
-    /// Images of the pool nobody holds, and room for more.
+    /// The command buffer that recorded `frame`'s copy ([`Motion::frame_from_buffer`]) was
+    /// submitted: its pool image is in the general layout from now on. Not called when the submit
+    /// failed, so the image returns to the pool with its layout unknown (a later copy discards it).
+    pub fn buffer_frame_submitted(frame: &GpuFrame) {
+        frame.lease.image.initialized.store(true, Ordering::Release);
+    }
+    /// Whether `frame`'s pool image has a known layout (for the card tests).
+    pub fn buffer_frame_written(frame: &GpuFrame) -> bool {
+        frame.lease.image.initialized.load(Ordering::Acquire)
+    }
+    /// Images an output of the file's pictures can take: idle ones of the prepared format and
+    /// extent, and room for more (an idle image of another kind is room: `reclaim` drops it first).
     fn free_images(&self) -> Result<usize> {
         let pool = self
             .pool
             .lock()
             .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
-        let idle = pool.iter().filter(|i| Arc::strong_count(i) == 1).count();
-        Ok(idle + POOL_IMAGES.saturating_sub(pool.len()))
+        let target = self.target;
+        Ok(free_count(&pool, |i: &Image| fits(i, target), POOL_IMAGES))
+    }
+    /// The format, the storage passed to `output_image` and the stored extent of the file's
+    /// pictures (`decoded`: the decoder's storage, none for processor copies).
+    fn pool_target(
+        &self,
+        ten: bool,
+        decoded: Option<[u32; 2]>,
+    ) -> Result<(vk::Format, [u32; 2], vk::Extent2D)> {
+        let format = if ten {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM
+        };
+        let own = self.own_extent(format)?;
+        let storage = decoded.unwrap_or([own.width, own.height]);
+        let [width, height] = stored_extent([own.width, own.height], storage);
+        let keep = crate::resource::planar_extent(vk::Extent2D { width, height }, format)?;
+        Ok((format, storage, keep))
+    }
+    /// As [`Motion::retarget`], for pictures made from `model`'s file frames.
+    pub fn retarget_like(&mut self, ten: bool, model: Option<&GpuFrame>) -> Result<()> {
+        self.retarget(ten, model.map(GpuFrame::extent))
+    }
+    /// A new file, or a new frame source, on a prepared engine: when its pictures take another
+    /// format or stored extent (1088 lines for card-decoded H.264, 1080 for HEVC or processor
+    /// copies), the idle images of the old kind leave and the pool is preallocated for the new one
+    /// as far as the images still leased leave room. Same kind: nothing. No warm-up (the
+    /// pipelines are built).
+    pub fn retarget(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
+        let (format, storage, keep) = self.pool_target(ten, decoded)?;
+        if self.target == Some((format, keep)) {
+            return Ok(());
+        }
+        self.target = Some((format, keep));
+        let room = {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| Error::Invalid("motion image pool lock poisoned".into()))?;
+            drop_unfit(&mut pool, |i: &Image| i.format == format && i.extent == keep);
+            POOL_IMAGES.saturating_sub(pool.len())
+        };
+        let count = if decoded.is_none() { 14 } else { 8 };
+        let held = (0..count.min(room))
+            .map(|_| self.output_image(format, storage))
+            .collect::<Result<Vec<_>>>()?;
+        drop(held);
+        Ok(())
     }
     /// The blend's working buffers (about 48 bytes per pixel), up to 1080p.
     fn blend_buffers(&mut self) -> Result<()> {
@@ -1765,7 +1768,7 @@ impl Motion {
         {
             return Ok(i.clone());
         }
-        reclaim(&mut pool);
+        reclaim(&mut pool, |i: &Image| i.extent == extent && i.format == format);
         // Pictures kept for analysis (uploaded ones too), in-between ring, the one on screen.
         if pool.len() >= POOL_IMAGES {
             return Err(Error::Invalid(
@@ -1836,6 +1839,52 @@ fn near(h: &[u32], at: f32) -> u32 {
         .map(|i| h[i as usize])
         .sum()
 }
+/// The copy of a picture packed as `synth` writes it (luma, then Cb/Cr interleaved at `uv_offset`;
+/// `size`: the picture's own size) into an image of `extent`, padding included: every texel past
+/// the picture's own rows and columns repeats the last one (an odd width or height stored one
+/// column or row wider, and codec block padding, 1088 lines for 1080).
+fn copy_regions(
+    format: vk::Format,
+    [w, h]: [u32; 2],
+    [ew, eh]: [u32; 2],
+    uv_offset: u64,
+) -> Vec<vk::BufferImageCopy> {
+    let plane = |aspect, offset, size: [u32; 2]| {
+        vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: size[0],
+                height: size[1],
+                depth: 1,
+            })
+    };
+    let chroma = [w.div_ceil(2), h.div_ceil(2)];
+    let mut regions = vec![
+        plane(vk::ImageAspectFlags::PLANE_0, 0, [w, h]),
+        plane(vk::ImageAspectFlags::PLANE_1, uv_offset, chroma),
+    ];
+    let bytes = if format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+        1
+    } else {
+        2
+    };
+    // The image's padding, from the real picture size (none where they are equal).
+    padding_regions(&mut regions, vk::ImageAspectFlags::PLANE_0, 0, bytes, [w, h], [ew, eh]);
+    padding_regions(
+        &mut regions,
+        vk::ImageAspectFlags::PLANE_1,
+        uv_offset,
+        2 * bytes,
+        chroma,
+        [ew / 2, eh / 2],
+    );
+    regions
+}
 /// Copies of a packed plane's last row and column (`base`: its offset in the buffer, `texel`: its
 /// bytes per texel, rows `w` texels long) into the plane's padding up to `storage`.
 fn padding_regions(
@@ -1892,13 +1941,35 @@ fn stored_extent(own: [u32; 2], storage: [u32; 2]) -> [u32; 2] {
     }
 }
 
-fn reclaim<T>(pool: &mut Vec<Arc<T>>) {
+/// Makes room before an allocation: idle entries that do not `fit` the one asked for leave (a dead
+/// slot otherwise, after a file of another kind), and idle fitting ones beyond two.
+fn reclaim<T>(pool: &mut Vec<Arc<T>>, fit: impl Fn(&T) -> bool) {
+    drop_unfit(pool, &fit);
     let mut seen = 0;
     pool.retain(|i| {
         let keep = Arc::strong_count(i) > 1 || seen < 2;
         seen += usize::from(Arc::strong_count(i) == 1);
         keep
     });
+}
+/// Idle entries that do not `fit` leave; leased ones stay (they leave once idle, at a reclaim).
+fn drop_unfit<T>(pool: &mut Vec<Arc<T>>, fit: impl Fn(&T) -> bool) {
+    pool.retain(|i| Arc::strong_count(i) > 1 || fit(&**i));
+}
+/// Entries an allocation that `fit`s can take: idle fitting ones, plus room under `cap` (idle
+/// ones that do not fit count as room, `reclaim` drops them first).
+fn free_count<T>(pool: &[Arc<T>], fit: impl Fn(&T) -> bool, cap: usize) -> usize {
+    let busy = pool.iter().filter(|i| Arc::strong_count(i) > 1).count();
+    let idle_fit = pool
+        .iter()
+        .filter(|i| Arc::strong_count(i) == 1 && fit(&***i))
+        .count();
+    let idle_unfit = pool.len() - busy - idle_fit;
+    idle_fit + cap.saturating_sub(pool.len() - idle_unfit)
+}
+/// Whether an image is of the kind the pool is prepared for (any, before preparation).
+fn fits(i: &Image, target: Option<(vk::Format, vk::Extent2D)>) -> bool {
+    target.is_none_or(|(f, e)| i.format == f && i.extent == e)
 }
 
 /// `frame`'s 4:2:0 planes as `synth` packs them: luma rows, then U/V interleaved; 10-bit
@@ -1977,7 +2048,7 @@ fn pack(
 mod tests {
     #[test]
     fn every_pool_picture_takes_block_padded_storage_and_keeps_its_own_extent_otherwise() {
-        use super::{padding_regions, stored_extent};
+        use super::{copy_regions, stored_extent};
         // 1080p H.264 decodes into 1920x1088: in-between, blend, preallocation and the picture
         // made from a buffer (`frame_from_buffer` passes its model's storage to the same
         // `output_image`) key the image chain as the file frames do.
@@ -1987,57 +2058,75 @@ mod tests {
         assert_eq!(stored_extent([1280, 720], [1920, 1080]), [1280, 720]);
         // Processor copies and HEVC 1080p: already the picture's own extent.
         assert_eq!(stored_extent([1920, 1080], [1920, 1080]), [1920, 1080]);
-        // Padding from the packed buffer: 8 luma rows and 4 chroma rows, each the last row.
-        let mut regions = vec![];
-        padding_regions(
-            &mut regions,
-            vk::ImageAspectFlags::PLANE_0,
-            0,
-            1,
-            [1920, 1080],
-            [1920, 1088],
-        );
-        assert_eq!(regions.len(), 8);
-        assert_eq!(regions[0].buffer_offset, 1079 * 1920);
-        assert_eq!((regions[0].image_offset.y, regions[7].image_offset.y), (1080, 1087));
-        assert_eq!(regions[0].image_extent.width, 1920);
+        // Through the call `record_copy` makes: the picture, then its padding from the packed
+        // buffer. 1080p in 1088 storage: 8 luma rows and 4 chroma rows, each the last row.
+        let nv12 = vk::Format::G8_B8R8_2PLANE_420_UNORM;
         let uv = 1920 * 1080;
-        padding_regions(
-            &mut regions,
-            vk::ImageAspectFlags::PLANE_1,
-            uv,
-            2,
-            [960, 540],
-            [960, 544],
-        );
-        assert_eq!(regions.len(), 12);
-        assert_eq!(regions[8].buffer_offset, uv + 539 * 960 * 2);
-        // An odd width stored one column wider: that column repeats the last one, row by row.
-        let mut columns = vec![];
-        padding_regions(
-            &mut columns,
-            vk::ImageAspectFlags::PLANE_0,
-            0,
-            1,
-            [1919, 1080],
-            [1920, 1080],
-        );
-        assert_eq!(columns.len(), 1);
+        let regions = copy_regions(nv12, [1920, 1080], [1920, 1088], uv);
+        assert_eq!(regions.len(), 2 + 8 + 4);
+        assert_eq!(regions[0].image_extent.width, 1920);
+        assert_eq!(regions[0].image_extent.height, 1080);
+        assert_eq!(regions[1].buffer_offset, uv);
+        assert_eq!(regions[2].buffer_offset, 1079 * 1920);
+        assert_eq!((regions[2].image_offset.y, regions[9].image_offset.y), (1080, 1087));
+        assert_eq!(regions[2].image_extent.width, 1920);
+        assert_eq!(regions[10].buffer_offset, uv + 539 * 960 * 2);
+        assert_eq!(regions[10].image_offset.y, 540);
+        // An odd width stored at its own (even) extent, one column wider: that column repeats the
+        // last one, row by row. The picture's own extent is no reason to skip it.
+        let columns = copy_regions(nv12, [1919, 1080], [1920, 1080], uv);
+        assert_eq!(columns.len(), 3);
+        assert_eq!(columns[0].image_extent.width, 1919);
         assert_eq!(
-            (columns[0].buffer_offset, columns[0].buffer_row_length),
+            (columns[2].buffer_offset, columns[2].buffer_row_length),
             (1918, 1919)
         );
-        assert_eq!(columns[0].image_offset.x, 1919);
-        let mut none = vec![];
-        padding_regions(
-            &mut none,
-            vk::ImageAspectFlags::PLANE_0,
-            0,
-            1,
+        assert_eq!(columns[2].image_offset.x, 1919);
+        assert_eq!(columns[2].image_extent.height, 1080);
+        // An odd height: its extra row; 10 bits: offsets in 16-bit words.
+        let rows = copy_regions(
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            [1920, 1079],
             [1920, 1080],
-            [1920, 1080],
+            2 * uv,
         );
-        assert!(none.is_empty());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].buffer_offset, 1078 * 1920 * 2);
+        assert_eq!(rows[2].image_offset.y, 1079);
+        // Equal: the picture alone.
+        assert_eq!(copy_regions(nv12, [1920, 1080], [1920, 1080], uv).len(), 2);
+    }
+    #[test]
+    fn a_file_stored_otherwise_leaves_no_dead_slot_in_the_pool() {
+        use super::{drop_unfit, free_count, reclaim};
+        use std::sync::Arc;
+        let images = |kind: u32, n: usize| (0..n).map(move |_| Arc::new(kind));
+        // A card-decoded H.264 file: 1088-line pictures, 2 still leased when the next file opens.
+        let mut pool: Vec<Arc<u32>> = images(1088, 10).collect();
+        let leased: Vec<_> = pool[..2].to_vec();
+        // The next file, HEVC at the same size (1080 lines): preparing the pool for it drops the
+        // idle images of the other kind; the leased ones stay until they are given back.
+        drop_unfit(&mut pool, |k| *k == 1080);
+        assert_eq!(pool.len(), 2);
+        pool.extend(images(1080, 8));
+        let hevc = |k: &u32| *k == 1080;
+        assert_eq!(free_count(&pool, hevc, 24), 22);
+        // Given back, they are idle of another kind: room, which the next allocation takes.
+        drop(leased);
+        assert_eq!(free_count(&pool, hevc, 24), 24);
+        reclaim(&mut pool, hevc);
+        assert!(pool.iter().all(|k| **k == 1080));
+        // The case that turned interpolation off: the pool at its cap, two idle images of the
+        // old kind. Before, reclaim kept any two idle images and the allocation found no room.
+        let mut full: Vec<Arc<u32>> = images(1080, 22).chain(images(1088, 2)).collect();
+        let busy: Vec<_> = full[..22].to_vec();
+        assert_eq!(free_count(&full, hevc, 24), 2);
+        reclaim(&mut full, hevc);
+        assert_eq!(full.len(), 22, "the two dead slots are room again");
+        // Idle images of the right kind stay (two, as before).
+        drop(busy);
+        reclaim(&mut full, hevc);
+        assert_eq!(full.len(), 2);
     }
     use super::*;
     #[test]

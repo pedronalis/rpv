@@ -592,6 +592,15 @@ impl Interp {
         let before_ns = self.fed_ns;
         self.fed_ns = Some(ns);
         let size = (next.width(), next.height());
+        let ten = match next {
+            Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            Frame::Cpu(c) => c.format.bit_depth() > 8,
+        };
+        // Card frames: the pool at the storage the pictures made from them will have.
+        let model = match next {
+            Frame::Gpu(g) => Some(g),
+            Frame::Cpu(_) => None,
+        };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
             // The flow's quality level follows the time between source pictures.
@@ -607,21 +616,17 @@ impl Interp {
                 _ => 41_708_333,
             };
             let mut motion = Motion::new(ctx, size.0, size.1, source_ns)?;
-            let ten = match next {
-                Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
-                Frame::Cpu(c) => c.format.bit_depth() > 8,
-            };
-            // Card frames: the pool at the storage the pictures made from them will have.
-            let model = match next {
-                Frame::Gpu(g) => Some(g),
-                Frame::Cpu(_) => None,
-            };
             motion.prepare_like(ten, model)?;
             self.motion = Some(motion);
             self.device = Some(ctx.clone());
             self.size = size;
             self.reset();
             self.fed_ns = Some(ns);
+        } else if let Some(motion) = self.motion.as_mut() {
+            // Every frame fed, so every open and every change of frame source reaches it: a file
+            // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC
+            // or processor copies 1080) or of another depth gets its pool; same kind, nothing.
+            motion.retarget_like(ten, model)?;
         }
         // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
         let frame = match next {
