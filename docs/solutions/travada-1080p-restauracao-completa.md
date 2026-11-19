@@ -26,6 +26,17 @@ to `interp=steady` himself. The binary is unchanged.
 "atualizações sem quadro novo". One missed refresh is a 12.1 ms gap, so count the checker's
 missed refreshes, not gaps above 12.5 ms.
 
+**Harness trap found the same night:** inside the isolated Hyprland the driver's shader cache is
+read-only (`--ro-bind / /`), so every run recompiled every pipeline: 7 to 15 s on the first picture
+(about 13 s of CPU, no disk wait) and a 3 to 4 s "stall at 4 s" in the tables above that is
+compilation, not image cost. Pass the cache folder as writable (`HI_BIND` with
+`~/.cache/nv_GLCache`; `TRAVA_BIND` in `target/trava-18nov/ui-timing-trava.py`) and
+`__GL_SHADER_DISK_CACHE_SIZE=12884901888`: the same build opens in 0.2 s on the first run. With
+that fixed, Pedro's settings (`steady`, all but the edge upscale) are clean at 1080p (166/s, 0
+missed) and at 720p (166/s, 2 missed under load 72); `camera` without the edge upscale still
+loses at 1080p (141/s, 4583 missed in 150 s); `camera` with everything at 720p gives 85/s on
+both the 17/11 build and today's, so the edge upscale does not fit `camera` at 720p either.
+
 **Open:** (1) code fix: image work must not hold the present, or a stage switches itself off when
 it does not fit the refresh interval; until then the edge upscale is proven only for 720p;
 (2) which level-2 stage costs the refresh per source frame in `camera`; (3) a second complaint
