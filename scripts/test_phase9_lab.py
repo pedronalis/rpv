@@ -634,7 +634,7 @@ class Measure(unittest.TestCase):
 
 class Models(unittest.TestCase):
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b'))
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L'))
         for model in lab.MODELS:
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
@@ -644,7 +644,8 @@ class Models(unittest.TestCase):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '300000')
         for model in ('F', 'G', 'H', 'R2', 'R1a', 'R1b'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '100000')
-        for model in ('R2', 'R1a', 'R1b'):
+        self.assertEqual(lab.config_value(lab.config_path('R2L'), 'total_iter'), '800000')
+        for model in ('R2', 'R1a', 'R1b', 'R2L'):
             self.assertIn('type: compact_qat', lab.config_path(model).read_text())
             self.assertEqual(lab.config_value(lab.config_path(model), 'dataroot_gt'), '[/media/SSD/IA/rpv-nn/anime/hr-redraw]')
 
