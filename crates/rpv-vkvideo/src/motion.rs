@@ -1571,6 +1571,9 @@ impl Motion {
             .wait(picture.ready.1)
             .inspect_err(|_| self.uncertain = true)?;
         // The flat pair's own-extent images would otherwise hold pool slots for the whole file.
+        // The synthesis slot still leases the pair until its next use: released now, so the
+        // pool keeps no idle image `free_images` would count but no picture could take.
+        self.release_finished();
         drop((pair, picture, a, b));
         let keep = crate::resource::planar_extent(
             vk::Extent2D {
