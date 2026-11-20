@@ -619,6 +619,25 @@ impl PairedScheduler {
     }
 }
 
+/// The `rife2x off` lines said for the file open now: each once per file, so the next file that
+/// gives up says so too (a process-wide once said it only for the first file of a launch).
+#[derive(Debug, Default)]
+pub struct SaidForFile(Vec<String>);
+impl SaidForFile {
+    /// Whether `line` is to be said: not yet said for this file (it is remembered now).
+    pub fn first(&mut self, line: &str) -> bool {
+        let new = !self.0.iter().any(|l| l == line);
+        if new {
+            self.0.push(line.to_owned());
+        }
+        new
+    }
+    /// Another file is opened.
+    pub fn new_file(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// The run `start` with the earlier frame's time `before_pts` (none: not among the frames the
 /// player holds) and the run frame's `run_pts`: the invented picture's time, halfway; without the
 /// earlier time the run is a cut (it loads its frame, makes no picture), never a picture at the
@@ -1927,5 +1946,134 @@ mod paired_tests {
         assert_eq!(taken(Some("1")), 250);
         assert_eq!(taken(Some("0")), 3);
         assert_eq!(taken(Some("x")), 3);
+    }
+
+    /// An open as the player runs it on the card (`s6c`).
+    #[derive(Debug, Default)]
+    struct Open {
+        /// Pairs late and on time at their first asking refresh, after the first 3 s.
+        late_pairs: usize,
+        on_time: usize,
+        /// Refreshes after the first 3 s that asked for the invented picture, and of those the
+        /// ones that did not have it.
+        asking: usize,
+        late_refreshes: usize,
+        /// The first refresh (from the open) that showed an invented picture.
+        first_invented: Option<u64>,
+        settled: bool,
+    }
+
+    /// A card draw of a new picture with the owner's image chain (`s6/P5a` `gpu.csv`: 5.4-6.1 ms).
+    const NEW_DRAW_NS: u64 = 5_800_000;
+
+    /// `frames` file frames at 23.976 fps on 165 Hz, every one distinct and asking for its
+    /// invented picture (a pan), the scheduler fresh at refresh `phase` (an open). The player's
+    /// order: the CPU starts refresh r right after it submitted the slice of refresh r - 1 (the
+    /// draw waits for the screen inside it), so the poll before the draw never sees that slice
+    /// complete; with `after_draw` a second poll and start follow the draw, at the refresh's time.
+    /// One card queue, first in first out; the card runs RIFE `scale` times slower than measured.
+    fn open_sim(after_draw: bool, scale: f64, phase: u64, frames: u64) -> Open {
+        let mut s = PairedScheduler::new();
+        let mut engine = Engine::new(PUSH_STEPS);
+        let mut shadow = Shadow::default();
+        let card: Vec<f64> = RIFE_MS.iter().map(|c| c * scale).collect();
+        let mut out = Open::default();
+        let (mut queue, mut fence) = (0u64, 0u64);
+        let mut on_screen = None;
+        let three_s = (3e9 / R as f64) as u64;
+        let start = |s: &mut PairedScheduler, engine: &mut Engine, shadow: &mut Shadow| {
+            if let Some(start) = s.wants() {
+                let (generation, steps, pair) = engine.push(start.cut, RIFE_MS.len());
+                shadow.begin(start, &steps, pair);
+                s.begin(start, generation, &RIFE_MS, steps, pair);
+            }
+        };
+        let collect = |s: &mut PairedScheduler, shadow: &mut Shadow| {
+            if let Some(ready) = s.completed() {
+                shadow.ready(ready);
+            }
+        };
+        for r in phase.. {
+            let t = r * R;
+            let pos = t as f64 / FRAME_NS;
+            let k = pos.floor() as u64 + 1;
+            if k > frames {
+                break;
+            }
+            let invented = pos.fract() >= 0.5;
+            let late = r - phase >= three_s;
+            shadow.refresh = r;
+            // Before the draw: only what was complete when the refresh before submitted its slice.
+            if fence <= t - R {
+                collect(&mut s, &mut shadow);
+            }
+            let before = s.pair_counts();
+            let pick = s.frame(k, [Some(k + 1), Some(k + 2)], invented, false);
+            shadow.adopt(pick.adopt, k);
+            let after = s.pair_counts();
+            if late {
+                out.late_pairs += (after.1 - before.1) as usize;
+                out.on_time += (after.0 - before.0) as usize;
+                out.asking += usize::from(invented);
+                out.late_refreshes += usize::from(pick.late_pair);
+            }
+            if pick.adopt == Adopt::Invented {
+                out.first_invented.get_or_insert(r - phase);
+            }
+            out.settled |= s.settled_late();
+            start(&mut s, &mut engine, &mut shadow);
+            let new_picture = on_screen != Some((k, pick.adopt));
+            on_screen = Some((k, pick.adopt));
+            queue = queue.max(t - R) + if new_picture { NEW_DRAW_NS } else { IDLE_NS };
+            if after_draw {
+                if fence <= t {
+                    collect(&mut s, &mut shadow);
+                }
+                start(&mut s, &mut engine, &mut shadow);
+            }
+            if let Some(step) = s.step(new_picture) {
+                queue = queue.max(t) + shadow.step(&step, &card, &mut engine);
+                fence = queue;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_opening_seconds_do_not_refuse_the_file() {
+        // Polled only before the draw, a run on a pan spans 7 refreshes against a frame's 6.9:
+        // the scheduler starts one frame behind and stays there (`s6/P5a`, `P5b`, `P9c`).
+        let locked = (0..7)
+            .map(|phase| open_sim(false, 1.0, phase, 40 * 24))
+            .filter(|o| o.settled)
+            .count();
+        eprintln!("polled only before the draw: {locked} of 7 opening phases give up");
+        assert!(locked > 0, "the cause: the open locks one frame behind");
+        for phase in 0..7 {
+            let o = open_sim(true, 1.0, phase, 40 * 24);
+            eprintln!("phase {phase}: {o:?}");
+            assert!(!o.settled, "phase {phase}: {o:?}");
+            assert_eq!(o.late_pairs, 0, "phase {phase}: {o:?}");
+            assert!(o.on_time > 400 && o.first_invented.is_some_and(|r| r < 3 * 7), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn a_really_slow_card_still_refuses_the_file() {
+        for phase in 0..7 {
+            let o = open_sim(true, 4.0, phase, 40 * 24);
+            assert!(o.settled, "phase {phase}: {o:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_per_file() {
+        let mut said = SaidForFile::default();
+        let line = "rife2x off, it could not keep up with the frames";
+        assert!(said.first(line));
+        assert!(!said.first(line), "the same file says it once");
+        assert!(said.first("rife2x off, a slice could not be submitted"));
+        said.new_file();
+        assert!(said.first(line), "the next file that gives up says so too");
     }
 }

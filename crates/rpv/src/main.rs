@@ -1891,7 +1891,11 @@ impl App {
                     )
                 });
                 presentation_took = presentation_start.elapsed();
-                // "rife2x": the refresh's slice goes after its draw.
+                // "rife2x": a slice that completed during the draw hands out its pair and the next
+                // run begins now, not a refresh later; then the refresh's slice goes after its draw.
+                gpu.paired_after_draw(media.current.iter().chain(media.upcoming()), |f| {
+                    self.interp.device_frame(f)
+                });
                 gpu.paired_submit(self.interp.motion_mut());
                 result
             } else {

@@ -92,6 +92,8 @@ pub(super) struct NeuralState {
     paired_refused: bool,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     paired_said: bool,
+    /// The `rife2x off` refusals already said for this file: each once per file.
+    paired_off_said: neural_slices::SaidForFile,
     /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
     /// network, no network once final for the file, none until then.
     restoration: Option<bool>,
@@ -433,6 +435,7 @@ impl NeuralState {
             paired_tried: false,
             paired_refused: false,
             paired_said: false,
+            paired_off_said: Default::default(),
             restoration: None,
             file_drawing: false,
             paired_aside: false,
@@ -914,6 +917,7 @@ impl Gpu {
         self.quality_neural.paired_tried = false;
         self.quality_neural.paired_refused = false;
         self.quality_neural.paired_said = false;
+        self.quality_neural.paired_off_said.new_file();
         self.quality_neural.restoration = None;
         self.quality_neural.file_drawing = false;
         self.quality_neural.paired_aside = false;
@@ -1353,7 +1357,11 @@ impl Gpu {
         }
     }
     fn paired_refuse(&mut self, why: String) {
-        neural::say_once(format!("rife2x off, {why}"));
+        // Once per file, not once per launch: the next file that gives up says so too.
+        let line = format!("rife2x off, {why}");
+        if self.quality_neural.paired_off_said.first(&line) {
+            eprintln!("rpv: image-neural: {line}");
+        }
         self.quality_neural.paired_refused = true;
         self.paired_drop();
     }
@@ -1391,14 +1399,51 @@ impl Gpu {
     /// the paired side, while "rife2x" runs.
     pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
         self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
-        let seq = self.present_id + 1;
+        self.paired_collect(self.present_id + 1, "pre");
+        if let Some(p) = self
+            .quality_neural
+            .paired
+            .as_mut()
+            .filter(|p| p.scheduler.settled_late())
+        {
+            // A plan made from cached costs that cannot keep up: measured next time, as the
+            // restoration path does.
+            forget_costs(&mut p.cost_entry);
+            self.paired_refuse("it could not keep up with the frames".into());
+        }
+        self.quality_neural
+            .paired
+            .as_mut()
+            .map(|p| p as &mut dyn rpv::interp::Invented)
+    }
+    /// After the refresh's draw, before its slice: the slice of the refresh before has had the
+    /// draw's wait for the screen to complete, so its pair is handed out here and the next run
+    /// begins in this refresh. Polled only at the next refresh's start, a run's last slice cost a
+    /// whole refresh more: 7 refreshes a run where every frame wants its invented picture, against
+    /// 6.9 a frame at 165 Hz, so a scheduler that began one frame behind (an open) never caught up.
+    pub fn paired_after_draw<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a Frame>,
+        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
+        if !self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
+            return;
+        }
+        // The draw of this refresh is presented: `present_id` is this refresh.
+        let seq = self.present_id;
+        self.paired_collect(seq, "post");
+        self.paired_start_at(seq, frames, device);
+    }
+    /// The slice in flight, polled: once complete, the pair its run made is handed out (`when`:
+    /// "pre" before the refresh's draw, "post" after it).
+    fn paired_collect(&mut self, seq: u64, when: &str) {
         let mut dump = None;
         if self.slice_complete()
             && let Some(p) = self.quality_neural.paired.as_mut()
         {
             let ready = p.scheduler.completed();
             if let Some(r) = &ready {
-                trace(seq, format_args!("ready {} {}", r.before, r.id));
+                trace(seq, format_args!("ready {} {} {when} at {:.3}", r.before, r.id, now_ms()));
             }
             let pair = ready.as_ref().and_then(|r| {
                 let writing = p.frames.writing.as_ref()?;
@@ -1416,21 +1461,6 @@ impl Gpu {
         {
             eprintln!("rpv: rife2x dump failed: {e}");
         }
-        if let Some(p) = self
-            .quality_neural
-            .paired
-            .as_mut()
-            .filter(|p| p.scheduler.settled_late())
-        {
-            // A plan made from cached costs that cannot keep up: measured next time, as the
-            // restoration path does.
-            forget_costs(&mut p.cost_entry);
-            self.paired_refuse("it could not keep up with the frames".into());
-        }
-        self.quality_neural
-            .paired
-            .as_mut()
-            .map(|p| p as &mut dyn rpv::interp::Invented)
     }
     /// `RPV_RIFE2X_DUMP`: the invented picture of the pair (`before`, `run`), as `FrameOut` wrote it,
     /// to `<dir>/<pts a>-<pts b>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
@@ -1593,6 +1623,14 @@ impl Gpu {
     pub fn paired_start<'a>(
         &mut self,
         frames: impl Iterator<Item = &'a Frame>,
+        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
+        self.paired_start_at(self.present_id + 1, frames, device);
+    }
+    fn paired_start_at<'a>(
+        &mut self,
+        seq: u64,
+        frames: impl Iterator<Item = &'a Frame>,
         mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
         let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
@@ -1601,7 +1639,6 @@ impl Gpu {
         let Some(start) = p.scheduler.wants() else {
             return;
         };
-        let seq = self.present_id + 1;
         let (mut run, mut before_pts) = (None, None);
         for f in frames.take(3) {
             if f.identity() == start.id {
@@ -1662,7 +1699,7 @@ impl Gpu {
             }
             return;
         };
-        trace(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
+        trace(seq, format_args!("slice {:?} first {} last {} new {new_picture} at {:.3}", step.rife, step.first, step.last, now_ms()));
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
             // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
             // at the slot's next use): the runner forgets it before the plan is dropped.
@@ -2449,6 +2486,10 @@ mod tests {
 }
 
 /// Proof trace (`RPV_RIFE2X_TRACE=1`): one stderr line per paired event, by refresh.
+/// Monotonic milliseconds, for the trace lines.
+fn now_ms() -> f64 {
+    rpv_core::clock::monotonic_ns() as f64 / 1e6
+}
 fn trace(seq: u64, what: std::fmt::Arguments) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("RPV_RIFE2X_TRACE").is_some()) {
