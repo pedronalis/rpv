@@ -338,7 +338,12 @@ def guarded(env, start, chunk_seconds=CHUNK_SECONDS, settle=lambda: None, finish
         reason = unavailable(env)
         if reason:
             return 'yield', reason
-        watch = env.kernel_watch()
+        try:
+            watch = env.kernel_watch()
+        except GpuFault:
+            raise
+        except Exception as error:  # an unreadable journal (slow journalctl on a loaded machine) waits, never starts
+            return 'yield', f'check failed: {error!r}'
         settle()
         child = start(lock)
         started = env.now()
@@ -362,7 +367,13 @@ def guarded(env, start, chunk_seconds=CHUNK_SECONDS, settle=lambda: None, finish
                 stop_trainer(env, child)
                 settle()
                 return state, reason
-        watch.check()
+        try:
+            watch.check()
+        except GpuFault:
+            raise
+        except Exception as error:  # the next call's first read covers the whole boot journal again
+            settle()
+            return 'yield', f'check failed: {error!r}'
         settle()
         return 'exit', code
     finally:

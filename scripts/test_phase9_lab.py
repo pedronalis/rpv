@@ -423,6 +423,30 @@ class Containment(Base):
                 state = json.loads((lab.OUT / 'C-last.json').read_text())
                 self.assertIn(type(error).__name__, state['detail'])
 
+    def test_an_unreadable_journal_before_the_start_is_a_yield_and_starts_nothing(self):
+        for error in (subprocess.TimeoutExpired('journalctl', 2), subprocess.CalledProcessError(1, 'journalctl')):
+            with self.subTest(error):
+                self.setUp()
+                self.journal_error = error
+                self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+                self.assertEqual(self.env.trainers, [])
+                self.assertTrue(self.env.locks and all(lock.closed for lock in self.env.locks))
+                state = json.loads((lab.OUT / 'C-last.json').read_text())
+                self.assertEqual(state['state'], 'yield')
+                self.assertIn(type(error).__name__, state['detail'])
+
+    def test_an_unreadable_journal_after_the_trainer_ends_is_a_yield_and_the_next_call_finds_it_done(self):
+        def journal(cursor=None):
+            if any(t.code is not None for t in self.env.trainers):
+                raise subprocess.TimeoutExpired('journalctl', 2)
+            return self.journal(cursor)
+        with mock.patch.object(lab.offscreen, 'journal_records', journal):
+            self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
+        self.assertEqual((len(self.env.trainers), self.env.trainers[0].code), (1, 0))
+        self.assertTrue(all(lock.closed for lock in self.env.locks))
+        self.assertEqual(lab.train('C', self.env), 0)
+        self.assertEqual(len(self.env.trainers), 1)
+
     def test_a_failing_journal_is_a_stop_too(self):
         self.env.hooks.append(lambda env: env.clock >= 6 and setattr(self, 'journal_error', OSError('journalctl')))
         self.assertEqual(lab.train('C', self.env), lab.EXIT_YIELD)
