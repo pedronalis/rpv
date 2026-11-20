@@ -181,8 +181,17 @@ struct Slot {
     flow: Option<Arc<PairFlow>>,
 }
 
-/// First and second picture, flow, the value awaited, and the statistics pass still to submit.
-type Analysis = (u64, u64, Arc<PairFlow>, u64, Option<vk::CommandBuffer>);
+/// First and second picture, flow, the value awaited, the statistics pass still to submit, and
+/// the leases of the two pictures its passes read: a caller that drops them (a new file) does not
+/// take their views away from the card before the analysis completes.
+type Analysis = (
+    u64,
+    u64,
+    Arc<PairFlow>,
+    u64,
+    Option<vk::CommandBuffer>,
+    [Lease; 2],
+);
 
 pub struct Motion {
     ctx: Arc<DeviceContext>,
@@ -760,7 +769,7 @@ impl Motion {
     pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
         self.begin(a, b)?;
         loop {
-            let (_, _, _, value, stats) = self.pending.as_ref().unwrap();
+            let (_, _, _, value, stats, _) = self.pending.as_ref().unwrap();
             let timeline = if stats.is_some() {
                 &self.flow_timeline
             } else {
@@ -802,7 +811,7 @@ impl Motion {
     /// The analysis begun last, once the device finished it; never waits.
     pub fn poll(&mut self) -> Result<Option<Pair>> {
         self.release_finished();
-        let Some((_, _, _, value, stats)) = &self.pending else {
+        let Some((_, _, _, value, stats, _)) = &self.pending else {
             return Ok(None);
         };
         // The flow first (its own counter), then the statistics pass (the compute counter).
@@ -816,12 +825,12 @@ impl Motion {
         if reached < *value {
             return Ok(None);
         }
-        let (a, b, flow, value, stats) = self.pending.take().unwrap();
+        let (a, b, flow, value, stats, leases) = self.pending.take().unwrap();
         if let Some(cmd) = stats {
             // Already reached: never blocks the queue, and makes the flow's writes visible.
             let flowed = [(self.flow_timeline.handle, value)];
             let done = self.submit(self.ctx.compute_family, cmd, &flowed)?;
-            self.pending = Some((a, b, flow, done, None));
+            self.pending = Some((a, b, flow, done, None, leases));
             return Ok(None);
         }
         Ok(Some(self.finish(a, b, flow)?))
@@ -1002,7 +1011,8 @@ impl Motion {
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         flow.classified.store(0, Ordering::Release);
-        self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd)));
+        let leases = [a.lease.clone(), b.lease.clone()];
+        self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd), leases));
         Ok(())
     }
     fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
@@ -1726,13 +1736,14 @@ impl Motion {
     }
     /// The card finished everything this engine submitted or still holds to submit: the
     /// statistics pass of an analysis in flight is submitted (it reads the pair's pictures, which
-    /// the engine does not lease), then the compute counter reaches the last value, then the
-    /// syntheses' sources are given back. An engine that lost a submission never gets here.
+    /// the analysis leases until it is polled), then the compute counter reaches the last value,
+    /// then the syntheses' sources are given back. An engine that lost a submission never gets
+    /// here.
     fn idle(&mut self) -> Result<()> {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
-        if let Some((_, _, _, value, Some(_))) = &self.pending {
+        if let Some((_, _, _, value, Some(_), _)) = &self.pending {
             self.flow_timeline
                 .wait(*value)
                 .inspect_err(|_| self.uncertain = true)?;
@@ -1831,6 +1842,7 @@ impl Drop for Motion {
         {
             // The device may still read these; leaking beats a use-after-free.
             std::mem::forget(std::mem::take(&mut self.lumas));
+            std::mem::forget(self.pending.take());
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
@@ -1921,7 +1933,14 @@ fn copy_regions(
         2
     };
     // The image's padding, from the real picture size (none where they are equal).
-    padding_regions(&mut regions, vk::ImageAspectFlags::PLANE_0, 0, bytes, [w, h], [ew, eh]);
+    padding_regions(
+        &mut regions,
+        vk::ImageAspectFlags::PLANE_0,
+        0,
+        bytes,
+        [w, h],
+        [ew, eh],
+    );
     padding_regions(
         &mut regions,
         vk::ImageAspectFlags::PLANE_1,
@@ -2192,7 +2211,10 @@ mod tests {
         assert_eq!(regions[0].image_extent.height, 1080);
         assert_eq!(regions[1].buffer_offset, uv);
         assert_eq!(regions[2].buffer_offset, 1079 * 1920);
-        assert_eq!((regions[2].image_offset.y, regions[9].image_offset.y), (1080, 1087));
+        assert_eq!(
+            (regions[2].image_offset.y, regions[9].image_offset.y),
+            (1080, 1087)
+        );
         assert_eq!(regions[2].image_extent.width, 1920);
         assert_eq!(regions[10].buffer_offset, uv + 539 * 960 * 2);
         assert_eq!(regions[10].image_offset.y, 540);
