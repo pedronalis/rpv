@@ -390,7 +390,9 @@ fn remember<T>(list: &mut std::collections::VecDeque<T>, id: T) {
 ///
 /// Per refresh, in this order: [`Self::completed`] once the previous slice's command buffer is
 /// complete (it hands out at most one [`Ready`]), [`Self::frame`] (what the screen adopts),
-/// [`Self::wants`] then [`Self::begin`] (after `Rife::push`), [`Self::step`] (after the draw).
+/// [`Self::wants`] then [`Self::begin`] (after `Rife::push`), the draw, [`Self::completed`] again
+/// (the slice before has had the draw's wait), [`Self::wants`] then [`Self::begin`] again, and
+/// [`Self::step`] (the refresh's slice).
 #[derive(Debug)]
 pub struct PairedScheduler {
     run: Option<PairedRun>,
@@ -469,8 +471,9 @@ impl PairedScheduler {
             _ => false,
         }
     }
-    /// Call at the start of a refresh, once the previous slice's command buffer is complete. Hands
-    /// out the pair whose run's last step has just completed.
+    /// Call at the start of a refresh and again after its draw, each time once the previous
+    /// slice's command buffer is complete. Hands out the pair whose run's last step has just
+    /// completed.
     pub fn completed(&mut self) -> Option<Ready> {
         let run = self.run.as_mut()?;
         if !std::mem::take(&mut run.flying) || run.next < run.costs.len() {
@@ -616,25 +619,6 @@ impl PairedScheduler {
             first: start == 0,
             last: run.pair && end == run.costs.len(),
         })
-    }
-}
-
-/// The `rife2x off` lines said for the file open now: each once per file, so the next file that
-/// gives up says so too (a process-wide once said it only for the first file of a launch).
-#[derive(Debug, Default)]
-pub struct SaidForFile(Vec<String>);
-impl SaidForFile {
-    /// Whether `line` is to be said: not yet said for this file (it is remembered now).
-    pub fn first(&mut self, line: &str) -> bool {
-        let new = !self.0.iter().any(|l| l == line);
-        if new {
-            self.0.push(line.to_owned());
-        }
-        new
-    }
-    /// Another file is opened.
-    pub fn new_file(&mut self) {
-        self.0.clear();
     }
 }
 
@@ -2004,7 +1988,7 @@ mod paired_tests {
             let late = r - phase >= three_s;
             shadow.refresh = r;
             // Before the draw: only what was complete when the refresh before submitted its slice.
-            if fence <= t - R {
+            if fence <= t.saturating_sub(R) {
                 collect(&mut s, &mut shadow);
             }
             let before = s.pair_counts();
@@ -2024,7 +2008,8 @@ mod paired_tests {
             start(&mut s, &mut engine, &mut shadow);
             let new_picture = on_screen != Some((k, pick.adopt));
             on_screen = Some((k, pick.adopt));
-            queue = queue.max(t - R) + if new_picture { NEW_DRAW_NS } else { IDLE_NS };
+            queue =
+                queue.max(t.saturating_sub(R)) + if new_picture { NEW_DRAW_NS } else { IDLE_NS };
             if after_draw {
                 if fence <= t {
                     collect(&mut s, &mut shadow);
@@ -2064,16 +2049,5 @@ mod paired_tests {
             let o = open_sim(true, 4.0, phase, 40 * 24);
             assert!(o.settled, "phase {phase}: {o:?}");
         }
-    }
-
-    #[test]
-    fn a_refusal_is_said_once_per_file() {
-        let mut said = SaidForFile::default();
-        let line = "rife2x off, it could not keep up with the frames";
-        assert!(said.first(line));
-        assert!(!said.first(line), "the same file says it once");
-        assert!(said.first("rife2x off, a slice could not be submitted"));
-        said.new_file();
-        assert!(said.first(line), "the next file that gives up says so too");
     }
 }

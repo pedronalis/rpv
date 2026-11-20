@@ -829,7 +829,14 @@ impl Motion {
         if let Some(cmd) = stats {
             // Already reached: never blocks the queue, and makes the flow's writes visible.
             let flowed = [(self.flow_timeline.handle, value)];
-            let done = self.submit(self.ctx.compute_family, cmd, &flowed)?;
+            let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
+                Ok(done) => done,
+                Err(e) => {
+                    // The engine is uncertain now: the analysis stays, leaked with the rest.
+                    self.pending = Some((a, b, flow, value, Some(cmd), leases));
+                    return Err(e);
+                }
+            };
             self.pending = Some((a, b, flow, done, None, leases));
             return Ok(None);
         }
@@ -933,9 +940,40 @@ impl Motion {
             }
         }
         unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
+        // From the first submit on, the passes read the pair's pictures: leased until they finish.
+        let leases = [a.lease.clone(), b.lease.clone()];
         let compute_family = self.ctx.compute_family;
-        let lumas_done = self.submit(compute_family, cmd, &[a.ready, b.ready])?;
-
+        let run = self
+            .submit(compute_family, cmd, &[a.ready, b.ready])
+            .and_then(|lumas_done| {
+                self.flow_and_stats(a, b, &flow, [luma_a, luma_b], lumas_done, &p)
+            });
+        match run {
+            Ok((flowed, cmd)) => {
+                flow.classified.store(0, Ordering::Release);
+                self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd), leases));
+                Ok(())
+            }
+            Err(e) => {
+                // Everything submitted so far, this analysis's passes included.
+                let (compute, flowed) = (self.value, self.flow_value);
+                self.release_after(leases, compute, flowed);
+                Err(e)
+            }
+        }
+    }
+    /// Steps 2 and 3 of [`Motion::begin`]: the flow (submitted after the lumas) and the recorded
+    /// statistics pass. Returns the flow's value and the statistics command.
+    fn flow_and_stats(
+        &mut self,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        flow: &Arc<PairFlow>,
+        [luma_a, luma_b]: [vk::ImageView; 2],
+        lumas_done: u64,
+        p: &Params,
+    ) -> Result<(u64, vk::CommandBuffer)> {
+        let d = self.ctx.device.clone();
         // 2. Flow both ways on the accelerator.
         let fp = self.of.fp();
         let bind = |point, view| unsafe {
@@ -1010,10 +1048,32 @@ impl Motion {
             compute_barrier(&d, cmd);
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        flow.classified.store(0, Ordering::Release);
-        let leases = [a.lease.clone(), b.lease.clone()];
-        self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd), leases));
-        Ok(())
+        Ok((flowed, cmd))
+    }
+    /// Drops `leases` once the compute counter reached `compute` and the flow counter `flow` (the
+    /// last passes reading their pictures); an engine that lost a submission, or cannot wait,
+    /// leaks them with the rest.
+    fn release_after(&mut self, leases: [Lease; 2], compute: u64, flow: u64) {
+        let done = !self.uncertain
+            && self.timeline.wait(compute).is_ok()
+            && self.flow_timeline.wait(flow).is_ok();
+        if !done {
+            self.uncertain = true;
+            std::mem::forget(leases);
+        }
+    }
+    /// Abandons the analysis in flight (its pair is thrown away: a new file, a seek, quality off):
+    /// waits for what the card already runs of it, never submits its statistics pass, then gives
+    /// back the pair's pictures.
+    pub fn cancel(&mut self) {
+        if let Some((_, _, _, value, stats, leases)) = self.pending.take() {
+            let (compute, flow) = if stats.is_some() {
+                (0, value)
+            } else {
+                (value, 0)
+            };
+            self.release_after(leases, compute, flow);
+        }
     }
     fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
         let raw = self.stats.read()?;

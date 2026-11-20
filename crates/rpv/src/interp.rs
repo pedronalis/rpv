@@ -246,7 +246,17 @@ impl Interp {
         self.copies.clear();
         self.flight = None;
         self.blend_failed = false;
-        // An analysis in flight finishes and is dropped: its pictures are no longer known.
+        // An analysis in flight is dropped once the card finished what it runs of it.
+        if let Some(motion) = self.motion.as_mut() {
+            motion.cancel();
+        }
+    }
+    /// The engine and every picture it holds go back to the device (hundreds of MB at 4K, the
+    /// whole image array of the decoder they came from), once the card finished with them.
+    pub fn release(&mut self) {
+        if self.motion.take().is_some() {
+            self.reset();
+        }
     }
 
     /// The motion engine, for the copy of RIFE's output into one of its pool frames.
@@ -314,10 +324,7 @@ impl Interp {
     ) -> (Option<Frame>, Kind) {
         self.last_taps = 1;
         if self.mode == Mode::Off || self.unavailable {
-            // Its pictures and buffers go back to the device (hundreds of MB at 4K).
-            if self.motion.take().is_some() {
-                self.reset();
-            }
+            self.release();
             return (None, Kind::HoldOff);
         }
         let Some(ctx) = ctx else {

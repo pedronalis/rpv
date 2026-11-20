@@ -92,8 +92,6 @@ pub(super) struct NeuralState {
     paired_refused: bool,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     paired_said: bool,
-    /// The `rife2x off` refusals already said for this file: each once per file.
-    paired_off_said: neural_slices::SaidForFile,
     /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
     /// network, no network once final for the file, none until then.
     restoration: Option<bool>,
@@ -435,7 +433,6 @@ impl NeuralState {
             paired_tried: false,
             paired_refused: false,
             paired_said: false,
-            paired_off_said: Default::default(),
             restoration: None,
             file_drawing: false,
             paired_aside: false,
@@ -917,7 +914,6 @@ impl Gpu {
         self.quality_neural.paired_tried = false;
         self.quality_neural.paired_refused = false;
         self.quality_neural.paired_said = false;
-        self.quality_neural.paired_off_said.new_file();
         self.quality_neural.restoration = None;
         self.quality_neural.file_drawing = false;
         self.quality_neural.paired_aside = false;
@@ -1357,10 +1353,10 @@ impl Gpu {
         }
     }
     fn paired_refuse(&mut self, why: String) {
-        // Once per file, not once per launch: the next file that gives up says so too.
-        let line = format!("rife2x off, {why}");
-        if self.quality_neural.paired_off_said.first(&line) {
-            eprintln!("rpv: image-neural: {line}");
+        // Said at each refusal: every path here runs once per file and frame size (the latch
+        // below, cleared by a new file or size), so the next one that gives up says so too.
+        if !self.quality_neural.paired_refused {
+            eprintln!("rpv: image-neural: rife2x off, {why}");
         }
         self.quality_neural.paired_refused = true;
         self.paired_drop();
@@ -1443,7 +1439,7 @@ impl Gpu {
         {
             let ready = p.scheduler.completed();
             if let Some(r) = &ready {
-                trace(seq, format_args!("ready {} {} {when} at {:.3}", r.before, r.id, now_ms()));
+                trace_at(seq, format_args!("ready {} {} {when}", r.before, r.id));
             }
             let pair = ready.as_ref().and_then(|r| {
                 let writing = p.frames.writing.as_ref()?;
@@ -1699,7 +1695,7 @@ impl Gpu {
             }
             return;
         };
-        trace(seq, format_args!("slice {:?} first {} last {} new {new_picture} at {:.3}", step.rife, step.first, step.last, now_ms()));
+        trace_at(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
             // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
             // at the slot's next use): the runner forgets it before the plan is dropped.
@@ -2485,14 +2481,21 @@ mod tests {
     }
 }
 
-/// Proof trace (`RPV_RIFE2X_TRACE=1`): one stderr line per paired event, by refresh.
-/// Monotonic milliseconds, for the trace lines.
-fn now_ms() -> f64 {
-    rpv_core::clock::monotonic_ns() as f64 / 1e6
-}
-fn trace(seq: u64, what: std::fmt::Arguments) {
+fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("RPV_RIFE2X_TRACE").is_some()) {
+    *ON.get_or_init(|| std::env::var_os("RPV_RIFE2X_TRACE").is_some())
+}
+/// Proof trace (`RPV_RIFE2X_TRACE=1`): one stderr line per paired event, by refresh.
+fn trace(seq: u64, what: std::fmt::Arguments) {
+    if tracing() {
         eprintln!("rpv: rife2x trace {seq} {what}");
+    }
+}
+/// [`trace`] with the monotonic time in milliseconds appended (` at <ms>`); the clock is read
+/// only while tracing.
+fn trace_at(seq: u64, what: std::fmt::Arguments) {
+    if tracing() {
+        let ms = rpv_core::clock::monotonic_ns() as f64 / 1e6;
+        eprintln!("rpv: rife2x trace {seq} {what} at {ms:.3}");
     }
 }

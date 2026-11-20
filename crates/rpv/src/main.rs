@@ -1562,6 +1562,8 @@ impl App {
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
                 let (between, kind) = if !gpu.image_quality_enabled() {
+                    // Off for this device (the fallback): nothing calls `frame` again.
+                    self.interp.release();
                     (None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
