@@ -593,13 +593,142 @@ fn domain_inverse(v:vec3<f32>)->vec3<f32> {
  if params[232u]==0u {return v;}
  return ipt_matrix(134u)*domain_decode(v);
 }
+fn aperture_luma(rgb: vec3<f32>) -> f32 {
+ let matrix=params[66u];
+ var rb=vec2(0.299,0.114);
+ switch matrix {
+  case 1u:{rb=vec2(0.2126,0.0722);}
+  case 7u:{rb=vec2(0.212,0.087);}
+  case 9u:{rb=vec2(0.2627,0.0593);}
+  default:{}
+ }
+ return dot(rgb,vec3(rb.x,1.0-rb.x-rb.y,rb.y));
+}
+
+fn aperture_code(origin: vec2<i32>, p: vec2<i32>) -> f32 {
+ return polar_tile[(p.y-origin.y)*16+p.x-origin.x].w;
+}
+
+fn aperture_orientation(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>) -> vec3<f32> {
+ let kernel = vec4(1.0-phase.x, 2.0-phase.x, 1.0+phase.x, phase.x);
+ let vertical = vec4(1.0-phase.y, 2.0-phase.y, 1.0+phase.y, phase.y);
+ var tensor = vec3(0.0);
+ for (var j=0; j<4; j++) {
+  for (var i=0; i<4; i++) {
+   let at=base+vec2(i-1,j-1);
+   let x=aperture_code(origin,at+vec2(1,0))-aperture_code(origin,at-vec2(1,0));
+   let y=aperture_code(origin,at+vec2(0,1))-aperture_code(origin,at-vec2(0,1));
+   tensor+=kernel[i]*vertical[j]*vec3(x*x,x*y,y*y);
+  }
+ }
+ let q=vec2(tensor.x-tensor.z,2.0*tensor.y);
+ let gap=length(q);
+ let coherence=clamp((gap/(tensor.x+tensor.z+1.0/(219.0*219.0))-0.65)/0.35,0.0,1.0);
+ let strength=clamp((sqrt(gap)*0.25*219.0-8.0)/12.0,0.0,1.0);
+ let confidence=coherence*strength;
+ if confidence==0.0 {return vec3(1.0,0.0,0.0);}
+ let angle=0.5*atan2(q.y,q.x);
+ let normal=vec2(cos(angle),sin(angle));
+ // Native horizontal and vertical edges need no tangential correction.
+ let tilt=abs(2.0*normal.x*normal.y);
+ let axis=smoothstep(0.03,0.16,tilt);
+ // Strong magnification makes an uncertain near-45-degree fit more visible.
+ let scale=min(f32(params[6u])/f32(params[4u]),f32(params[7u])/f32(params[5u]));
+ let taper=1.0-0.75*smoothstep(2.0,2.75,scale)*smoothstep(0.90,1.0,tilt);
+ return vec3(normal,confidence*axis*taper);
+}
+
+// The longest radius is 2.3 source pixels, so offsets [-2, 3] cover every cell phase.
+fn aperture_polar(origin: vec2<i32>, base: vec2<i32>, center:vec2<f32>,
+                  reference: f32, normal: vec2<f32>, confidence: f32) -> f32 {
+ let rn=1.0;
+ let rt=1.0+0.15*confidence;
+ let tangent=vec2(-normal.y,normal.x);
+ let table=polar_table();
+ var s=0.0;
+ var ws=0.0;
+ var pos=0.0;
+ var wp=0.0;
+ for (var j=-2; j<=3; j++) {
+  let dy=f32(j)-center.y;
+  for (var i=-2; i<=3; i++) {
+   let offset=vec2(f32(i)-center.x,dy);
+   let n=dot(offset,normal)/rn;
+   let t=dot(offset,tangent)/rt;
+   let w=polar_weight(table,n*n+t*t);
+   if w==0.0 {continue;}
+   let d=aperture_code(origin,base+vec2(i,j))-reference;
+   s+=w*d; ws+=w;
+   if w>0.0 {pos+=w*d; wp+=w;}
+  }
+ }
+ let middle=reference+pos/wp;
+ var lo=0.0;
+ var hi=0.0;
+ let cell=vec2<i32>(floor(center));
+ for (var j=-1; j<=2; j++) {
+  for (var i=-1; i<=2; i++) {
+   let tap=cell+vec2(i,j);
+   let d=vec2<f32>(tap)-center;
+   let span=(aperture_code(origin,base+tap)-middle)*antiring_fade(dot(d,d));
+   lo=min(lo,span); hi=max(hi,span);
+  }
+ }
+ let raw=reference+s/ws;
+ return mix(raw,clamp(raw,middle+lo,middle+hi),bitcast<f32>(params[13u]));
+}
+
+fn aperture_gain(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>,
+                    rgb: vec3<f32>, isotropic: f32) -> f32 {
+ let minimum=min(rgb.x,min(rgb.y,rgb.z));
+ let maximum=max(rgb.x,max(rgb.y,rgb.z));
+ let middle=aperture_luma(rgb);
+ // Discard inputs that need the existing signed/unclamped range.
+ let fade=min(smoothstep(0.0,2.0/219.0,minimum),
+              smoothstep(0.0,2.0/219.0,1.0-maximum));
+ if fade==0.0 || middle<=0.0 {return 1.0;}
+ var low=0.0;
+ var high=0.0;
+ for (var j=0; j<=1; j++) {
+  let v=select(1.0-phase.y,phase.y,j==1);
+  for (var i=0; i<=1; i++) {
+   let u=select(1.0-phase.x,phase.x,i==1);
+   let d=1.0-u*v;
+   // At a cell seam the leaving and entering corners have exactly zero capacity.
+   let effect=(aperture_code(origin,base+vec2(i,j))-middle)*(1.0-d*d*d);
+   low=min(low,effect);
+   high=max(high,effect);
+  }
+ }
+ // A zero local envelope permits no change, independent of the fitted direction.
+ if low==0.0 && high==0.0 {return 1.0;}
+ let orientation=aperture_orientation(origin,base,phase);
+ if orientation.z==0.0 {return 1.0;}
+ let reference=aperture_code(origin,base);
+ let proposal=aperture_polar(origin,base,phase,reference,
+                              orientation.xy,orientation.z)-isotropic;
+ let delta=clamp(fade*proposal,low,high);
+ if delta==0.0 {return 1.0;}
+ return clamp(1.0+delta/middle,0.0,1.0/maximum);
+}
+
+fn aperture_enabled() -> bool {
+ // params[277] is the target transfer from the color-encode plan.
+ let transfer_out=params[277u];
+ // The correction must precede only an identity tone curve plus clipping.
+ let tone_is_clamp=params[50u]==0u && params[196u]==0u && params[195u]==params[197u];
+ return params[232u]==3u && params[66u]!=0u && transfer_out!=16u && transfer_out!=18u &&
+        tone_is_clamp;
+}
+
 // Every invocation reaches the barrier; only polar groups load.
 fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
  if params[16u]!=0u {
   let origin=polar_rgb_origin(gid);
   for(var i=local;i<256u;i+=64u) {
    let at=vec2<i32>(clamp(origin.x+i32(i%16u),0,i32(params[4u])-1),clamp(origin.y+i32(i/16u),0,i32(params[5u])-1));
-   polar_tile[i]=vec4(domain_forward(textureLoad(rgb_input,at,0).rgb),0.0);
+   let rgb=domain_forward(textureLoad(rgb_input,at,0).rgb);
+   polar_tile[i]=vec4(rgb,select(0.0,aperture_luma(rgb),aperture_enabled()));
   }
  }
  workgroupBarrier();
@@ -624,15 +753,41 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let result=reference+sum/total;
  // Only offsets -1..=2 lie within the fade's outer radius (< 2).
  let mean=reference+lobe_sum/lobe_total;var below=vec3<f32>(0.0);var above=vec3<f32>(0.0);
+ let enabled=aperture_enabled();
+ var luma_below=0.0; var luma_above=0.0;
  for(var j=2;j<6;j++) {
   let dy=f32(j-3)-cy.y;
   for(var i=2;i<6;i++) {
    let dx=f32(i-3)-cx.y;let fade=antiring_fade(dx*dx+dy*dy);
    let d=polar_rgb_at(origin,bx+i-3,by+j-3)-mean;
    below=max(below,-d*fade);above=max(above,d*fade);
+   if enabled {
+    let y=aperture_luma(d)*fade;
+    luma_below=max(luma_below,-y); luma_above=max(luma_above,y);
+   }
   }
  }
- return domain_inverse(mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u])));
+ let amount=bitcast<f32>(params[13u]);
+ let rgb=mix(result,clamp(result,mean-below,mean+above),amount);
+ if !enabled {return domain_inverse(rgb);}
+ let raw=aperture_luma(result); let y=aperture_luma(mean);
+ let middle=mix(raw,clamp(raw,y-luma_below,y+luma_above),amount);
+ let gain=aperture_gain(origin,vec2(bx,by),vec2(cx.y,cy.y),rgb,middle);
+ let original=domain_inverse(rgb);
+ if gain==1.0 {return original;}
+ // Gamut conversion can clip a channel even when every source channel was in range.
+ let white=bitcast<f32>(params[197u]);
+ let low=min(original.x,min(original.y,original.z));
+ let high=max(original.x,max(original.y,original.z));
+ if low<=0.0 || high>=white {return original;}
+ // A shared encoded gain becomes a shared linear gain after gamma and the matrix.
+ let linear_gain=pow(gain,2.4);
+ let room=white-high;
+ let inside=min(smoothstep(0.0,white*0.0078125,low),
+                smoothstep(0.0,white*0.0078125,room));
+ // Fade the shared change, then fit its positive part into target headroom.
+ let change=min(inside*(linear_gain-1.0),room/high);
+ return original*(1.0+change);
 }
 // 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
 // after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.

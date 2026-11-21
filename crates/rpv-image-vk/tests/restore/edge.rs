@@ -552,3 +552,52 @@ fn edge_off_keeps_the_legacy_bytes_and_cost_is_recorded() {
 fn fixture_planes(extent: [u32; 2]) -> ([Vec<f64>; 3], Vec<u8>) {
     super::fixture(extent, 8)
 }
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn polar_aperture_preserves_gamut_boundaries_and_corrects_interior_edges() {
+    let Some(ctx) = guarded_device(
+        "edge::polar_aperture_preserves_gamut_boundaries_and_corrects_interior_edges",
+    ) else {
+        return;
+    };
+    let extent = [16, 16];
+    let canvas = [32, 32];
+    let mut state = settings(extent, 8, false);
+    state.source.packing = Packing::Planar;
+    state.source.subsampling = [0, 0];
+    state.color.range = rpv_image::Range::Full;
+    state.color.primaries = 9;
+    state.color.matrix = 9;
+    state.color.transfer = 14;
+    state.output = canvas;
+    state.canvas = canvas;
+    state.tone_domain = ToneDomain::Ipt;
+
+    // BT.2020 steps straddle the BT.709 red ceiling, blue floor, and interior gamut.
+    for (edge, [dark, light, cb, cr], [x, y], expected) in [
+        (
+            "red ceiling",
+            [105, 180, 148, 176],
+            [16, 16],
+            [255, 95, 193],
+        ),
+        ("blue floor", [44, 111, 107, 122], [29, 2], [22, 54, 0]),
+        ("interior", [74, 147, 125, 139], [16, 16], [139, 104, 106]),
+    ] {
+        let mut bytes: Vec<u8> = (0..256)
+            .map(|i| if i % 16 + i / 16 < 16 { dark } else { light })
+            .collect();
+        bytes.extend([cb; 256]);
+        bytes.extend([cr; 256]);
+        let drawn = draw(ctx.clone(), state.clone(), &bytes, 1);
+        let offset = 4 * (x + y * 32);
+        let actual = &drawn.encoded[offset..offset + 3];
+        let preserved = actual.iter().zip(expected).all(|(&a, e)| {
+            let tolerance = u8::from(e != 0 && e != u8::MAX);
+            a.abs_diff(e) <= tolerance
+        });
+        assert!(preserved, "{edge}: expected {expected:?}, got {actual:?}");
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
