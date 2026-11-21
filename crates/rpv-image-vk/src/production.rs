@@ -9,6 +9,8 @@ use std::sync::Arc;
 const COMPRESSION_WORD: usize = 832;
 /// Eight floor words of the grain guard, in a gap of the legacy parameter block that no stage uses.
 const GUARD_FLOOR: usize = 296;
+const ANIME_SOURCE_DETAIL: usize = 304;
+const ANIME_COMPRESSION: usize = 305;
 const GRAIN_PARAMS: usize = 840;
 const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
 pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
@@ -172,6 +174,191 @@ pub enum Input<'a> {
     Cpu(&'a [u8]),
     Gpu(SourceViews),
 }
+/// Compiled compute pipelines and layouts. Preparing them allocates no frame buffers.
+pub struct PreparedShaders {
+    owner: Arc<dyn DeviceOwner>,
+    settings: crate::graph::Settings,
+    descriptor_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 18],
+}
+impl PreparedShaders {
+    fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
+        Self {
+            owner,
+            settings: settings.clone(),
+            descriptor_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 18],
+        }
+    }
+    pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
+        owner.check()?;
+        let mut shaders = Self::empty(owner, settings);
+        shaders.compile()?;
+        Ok(shaders)
+    }
+    fn compile(&mut self) -> Result<()> {
+        let d = self.owner.device();
+        let bindings: Vec<_> = (0..13)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_count(1)
+                    .descriptor_type(match i {
+                        0 | 6..=12 => vk::DescriptorType::STORAGE_BUFFER,
+                        5 => vk::DescriptorType::STORAGE_IMAGE,
+                        _ => vk::DescriptorType::SAMPLED_IMAGE,
+                    })
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        unsafe {
+            self.descriptor_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            self.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[self.descriptor_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(16)]),
+                None,
+            )?;
+            macro_rules! shader {
+                ($name:expr) => {
+                    if self.owner.fma32_enabled() {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv")).as_slice()
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
+                    }
+                };
+            }
+            // SMPTE 240M (code 7) decodes exactly as BT.709 (code 1), as the CPU reference.
+            let transfer = match self.settings.color.transfer {
+                7 => 1,
+                code => code,
+            };
+            let conversion = match transfer {
+                1 => shader!("production-convert-1"),
+                4 => shader!("production-convert-4"),
+                5 => shader!("production-convert-5"),
+                6 => shader!("production-convert-6"),
+                8 => shader!("production-convert-8"),
+                13 => shader!("production-convert-13"),
+                14 => shader!("production-convert-14"),
+                15 => shader!("production-convert-15"),
+                16 => shader!("production-convert-16"),
+                18 => shader!("production-convert-18"),
+                _ => return Err(Error::Invalid("unsupported transfer")),
+            };
+            let encode = if self.settings.target.bit_depth <= 8 {
+                shader!("production-encode-8")
+            } else {
+                shader!("production-encode-16")
+            };
+            macro_rules! convert_2x {
+                ($($t:literal),*) => {
+                    match transfer {
+                        $($t => if self.settings.neural {
+                            shader!(concat!("production-neural-convert-", $t))
+                        } else {
+                            shader!(concat!("production-edge-convert-", $t))
+                        },)*
+                        _ => return Err(Error::Invalid("unsupported transfer")),
+                    }
+                };
+            }
+            let edge_convert = if self.settings.edge {
+                Some(convert_2x!(1, 4, 5, 6, 8, 13, 14, 15))
+            } else {
+                None
+            };
+            let edge_luma = (self.settings.edge && !self.settings.neural)
+                .then(|| shader!("production-pass-13"));
+            let neural_pre = self.settings.neural.then(|| shader!("production-pass-15"));
+            let neural_post = (self.settings.neural && !self.settings.edge)
+                .then(|| shader!("production-pass-16"));
+            let guard = self.settings.guard.then(|| shader!("production-pass-17"));
+            let jobs: Vec<(usize, &[u8])> = [
+                conversion,
+                shader!("production-pass-1"),
+                shader!("production-pass-2"),
+                shader!("production-pass-3"),
+                encode,
+                shader!("production-pass-5"),
+                shader!("production-pass-6"),
+                shader!("production-pass-7"),
+                shader!("production-pass-8"),
+                shader!("production-pass-9"),
+                shader!("production-pass-10"),
+                shader!("production-pass-11"),
+                shader!("production-pass-12"),
+            ]
+            .into_iter()
+            .map(Some)
+            .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
+            .enumerate()
+            .filter_map(|(index, bytes)| Some((index, bytes?)))
+            .collect();
+            let layout = self.layout;
+            // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
+            // cache no parameter needs host synchronization: the passes compile in parallel.
+            let built = build_concurrently(
+                &jobs,
+                |(_, bytes)| {
+                    let words =
+                        ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
+                    let shader = d.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                        None,
+                    )?;
+                    let result = d.create_compute_pipelines(
+                        vk::PipelineCache::null(),
+                        &[vk::ComputePipelineCreateInfo::default()
+                            .layout(layout)
+                            .stage(
+                                vk::PipelineShaderStageCreateInfo::default()
+                                    .stage(vk::ShaderStageFlags::COMPUTE)
+                                    .module(shader)
+                                    .name(c"main"),
+                            )],
+                        None,
+                    );
+                    d.destroy_shader_module(shader, None);
+                    match result {
+                        Ok(p) => Ok(p[0]),
+                        Err((partial, e)) => {
+                            for p in partial {
+                                d.destroy_pipeline(p, None);
+                            }
+                            Err(e.into())
+                        }
+                    }
+                },
+                |pipeline| d.destroy_pipeline(pipeline, None),
+            )?;
+            for (&(index, _), pipeline) in jobs.iter().zip(built) {
+                self.pipelines[index] = pipeline;
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for PreparedShaders {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for p in self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+        }
+    }
+}
+
 /// Geometry is immutable after validation.
 /// ```compile_fail
 /// fn mutate(p: &mut rpv_image_vk::production::Pipeline) {
@@ -183,9 +370,7 @@ pub struct Pipeline {
     plan: Plan,
     images: Vec<Image>,
     buffers: Vec<Buffer>,
-    descriptor_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 18],
+    shaders: PreparedShaders,
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     params: Vec<u32>,
@@ -226,6 +411,23 @@ impl Pipeline {
         upload_capacity: u64,
         budget: u64,
     ) -> Result<Self> {
+        Self::build(owner, plan, upload_capacity, budget, None)
+    }
+    pub fn with_prepared_shaders(
+        owner: Arc<dyn DeviceOwner>,
+        plan: Plan,
+        upload_capacity: u64,
+        shaders: Option<PreparedShaders>,
+    ) -> Result<Self> {
+        Self::build(owner, plan, upload_capacity, BUDGET, shaders)
+    }
+    fn build(
+        owner: Arc<dyn DeviceOwner>,
+        plan: Plan,
+        upload_capacity: u64,
+        budget: u64,
+        shaders: Option<PreparedShaders>,
+    ) -> Result<Self> {
         if budget == 0 || budget > BUDGET {
             return Err(Error::Invalid("production external allocation budget"));
         }
@@ -239,14 +441,19 @@ impl Pipeline {
             return Err(Error::Invalid("production allocation budget"));
         }
         let parameter_count = parameter_count(plan.settings.source.extent);
+        let shaders = shaders
+            .filter(|compiled| {
+                compiled.settings == *plan.settings()
+                    && compiled.owner.device().handle() == owner.device().handle()
+                    && compiled.owner.fma32_enabled() == owner.fma32_enabled()
+            })
+            .unwrap_or_else(|| PreparedShaders::empty(owner.clone(), plan.settings()));
         let mut out = Self {
             owner,
             plan,
             images: vec![],
             buffers: vec![],
-            descriptor_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 18],
+            shaders,
             pool: vk::DescriptorPool::null(),
             sets: vec![],
             params: vec![0; parameter_count],
@@ -443,7 +650,10 @@ impl Pipeline {
         }
         out.write(0, bytemap(&out.params).as_slice())?;
         out.write(1, bytemap(&tables).as_slice())?;
-        out.create_pipelines()?;
+        if out.shaders.layout == vk::PipelineLayout::null() {
+            out.shaders.compile()?;
+        }
+        out.create_descriptors()?;
         Ok(out)
     }
     fn reserve(&mut self, bytes: u64) -> Result<()> {
@@ -660,154 +870,9 @@ impl Pipeline {
         }
         Ok(())
     }
-    fn create_pipelines(&mut self) -> Result<()> {
+    fn create_descriptors(&mut self) -> Result<()> {
         let d = self.owner.device();
-        let bindings: Vec<_> = (0..13)
-            .map(|i| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
-                    .descriptor_count(1)
-                    .descriptor_type(match i {
-                        0 | 6..=12 => vk::DescriptorType::STORAGE_BUFFER,
-                        5 => vk::DescriptorType::STORAGE_IMAGE,
-                        _ => vk::DescriptorType::SAMPLED_IMAGE,
-                    })
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            })
-            .collect();
         unsafe {
-            self.descriptor_layout = d.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            self.layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&[self.descriptor_layout])
-                    .push_constant_ranges(&[vk::PushConstantRange::default()
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                        .size(16)]),
-                None,
-            )?;
-            macro_rules! shader {
-                ($name:expr) => {
-                    if self.owner.fma32_enabled() {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv")).as_slice()
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
-                    }
-                };
-            }
-            // SMPTE 240M (code 7) decodes exactly as BT.709 (code 1), as the CPU reference.
-            let transfer = match self.plan.settings.color.transfer {
-                7 => 1,
-                code => code,
-            };
-            let conversion = match transfer {
-                1 => shader!("production-convert-1"),
-                4 => shader!("production-convert-4"),
-                5 => shader!("production-convert-5"),
-                6 => shader!("production-convert-6"),
-                8 => shader!("production-convert-8"),
-                13 => shader!("production-convert-13"),
-                14 => shader!("production-convert-14"),
-                15 => shader!("production-convert-15"),
-                16 => shader!("production-convert-16"),
-                18 => shader!("production-convert-18"),
-                _ => return Err(Error::Invalid("unsupported transfer")),
-            };
-            let encode = if self.plan.settings.target.bit_depth <= 8 {
-                shader!("production-encode-8")
-            } else {
-                shader!("production-encode-16")
-            };
-            macro_rules! convert_2x {
-                ($($t:literal),*) => {
-                    match transfer {
-                        $($t => if self.plan.neural() {
-                            shader!(concat!("production-neural-convert-", $t))
-                        } else {
-                            shader!(concat!("production-edge-convert-", $t))
-                        },)*
-                        _ => return Err(Error::Invalid("unsupported transfer")),
-                    }
-                };
-            }
-            let edge_convert = if self.plan.edge() {
-                Some(convert_2x!(1, 4, 5, 6, 8, 13, 14, 15))
-            } else {
-                None
-            };
-            let edge_luma =
-                (self.plan.edge() && !self.plan.neural()).then(|| shader!("production-pass-13"));
-            let neural_pre = self.plan.neural().then(|| shader!("production-pass-15"));
-            let neural_post =
-                (self.plan.neural() && !self.plan.edge()).then(|| shader!("production-pass-16"));
-            let guard = self
-                .plan
-                .settings
-                .guard
-                .then(|| shader!("production-pass-17"));
-            let jobs: Vec<(usize, &[u8])> = [
-                conversion,
-                shader!("production-pass-1"),
-                shader!("production-pass-2"),
-                shader!("production-pass-3"),
-                encode,
-                shader!("production-pass-5"),
-                shader!("production-pass-6"),
-                shader!("production-pass-7"),
-                shader!("production-pass-8"),
-                shader!("production-pass-9"),
-                shader!("production-pass-10"),
-                shader!("production-pass-11"),
-                shader!("production-pass-12"),
-            ]
-            .into_iter()
-            .map(Some)
-            .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
-            .enumerate()
-            .filter_map(|(index, bytes)| Some((index, bytes?)))
-            .collect();
-            let layout = self.layout;
-            // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
-            // cache no parameter needs host synchronization: the passes compile in parallel.
-            let built = build_concurrently(
-                &jobs,
-                |(_, bytes)| {
-                    let words =
-                        ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
-                    let shader = d.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&words),
-                        None,
-                    )?;
-                    let result = d.create_compute_pipelines(
-                        vk::PipelineCache::null(),
-                        &[vk::ComputePipelineCreateInfo::default()
-                            .layout(layout)
-                            .stage(
-                                vk::PipelineShaderStageCreateInfo::default()
-                                    .stage(vk::ShaderStageFlags::COMPUTE)
-                                    .module(shader)
-                                    .name(c"main"),
-                            )],
-                        None,
-                    );
-                    d.destroy_shader_module(shader, None);
-                    match result {
-                        Ok(p) => Ok(p[0]),
-                        Err((partial, e)) => {
-                            for p in partial {
-                                d.destroy_pipeline(p, None);
-                            }
-                            Err(e.into())
-                        }
-                    }
-                },
-                |pipeline| d.destroy_pipeline(pipeline, None),
-            )?;
-            for (&(index, _), pipeline) in jobs.iter().zip(built) {
-                self.pipelines[index] = pipeline;
-            }
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -828,7 +893,7 @@ impl Pipeline {
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.descriptor_layout; 19]),
+                    .set_layouts(&[self.shaders.descriptor_layout; 19]),
             )?;
         }
         Ok(())
@@ -991,6 +1056,9 @@ impl Pipeline {
         delta_seconds: f64,
     ) {
         let strength = self.compression.update(source_id, quantizer, delta_seconds);
+        if self.params[ANIME_SOURCE_DETAIL] == 1 {
+            self.params[ANIME_COMPRESSION] = (strength as f32).to_bits();
+        }
         self.params[COMPRESSION_WORD] = (strength as f32).to_bits();
         self.params[COMPRESSION_WORD + 1] = (quantizer.map_or(0.0, |q| q.step) as f32).to_bits();
         self.params[COMPRESSION_WORD + 2] = u32::from(quantizer.is_some());
@@ -1036,7 +1104,10 @@ impl Pipeline {
     }
     /// Like the contour: independent of the quantizer, so it runs at zero strength too.
     fn denoise_active(&self) -> bool {
-        self.plan.settings.denoise && self.plan.restore_bytes() != 0
+        self.plan.settings.denoise && self.plan.restore_bytes() != 0 && !self.anime_detail_active()
+    }
+    fn anime_detail_active(&self) -> bool {
+        self.params[ANIME_SOURCE_DETAIL] == 1 && self.neural_on()
     }
     /// The grain guard needs a measured floor and an earlier luma stage in this very frame:
     /// the decoded picture alone has nothing to be guarded against.
@@ -1063,6 +1134,7 @@ impl Pipeline {
     }
     fn restore_flags(&mut self) {
         let active = self.restore_active();
+        let preserve_anime = self.anime_detail_active();
         let s = self.plan.settings.source;
         self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
             | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
@@ -1098,7 +1170,8 @@ impl Pipeline {
         // Bit 0: a compact luma stage precedes deband (contour, noise reducer or guard); bit 2
         // is the region of the one nearest to it. Bits 4 and 5 serve the stages after the
         // contour: its own region and whether it ran. Bits 6 and 7 do the same for the noise
-        // reducer, which the guard reads.
+        // reducer, which the guard reads. Bit 8 preserves the source chroma whenever the
+        // anime network actually supplies the picture.
         let last = if stages[3] {
             3
         } else if stages[2] {
@@ -1113,7 +1186,8 @@ impl Pipeline {
             | (region(1) << 4)
             | (u32::from(stages[1]) << 5)
             | (region(2) << 6)
-            | (u32::from(stages[2]) << 7);
+            | (u32::from(stages[2]) << 7)
+            | (u32::from(preserve_anime) << 8);
     }
     fn descriptors(&self) {
         let dummy = self.images[0].view;
@@ -1377,6 +1451,11 @@ impl Pipeline {
         self.neural_valid = None;
         self.neural_pending = None;
         Ok(())
+    }
+    /// Selects source color and texture preservation for the 1x anime network.
+    /// Call before preparing the first frame.
+    pub fn preserve_anime_source_detail(&mut self) {
+        self.params[ANIME_SOURCE_DETAIL] = u32::from(self.plan.neural() && !self.plan.neural_2x());
     }
     /// Steps of the attached network (0 without one).
     pub fn neural_steps(&self) -> usize {
@@ -1774,12 +1853,12 @@ impl Pipeline {
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipelines[mode as usize],
+                self.shaders.pipelines[mode as usize],
             );
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.layout,
+                self.shaders.layout,
                 0,
                 &[set],
                 &[],
@@ -1787,7 +1866,7 @@ impl Pipeline {
             let push = [mode, extent[0], extent[1], 0];
             d.cmd_push_constants(
                 cb,
-                self.layout,
+                self.shaders.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 &bytemap(&push),
@@ -1945,11 +2024,6 @@ impl Drop for Pipeline {
             // the device alive; destruction does not insert a wait into presentation.
             let d = self.owner.device();
             d.destroy_descriptor_pool(self.pool, None);
-            for p in self.pipelines {
-                d.destroy_pipeline(p, None);
-            }
-            d.destroy_pipeline_layout(self.layout, None);
-            d.destroy_descriptor_set_layout(self.descriptor_layout, None);
             for b in self.buffers.drain(..) {
                 d.destroy_buffer(b.handle, None);
                 if b.owns_memory {
@@ -2092,13 +2166,11 @@ mod tests {
             })
             .collect();
         let pipeline = ManuallyDrop::new(Pipeline {
+            shaders: PreparedShaders::empty(owner.clone(), plan.settings()),
             owner: owner.clone(),
             plan,
             images,
             buffers: vec![],
-            descriptor_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 18],
             pool: vk::DescriptorPool::null(),
             sets: vec![vk::DescriptorSet::null(); 19],
             params: vec![],
@@ -2122,7 +2194,7 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 836];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for deband in [false, true] {
@@ -2168,7 +2240,7 @@ mod tests {
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for q in [
@@ -2206,7 +2278,7 @@ mod tests {
         };
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for (clean, deband) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -2259,7 +2331,7 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for mask in 0..8_u32 {
@@ -2342,7 +2414,7 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let q = Some(rpv_image::restore::level::Quantizer::h26x(
@@ -2452,7 +2524,7 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let mut s = p.plan.settings.clone();
@@ -2689,7 +2761,7 @@ mod tests {
     fn each_pass_binds_its_specialized_pipeline() {
         use ash::vk::Handle;
         let (_, mut pipeline) = fixture();
-        for (i, slot) in pipeline.pipelines.iter_mut().enumerate() {
+        for (i, slot) in pipeline.shaders.pipelines.iter_mut().enumerate() {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
@@ -2709,7 +2781,7 @@ mod tests {
     fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, pipeline) in p.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|v| v.borrow_mut().clear());

@@ -9,8 +9,8 @@ use rpv::{
 };
 use rpv_image_vk::{
     Result as ImageResult,
-    graph::Plan,
-    production::{DeviceOwner, Input, NeuralNet, Pipeline, SourceViews},
+    graph::{Plan, Settings},
+    production::{DeviceOwner, Input, NeuralNet, Pipeline, PreparedShaders, SourceViews},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool);
@@ -66,6 +66,8 @@ pub(super) struct NeuralState {
     /// The scan's verdict on the file, latched: unknown until it answers, then it stays.
     content: ContentLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
+    /// The 1x anime shaders compiled by the plan worker.
+    prepared: Option<PreparedShaders>,
     /// The cost entry the plan above was made from, when it came from the cache: removed if the
     /// plan proves wrong for the file, so the next open measures again.
     cost_entry: Option<std::path::PathBuf>,
@@ -394,13 +396,15 @@ struct Done {
     outcome: Result<(rpv_nn::Plan, Vec<f64>), String>,
     /// The cache entry the costs were taken from (none when they were measured).
     cost_entry: Option<std::path::PathBuf>,
+    prepared: Option<PreparedShaders>,
 }
 struct Job {
     net: Net,
     extent: [u32; 2],
-    done: std::sync::mpsc::Receiver<Done>,
+    done: Option<std::sync::mpsc::Receiver<Done>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<()>,
+    accept_prepared: bool,
 }
 /// A network plan with its slices.
 type SlicedPlan = (Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>);
@@ -419,6 +423,7 @@ impl NeuralState {
             strength: StrengthLatch::default(),
             content: ContentLatch::default(),
             plans: None,
+            prepared: None,
             cost_entry: None,
             cuts: vec![],
             base: (0, 0),
@@ -454,6 +459,19 @@ impl NeuralState {
             }
         }
     }
+    fn discard_prepared(&mut self) {
+        self.prepared = None;
+        if let Some(job) = &mut self.job {
+            job.accept_prepared = false;
+        }
+    }
+    fn cancel_plan(&mut self) {
+        self.discard_prepared();
+        if let Some(job) = &mut self.job {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            job.done.take();
+        }
+    }
     /// Waits for the worker, if any, and drops what it made; the device must still be alive.
     pub(super) fn finish(&mut self) {
         if let Some(job) = self.job.take() {
@@ -465,6 +483,7 @@ impl NeuralState {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
         }
+        self.prepared.take();
     }
 }
 /// The plan, the way a worker makes it: the device check the first time, the memory, and the
@@ -480,6 +499,7 @@ struct Request {
     check_device: bool,
     /// Where the costs of a plan are kept and under which key; none: measure every time.
     costs: Option<(plan_cost::Cache, plan_cost::Key)>,
+    prepare_render: Option<Settings>,
 }
 fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     use std::sync::atomic::Ordering::Relaxed;
@@ -501,6 +521,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
                 device_ok,
                 outcome: Err(format!("network off, {e}")),
                 cost_entry: None,
+                prepared: None,
             };
         }
     }
@@ -511,7 +532,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         }
         let [w, h] = r.extent;
         let mut plan = rpv_nn::Plan::new(
-            owner,
+            owner.clone(),
             &r.model,
             r.extent,
             rpv_nn::Precision::Int8,
@@ -571,10 +592,17 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         store(&counts, &costs);
         Ok((plan, costs))
     })();
+    let prepared = r.prepare_render.and_then(|settings| {
+        if outcome.is_err() || stop.load(Relaxed) {
+            return None;
+        }
+        PreparedShaders::new(owner, &settings).ok()
+    });
     Done {
         device_ok,
         outcome,
         cost_entry,
+        prepared,
     }
 }
 /// One plan shared by every pipeline built over the same source extent.
@@ -618,16 +646,21 @@ impl Quality {
         upload: u64,
         fma_enabled: bool,
         int8_enabled: bool,
-        net: Option<SlicedPlan>,
+        net: Option<(Net, SlicedPlan)>,
+        prepared: Option<PreparedShaders>,
     ) -> ImageResult<Self> {
-        let mut pipeline = Pipeline::new(
+        let mut pipeline = Pipeline::with_prepared_shaders(
             Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
             Plan::new(key.settings.clone(), upload)?,
             upload,
+            prepared,
         )?;
         let mut slicer = None;
-        if let Some((net, cuts)) = net.filter(|_| key.settings.neural) {
+        if let Some((kind, (net, cuts))) = net.filter(|_| key.settings.neural) {
             pipeline.attach_neural(Box::new(SharedPlan(net)))?;
+            if kind == Net::Restore1xAnime {
+                pipeline.preserve_anime_source_detail();
+            }
             pipeline.enable_slicing()?;
             slicer = Some(Scheduler::new(cuts));
         }
@@ -649,7 +682,13 @@ impl Gpu {
         let Some(job) = self.quality_neural.job.as_ref() else {
             return;
         };
-        let got = match job.done.try_recv() {
+        let Some(done) = job.done.as_ref() else {
+            if job.thread.is_finished() {
+                let _ = self.quality_neural.job.take().unwrap().thread.join();
+            }
+            return;
+        };
+        let got = match done.try_recv() {
             Ok(d) => Some(d),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
@@ -698,6 +737,7 @@ impl Gpu {
                 );
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
+                self.quality_neural.prepared = done.prepared.filter(|_| job.accept_prepared);
                 self.quality_neural.cuts = cuts;
                 self.quality_neural.cost_entry = done.cost_entry;
             }
@@ -706,7 +746,7 @@ impl Gpu {
     }
     /// Starts the worker for the plan the picture wants, once the pipeline that may hold the
     /// previous plan is gone (its memory goes first). Nothing here waits.
-    fn neural_pump(&mut self) {
+    fn neural_pump(&mut self, key: &Key) {
         // One worker measures on the queue at a time: this one waits for the paired build.
         if self.quality_neural.job.is_some() || self.quality_neural.paired_job.is_some() {
             return;
@@ -728,6 +768,7 @@ impl Gpu {
             return;
         };
         self.quality_neural.plans = None;
+        self.quality_neural.prepared = None;
         let timestamp_bits = self.timestamp_bits();
         let costs = self.cost_key(neural::net_hash(net), extent, false);
         let request = Request {
@@ -740,6 +781,12 @@ impl Gpu {
             extent,
             check_device: self.quality_neural.device_ok.is_none(),
             costs,
+            prepare_render: (net == Net::Restore1xAnime)
+                .then(|| {
+                    let mut key = key.clone();
+                    key.set_neural(true, false).then_some(key.settings)
+                })
+                .flatten(),
         };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -753,9 +800,10 @@ impl Gpu {
                 self.quality_neural.job = Some(Job {
                     net,
                     extent,
-                    done,
+                    done: Some(done),
                     stop,
                     thread,
+                    accept_prepared: true,
                 });
             }
             Err(e) => {
@@ -908,6 +956,7 @@ impl Gpu {
     }
     /// A file was closed: what was refused for being too slow for it is tried again.
     pub fn neural_new_file(&mut self) {
+        self.quality_neural.discard_prepared();
         self.quality_neural.slow.clear();
         self.quality_neural.strength.reset();
         self.quality_neural.content.reset();
@@ -1842,6 +1891,7 @@ impl Gpu {
         self.wait_slices();
         self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
+        self.quality_neural.cancel_plan();
         self.quality_enabled = false;
         self.subtitles.take();
         self.destroy_osd();
@@ -1986,7 +2036,7 @@ impl Gpu {
                             // Not enough memory: this picture takes the classic path.
                             key.set_neural(false, false);
                         }
-                        plan
+                        plan.map(|plan| (n, plan))
                     }
                     None => None,
                 };
@@ -2003,6 +2053,7 @@ impl Gpu {
                     self.quality.as_ref().map(|q| q.pipeline.settings().source),
                     std::time::Instant::now(),
                 );
+                let mut prepared = self.quality_neural.prepared.take();
                 let built = build_settled(
                     &mut key,
                     wanted_net,
@@ -2017,6 +2068,7 @@ impl Gpu {
                                 fma_enabled,
                                 int8_enabled,
                                 net.clone().filter(|_| with_net),
+                                if with_net { prepared.take() } else { None },
                             )
                         })
                     },
@@ -2126,7 +2178,7 @@ impl Gpu {
                 self.uploaded_bytes += bytes.len() as u64;
             }
         }
-        self.neural_pump();
+        self.neural_pump(&key);
         self.start_ahead();
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;

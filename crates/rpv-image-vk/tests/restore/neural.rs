@@ -332,6 +332,103 @@ fn neural_1x_stage_equals_the_engine_alone_on_the_lab_converted_input() {
 }
 
 #[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn anime_1x_keeps_source_chroma_and_limits_luma_changes() {
+    let Some(ctx) = guarded_device("neural::anime_1x_keeps_source_chroma_and_limits_luma_changes")
+    else {
+        return;
+    };
+    let m = model("net_C_64x48").expect("1x network fixture");
+    for depth in [8, 10] {
+        let extent = [65, 47];
+        let size = extent.map(|n| n as usize);
+        let (planes, bytes) = fixture(extent, depth);
+        let mut plain = stage(
+            &ctx,
+            &m,
+            neural_settings(extent, depth),
+            &bytes,
+            rpv_nn::Precision::Fp32,
+        );
+        let full = unpack(&plain.draw(&ctx), size);
+        let mut settings = neural_settings(extent, depth);
+        settings.denoise = true;
+        let mut anime = stage(&ctx, &m, settings, &bytes, rpv_nn::Precision::Fp32);
+        anime.pipeline.preserve_anime_source_detail();
+        anime.next_frame(1);
+        let got = unpack(&anime.draw(&ctx), size);
+        let max = ((1_u32 << depth) - 1) as f32;
+        for plane in [1, 2] {
+            for (&value, &source) in got[plane].iter().zip(&planes[plane]) {
+                assert_eq!(
+                    (value * max).round(),
+                    source as f32,
+                    "{depth}-bit plane {plane}"
+                );
+            }
+        }
+        let code = f32::from(1u16 << (depth - 8));
+        let mut network_bias = 0.0;
+        let mut anime_bias = 0.0;
+        for ((&value, &source), &network) in got[0].iter().zip(&planes[0]).zip(&full[0]) {
+            let change = value * max - source as f32;
+            // The fixture has shallow vertical bands. With no compression metadata
+            // there is no AA contribution or high-compression luma allowance.
+            assert!(change.abs() <= 4.0 * code + 0.017, "{depth}-bit luma");
+            network_bias += network * max - source as f32;
+            anime_bias += change;
+        }
+        assert!(
+            anime_bias.abs() < 0.25 * network_bias.abs(),
+            "{depth}-bit luma shift: {anime_bias} vs {network_bias}"
+        );
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn anime_1x_softens_diagonal_steps_and_leaves_straight_edges_intact() {
+    let Some(ctx) =
+        guarded_device("neural::anime_1x_softens_diagonal_steps_and_leaves_straight_edges_intact")
+    else {
+        return;
+    };
+    let m = model("net_C_64x48").expect("1x network fixture");
+    let extent = [33, 31];
+    let [w, h] = extent.map(|n| n as usize);
+    let (_, mut bytes) = fixture(extent, 8);
+    for diagonal in [false, true] {
+        for (index, luma) in bytes[..w * h].iter_mut().enumerate() {
+            let (x, y) = (index % w, index / w);
+            *luma = if x * 2 + if diagonal { y } else { 16 } >= 48 {
+                200
+            } else {
+                40
+            };
+        }
+        let settings = neural_settings(extent, 8);
+        let mut st = stage(&ctx, &m, settings, &bytes, rpv_nn::Precision::Fp32);
+        st.pipeline.preserve_anime_source_detail();
+        st.next_frame(1);
+        let got = unpack(&st.draw(&ctx), [w, h]);
+        for x in [5, 15, 16] {
+            let y = if diagonal && x == 15 { 17 } else { 16 };
+            let i = y * w + x;
+            let change = got[0][i] * 255.0 - f32::from(bytes[i]);
+            if diagonal && x == 16 {
+                assert!((-10.01..=-1.99).contains(&change), "{change}");
+            } else if diagonal && x == 15 {
+                assert!((1.99..=10.01).contains(&change), "{change}");
+            } else {
+                assert!(change.abs() <= 4.01, "{change}");
+            }
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn a_held_frame_is_not_recomputed_and_a_new_frame_is() {
     let Some(ctx) = guarded_device("neural::a_held_frame_is_not_recomputed_and_a_new_frame_is")
@@ -700,11 +797,152 @@ fn a_late_1x_frame_is_the_classic_picture() {
         &bytes,
         rpv_nn::Precision::Fp32,
     );
+    st.pipeline.preserve_anime_source_detail();
     st.pipeline.enable_slicing().unwrap();
     st.pipeline.sliced_show(false).unwrap();
     let got = picture_after(&ctx, &mut st.pipeline, canvas, None);
     assert!(got == want, "the late frame is not the key-off picture");
     assert_eq!(st.runs.get(), 0, "no network work for a late frame");
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn anime_1x_slices_keep_the_current_source_on_cpu_and_gpu() {
+    let Some(ctx) =
+        guarded_device("neural::anime_1x_slices_keep_the_current_source_on_cpu_and_gpu")
+    else {
+        return;
+    };
+    let model = model("net_C_64x48").expect("1x network fixture");
+    let extent = [33, 31];
+    for depth in [8, 10] {
+        let (_, a) = fixture(extent, depth);
+        let mut b = a.clone();
+        let change = if depth == 8 { 0x20 } else { 0x80 };
+        let high_byte = usize::from(depth > 8);
+        for value in b.iter_mut().skip(high_byte).step_by(high_byte + 1) {
+            *value ^= change;
+        }
+        let mut profile = neural_settings(extent, depth);
+        profile.denoise = true;
+        profile.deband.enabled = true;
+        profile.chroma_guided = true;
+        let quantizers = [
+            Some(restore::level::Quantizer::h26x(
+                restore::level::Codec::Hevc,
+                38,
+            )),
+            None,
+        ];
+        let grain = super::contour::grain_model();
+        let grains = [None, Some(&grain)];
+        let draw = |bytes: &[u8], id, quantizer, grain: Option<&restore::grain::Model>| {
+            let mut st = stage(
+                &ctx,
+                &model,
+                profile.clone(),
+                bytes,
+                rpv_nn::Precision::Fp32,
+            );
+            st.pipeline.preserve_anime_source_detail();
+            unsafe {
+                st.pipeline
+                    .prepare_frame(Input::Retained, id, quantizer, 0.1, grain.is_some())
+                    .unwrap();
+                st.pipeline.set_grain(true, grain, false).unwrap();
+            };
+            picture(&ctx, &mut st.pipeline, extent)
+        };
+        let want_a = draw(&a, 1, quantizers[0], grains[0]);
+        let want_b = draw(&b, 2, quantizers[1], grains[1]);
+        assert_ne!(
+            want_a,
+            draw(&a, 1, None, None),
+            "A exercises compression cleanup"
+        );
+        assert_eq!(
+            want_a,
+            draw(&a, 3, quantizers[0], grains[0]),
+            "a static picture stays static"
+        );
+        assert_ne!(want_a, want_b, "different source pictures");
+        let mut classic = profile.clone();
+        classic.neural = false;
+        let (_, want_fallback, _) = run_grained(
+            ctx.clone(),
+            classic,
+            &b,
+            2,
+            false,
+            quantizers[1],
+            (grains[1], false),
+        );
+        for native in [false, true] {
+            let images = native.then(|| {
+                [
+                    upload(ctx.clone(), &a, depth, extent),
+                    upload(ctx.clone(), &b, depth, extent),
+                ]
+            });
+            let input = |index: usize| match &images {
+                Some(images) => Input::Gpu(SourceViews {
+                    views: [
+                        images[index][0].view,
+                        images[index][1].view,
+                        images[index][1].view,
+                    ],
+                    layout: vk::ImageLayout::GENERAL,
+                }),
+                None => Input::Cpu([&a[..], &b[..]][index]),
+            };
+            let mut sliced = stage(&ctx, &model, profile.clone(), &a, rpv_nn::Precision::Fp32);
+            let p = &mut sliced.pipeline;
+            p.preserve_anime_source_detail();
+            p.enable_slicing().unwrap();
+            unsafe {
+                p.prepare_frame(input(0), 0, quantizers[0], 0.1, false)
+                    .unwrap()
+            };
+            p.sliced_show(false).unwrap();
+            picture(&ctx, p, extent);
+            for (index, quantizer) in quantizers.into_iter().enumerate() {
+                let id = index as u64 + 1;
+                let grain = grains[index];
+                unsafe { p.sliced_begin(input(index)).unwrap() };
+                let steps = p.neural_steps();
+                let middle = steps / 2;
+                assert!(middle > 0);
+                submit(&ctx, |cb| unsafe {
+                    p.sliced_record(cb, 0..middle, true).unwrap()
+                });
+                if index == 1 {
+                    // Drawing the held picture while the next source is in flight must
+                    // neither change its pixels nor clobber the rest of the next picture.
+                    assert!(picture_after(&ctx, p, extent, None) == want_a);
+                }
+                submit(&ctx, |cb| unsafe {
+                    p.sliced_record(cb, middle..steps, false).unwrap()
+                });
+                unsafe {
+                    p.prepare_frame(input(index), id, quantizer, 0.1, grain.is_some())
+                        .unwrap();
+                    p.set_grain(true, grain, false).unwrap();
+                }
+                p.sliced_show(true).unwrap();
+                let expected = [&want_a, &want_b][index];
+                assert!(&picture_after(&ctx, p, extent, Some(id)) == expected);
+                unsafe {
+                    p.prepare_frame(Input::Retained, id, quantizer, 0.1, grain.is_some())
+                        .unwrap();
+                }
+                p.sliced_show(true).unwrap();
+                assert!(&picture_after(&ctx, p, extent, None) == expected);
+            }
+            p.sliced_show(false).unwrap();
+            assert_eq!(picture_after(&ctx, p, extent, None), want_fallback);
+        }
+    }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
 

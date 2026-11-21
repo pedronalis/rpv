@@ -75,6 +75,7 @@ fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  return clamp(compact_code(plane,x,y,base),center-limit,center+limit);
 }
 fn dering_active()->bool {return (params[838u]&1u)!=0u;}
+fn anime_source_detail()->bool {return (params[838u]&256u)!=0u;}
 // Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
@@ -233,7 +234,11 @@ fn restore_random(state:ptr<function,u32>)->u32 {
  return (word>>22u)^word;
 }
 fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
- var state=at.x^(at.y*0x9e3779b9u)^params[11u]^(params[12u]*0x85ebca6bu);
+ let source_detail=anime_source_detail();
+ let position=at.x^(at.y*0x9e3779b9u);
+ let frame=params[11u]^(params[12u]*0x85ebca6bu);
+ // Stable taps avoid introducing motion in an otherwise stationary flat area.
+ var state=position^select(frame,0u,source_detail);
  let maximum=f32((1u<<params[8u])-1u);
  var res=deband_source(plane,at.x,at.y);
  let distance=((restore_random(&state)>>16u)*4096u)>>16u;
@@ -246,9 +251,16 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
   avg+=deband_source(plane,pos.x,pos.y);
  }
  avg*=0.25;
- if abs(res-avg)<=3.0*maximum/1000.0 {res=avg;}
+ if abs(res-avg)<=3.0*maximum/1000.0 {res=mix(res,avg,select(1.0,0.25,source_detail));}
  let grain=bitcast<f32>(params[42u]);
- if grain>0.0&&params[837u]==0u {let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;res+=min(abs(res),grain*maximum/1000.0)*noise;}
+ if grain>0.0&&params[837u]==0u {
+  if source_detail {
+   state=position^frame;
+   let distance_seed=restore_random(&state);let direction_seed=restore_random(&state);
+  }
+  let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;
+  res+=min(abs(res),grain*maximum/1000.0)*noise;
+ }
  return clamp(res/maximum,0.0,1.0);
 }
 // The same deband PCG sequence, deferred only for the guided path.
@@ -282,6 +294,7 @@ fn restore_planes(at:vec2<u32>) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==10u {cb=dering_source(1u,at.x,at.y)/maximum;cr=dering_source(2u,at.x,at.y)/maximum;}
   else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
   else {cb=restore_deband(1u,at,chroma);cr=restore_deband(2u,at,chroma);}
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
@@ -672,14 +685,18 @@ fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  }
  return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
 }
-// Nonnegative representation of the bounded polar baseline, range-weighted
-// continuously by restored luma. No synthetic grain participates in this guide.
+// Keep the guide independent of the neural correction when using the original chroma.
+fn chroma_guide_code(pos:vec2<u32>)->f32 {
+ if anime_source_detail() {return source_code(0u,pos.x,pos.y);}
+ return sample_code(0u,pos.x,pos.y);
+}
+// Nonnegative representation of the bounded polar baseline, continuously range-weighted.
 fn chroma_guide_at(pos:vec2<f32>)->f32 {
  let xy=clamp(pos,vec2(0.0),vec2<f32>(vec2(params[0u]-1u,params[1u]-1u)));
  let base=vec2<u32>(floor(xy));let frac=xy-vec2<f32>(base);
  let next=min(base+vec2(1u),vec2(params[0u]-1u,params[1u]-1u));
- let a=sample_code(0u,base.x,base.y);let b=sample_code(0u,next.x,base.y);
- let c=sample_code(0u,base.x,next.y);let d=sample_code(0u,next.x,next.y);
+ let a=chroma_guide_code(base);let b=chroma_guide_code(vec2(next.x,base.y));
+ let c=chroma_guide_code(vec2(base.x,next.y));let d=chroma_guide_code(next);
  return mix(mix(a,b,frac.x),mix(c,d,frac.x),frac.y);
 }
 fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
@@ -702,7 +719,7 @@ fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  var alpha=vec2(0.0);
  if extreme.x!=mean.x {alpha.x=clamp((legacy.x-mean.x)/(extreme.x-mean.x),0.0,1.0);}
  if extreme.y!=mean.y {alpha.y=clamp((legacy.y-mean.y)/(extreme.y-mean.y),0.0,1.0);}
- let guide_center=sample_code(0u,pos.x,pos.y);let sigma=4.0*f32(1u<<(params[8u]-8u));
+ let guide_center=chroma_guide_code(pos);let sigma=4.0*f32(1u<<(params[8u]-8u));
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
  var psum=vec2(0.0);var ptotal=0.0;var esum=vec2(0.0);var etotal=vec2(0.0);var extrema=vec2(0.0);var flat=true;
  for(var j=-1;j<=2;j++) {
@@ -805,15 +822,16 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    else if params[837u]!=0u {let uv=chroma_guided(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   let grain_planes=select(3,1,anime_source_detail());
    if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
-    for(var plane=0;plane<3;plane++) {
+    for(var plane=0;plane<grain_planes;plane++) {
      let original=samples[plane].x+samples[plane].y;
      let xy=select(pos/2u,pos,plane==0);
      samples[plane]=wide_add(samples[plane],wide(deferred_deband_grain(xy,original)));
     }
    }
    if params[836u]!=0u {
-    for(var plane=0;plane<3;plane++) {
+    for(var plane=0;plane<grain_planes;plane++) {
      let original=samples[plane].x+samples[plane].y;
      samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
     }
