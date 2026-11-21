@@ -373,9 +373,14 @@ impl Gpu {
             self.device.free_memory(p.staging.memory, None);
         }
     }
-    pub fn draw_video(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+    pub fn draw_video(
+        &mut self,
+        frame: &Frame,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         if self.quality_enabled {
-            return self.draw_quality(frame, overlay);
+            return self.draw_quality(frame, overlay, allow_gentle_cleanup);
         }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {

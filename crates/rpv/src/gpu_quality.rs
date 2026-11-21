@@ -1899,9 +1899,14 @@ impl Gpu {
         self.subtitle_dirty = true;
         self.overlay_dirty = true;
         self.video_pts = None;
-        self.draw_video(frame, overlay)
+        self.draw_video(frame, overlay, false)
     }
-    pub(super) fn draw_quality(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+    pub(super) fn draw_quality(
+        &mut self,
+        frame: &Frame,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
@@ -1939,6 +1944,8 @@ impl Gpu {
         // The mark arrives per file, after playback started; the edge stage it may switch on
         // is part of the graph, so this rebuilds the pipeline once.
         key.set_upscaled_master(self.quality_upscaled_master);
+        // Interpolated pictures may copy the source codec. Keep one dose for the whole mode.
+        key.restrict_gentle_cleanup(allow_gentle_cleanup);
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
@@ -2103,6 +2110,7 @@ impl Gpu {
                 }
             };
             q.pipeline.set_guard_floor(&key.grain_floor);
+            q.pipeline.set_cleanup_codec(key.metadata.cleanup_codec);
             if let Err(e) = unsafe {
                 q.pipeline.prepare_frame(
                     input,

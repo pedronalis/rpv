@@ -1890,6 +1890,7 @@ impl App {
                             .as_deref()
                             .map(|o| o.words.as_slice())
                             .or_else(|| self.preroll.then_some(warmup.as_slice())),
+                        self.settings.interp == rpv::interp::Mode::Off,
                     )
                 });
                 presentation_took = presentation_start.elapsed();
@@ -1932,7 +1933,11 @@ impl App {
                 window.set_cursor_visible(true);
             }
             let black = self.black.get_or_insert_with(black_frame);
-            gpu.draw_video(black, self.overlay.as_deref().map(|o| o.words.as_slice()))
+            gpu.draw_video(
+                black,
+                self.overlay.as_deref().map(|o| o.words.as_slice()),
+                false,
+            )
         } else {
             if let Some(min) = exact {
                 // A 23,976 frames/s source on the monotonic clock: only the driver's target times.

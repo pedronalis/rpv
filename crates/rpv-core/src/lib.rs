@@ -290,6 +290,9 @@ impl VideoFrame {
     pub fn set_container_metadata(&mut self, container: Option<video_metadata::FrameMetadata>) {
         self.metadata.container = container;
     }
+    pub fn set_cleanup_codec(&mut self, codec: Option<video_metadata::CleanupCodec>) {
+        self.metadata.cleanup_codec = codec;
+    }
     pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
         self.metadata.display_shape = shape;
     }

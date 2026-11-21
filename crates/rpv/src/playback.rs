@@ -41,6 +41,13 @@ impl Frame {
             Self::Gpu(f) => f.set_container_metadata(metadata),
         }
     }
+    fn set_cleanup_codec(&mut self, codec: Option<video_metadata::CleanupCodec>) {
+        match self {
+            Self::Cpu(f) => f.set_cleanup_codec(codec),
+            Self::Gpu(f) => f.set_cleanup_codec(codec),
+        }
+    }
+
     pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
         match self {
             Self::Cpu(f) => f.set_display_shape(shape),
@@ -648,6 +655,7 @@ impl Decoder {
         })
     }
     fn queue_video(&mut self, mut frame: Frame) {
+        frame.set_cleanup_codec(self.video.as_ref().and_then(Video::cleanup_codec));
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
         frame.set_display_shape(self.demux.display_shape(self.video_index));
         if self.video_time_base != self.time_base {

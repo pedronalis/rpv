@@ -73,6 +73,11 @@ fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
     supported && enlarged && (one_and_a_half || upscaled_master && one_and_a_fifth)
 }
 impl Key {
+    pub fn restrict_gentle_cleanup(&mut self, allowed: bool) {
+        if !allowed {
+            self.metadata.cleanup_codec = None;
+        }
+    }
     /// The 2x picture did not fit: drop the stage and keep it off for this key.
     pub fn forbid_edge(&mut self) {
         self.edge_upscale = false;
@@ -353,6 +358,27 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn changing_cleanup_scope_redraws_a_held_picture_without_rebuilding() {
+        use rpv_core::video_metadata::CleanupCodec;
+        let mut decoded = sized(PixelFormat::Yuv420p, [704, 480]);
+        decoded.set_cleanup_codec(Some(CleanupCodec::H264));
+        let frame = Frame::Cpu(decoded);
+        let mut off = request(&frame, [2560, 1440], 0).unwrap();
+        off.restrict_gentle_cleanup(true);
+        assert_eq!(off.metadata.cleanup_codec, Some(CleanupCodec::H264));
+        let mut on = request(&frame, [2560, 1440], 0).unwrap();
+        on.restrict_gentle_cleanup(false);
+        assert_eq!(on.metadata.cleanup_codec, None);
+        assert!(!on.requires_pipeline(&off.settings));
+
+        let mut cache = Cache::default();
+        cache.submitted(off.clone());
+        assert!(cache.needs_redraw(&on));
+        cache.submitted(on.clone());
+        assert!(!cache.needs_redraw(&on));
+        assert!(cache.needs_redraw(&off));
     }
     #[test]
     fn noise_reducer_and_grain_guard_stay_off_above_1080p() {

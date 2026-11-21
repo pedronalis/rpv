@@ -1,5 +1,6 @@
 //! Metadata snapshots travel with the decoded picture through reorder and copies.
 use crate::{ColorInfo, PixelFormat};
+pub use rpv_image::restore::level::Codec as CleanupCodec;
 pub use rpv_image::{ChromaLocation, Range};
 pub use rpv_image::{
     color::{ContentLight, FrameMetadata, MasteringDisplay, Origin, Tagged},
@@ -9,10 +10,12 @@ pub use rpv_image::{
 pub struct VideoMetadata {
     pub decoded: FrameMetadata,
     pub container: Option<FrameMetadata>,
-    /// Luma quantizer step read from this picture, never inferred from bitrate.
     /// This decoded picture already carries the AV1 bitstream grain.
     pub stream_grain: bool,
+    /// Luma quantizer step read from this picture, never inferred from bitrate.
     pub quantizer: Option<rpv_image::restore::level::Quantizer>,
+    /// The decoder's stream codec for cleanup, independent of optional picture quantizers.
+    pub cleanup_codec: Option<CleanupCodec>,
     /// Picture shape (width:height) the container declares for non-square pixels;
     /// None draws the stored pixels square.
     pub display_shape: Option<[u32; 2]>,
@@ -37,6 +40,7 @@ impl VideoMetadata {
             ),
             container: None,
             quantizer: None,
+            cleanup_codec: None,
             stream_grain: false,
             display_shape: None,
         }

@@ -379,6 +379,8 @@ pub struct Pipeline {
     budget: u64,
     upload_capacity: u64,
     compression: rpv_image::restore::level::State,
+    /// The current input has a codec qualified for gentler high-magnification SD cleanup.
+    gentle_cleanup_codec: bool,
     /// Per frame: the file has a measured grain model (narrower contour cleanup limits).
     dering_grain: bool,
     /// Per frame: the file's flat-area floor is not all zeros (the guard has work to do).
@@ -462,6 +464,7 @@ impl Pipeline {
             budget,
             upload_capacity,
             compression: Default::default(),
+            gentle_cleanup_codec: false,
             dering_grain: false,
             guard_floor: false,
             neural: None,
@@ -1046,6 +1049,11 @@ impl Pipeline {
         self.restore_flags();
         self.write(0, &bytemap(&self.params))
     }
+    pub fn set_cleanup_codec(&mut self, codec: Option<rpv_image::restore::level::Codec>) {
+        use rpv_image::restore::level::Codec;
+        self.gentle_cleanup_codec = matches!(codec, Some(Codec::H264 | Codec::Hevc | Codec::Vp9));
+    }
+
     pub fn compression_strength(&self) -> f64 {
         self.compression.strength()
     }
@@ -1167,7 +1175,8 @@ impl Pipeline {
         let [out_width, out_height] = settings.output;
         // The contour and noise reducer share a lighter dose when a large SD upscale
         // would magnify the loss of fine detail in their residuals.
-        let gentle = stages[1]
+        let gentle = self.gentle_cleanup_codec
+            && stages[1]
             && stages[2]
             && height <= 576
             && out_width >= 2 * width
@@ -2203,6 +2212,7 @@ mod tests {
             budget: BUDGET,
             upload_capacity: 0,
             compression: Default::default(),
+            gentle_cleanup_codec: false,
             dering_grain: false,
             guard_floor: false,
             neural: None,
@@ -2434,6 +2444,44 @@ mod tests {
         BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
+    fn unclassified_pictures_keep_full_cleanup_on_large_sd_upscales() {
+        use crate::graph::tests::settings;
+        use rpv_image::{Filter, ToneDomain};
+
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        let mut sd = settings([854, 480], [2560, 1440]);
+        sd.filter = Filter::PolarCubic;
+        sd.tone_domain = ToneDomain::Ipt;
+        sd.dering = true;
+        sd.denoise = true;
+        p.plan = Plan::new(sd, 0).unwrap();
+        p.prepare_compression(1, None, 0.0);
+        p.restore_flags();
+        assert_eq!(
+            p.params[838] & 512,
+            0,
+            "unclassified input must retain the full dose"
+        );
+
+        use rpv_image::restore::level::{Codec, Quantizer};
+        for codec in [
+            Some(Codec::Av1),
+            Some(Codec::H264),
+            Some(Codec::Hevc),
+            Some(Codec::Vp9),
+            None,
+        ] {
+            p.set_cleanup_codec(codec);
+            let light = matches!(codec, Some(Codec::H264 | Codec::Hevc | Codec::Vp9));
+            for q in [None, Some(Quantizer::h26x(Codec::H264, 27))] {
+                p.prepare_compression(2, q, 1.0 / 24.0);
+                p.restore_flags();
+                assert_eq!(p.params[838] & 512 != 0, light, "{codec:?} {q:?}");
+            }
+        }
+    }
+    #[test]
     fn gentle_cleanup_is_selected_only_for_substantial_polar_sd_upscales() {
         use crate::graph::tests::settings;
         use rpv_image::{Filter, OutputTransfer, ToneDomain};
@@ -2450,6 +2498,7 @@ mod tests {
             p.restore_flags();
             assert_eq!(p.params[838] & 512 != 0, wanted);
         };
+        p.set_cleanup_codec(Some(rpv_image::restore::level::Codec::H264));
         verify(&mut p, sd.clone(), true);
 
         let mut single = sd.clone();

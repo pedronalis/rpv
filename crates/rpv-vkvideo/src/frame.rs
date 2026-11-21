@@ -52,6 +52,9 @@ impl GpuFrame {
     ) {
         self.metadata.container = metadata;
     }
+    pub fn set_cleanup_codec(&mut self, codec: Option<rpv_core::video_metadata::CleanupCodec>) {
+        self.metadata.cleanup_codec = codec;
+    }
     pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
         self.metadata.display_shape = shape;
     }

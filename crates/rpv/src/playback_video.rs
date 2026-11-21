@@ -452,6 +452,17 @@ impl Video {
             other => other,
         }
     }
+    pub(super) fn cleanup_codec(&self) -> Option<rpv_core::video_metadata::CleanupCodec> {
+        use rpv_core::video_metadata::CleanupCodec;
+        match self.info.codec {
+            Codec::H264 => Some(CleanupCodec::H264),
+            Codec::Hevc => Some(CleanupCodec::Hevc),
+            Codec::Vp9 => Some(CleanupCodec::Vp9),
+            Codec::Av1 => Some(CleanupCodec::Av1),
+            _ => None,
+        }
+    }
+
     pub fn receive(&mut self) -> Result<Option<Frame>> {
         loop {
             let f = if let Some(f) = self.buffered.pop_front() {
