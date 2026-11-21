@@ -39,7 +39,9 @@ fn restore_denoise(at:vec2<u32>,size:vec2<u32>)->f32 {
   }
  }
  let limit=2.0*scale;
- return clamp(sum/weights,c11-limit,c11+limit)/maximum;
+ let filtered=clamp(sum/weights,c11-limit,c11+limit);
+ if gentle_sd_cleanup() {return (c11+0.75*(filtered-c11))/maximum;}
+ return filtered/maximum;
 }
 // Grain guard, matching restore/guard.rs: the change the earlier stages made is split into a
 // smooth part (Gaussian, sigma 1.5), always kept, and a fine part that passes only where the

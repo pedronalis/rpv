@@ -76,6 +76,7 @@ fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
 }
 fn dering_active()->bool {return (params[838u]&1u)!=0u;}
 fn anime_source_detail()->bool {return (params[838u]&256u)!=0u;}
+fn gentle_sd_cleanup()->bool {return (params[838u]&512u)!=0u;}
 // Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
@@ -202,6 +203,7 @@ fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
  if ((params[838u]>>1u)&1u)!=0u {dark=6.0;light=2.0;}
  let t=select(light,dark,d<0.0)*scale;
  let f=clamp((2.0*t-abs(d))/t,0.0,1.0);
+ if gentle_sd_cleanup() {return clamp(centre+0.5*d*f,0.0,maximum)/maximum;}
  return clamp(centre+d*f,0.0,maximum)/maximum;
 }
 

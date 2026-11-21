@@ -1162,6 +1162,29 @@ impl Pipeline {
             self.guard_active(),
             self.params[835] & 1 != 0,
         ];
+        let settings = &self.plan.settings;
+        let [width, height] = s.visible;
+        let [out_width, out_height] = settings.output;
+        // The contour and noise reducer share a lighter dose when a large SD upscale
+        // would magnify the loss of fine detail in their residuals.
+        let gentle = stages[1]
+            && stages[2]
+            && height <= 576
+            && out_width >= 2 * width
+            && out_height >= 2 * height
+            && !settings.edge
+            && !settings.neural
+            && self.plan.polar_scale()
+            && self.plan.polar_chroma()
+            && matches!(
+                self.plan.scale_domain(),
+                rpv_image::filter::Domain::Gamma { .. }
+            )
+            && settings.target.transfer == rpv_image::OutputTransfer::Bt1886
+            && settings.target.black_nits == 0.0
+            && settings.target.peak_nits == settings.source_peak_nits
+            && settings.tone_domain == rpv_image::ToneDomain::Ipt
+            && !settings.measure_peak;
         let count = stages.iter().filter(|on| **on).count();
         let region = |index: usize| {
             let before = stages[..index].iter().filter(|on| **on).count();
@@ -1171,7 +1194,7 @@ impl Pipeline {
         // is the region of the one nearest to it. Bits 4 and 5 serve the stages after the
         // contour: its own region and whether it ran. Bits 6 and 7 do the same for the noise
         // reducer, which the guard reads. Bit 8 preserves the source chroma whenever the
-        // anime network actually supplies the picture.
+        // anime network actually supplies the picture. Bit 9 selects the lighter dose.
         let last = if stages[3] {
             3
         } else if stages[2] {
@@ -1187,7 +1210,8 @@ impl Pipeline {
             | (u32::from(stages[1]) << 5)
             | (region(2) << 6)
             | (u32::from(stages[2]) << 7)
-            | (u32::from(preserve_anime) << 8);
+            | (u32::from(preserve_anime) << 8)
+            | (u32::from(gentle) << 9);
     }
     fn descriptors(&self) {
         let dummy = self.images[0].view;
@@ -2408,6 +2432,68 @@ mod tests {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
         BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
+    }
+    #[test]
+    fn gentle_cleanup_is_selected_only_for_substantial_polar_sd_upscales() {
+        use crate::graph::tests::settings;
+        use rpv_image::{Filter, OutputTransfer, ToneDomain};
+
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        let mut sd = settings([854, 480], [2560, 1440]);
+        sd.filter = Filter::PolarCubic;
+        sd.tone_domain = ToneDomain::Ipt;
+        sd.dering = true;
+        sd.denoise = true;
+        let verify = |p: &mut Pipeline, s, wanted| {
+            p.plan = Plan::new(s, 0).unwrap();
+            p.restore_flags();
+            assert_eq!(p.params[838] & 512 != 0, wanted);
+        };
+        verify(&mut p, sd.clone(), true);
+
+        let mut single = sd.clone();
+        single.dering = false;
+        verify(&mut p, single, false);
+        let mut single = sd.clone();
+        single.denoise = false;
+        verify(&mut p, single, false);
+        let mut disabled = sd.clone();
+        disabled.dering = false;
+        disabled.denoise = false;
+        verify(&mut p, disabled, false);
+
+        let mut native = sd.clone();
+        native.output = native.source.visible;
+        verify(&mut p, native, false);
+        let mut narrow = sd.clone();
+        narrow.output[0] = 1600;
+        verify(&mut p, narrow, false);
+        let mut downscale = sd.clone();
+        downscale.output = [640, 360];
+        verify(&mut p, downscale, false);
+        let mut hd = sd.clone();
+        hd.source.extent = [1280, 720];
+        hd.source.visible = hd.source.extent;
+        verify(&mut p, hd, false);
+
+        let mut separable = sd.clone();
+        separable.filter = Filter::CatmullRom;
+        verify(&mut p, separable, false);
+        let mut pre_enlarged = sd.clone();
+        pre_enlarged.edge = true;
+        verify(&mut p, pre_enlarged, false);
+        let mut neural = sd.clone();
+        neural.neural = true;
+        verify(&mut p, neural, false);
+        let mut hdr = sd.clone();
+        hdr.target.transfer = OutputTransfer::H273(16);
+        verify(&mut p, hdr, false);
+        let mut channel = sd.clone();
+        channel.tone_domain = ToneDomain::Channel;
+        verify(&mut p, channel, false);
+        sd.source_peak_nits = 300.0;
+        verify(&mut p, sd, false);
     }
     #[test]
     fn guard_follows_the_noise_reducer_and_needs_the_key_a_floor_and_an_earlier_luma_stage() {
