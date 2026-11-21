@@ -29,6 +29,73 @@ fn nn_pick(plane:u32,x:u32,y:u32,size:vec2<u32>)->f32 {return nn_out[(y*size.x+x
 fn anime_luma_delta(at:vec2<u32>,size:vec2<u32>,maximum:f32,source:f32)->f32 {
  return clamp(nn_pick(0u,at.x,at.y,size),0.0,1.0)*maximum-source;
 }
+// Area of the pixel on the bright side of a straight edge. Projecting a square
+// onto its normal gives a trapezoidal density with two triangular tails.
+fn edge_coverage(distance:f32,major:f32,minor:f32)->f32 {
+ let d=abs(distance);
+ let tail=max(0.0,0.5*(major+minor)-d);
+ let half=select(d/major,0.5-tail*tail/(2.0*major*minor),d>0.5*(major-minor));
+ return 0.5+sign(distance)*half;
+}
+fn anime_contour(top:vec3<f32>,middle:vec3<f32>,bottom:vec3<f32>,step:f32,compression:f32,
+                 at:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>)->f32 {
+ let lowest=min(min(top,middle),bottom);
+ let highest=max(max(top,middle),bottom);
+ let low=min(min(lowest.x,lowest.y),lowest.z);
+ let high=max(max(highest.x,highest.y),highest.z);
+ let range=high-low;
+ let normal=vec2(dot(vec3(-1.0,0.0,1.0),top+2.0*middle+bottom),dot(vec3(1.0,2.0,1.0),bottom-top));
+ let axis=abs(normal);
+ let major=max(axis.x,axis.y);
+ if range<16.0*step||major<2.0*range {return 0.0;}
+ let center=middle.y;
+ let near_end=min(center-low,high-center)/range;
+ let across=dot(axis,vec2(middle.x+middle.z,top.y+bottom.y))/(2.0*(axis.x+axis.y));
+ // Recover contrast inside soft edges. Samples on either plateau stay put.
+ // Heavy quantization spreads steps into ramps that would otherwise be sharpened.
+ let gain=0.55*(1.0-compression*compression);
+ let sharpen=clamp((center-across)*gain,-8.0*step,8.0*step)*smoothstep(0.10,0.22,near_end);
+ let diagonal=smoothstep(0.14,0.32,min(axis.x,axis.y)/major);
+ let strength=smoothstep(16.0*step,34.0*step,range)*smoothstep(2.0,2.6,major/range);
+ if diagonal==0.0||any(min(at-lo,hi-at)<vec2(2u)) {return strength*sharpen;}
+ let half=(low+high)*0.5;
+ let nearer=min(min(abs(top-half),abs(middle-half)),abs(bottom-half));
+ let soft=0.5-min(min(nearer.x,nearer.y),nearer.z)/range;
+ // A soft or noisy neighborhood is a poor fit for a single step.
+ let hard=(1.0-smoothstep(0.04,0.14,soft))*diagonal*mix(1.0,0.45,compression);
+ if hard==0.0 {return strength*sharpen;}
+ let rows=array(top,middle,bottom);
+ var last_dark=-2.0*major;
+ var first_light=2.0*major;
+ for(var y=0u;y<3u;y++) {
+  for(var x=0u;x<3u;x++) {
+   let v=rows[y][x];
+   let projection=dot(vec2(f32(x)-1.0,f32(y)-1.0),normal);
+   if v<half {last_dark=max(last_dark,projection);}
+   else {first_light=min(first_light,projection);}
+  }
+ }
+ // Only fit where the neighborhood consists of two distinct sides of one edge.
+ let separation=smoothstep(0.08*major,0.22*major,first_light-last_dark);
+ if separation==0.0 {return strength*sharpen;}
+ let edge=0.5*(last_dark+first_light);
+ // A small corner can classify like a step in 3x3. Check whether both sides
+ // continue beyond that neighborhood before assigning subpixel coverage.
+ let offsets=array(vec2(-2,0),vec2(2,0),vec2(0,-2),vec2(0,2));
+ var support=1.0;
+ for(var i=0u;i<4u;i++) {
+  let offset=offsets[i];
+  let sample=vec2<u32>(vec2<i32>(at)+offset);
+  let dark=dot(vec2<f32>(offset),normal)<edge;
+  let luma=source_code(0u,sample.x,sample.y);
+  let signed=select(luma-half,half-luma,dark);
+  support=min(support,smoothstep(0.0,0.18*range,signed));
+  if support==0.0 {return strength*sharpen;}
+ }
+ let coverage=edge_coverage(-edge,major,min(axis.x,axis.y));
+ let shift=mix(low,high,coverage)-center;
+ return strength*clamp(mix(sharpen,shift,hard*separation*support),low-center,high-center);
+}
 fn anime_luma(x:u32,y:u32,size:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>,maximum:f32,code_step:f32)->f32 {
  let source=source_code(0u,x,y);
  if any(vec2(x,y)<lo)||any(vec2(x,y)>hi) {return source/maximum;}
@@ -55,10 +122,14 @@ fn anime_luma(x:u32,y:u32,size:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>,maximum:f32,c
  let limit=mix(4.0,18.0,compression)*code_step;
  // Subtracting the local bias must not draw an outline the network never predicted.
  let correction=sign(delta)*clamp(sign(delta)*(delta-0.85*mean)*amount,0.0,min(abs(delta),limit));
- let edge=smoothstep(16.0*code_step,32.0*code_step,major);
- let diagonal=smoothstep(0.25,0.5,min(dx,dy)/max(major,code_step));
- let coverage=clamp(((left+right+up+down)*0.25-source)*0.25,-6.0*code_step,6.0*code_step);
- return (source+correction+edge*diagonal*coverage)/maximum;
+ var contour=0.0;
+ if major>=12.0*code_step {
+  let top=vec3(source_code(0u,la.x,ua.y),up,source_code(0u,ra.x,ua.y));
+  let bottom=vec3(source_code(0u,la.x,da.y),down,source_code(0u,ra.x,da.y));
+  contour=anime_contour(top,vec3(left,source,right),bottom,code_step,compression,vec2(x,y),lo,hi)
+          *smoothstep(12.0*code_step,20.0*code_step,major);
+ }
+ return (source+correction+contour)/maximum;
 }
 fn neural_post(at:vec2<u32>) {
  let size=vec2(params[0u],params[1u]);let x=at.x*2u;

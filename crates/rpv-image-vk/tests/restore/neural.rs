@@ -398,32 +398,116 @@ fn anime_1x_softens_diagonal_steps_and_leaves_straight_edges_intact() {
     let extent = [33, 31];
     let [w, h] = extent.map(|n| n as usize);
     let (_, mut bytes) = fixture(extent, 8);
-    for diagonal in [false, true] {
+    for [dx, dy] in [[1, 0], [1, 1], [2, 1], [1, -2]] {
         for (index, luma) in bytes[..w * h].iter_mut().enumerate() {
-            let (x, y) = (index % w, index / w);
-            *luma = if x * 2 + if diagonal { y } else { 16 } >= 48 {
-                200
-            } else {
-                40
-            };
+            let x = (index % w) as i32 - 16;
+            let y = (index / w) as i32 - 15;
+            *luma = if x * dx + y * dy >= 0 { 200 } else { 40 };
         }
-        let settings = neural_settings(extent, 8);
-        let mut st = stage(&ctx, &m, settings, &bytes, rpv_nn::Precision::Fp32);
+        let mut st = stage(
+            &ctx,
+            &m,
+            neural_settings(extent, 8),
+            &bytes,
+            rpv_nn::Precision::Fp32,
+        );
         st.pipeline.preserve_anime_source_detail();
         st.next_frame(1);
         let got = unpack(&st.draw(&ctx), [w, h]);
-        for x in [5, 15, 16] {
-            let y = if diagonal && x == 15 { 17 } else { 16 };
-            let i = y * w + x;
-            let change = got[0][i] * 255.0 - f32::from(bytes[i]);
-            if diagonal && x == 16 {
-                assert!((-10.01..=-1.99).contains(&change), "{change}");
-            } else if diagonal && x == 15 {
-                assert!((1.99..=10.01).contains(&change), "{change}");
-            } else {
-                assert!(change.abs() <= 4.01, "{change}");
+        let mut input_error = 0.0;
+        let mut result_error = 0.0;
+        for y in 4..h - 4 {
+            for x in 4..w - 4 {
+                let index = y * w + x;
+                let distance = (x as i32 - 16) * dx + (y as i32 - 15) * dy;
+                // Integrate coverage from the continuous edge using a 16x16 grid.
+                let bright = (0..16)
+                    .flat_map(|row| (0..16).map(move |col| (row, col)))
+                    .filter(|&(row, col)| {
+                        32 * distance + dx * (2 * col + 1 - 16) + dy * (2 * row + 1 - 16) >= -16
+                    })
+                    .count() as f32;
+                let reference = 40.0 + 160.0 * bright / 256.0;
+                let input = bytes[index] as f32;
+                let result = got[0][index] * 255.0;
+                assert!((35.99..=204.01).contains(&result), "ringing: {result}");
+                if reference == input {
+                    assert!((result - input).abs() < 4.02, "blurred plateau");
+                } else {
+                    input_error += (input - reference).abs();
+                    result_error += (result - reference).abs();
+                }
             }
         }
+        if dy != 0 {
+            assert!(
+                result_error < 0.60 * input_error,
+                "slope [{dx}, {dy}]: {result_error} vs raw {input_error}"
+            );
+        }
+    }
+    // An isolated bright corner can look like a diagonal in its central 3x3.
+    bytes[..w * h].fill(40);
+    let corner = 15 * w + 16;
+    for i in [corner + 1, corner + w, corner + w + 1] {
+        bytes[i] = 200;
+    }
+    let mut st = stage(
+        &ctx,
+        &m,
+        neural_settings(extent, 8),
+        &bytes,
+        rpv_nn::Precision::Fp32,
+    );
+    st.pipeline.preserve_anime_source_detail();
+    st.next_frame(1);
+    let got = unpack(&st.draw(&ctx), [w, h])[0][corner] * 255.0;
+    assert!(
+        (got - 40.0).abs() < 4.02,
+        "halo across isolated corner: {got}"
+    );
+
+    // A one-code fluctuation in a distant sample must not switch AA on at full strength.
+    bytes[corner + 2 * w] = 200;
+    let mut previous: Option<f32> = None;
+    for (i, value) in [119, 120, 121].into_iter().enumerate() {
+        bytes[corner + 2] = value;
+        unsafe {
+            st.pipeline
+                .prepare_frame(Input::Cpu(&bytes), i as u64 + 2, None, 0.0, false)
+                .unwrap()
+        };
+        let got = unpack(&st.draw(&ctx), [w, h])[0][corner] * 255.0;
+        if let Some(before) = previous {
+            assert!((got - before).abs() < 2.0, "AA flicker: {before} to {got}");
+        }
+        previous = Some(got);
+    }
+
+    // This transition spans two pixels by design. Increase its central contrast
+    // while preserving the plateaus and the width of the transition.
+    for (index, luma) in bytes[..w * h].iter_mut().enumerate() {
+        *luma = match index % w {
+            0..=14 => 40,
+            15 => 80,
+            16 => 160,
+            _ => 200,
+        };
+    }
+    let mut st = stage(
+        &ctx,
+        &m,
+        neural_settings(extent, 8),
+        &bytes,
+        rpv_nn::Precision::Fp32,
+    );
+    st.pipeline.preserve_anime_source_detail();
+    st.next_frame(1);
+    let got = unpack(&st.draw(&ctx), [w, h]);
+    for row in got[0].chunks_exact(w).skip(4).take(h - 8) {
+        assert!((row[16] - row[15]) * 255.0 > 89.0, "soft ink edge");
+        assert!((row[14] * 255.0 - 40.0).abs() < 4.02);
+        assert!((row[17] * 255.0 - 200.0).abs() < 4.02);
     }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
