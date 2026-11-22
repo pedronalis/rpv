@@ -1406,16 +1406,26 @@ impl App {
         self.started.get_or_insert_with(Instant::now);
         #[allow(unused_mut)]
         let mut caps = gpu.present_caps();
-        // NVIDIA never reports VRR through present timing; Hyprland says when it is on.
         #[cfg(unix)]
-        if let Some(watch) = &self.vrr_watch {
-            watch.follow(
-                self.window
-                    .as_ref()
-                    .and_then(|w| w.current_monitor())
-                    .and_then(|m| m.name()),
-            );
-            caps.vrr |= watch.on();
+        if let Some(window) = &self.window {
+            let monitor = window.current_monitor();
+            // Hyprland reports VRR even when NVIDIA's presentation timing does not.
+            let watched_vrr = self.vrr_watch.as_ref().is_some_and(|watch| {
+                watch.follow(monitor.as_ref().and_then(|m| m.name()));
+                watch.on()
+            });
+            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+            let wayland = window
+                .display_handle()
+                .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)));
+            // A fixed Wayland fullscreen window has one unambiguous output mode.
+            if wayland && window.fullscreen().is_some() && !caps.vrr && !watched_vrr {
+                gpu.set_monitor_refresh(monitor.and_then(|m| m.refresh_rate_millihertz()));
+            } else {
+                gpu.set_monitor_refresh(None);
+            }
+            caps = gpu.present_caps();
+            caps.vrr |= watched_vrr;
         }
         let flags =
             |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);

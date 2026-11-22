@@ -131,7 +131,7 @@ pub struct Gpu {
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     last_actual_seq: u64,
-    observed_refresh_ns: u64,
+    observed_refresh: rpv::selection::RefreshEstimate,
     /// Refreshes that repeated an image while playing, for the information panel.
     pub missed: rpv::timing::MissedRefreshes,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
@@ -515,7 +515,7 @@ impl Gpu {
             video_pts: None,
             last_actual_ns: 0,
             last_actual_seq: 0,
-            observed_refresh_ns: 0,
+            observed_refresh: Default::default(),
             missed: Default::default(),
             metadata: Default::default(),
             _entry: entry,
@@ -978,19 +978,21 @@ impl Gpu {
         }
     }
     pub fn refresh_period_ns(&self) -> u64 {
-        if self.refresh_ns > 0 {
-            self.refresh_ns
-        } else if self.observed_refresh_ns > 0 {
-            self.observed_refresh_ns
-        } else {
-            16_666_667
+        self.known_refresh_ns()
+            .or_else(|| self.observed_refresh.nominal_ns())
+            .unwrap_or(16_666_667)
+    }
+    #[cfg(unix)]
+    pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) {
+        if self.observed_refresh.set_monitor_refresh(millihertz) {
+            self.last_actual_ns = 0;
         }
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
-        [self.refresh_ns, self.observed_refresh_ns]
-            .into_iter()
-            .find(|&ns| ns > 0)
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.observed_ns())
     }
     /// What the swapchain can do about target times (see [`rpv::pacing::PresentCaps`]).
     pub fn present_caps(&self) -> rpv::pacing::PresentCaps {
@@ -1098,18 +1100,12 @@ impl Gpu {
                     self.aim_bias_ns += late / 16;
                 }
             }
-            if row.seq > self.last_actual_seq {
+            if row.actual_ns > 0 && row.seq > self.last_actual_seq {
                 // Aimed presents follow their targets, not the screen's refresh.
                 if aimed.is_none() && row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0
                 {
                     let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
-                    if (2_000_000..25_000_000).contains(&delta) {
-                        self.observed_refresh_ns = if self.observed_refresh_ns == 0 {
-                            delta
-                        } else {
-                            (self.observed_refresh_ns * 7 + delta) / 8
-                        };
-                    }
+                    self.observed_refresh.observe(delta);
                 }
                 self.last_actual_seq = row.seq;
                 self.last_actual_ns = row.actual_ns;

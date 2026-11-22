@@ -490,6 +490,7 @@ impl NeuralState {
 /// cost of each step. Each queue submission takes the submit lock by itself (`Owner`).
 struct Request {
     ctx: Arc<rpv_vkvideo::DeviceContext>,
+    net: Net,
     fma: bool,
     queue: vk::Queue,
     queue_family: u32,
@@ -543,11 +544,20 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             return Err("network off, the player is closing".to_string());
         }
         let measure = |plan: &mut rpv_nn::Plan| {
-            plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
-                .map_err(|e| format!("network off, steps not measured: {e}"))
+            // An uncached R1L pass can be longer than the display period.
+            // Render submissions can run between small calibration batches.
+            let result = if r.net == Net::Restore1xAnime {
+                plan.measure_step_batches(r.queue, r.queue_family, r.timestamp_bits, 20, 15, 2, || {
+                    stop.load(Relaxed)
+                })
+            } else {
+                plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
+            };
+            result.map_err(|e| format!("network off, steps not measured: {e}"))
         };
         let store = |counts: &[u32], costs: &[f64]| {
-            if let Some((cache, key)) = &r.costs
+            if !stop.load(Relaxed)
+                && let Some((cache, key)) = &r.costs
                 && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms(false))
             {
                 let entry = plan_cost::Entry {
@@ -773,6 +783,7 @@ impl Gpu {
         let costs = self.cost_key(neural::net_hash(net), extent, false);
         let request = Request {
             ctx,
+            net,
             fma: self.quality_fma,
             queue: self.queue,
             queue_family: self.queue_family,

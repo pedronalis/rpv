@@ -1270,22 +1270,38 @@ impl Plan {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
-        let n = self.steps();
+        self.measure_step_batches(queue, queue_family, valid_bits, warmup, runs, self.steps(), || false)
+    }
+
+    /// Measure complete passes through the plan, allowing other work between batches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_step_batches(
+        &mut self,
+        queue: vk::Queue,
+        queue_family: u32,
+        valid_bits: u32,
+        warmup: usize,
+        runs: usize,
+        steps_per_submit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<f64>> {
         let owner = self.owner.clone();
         measure(
             &*owner,
-            n,
+            self.steps(),
             queue,
             queue_family,
             valid_bits,
             warmup,
             runs,
-            &mut |cb, q| unsafe { self.record(cb, 0..n, Some((q, 0))) },
+            steps_per_submit,
+            cancelled,
+            &mut |cb, q, steps| unsafe { self.record(cb, steps, Some((q, 0))) },
         )
     }
 }
 
-/// [`Plan::measure_steps`] of `n` steps recorded by `record` (with timestamps from query 0 of the pool).
+/// Measure `n` steps with timestamps from query 0 of the pool in each submission.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn measure(
     owner: &dyn DeviceOwner,
@@ -1295,12 +1311,20 @@ pub(crate) fn measure(
     valid_bits: u32,
     warmup: usize,
     runs: usize,
-    record: &mut dyn FnMut(vk::CommandBuffer, vk::QueryPool) -> Result<()>,
+    steps_per_submit: usize,
+    cancelled: impl Fn() -> bool,
+    record: &mut dyn FnMut(vk::CommandBuffer, vk::QueryPool, Range<usize>) -> Result<()>,
 ) -> Result<Vec<f64>> {
     {
-        if valid_bits == 0 || n == 0 || runs == 0 {
+        if valid_bits == 0 || n == 0 || runs == 0 || steps_per_submit == 0 {
             return Err(inv("no timestamps to measure the steps with"));
         }
+        let batch = steps_per_submit.min(n);
+        let ranges = || {
+            (0..n)
+                .step_by(batch)
+                .map(|start| start..(start + batch).min(n))
+        };
         let mask = if valid_bits >= 64 {
             u64::MAX
         } else {
@@ -1313,7 +1337,7 @@ pub(crate) fn measure(
             let queries = d.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(n as u32 + 1),
+                    .query_count(batch as u32 + 1),
                 None,
             )?;
             let pool = d.create_command_pool(
@@ -1321,45 +1345,55 @@ pub(crate) fn measure(
                 None,
             );
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None);
-            let result = (|| -> Result<()> {
-                let (pool, fence) = (pool?, fence?);
-                let cb = d.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )?[0];
-                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
-                d.cmd_reset_query_pool(cb, queries, 0, n as u32 + 1);
-                record(cb, queries)?;
-                d.end_command_buffer(cb)?;
-                let mut ticks = vec![0u64; n + 1];
-                for run in 0..warmup + runs {
-                    submit(
-                        owner,
-                        queue,
-                        &[vk::SubmitInfo::default().command_buffers(&[cb])],
-                        fence,
+            let result =
+                (|| -> Result<()> {
+                    let (pool, fence) = (pool?, fence?);
+                    let commands = d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(n.div_ceil(batch) as u32),
                     )?;
-                    d.wait_for_fences(&[fence], true, u64::MAX)?;
-                    d.reset_fences(&[fence])?;
-                    d.get_query_pool_results(
-                        queries,
-                        0,
-                        &mut ticks[..],
-                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                    )?;
-                    if run >= warmup {
-                        samples.push(
-                            ticks
-                                .windows(2)
-                                .map(|t| (t[1].wrapping_sub(t[0]) & mask) as f64 * ms_per_tick)
-                                .collect(),
-                        );
+                    for (&cb, steps) in commands.iter().zip(ranges()) {
+                        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+                        d.cmd_reset_query_pool(cb, queries, 0, steps.len() as u32 + 1);
+                        record(cb, queries, steps)?;
+                        d.end_command_buffer(cb)?;
                     }
-                }
-                Ok(())
-            })();
+                    let mut ticks = vec![0u64; batch + 1];
+                    for run in 0..warmup + runs {
+                        let mut times = Vec::new();
+                        for (&cb, steps) in commands.iter().zip(ranges()) {
+                            if cancelled() {
+                                return Err(inv("step measurement cancelled"));
+                            }
+                            submit(
+                                owner,
+                                queue,
+                                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                                fence,
+                            )?;
+                            d.wait_for_fences(&[fence], true, u64::MAX)?;
+                            d.reset_fences(&[fence])?;
+                            if run >= warmup {
+                                let ticks = &mut ticks[..=steps.len()];
+                                d.get_query_pool_results(
+                                    queries,
+                                    0,
+                                    ticks,
+                                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                                )?;
+                                times.extend(ticks.windows(2).map(|t| {
+                                    (t[1].wrapping_sub(t[0]) & mask) as f64 * ms_per_tick
+                                }));
+                            }
+                        }
+                        if run >= warmup {
+                            samples.push(times);
+                        }
+                    }
+                    Ok(())
+                })();
             if let Ok(fence) = fence {
                 d.destroy_fence(fence, None);
             }

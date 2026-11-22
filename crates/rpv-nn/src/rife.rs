@@ -878,7 +878,9 @@ impl Rife {
             valid_bits,
             warmup,
             runs,
-            &mut |cb, q| unsafe { self.record(g, cb, 0..n, Some((q, 0))) },
+            n,
+            || false,
+            &mut |cb, q, steps| unsafe { self.record(g, cb, steps, Some((q, 0))) },
         );
         match &result {
             Ok(_) => self.cache.confirm(g),
