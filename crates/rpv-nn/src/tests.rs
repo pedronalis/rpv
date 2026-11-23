@@ -1096,6 +1096,49 @@ fn size_of(i: &[u32]) -> [u32; 2] {
     [i[3], i[2]]
 }
 
+/// Every network file listed in `models.sha256` that `RPV_MODELS_DIR` holds (ignored: the files are not in git):
+/// the listed hash, an int8 form, every convolution of the int8 plan on a packed variant (no generic loop), every
+/// variant the plan asks for compiled, and sane buffer plans at 704x480 and 1280x720.
+#[test]
+#[ignore = "needs RPV_MODELS_DIR with the listed network files"]
+fn listed_network_files_run_every_convolution_in_a_variant() {
+    let dir = PathBuf::from(std::env::var_os("RPV_MODELS_DIR").expect("RPV_MODELS_DIR"));
+    let mut seen = 0;
+    for line in include_str!("../models.sha256").lines() {
+        let Some((hash, name)) = line.split_once("  ").filter(|(_, n)| n.ends_with(".rpvnn")) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            println!("{name}: absent from {}", dir.display());
+            continue;
+        };
+        assert_eq!(hex(sha256(&bytes)), hash, "{name}: sha256");
+        let m = parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(m.has_int8(), "{name}: no int8 form");
+        let f = super::int8::Forms::int8(&m, true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(f.generic_steps(&m), 0, "{name}: a convolution has no variant");
+        let variants: Vec<usize> = (0..m.nodes.len()).filter(|&i| f.variant[i]).collect();
+        for &i in &variants {
+            let key = f.key(&m, i);
+            assert!(
+                super::exec::VARIANTS.iter().any(|(k, _)| *k == key),
+                "{name}: node {i} needs {key:?}"
+            );
+        }
+        for size in [[704, 480], [1280, 720]] {
+            assert_forms_sane(&m, &f, &m.plan_with(size, u64::MAX, &f).unwrap());
+        }
+        println!(
+            "{name}: scale {}, {} convolutions, {} on variants, 0 generic",
+            m.scale,
+            m.conv_roles().len(),
+            variants.len()
+        );
+        seen += 1;
+    }
+    assert!(seen > 0, "no listed network file in {}", dir.display());
+}
+
 /// A tiny model whose forms are known by hand: conv (first, float input, no padding so it has no variant) ->
 /// relu -> conv (16->16 k3, variant, the ReLU fused when it is the only reader).
 #[test]
