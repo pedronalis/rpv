@@ -54,6 +54,33 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 - Arquivos: `crates/rpv/src/gpu_quality.rs`, `neural_slices.rs`, `main.rs`. Commit próprio, depois das
   medidas da etapa 1 (que são o "antes"). 🔍 `/code-review`.
 
+### Orçamento de fatia pela tela (etapa 8)
+
+- O que fica como está: medição, divisão em faixas (`BAND_GRAIN_MS`), `worth_storing` e o dado guardado continuam
+  na base de 2 ms. A chave do custo não tem orçamento e as faixas não dependem dele (conferido em 23/11). O plano
+  pareado (rife2x) e `RPV_NN_SLICE_MS` não mudam; com a variável definida vale o valor dela, como hoje.
+- Regra: 2 ms sempre que o plano cabe (`fatias <= desenhos`). Só quando não cabe, o menor orçamento que faz caber,
+  até um teto tirado do intervalo entre apresentações. Sem orçamento que caiba abaixo do teto, vale a conferência
+  da etapa 3 (candidata seguinte, clássico).
+- O teto e a exigência de um desenho de sobra saem de medida, antes do código, com `RPV_NN_SLICE_MS` nos pacotes
+  que já existem e segunda abertura (custo guardado): 166 Hz a 2,3 e 2,5 ms; 142,5 Hz a 2,5 e 3 ms; 76,8 Hz a 4,
+  5 e 6 ms, mais uma abertura com a placa fria no maior. Anotar refreshes perdidos, não só atrasos. B1 sozinho
+  não justifica o teto: as duas rodadas a 142,5 Hz eram primeira abertura (64 e 65 refreshes perdidos) e o painel
+  real dá 3 desenhos exatos, onde 720p a 4 ms (3 fatias) fica sem sobra.
+- Uma função só, usada nos três pontos da restauração: a pré-conferência na decisão, o corte depois da construção
+  e a regra de "sem desenho de sobra" do desligamento por atraso. Entradas: custos por passo, desenhos e intervalo
+  entre apresentações, das mesmas entradas estáveis da etapa 3.
+- O registro de encaixe guarda o que permite refazer o corte em qualquer orçamento (os custos), não a contagem de
+  fatias a 2 ms.
+- Mudança de desenhos (monitor, taxa, tela cheia) refaz o corte do plano em uso, sem reconstruir nem medir de
+  novo; só cai para a candidata seguinte quando nenhum orçamento abaixo do teto cabe, e volta quando couber.
+- Primeira decisão antes de a tela informar o refresh: usar o refresh do modo do monitor enquanto a troca de
+  quadros não informa o dela; "entrada desconhecida cabe" fica só como último recurso.
+- Custo inflado guardado: se o orçamento maior não cobrir o caso sem sobra (165 Hz fixo, 6 fatias em 6 desenhos;
+  143,972 Hz real), um custo guardado que não cabe ganha uma medição nova por processo antes de valer.
+- Arquivos: `crates/rpv/src/neural_slices.rs`, `gpu_quality.rs`. Agente Opus novo (o do retrabalho passou de 170
+  mil tokens), partindo de `63a6f4a`; referências: `target/dobro/measures/B1.md` e `AFTER-s4.md`.
+
 ### Alvos de treino
 
 - Entrada: `/media/SSD/IA/rpv-nn/anime/hr` (fonte limpa) e `anime/hr-redraw` (alvo de hoje). Nada é sobrescrito.
@@ -99,11 +126,16 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   (`target/dobro/measures/BEFORE.md`): 720p com a rede de dobro a 142,5 Hz atrasa 36 a 39 de 598 quadros e nunca
   desliga; a 166 Hz cabe. Ressalvas: 142,5 Hz no lugar dos 143,972 reais; a igualdade com os painéis (`c02`,
   diferença média 1,29) saiu de captura de tela, não de dump do motor.
-- [ ] 3. Conferência antes de ligar a rede. Prova: testes unitários da regra + 720p a 144 Hz abre direto na rede
-  que cabe, sem quadro atrasado na abertura; 1080p sem regressão. 🔍 /code-review. Primeira versão (`d0c1a93`)
-  medida (`AFTER.md`) e reprovada na revisão de 23/11; refeita pelo contrato revisto acima. Fecha com os cinco
-  cenários da revisão em teste, `AFTER-s3.md`, ida e volta 166/142,5/166 Hz e segundo episódio com uma só
-  construção de plano.
+- [x] 3. Conferência antes de ligar a rede. Prova: testes unitários da regra + 720p a 144 Hz abre direto na rede
+  que cabe, sem quadro atrasado na abertura; 1080p sem regressão. Fechada em 23/11 na terceira versão (`63a6f4a`,
+  binário `f79cc68d…`, `package-s4`, `target/dobro/measures/AFTER-s4.md` com o mapa dos 9 achados da segunda
+  revisão); `d0c1a93` e `9c23eb4` foram reprovadas em revisão. Medido: troca 166/142,5/166 Hz no meio do arquivo
+  passa (a 2x sai, a 1x assume, a 2x volta sem reabrir, 1 atraso); 142,5 Hz abre na 1x com 0 a 1 atraso (etapa 1:
+  36 a 38); 76,8 Hz sem atraso (etapa 1: 49 e 468); 166 Hz igual a antes. Ressalvas, que passam para a etapa 8:
+  (a) segundo episódio ainda constrói uma vez o plano 2x e o descarta, porque a primeira decisão acontece antes de
+  a tela informar o refresh (nenhum quadro clássico, 49 ms); (b) custo inflado guardado desliga a 2x de vez
+  (medido: 7 fatias em vez de 6 numa primeira abertura; a 166 Hz a 2x fica fora e nada mede de novo). O
+  🔍 /code-review desta etapa roda junto com o da etapa 8, que reescreve as mesmas linhas.
 - [x] 4. Alvos `t1` e `t2` dentro dos portões. Prova: o medidor. Custo: minutos de processador, 2 GB por variante.
 - [x] 5. Treinos `R2T1` e `R2T2`. Prova: `phase9-lab.py status` em 100000 e o medidor na saída. Custo: 2 horas de
   placa com as telas apagadas, perto de 4 horas no relógio. Fechada em 23/11 (01h38 e 02h36;
@@ -115,6 +147,11 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 - [ ] 6. Voto às cegas: as duas variantes no player de teste, contra o AnimeJaNai e a rede instalada, nos 9 quadros
   mais um título com grão.
 - [ ] 7. Entrega: a variante que vencer vira um segundo lançador de teste, com cópia de retorno.
+- [ ] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11; roda antes da 7). Prova: testes da regra + conjunto
+  isolado a 166, 142,5 e 76,8 Hz com abertura medida e guardada, troca de tela com novo corte sem reconstrução,
+  segundo episódio com uma só construção, partida com a placa fria, refreshes perdidos anotados; 10 s de tela
+  cheia no painel real com o Pedro. Custo: US$ 15 a 20 de agentes, uma compilação de 20 a 40 min em 4 núcleos,
+  cerca de 30 min de tela isolada. 🔍 /code-review (junto com a etapa 3).
 
 ## Riscos
 
