@@ -94,6 +94,8 @@ pub(super) struct NeuralState {
     paired_refused: bool,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     paired_said: bool,
+    /// This file's `rife2x plan` line was printed.
+    paired_announced: bool,
     /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
     /// network, no network once final for the file, none until then.
     restoration: Option<bool>,
@@ -124,9 +126,11 @@ pub(super) struct Paired {
     dump: Option<neural_slices::DumpCadence>,
     /// The cost of every RIFE step, measured when it was built.
     costs: Vec<f64>,
-    /// The cost entry those costs came from, when from the cache: removed if the plan cannot keep
+    /// The cost entry those costs came from or were stored in: removed if the plan cannot keep
     /// up, so the next file measures again.
     cost_entry: Option<std::path::PathBuf>,
+    /// The `rife2x plan` line for this plan.
+    plan_line: String,
     frame_out: rpv_nn::FrameOut,
     rife: rpv_nn::Rife,
     frame_in: rpv_nn::FrameIn,
@@ -227,15 +231,8 @@ impl Drop for DumpInputs {
         }
     }
 }
-/// RIFE, its passes, the cost of every RIFE step, and the cost entry they came from (none when
-/// they were measured).
-type PairedParts = (
-    rpv_nn::Rife,
-    rpv_nn::FrameIn,
-    rpv_nn::FrameOut,
-    Vec<f64>,
-    Option<std::path::PathBuf>,
-);
+/// RIFE, its frame passes and the measured or cached step costs.
+type PairedParts = (rpv_nn::Rife, rpv_nn::FrameIn, rpv_nn::FrameOut, plan_cost::PairedCosts);
 struct PairedJob {
     size: [u32; 2],
     done: std::sync::mpsc::Receiver<Result<PairedParts, String>>,
@@ -311,7 +308,7 @@ fn decode_wait(g: &rpv_vkvideo::GpuFrame) -> vk::SemaphoreSubmitInfo<'static> {
 }
 /// The paired plan, the way the worker makes it: RIFE from the bundle, its two frame passes, and
 /// the cost of each RIFE step, read from the plan-cost cache under the paired key or measured
-/// (20 warm-up runs, then the median of 15), `stop` checked between stages and runs.
+/// (20 warm-up runs, then the per-step minimum of 15), `stop` checked between stages and runs.
 #[allow(clippy::too_many_arguments)]
 fn build_paired(
     owner: Arc<dyn DeviceOwner>,
@@ -340,11 +337,12 @@ fn build_paired(
     let frame_out = rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?;
     let steps = rife.steps();
     let budget = neural_slices::slice_budget_ms(true);
-    let (costs, entry) = plan_cost::paired_costs(costs.as_ref(), steps, budget, || {
+    let costs = plan_cost::paired_costs(costs.as_ref(), steps, budget, || {
         closing()?;
         rife.push(true);
         // One run per call, so the stop flag is seen between runs: 4 x (4 + 1) warm-up runs, then
-        // 15 timed ones whose per-step median is the cost (as one 20 + 15 call measures).
+        // 15 timed ones whose per-step minimum is the cost: the median came out 18% high beside
+        // the first pictures' draws on a card just out of idle, and cut the run into 5 slices.
         for _ in 0..4 {
             closing()?;
             rife.measure_steps(queue, family, bits, 4, 1).map_err(e)?;
@@ -355,9 +353,22 @@ fn build_paired(
             samples.push(rife.measure_steps(queue, family, bits, 0, 1).map_err(e)?);
         }
         rife.reset();
-        Ok::<_, String>(neural_slices::median_steps(&samples))
+        let minimum = neural_slices::min_steps(&samples);
+        if tracing() {
+            let total = |v: &[f64]| v.iter().sum::<f64>();
+            let runs: Vec<String> = samples.iter().map(|s| format!("{:.2}", total(s))).collect();
+            eprintln!(
+                "rpv: rife2x measure {}x{} min_ms={:.2} median_ms={:.2} runs_ms={}",
+                size[0],
+                size[1],
+                total(&minimum),
+                total(&neural_slices::median_steps(&samples)),
+                runs.join(","),
+            );
+        }
+        Ok::<_, String>(minimum)
     })?;
-    Ok((rife, frame_in, frame_out, costs, entry))
+    Ok((rife, frame_in, frame_out, costs))
 }
 /// Rotating command buffers and fences for the slice submits.
 struct SliceSlots {
@@ -438,6 +449,7 @@ impl NeuralState {
             paired_tried: false,
             paired_refused: false,
             paired_said: false,
+            paired_announced: false,
             restoration: None,
             file_drawing: false,
             paired_aside: false,
@@ -974,6 +986,7 @@ impl Gpu {
         self.quality_neural.paired_tried = false;
         self.quality_neural.paired_refused = false;
         self.quality_neural.paired_said = false;
+        self.quality_neural.paired_announced = false;
         self.quality_neural.restoration = None;
         self.quality_neural.file_drawing = false;
         self.quality_neural.paired_aside = false;
@@ -1274,6 +1287,11 @@ impl Gpu {
             neural::Effective::Classic(m) => (m, false),
         };
         self.paired_event(neural_slices::PairedEvent::Mode { rife2x: applied.1 });
+        let n = &mut self.quality_neural;
+        if !n.paired_announced && let Some(p) = n.paired.as_ref().filter(|p| p.engaged) {
+            eprintln!("{}", p.plan_line);
+            n.paired_announced = true;
+        }
         applied
     }
     /// Applies `event` to the paired plan, if any ([`neural_slices::paired_action`]): every reset and
@@ -1360,7 +1378,12 @@ impl Gpu {
         let budget = neural_slices::slice_budget_ms(true);
         match got {
             Err(e) => self.paired_refuse(e),
-            Ok((rife, frame_in, frame_out, costs, mut entry)) => {
+            Ok((rife, frame_in, frame_out, receipt)) => {
+                let plan_cost::PairedCosts {
+                    steps: costs,
+                    path: mut entry,
+                    cached,
+                } = receipt;
                 if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
                     // Costs from the cache that refuse the plan (another budget): measured next time.
                     forget_costs(&mut entry);
@@ -1368,14 +1391,9 @@ impl Gpu {
                     self.paired_refuse(why);
                     return;
                 }
-                eprintln!(
-                    "rpv: rife2x plan {}x{} steps={} cached={} budget_ms={budget} total_ms={:.2}",
-                    job.size[0],
-                    job.size[1],
-                    costs.len(),
-                    entry.is_some(),
-                    costs.iter().sum::<f64>(),
-                );
+                // A plan slower than normal gets larger ordinary slices, so a run still fits
+                // four slice refreshes (up to the ceiling).
+                let full_ms = neural_slices::paired_slice_ms(&costs);
                 // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
                 let dump = neural_slices::DumpCadence::new(
                     std::env::var_os("RPV_RIFE2X_DUMP"),
@@ -1394,13 +1412,21 @@ impl Gpu {
                 });
                 self.paired_replace(Some(Paired {
                     scheduler: PairedScheduler::with_budget(
-                        budget,
+                        full_ms,
                         neural_slices::AFTER_NEW_PICTURE_MS,
+                    ),
+                    plan_line: format!(
+                        "rpv: rife2x plan {}x{} steps={} cached={cached} budget_ms={budget} total_ms={:.2} slice_ms={full_ms:.2}",
+                        job.size[0],
+                        job.size[1],
+                        costs.len(),
+                        costs.iter().sum::<f64>(),
                     ),
                     frames: PairFrames::default(),
                     run: None,
                     dump,
                     costs,
+                    // A give-up forgets the costs it was made from, cached or just measured.
                     cost_entry: entry,
                     frame_out,
                     rife,
@@ -1462,8 +1488,7 @@ impl Gpu {
             .as_mut()
             .filter(|p| p.scheduler.settled_late())
         {
-            // A plan made from cached costs that cannot keep up: measured next time, as the
-            // restoration path does.
+            // Re-measure at the next open even if this open wrote the entry.
             forget_costs(&mut p.cost_entry);
             self.paired_refuse("it could not keep up with the frames".into());
         }
@@ -2379,8 +2404,7 @@ impl Quality {
 /// compatibility renderer while a smaller picture works. With the network set, the network is
 /// cleared and refused for this (network, extent), and the classic picture is built; then, with
 /// the edge stage set, the edge stage is blocked for this geometry and forbidden.
-/// A plan made from cached costs proved wrong for the file: its entry goes, so the next open
-/// measures again. One helper for the restoration and the paired plans.
+/// Drop the cost entry after a slow plan gives up so the next open measures again.
 fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
     if let Some(path) = entry.take() {
         plan_cost::remove(&path);
@@ -2462,6 +2486,32 @@ mod tests {
         assert!(measured.is_none());
         let _ = std::fs::remove_dir(&dir);
     }
+    #[test]
+    fn a_fresh_paired_measurement_is_measured_again_after_give_up() {
+        let root = std::env::temp_dir().join(format!("rpv-forget-fresh-{}", std::process::id()));
+        let pair = (
+            plan_cost::Cache::new(root.clone()),
+            plan_cost::Key {
+                model: [0; 32],
+                extent: [1920, 1080],
+                precision: rpv_nn::Precision::Int8,
+                device: "test".into(),
+                driver: 0,
+                paired: true,
+            },
+        );
+        let measure = |ms| {
+            plan_cost::paired_costs(Some(&pair), 1, 3.0, || Ok::<_, ()>(vec![ms])).unwrap()
+        };
+        let mut fresh = measure(1.0);
+        assert!(!fresh.cached && fresh.path.is_some());
+        forget_costs(&mut fresh.path);
+        let again = measure(2.0);
+        assert!(!again.cached);
+        assert_eq!(again.steps, vec![2.0]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_network_plan_that_does_not_fit_ends_classic_with_image_quality_on() {
         // 4K to 1440p with the 1x network: the hold buffer and the second upload do not fit

@@ -32,11 +32,70 @@ fn budget_for(override_ms: Option<f64>, paired: bool) -> f64 {
 /// The slice budget of a plan: `paired` for the "rife2x" RIFE plan. The override is read
 /// once per process.
 pub fn slice_budget_ms(paired: bool) -> f64 {
+    budget_for(override_ms(), paired)
+}
+fn override_ms() -> Option<f64> {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    budget_for(
-        *OVERRIDE.get_or_init(|| parse_override(std::env::var("RPV_NN_SLICE_MS").ok().as_deref())),
-        paired,
-    )
+    *OVERRIDE.get_or_init(|| parse_override(std::env::var("RPV_NN_SLICE_MS").ok().as_deref()))
+}
+
+/// The largest ordinary-refresh slice a slow paired plan can use. In the isolated Arslan
+/// run (`s6/e/C45`), 4.5 ms had 31 lost refreshes over 60 s, with the paired mode engaged.
+const PAIRED_SLICE_CEILING_MS: f64 = 4.5;
+
+/// Keep the normal slice budget whenever four slice refreshes suffice. At 165 Hz / 23.976 fps
+/// five slices cannot keep up with two new pictures per frame. At 144 Hz there are four slice
+/// refreshes, while at 120 Hz there are only three. Uneven costs that cannot fit under the
+/// ceiling still get a bounded budget and use the existing late-pair fallback.
+fn paired_full_ms(rife: &[f64], full_ms: f64, after_new_ms: f64, ceiling_ms: f64) -> f64 {
+    let costs: Vec<f64> = std::iter::once(INPUT_STEP_MS)
+        .chain(rife.iter().copied())
+        .chain(std::iter::once(OUTPUT_STEP_MS))
+        .collect();
+    let fits = |full: f64| {
+        let after_new = after_new_ms.min(full);
+        // The four slice refreshes can include two after a new picture, separated by at least
+        // one ordinary slice refresh. Orders with one or none have at least as much time.
+        [
+            [after_new, full, after_new, full],
+            [full, after_new, full, after_new],
+            [after_new, full, full, after_new],
+        ]
+        .into_iter()
+        .all(|budgets| {
+            budgets.into_iter().fold(0, |start, budget| {
+                slice_end(&costs, start, budget, full)
+            }) == costs.len()
+        })
+    };
+    if fits(full_ms) || ceiling_ms <= full_ms {
+        return full_ms;
+    }
+    if !fits(ceiling_ms) {
+        return ceiling_ms;
+    }
+    let (mut lo, mut hi) = (full_ms, ceiling_ms);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // Rounded up to 0.01 ms, still fitting (more budget never needs more slices).
+    ((hi * 100.0).ceil() / 100.0).min(ceiling_ms)
+}
+/// Use the measured paired budget; an explicit `RPV_NN_SLICE_MS` proof override wins.
+pub fn paired_slice_ms(rife: &[f64]) -> f64 {
+    override_ms().unwrap_or_else(|| {
+        paired_full_ms(
+            rife,
+            PAIRED_SLICE_BUDGET_MS,
+            AFTER_NEW_PICTURE_MS,
+            PAIRED_SLICE_CEILING_MS,
+        )
+    })
 }
 
 /// Frames shown classic in a row, each with its own run having had all its refreshes, after which
@@ -598,14 +657,8 @@ impl PairedScheduler {
         if new_picture || budget <= 0.0 {
             return None;
         }
-        let (start, mut end, mut sum) = (run.next, run.next, 0.0);
-        while end < run.costs.len() && sum + run.costs[end] <= budget {
-            sum += run.costs[end];
-            end += 1;
-        }
-        if end == start && end < run.costs.len() && budget >= self.full_ms {
-            end += 1;
-        }
+        let start = run.next;
+        let end = slice_end(&run.costs, start, budget, self.full_ms);
         if end == start {
             return None;
         }
@@ -620,6 +673,18 @@ impl PairedScheduler {
             last: run.pair && end == run.costs.len(),
         })
     }
+}
+
+fn slice_end(costs: &[f64], start: usize, budget: f64, full_ms: f64) -> usize {
+    let (mut end, mut sum) = (start, 0.0);
+    while end < costs.len() && sum + costs[end] <= budget {
+        sum += costs[end];
+        end += 1;
+    }
+    if end == start && end < costs.len() && budget >= full_ms {
+        end += 1;
+    }
+    end
 }
 
 /// The run `start` with the earlier frame's time `before_pts` (none: not among the frames the
@@ -648,6 +713,15 @@ pub fn median_steps(samples: &[Vec<f64>]) -> Vec<f64> {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         })
+        .collect()
+}
+/// The per-step minimum of runs measured one at a time: a step's cost on a card that neither
+/// draws nor wakes from idle during one of the runs (the median of 15 came out 18% high when the
+/// measurement ran beside the first pictures' draws right after an idle stretch).
+pub fn min_steps(samples: &[Vec<f64>]) -> Vec<f64> {
+    let n = samples.first().map_or(0, Vec::len);
+    (0..n)
+        .map(|i| samples.iter().map(|s| s[i]).fold(f64::INFINITY, f64::min))
         .collect()
 }
 /// Whether the paired plan's worker starts at this refresh (the scope wants "rife2x"): the plan is
@@ -1315,6 +1389,25 @@ mod paired_tests {
         0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624, 0.0, 0.0, 0.154624,
         0.0, 0.0, 0.1536, 0.0, 0.0, 0.536576, 0.206848,
     ];
+    /// 1080p Arslan 01 step costs from the `s6/e/C40` cache (160 steps, 9.3776 ms).
+    const ARSLAN_1080P_MS: [f64; 160] = [
+        0.123712, 0.098304, 0.000000, 0.152576, 0.000000, 0.152576, 0.000000, 0.089088, 0.090112, 0.010240,
+        0.010240, 0.000000, 0.041984, 0.000000, 0.080896, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000,
+        0.081920, 0.000000, 0.000000, 0.411648, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000, 0.081920,
+        0.000000, 0.001024, 0.081920, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000, 0.037888, 0.087040,
+        0.027648, 0.000000, 0.060416, 0.000000, 0.114688, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000,
+        0.114688, 0.000000, 0.000000, 0.116736, 0.000000, 0.000000, 0.116736, 0.000000, 0.000000, 0.114688,
+        0.000000, 0.000000, 0.113664, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.059392, 0.247808,
+        0.072704, 0.000000, 0.086016, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.000000,
+        0.122880, 0.000000, 0.000000, 0.120832, 0.001024, 0.000000, 0.121856, 0.000000, 0.001024, 0.121856,
+        0.000000, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.001024, 0.108544, 0.385024,
+        0.139264, 0.000000, 0.096256, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000,
+        0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.180224,
+        0.000000, 0.000000, 0.180224, 0.000000, 0.000000, 0.179200, 0.001024, 0.000000, 0.277504, 0.271360,
+        0.266240, 0.000000, 0.083968, 0.000000, 0.155648, 0.001024, 0.000000, 0.154624, 0.000000, 0.000000,
+        0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624,
+        0.000000, 0.001024, 0.155648, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.537600, 0.204800,
+    ];
     /// Steps of a push without a pair: `colour`, `head.0`..`head.6`, `features`.
     const PUSH_STEPS: usize = 9;
 
@@ -1935,10 +2028,10 @@ mod paired_tests {
     /// An open as the player runs it on the card (`s6c`).
     #[derive(Debug, Default)]
     struct Open {
-        /// Pairs late and on time at their first asking refresh, after the first 3 s.
+        /// Pairs late and on time at their first asking refresh, after the opening allowance.
         late_pairs: usize,
         on_time: usize,
-        /// Refreshes after the first 3 s that asked for the invented picture, and of those the
+        /// Refreshes after the opening allowance that asked for the invented picture, and of those the
         /// ones that did not have it.
         asking: usize,
         late_refreshes: usize,
@@ -1957,19 +2050,39 @@ mod paired_tests {
     /// complete; with `after_draw` a second poll and start follow the draw, at the refresh's time.
     /// One card queue, first in first out; the card runs RIFE `scale` times slower than measured.
     fn open_sim(after_draw: bool, scale: f64, phase: u64, frames: u64) -> Open {
-        let mut s = PairedScheduler::new();
+        let three_seconds = (3e9 / R as f64) as u64;
+        open_sim_with_costs(
+            after_draw,
+            scale,
+            phase,
+            frames,
+            &RIFE_MS,
+            PAIRED_SLICE_BUDGET_MS,
+            phase + three_seconds,
+        )
+    }
+
+    fn open_sim_with_costs(
+        after_draw: bool,
+        scale: f64,
+        phase: u64,
+        frames: u64,
+        measured: &[f64],
+        full_ms: f64,
+        count_from_refresh: u64,
+    ) -> Open {
+        let mut s = PairedScheduler::with_budget(full_ms, AFTER_NEW_PICTURE_MS);
         let mut engine = Engine::new(PUSH_STEPS);
         let mut shadow = Shadow::default();
-        let card: Vec<f64> = RIFE_MS.iter().map(|c| c * scale).collect();
+        let card: Vec<f64> = measured.iter().map(|c| c * scale).collect();
         let mut out = Open::default();
         let (mut queue, mut fence) = (0u64, 0u64);
         let mut on_screen = None;
-        let three_s = (3e9 / R as f64) as u64;
         let start = |s: &mut PairedScheduler, engine: &mut Engine, shadow: &mut Shadow| {
             if let Some(start) = s.wants() {
-                let (generation, steps, pair) = engine.push(start.cut, RIFE_MS.len());
+                let (generation, steps, pair) = engine.push(start.cut, measured.len());
                 shadow.begin(start, &steps, pair);
-                s.begin(start, generation, &RIFE_MS, steps, pair);
+                s.begin(start, generation, measured, steps, pair);
             }
         };
         let collect = |s: &mut PairedScheduler, shadow: &mut Shadow| {
@@ -1985,7 +2098,7 @@ mod paired_tests {
                 break;
             }
             let invented = pos.fract() >= 0.5;
-            let late = r - phase >= three_s;
+            let count = r >= count_from_refresh;
             shadow.refresh = r;
             // Before the draw: only what was complete when the refresh before submitted its slice.
             if fence <= t.saturating_sub(R) {
@@ -1995,7 +2108,7 @@ mod paired_tests {
             let pick = s.frame(k, [Some(k + 1), Some(k + 2)], invented, false);
             shadow.adopt(pick.adopt, k);
             let after = s.pair_counts();
-            if late {
+            if count {
                 out.late_pairs += (after.1 - before.1) as usize;
                 out.on_time += (after.0 - before.0) as usize;
                 out.asking += usize::from(invented);
@@ -2022,6 +2135,25 @@ mod paired_tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn inflated_open_measurement_keeps_up_on_a_normal_card() {
+        let normal = ARSLAN_1080P_MS.iter().sum::<f64>();
+        assert_eq!(paired_slice_ms(&ARSLAN_1080P_MS), PAIRED_SLICE_BUDGET_MS);
+        let two_frames = (2.0 * FRAME_NS / R as f64).ceil() as u64;
+        for reported in [11.06, 13.2] {
+            let measured: Vec<_> = ARSLAN_1080P_MS.iter().map(|c| c * reported / normal).collect();
+            let full_ms = paired_slice_ms(&measured);
+            assert!(full_ms > PAIRED_SLICE_BUDGET_MS && full_ms <= PAIRED_SLICE_CEILING_MS);
+            for phase in 0..7 {
+                let o = open_sim_with_costs(
+                    true, normal / reported, phase, 40 * 24, &measured, full_ms, two_frames,
+                );
+                assert!(!o.settled && o.late_pairs == 0, "{reported} ms, phase {phase}: {o:?}");
+                assert!(o.on_time > 400, "{reported} ms, phase {phase}: {o:?}");
+            }
+        }
     }
 
     #[test]

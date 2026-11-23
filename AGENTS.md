@@ -1,6 +1,7 @@
 # RPV execution rules
 
 - No push or PR without Pedro saying “publica agora”.
+- Implement image restoration in the project's Rust engine with in-house GPU shaders and model weights. Do not incorporate third-party restoration code, shaders, models, or new dependencies.
 - Run every CPU build, test, fuzz campaign and CPU oracle through `python3 scripts/cpu-proof-guard.py --heavy -- <command>`. It applies quiet-run, nice 19 with an inherited ceiling against self-priority boosts, four CPUs, memory limits and timing arbitration to the whole owned job.
 - Exit 75 means the job yielded to timing or Pedro’s installed player. Preserve partial evidence; retry after the guard permits work. Interrupted fuzz time does not count toward a 600-second proof.
 - Keep Cargo targets exclusive to each checkout. The CPU guard scopes its default by real checkout path; explicit targets and artifact collectors must use the same exclusive directory. Never promote generated shaders from a shared worktree cache.

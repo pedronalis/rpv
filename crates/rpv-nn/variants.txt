@@ -6,7 +6,9 @@
 128 32 1
 32 48 3
 16 16 3 prelu lrelu
+24 24 3 prelu
 16 3 3
+24 3 3
 32 12 3
 40 40 3
 40 40 1 attn
@@ -16,6 +18,7 @@
 48 32 3 f
 12 40 3 f
 3 16 3 f prelu
+3 24 3 f prelu
 3 32 3 f prelu
 3 16 3 f s2 lrelu
 16 16 2

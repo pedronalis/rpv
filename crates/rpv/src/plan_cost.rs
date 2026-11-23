@@ -50,7 +50,8 @@ impl Key {
         bytes.extend(self.device.as_bytes());
         if self.paired {
             // 0xFF never occurs in the UTF-8 device name: no unpaired key ends this way.
-            bytes.extend(b"\xffpaired");
+            // Distinguish the per-step minimum from the old median estimates.
+            bytes.extend(b"\xffpaired-min-v1");
         }
         rpv_nn::sha256(&bytes)
     }
@@ -131,35 +132,50 @@ pub fn worth_storing(costs: &[f64], budget_ms: f64) -> bool {
     !costs.is_empty() && costs.iter().all(|&c| c <= budget_ms)
 }
 
-/// The "rife2x" plan's step costs: from the cache entry of `cache` when it has one cost per step of
-/// the plan (and the entry's path), else `measure`d and stored only when no step is above
-/// `budget_ms` (`neural_slices::paired_step_above`): a refusal by cost is not cached and is
-/// measured again at the next file.
+pub struct PairedCosts {
+    pub steps: Vec<f64>,
+    /// The entry holding these costs, from a cache hit or a successful fresh write.
+    pub path: Option<PathBuf>,
+    pub cached: bool,
+}
+
+/// Read one cost per step from the cache or measure again. A measurement that would refuse
+/// the plan is never stored.
 pub fn paired_costs<E>(
     cache: Option<&(Cache, Key)>,
     steps: usize,
     budget_ms: f64,
     measure: impl FnOnce() -> Result<Vec<f64>, E>,
-) -> Result<(Vec<f64>, Option<PathBuf>), E> {
+) -> Result<PairedCosts, E> {
     if let Some((c, key)) = cache
         && let Source::Cached(entry) = source(c.load(key), steps)
         && costs_fit(&entry, steps)
     {
-        return Ok((entry.costs, Some(c.path(key))));
+        return Ok(PairedCosts {
+            steps: entry.costs,
+            path: Some(c.path(key)),
+            cached: true,
+        });
     }
     let costs = measure()?;
-    if let Some((c, key)) = cache
-        && costs.len() == steps
-        && !costs.is_empty()
-        && crate::neural_slices::paired_step_above(&costs, budget_ms).is_none()
-    {
+    let path = cache.and_then(|(cache, key)| {
+        if costs.len() != steps
+            || costs.is_empty()
+            || crate::neural_slices::paired_step_above(&costs, budget_ms).is_some()
+        {
+            return None;
+        }
         let entry = Entry {
             counts: vec![1; steps],
             costs: costs.clone(),
         };
-        let _ = c.save(key, &entry);
-    }
-    Ok((costs, None))
+        cache.save(key, &entry).ok().map(|()| cache.path(key))
+    });
+    Ok(PairedCosts {
+        steps: costs,
+        path,
+        cached: false,
+    })
 }
 
 pub struct Cache {
@@ -461,22 +477,26 @@ mod tests {
             Ok::<_, ()>(costs)
         };
         // A busy card: one step above the 3 ms slice. Refused by the caller, not stored.
-        let (costs, entry) = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 3.5])).unwrap();
-        assert_eq!((costs, entry), (vec![1.0, 3.5], None));
+        let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 3.5])).unwrap();
+        assert_eq!(cost.steps, vec![1.0, 3.5]);
+        assert!(!cost.cached && cost.path.is_none());
         assert!(pair.0.load(&pair.1).is_none(), "a refusal by cost is not cached");
         // The next file measures again; this time it passes and is stored.
-        let (costs, entry) = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 2.5])).unwrap();
-        assert_eq!((costs, entry), (vec![1.0, 2.5], None));
+        let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 2.5])).unwrap();
+        assert_eq!(cost.steps, vec![1.0, 2.5]);
+        assert!(!cost.cached);
+        assert_eq!(cost.path, Some(pair.0.path(&pair.1)));
         assert_eq!(measured.get(), 2);
         // Then it comes from the cache, without measuring.
-        let (costs, entry) =
-            paired_costs(Some(&pair), 2, 3.0, || measure(vec![9.0, 9.0])).unwrap();
-        assert_eq!(costs, vec![1.0, 2.5]);
-        assert_eq!(entry, Some(pair.0.path(&pair.1)));
+        let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![9.0, 9.0])).unwrap();
+        assert_eq!(cost.steps, vec![1.0, 2.5]);
+        assert!(cost.cached);
+        assert_eq!(cost.path, Some(pair.0.path(&pair.1)));
         assert_eq!(measured.get(), 2, "measured once per bundle, size and card");
         // A plan of another step count does not take it.
-        let (costs, _) = paired_costs(Some(&pair), 3, 3.0, || measure(vec![1.0; 3])).unwrap();
-        assert_eq!(costs, vec![1.0; 3]);
+        let cost = paired_costs(Some(&pair), 3, 3.0, || measure(vec![1.0; 3])).unwrap();
+        assert_eq!(cost.steps, vec![1.0; 3]);
+        assert!(!cost.cached);
         // The unpaired key of the same model never sees the paired entry.
         assert!(pair.0.load(&key()).is_none());
         let _ = std::fs::remove_dir_all(dir("rife2x"));
