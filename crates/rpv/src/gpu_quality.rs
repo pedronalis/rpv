@@ -58,8 +58,8 @@ pub(super) struct NeuralState {
     device_ok: Option<bool>,
     /// Networks the memory budget refused at a source extent.
     refused: Vec<(Net, [u32; 2])>,
-    /// Networks too slow for this file's frame rate (a step above the slice, or late three
-    /// frames in a row): refused until the file changes.
+    /// Networks too slow for this file's frame rate (a step above the slice, more slices than a
+    /// frame gets draws, or late three frames in a row): refused until the file changes.
     slow: Vec<(Net, [u32; 2])>,
     /// The file's compression strength as the decision sees it, latched.
     strength: StrengthLatch,
@@ -73,6 +73,8 @@ pub(super) struct NeuralState {
     cost_entry: Option<std::path::PathBuf>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
+    /// Draws each source frame gets on this screen, from the player loop (none until known).
+    frame_draws: Option<u32>,
     /// Frames whose network finished in time / frames shown classic, from pipelines already gone.
     base: (u64, u64),
     /// The frame that follows the one on screen, prepared for the first slice.
@@ -437,6 +439,7 @@ impl NeuralState {
             prepared: None,
             cost_entry: None,
             cuts: vec![],
+            frame_draws: None,
             base: (0, 0),
             next: None,
             next_seen: None,
@@ -934,6 +937,24 @@ impl Gpu {
             }
             _ => return Some(false),
         };
+        // A plan with more slices than a frame gets draws would show some frames classic: refused
+        // for the file before it starts, and the next candidate is tried. Checked at every
+        // decision, so a refresh, monitor, pacing or frame-rate change reaches it. Stored costs
+        // stay: the fit belongs to the screen, not the card.
+        if let (Some((n, e, _)), Some(draws)) =
+            (&self.quality_neural.plans, self.quality_neural.frame_draws)
+            && *e == s.extent
+            && self.quality_neural.cuts.len() > draws as usize
+            && !self.quality_neural.slow.contains(&(*n, *e))
+        {
+            neural::say_once(format!(
+                "network off, {n:?} at {}x{} needs {} slices and a frame lasts {draws} refreshes here",
+                e[0],
+                e[1],
+                self.quality_neural.cuts.len()
+            ));
+            self.quality_neural.slow.push((*n, *e));
+        }
         let blocked = |me: &Self, net: Net| {
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
             (net == Net::Restore2xAnime
@@ -966,7 +987,10 @@ impl Gpu {
         if let Some((n, e, _)) = &self.quality_neural.plans
             && (*n, *e) == (net, s.extent)
         {
-            self.quality_neural.restoration_net = Some(net);
+            // Not before the fit above could be checked.
+            if self.quality_neural.frame_draws.is_some() {
+                self.quality_neural.restoration_net = Some(net);
+            }
             return Some(true);
         }
         self.quality_neural.want = Some((net, s.extent));
@@ -1882,6 +1906,10 @@ impl Gpu {
             q.lease = n.gpu;
             q.lease_armed = false;
         }
+    }
+    /// Draws each source frame gets at the current refresh, frame rate and pacing.
+    pub fn set_frame_draws(&mut self, draws: Option<u32>) {
+        self.quality_neural.frame_draws = draws;
     }
     /// Whether the file's background scan is over (answered, failed or never started).
     pub fn set_scan_over(&mut self, over: bool) {

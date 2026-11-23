@@ -29,6 +29,17 @@ fn budget_for(override_ms: Option<f64>, paired: bool) -> f64 {
     })
 }
 
+/// How much shorter than the mean step a frame can be: Matroska keeps whole milliseconds, so
+/// 23.976 fps frames last 41 or 42 ms.
+const TIMESTAMP_SLACK_NS: u64 = 1_000_000;
+
+/// Draws every source frame of mean length `step_ns` gets when each refresh draws (the nearest
+/// path). A run begun at a frame's first draw records one slice per draw and is ready for the
+/// next frame only with at most this many slices. Exact pacing gives `pacing::slots` draws.
+pub fn nearest_draws(step_ns: u64, refresh_ns: u64) -> u32 {
+    crate::pacing::slots(step_ns.saturating_sub(TIMESTAMP_SLACK_NS), refresh_ns, false)
+}
+
 /// The slice budget of a plan: `paired` for the "rife2x" RIFE plan. The override is read
 /// once per process.
 pub fn slice_budget_ms(paired: bool) -> f64 {
@@ -785,6 +796,62 @@ pub fn paired_event_action(plan: Option<bool>, event: PairedEvent) -> PairedActi
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+
+    const fn hz(millihertz: u64) -> u64 {
+        1_000_000_000_000 / millihertz
+    }
+    const fn fps(num: u64, den: u64) -> u64 {
+        1_000_000_000 * den / num
+    }
+
+    #[test]
+    fn nearest_draws_at_165_and_144_hz() {
+        let rates = [
+            (fps(24_000, 1001), 6, 5),
+            (fps(24, 1), 6, 5),
+            (fps(25, 1), 6, 5),
+            (fps(30_000, 1001), 5, 4),
+            (fps(60, 1), 2, 2),
+        ];
+        for (step, at165, at144) in rates {
+            assert_eq!(nearest_draws(step, hz(165_000)), at165, "{step} at 165 Hz");
+            assert_eq!(nearest_draws(step, hz(144_000)), at144, "{step} at 144 Hz");
+        }
+    }
+
+    #[test]
+    fn nearest_draws_at_the_boundaries() {
+        let film = fps(24_000, 1001);
+        // 143.972 Hz: 6.005 refreshes a frame on average, but a 41 ms frame gets 5.
+        assert_eq!(nearest_draws(film, hz(143_972)), 5);
+        // A whole number of refreshes leaves no room for the timestamp rounding; 1 ms more does.
+        assert_eq!(nearest_draws(6 * hz(144_000), hz(144_000)), 5);
+        assert_eq!(nearest_draws(6 * hz(144_000) + 1_000_000, hz(144_000)), 6);
+        // The isolated outputs used for the proofs, and the mean of millisecond timestamps.
+        assert_eq!(nearest_draws(film, 6_030_000), 6);
+        assert_eq!(nearest_draws(film, 7_030_000), 5);
+        assert_eq!(nearest_draws(41_500_000, hz(165_000)), 6);
+        assert_eq!(nearest_draws(41_500_000, hz(143_972)), 5);
+        assert_eq!(nearest_draws(film, hz(164_847)), 6);
+        // Never below one.
+        assert_eq!(nearest_draws(1_000_000, hz(144_000)), 1);
+    }
+
+    #[test]
+    fn measured_plans_against_the_draws() {
+        // Slices of the plans measured on the RTX 3080 Ti (22/11): 2x at 704x480, 1024x576 and
+        // 1280x720; 1x at 1920x1080.
+        let plans = [3usize, 4, 6, 5];
+        let film = fps(24_000, 1001);
+        let fit = |draws: u32| plans.map(|s| s <= draws as usize);
+        assert_eq!(fit(nearest_draws(film, 6_030_000)), [true; 4]);
+        assert_eq!(fit(nearest_draws(film, 7_030_000)), [true, true, false, true]);
+        assert_eq!(fit(nearest_draws(film, hz(143_972))), [true, true, false, true]);
+        // Exact pacing under VRR on a 165 Hz panel: three presents a frame.
+        let vrr = crate::pacing::slots(film, hz(165_000), true);
+        assert_eq!(vrr, 3);
+        assert_eq!(fit(vrr), [true, false, false, false]);
+    }
 
     #[test]
     fn quality_off_during_a_paired_build_stops_it_and_discards_its_result() {
