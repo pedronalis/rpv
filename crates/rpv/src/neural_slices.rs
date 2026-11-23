@@ -58,50 +58,131 @@ pub fn frame_draws(
     }
 }
 
+/// Time between two presents, from the same inputs as [`frame_draws`]: the frame step over its
+/// draws under exact pacing, the reported refresh otherwise.
+pub fn present_interval_ns(
+    step_ns: Option<u64>,
+    exact: Option<(u64, bool)>,
+    refresh_ns: Option<u64>,
+) -> Option<u64> {
+    match exact {
+        Some(_) => Some(step_ns? / u64::from(frame_draws(step_ns, exact, refresh_ns)?)),
+        None => refresh_ns.filter(|r| *r > 0),
+    }
+}
+
 /// A plan with no draw to spare (`slices >= draws`) that gave up late: the screen, not the stored
 /// cost of card, network and size, is what failed, so that cost stays.
 pub fn no_slack(slices: usize, draws: Option<u32>) -> bool {
     draws.is_some_and(|d| slices >= d as usize)
 }
 
-/// The slices of each restoration plan known (from a build, or stored costs read before one),
-/// kept across files: they belong to the card, the network and the size. A candidate is skipped
-/// only while its slices exceed the draws ([`frame_draws`], derived at every decision).
+/// Share of the present interval a restoration slice may take when 2 ms does not fit: up to
+/// 46 % held with no lost refresh (23/11, `S8-PRE.md`), and nothing above 41 % was tried at
+/// 142.5 and 166 Hz.
+const SLICE_CEILING_SHARE: f64 = 0.4;
+/// The largest restoration slice measured, the top of the `RPV_NN_SLICE_MS` range.
+const SLICE_CEILING_MS: f64 = 6.0;
+
+/// The smallest budget that cuts `costs` into at most `k` slices: the cut gets no shorter as
+/// the budget grows, so a bisection finds the edge (a few microseconds for 80 steps).
+fn budget_for_slices(costs: &[f64], k: usize) -> f64 {
+    let (mut lo, mut hi) = (0.0, costs.iter().sum::<f64>());
+    for _ in 0..64 {
+        let mid = (lo + hi) / 2.0;
+        if slices(costs, mid).len() <= k {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// The budget and cut of a restoration plan of step `costs` on this screen, or none when no
+/// budget fits. 2 ms whenever its cut fits the draws; else the smallest budget under the ceiling
+/// (`min(0.4 x present interval, 6 ms)`) that leaves one draw to spare, else the smallest that
+/// fits with none. Draws unknown: the 2 ms cut, which fits. `RPV_NN_SLICE_MS` replaces the
+/// choice: its cut, and whether it fits the draws. Measurement, band split and storing keep the
+/// 2 ms base; this is only the cut.
+pub fn restoration_cut(
+    costs: &[f64],
+    draws: Option<u32>,
+    interval_ns: Option<u64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    cut_for_screen(costs, draws, interval_ns, override_ms())
+}
+fn cut_for_screen(
+    costs: &[f64],
+    draws: Option<u32>,
+    interval_ns: Option<u64>,
+    override_ms: Option<f64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    let base = override_ms.unwrap_or(SLICE_BUDGET_MS);
+    let cut = slices(costs, base);
+    let Some(draws) = draws.map(|d| d as usize) else {
+        return Some((base, cut));
+    };
+    if cut.len() <= draws || override_ms.is_some() {
+        return (cut.len() <= draws).then_some((base, cut));
+    }
+    let ceiling = (interval_ns? as f64 / 1e6 * SLICE_CEILING_SHARE).min(SLICE_CEILING_MS);
+    let raised = [draws - 1, draws]
+        .into_iter()
+        .filter(|&k| k > 0)
+        .map(|k| budget_for_slices(costs, k))
+        .find(|&budget| budget <= ceiling);
+    // shortcut: a stored cost inflated beyond the ceiling keeps this network off on this screen
+    // until the cache changes; re-measure once per process if that shows up in use
+    raised.map(|budget| (budget, slices(costs, budget)))
+}
+
+/// The step costs of each restoration plan known (from a build, or stored costs read before
+/// one), kept across files: they belong to the card, the network and the size. A candidate is
+/// skipped only while no cut of its costs fits the screen ([`restoration_cut`], derived at
+/// every decision).
 #[derive(Debug, Default)]
 pub struct Fit {
     /// `None`: stored costs were looked at and gave nothing a build would use.
-    known: Vec<(crate::neural::Net, [u32; 2], Option<usize>)>,
+    known: Vec<(crate::neural::Net, [u32; 2], Option<Vec<f64>>)>,
     /// The plans said to be off for their fit, so that coming back is said too.
     off: Vec<(crate::neural::Net, [u32; 2])>,
 }
 
 impl Fit {
     /// What a build or the stored costs tell of `net` at `extent`; a later call overwrites.
-    pub fn learn(&mut self, net: crate::neural::Net, extent: [u32; 2], slices: Option<usize>) {
+    pub fn learn(&mut self, net: crate::neural::Net, extent: [u32; 2], costs: Option<Vec<f64>>) {
         self.known.retain(|k| (k.0, k.1) != (net, extent));
-        self.known.push((net, extent, slices));
+        self.known.push((net, extent, costs));
     }
     /// Whether anything was learnt of `net` at `extent`, even that nothing is stored.
     pub fn looked(&self, net: crate::neural::Net, extent: [u32; 2]) -> bool {
         self.known.iter().any(|k| (k.0, k.1) == (net, extent))
     }
-    /// Whether candidate `net` at `extent` is skipped at `draws`, and the line to log when that
-    /// changed since the last call for it.
+    /// Whether candidate `net` at `extent` is skipped at `draws` and `interval_ns` (the present
+    /// interval), and the line to log when that changed since the last call for it.
     pub fn blocked(
         &mut self,
         net: crate::neural::Net,
         extent: [u32; 2],
         draws: Option<u32>,
+        interval_ns: Option<u64>,
     ) -> (bool, Option<String>) {
-        let slices = self
+        let costs = self
             .known
             .iter()
             .find(|k| (k.0, k.1) == (net, extent))
-            .and_then(|k| k.2);
-        let (Some(slices), Some(draws)) = (slices, draws) else {
+            .and_then(|k| k.2.as_deref());
+        let (Some(costs), Some(draws)) = (costs, draws) else {
             return (false, None);
         };
-        let blocked = slices > draws as usize;
+        let cut = restoration_cut(costs, Some(draws), interval_ns);
+        let blocked = cut.is_none();
+        // The fewest slices it can take here: at the cut in use, else at the 2 ms base.
+        let slices = cut.map_or_else(
+            || slices(costs, slice_budget_ms(false)).len(),
+            |(_, c)| c.len(),
+        );
         let said = self.off.contains(&(net, extent));
         let line = |state: &str| {
             format!(
@@ -302,6 +383,20 @@ impl Scheduler {
     }
     pub fn slice_count(&self) -> usize {
         self.slices.len()
+    }
+    /// The same plan cut anew (the screen's draws changed). A run in flight keeps going when the
+    /// steps it recorded end on a slice of the new cut; otherwise it starts over at the next
+    /// frame, and its frame may be shown classic.
+    pub fn recut(&mut self, slices: Vec<Range<usize>>) {
+        if let Some(run) = &mut self.run {
+            let done = run.next.checked_sub(1).map_or(0, |i| self.slices[i].end);
+            match slices.iter().position(|s| s.start == done) {
+                Some(i) => run.next = i,
+                None if done == slices.last().map_or(0, |s| s.end) => run.next = slices.len(),
+                None => self.run = None,
+            }
+        }
+        self.slices = slices;
     }
     /// A seek, a resize or a change of the key: the run in flight and the held output are gone.
     pub fn reset(&mut self) {
@@ -964,12 +1059,19 @@ mod tests {
                 .find(|n| !self.slow.contains(&(*n, P720)))
         }
     }
+    /// A plan of `n` steps of 1.9 ms: `n` slices at 2 ms, and two steps never share a slice
+    /// under the 142.5-166 Hz ceilings (3.8 ms), so the stage-3 counts hold there.
+    fn plan(n: usize) -> Option<Vec<f64>> {
+        Some(vec![1.9; n])
+    }
+    const AT142: u64 = 7_020_000;
+    const AT166: u64 = 6_020_000;
     impl Fit {
-        fn first(&mut self, candidates: &[Net], draws: Option<u32>) -> Option<Net> {
+        fn first(&mut self, candidates: &[Net], draws: Option<u32>, at: u64) -> Option<Net> {
             candidates
                 .iter()
                 .copied()
-                .find(|n| !self.blocked(*n, P720, draws).0)
+                .find(|n| !self.blocked(*n, P720, draws, Some(at)).0)
         }
     }
 
@@ -980,10 +1082,10 @@ mod tests {
         assert!(before.runs(TWO, 5, Some(6)));
         assert!(!before.runs(TWO, 5, None), "d0c1a93 dropped it");
         let mut fit = Fit::default();
-        fit.learn(TWO, P720, Some(5));
+        fit.learn(TWO, P720, plan(5));
         let draws = frame_draws(FILM, None, None);
         assert_eq!(draws, None);
-        assert!(!fit.blocked(TWO, P720, draws).0);
+        assert!(!fit.blocked(TWO, P720, draws, None).0);
     }
 
     #[test]
@@ -999,9 +1101,10 @@ mod tests {
         let at = |refresh| frame_draws(FILM, None, Some(refresh));
         assert_eq!((at(6_020_000), at(7_020_000)), (Some(6), Some(5)));
         let mut fit = Fit::default();
-        fit.learn(TWO, P720, Some(6));
-        assert!(!fit.blocked(TWO, P720, at(6_020_000)).0);
-        let (off, said) = fit.blocked(TWO, P720, at(7_020_000));
+        fit.learn(TWO, P720, plan(6));
+        let (fast, slow) = (Some(6_020_000), Some(7_020_000));
+        assert!(!fit.blocked(TWO, P720, at(6_020_000), fast).0);
+        let (off, said) = fit.blocked(TWO, P720, at(7_020_000), slow);
         assert!(off);
         assert_eq!(
             said.as_deref(),
@@ -1010,11 +1113,11 @@ mod tests {
             )
         );
         assert_eq!(
-            fit.blocked(TWO, P720, at(7_020_000)),
+            fit.blocked(TWO, P720, at(7_020_000), slow),
             (true, None),
             "said once"
         );
-        let (off, said) = fit.blocked(TWO, P720, at(6_020_000));
+        let (off, said) = fit.blocked(TWO, P720, at(6_020_000), fast);
         assert!(!off, "back without reopening");
         assert!(said.unwrap().starts_with("network on again, "));
     }
@@ -1036,16 +1139,16 @@ mod tests {
         let stored = [1.9; 6];
         let mut fit = Fit::default();
         assert!(!fit.looked(TWO, P720));
-        fit.learn(TWO, P720, Some(slices(&stored, SLICE_BUDGET_MS).len()));
+        fit.learn(TWO, P720, Some(stored.to_vec()));
         fit.learn(ONE, P720, None);
         assert!(fit.looked(TWO, P720) && fit.looked(ONE, P720), "read once");
-        assert_eq!(fit.first(&candidates, Some(5)), Some(ONE));
+        assert_eq!(fit.first(&candidates, Some(5), AT142), Some(ONE));
         // Nothing of the fit is per file: the next episode skips the 2x at once.
-        assert_eq!(fit.first(&candidates, Some(5)), Some(ONE));
-        assert_eq!(fit.first(&candidates, Some(6)), Some(TWO));
+        assert_eq!(fit.first(&candidates, Some(5), AT142), Some(ONE));
+        assert_eq!(fit.first(&candidates, Some(6), AT166), Some(TWO));
         // A build overwrites what was known (a measurement cut it into fewer slices).
-        fit.learn(TWO, P720, Some(5));
-        assert_eq!(fit.first(&candidates, Some(5)), Some(TWO));
+        fit.learn(TWO, P720, plan(5));
+        assert_eq!(fit.first(&candidates, Some(5), AT142), Some(TWO));
     }
 
     #[test]
@@ -1058,9 +1161,9 @@ mod tests {
         assert_eq!(frame_draws(FILM, Some((0, true)), None), None);
         assert_eq!(frame_draws(Some(0), None, Some(hz(144_000))), None);
         let mut fit = Fit::default();
-        fit.learn(TWO, P720, Some(9));
-        assert!(!fit.blocked(TWO, P720, None).0);
-        assert!(!fit.blocked(ONE, P720, Some(1)).0, "slices unknown");
+        fit.learn(TWO, P720, plan(9));
+        assert!(!fit.blocked(TWO, P720, None, None).0);
+        assert!(!fit.blocked(ONE, P720, Some(1), None).0, "costs unknown");
     }
 
     #[test]
@@ -1098,6 +1201,165 @@ mod tests {
             frame_draws(FILM, Some((hz(143_972), false)), Some(1)),
             Some(6)
         );
+    }
+
+    /// Step costs in ms, as the plan line logs them.
+    fn costs(line: &str) -> Vec<f64> {
+        line.split(' ').map(|c| c.parse().unwrap()).collect()
+    }
+    /// Step costs measured on the RTX 3080 Ti (23/11, `S8-PRE.md`, second opens): 2x at
+    /// 1280x720 (10.74 and 10.16 ms), 2x at 1024x576, 1x at 1920x1080, 2x at 704x480.
+    fn measured() -> [Vec<f64>; 5] {
+        [
+            "0.26 0 0 0 0 0 0.37 0.34 0.84 0 0 0 0 0 0.36 0.34 0.53 0 0 0 0 0 0.36 0.33 0.55 0 0 0 0 0 0.36 0.34 0.53 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.36 0.33 0.35 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.41 0.21 0.13 0.13 0.22",
+            "0.26 0 0 0 0 0 0.36 0.34 0.69 0 0 0 0 0 0.36 0.34 0.52 0 0 0 0 0 0.36 0.33 0.35 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.36 0.33 0.35 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.36 0.34 0.33 0 0 0 0 0 0.41 0.20 0.13 0.13 0.22",
+            "0.17 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.34 0.34 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.35 0.32 0 0 0 0 0 0.27 0.13 0.08 0.08 0.14",
+            "0.43 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.46 0.43 0.45 0 0 0 0 0 0.27 0.12",
+            "0.10 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.16 0.08 0.05 0.05 0.08",
+        ]
+        .map(costs)
+    }
+
+    /// Draws and present interval of a 23.976 fps file on a screen.
+    fn screen(exact: Option<(u64, bool)>, refresh: Option<u64>) -> (Option<u32>, Option<u64>) {
+        (
+            frame_draws(FILM, exact, refresh),
+            present_interval_ns(FILM, exact, refresh),
+        )
+    }
+
+    #[test]
+    fn the_cut_follows_the_screen() {
+        let [p720, p720_low, p576, p1080, p480] = measured();
+        let cut = |costs: &[f64], (draws, at)| {
+            cut_for_screen(costs, draws, at, None)
+                .map(|(b, c)| ((b * 100.0).round() / 100.0, c.len()))
+        };
+        let at165 = screen(None, Some(hz(165_000)));
+        let at144 = screen(None, Some(hz(143_972)));
+        let vrr = screen(Some((hz(165_000), true)), None);
+        assert_eq!(at165, (Some(6), Some(hz(165_000))));
+        assert_eq!(at144.0, Some(5));
+        assert_eq!(vrr.0, Some(3));
+        assert_eq!(vrr.1, Some(FILM.unwrap() / 3), "13.9 ms between presents");
+        // 165 Hz: the 2 ms cut fits everywhere, including 6 slices on 6 draws.
+        for (costs, slices) in [
+            (&p720, 6),
+            (&p720_low, 6),
+            (&p576, 4),
+            (&p1080, 5),
+            (&p480, 2),
+        ] {
+            assert_eq!(cut(costs, at165), Some((2.0, slices)));
+        }
+        // 143.972 Hz, ceiling 2.78 ms: 720p leaves a draw spare when 4 slices go under it,
+        // else takes 5; the rest keep 2 ms.
+        assert_eq!(cut(&p720, at144), Some((2.26, 5)));
+        assert_eq!(cut(&p720_low, at144), Some((2.77, 4)));
+        for (costs, slices) in [(&p576, 4), (&p1080, 5), (&p480, 2)] {
+            assert_eq!(cut(costs, at144), Some((2.0, slices)));
+        }
+        // VRR, ceiling 5.56 ms: two slices (one draw spare) wherever 2 ms does not fit.
+        assert_eq!(cut(&p720, vrr), Some((5.51, 2)));
+        assert_eq!(cut(&p720_low, vrr), Some((5.22, 2)));
+        assert_eq!(cut(&p576, vrr), Some((3.2, 2)));
+        assert_eq!(cut(&p1080, vrr), Some((4.45, 2)));
+        assert_eq!(cut(&p480, vrr), Some((2.0, 2)), "480p is unchanged");
+        // A slower 720p: two slices go over the ceiling, three fit with none spare.
+        let slow: Vec<f64> = p720.iter().map(|c| c * 1.1).collect();
+        assert_eq!(cut(&slow, vrr).map(|c| c.1), Some(3));
+        // Each budget is the smallest for its count: a hair less cuts one slice more.
+        for (costs, at) in [(&p720, at144), (&p720_low, at144), (&p1080, vrr)] {
+            let (budget, c) = cut_for_screen(costs, at.0, at.1, None).unwrap();
+            assert!(slices(costs, budget - 1e-6).len() > c.len());
+        }
+    }
+
+    #[test]
+    fn an_inflated_stored_cost_is_cut_anew_without_measuring() {
+        // The stored 720p entry that cut into 7 slices at 2 ms (`c-boku-inflated`), at 166 Hz
+        // (6 draws, ceiling 2.41 ms): 5 slices at 2.36 ms, one draw spare.
+        let inflated = costs(
+            "0.265 0 0 0 0 0 0.366 0.341 0.685 0 0 0.001 0 0 0.364 0.341 0.606 0 0 0 0 0 0.365 0.331 0.35 0 0 0 0 0 0.362 0.341 0.331 0 0 0 0 0 0.365 0.341 0.331 0 0 0.001 0 0 0.362 0.331 0.349 0 0 0 0 0 0.365 0.341 0.33 0 0 0 0 0 0.362 0.341 0.331 0 0.001 0 0 0 0.411 0.206 0.129 0.129 0.471",
+        );
+        assert_eq!(slices(&inflated, SLICE_BUDGET_MS).len(), 7);
+        let at166 = (Some(6), Some(6_020_000));
+        let (budget, cut) = cut_for_screen(&inflated, at166.0, at166.1, None).unwrap();
+        assert_eq!(cut.len(), 5);
+        assert!(budget > 2.0 && budget <= 2.41, "{budget}");
+        // Measurement, band split and storing keep the 2 ms base.
+        assert_eq!(slice_budget_ms(false), SLICE_BUDGET_MS);
+        // Nothing under the ceiling fits: no cut, and the fit check skips the plan.
+        let heavy: Vec<f64> = inflated.iter().map(|c| c * 1.5).collect();
+        assert_eq!(cut_for_screen(&heavy, at166.0, at166.1, None), None);
+        let mut fit = Fit::default();
+        fit.learn(TWO, P720, Some(heavy));
+        assert!(fit.blocked(TWO, P720, at166.0, at166.1).0);
+        fit.learn(TWO, P720, Some(inflated));
+        assert!(!fit.blocked(TWO, P720, at166.0, at166.1).0);
+    }
+
+    #[test]
+    fn the_override_replaces_the_chosen_budget() {
+        let p720 = &measured()[0];
+        let at144 = screen(None, Some(hz(143_972)));
+        // 3 ms: its own cut, even where the rule would choose another budget.
+        let (budget, cut) = cut_for_screen(p720, at144.0, at144.1, Some(3.0)).unwrap();
+        assert_eq!((budget, cut), (3.0, slices(p720, 3.0)));
+        // 2 ms forced at 143.972 Hz: 6 slices on 5 draws, no fit and no raised budget.
+        assert_eq!(cut_for_screen(p720, at144.0, at144.1, Some(2.0)), None);
+        // Draws unknown: the base cut, which fits.
+        assert_eq!(
+            cut_for_screen(p720, None, None, None),
+            Some((2.0, slices(p720, 2.0)))
+        );
+        // Unknown interval with 2 ms not fitting: nothing to raise against.
+        assert_eq!(cut_for_screen(p720, Some(5), None, None), None);
+    }
+
+    #[test]
+    fn a_draws_change_recuts_the_running_plan() {
+        let p720 = &measured()[0];
+        let six = slices(p720, 2.0);
+        let five = cut_for_screen(p720, Some(5), Some(7_020_000), None)
+            .unwrap()
+            .1;
+        assert_eq!(
+            six.iter().map(|r| r.end).collect::<Vec<_>>(),
+            [14, 24, 38, 48, 63, 75]
+        );
+        assert_eq!(
+            five.iter().map(|r| r.end).collect::<Vec<_>>(),
+            [15, 30, 46, 62, 75]
+        );
+        // A run that recorded nothing yet goes on under the new cut.
+        let mut s = Scheduler::new(six.clone());
+        s.begin(1, 0);
+        s.recut(five.clone());
+        assert_eq!(s.slice_count(), 5);
+        assert_eq!(s.step().unwrap().steps, 0..15);
+        // One whose steps end where a new slice starts goes on from there.
+        let mut s = Scheduler::new(vec![0..15, 15..75]);
+        s.begin(1, 0);
+        s.step();
+        s.completed();
+        s.recut(five.clone());
+        assert_eq!(s.step().unwrap().steps, 15..30);
+        // One whose steps end inside a new slice starts over at the next frame.
+        let mut s = Scheduler::new(six.clone());
+        s.begin(1, 0);
+        s.step();
+        s.completed();
+        s.recut(five.clone());
+        assert!(s.step().is_none());
+        // One that recorded every step is complete under the new cut too.
+        let mut s = Scheduler::new(six);
+        s.begin(1, 0);
+        while s.step().is_some() {}
+        s.recut(five);
+        s.completed();
+        assert!(s.step().is_none());
+        assert_eq!(s.ready, Some(1));
     }
 
     #[test]
@@ -2471,9 +2733,18 @@ mod paired_tests {
             assert!(full_ms > PAIRED_SLICE_BUDGET_MS && full_ms <= PAIRED_SLICE_CEILING_MS);
             for phase in 0..7 {
                 let o = open_sim_with_costs(
-                    true, normal / reported, phase, 40 * 24, &measured, full_ms, two_frames,
+                    true,
+                    normal / reported,
+                    phase,
+                    40 * 24,
+                    &measured,
+                    full_ms,
+                    two_frames,
                 );
-                assert!(!o.settled && o.late_pairs == 0, "{reported} ms, phase {phase}: {o:?}");
+                assert!(
+                    !o.settled && o.late_pairs == 0,
+                    "{reported} ms, phase {phase}: {o:?}"
+                );
                 assert!(o.on_time > 400, "{reported} ms, phase {phase}: {o:?}");
             }
         }

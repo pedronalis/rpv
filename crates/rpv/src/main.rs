@@ -1414,9 +1414,17 @@ impl App {
         self.started.get_or_insert_with(Instant::now);
         #[allow(unused_mut)]
         let mut caps = gpu.present_caps();
+        // The window's monitor mode, for the network's fit before the swapchain reports a refresh.
+        #[allow(unused_mut)]
+        let mut mode_refresh_ns = None;
         #[cfg(unix)]
         if let Some(window) = &self.window {
             let monitor = window.current_monitor();
+            mode_refresh_ns = monitor
+                .as_ref()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .filter(|&mhz| mhz > 0)
+                .map(|mhz| 1_000_000_000_000 / u64::from(mhz));
             // Hyprland reports VRR even when NVIDIA's presentation timing does not.
             let watched_vrr = self.vrr_watch.as_ref().is_some_and(|watch| {
                 watch.follow(monitor.as_ref().and_then(|m| m.name()));
@@ -1577,13 +1585,15 @@ impl App {
                 return self.fail(el, e);
             }
             decode_took = t0.elapsed();
-            // Draws each source frame gets, for the network's fit, from inputs that change only
-            // at discrete moments: the file's nominal step, the pacing mode, the reported refresh.
-            gpu.set_frame_draws(rpv::neural_slices::frame_draws(
-                self.frame_step_ns,
-                exact.map(|min_refresh| (min_refresh, caps.vrr)),
-                gpu.reported_refresh_ns(),
-            ));
+            // Draws each source frame gets and the time between presents, for the network's
+            // fit, from inputs that change only at discrete moments: the file's nominal step, the
+            // pacing mode, the reported refresh (the monitor mode's until the swapchain reports).
+            let pace = exact.map(|min_refresh| (min_refresh, caps.vrr));
+            let refresh = gpu.reported_refresh_ns().or(mode_refresh_ns);
+            gpu.set_frame_draws(
+                rpv::neural_slices::frame_draws(self.frame_step_ns, pace, refresh),
+                rpv::neural_slices::present_interval_ns(self.frame_step_ns, pace, refresh),
+            );
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
                 let (between, kind) = if !gpu.image_quality_enabled() {
