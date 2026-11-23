@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 from pathlib import Path
 import tempfile
 import subprocess
@@ -661,7 +662,7 @@ class Measure(unittest.TestCase):
 
 class Models(unittest.TestCase):
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S'))
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2'))
         for model in lab.MODELS:
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
@@ -669,13 +670,27 @@ class Models(unittest.TestCase):
         self.assertIn('type: spanf3_qat', lab.config_path('Eq').read_text())
         for model in ('Dq', 'Eq'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '300000')
-        for model in ('F', 'G', 'H', 'R2', 'R1a', 'R1b'):
+        for model in ('F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2T1', 'R2T2'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '100000')
         for model in ('R2L', 'R1L', 'R1S'):
             self.assertEqual(lab.config_value(lab.config_path(model), 'total_iter'), '800000')
         for model in ('R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S'):
             self.assertIn('type: compact_qat', lab.config_path(model).read_text())
             self.assertEqual(lab.config_value(lab.config_path(model), 'dataroot_gt'), '[/media/SSD/IA/rpv-nn/anime/hr-redraw]')
+        for model in ('R2T1', 'R2T2'):
+            config = lab.config_path(model)
+            self.assertIn('type: compact_qat', config.read_text())
+            self.assertEqual(lab.config_value(config, 'dataroot_gt'),
+                             f'[/media/SSD/IA/rpv-nn/anime/hr-redraw-{model[2:].lower()}]')
+            self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                             'experiments/rpv-R2L/models/net_g_ema_800000.safetensors')
+            r2l = [line for line in lab.config_path('R2L').read_text().splitlines()[1:]
+                   if not re.match(r'\s*(name|dataroot_gt|pretrain_network_g|lr|milestones|total_iter):', line)]
+            own = [line for line in config.read_text().splitlines()[1:]
+                   if not re.match(r'\s*(name|dataroot_gt|pretrain_network_g|lr|milestones|total_iter):', line)]
+            self.assertEqual(own, r2l)   # same losses, seed, network and data pipeline as R2L
+            self.assertIn('lr: !!float 5e-5', config.read_text())
+            self.assertIn('milestones: [50000, 80000]', config.read_text())
 
 
 if __name__ == '__main__':
