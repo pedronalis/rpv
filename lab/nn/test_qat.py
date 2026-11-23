@@ -225,10 +225,28 @@ class Configs(unittest.TestCase):
                 a["train"]["total_iter"], a["train"]["scheduler"]["milestones"] = 100000, [60000, 85000]
                 self.assertEqual(a, b)
 
+    def test_the_corrected_target_configs_differ_from_r2l_only_in_the_pinned_keys(self):
+        def flat(node, prefix=""):
+            if isinstance(node, dict):
+                return {k: v for key, sub in node.items() for k, v in flat(sub, f"{prefix}{key}.").items()}
+            return {prefix[:-1]: node}
+        r2l = flat(export.load_config(HERE / "configs" / "R2L.yml"))
+        for name, folder in (("R2T1", "hr-redraw-t1"), ("R2T2", "hr-redraw-t2")):
+            with self.subTest(name):
+                a = flat(export.load_config(HERE / "configs" / f"{name}.yml"))
+                self.assertEqual({k for k in a.keys() | r2l.keys() if a.get(k, "absent") != r2l.get(k, "absent")},
+                                 {"name", "datasets.train.dataroot_gt", "path.pretrain_network_g", "train.optim_g.lr",
+                                  "train.scheduler.milestones", "train.total_iter"})
+                self.assertEqual((a["name"], a["datasets.train.dataroot_gt"], a["path.pretrain_network_g"]),
+                                 (f"rpv-{name}", [f"/media/SSD/IA/rpv-nn/anime/{folder}"],
+                                  "experiments/rpv-R2L/models/net_g_ema_800000.safetensors"))
+                self.assertEqual((a["train.optim_g.lr"], a["train.scheduler.milestones"], a["train.total_iter"]),
+                                 (5e-5, [50000, 80000], 100000))
+
     def test_each_r_pretrain_checkpoint_exists_and_loads_strictly_into_compact_qat(self):
         from traiNNer.archs import build_network
         qat.register()
-        for name in ("R2", "R1a", "R1b", "R2L", "R1L", "R1S"):
+        for name in ("R2", "R1a", "R1b", "R2L", "R1L", "R1S", "R2T1", "R2T2"):
             with self.subTest(name):
                 config = export.load_config(HERE / "configs" / f"{name}.yml")
                 path = HERE / "trainer" / config["path"]["pretrain_network_g"]
