@@ -54,6 +54,18 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   int8 nas 7 cenas e medir os portões em cada ponto. Prova: `blur-diag/pilot/PILOT.md` com a tendência. Passa:
   portões atendidos em 30 mil, ou textura /3 entre 0,80 e 0,90 ainda subindo (segue para o treino completo).
   Textura < 0,80 sem subir: alternativa.
+  Resultado em 23/11 (`blur-diag/pilot/PILOT.md`), NÃO marcado como passado: caso não previsto. Textura /3
+  corrigida para a tela 0,86-0,88 no Bokurano e 0,83 em c09, parada desde 10 mil (29 mil = 30 mil); sem a
+  correção o Bokurano passa (0,91-0,96) e c09 não (0,807). A correção vem do desvio da R2T2 e não foi provada
+  para esta rede. Borda passa; área escura falha em b094, b101, c02, c05 (abaixo da R2T2); cor do miolo 1,3-1,6
+  código em b135, b150, c05. No olho do agente: pintura a óleo sumiu, traço fino no peso da fonte. Placa usada:
+  35 min (cotado 20; 13,9 passos/s, metade da R2T2, causa não vista). Portões de escuro e cor ficam como
+  informe, não bloqueio (no voto 3 o Pedro preferiu a mistura sem piso de escuro).
+  2b. Antes da etapa 3: captura real do piloto de 30 mil (build de teste, sem instalar) nas 7 cenas, medida sem
+  correção, e voto às cegas em duas partes (piloto, R1L, R2T2), só com capturas reais. Regra escrita antes do
+  voto: quadro inteiro, empate com o R1L passa e comentário de defeito reprova; recorte, o piloto bate o R1L.
+  Em paralelo: medidor em recortes de treino guardados, saída contra o próprio alvo (separa otimização de dado).
+  Etapa 3 a 13,9 passos/s leva ~3 h de placa, não 2 h: fora do que ele aprovou, mostrar antes.
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
