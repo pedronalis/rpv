@@ -279,6 +279,8 @@ struct App {
     pace_screen: Option<rpv::ui::data::ScreenPace>,
     /// The capabilities last logged with `--log-timing`.
     pace_caps: Option<rpv::pacing::PresentCaps>,
+    /// The open file's nominal frame step, from its first packets (none: a still image).
+    frame_step_ns: Option<u64>,
     interp: rpv::interp::Interp,
     /// Hyprland's VRR state for the window's monitor.
     #[cfg(unix)]
@@ -1078,6 +1080,12 @@ impl App {
         let cadence = cache
             .clone()
             .and_then(|cache| rpv::cadence::open(&path, cache));
+        // The gate read the step already; otherwise the same reading of the first packets.
+        self.frame_step_ns = cadence
+            .as_ref()
+            .map(|c| c.step)
+            .or_else(|| rpv::cadence::nominal_step(&path))
+            .map(|step| (step * 1e9) as u64);
         let removal = cadence.is_some();
         if let Some(cadence) = cadence {
             p.set_cadence(cadence).map_err(e)?;
@@ -1569,16 +1577,13 @@ impl App {
                 return self.fail(el, e);
             }
             decode_took = t0.elapsed();
-            // Draws each source frame gets, for the network's fit: exact pacing's presents per
-            // frame, else the refresh over the mean step of the decoded frames in hand (the pacing
-            // clock's own mean step is fed only under exact pacing).
-            let step_ns = media.current.as_ref().and_then(|first| {
-                let (n, last) = media.upcoming().fold((0u32, None), |(n, _), f| (n + 1, Some(f)));
-                let span = rpv::playback::seconds(last?.pts(), media.time_base)
-                    - rpv::playback::seconds(first.pts(), media.time_base);
-                (span > 0.0).then(|| (span * 1e9 / f64::from(n)) as u64)
-            });
-            gpu.set_frame_draws(self.pace_screen.map(|p| p.per_frame), step_ns);
+            // Draws each source frame gets, for the network's fit, from inputs that change only
+            // at discrete moments: the file's nominal step, the pacing mode, the reported refresh.
+            gpu.set_frame_draws(rpv::neural_slices::frame_draws(
+                self.frame_step_ns,
+                exact.map(|min_refresh| (min_refresh, caps.vrr)),
+                gpu.reported_refresh_ns(),
+            ));
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
                 let (between, kind) = if !gpu.image_quality_enabled() {
@@ -2666,6 +2671,7 @@ fn main() -> ExitCode {
         pace: Default::default(),
         pace_exact: false,
         pace_screen: None,
+        frame_step_ns: None,
         pace_caps: None,
         interp: rpv::interp::Interp::new(interp_mode),
         #[cfg(unix)]

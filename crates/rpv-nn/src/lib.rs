@@ -590,6 +590,11 @@ impl Model {
         scales
     }
 
+    /// The steps of a plan of this model before any band split: one per node.
+    pub fn steps(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Whether the file has an int8 form (an `int8` header key).
     pub fn has_int8(&self) -> bool {
         self.has_int8

@@ -85,16 +85,29 @@ fn too_coarse(time_base: rpv_core::Rational, step: f64) -> bool {
     crate::playback::seconds(1, time_base) > step / 16.0
 }
 
-/// Why a file is outside the gate, or the gate it passes.
-pub fn gate(path: &Path) -> Result<Gate, String> {
+/// The file's demuxer and its video stream (not an attached picture).
+fn video(path: &Path) -> Result<(Box<dyn Demuxer>, StreamInfo), String> {
     let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
-    let mut demux = crate::playback_source::rebase(source.demux);
+    let demux = crate::playback_source::rebase(source.demux);
     let stream = demux
         .streams()
         .iter()
         .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())
         .ok_or("no video")?
         .clone();
+    Ok((demux, stream))
+}
+
+/// The video's nominal picture step in seconds ([`stored_step`]), for any file; `None` for a
+/// still image or a file whose first packets do not tell.
+pub fn nominal_step(path: &Path) -> Option<f64> {
+    let (mut demux, stream) = video(path).ok()?;
+    stored_step(demux.as_mut(), &stream)
+}
+
+/// Why a file is outside the gate, or the gate it passes.
+pub fn gate(path: &Path) -> Result<Gate, String> {
+    let (mut demux, stream) = video(path)?;
     if !Software::supports(&stream.codec) {
         return Err(format!("no software decoder for {:?}", stream.codec));
     }

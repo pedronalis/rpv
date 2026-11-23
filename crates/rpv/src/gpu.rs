@@ -978,18 +978,21 @@ impl Gpu {
         }
     }
     pub fn refresh_period_ns(&self) -> u64 {
-        self.nominal_refresh_ns().unwrap_or(16_666_667)
-    }
-    /// The refresh period known or announced by the compositor; none rather than a guess.
-    pub fn nominal_refresh_ns(&self) -> Option<u64> {
         self.known_refresh_ns()
             .or_else(|| self.observed_refresh.nominal_ns())
+            .unwrap_or(16_666_667)
     }
     #[cfg(unix)]
     pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) {
         if self.observed_refresh.set_monitor_refresh(millihertz) {
             self.last_actual_ns = 0;
         }
+    }
+    /// The refresh period the presentation timing or the monitor mode reports, never measured.
+    pub fn reported_refresh_ns(&self) -> Option<u64> {
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.nominal_ns())
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {

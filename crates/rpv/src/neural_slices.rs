@@ -40,126 +40,73 @@ pub fn nearest_draws(step_ns: u64, refresh_ns: u64) -> u32 {
     crate::pacing::slots(step_ns.saturating_sub(TIMESTAMP_SLACK_NS), refresh_ns, false)
 }
 
-/// The slice opportunities a source frame gives on this screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Draws {
-    /// Draws every frame gets: a restoration run begun at a frame's first draw records one slice
-    /// per draw and is ready for the next frame only with at most this many slices.
-    pub each: u32,
-    /// Slice refreshes a "rife2x" run gets per frame on average: its runs cross frame boundaries,
-    /// and two draws a frame (the frame and the invented picture) take no slice.
-    pub paired: u32,
-}
-
-/// The one source of [`Draws`]: exact pacing's presents per frame (`exact`), else every refresh
-/// over the frame step. None while the step or the refresh is unknown (a still image, a single
-/// frame, a screen that reports no refresh).
+/// Draws every source frame gets, from inputs that change only at discrete moments: the file's
+/// nominal frame step, exact pacing's minimum refresh and VRR (`exact`, none: every refresh
+/// draws) and the refresh the screen reports. None while any input it needs is unknown (a still
+/// image, a screen that reports no refresh): every plan then fits.
 pub fn frame_draws(
-    exact: Option<u32>,
     step_ns: Option<u64>,
+    exact: Option<(u64, bool)>,
     refresh_ns: Option<u64>,
-) -> Option<Draws> {
-    let (each, mean) = match exact {
-        Some(n) => (n, n),
-        None => {
-            let step = step_ns.filter(|s| *s > 0)?;
-            let refresh = refresh_ns.filter(|r| *r > 0)?;
-            (
-                nearest_draws(step, refresh),
-                crate::pacing::slots(step, refresh, false),
-            )
+) -> Option<u32> {
+    let step = step_ns.filter(|s| *s > 0)?;
+    match exact {
+        Some((min_refresh, vrr)) => {
+            (min_refresh > 0).then(|| crate::pacing::slots(step, min_refresh, vrr))
         }
-    };
-    Some(Draws {
-        each,
-        paired: mean.saturating_sub(2),
-    })
+        None => Some(nearest_draws(step, refresh_ns.filter(|r| *r > 0)?)),
+    }
 }
 
-/// How long a new reading of the draws must hold before the fit follows it: one odd frame (a
-/// variable-rate file, a present that slipped) never switches a network.
-pub const FIT_HOLD_NS: u64 = 1_000_000_000;
-/// Longest a plan build waits for the first reading of the draws, so that a screen where the
-/// first candidate does not fit builds only the one that does. Past it, unknown draws fit.
-pub const FIT_FIRST_WAIT_NS: u64 = 1_000_000_000;
+/// A plan with no draw to spare (`slices >= draws`) that gave up late: the screen, not the stored
+/// cost of card, network and size, is what failed, so that cost stays.
+pub fn no_slack(slices: usize, draws: Option<u32>) -> bool {
+    draws.is_some_and(|d| slices >= d as usize)
+}
 
-/// Whether a network plan fits the draws a frame gets, derived at every decision and never
-/// latched: the slices of every plan whose slice count is known (kept across files: they belong
-/// to the card, the network and the size) against one stable reading of the draws (kept across
-/// files: it belongs to the screen). Unknown draws fit.
+/// The slices of each restoration plan known (from a build, or stored costs read before one),
+/// kept across files: they belong to the card, the network and the size. A candidate is skipped
+/// only while its slices exceed the draws ([`frame_draws`], derived at every decision).
 #[derive(Debug, Default)]
 pub struct Fit {
-    known: Vec<(crate::neural::Net, [u32; 2], usize)>,
-    draws: Option<Draws>,
-    /// A different reading and when it was first seen.
-    pending: Option<(Draws, u64)>,
-    /// When a build first waited for the first reading.
-    asked: Option<u64>,
+    /// `None`: stored costs were looked at and gave nothing a build would use.
+    known: Vec<(crate::neural::Net, [u32; 2], Option<usize>)>,
     /// The plans said to be off for their fit, so that coming back is said too.
     off: Vec<(crate::neural::Net, [u32; 2])>,
 }
 
 impl Fit {
-    /// This draw's reading at monotonic `now_ns`. None changes nothing; the first reading is taken
-    /// at once; a different one once it has held [`FIT_HOLD_NS`]. Returns the new value on a change.
-    pub fn reading(&mut self, reading: Option<Draws>, now_ns: u64) -> Option<Draws> {
-        let r = reading?;
-        if self.draws == Some(r) {
-            self.pending = None;
-            return None;
-        }
-        let since = match self.pending {
-            Some((p, since)) if p == r => since,
-            _ => now_ns,
-        };
-        if self.draws.is_some() && now_ns.saturating_sub(since) < FIT_HOLD_NS {
-            self.pending = Some((r, since));
-            return None;
-        }
-        self.pending = None;
-        self.draws = Some(r);
-        Some(r)
-    }
-    pub fn draws(&self) -> Option<Draws> {
-        self.draws
-    }
-    /// The plan of `net` at `extent` has `slices` (a new plan, or stored costs read before one).
-    pub fn learn(&mut self, net: crate::neural::Net, extent: [u32; 2], slices: usize) {
+    /// What a build or the stored costs tell of `net` at `extent`; a later call overwrites.
+    pub fn learn(&mut self, net: crate::neural::Net, extent: [u32; 2], slices: Option<usize>) {
         self.known.retain(|k| (k.0, k.1) != (net, extent));
         self.known.push((net, extent, slices));
     }
-    pub fn slices(&self, net: crate::neural::Net, extent: [u32; 2]) -> Option<usize> {
-        self.known
+    /// Whether anything was learnt of `net` at `extent`, even that nothing is stored.
+    pub fn looked(&self, net: crate::neural::Net, extent: [u32; 2]) -> bool {
+        self.known.iter().any(|k| (k.0, k.1) == (net, extent))
+    }
+    /// Whether candidate `net` at `extent` is skipped at `draws`, and the line to log when that
+    /// changed since the last call for it.
+    pub fn blocked(
+        &mut self,
+        net: crate::neural::Net,
+        extent: [u32; 2],
+        draws: Option<u32>,
+    ) -> (bool, Option<String>) {
+        let slices = self
+            .known
             .iter()
             .find(|k| (k.0, k.1) == (net, extent))
-            .map(|k| k.2)
-    }
-    /// Whether a build of a plan whose slices are unknown still waits for the first reading.
-    pub fn waits(&mut self, now_ns: u64) -> bool {
-        if self.draws.is_some() {
-            return false;
-        }
-        let asked = *self.asked.get_or_insert(now_ns);
-        now_ns.saturating_sub(asked) < FIT_FIRST_WAIT_NS
-    }
-    /// Whether the known slices of `net` at `extent` exceed the draws (unknown either way: no).
-    pub fn misfits(&self, net: crate::neural::Net, extent: [u32; 2]) -> bool {
-        self.slices(net, extent)
-            .zip(self.draws)
-            .is_some_and(|(slices, d)| slices > d.each as usize)
-    }
-    /// Whether candidate `net` at `extent` is blocked now ([`Self::misfits`]), and the line to log
-    /// when that changed since the last call for it.
-    pub fn blocked(&mut self, net: crate::neural::Net, extent: [u32; 2]) -> (bool, Option<String>) {
-        let (Some(slices), Some(d)) = (self.slices(net, extent), self.draws) else {
+            .and_then(|k| k.2);
+        let (Some(slices), Some(draws)) = (slices, draws) else {
             return (false, None);
         };
-        let blocked = self.misfits(net, extent);
+        let blocked = slices > draws as usize;
         let said = self.off.contains(&(net, extent));
         let line = |state: &str| {
             format!(
-                "network {state}, {net:?} at {}x{} needs {slices} slices and a frame gets {} draws here",
-                extent[0], extent[1], d.each
+                "network {state}, {net:?} at {}x{} needs {slices} slices and a frame gets {draws} draws here",
+                extent[0], extent[1]
             )
         };
         let say = match (blocked, said) {
@@ -174,15 +121,6 @@ impl Fit {
             _ => None,
         };
         (blocked, say)
-    }
-    /// A plan of `slices` that gave up late had no draw to spare: the screen, not the stored cost
-    /// of card, network and size, is what failed, so that cost stays.
-    pub fn no_slack(&self, slices: usize) -> bool {
-        self.draws.is_some_and(|d| slices >= d.each as usize)
-    }
-    /// Whether a "rife2x" run needing `refreshes` slice refreshes ([`paired_refreshes`]) fits.
-    pub fn paired_fits(&self, refreshes: usize) -> bool {
-        self.draws.is_none_or(|d| refreshes <= d.paired as usize)
     }
 }
 
@@ -204,39 +142,27 @@ const PAIRED_SLICE_CEILING_MS: f64 = 4.5;
 /// five slices cannot keep up with two new pictures per frame. At 144 Hz there are four slice
 /// refreshes, while at 120 Hz there are only three. Uneven costs that cannot fit under the
 /// ceiling still get a bounded budget and use the existing late-pair fallback.
-fn paired_run_costs(rife: &[f64]) -> Vec<f64> {
-    std::iter::once(INPUT_STEP_MS)
+fn paired_full_ms(rife: &[f64], full_ms: f64, after_new_ms: f64, ceiling_ms: f64) -> f64 {
+    let costs: Vec<f64> = std::iter::once(INPUT_STEP_MS)
         .chain(rife.iter().copied())
         .chain(std::iter::once(OUTPUT_STEP_MS))
-        .collect()
-}
-/// Whether a paired run of `costs` completes within `refreshes` slice refreshes. They can include
-/// two after a new picture, separated by at least one ordinary slice refresh; orders with one or
-/// none have at least as much time. Under three, every one is taken as after a new picture.
-fn paired_run_fits(costs: &[f64], full: f64, after_new_ms: f64, refreshes: usize) -> bool {
-    let after_new = after_new_ms.min(full);
-    let done = |budget: &dyn Fn(usize) -> f64| {
-        (0..refreshes).fold(0, |start, k| slice_end(costs, start, budget(k), full)) == costs.len()
+        .collect();
+    let fits = |full: f64| {
+        let after_new = after_new_ms.min(full);
+        // The four slice refreshes can include two after a new picture, separated by at least
+        // one ordinary slice refresh. Orders with one or none have at least as much time.
+        [
+            [after_new, full, after_new, full],
+            [full, after_new, full, after_new],
+            [after_new, full, full, after_new],
+        ]
+        .into_iter()
+        .all(|budgets| {
+            budgets.into_iter().fold(0, |start, budget| {
+                slice_end(&costs, start, budget, full)
+            }) == costs.len()
+        })
     };
-    if refreshes < 3 {
-        return done(&|_| after_new);
-    }
-    (0..refreshes).all(|i| {
-        (i + 2..refreshes).all(|j| done(&|k| if k == i || k == j { after_new } else { full }))
-    })
-}
-/// The fewest slice refreshes a frame must give a paired run of `rife` at slice budget `full_ms`
-/// (the plan's own, [`paired_slice_ms`]). The check before "rife2x" engages ([`Fit::paired_fits`]):
-/// the same rule as the restoration plan's, so a screen with too few draws never engages it.
-pub fn paired_refreshes(rife: &[f64], full_ms: f64) -> usize {
-    let costs = paired_run_costs(rife);
-    (1..=costs.len() + 2)
-        .find(|&n| paired_run_fits(&costs, full_ms, AFTER_NEW_PICTURE_MS, n))
-        .unwrap_or(usize::MAX)
-}
-fn paired_full_ms(rife: &[f64], full_ms: f64, after_new_ms: f64, ceiling_ms: f64) -> f64 {
-    let costs = paired_run_costs(rife);
-    let fits = |full: f64| paired_run_fits(&costs, full, after_new_ms, 4);
     if fits(full_ms) || ceiling_ms <= full_ms {
         return full_ms;
     }
@@ -1015,116 +941,82 @@ mod tests {
     const TWO: Net = Net::Restore2xAnime;
     const ONE: Net = Net::Restore1xAnime;
     const P720: [u32; 2] = [1280, 720];
-    const S: u64 = 1_000_000_000;
-    fn draws(each: u32) -> Option<Draws> {
-        Some(Draws {
-            each,
-            paired: each.saturating_sub(2),
-        })
-    }
+    const FILM: Option<u64> = Some(fps(24_000, 1001));
 
-    /// d0c1a93's rule, kept to show each scenario below failed before: the draws of this draw
-    /// pushed a plan that did not fit into `slow` until the file changed, and no plan was adopted
-    /// while the draws were unknown.
+    /// d0c1a93's rule, kept to show the scenarios below failed before: the draws of this present
+    /// pushed a plan that did not fit into `slow` until the file changed, and no plan ran while
+    /// the draws were unknown.
     #[derive(Default)]
     struct Before {
         slow: Vec<(Net, [u32; 2])>,
     }
     impl Before {
-        /// Whether the held plan (`net` at `extent`, `slices`) runs at this draw.
-        fn runs(&mut self, net: Net, extent: [u32; 2], slices: usize, draws: Option<u32>) -> bool {
-            if let Some(d) = draws
-                && slices > d as usize
-                && !self.slow.contains(&(net, extent))
-            {
-                self.slow.push((net, extent));
+        fn runs(&mut self, net: Net, slices: usize, draws: Option<u32>) -> bool {
+            if draws.is_some_and(|d| slices > d as usize) && !self.slow.contains(&(net, P720)) {
+                self.slow.push((net, P720));
             }
-            !self.slow.contains(&(net, extent)) && draws.is_some()
+            !self.slow.contains(&(net, P720)) && draws.is_some()
         }
-        /// The candidate tried first (and built when no plan is held for it).
-        fn first(&self, candidates: &[Net], extent: [u32; 2]) -> Option<Net> {
+        fn first(&self, candidates: &[Net]) -> Option<Net> {
             candidates
                 .iter()
                 .copied()
-                .find(|n| !self.slow.contains(&(*n, extent)))
+                .find(|n| !self.slow.contains(&(*n, P720)))
         }
     }
     impl Fit {
-        fn runs(&mut self, net: Net, extent: [u32; 2], reading: Option<Draws>, now: u64) -> bool {
-            self.reading(reading, now);
-            !self.blocked(net, extent).0
-        }
-        fn first(&mut self, candidates: &[Net], extent: [u32; 2]) -> Option<Net> {
+        fn first(&mut self, candidates: &[Net], draws: Option<u32>) -> Option<Net> {
             candidates
                 .iter()
                 .copied()
-                .find(|n| !self.blocked(*n, extent).0)
+                .find(|n| !self.blocked(*n, P720, draws).0)
         }
     }
 
     #[test]
-    fn a_missing_reading_keeps_a_running_network() {
-        // The last frame of a file under nearest pacing, a fullscreen toggle zeroing the refresh,
-        // the first draw after a seek: no reading at this draw.
+    fn a_missing_input_never_drops_a_network() {
+        // A screen that stops reporting its refresh: no draws.
         let mut before = Before::default();
-        assert!(before.runs(TWO, P720, 5, Some(6)));
-        assert!(!before.runs(TWO, P720, 5, None), "d0c1a93 dropped it");
+        assert!(before.runs(TWO, 5, Some(6)));
+        assert!(!before.runs(TWO, 5, None), "d0c1a93 dropped it");
         let mut fit = Fit::default();
-        fit.learn(TWO, P720, 5);
-        assert!(fit.runs(TWO, P720, draws(6), 0));
-        assert!(fit.runs(TWO, P720, None, 1));
-        assert!(fit.runs(TWO, P720, None, 5 * S));
+        fit.learn(TWO, P720, Some(5));
+        let draws = frame_draws(FILM, None, None);
+        assert_eq!(draws, None);
+        assert!(!fit.blocked(TWO, P720, draws).0);
     }
 
     #[test]
-    fn the_fit_comes_back_when_the_draws_do() {
-        // Window (6 draws) to VRR fullscreen (3 presents) and back, the same file.
+    fn the_fit_comes_back_when_the_screen_changes() {
+        // 166 Hz (6 draws) to 142.5 Hz (5) and back, the same file.
         let mut before = Before::default();
-        assert!(before.runs(TWO, P720, 5, Some(6)));
-        assert!(!before.runs(TWO, P720, 5, Some(3)));
-        assert!(!before.runs(TWO, P720, 5, Some(6)), "d0c1a93 kept it off until the file ended");
-        let mut fit = Fit::default();
-        fit.learn(TWO, P720, 5);
-        assert!(fit.runs(TWO, P720, draws(6), 0));
-        assert!(fit.runs(TWO, P720, draws(3), S), "not before the change has held");
-        assert!(!fit.runs(TWO, P720, draws(3), 2 * S + 1));
-        assert!(!fit.runs(TWO, P720, draws(6), 3 * S));
-        assert!(fit.runs(TWO, P720, draws(6), 4 * S + 1), "back without reopening");
-        // The log says both changes, once each.
-        let mut fit = Fit::default();
-        fit.learn(TWO, P720, 5);
-        fit.reading(draws(3), 0);
-        assert!(fit.blocked(TWO, P720).1.unwrap().starts_with("network off, "));
-        assert_eq!(fit.blocked(TWO, P720).1, None);
-        fit.reading(draws(6), 0);
-        fit.reading(draws(6), 2 * S);
-        let back = fit.blocked(TWO, P720).1.unwrap();
-        assert_eq!(
-            back,
-            "network on again, Restore2xAnime at 1280x720 needs 5 slices and a frame gets 6 draws here"
+        assert!(before.runs(TWO, 6, Some(6)));
+        assert!(!before.runs(TWO, 6, Some(5)));
+        assert!(
+            !before.runs(TWO, 6, Some(6)),
+            "d0c1a93 kept it off until the file ended"
         );
-    }
-
-    #[test]
-    fn one_low_reading_does_not_refuse_the_file() {
-        // A 33 ms frame of a variable-rate file gives 2 draws for one frame.
-        let mut before = Before::default();
-        assert!(before.runs(TWO, P720, 5, Some(6)));
-        assert!(!before.runs(TWO, P720, 5, Some(2)));
-        assert!(!before.runs(TWO, P720, 5, Some(6)), "d0c1a93 refused it for the file");
+        let at = |refresh| frame_draws(FILM, None, Some(refresh));
+        assert_eq!((at(6_020_000), at(7_020_000)), (Some(6), Some(5)));
         let mut fit = Fit::default();
-        fit.learn(TWO, P720, 5);
-        let mut t = 0;
-        for reading in [6, 2, 2, 6, 2, 6, 6] {
-            assert!(fit.runs(TWO, P720, draws(reading), t), "at {t}");
-            t += 42_000_000;
-        }
-        // A different reading that does not hold for a second restarts the hold.
-        fit.reading(draws(2), t);
-        fit.reading(draws(6), t + S / 2);
-        fit.reading(draws(2), t + S);
-        assert!(fit.runs(TWO, P720, draws(2), t + S + S / 2));
-        assert!(!fit.runs(TWO, P720, draws(2), t + 2 * S));
+        fit.learn(TWO, P720, Some(6));
+        assert!(!fit.blocked(TWO, P720, at(6_020_000)).0);
+        let (off, said) = fit.blocked(TWO, P720, at(7_020_000));
+        assert!(off);
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "network off, Restore2xAnime at 1280x720 needs 6 slices and a frame gets 5 draws here"
+            )
+        );
+        assert_eq!(
+            fit.blocked(TWO, P720, at(7_020_000)),
+            (true, None),
+            "said once"
+        );
+        let (off, said) = fit.blocked(TWO, P720, at(6_020_000));
+        assert!(!off, "back without reopening");
+        assert!(said.unwrap().starts_with("network on again, "));
     }
 
     #[test]
@@ -1132,85 +1024,96 @@ mod tests {
         // 142.5 Hz: the 2x plan (6 slices) does not fit 5 draws, the 1x (2 slices) does.
         let candidates = [TWO, ONE];
         let mut before = Before::default();
-        assert!(!before.runs(TWO, P720, 6, Some(5)));
-        assert_eq!(before.first(&candidates, P720), Some(ONE));
+        assert!(!before.runs(TWO, 6, Some(5)));
+        assert_eq!(before.first(&candidates), Some(ONE));
         before.slow.clear(); // `neural_new_file`
-        assert_eq!(before.first(&candidates, P720), Some(TWO), "d0c1a93 built the 2x again");
+        assert_eq!(
+            before.first(&candidates),
+            Some(TWO),
+            "d0c1a93 built the 2x again"
+        );
+        // Stored costs read before any build give the slices a build would.
+        let stored = [1.9; 6];
         let mut fit = Fit::default();
-        fit.reading(draws(5), 0);
-        fit.learn(TWO, P720, 6);
-        assert_eq!(fit.first(&candidates, P720), Some(ONE));
+        assert!(!fit.looked(TWO, P720));
+        fit.learn(TWO, P720, Some(slices(&stored, SLICE_BUDGET_MS).len()));
+        fit.learn(ONE, P720, None);
+        assert!(fit.looked(TWO, P720) && fit.looked(ONE, P720), "read once");
+        assert_eq!(fit.first(&candidates, Some(5)), Some(ONE));
         // Nothing of the fit is per file: the next episode skips the 2x at once.
-        assert_eq!(fit.first(&candidates, P720), Some(ONE));
-        // Stored costs read before a build give the same slices as a build would.
-        let costs = [1.9, 1.9, 1.9, 1.9, 1.9, 1.9];
-        let mut fresh = Fit::default();
-        fresh.reading(draws(5), 0);
-        fresh.learn(TWO, P720, slices(&costs, SLICE_BUDGET_MS).len());
-        assert!(fresh.misfits(TWO, P720));
-        assert_eq!(fresh.first(&candidates, P720), Some(ONE));
-        // A newer plan overwrites what was known (a measurement cut it into fewer slices).
-        fresh.learn(TWO, P720, 5);
-        assert!(!fresh.misfits(TWO, P720));
+        assert_eq!(fit.first(&candidates, Some(5)), Some(ONE));
+        assert_eq!(fit.first(&candidates, Some(6)), Some(TWO));
+        // A build overwrites what was known (a measurement cut it into fewer slices).
+        fit.learn(TWO, P720, Some(5));
+        assert_eq!(fit.first(&candidates, Some(5)), Some(TWO));
     }
 
     #[test]
-    fn unknown_draws_never_withhold_a_network() {
-        // No refresh from the driver (a 24 Hz output), or a single-frame file: no reading ever.
+    fn unknown_inputs_fit() {
+        // A screen that never reports its refresh, a still image: d0c1a93 never turned it on.
         let mut before = Before::default();
-        assert!(!before.runs(TWO, P720, 5, None), "d0c1a93 never turned it on");
-        let mut fit = Fit::default();
-        fit.learn(TWO, P720, 5);
-        assert!(fit.runs(TWO, P720, None, 0));
+        assert!(!before.runs(TWO, 5, None));
         assert_eq!(frame_draws(None, None, Some(hz(144_000))), None);
-        assert_eq!(frame_draws(None, Some(fps(24, 1)), None), None);
-        // A build of unknown slices waits for the first reading at most a second.
+        assert_eq!(frame_draws(FILM, None, None), None);
+        assert_eq!(frame_draws(FILM, Some((0, true)), None), None);
+        assert_eq!(frame_draws(Some(0), None, Some(hz(144_000))), None);
         let mut fit = Fit::default();
-        assert!(fit.waits(10));
-        assert!(fit.waits(10 + FIT_FIRST_WAIT_NS - 1));
-        assert!(!fit.waits(10 + FIT_FIRST_WAIT_NS));
-        let mut read = Fit::default();
-        assert!(read.waits(0));
-        read.reading(draws(6), 1);
-        assert!(!read.waits(2));
-    }
-
-    #[test]
-    fn one_function_gives_the_draws_of_both_paths() {
-        // Exact pacing: its presents per frame, for every frame.
-        assert_eq!(
-            frame_draws(Some(3), Some(fps(24_000, 1001)), Some(hz(165_000))),
-            Some(Draws { each: 3, paired: 1 })
-        );
-        // Nearest: the minimum a frame gets, and the mean the paired runs get.
-        let film = Some(fps(24_000, 1001));
-        assert_eq!(
-            frame_draws(None, film, Some(hz(143_972))),
-            Some(Draws { each: 5, paired: 4 })
-        );
-        assert_eq!(
-            frame_draws(None, film, Some(hz(165_000))),
-            Some(Draws { each: 6, paired: 4 })
-        );
+        fit.learn(TWO, P720, Some(9));
+        assert!(!fit.blocked(TWO, P720, None).0);
+        assert!(!fit.blocked(ONE, P720, Some(1)).0, "slices unknown");
     }
 
     #[test]
     fn a_late_plan_with_no_draw_to_spare_keeps_its_stored_cost() {
-        let mut fit = Fit::default();
-        fit.reading(draws(5), 0);
-        assert!(fit.no_slack(5), "slices = draws: the screen failed, not the cost");
-        assert!(!fit.no_slack(4));
-        assert!(!Fit::default().no_slack(5), "draws unknown: the cost goes as before");
+        assert!(
+            no_slack(5, Some(5)),
+            "slices = draws: the screen failed, not the cost"
+        );
+        assert!(!no_slack(4, Some(5)));
+        assert!(!no_slack(5, None), "draws unknown: the cost goes as before");
+    }
+
+    #[test]
+    fn the_nominal_rate_leaves_no_room_for_timestamp_rounding() {
+        // The step comes from the file's rate, never from this frame's ms-rounded timestamps.
+        let cases = [
+            (fps(24, 1), hz(143_972), 5),
+            (fps(24_000, 1001), hz(143_972), 5),
+            (fps(24_000, 1001), hz(164_847), 6),
+        ];
+        for (step, refresh, draws) in cases {
+            assert_eq!(
+                frame_draws(Some(step), None, Some(refresh)),
+                Some(draws),
+                "{step} {refresh}"
+            );
+            // The first packets' reading of the rate is within 0.1 %: the same draws.
+            for read in [step * 999 / 1000, step * 1001 / 1000] {
+                assert_eq!(frame_draws(Some(read), None, Some(refresh)), Some(draws));
+            }
+        }
+        // Exact pacing: its presents per frame, the screen's refresh is not read.
+        assert_eq!(frame_draws(FILM, Some((hz(165_000), true)), None), Some(3));
+        assert_eq!(
+            frame_draws(FILM, Some((hz(143_972), false)), Some(1)),
+            Some(6)
+        );
     }
 
     #[test]
     fn quality_off_during_a_paired_build_stops_it_and_discards_its_result() {
         // No plan installed yet, a build in flight: quality off still drops (the drop stops the
         // build), and the stopped build's result is not kept when it arrives.
-        assert_eq!(paired_event_action(None, PairedEvent::QualityOff), PairedAction::Drop);
+        assert_eq!(
+            paired_event_action(None, PairedEvent::QualityOff),
+            PairedAction::Drop
+        );
         assert!(!paired_result_kept(true, true));
         // Without a plan nothing else acts; with one, the lifetime decision is unchanged.
-        assert_eq!(paired_event_action(None, PairedEvent::Seek), PairedAction::Keep);
+        assert_eq!(
+            paired_event_action(None, PairedEvent::Seek),
+            PairedAction::Keep
+        );
         assert_eq!(
             paired_event_action(None, PairedEvent::Mode { rife2x: true }),
             PairedAction::Keep
@@ -1222,7 +1125,10 @@ mod tests {
                 PairedEvent::Mode { rife2x: false },
                 PairedEvent::Mode { rife2x: true },
             ] {
-                assert_eq!(paired_event_action(Some(engaged), event), paired_action(engaged, event));
+                assert_eq!(
+                    paired_event_action(Some(engaged), event),
+                    paired_action(engaged, event)
+                );
             }
         }
     }
@@ -2590,35 +2496,6 @@ mod paired_tests {
             assert_eq!(o.late_pairs, 0, "phase {phase}: {o:?}");
             assert!(o.on_time > 400 && o.first_invented.is_some_and(|r| r < 3 * 7), "{o:?}");
         }
-    }
-
-    #[test]
-    fn the_paired_plan_fits_where_it_ran_and_not_at_three_draws() {
-        let film = Some(1001 * 1_000_000_000 / 24_000);
-        let at = |hz: u64| frame_draws(None, film, Some(1_000_000_000_000 / hz)).unwrap();
-        let fit_at = |d: Draws| {
-            let mut fit = Fit::default();
-            fit.reading(Some(d), 0);
-            fit
-        };
-        // Four slice refreshes: the rule `paired_full_ms` sizes the budget for.
-        let need = paired_refreshes(&ARSLAN_1080P_MS, paired_slice_ms(&ARSLAN_1080P_MS));
-        assert!(need <= 4, "{need}");
-        assert!(fit_at(at(165_000)).paired_fits(need));
-        assert!(fit_at(at(143_972)).paired_fits(need));
-        assert!(fit_at(at(144_000)).paired_fits(need));
-        // An inflated measurement gets a larger budget and still fits four.
-        let normal = ARSLAN_1080P_MS.iter().sum::<f64>();
-        let slow: Vec<_> = ARSLAN_1080P_MS.iter().map(|c| c * 13.2 / normal).collect();
-        assert!(paired_refreshes(&slow, paired_slice_ms(&slow)) <= 4);
-        // Exact pacing at three presents a frame (VRR fullscreen) leaves one slice refresh.
-        let vrr = frame_draws(Some(3), film, Some(1_000_000_000_000 / 165_000)).unwrap();
-        assert!(!fit_at(vrr).paired_fits(need));
-        // Unknown draws fit.
-        assert!(Fit::default().paired_fits(need));
-        // The four-refresh check is the one `paired_full_ms` always used.
-        let costs = paired_run_costs(&ARSLAN_1080P_MS);
-        assert!(paired_run_fits(&costs, PAIRED_SLICE_BUDGET_MS, AFTER_NEW_PICTURE_MS, need));
     }
 
     #[test]

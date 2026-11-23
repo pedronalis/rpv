@@ -73,10 +73,10 @@ pub(super) struct NeuralState {
     cost_entry: Option<std::path::PathBuf>,
     /// The slices of the plan above, from the cost of each step measured when it was created.
     cuts: Vec<std::ops::Range<usize>>,
-    /// The slices of the plans known and the draws a frame gets here: whether a plan fits.
+    /// Draws each source frame gets on this screen, from the player loop (none until known).
+    frame_draws: Option<u32>,
+    /// The slices of the restoration plans known, kept across files: whether one fits the draws.
     fit: neural_slices::Fit,
-    /// "rife2x" is held off because its plan does not fit the draws (said when it changes).
-    paired_unfit: bool,
     /// Frames whose network finished in time / frames shown classic, from pipelines already gone.
     base: (u64, u64),
     /// The frame that follows the one on screen, prepared for the first slice.
@@ -130,8 +130,6 @@ pub(super) struct Paired {
     dump: Option<neural_slices::DumpCadence>,
     /// The cost of every RIFE step, measured when it was built.
     costs: Vec<f64>,
-    /// The slice refreshes a frame must give one run ([`neural_slices::paired_refreshes`]).
-    refreshes: usize,
     /// The cost entry those costs came from or were stored in: removed if the plan cannot keep
     /// up, so the next file measures again.
     cost_entry: Option<std::path::PathBuf>,
@@ -443,8 +441,8 @@ impl NeuralState {
             prepared: None,
             cost_entry: None,
             cuts: vec![],
+            frame_draws: None,
             fit: neural_slices::Fit::default(),
-            paired_unfit: false,
             base: (0, 0),
             next: None,
             next_seen: None,
@@ -590,6 +588,8 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         // The second time a network is used at a size on this card its measured costs are read
         // back; an entry that does not fit this plan is ignored and the plan is measured.
         let found = r.costs.as_ref().and_then(|(cache, key)| cache.load(key));
+        // The decision reads stored costs with the model's steps before any plan exists.
+        debug_assert_eq!(plan.steps(), r.model.steps());
         if let plan_cost::Source::Cached(entry) = plan_cost::source(found, plan.steps()) {
             let split = entry.counts.iter().any(|&n| n > 1);
             if split {
@@ -768,8 +768,9 @@ impl Gpu {
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
                 self.quality_neural.prepared = done.prepared.filter(|_| job.accept_prepared);
-                self.quality_neural.fit.learn(job.net, job.extent, cuts.len());
-                self.quality_neural.cuts = cuts;
+                let n = &mut self.quality_neural;
+                n.fit.learn(job.net, job.extent, Some(cuts.len()));
+                n.cuts = cuts;
                 self.quality_neural.cost_entry = done.cost_entry;
             }
             Err(message) => refuse(self, message),
@@ -798,23 +799,10 @@ impl Gpu {
         else {
             return;
         };
-        let costs = self.cost_key(neural::net_hash(net), extent, false);
-        // Stored costs give the slices before any build: a plan that does not fit the draws is
-        // not built, and the plan held (the next candidate's) stays.
-        let fit = &mut self.quality_neural.fit;
-        if fit.slices(net, extent).is_none()
-            && let Some(entry) = costs.as_ref().and_then(|(cache, key)| cache.load(key))
-        {
-            let budget = neural_slices::slice_budget_ms(false);
-            fit.learn(net, extent, neural_slices::slices(&entry.costs, budget).len());
-            if fit.misfits(net, extent) {
-                // Said by the next decision, which skips it.
-                return;
-            }
-        }
         self.quality_neural.plans = None;
         self.quality_neural.prepared = None;
         let timestamp_bits = self.timestamp_bits();
+        let costs = self.cost_key(neural::net_hash(net), extent, false);
         let request = Request {
             ctx,
             net,
@@ -956,27 +944,48 @@ impl Gpu {
             }
             _ => return Some(false),
         };
-        // A candidate whose known slices exceed the draws a frame gets would show some frames
-        // classic: skipped while that holds, and the next candidate is tried. Derived at every
-        // decision, never latched, so a refresh, monitor, pacing or frame-rate change reaches it
-        // both ways. Stored costs stay: the fit belongs to the screen, not the card.
+        // A candidate whose slices exceed the draws a frame gets would show some frames classic:
+        // skipped while that holds, and the next candidate is tried. Derived at every decision from
+        // stable inputs, never latched, so a refresh, monitor or pacing change reaches it both
+        // ways. Slices unknown yet are read from stored costs first, so a plan that does not fit
+        // is never built; stored costs stay: the fit belongs to the screen, not the card.
+        // The "rife2x" plan is deliberately not covered: it sizes its own budget for four slice
+        // refreshes and has its own late fallback, outside this stage's approved scope.
         let mut unfit = vec![];
         for &net in &candidates {
-            let (blocked, say) = self.quality_neural.fit.blocked(net, s.extent);
+            let steps = loader.get().and_then(|m| m.get(net)).map(|m| m.steps());
+            if !self.quality_neural.fit.looked(net, s.extent)
+                && let Some(steps) = steps
+            {
+                let stored = self
+                    .cost_key(neural::net_hash(net), s.extent, false)
+                    .and_then(|(cache, key)| cache.load(&key));
+                // The check `build_plan` makes before it uses an entry.
+                let slices = match plan_cost::source(stored, steps) {
+                    plan_cost::Source::Cached(entry) => Some(
+                        neural_slices::slices(&entry.costs, neural_slices::slice_budget_ms(false))
+                            .len(),
+                    ),
+                    plan_cost::Source::Measure => None,
+                };
+                self.quality_neural.fit.learn(net, s.extent, slices);
+            }
+            let draws = self.quality_neural.frame_draws;
+            let (skip, say) = self.quality_neural.fit.blocked(net, s.extent, draws);
             if let Some(line) = say {
                 eprintln!("rpv: image-neural: {line}");
             }
-            if blocked {
+            if skip {
                 unfit.push(net);
             }
         }
         let blocked = |me: &Self, net: Net| {
-            unfit.contains(&net)
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
-                || (net == Net::Restore2xAnime
+            (net == Net::Restore2xAnime
                 && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
                 || me.quality_neural.refused.contains(&(net, s.extent))
                 || me.quality_neural.slow.contains(&(net, s.extent))
+                || unfit.contains(&net)
         };
         for net in &candidates {
             if blocked(self, *net) {
@@ -1005,13 +1014,6 @@ impl Gpu {
         {
             self.quality_neural.restoration_net = Some(net);
             return Some(true);
-        }
-        // A plan of unknown slices waits, a bounded time and only before the first reading of the
-        // draws, so that a first candidate that does not fit is never built.
-        if self.quality_neural.fit.slices(net, s.extent).is_none()
-            && self.quality_neural.fit.waits(rpv_core::clock::monotonic_ns())
-        {
-            return None;
         }
         self.quality_neural.want = Some((net, s.extent));
         Some(true)
@@ -1248,22 +1250,6 @@ impl Gpu {
         }
         let latched = self.quality_neural.content.update(self.quality_content);
         let scanned = self.quality_neural.scan_over;
-        // The restoration plan's fit rule covers this plan too (its own scheduler, the same
-        // question): a plan whose run needs more slice refreshes than a frame gives here is held
-        // off, not dropped, and engages again when the draws allow it.
-        let n = &self.quality_neural;
-        let unfit = n.paired.as_ref().is_some_and(|p| !n.fit.paired_fits(p.refreshes));
-        if unfit != n.paired_unfit {
-            if let (Some(p), Some(d)) = (&n.paired, n.fit.draws()) {
-                eprintln!(
-                    "rpv: image-neural: rife2x {}, its run needs {} slice refreshes and a frame gets {} here",
-                    if unfit { "held off" } else { "on again" },
-                    p.refreshes,
-                    d.paired
-                );
-            }
-            self.quality_neural.paired_unfit = unfit;
-        }
         let n = &self.quality_neural;
         let beside = neural::rife2x_beside(n.restoration);
         let mut scope = neural::Scope {
@@ -1273,7 +1259,7 @@ impl Gpu {
             source_lines: frame.height(),
             // A plan kept from the previous file engages only once this file's restoration
             // decision leaves room for it.
-            paired: neural::paired_plan(n.paired.is_some() && !unfit, n.paired_refused, beside),
+            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
         };
         // Before the scan is over (an answer, an error or no scan at all), an unknown content may
         // still become anime.
@@ -1485,7 +1471,6 @@ impl Gpu {
                     frames: PairFrames::default(),
                     run: None,
                     dump,
-                    refreshes: neural_slices::paired_refreshes(&costs, full_ms),
                     costs,
                     // A give-up forgets the costs it was made from, cached or just measured.
                     cost_entry: entry,
@@ -1944,17 +1929,10 @@ impl Gpu {
             q.lease_armed = false;
         }
     }
-    /// This draw's reading of the draws a source frame gets: exact pacing's presents per frame
-    /// (`exact`), else the refresh over the mean step of the decoded frames (`step_ns`).
-    pub fn set_frame_draws(&mut self, exact: Option<u32>, step_ns: Option<u64>) {
-        let reading = neural_slices::frame_draws(exact, step_ns, self.nominal_refresh_ns());
-        let now = rpv_core::clock::monotonic_ns();
-        if let Some(d) = self.quality_neural.fit.reading(reading, now) {
-            eprintln!(
-                "rpv: image-neural: a frame gets {} draws here, rife2x {} slice refreshes",
-                d.each, d.paired
-            );
-        }
+    /// Draws each source frame gets at the current refresh, frame rate and pacing
+    /// ([`neural_slices::frame_draws`]).
+    pub fn set_frame_draws(&mut self, draws: Option<u32>) {
+        self.quality_neural.frame_draws = draws;
     }
     /// Whether the file's background scan is over (answered, failed or never started).
     pub fn set_scan_over(&mut self, over: bool) {
@@ -2277,8 +2255,9 @@ impl Gpu {
                     self.quality_neural.slow.push((*n, *e));
                     // A plan made from cached costs that cannot keep up: measure next time. With
                     // no draw to spare it is the screen that failed: the cost stays.
-                    if !self.quality_neural.fit.no_slack(self.quality_neural.cuts.len()) {
-                        forget_costs(&mut self.quality_neural.cost_entry);
+                    let n = &mut self.quality_neural;
+                    if !neural_slices::no_slack(n.cuts.len(), n.frame_draws) {
+                        forget_costs(&mut n.cost_entry);
                     }
                 }
                 if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
