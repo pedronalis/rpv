@@ -38,11 +38,18 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
 
 ## Etapas
 
-- [ ] 1. Dados piloto e a checagem que decide (só CPU, ~1 h, PC utilizável). 30 clipes; pares em 3 níveis de
+- [x] 1. Dados piloto e a checagem que decide (só CPU, ~1 h, PC utilizável). 30 clipes; pares em 3 níveis de
   compressão; medir, por nível, quanto da textura do alvo é previsível a partir da entrada (inclinação e
   correlação, T-fonte e T-entrada) e em que nível o Bokurano 18 cai. Prova: tabela em
   `blur-diag/pilot/PREDICT.md`. Decide: alvo do piloto = a variante previsível; se nenhuma for (inclinação < 0,5
   no nível do Bokurano), a rota muda para a alternativa antes de gastar placa.
+  Fechada em 23/11 (`blur-diag/pilot/PREDICT.md`): alvo = T-entrada (inclinação 0,90-1,09 nos três níveis;
+  T-fonte 0,25 em /2 e 0,46 em /3 no nível do Bokurano). Arquivos reais: Bokurano 18 no nível médio (passo 5,5),
+  c02 3,25, c05 4,0, c09 8,5; a receita antiga era ~4x mais dura que qualquer arquivo real. Limite de escuro só
+  no miolo do traço (fonte − 2). A simulação lê mais alto que a tela: `pilot/scripts/gates.py` corrige pelo
+  desvio da R2T2 por cena (não provado para rede com área lisa diferente). Dados: 1,58 GB em
+  `/media/SSD/IA/rpv-nn/anime/pilot-r1lchar/`. Config `lab/nn/configs/R2E.yml` e fila (`scripts/phase9-lab.py`)
+  alterados e não commitados no laboratório.
 - [ ] 2. Piloto de 30 mil passos (~20 min de placa, telas apagadas). Guardar pesos em 10, 20 e 30 mil; simular
   int8 nas 7 cenas e medir os portões em cada ponto. Prova: `blur-diag/pilot/PILOT.md` com a tendência. Passa:
   portões atendidos em 30 mil, ou textura /3 entre 0,80 e 0,90 ainda subindo (segue para o treino completo).
