@@ -141,6 +141,9 @@ struct Stage {
     pipeline: Pipeline,
     runs: Rc<Cell<usize>>,
     compact: Buffer,
+    /// The network's output buffer and its channels, height, width.
+    net_output: (vk::Buffer, u64),
+    net_size: [u32; 3],
 }
 fn stage(
     ctx: &Arc<Device>,
@@ -157,6 +160,7 @@ fn stage(
     .unwrap();
     let runs = Rc::new(Cell::new(0));
     let plan = rpv_nn::Plan::new(ctx.clone(), m, s.source.extent, p, rpv_nn::NN_BUDGET).unwrap();
+    let (net_output, net_size) = (plan.output(), plan.output_size());
     pipeline
         .attach_neural(Box::new(Counting {
             plan,
@@ -169,6 +173,8 @@ fn stage(
         pipeline,
         runs,
         compact,
+        net_output,
+        net_size,
     }
 }
 impl Stage {
@@ -1113,5 +1119,59 @@ fn banded_steps_give_the_bytes_of_the_unbanded_plan_int8_and_fp32() {
         }
     }
     assert!(compared >= 12, "only {compared} comparisons ran");
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+/// One decoded 8-bit 4:2:0 frame through the 2x stage inside the pipeline, with a network file in the precision
+/// the player picks (int8 on a device with the int8 path), like `neural_2x_stage_equals_the_engine_alone_at_twice_the_size`.
+/// Writes the network's output buffer as the plan holds it (float, channels in quads per pixel, `net.f32`) and the
+/// encoded picture at twice the size, edge geometry, no scaler (`picture.rgba`), for the comparison with the lab's
+/// int8 simulation of the same frame. Env: `RPV_NN_FRAME_MODEL` (.rpvnn), `RPV_NN_FRAME` (yuv420p bytes),
+/// `RPV_NN_FRAME_SIZE` (WxH), `RPV_NN_FRAME_OUT` (an existing directory).
+#[test]
+#[ignore = "GPU proof; run only through the screen guard"]
+fn a_source_frame_through_the_2x_stage_dumps_the_network_output() {
+    let Some(ctx) =
+        guarded_device("neural::a_source_frame_through_the_2x_stage_dumps_the_network_output")
+    else {
+        return;
+    };
+    let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_else(|| panic!("{k} unset")));
+    let file = std::fs::read(var("RPV_NN_FRAME_MODEL")).unwrap();
+    let m = rpv_nn::Model::parse(&file, &rpv_nn::sha256(&file)).unwrap();
+    let size = std::env::var("RPV_NN_FRAME_SIZE").expect("RPV_NN_FRAME_SIZE unset");
+    let (w, h) = size.split_once('x').unwrap();
+    let extent = [w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap()];
+    let [w, h] = extent.map(|n| n as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let yuv = std::fs::read(var("RPV_NN_FRAME")).unwrap();
+    assert_eq!(yuv.len(), w * h + 2 * cw * ch, "not a {size} yuv420p frame");
+    // The pipeline's 8-bit layout (NV12): the luma plane, then Cb and Cr interleaved.
+    let mut nv12 = yuv[..w * h].to_vec();
+    let (cb, cr) = yuv[w * h..].split_at(cw * ch);
+    for (b, r) in cb.iter().zip(cr) {
+        nv12.extend_from_slice(&[*b, *r]);
+    }
+    let p = precision(&ctx, &m);
+    let twice = extent.map(|n| n * 2);
+    let mut s = neural_settings(extent, 8);
+    s.edge = true;
+    s.output = twice;
+    s.canvas = twice;
+    let mut st = stage(&ctx, &m, s, &nv12, p);
+    let picture = picture(&ctx, &mut st.pipeline, twice);
+    assert_eq!(st.runs.get(), 1);
+    let (buffer, len) = st.net_output;
+    let net = rpv_nn::download(&*ctx, queue(&ctx), ctx.family, buffer, len).unwrap();
+    let out = var("RPV_NN_FRAME_OUT");
+    std::fs::write(out.join("net.f32"), &net).unwrap();
+    std::fs::write(out.join("picture.rgba"), &picture).unwrap();
+    println!(
+        "2x stage on {size}: precision {p:?}, network output {} bytes ({:?} c,h,w), picture {} bytes",
+        net.len(),
+        st.net_size,
+        picture.len()
+    );
+    assert_eq!(st.net_size, [3, twice[1], twice[0]]);
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
