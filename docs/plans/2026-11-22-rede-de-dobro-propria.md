@@ -82,8 +82,9 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   novo; só cai para a candidata seguinte quando nenhum orçamento abaixo do teto cabe, e volta quando couber.
 - Primeira decisão antes de a tela informar o refresh: usar o refresh do modo do monitor enquanto a troca de
   quadros não informa o dela; "entrada desconhecida cabe" fica só como último recurso.
-- Custo inflado guardado: se o orçamento maior não cobrir o caso sem sobra (165 Hz fixo, 6 fatias em 6 desenhos;
-  143,972 Hz real), um custo guardado que não cabe ganha uma medição nova por processo antes de valer.
+- Custo inflado guardado: o novo corte cobre o caso medido (7 fatias viram 5 a 2,36 ms a 166 Hz, sem medir de
+  novo). Uma inflação maior que o teto ainda deixa a rede fora naquela tela até o cache mudar: atalho anotado no
+  código (`shortcut:`), sem medição nova por processo.
 - Arquivos: `crates/rpv/src/neural_slices.rs`, `gpu_quality.rs`. Agente Opus novo (o do retrabalho passou de 170
   mil tokens), partindo de `63a6f4a`; referências: `target/dobro/measures/B1.md` e `AFTER-s4.md`.
 
@@ -160,14 +161,27 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   linhas 1 (AnimeJaNai) e 4, 5, 6, 9 (R2T2); trocaram as linhas 2, 3, 7, 8 (empate na prática); linha 10
   AnimeJaNai. Instalada: 0 de 19 votos. R2T2 segue para a etapa 7; as duas linhas de parede manchada do
   Texhnolyze (1 e 10) confirmam a textura em aberto.
-- [ ] 7. Entrega: a variante que vencer vira um segundo lançador de teste, com cópia de retorno.
-- [ ] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11; roda antes da 7). Prova: testes da regra + conjunto
-  isolado a 166, 142,5 e 76,8 Hz com abertura medida e guardada, troca de tela com novo corte sem reconstrução,
-  segundo episódio com uma só construção, partida com a placa fria, refreshes perdidos anotados; 10 s de tela
-  cheia no painel real com o Pedro. Custo: US$ 15 a 20 de agentes, uma compilação de 20 a 40 min em 4 núcleos,
-  cerca de 30 min de tela isolada. 🔍 /code-review (junto com a etapa 3).
+- [x] 7. Entrega: a variante que vencer vira um segundo lançador de teste, com cópia de retorno. Instalado em
+  23/11: `~/.local/share/rpv/previews/dobro-66b6a0eb/` e lançador "RPV — Dobro (teste)"
+  (`rpv-dobro-preview.desktop`), de `package-s8` (commit `ec9307d`, binário `66b6a0eb…`, R2T2 `11bb08fd…`).
+  Pasta nova, nada substituído: o retorno é apagar a pasta e o lançador.
+- [ ] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11). Código `bcebf02`, provas isoladas em
+  `target/dobro/measures/AFTER-s8.md` (166 / 142,5 / 76,8 Hz, abertura medida e guardada, troca de tela com novo
+  corte sem reconstrução, segundo episódio com uma só construção, placa fria, cache inflado): passaram.
+  🔍 Revisão de código (etapas 3 e 8 juntas, 23/11): nada bloqueia; um achado para o próximo build e três notas
+  (ver Riscos). Falta: 10 s de tela cheia no painel real (taxa variável, 3 desenhos exatos) e 10 s no monitor de
+  143,972 Hz (R2T2 a 2,69 ms contra teto de 2,78 ms), com o Pedro; leitura pelo journal.
+
 
 ## Riscos
+
+- Achados da revisão de 23/11 sobre `b036e37..bcebf02`, para o próximo build: (1) com remoção de cadência ativa os
+  desenhos saem do passo guardado de 29,97 e não do quadro mostrado (5/4 mais longo): a 143,972 Hz um 720p pode
+  ficar na 1x cabendo a 2x, e a 60 Hz toda rede cai; sem efeito visível em 480p nos dois monitores do Pedro, por
+  isso não segurou a instalação (`main.rs:1084-1088`); (2) a leitura do custo guardado antes da construção não
+  aplica `costs_fit` (latente, exige mudança de faixas sem trocar a versão do cache); (3) no caminho exato o
+  refresh mínimo pode ser a média observada logo depois de recriar a troca de quadros; (4) `no_slack` olha o corte
+  e os desenhos do momento da desistência, não os do atraso (uma medição a mais).
 
 - Perdas de média (Charbonnier, MS-SSIM) não aprendem grão que a entrada degradada não carrega: o alvo pode passar no
   portão e a saída da rede não. Por isso o medidor roda na saída (etapa 5). Se o curto perder no voto, o treino
