@@ -1,0 +1,79 @@
+# Rede de dobro com a cara do R1L
+
+Objetivo: anime de até 800 linhas ampliado pela rede de dobro com traço mais fino que o do lançador R1L, sem
+alisar as áreas lisas e sem escurecer o traço. Pedro, 23/11: "gostaria que fosse ampliado para melhorar a
+resolução só que mantendo essa linha do r1l"; aprovou a rota com "manda ver".
+
+Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada no uso). Diagnóstico e medidas:
+`~/dev/worktrees/rpv-dobro/target/dobro/blur-diag/` (`REPORT.md`, `CANDIDATES.md`, `ROUTE-2X-R1L.md`).
+
+## Contratos
+
+- Árvores: player `~/dev/worktrees/rpv-dobro` (`feat/dobro-proprio`); laboratório
+  `~/dev/worktrees/rpv-restauro2-lab` (`feat/restauro2-lab`); `rpv-restauro-saturate` só leitura.
+- Grafo, formato e custo da rede não mudam: `compact_qat`, 32 canais, 8 camadas, `scale: 2`, int8, nome
+  `rpv-restore2x-anime-v1.rpvnn`. Ajuste a partir dos pesos da R2T2 (SHA `11bb08fd…`). Player e shader não mudam.
+- Pares novos em pasta nova sob `/media/SSD/IA/rpv-nn/anime/` (nunca sobrescrever `hr`, `hr-redraw`, `lq2x`):
+  parte com compressão leve, para a entrada carregar o grão.
+- Alvo novo, duas variantes de área lisa, medidas na etapa 1:
+  - T-fonte: área lisa = fonte limpa;
+  - T-entrada: área lisa = entrada ampliada (o que o R1L faz no player: deixa a área lisa como o arquivo tem).
+  Nas duas: perto do traço, o redesenho do professor com o escuro do miolo limitado ao da fonte e a cor da fonte.
+- Medidores: `blur-diag/scripts/measure.py` (textura em área lisa contra sem rede em 1:1, /2, /3; largura de borda
+  10-90%), `blur-diag/scripts/stroke.py` (soma de escuro e área escura do traço), cor do miolo do traço contra a
+  fonte. Sempre nas 7 cenas (b094, b101, b135, b150, c02, c05, c09), nunca só Bokurano.
+- Referências medidas nas capturas reais: textura /3 R1L 0,97, R2T2 0,60-0,67; borda 1:1 em Bokurano R1L
+  3,25-3,95 px, R2T2 2,71-3,94 px, sem rede 4,2-5,1 px; c05 escuro em /3: sem rede 211, R1L 218, R2T2 227.
+- Portões da rede (simulação int8 nas 7 cenas):
+  - textura em /2 e /3 >= 0,90 do sem rede;
+  - borda 1:1 com ganho claro sobre o R1L: no máximo a meio caminho entre R2T2 e R1L em cada cena com amostra
+    válida (>= 200 amostras);
+  - área escura do traço em /3 até 5% acima da do R1L; c05 e c02 conferidas por nome;
+  - cor do miolo do traço a até 1 código da fonte.
+  Não há portão de limpeza de mancha de compressão (o R1L quase não limpa área lisa: aplica 12% da correção).
+- Portão final: voto às cegas do Pedro em duas partes (quadro inteiro e recorte 3x), com linha repetida, contra o
+  R1L e a R2T2, em 480p e 720p.
+- Tudo que roda vai para agente Opus (código, treino, build, prova) ou Sonnet (execução simples); a sessão Fable só
+  planeja e confere. CPU pelo `cpu-proof-guard.py --heavy`; treino pela fila do laboratório (cede com tela acesa).
+
+## Etapas
+
+- [ ] 1. Dados piloto e a checagem que decide (só CPU, ~1 h, PC utilizável). 30 clipes; pares em 3 níveis de
+  compressão; medir, por nível, quanto da textura do alvo é previsível a partir da entrada (inclinação e
+  correlação, T-fonte e T-entrada) e em que nível o Bokurano 18 cai. Prova: tabela em
+  `blur-diag/pilot/PREDICT.md`. Decide: alvo do piloto = a variante previsível; se nenhuma for (inclinação < 0,5
+  no nível do Bokurano), a rota muda para a alternativa antes de gastar placa.
+- [ ] 2. Piloto de 30 mil passos (~20 min de placa, telas apagadas). Guardar pesos em 10, 20 e 30 mil; simular
+  int8 nas 7 cenas e medir os portões em cada ponto. Prova: `blur-diag/pilot/PILOT.md` com a tendência. Passa:
+  portões atendidos em 30 mil, ou textura /3 entre 0,80 e 0,90 ainda subindo (segue para o treino completo).
+  Textura < 0,80 sem subir: alternativa.
+- [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
+  Prova: portões da rede nas 7 cenas com os pesos EMA finais.
+- [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
+- [ ] 5. 🔍 Compilação, capturas reais nas 7 cenas, ritmo nos dois monitores no Hyprland isolado (~0,5 h),
+  instalação no lançador "RPV — Dobro (teste)" (cópia de retorno, origem e SHA-256 no handoff).
+
+Custo aprovado: ~2 h 20 de placa com as telas apagadas, ~4-5 h de CPU, agentes ~US$ 30 a 47.
+
+## Alternativa (precisa de novo sim: muda shader e pede mais uma compilação)
+
+A rede corrige só o traço (treino com o alvo de traço novo) e a mistura K2 (`CANDIDATES.md`) traz a textura do
+arquivo, com uma passada extra de shader não medida na placa. Soma ~US$ 10 a 18.
+
+## Riscos
+
+- A rede aprender a manter mancha de compressão junto com o grão.
+- Limite de escuro estrito demais amolecer a borda.
+- Ganho pequeno no quadro inteiro: nos votos de 23/11 a mistura K2 e o R1L dividiram (5 a 4, 2 empates).
+- Margem de 144 Hz continua 2,45 de 2,78 ms; nada pode aumentar o custo da rede.
+
+## Decisões
+
+- O caráter do R1L vem de um limitador no caminho 1x do player (12% da correção em área lisa, teto de 4 a 18
+  códigos, cor da fonte, afiador de contorno), não da rede; sem ele a rede R1L alisa e escurece mais que a R2T2.
+- Descartado: levar o limitador do R1L para cima da R2T2 (textura volta, mas a borda piora para 3,9-4,9 px, pior
+  que o R1L).
+- Descartado: X2 (piso de escuro sobre a mistura), perdeu no voto em todas as linhas.
+- Descartado: repetir o treino com as mesmas entradas (dois alvos de textura deram a mesma rede: a textura do
+  alvo não era previsível a partir da entrada).
+- Descartado: R1L + rede de dobro no mesmo quadro (não cabe em 144 Hz).
