@@ -40,13 +40,16 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   timestamp em milissegundos do Matroska; dá 5 a 143,972 Hz, não 6).
 - O encaixe é derivado, nunca gravado em `slow`: registro em memória `(rede, tamanho, fatias)` que sobrevive à troca
   de arquivo; a candidata só fica bloqueada enquanto as fatias dela passam dos desenhos atuais (vale nos dois
-  sentidos). Um valor estável de desenhos: só `Some` sobrescreve e a mudança precisa durar cerca de 1 s. Desenhos
-  desconhecidos nunca seguram nem derrubam uma rede (cai no refresh nominal; imagem parada conta como cabendo).
+  sentidos). Desenhos saem só de entradas estáveis, sem leitura por apresentação e sem estado (revisto de novo em
+  23/11, depois da segunda revisão): taxa nominal do arquivo, refresh que a tela informa e a decisão de ritmo
+  (exato ou nearest, com o refresh mínimo e VRR). Entrada desconhecida: o plano cabe.
 - O custo guardado em disco não é apagado nem alterado pela recusa de encaixe (descreve placa, rede e tamanho, não
-  a tela). O desligamento por atraso com `fatias == desenhos` também não apaga o custo.
-- Cobre todos os pontos que ligam uma rede: primeira abertura, plano lido do disco (guardado a 165 Hz e reusado a
-  144 Hz), troca de monitor ou de taxa durante a reprodução, seek, troca de arquivo e o plano pareado (rife2x):
-  mesma conferência ou teste que prove que ele não desencaixa.
+  a tela). O desligamento por atraso com `fatias >= desenhos` também não apaga o custo; ele continua valendo pelo
+  arquivo, como antes. O custo guardado é lido na decisão, com a mesma validação da construção do plano.
+- Cobre todos os pontos que ligam uma rede de restauração: primeira abertura, plano lido do disco (guardado a
+  165 Hz e reusado a 144 Hz), troca de monitor ou de taxa durante a reprodução, seek e troca de arquivo. O plano
+  pareado (rife2x) fica de fora de propósito: tem orçamento próprio para quatro fatias e desligamento por atraso
+  próprio; cobri-lo na primeira tentativa (`9c23eb4`) criou regressões na interpolação.
 - Fora desta etapa: rodar mais de uma fatia por apresentação e mudar o orçamento de fatia (decisão separada).
 - Arquivos: `crates/rpv/src/gpu_quality.rs`, `neural_slices.rs`, `main.rs`. Commit próprio, depois das
   medidas da etapa 1 (que são o "antes"). 🔍 `/code-review`.
