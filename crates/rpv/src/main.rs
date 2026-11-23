@@ -1570,21 +1570,15 @@ impl App {
             }
             decode_took = t0.elapsed();
             // Draws each source frame gets, for the network's fit: exact pacing's presents per
-            // frame, else every refresh over the mean step of the decoded frames in hand.
-            let draws = self.pace_screen.map(|p| p.per_frame).or_else(|| {
-                let pts: Vec<f64> = media
-                    .current
-                    .iter()
-                    .chain(media.upcoming())
-                    .map(|f| rpv::playback::seconds(f.pts(), media.time_base))
-                    .collect();
-                let step = (pts.len() >= 2)
-                    .then(|| (pts[pts.len() - 1] - pts[0]) / (pts.len() - 1) as f64)
-                    .filter(|s| *s > 0.0)?;
-                let refresh = gpu.known_refresh_ns()?;
-                Some(rpv::neural_slices::nearest_draws((step * 1e9) as u64, refresh))
+            // frame, else the refresh over the mean step of the decoded frames in hand (the pacing
+            // clock's own mean step is fed only under exact pacing).
+            let step_ns = media.current.as_ref().and_then(|first| {
+                let (n, last) = media.upcoming().fold((0u32, None), |(n, _), f| (n + 1, Some(f)));
+                let span = rpv::playback::seconds(last?.pts(), media.time_base)
+                    - rpv::playback::seconds(first.pts(), media.time_base);
+                (span > 0.0).then(|| (span * 1e9 / f64::from(n)) as u64)
             });
-            gpu.set_frame_draws(draws);
+            gpu.set_frame_draws(self.pace_screen.map(|p| p.per_frame), step_ns);
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
                 let (between, kind) = if !gpu.image_quality_enabled() {
