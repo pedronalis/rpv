@@ -67,6 +67,12 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   5 e 6 ms, mais uma abertura com a placa fria no maior. Anotar refreshes perdidos, não só atrasos. B1 sozinho
   não justifica o teto: as duas rodadas a 142,5 Hz eram primeira abertura (64 e 65 refreshes perdidos) e o painel
   real dá 3 desenhos exatos, onde 720p a 4 ms (3 fatias) fica sem sobra.
+- Medido em 23/11 (`target/dobro/measures/S8-PRE.md`, segunda abertura, custo guardado): a maior fatia segurou sem
+  refresh perdido em reprodução a 41% do intervalo a 166 Hz, 39% a 142,5 Hz e 46% a 76,8 Hz (placa fria
+  incluída); 5 e 6 ms seguram a 76,8 Hz nos três arquivos. Regra fixada: teto = `min(0,4 x intervalo, 6,0 ms)`;
+  ordem do corte: (1) 2 ms se cabe; (2) senão o menor orçamento abaixo do teto com um desenho de sobra; (3) senão
+  o menor que cabe sem sobra; (4) senão não cabe. O custo inflado medido (7 fatias) passa a caber pelo novo corte,
+  então não entra medição nova por processo; fica um comentário `shortcut:` no ramo do desencaixe.
 - Uma função só, usada nos três pontos da restauração: a pré-conferência na decisão, o corte depois da construção
   e a regra de "sem desenho de sobra" do desligamento por atraso. Entradas: custos por passo, desenhos e intervalo
   entre apresentações, das mesmas entradas estáveis da etapa 3.
