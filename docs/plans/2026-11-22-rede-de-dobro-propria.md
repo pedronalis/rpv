@@ -78,7 +78,7 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 
 ## Etapas
 
-- [ ] 1. Rede de dobro de hoje dentro do player: árvore, exportação, registro, compilação, igualdade de imagem
+- [x] 1. Rede de dobro de hoje dentro do player: árvore, exportação, registro, compilação, igualdade de imagem
   offscreen. Prova: `Model::parse` + caminho int8 offscreen passam; binário abre um 480p com a rede de dobro ligada.
   Custo: uma compilação de 20 a 40 min em 4 núcleos, PC utilizável.
 - [ ] 2. Medidas da etapa 1 no Hyprland isolado (720p a 165 e 144 Hz, placa fria, faixa cinza, igualdade com os
