@@ -165,12 +165,19 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   23/11: `~/.local/share/rpv/previews/dobro-66b6a0eb/` e lançador "RPV — Dobro (teste)"
   (`rpv-dobro-preview.desktop`), de `package-s8` (commit `ec9307d`, binário `66b6a0eb…`, R2T2 `11bb08fd…`).
   Pasta nova, nada substituído: o retorno é apagar a pasta e o lançador.
-- [ ] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11). Código `bcebf02`, provas isoladas em
+- [x] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11). Código `bcebf02`, provas isoladas em
   `target/dobro/measures/AFTER-s8.md` (166 / 142,5 / 76,8 Hz, abertura medida e guardada, troca de tela com novo
   corte sem reconstrução, segundo episódio com uma só construção, placa fria, cache inflado): passaram.
   🔍 Revisão de código (etapas 3 e 8 juntas, 23/11): nada bloqueia; um achado para o próximo build e três notas
-  (ver Riscos). Falta: 10 s de tela cheia no painel real (taxa variável, 3 desenhos exatos) e 10 s no monitor de
-  143,972 Hz (R2T2 a 2,69 ms contra teto de 2,78 ms), com o Pedro; leitura pelo journal.
+  (ver Riscos). Telas reais, 23/11 ~12h30, lançador instalado, Bokurano 18 720p
+  (`target/dobro/measures/real-2311/`): painel principal em tela cheia com taxa variável = 2x ligada, 2 fatias a
+  4,87 ms, exatamente 3 desenhos em 498 de 498 quadros tocados, 1 quadro de rede atrasado em 518, nenhuma
+  desistência; um engasgo único (intervalos de 46 e 24 ms) 5 s depois de abrir e um intervalo de 28 ms ao sair da
+  pausa; 16 s seguidos sem intervalo longo. Monitor de 143,972 Hz (primeira rodada, sem contador): 2x ligada, 4
+  fatias a 2,45 ms (teto 2,78), com um desenho de sobra, sem desistência; atrasos ali só medidos na imitação
+  (0 a 1). Observações para o próximo build: o engasgo aos 5 s (causa não investigada: entrada da rede de dobro
+  ou da taxa variável); a janela abre pequena, então a 1x é construída antes da 2x a cada abertura.
+
 
 
 ## Riscos
