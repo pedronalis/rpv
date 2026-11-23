@@ -105,8 +105,13 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   cenários da revisão em teste, `AFTER-s3.md`, ida e volta 166/142,5/166 Hz e segundo episódio com uma só
   construção de plano.
 - [x] 4. Alvos `t1` e `t2` dentro dos portões. Prova: o medidor. Custo: minutos de processador, 2 GB por variante.
-- [ ] 5. Treinos `R2T1` e `R2T2`. Prova: `phase9-lab.py status` em 100000 e o medidor na saída. Custo: 2 horas de
-  placa com as telas apagadas, perto de 4 horas no relógio.
+- [x] 5. Treinos `R2T1` e `R2T2`. Prova: `phase9-lab.py status` em 100000 e o medidor na saída. Custo: 2 horas de
+  placa com as telas apagadas, perto de 4 horas no relógio. Fechada em 23/11 (01h38 e 02h36;
+  `target/dobro/measures/OUTPUT-METER.md` na árvore `rpv-dobro`). Resultado pela metade: o nível foi corrigido
+  (pior faixa +0,07 e +0,06 nas tiles de treino, +0,18 e +0,17 em episódios reservados; R2L +3,0 e +3,5); a
+  textura não apareceu na saída (razão de detalhe 0,70 e 0,73, R2L 0,77 e 0,84; textura da fonte no lugar certo
+  0,004 nas três redes) e as duas variantes saíram praticamente a mesma rede (0,3 a 0,4 nível de diferença
+  média). Ver Riscos.
 - [ ] 6. Voto às cegas: as duas variantes no player de teste, contra o AnimeJaNai e a rede instalada, nos 9 quadros
   mais um título com grão.
 - [ ] 7. Entrega: a variante que vencer vira um segundo lançador de teste, com cópia de retorno.
@@ -132,6 +137,17 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   20/11, Guin Saga 14, plano de 5 fatias e "could not keep up" (`desktop-guin14.log`; não registra se era tela
   cheia). Medida pedida: emulação em saída fixa de 71,93 Hz. Saídas possíveis, fora desta etapa e com novo sim:
   orçamento de fatia escolhido pelo intervalo entre apresentações, ou mais de uma fatia por apresentação.
+- Resultado da etapa 5 (23/11): dois alvos diferentes (razão 0,84 e 0,95) deram a mesma rede, então mais iterações
+  nos mesmos pares não devolvem textura; o treino longo como escrito não é oferecido. Próxima rodada, se houver, é
+  etapa nova com custo e sim, e depende de duas conferências em curso: se a entrada degradada do treino carrega a
+  textura, e quanto da textura do próprio arquivo cada rede mantém nos quadros do voto. O limite de 1,10 no período
+  8 não vale para saída 2x como definido (a paridade de pares de pixel levanta todo período par: R2L 1,58, R2T1
+  1,72, R2T2 1,71); descontada a paridade, o período 8 fica até 0,01 acima do controle 9. Aberto, para olhar nos
+  quadros do voto: período 16 nos episódios reservados (grade de bloco da entrada a 540p) 0,13 a 0,18 acima dos
+  vizinhos nas variantes, 0,05 a 0,09 na R2L, mas empata com o 18. Não há tiles reservados no treino (10803 de
+  10803); arquivos exportados `rpv-restore2x-anime-v1-R2T1.rpvnn` (`2cf37076…`) e `-R2T2.rpvnn` (`11bb08fd…`) em
+  `target/dobro/models/`; medidor com periodicidade no commit `86073f1` da árvore do laboratório. Um build aceita
+  um só hash por nome; os quadros do voto saem do binário de prova da etapa 1 com `RPV_NN_FRAME_MODEL`.
 - Achado da etapa 4: a textura devolvida inclui resíduo de bloco de 8 pixels da fonte, abaixo de um nível (energia
   de degrau no período 8: fonte 1,232, `hr-redraw` 1,064, `t1` 1,158, `t2` 1,198; controles 7 e 9 em 1,03 a 1,06).
   Não segura o treino: fica abaixo do visível e a entrada degradada não carrega a grade. O medidor da saída
