@@ -170,13 +170,18 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   corte sem reconstrução, segundo episódio com uma só construção, placa fria, cache inflado): passaram.
   🔍 Revisão de código (etapas 3 e 8 juntas, 23/11): nada bloqueia; um achado para o próximo build e três notas
   (ver Riscos). Telas reais, 23/11 ~12h30, lançador instalado, Bokurano 18 720p
-  (`target/dobro/measures/real-2311/`): painel principal em tela cheia com taxa variável = 2x ligada, 2 fatias a
-  4,87 ms, exatamente 3 desenhos em 498 de 498 quadros tocados, 1 quadro de rede atrasado em 518, nenhuma
-  desistência; um engasgo único (intervalos de 46 e 24 ms) 5 s depois de abrir e um intervalo de 28 ms ao sair da
-  pausa; 16 s seguidos sem intervalo longo. Monitor de 143,972 Hz (primeira rodada, sem contador): 2x ligada, 4
-  fatias a 2,45 ms (teto 2,78), com um desenho de sobra, sem desistência; atrasos ali só medidos na imitação
-  (0 a 1). Observações para o próximo build: o engasgo aos 5 s (causa não investigada: entrada da rede de dobro
-  ou da taxa variável); a janela abre pequena, então a 1x é construída antes da 2x a cada abertura.
+  (`target/dobro/measures/real-2311/`), com o build release de outro projeto rodando na máquina nas duas rodadas.
+  Painel principal em tela cheia com taxa variável (rodada 2, com contador): 2x ligada, 2 fatias a 4,87 ms; de 500
+  quadros tocados, 498 com 3 desenhos e 2 com 2; 1 quadro de rede atrasado em 518; nenhuma desistência; 16 s
+  seguidos sem intervalo longo; troca janela/tela cheia recorta 6 -> 2 -> 6 -> 2 sem reconstrução. Um engasgo
+  único (intervalos de 46 e 24 ms) 5 s depois de abrir, junto de 8 intervalos de 6 ms entre 4,4 e 5,4 s: a tela
+  saiu da taxa variável naquele instante, então não é custo de fatia; o outro build é a segunda causa candidata.
+  Monitor de 143,972 Hz: só a rodada 1, sem contador e sem tempos (omissão minha); o corte escolhido foi 4 fatias
+  a 2,45 ms (teto 2,78), que só fecha com esse monitor (165 Hz daria 6 fatias a 2 ms), tocou por tempo
+  desconhecido antes da pausa e não desistiu. Atraso nesse monitor NÃO medido no real, só na imitação (0 a 1);
+  a rodada 2 não chegou a ele. Fica como primeira pendência do `## Próximo` do handoff: 15 s tocando lá com o
+  contador. Para o próximo build: a janela abre pequena, então a 1x é construída antes da 2x a cada abertura.
+
 
 
 
