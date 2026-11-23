@@ -85,7 +85,7 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   painéis). Custo: cerca de 20 min de tela isolada, PC utilizável.
 - [ ] 3. Conferência antes de ligar a rede. Prova: testes unitários da regra + 720p a 144 Hz abre direto na rede
   que cabe, sem quadro atrasado na abertura; 1080p sem regressão. 🔍 /code-review.
-- [ ] 4. Alvos `t1` e `t2` dentro dos portões. Prova: o medidor. Custo: minutos de processador, 2 GB por variante.
+- [x] 4. Alvos `t1` e `t2` dentro dos portões. Prova: o medidor. Custo: minutos de processador, 2 GB por variante.
 - [ ] 5. Treinos `R2T1` e `R2T2`. Prova: `phase9-lab.py status` em 100000 e o medidor na saída. Custo: 2 horas de
   placa com as telas apagadas, perto de 4 horas no relógio.
 - [ ] 6. Voto às cegas: as duas variantes no player de teste, contra o AnimeJaNai e a rede instalada, nos 9 quadros
@@ -100,6 +100,16 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 - 720p a 144 Hz pode não ter folga: fica com a rede 1x de hoje; rede de dobro mais leve só depois da medida.
 - Calibração int8 posterior (32 tiles) numa rede treinada com simulação int8: se a imagem divergir dos painéis,
   comparar escalas com as do `ev.calibrate`.
+
+- Achado da etapa 4: a textura devolvida inclui resíduo de bloco de 8 pixels da fonte, abaixo de um nível (energia
+  de degrau no período 8: fonte 1,232, `hr-redraw` 1,064, `t1` 1,158, `t2` 1,198; controles 7 e 9 em 1,03 a 1,06).
+  Não segura o treino: fica abaixo do visível e a entrada degradada não carrega a grade. O medidor da saída
+  (etapa 5) inclui essa medida; se a saída passar de 1,10, a próxima rodada devolve só detalhe acima do piso de
+  resíduo (e o portão de razão passa a ser medido só em tiles com grão).
+- Receita como implementada: nível por passa-baixa gaussiano de largura 16 ponderado pelas áreas lisas; máscara pelo
+  gradiente da luma da fonte (some entre 2 e 6 níveis por pixel); `k` = 0,6 (`t1`) e 0,85 (`t2`). Medidor: razão
+  0,84 e 0,95; pior faixa de luma 0,08 e 0,07; borda 0,9996. Traços ficam 1 a 2 níveis mais escuros que em
+  `hr-redraw`, com o mesmo contraste.
 
 ## Decisões
 
