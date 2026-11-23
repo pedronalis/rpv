@@ -150,8 +150,12 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   textura não apareceu na saída (razão de detalhe 0,70 e 0,73, R2L 0,77 e 0,84; textura da fonte no lugar certo
   0,004 nas três redes) e as duas variantes saíram praticamente a mesma rede (0,3 a 0,4 nível de diferença
   média). Ver Riscos.
-- [ ] 6. Voto às cegas: as duas variantes no player de teste, contra o AnimeJaNai e a rede instalada, nos 9 quadros
-  mais um título com grão.
+- [x] 6. Voto às cegas: as duas variantes no player de teste, contra o AnimeJaNai e a rede instalada, nos 9 quadros
+  mais um título com grão. Votado em 23/11 (~11h30) com uma variante só (R2T1 e R2T2 saíram iguais: média 0,34)
+  e 9 linhas (a linha com grão não entrou: capturas na tela isolada cederam a vez). Resultado: R2T2 7, AnimeJaNai
+  2, instalada 0. As duas perdidas são as de textura em área lisa (Texhnolyze 156 s, Kino 192 s): a queixa de
+  textura segue aberta, o clareamento não. Gabarito `target/dobro/vote-s6/key.json`, voto `1B 2C 3B 4A 5B 6A 7C
+  8A 9A`. R2T2 segue para a etapa 7.
 - [ ] 7. Entrega: a variante que vencer vira um segundo lançador de teste, com cópia de retorno.
 - [ ] 8. Orçamento de fatia pela tela (sim do Pedro em 23/11; roda antes da 7). Prova: testes da regra + conjunto
   isolado a 166, 142,5 e 76,8 Hz com abertura medida e guardada, troca de tela com novo corte sem reconstrução,
