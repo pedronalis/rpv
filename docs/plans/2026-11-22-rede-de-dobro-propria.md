@@ -131,12 +131,18 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   janela: a rede não volta até o fim do arquivo); uma leitura baixa isolada recusa o arquivo inteiro (VFR); o plano
   recusado é reconstruído a cada arquivo aberto; desenhos nunca conhecidos deixam restauração e rife2x desligados
   sem aviso.
-- Taxa variável no monitor principal (aberto, decide a etapa 7): com VRR o player faz 3 apresentações por quadro de
-  23,976 fps (`pacing::slots(.., true)`), e o agendador roda uma fatia por apresentação. Planos de 5 fatias (1x em
-  1080p) e de 4 a 6 (2x em 576p e 720p) não fecham; só 2x em 480p (3 fatias) cabe. Evidência: sessão real de
-  20/11, Guin Saga 14, plano de 5 fatias e "could not keep up" (`desktop-guin14.log`; não registra se era tela
-  cheia). Medida pedida: emulação em saída fixa de 71,93 Hz. Saídas possíveis, fora desta etapa e com novo sim:
-  orçamento de fatia escolhido pelo intervalo entre apresentações, ou mais de uma fatia por apresentação.
+- Taxa variável no monitor principal (medido em 23/11, decide a etapa 7): com VRR o player faz 3 apresentações por
+  quadro de 23,976 fps (`pacing::slots(.., true)`), e o agendador roda uma fatia por apresentação. Emulação em
+  saída fixa de 76,8 Hz (pedido 74; 80% dos quadros com 3 desenhos, 20% com 4; mais generosa que o painel real, de
+  13,9 ms e 3 desenhos), binário da etapa 1, 25 s por arquivo (`target/dobro/measures/B1.md`): com a fatia padrão
+  de 2 ms os três arquivos falham (2x em 720p, 6 fatias: 49 atrasos, desiste aos 69 quadros e cai na 1x; 2x em
+  576p, 4 fatias: 468 atrasos de 600 e nunca desiste; 1x em 1080p, 5 fatias: 48 atrasos, desiste aos 67 quadros e
+  fica sem rede). Com `RPV_NN_SLICE_MS=4` os três fecham (3, 2 e 3 fatias; 1, 0 e 1 atraso), com o mesmo tempo
+  total de plano (10,00, 6,23 e 8,84 ms). A 142,5 Hz, 2x em 720p com 2,5 e 3 ms: 1 atraso (2 ms: 36). Saída
+  proposta, fora das etapas aprovadas e com novo sim: orçamento de fatia escolhido pelo intervalo entre
+  apresentações; a conferência de encaixe vira reserva. Sem ela, em tela cheia com VRR a entrega dobra só 480p,
+  576p e 720p ficam na 1x e 1080p fica sem rede. Falta medir no painel real (10 s de tela cheia) e a partida com a
+  placa em baixo consumo (fatia de 4 ms pode passar do intervalo nos primeiros 0,3 a 0,45 s).
 - Resultado da etapa 5 (23/11): dois alvos diferentes (razão 0,84 e 0,95) deram a mesma rede, então mais iterações
   nos mesmos pares não devolvem textura; o treino longo como escrito não é oferecido. Próxima rodada, se houver, é
   etapa nova com custo e sim, e depende de duas conferências em curso: se a entrada degradada do treino carrega a
