@@ -10,6 +10,8 @@ Folders hold PNG tiles with the same names, R=Y', G=Cb, B=Cr coded 8-bit (the an
 - edges (with --reference): stroke edges = source-luma gradient (3x3 Sobel / 8) >= 16 code levels per pixel; pooled
   gradient energy (sum of squared target-luma gradient on those pixels) of TARGET over REFERENCE, 400 tiles.
 - clipping: share of target-luma pixels below 16, at 16, at 235 and above 235 in the 400 tiles.
+- dark: mean target - source luma in level-flat pixels with source luma < 24 (tiles with more than 500 of them),
+  the near-black slice the 0-48 band mean could hide.
 The numbers of the planning session on hr-redraw: luma 0.51 / 0.99 / 2.21 / 3.12 / 2.67 per band, ratio 0.71.
 """
 import argparse
@@ -30,6 +32,7 @@ BANDS = [(0, 48), (48, 96), (96, 144), (144, 192), (192, 256)]
 FLAT_LEVEL, MIN_LEVEL_PIXELS = 2.0, 2000
 FLAT_DETAIL, MIN_DETAIL_PIXELS = 9.0, 5000
 EDGE_GRADIENT = 16.0
+DARK, MIN_DARK_PIXELS = 24, 500
 GATES = dict(level=0.3, edge=0.98, t1=(0.80, 0.88), t2=(0.90, None))
 
 
@@ -50,6 +53,7 @@ def measure(names, pair, reference=None):
     """pair(name) -> (source, target) float32 (h, w, 3); reference(name) -> float32 tile or None."""
     acc = {b: [[], [], []] for b in BANDS}
     whole = [[], [], []]
+    dark = []
     detail = []
     energy = [0.0, 0.0]
     clip = np.zeros(4)
@@ -67,6 +71,9 @@ def measure(names, pair, reference=None):
                 k = flat & (y >= lo) & (y < hi)
                 if k.sum() > MIN_LEVEL_PIXELS:
                     acc[(lo, hi)][c].append(d[k].mean())
+        k = flat & (y < DARK)
+        if k.sum() > MIN_DARK_PIXELS:
+            dark.append((b[..., 0] - y)[k].mean())
         if i < DETAIL_TILES:
             ya, yb = a[..., 0], b[..., 0]
             fl = v < FLAT_DETAIL
@@ -88,6 +95,7 @@ def measure(names, pair, reference=None):
                for lo, hi in BANDS},
         detail=dict(source=round(float(r[:, 0].mean()), 3), target=round(float(r[:, 1].mean()), 3),
                     ratio=round(float((r[:, 1] / np.maximum(r[:, 0], 1e-3)).mean()), 3), tiles=len(r)),
+        dark=dict(n=len(dark), diff=round(float(np.mean(dark)), 2) if dark else None),
         edge_energy=round(energy[0] / energy[1], 4) if reference is not None else None,
         clipping=dict(zip(("below16", "at16", "at235", "above235"), (round(float(x) / pixels, 5) for x in clip))),
     )
@@ -112,6 +120,7 @@ def show(result):
           f" ({d['tiles']} tiles)")
     if result["edge_energy"] is not None:
         print(f"stroke-edge gradient energy vs reference: {result['edge_energy']:.4f}")
+    print(f"dark flats (luma < {DARK}): n={result['dark']['n']} diff {result['dark']['diff']}")
     print("luma clipping share:", result["clipping"])
 
 
