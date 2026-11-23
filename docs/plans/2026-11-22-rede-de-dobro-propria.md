@@ -176,11 +176,13 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
   seguidos sem intervalo longo; troca janela/tela cheia recorta 6 -> 2 -> 6 -> 2 sem reconstrução. Um engasgo
   único (intervalos de 46 e 24 ms) 5 s depois de abrir, junto de 8 intervalos de 6 ms entre 4,4 e 5,4 s: a tela
   saiu da taxa variável naquele instante, então não é custo de fatia; o outro build é a segunda causa candidata.
-  Monitor de 143,972 Hz: só a rodada 1, sem contador e sem tempos (omissão minha); o corte escolhido foi 4 fatias
-  a 2,45 ms (teto 2,78), que só fecha com esse monitor (165 Hz daria 6 fatias a 2 ms), tocou por tempo
-  desconhecido antes da pausa e não desistiu. Atraso nesse monitor NÃO medido no real, só na imitação (0 a 1);
-  a rodada 2 não chegou a ele. Fica como primeira pendência do `## Próximo` do handoff: 15 s tocando lá com o
-  contador. Para o próximo build: a janela abre pequena, então a 1x é construída antes da 2x a cada abertura.
+  Monitor de 143,972 Hz em tela cheia (rodada 4, 23/11 ~13h05, com contador, aberta por agente Sonnet): 2x ligada
+  do começo ao fim, 4 fatias a 2,45 ms (teto 2,78); 506 quadros em 21 s, 0 atrasados; 3050 intervalos com mediana
+  6,946 ms e p99 7,018 ms, só 2 intervalos duplos nos primeiros 0,06 s; desenhos por quadro 6 em 477, 7 em 14,
+  5 em 13, 4 em 1. A rodada 3 não valeu (aberta por `hyprctl dispatch exec`, o áudio falhou e o vídeo congelou).
+  Reprovação de uso no mesmo dia, fora do escopo desta etapa: o Pedro achou a imagem da R2T2 borrada, "pintura a
+  óleo", pior em resolução baixa e à distância; vira o próximo trabalho (ver handoff).
+  Para o próximo build: a janela abre pequena, então a 1x é construída antes da 2x a cada abertura.
 
 
 
