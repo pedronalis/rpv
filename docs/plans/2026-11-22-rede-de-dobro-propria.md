@@ -34,11 +34,21 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 
 ### Conferência antes de ligar a rede
 
-- Regra: `fatias <= floor(refreshes por quadro de vídeo)`. Sem folga, a candidata vai para `slow` antes do primeiro
-  quadro, a próxima candidata é tentada e o plano que não cabe não é guardado em disco.
+- Regra (revista em 23/11 depois da revisão de `d0c1a93`): `fatias <= desenhos por quadro de vídeo`. Desenhos =
+  apresentações por quadro no ritmo exato (`pace_screen.per_frame`), senão
+  `nearest_draws(passo médio, refresh)` = `pacing::slots(passo − 1 ms, refresh, false)` (a folga de 1 ms cobre o
+  timestamp em milissegundos do Matroska; dá 5 a 143,972 Hz, não 6).
+- O encaixe é derivado, nunca gravado em `slow`: registro em memória `(rede, tamanho, fatias)` que sobrevive à troca
+  de arquivo; a candidata só fica bloqueada enquanto as fatias dela passam dos desenhos atuais (vale nos dois
+  sentidos). Um valor estável de desenhos: só `Some` sobrescreve e a mudança precisa durar cerca de 1 s. Desenhos
+  desconhecidos nunca seguram nem derrubam uma rede (cai no refresh nominal; imagem parada conta como cabendo).
+- O custo guardado em disco não é apagado nem alterado pela recusa de encaixe (descreve placa, rede e tamanho, não
+  a tela). O desligamento por atraso com `fatias == desenhos` também não apaga o custo.
 - Cobre todos os pontos que ligam uma rede: primeira abertura, plano lido do disco (guardado a 165 Hz e reusado a
-  144 Hz), troca de monitor ou de taxa durante a reprodução, seek e troca de arquivo.
-- Arquivos: `crates/rpv/src/gpu_quality.rs`, `neural_slices.rs`, `plan_cost.rs`. Commit próprio, depois das
+  144 Hz), troca de monitor ou de taxa durante a reprodução, seek, troca de arquivo e o plano pareado (rife2x):
+  mesma conferência ou teste que prove que ele não desencaixa.
+- Fora desta etapa: rodar mais de uma fatia por apresentação e mudar o orçamento de fatia (decisão separada).
+- Arquivos: `crates/rpv/src/gpu_quality.rs`, `neural_slices.rs`, `main.rs`. Commit próprio, depois das
   medidas da etapa 1 (que são o "antes"). 🔍 `/code-review`.
 
 ### Alvos de treino
@@ -81,10 +91,16 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 - [x] 1. Rede de dobro de hoje dentro do player: árvore, exportação, registro, compilação, igualdade de imagem
   offscreen. Prova: `Model::parse` + caminho int8 offscreen passam; binário abre um 480p com a rede de dobro ligada.
   Custo: uma compilação de 20 a 40 min em 4 núcleos, PC utilizável.
-- [ ] 2. Medidas da etapa 1 no Hyprland isolado (720p a 165 e 144 Hz, placa fria, faixa cinza, igualdade com os
-  painéis). Custo: cerca de 20 min de tela isolada, PC utilizável.
+- [x] 2. Medidas da etapa 1 no Hyprland isolado (720p a 165 e 144 Hz, placa fria, faixa cinza, igualdade com os
+  painéis). Custo: cerca de 20 min de tela isolada, PC utilizável. Fechada em 23/11
+  (`target/dobro/measures/BEFORE.md`): 720p com a rede de dobro a 142,5 Hz atrasa 36 a 39 de 598 quadros e nunca
+  desliga; a 166 Hz cabe. Ressalvas: 142,5 Hz no lugar dos 143,972 reais; a igualdade com os painéis (`c02`,
+  diferença média 1,29) saiu de captura de tela, não de dump do motor.
 - [ ] 3. Conferência antes de ligar a rede. Prova: testes unitários da regra + 720p a 144 Hz abre direto na rede
-  que cabe, sem quadro atrasado na abertura; 1080p sem regressão. 🔍 /code-review.
+  que cabe, sem quadro atrasado na abertura; 1080p sem regressão. 🔍 /code-review. Primeira versão (`d0c1a93`)
+  medida (`AFTER.md`) e reprovada na revisão de 23/11; refeita pelo contrato revisto acima. Fecha com os cinco
+  cenários da revisão em teste, `AFTER-s3.md`, ida e volta 166/142,5/166 Hz e segundo episódio com uma só
+  construção de plano.
 - [x] 4. Alvos `t1` e `t2` dentro dos portões. Prova: o medidor. Custo: minutos de processador, 2 GB por variante.
 - [ ] 5. Treinos `R2T1` e `R2T2`. Prova: `phase9-lab.py status` em 100000 e o medidor na saída. Custo: 2 horas de
   placa com as telas apagadas, perto de 4 horas no relógio.
@@ -101,6 +117,18 @@ textura do arquivo. 1080p continua com a rede de hoje. Aprovado por Pedro em 22/
 - Calibração int8 posterior (32 tiles) numa rede treinada com simulação int8: se a imagem divergir dos painéis,
   comparar escalas com as do `ev.calibrate`.
 
+- Revisão de `d0c1a93` (23/11), cinco defeitos de uma mesma causa (encaixe gravado em `slow` a partir de uma
+  leitura instantânea): rede em uso derrubada quando os desenhos ficam desconhecidos (último quadro de todo arquivo,
+  alternar tela cheia, primeiro desenho depois de seek); recusa de mão única (janela, tela cheia com taxa variável,
+  janela: a rede não volta até o fim do arquivo); uma leitura baixa isolada recusa o arquivo inteiro (VFR); o plano
+  recusado é reconstruído a cada arquivo aberto; desenhos nunca conhecidos deixam restauração e rife2x desligados
+  sem aviso.
+- Taxa variável no monitor principal (aberto, decide a etapa 7): com VRR o player faz 3 apresentações por quadro de
+  23,976 fps (`pacing::slots(.., true)`), e o agendador roda uma fatia por apresentação. Planos de 5 fatias (1x em
+  1080p) e de 4 a 6 (2x em 576p e 720p) não fecham; só 2x em 480p (3 fatias) cabe. Evidência: sessão real de
+  20/11, Guin Saga 14, plano de 5 fatias e "could not keep up" (`desktop-guin14.log`; não registra se era tela
+  cheia). Medida pedida: emulação em saída fixa de 71,93 Hz. Saídas possíveis, fora desta etapa e com novo sim:
+  orçamento de fatia escolhido pelo intervalo entre apresentações, ou mais de uma fatia por apresentação.
 - Achado da etapa 4: a textura devolvida inclui resíduo de bloco de 8 pixels da fonte, abaixo de um nível (energia
   de degrau no período 8: fonte 1,232, `hr-redraw` 1,064, `t1` 1,158, `t2` 1,198; controles 7 e 9 em 1,03 a 1,06).
   Não segura o treino: fica abaixo do visível e a entrada degradada não carrega a grade. O medidor da saída
