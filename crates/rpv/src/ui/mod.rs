@@ -8,6 +8,7 @@ pub mod episode;
 mod home;
 pub mod icons;
 pub mod layout;
+pub mod text;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, NextUp, Notice, Panel,
@@ -16,6 +17,7 @@ pub use data::{
 pub use draw::Fonts;
 pub use episode::Episode;
 pub use layout::{Action, DrawItem, HitRect, layout};
+pub use text::UiLang;
 
 /// The interface drawn over one screen: OSD words and the areas a click acts on.
 pub fn draw(
@@ -24,6 +26,7 @@ pub fn draw(
     screen: (u32, u32),
     fonts: &mut Fonts,
 ) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    fonts.set_lang(data.lang);
     let mut error = None;
     let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
         fonts.advance(style, text, tracking).unwrap_or_else(|e| {
@@ -55,10 +58,14 @@ pub enum Screen {
     Primeira,
     /// A file dragged over the start screen.
     Arraste,
+    /// The settings at their subtitle section.
+    Leg,
+    /// The settings copying the episode's subtitle style.
+    Copia,
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 11] = [
+    const NAMES: [(&str, Screen); 13] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -70,6 +77,8 @@ impl Screen {
         ("inicio", Screen::Inicio),
         ("primeira", Screen::Primeira),
         ("arraste", Screen::Arraste),
+        ("leg", Screen::Leg),
+        ("copia", Screen::Copia),
     ];
 
     /// Parses a `--ui-test` argument.
@@ -87,9 +96,22 @@ impl Screen {
     /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
     /// episode its background frame comes from.
     pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        self.fixture_in(screen, UiLang::Pt)
+    }
+    /// [`Self::fixture`] with the episode named as a viewer of `lang` would find it.
+    pub fn fixture_in(self, screen: (u32, u32), lang: UiLang) -> Option<(UiState, UiData, f64)> {
+        // shortcut: Leg and Copia show the settings as they are until the subtitle section
+        // exists (step 6 of the responsive interface plan).
+        let this = match self {
+            Screen::Leg | Screen::Copia => Screen::Config,
+            other => other,
+        };
+        this.fixture_as(screen, lang)
+    }
+    fn fixture_as(self, screen: (u32, u32), lang: UiLang) -> Option<(UiState, UiData, f64)> {
         if let Some(data) = self.home() {
             // Bokurano 18 where it was left, behind the start screen.
-            return Some((UiState::default(), data, 64.39));
+            return Some((UiState::default(), UiData { lang, ..data }, 64.39));
         }
         // The countdown screen shows 23:05 over the picture at 16:44, as the mockup does.
         let (position, clock, paused) = match self {
@@ -112,7 +134,12 @@ impl Screen {
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
             Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
-            Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
+            Screen::Card
+            | Screen::Inicio
+            | Screen::Primeira
+            | Screen::Arraste
+            | Screen::Leg
+            | Screen::Copia => return None,
         };
         let instant = if self == Screen::Proximo {
             1004.0
@@ -130,11 +157,16 @@ impl Screen {
             value: value.into(),
             detail: detail.map(Into::into),
         };
+        let (serie, titulo) = match lang {
+            UiLang::Ja => ("ぼくらの", "現実"),
+            UiLang::Zh => ("我们的", "现实"),
+            UiLang::Pt | UiLang::En => ("Bokurano", "Realidade"),
+        };
         let data = UiData {
             episode: Episode {
-                serie: Some("Bokurano".into()),
+                serie: Some(serie.into()),
                 numero: Some(18),
-                titulo: Some("Realidade".into()),
+                titulo: Some(titulo.into()),
             },
             total: Some(24),
             position,
@@ -242,6 +274,7 @@ impl Screen {
             }),
             home: None,
             dragging: None,
+            lang,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
@@ -319,7 +352,7 @@ pub fn render(
 ) -> Result<Vec<u32>, String> {
     match screen {
         Screen::Card => card::render(width, height, fonts),
-        other => match other.fixture((width, height)) {
+        other => match other.fixture_in((width, height), fonts.lang()) {
             Some((state, data, _)) => Ok(draw(&state, &data, (width, height), fonts)?.0),
             None => Err(format!("--ui-test: {other:?} ainda não foi desenhada")),
         },
@@ -343,11 +376,28 @@ mod tests {
         assert_eq!(Screen::from_arg("inicio"), Ok(Screen::Inicio));
         assert_eq!(Screen::from_arg("primeira"), Ok(Screen::Primeira));
         assert_eq!(Screen::from_arg("arraste"), Ok(Screen::Arraste));
+        assert_eq!(Screen::from_arg("leg"), Ok(Screen::Leg));
+        assert_eq!(Screen::from_arg("copia"), Ok(Screen::Copia));
         let error = Screen::from_arg("menu").unwrap_err();
         assert!(
             error.contains("desconhecida") && error.contains("config"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn japanese_and_chinese_episode_names_draw_on_every_player_screen() {
+        for lang in [UiLang::Ja, UiLang::Zh] {
+            let mut fonts = Fonts::new(None);
+            fonts.set_lang(lang);
+            for screen in [Screen::Barra, Screen::Pausa, Screen::Info, Screen::Inicio] {
+                let words = render(screen, 2560, 1440, &mut fonts).unwrap();
+                assert!(words[1] > 0, "{lang:?} {screen:?}");
+            }
+            let (_, data, _) = Screen::Info.fixture_in((2560, 1440), lang).unwrap();
+            assert_eq!(data.lang, lang);
+            assert!(!data.episode.titulo.unwrap().is_ascii());
+        }
     }
 
     #[test]

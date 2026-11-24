@@ -224,26 +224,31 @@ struct Cached {
     height: u32,
 }
 pub struct Font {
-    data: Vec<u8>,
+    /// Font bytes, shared between instances of one file.
+    data: std::sync::Arc<[u8]>,
     face: u32,
     /// Variation axis values (`wght`, `opsz`, ...); empty means the font's default instance.
     variations: Vec<(String, f32)>,
     /// OpenType features applied to the whole run (for example `tnum`).
     features: Vec<harfrust::Feature>,
+    /// A character the font lacks keeps its advance and draws nothing, instead of failing.
+    lossy: bool,
     pub atlas: Atlas,
     cache: HashMap<(u32, u32), Cached>,
 }
 impl Font {
-    pub fn new(data: Vec<u8>) -> Result<Self> {
+    pub fn new(data: impl Into<std::sync::Arc<[u8]>>) -> Result<Self> {
         Self::new_face(data, 0)
     }
-    pub fn new_face(data: Vec<u8>, face: u32) -> Result<Self> {
+    pub fn new_face(data: impl Into<std::sync::Arc<[u8]>>, face: u32) -> Result<Self> {
+        let data = data.into();
         FontRef::from_index(&data, face).map_err(|e| e.to_string())?;
         Ok(Self {
             data,
             face,
             variations: Vec::new(),
             features: Vec::new(),
+            lossy: false,
             atlas: Atlas {
                 width: 1024,
                 height: 128,
@@ -292,6 +297,10 @@ impl Font {
         let mut quads = Vec::new();
         for (id, advance, dx, dy) in shaped {
             if id == 0 {
+                if self.lossy {
+                    x += advance as f32 / 64.0;
+                    continue;
+                }
                 return Err("font has a missing glyph".into());
             }
             let glyph = self.glyph(id, size)?;
@@ -456,6 +465,10 @@ impl Font {
             .map(|(tag, value)| harfrust::Feature::new(harfrust::Tag::new(tag), *value, ..))
             .collect();
     }
+    /// Lays out a character the font lacks as an empty space instead of failing.
+    pub fn set_lossy(&mut self, lossy: bool) {
+        self.lossy = lossy;
+    }
     /// Variation axes as `(tag, min, default, max)`.
     pub fn axes(&self) -> Vec<(String, f32, f32, f32)> {
         FontRef::from_index(&self.data, self.face)
@@ -473,6 +486,10 @@ impl Font {
                     .collect()
             })
             .unwrap_or_default()
+    }
+    /// The font file's bytes, shared.
+    pub fn data(&self) -> std::sync::Arc<[u8]> {
+        self.data.clone()
     }
     pub fn covers(&self, c: char) -> bool {
         FontRef::from_index(&self.data, self.face)

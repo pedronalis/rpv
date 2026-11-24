@@ -104,6 +104,8 @@ pub struct UiData {
     pub home: Option<HomeView>,
     /// A file is being dragged over the window, with its episode once its name is known.
     pub dragging: Option<Option<Episode>>,
+    /// The language the interface speaks.
+    pub lang: super::text::UiLang,
 }
 
 /// One file left unfinished, on the start screen.

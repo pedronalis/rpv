@@ -34,6 +34,8 @@ struct Opts {
     text_test: Option<String>,
     text_font: Option<std::path::PathBuf>,
     ui_test: Option<rpv::ui::Screen>,
+    /// `--ui-lang`: the interface language, over the desktop's.
+    ui_lang: Option<rpv::ui::UiLang>,
     test_pattern: bool,
     /// `--pacing`, over `rpv.conf`'s `pacing=`.
     pacing: Option<rpv::pacing::Mode>,
@@ -121,6 +123,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         text_test: None,
         text_font: None,
         ui_test: None,
+        ui_lang: None,
         test_pattern: false,
         pacing: None,
         interp: None,
@@ -190,6 +193,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                 opts.ui_test = Some(rpv::ui::Screen::from_arg(
                     &args.next().ok_or("--ui-test precisa do nome da tela")?,
                 )?)
+            }
+            "--ui-lang" => {
+                opts.ui_lang = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::ui::UiLang::parse)
+                        .ok_or("--ui-lang precisa de pt, en, zh ou ja")?,
+                )
             }
             "--test-pattern" => opts.test_pattern = true,
             "--cadence-dedup" => {
@@ -296,6 +307,8 @@ struct App {
     overlay: Option<std::sync::Arc<rpv::overlay::Overlay>>,
     overlay_key: String,
     ui_fonts: Option<rpv::ui::Fonts>,
+    /// The language the interface speaks: `--ui-lang`, else the desktop's.
+    ui_lang: rpv::ui::UiLang,
     ui: rpv::ui::UiState,
     /// Where the interface on screen answers clicks.
     hits: Vec<rpv::ui::HitRect>,
@@ -1662,7 +1675,9 @@ impl App {
                 let fixture = self
                     .opts
                     .ui_test
-                    .and_then(|ui| ui.fixture((gpu.extent().width, gpu.extent().height)));
+                    .and_then(|ui| {
+                        ui.fixture_in((gpu.extent().width, gpu.extent().height), self.ui_lang)
+                    });
                 let text = self.opts.text_test.clone().unwrap_or_else(|| {
                     if media.rich_subtitles() || fixture.is_some() || self.home.is_some() {
                         String::new()
@@ -1739,6 +1754,10 @@ impl App {
                 } else {
                     None
                 };
+                let ui_frame = ui_frame.map(|mut frame| {
+                    frame.data.lang = self.ui_lang;
+                    frame
+                });
                 if let Some(window) = &self.window {
                     window
                         .set_cursor_visible((visible || self.home.is_some()) && fixture.is_none());
@@ -1821,6 +1840,7 @@ impl App {
                         let fonts = self.ui_fonts.get_or_insert_with(|| {
                             rpv::ui::Fonts::new(self.opts.text_font.as_deref())
                         });
+                        fonts.set_lang(self.ui_lang);
                         self.overlay = match rpv::ui::render(ui, screen.width, screen.height, fonts)
                         {
                             Ok(words) => Some(std::sync::Arc::new(rpv::overlay::Overlay {
@@ -2301,6 +2321,8 @@ fn ui_frame(
             next: None,
             home: None,
             dragging: None,
+            // Set for every frame where the frames meet.
+            lang: Default::default(),
         },
     }
 }
@@ -2652,6 +2674,7 @@ fn main() -> ExitCode {
         overlay: None,
         overlay_key: String::new(),
         ui_fonts: None,
+        ui_lang: opts.ui_lang.unwrap_or_else(rpv::ui::UiLang::from_env),
         ui: Default::default(),
         hits: Vec::new(),
         ui_file: None,
@@ -3018,6 +3041,10 @@ mod subtitle_clock_tests {
         assert_eq!(opts.ui_test, Some(rpv::ui::Screen::Proximo));
         assert!(args(&["--ui-test", "x", "movie.mkv"]).is_err());
         assert!(args(&["movie.mkv", "--ui-test"]).is_err());
+        let opts = args(&["--ui-test", "leg", "--ui-lang", "ja", "movie.mkv"]).unwrap();
+        assert_eq!(opts.ui_test, Some(rpv::ui::Screen::Leg));
+        assert_eq!(opts.ui_lang, Some(rpv::ui::UiLang::Ja));
+        assert!(args(&["--ui-lang", "jp", "movie.mkv"]).is_err());
     }
     #[test]
     fn mpv_keys_keep_their_meaning_and_the_panels_get_tab_and_i() {
