@@ -70,11 +70,14 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   linhas e empatado com a R2T2 na linha 1 (b135); as duas linhas da b135 deram piloto, então passa a regra. Recortes:
   piloto 1 (c09), R1L 1, R2T2 1, linhas 12-15 sem voto ("as ampliadas são muito difíceis de avaliar"). Pedido dele:
   "o traço redesenho precisa ser mais delicado, ainda está grosseiro, já melhorou bastante".
-  2c. Segundo piloto R2F (em curso): traço = redesenho limitado ao 2x simples do arquivo ±8 códigos (como o
-  limitador do R1L; nos recortes de treino borda 2,43 px contra 1,71 do R2E e 3,19 do arquivo, `pilot/logs/
-  stroke_variants.json`), área lisa pesando 4x no erro (`flat_weighted_loss.py`, máscara conferida contra a do
-  laboratório). Alvos em `pilot-r1lchar/tsym8-*` (pasta 2,66 GB). Prova: captura real nas 7 cenas e voto 5, quadro
-  inteiro contra o R2E e o R1L. Placa: 20-36 min, dentro das 2 h 20.
+  2c. Segundo piloto R2F (em curso). Medida nas capturas reais (c02, c05, b135): o R2E escurece o traço além do
+  sem rede em mais de 8 códigos em 23-43% dos pixels de traço fraco e 65% do forte (b135); o R1L em 1-5%. O defeito
+  é só escurecimento. Traço = redesenho escurecido no máximo 4 códigos além do 2x simples do arquivo (`near_in`; nos
+  recortes de treino borda 2,2-2,4 px contra 3,2-3,5 do arquivo, razão ~0,69, o R1L real fica em ~0,77). Descartado
+  ±8 simétrico (`near_sym`): borda 0,76 do arquivo, igual ao R1L, e trava o afinamento; parado com 2 650 passos
+  (~2 min de placa), pasta `rpv-R2F-sym8-stopped`. Área lisa pesando 4x no erro (`flat_weighted_loss.py`; a máscara
+  feita no alvo cobre 95% da área lisa da fonte limpa; rodou na fila a 30 passos/s). Alvos `pilot-r1lchar/tin4-*`.
+  Prova: captura real nas 7 cenas e voto 5 só em quadro inteiro contra o R2E e o R1L. Placa: ~17-20 min.
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
