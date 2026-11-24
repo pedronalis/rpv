@@ -66,6 +66,15 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   voto: quadro inteiro, empate com o R1L passa e comentário de defeito reprova; recorte, o piloto bate o R1L.
   Em paralelo: medidor em recortes de treino guardados, saída contra o próprio alvo (separa otimização de dado).
   Etapa 3 a 13,9 passos/s leva ~3 h de placa, não 2 h: fora do que ele aprovou, mostrar antes.
+  Voto 4 (23/11, página real `blur-diag/page4/`, chave `page4-key.json`): quadro inteiro, piloto sozinho em 7 de 8
+  linhas e empatado com a R2T2 na linha 1 (b135); as duas linhas da b135 deram piloto, então passa a regra. Recortes:
+  piloto 1 (c09), R1L 1, R2T2 1, linhas 12-15 sem voto ("as ampliadas são muito difíceis de avaliar"). Pedido dele:
+  "o traço redesenho precisa ser mais delicado, ainda está grosseiro, já melhorou bastante".
+  2c. Segundo piloto R2F (em curso): traço = redesenho limitado ao 2x simples do arquivo ±8 códigos (como o
+  limitador do R1L; nos recortes de treino borda 2,43 px contra 1,71 do R2E e 3,19 do arquivo, `pilot/logs/
+  stroke_variants.json`), área lisa pesando 4x no erro (`flat_weighted_loss.py`, máscara conferida contra a do
+  laboratório). Alvos em `pilot-r1lchar/tsym8-*` (pasta 2,66 GB). Prova: captura real nas 7 cenas e voto 5, quadro
+  inteiro contra o R2E e o R1L. Placa: 20-36 min, dentro das 2 h 20.
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
