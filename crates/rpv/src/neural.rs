@@ -367,6 +367,24 @@ pub fn rife2x_wanted(runner: bool, s: &Scope) -> bool {
     applied_mode(runner, &ready) == Effective::Rife2x
 }
 
+/// The interpolation that runs beside the file's restoration network (`decided`: the network and
+/// the source extent it was chosen for). The 2x network at 1280x720 misses its frames beside any
+/// interpolation, light included (144 and 165 Hz, 24/11), so image quality wins (Pedro, 19/11) and
+/// the in-between pictures go off; at 640x480 it keeps up beside them, and so does the 1x network
+/// at 1920x1080, and both keep the setting.
+/// shortcut: the cut is the measured 640x480 area, sources between it and 720p were not measured.
+pub fn interp_beside(
+    decided: Option<(Net, [u32; 2])>,
+    mode: crate::interp::Mode,
+) -> crate::interp::Mode {
+    match decided {
+        Some((Net::Restore2xAnime, [w, h])) if u64::from(w) * u64::from(h) > 640 * 480 => {
+            crate::interp::Mode::Off
+        }
+        _ => mode,
+    }
+}
+
 /// The three network files of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -541,6 +559,19 @@ pub fn grain_left(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interp_goes_off_only_beside_the_2x_network_above_480p_area() {
+        use crate::interp::Mode;
+        let two = |w, h| Some((Net::Restore2xAnime, [w, h]));
+        assert_eq!(interp_beside(two(1280, 720), Mode::All), Mode::Off);
+        assert_eq!(interp_beside(two(1280, 720), Mode::Steady), Mode::Off);
+        assert_eq!(interp_beside(two(1024, 576), Mode::Camera), Mode::Off);
+        assert_eq!(interp_beside(two(640, 480), Mode::All), Mode::All);
+        let one = |w, h| Some((Net::Restore1xAnime, [w, h]));
+        assert_eq!(interp_beside(one(1920, 1080), Mode::Camera), Mode::Camera);
+        assert_eq!(interp_beside(one(1280, 720), Mode::All), Mode::All);
+        assert_eq!(interp_beside(None, Mode::All), Mode::All);
+    }
 
     #[test]
     fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off() {

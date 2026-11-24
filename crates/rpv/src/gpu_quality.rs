@@ -120,6 +120,9 @@ pub(super) struct NeuralState {
     scan_over: bool,
     /// `neural_net`'s answer of this refresh, handed over by its decision.
     restoration_net: Option<Net>,
+    /// The network the last decision chose for the file and the source extent, its plan ready or
+    /// not: what the interpolation beside it reads ([`neural::interp_beside`]).
+    decided: Option<(Net, [u32; 2])>,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
     new_picture: bool,
 }
@@ -469,6 +472,7 @@ impl NeuralState {
             paired_turned: false,
             scan_over: false,
             restoration_net: None,
+            decided: None,
             new_picture: false,
         }
     }
@@ -926,6 +930,7 @@ impl Gpu {
     /// while the models load), the network in `restoration_net` when its plan is ready.
     fn neural_net_decided(&mut self, key: &Key, loss: f64) -> Option<bool> {
         self.quality_neural.restoration_net = None;
+        self.quality_neural.decided = None;
         if self.quality_options.neural == NeuralKey::Off {
             return Some(false);
         }
@@ -1028,9 +1033,11 @@ impl Gpu {
             && (*n, *e) == (net, s.extent)
         {
             self.quality_neural.restoration_net = Some(net);
+            self.quality_neural.decided = Some((net, s.extent));
             return Some(true);
         }
         self.quality_neural.want = Some((net, s.extent));
+        self.quality_neural.decided = Some((net, s.extent));
         Some(true)
     }
     /// The plan of `net` at the source extent, when the worker has made it.
@@ -1053,6 +1060,7 @@ impl Gpu {
         self.quality_neural.paired_aside = false;
         self.quality_neural.paired_turned = false;
         self.quality_neural.scan_over = false;
+        self.quality_neural.decided = None;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
     }
@@ -1246,6 +1254,18 @@ impl Gpu {
     /// "rife2x" for this refresh on `frame`, the file frame on screen: the interpolation mode to
     /// apply for `setting` and whether it is "rife2x". Starts the paired plan when the scope wants it.
     pub fn paired_mode(
+        &mut self,
+        setting: rpv::interp::Mode,
+        hdr: bool,
+        frame: &Frame,
+    ) -> (rpv::interp::Mode, bool) {
+        // Every classic answer, early returns included, goes through the network's cut.
+        match self.paired_mode_of(setting, hdr, frame) {
+            (m, false) => (neural::interp_beside(self.quality_neural.decided, m), false),
+            rife2x => rife2x,
+        }
+    }
+    fn paired_mode_of(
         &mut self,
         setting: rpv::interp::Mode,
         hdr: bool,
@@ -2025,6 +2045,7 @@ impl Gpu {
         self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
         self.quality_neural.cancel_plan();
+        self.quality_neural.decided = None;
         self.quality_enabled = false;
         self.subtitles.take();
         self.destroy_osd();
