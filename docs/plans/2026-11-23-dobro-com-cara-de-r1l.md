@@ -78,6 +78,12 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   (~2 min de placa), pasta `rpv-R2F-sym8-stopped`. Área lisa pesando 4x no erro (`flat_weighted_loss.py`; a máscara
   feita no alvo cobre 95% da área lisa da fonte limpa; rodou na fila a 30 passos/s). Alvos `pilot-r1lchar/tin4-*`.
   Prova: captura real nas 7 cenas e voto 5 só em quadro inteiro contra o R2E e o R1L. Placa: ~17-20 min.
+  Resultado (23/11, `blur-diag/pilot/real/table_f.txt`): treino 23 min de placa, captura ~3 min, branch local
+  `pilot/r2f-30k` (844384f), binário `bin-r2f` `18c7ddbf…`, rede `71c32c4a…`. Escurecimento além do sem rede (> 8
+  códigos): traço fraco 3-29% (R2E 10-47%, R1L 1-4%), forte 24-33% (R2E 28-64%, R1L 1-7%). Borda 1:1 ficou igual ou
+  mais larga que a do R1L (b094 4,26 contra 3,95; b135 3,23 contra 3,25): o ganho de resolução sobre o R1L some no
+  traço. Textura /3 igual à do R2E (0,88-0,91): o peso 4x na área lisa não mudou nada. T60 /3 entre R1L e R2E.
+  Voto 5 publicado: https://claude.ai/artifact/E2kBQoBRn3JWMGjHDXnwVp (chave `blur-diag/page5-key.json`, f/e/b).
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
