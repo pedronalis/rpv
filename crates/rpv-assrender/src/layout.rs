@@ -924,15 +924,7 @@ impl LayoutEngine {
     /// PlayRes and can be changed with [`LayoutEngine::set_frame_size`]; fonts are looked up
     /// through `fonts`.
     pub fn new(script: &Script, fonts: FontSelector) -> Self {
-        let play_res = match (script.info.play_res_x, script.info.play_res_y) {
-            (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
-            (None, None) => (384, 288),
-            (Some(1280), None) => (1280, 1024),
-            (Some(x), None) => (x, ((u64::from(x) * 3) / 4).max(1) as u32),
-            (None, Some(1024)) => (1280, 1024),
-            (None, Some(y)) => (((u64::from(y) * 4) / 3).max(1) as u32, y),
-            _ => (384, 288),
-        };
+        let play_res = script.info.play_res();
         let layout_res = match (script.info.layout_res_x, script.info.layout_res_y) {
             (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
             _ => play_res,

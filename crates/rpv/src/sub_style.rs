@@ -170,6 +170,10 @@ pub fn escape(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '#' => out.push_str("\\h"),
             ' ' if i == 0 || i == last => out.push_str("\\s"),
+            // `rpv.conf` trims every kind of space at the edges.
+            c if c.is_whitespace() && (i == 0 || i == last) => {
+                out.push_str(&format!("\\u{:06X}", u32::from(c)))
+            }
             c => out.push(c),
         }
     }
@@ -190,6 +194,10 @@ pub fn unescape(text: &str) -> String {
             Some('r') => out.push('\r'),
             Some('h') => out.push('#'),
             Some('s') => out.push(' '),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(6).collect();
+                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+            }
             Some(other) => out.push(other),
             None => out.push('\\'),
         }
@@ -312,12 +320,12 @@ pub fn parse(text: &str) -> Vec<SubStyle> {
 
 const FILE_HEADER: &str = "# rpv subtitle styles: one per line, the name and then its fields, separated by tabs.\n";
 
-/// `original` with the saved looks replaced by `styles`: comments and lines the player
-/// cannot read stay where they are, so a hand edit it does not understand is never lost.
+/// `original` with the saved looks replaced by `styles`: comments, lines the player cannot
+/// read and lines under a factory name stay where they are, so a hand edit is never lost.
 pub fn rewrite(original: &str, styles: &[SubStyle]) -> String {
     let mut text: String = original
         .split_inclusive('\n')
-        .filter(|l| parse_line(l).is_none())
+        .filter(|l| parse_line(l).is_none_or(|s| s.is_factory()))
         .collect();
     if text.trim().is_empty() {
         text = FILE_HEADER.into();
@@ -437,7 +445,7 @@ pub struct Forced {
 
 /// Puts `forced` on its style of `script`, before the renderer is built.
 pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
-    let play_res_y = script.info.play_res_y.map_or(288.0, f64::from);
+    let play_res_y = f64::from(script.info.play_res().1);
     for style in script
         .styles
         .iter_mut()
@@ -451,20 +459,30 @@ pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
 /// slant, colours, outline and shadow. Placement, movement, clips, fades and drawings stay.
 pub fn strip(event: &mut rpv_ass::Event) {
     use rpv_ass::{Span, Tag};
+    fn keep(tags: &mut Vec<Tag>) {
+        tags.retain_mut(|t| match t {
+            Tag::Transform(t) => {
+                keep(&mut t.tags);
+                !t.tags.is_empty()
+            }
+            Tag::Bold(_)
+            | Tag::Italic(_)
+            | Tag::FontName(_)
+            | Tag::FontSize(_)
+            | Tag::ScaleX(_)
+            | Tag::ScaleY(_)
+            | Tag::ResetScale
+            | Tag::Color { .. }
+            | Tag::Alpha { .. }
+            | Tag::Border { .. }
+            | Tag::Shadow { .. }
+            | Tag::Reset(Some(_)) => false,
+            _ => true,
+        });
+    }
     for span in &mut event.spans {
         if let Span::Tags(tags) = span {
-            tags.retain(|t| {
-                !matches!(
-                    t,
-                    Tag::Bold(_)
-                        | Tag::Italic(_)
-                        | Tag::FontName(_)
-                        | Tag::FontSize(_)
-                        | Tag::Color { .. }
-                        | Tag::Border { .. }
-                        | Tag::Shadow { .. }
-                )
-            });
+            keep(tags);
         }
     }
     event
@@ -472,43 +490,77 @@ pub fn strip(event: &mut rpv_ass::Event) {
         .retain(|s| !matches!(s, Span::Tags(tags) if tags.is_empty()));
 }
 
-/// An event placed by hand (`\pos`, `\move`) or drawn (`\p`): a sign, not dialogue.
+/// An event placed by hand (`\pos`, `\move`), drawn (`\p`) or sung (`\k`): a sign or
+/// a song, not dialogue.
 fn is_sign(event: &rpv_ass::Event) -> bool {
     use rpv_ass::{Span, Tag};
     event.spans.iter().any(|s| {
         matches!(s, Span::Tags(tags) if tags.iter().any(|t| matches!(
             t,
-            Tag::Position { .. } | Tag::Move { .. } | Tag::DrawingScale(1..)
+            Tag::Position { .. } | Tag::Move { .. } | Tag::DrawingScale(1..) | Tag::Karaoke { .. }
         )))
     })
 }
 
-/// The dialogue style of the loaded cues: the one most events use without being placed by
-/// hand or drawn; "Default" wins a tie, then the first name in alphabetical order.
-pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for event in cues.iter().filter_map(|c| c.ass.as_ref()).map(|a| &a.event) {
-        if is_sign(event) {
-            continue;
-        }
-        let name = event.style.trim_start_matches('*');
-        match counts.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((name.to_owned(), 1)),
-        }
+fn count(counts: &mut Vec<(String, usize)>, event: &rpv_ass::Event) {
+    if is_sign(event) {
+        return;
     }
+    let name = event.style.trim_start_matches('*');
+    match counts.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        Some((_, n)) => *n += 1,
+        None => counts.push((name.to_owned(), 1)),
+    }
+}
+
+/// The most used style; "Default" wins a tie, then the first name in alphabetical order.
+fn most_used(counts: &[(String, usize)]) -> Option<String> {
     counts
-        .into_iter()
+        .iter()
         .max_by(|(a, n), (b, m)| {
             n.cmp(m)
                 .then_with(|| a.eq_ignore_ascii_case("Default").cmp(&b.eq_ignore_ascii_case("Default")))
                 .then_with(|| b.to_lowercase().cmp(&a.to_lowercase()))
         })
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.clone())
 }
 
-/// `cues` with the look tags stripped from the events of `style`. An event stripped in
-/// `previous` keeps its stripped copy, so the renderer and the shown picture see no change.
+/// The dialogue style of the loaded cues: the one most events use without being placed by
+/// hand, drawn or sung.
+pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
+    let mut counts = Vec::new();
+    for cue in cues.iter().filter_map(|c| c.ass.as_ref()) {
+        count(&mut counts, &cue.event);
+    }
+    most_used(&counts)
+}
+
+/// The dialogue style of one track, counted over every event loaded since the track was
+/// chosen, so a stretch of songs or signs in the loaded window does not move a forced look.
+#[derive(Debug, Default)]
+pub struct MainStyle {
+    track: Option<u32>,
+    seen: std::collections::HashSet<(i64, u32)>,
+    counts: Vec<(String, usize)>,
+}
+
+impl MainStyle {
+    /// Counts the events of `cues` not seen yet on `track`; returns the dialogue style.
+    pub fn update(&mut self, track: Option<u32>, cues: &[crate::subtitle::Cue]) -> Option<String> {
+        if track != self.track {
+            *self = Self { track, ..Self::default() };
+        }
+        for cue in cues.iter().filter_map(|c| c.ass.as_ref()) {
+            if self.seen.insert((cue.start_ms, cue.read_order)) {
+                count(&mut self.counts, &cue.event);
+            }
+        }
+        most_used(&self.counts)
+    }
+}
+
+/// `cues` with the look tags stripped from the events of `style`. An event `previous`
+/// already holds stripped keeps that copy, so the renderer and the shown picture see no change.
 pub fn forced_cues(
     cues: &[crate::subtitle::Cue],
     style: &str,
@@ -521,17 +573,20 @@ pub fn forced_cues(
             }) else {
                 return cue.clone();
             };
-            if let Some(old) = previous.iter().find(|p| {
-                p.start == cue.start
-                    && p.ass.as_ref().is_some_and(|o| {
-                        o.read_order == ass.read_order && o.event.text == ass.event.text
-                    })
-            }) {
-                return old.clone();
-            }
-            let mut cue = cue.clone();
-            strip(&mut std::sync::Arc::make_mut(cue.ass.as_mut().unwrap()).event);
-            cue
+            let mut stripped = cue.clone();
+            strip(&mut std::sync::Arc::make_mut(stripped.ass.as_mut().unwrap()).event);
+            let event = &stripped.ass.as_ref().unwrap().event;
+            // A previous scene that was not forced holds the event with its tags: never reuse it.
+            previous
+                .iter()
+                .find(|p| {
+                    p.start == cue.start
+                        && p.ass.as_ref().is_some_and(|o| {
+                            o.read_order == ass.read_order && o.event == *event
+                        })
+                })
+                .cloned()
+                .unwrap_or(stripped)
         })
         .collect()
 }
@@ -554,7 +609,7 @@ pub fn copy(header: &str, cues: &[crate::subtitle::Cue], name: &str) -> Option<S
         .styles
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(&main))?;
-    let unit = PLAY_RES_Y / script.info.play_res_y.map_or(288.0, f64::from);
+    let unit = PLAY_RES_Y / f64::from(script.info.play_res().1);
     // The box is drawn in the outline colour.
     let backdrop = match (style.border_style, style.outline_color.alpha) {
         (3, 0..=0x3F) => Backdrop::Full,
@@ -599,31 +654,42 @@ pub fn event_text(plain: &str) -> String {
     out
 }
 
+/// Read orders per millisecond of start: room for this many cues starting together.
+const SAME_START: u32 = 16;
+
 /// Plain cues as `Default` events of the synthetic script. A cue already converted in
 /// `previous` keeps its event, so the renderer and the shown picture see no change.
 pub fn plain_as_ass(
     cues: &[crate::subtitle::Cue],
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
-    let mut out = Vec::with_capacity(cues.len());
-    let mut last_start = None;
-    let mut same_start = 0u32;
+    let mut out: Vec<crate::subtitle::Cue> = Vec::with_capacity(cues.len());
+    let used = |out: &[crate::subtitle::Cue], order: u32| {
+        out.iter().any(|c| c.ass.as_ref().is_some_and(|a| a.read_order == order))
+    };
     for cue in cues.iter().filter(|c| c.bitmap.is_none() && !c.text.is_empty()) {
         let start_ms = (cue.start * 1000.0).round().max(0.0) as i64;
         let end_ms = (cue.end * 1000.0).round().max(0.0) as i64;
-        same_start = if last_start == Some(start_ms) { same_start + 1 } else { 0 };
-        last_start = Some(start_ms);
-        // The renderer keeps one event per read order: the start, then the cues sharing it.
-        let read_order = (start_ms as u32).wrapping_mul(8).wrapping_add(same_start.min(7));
+        // The renderer keeps one event per read order, so a cue keeps its read order for as
+        // long as it stays loaded and a new cue never takes one still in use.
         if let Some(old) = previous.iter().find(|p| {
             p.start == cue.start
                 && p.end == cue.end
                 && p.text == cue.text
-                && p.ass.as_ref().is_some_and(|a| a.read_order == read_order)
+                && p.ass.as_ref().is_some_and(|a| !used(&out, a.read_order))
         }) {
             out.push(old.clone());
             continue;
         }
+        let base = (start_ms as u32).wrapping_mul(SAME_START);
+        let free = (0..SAME_START).map(|k| base.wrapping_add(k)).find(|&order| {
+            !used(&out, order)
+                && !previous.iter().any(|p| p.ass.as_ref().is_some_and(|a| a.read_order == order))
+        });
+        // shortcut: more than SAME_START cues on one millisecond drop the rest; none seen yet.
+        let Some(read_order) = free else {
+            continue;
+        };
         let packet = rpv_core::Packet {
             stream: 0,
             pts: Some(start_ms),
@@ -677,6 +743,8 @@ mod tests {
             "アニメ字幕",
             "a=b",
             "\\",
+            "アニメ\u{3000}",
+            "\u{a0}x\u{2003}",
         ] {
             let style = SubStyle {
                 name: name.into(),
@@ -693,11 +761,11 @@ mod tests {
 
     #[test]
     fn a_save_keeps_comments_and_lines_it_cannot_read_and_never_writes_the_factory_looks() {
-        let original = "# mine\nnot a style line? \t\n\tfamily=nameless\nOld\tcolor=112233\n";
+        let original = "# mine\nnot a style line? \t\n\tfamily=nameless\nOld\tcolor=112233\nclassic\tcolor=FF0000\n";
         let text = rewrite(original, &[mine(), factory(SubSize::Medium).remove(1)]);
         assert_eq!(
             text,
-            format!("# mine\n\tfamily=nameless\n{}\n", line(&mine())),
+            format!("# mine\n\tfamily=nameless\nclassic\tcolor=FF0000\n{}\n", line(&mine())),
             "the old saved look is replaced, the factory one never written"
         );
     }
@@ -768,13 +836,18 @@ mod tests {
     fn plain_cues_keep_their_events_and_read_orders_across_scenes() {
         let first = plain_as_ass(&[cue(1.0, "um"), cue(1.0, "dois"), cue(5.0, "três")], &[]);
         let orders: Vec<u32> = first.iter().map(|c| c.ass.as_ref().unwrap().read_order).collect();
-        assert_eq!(orders, [8000, 8001, 40000]);
+        assert_eq!(orders, [16000, 16001, 80000]);
         assert_eq!(first[0].ass.as_ref().unwrap().start_ms, 1000);
         assert_eq!(first[0].ass.as_ref().unwrap().end_ms, 3000);
         // The window moves on: the cues still loaded are the same events.
         let second = plain_as_ass(&[cue(1.0, "dois"), cue(5.0, "três"), cue(9.0, "quatro")], &first);
         assert!(std::sync::Arc::ptr_eq(second[1].ass.as_ref().unwrap(), first[2].ass.as_ref().unwrap()));
-        assert_eq!(second[0].ass.as_ref().unwrap().read_order, 8000);
+        // "dois" keeps its read order though "um", before it, is gone.
+        assert_eq!(second[0].ass.as_ref().unwrap().read_order, 16001);
+        // A new cue on the same start never takes a read order still loaded.
+        let third = plain_as_ass(&[cue(1.0, "dois"), cue(1.0, "um de novo")], &second);
+        let orders: Vec<u32> = third.iter().map(|c| c.ass.as_ref().unwrap().read_order).collect();
+        assert_eq!(orders, [16001, 16000]);
     }
 
     fn ass_cue(style: &str, text: &str) -> crate::subtitle::Cue {
@@ -825,6 +898,51 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(forced[3].ass.as_ref().unwrap(), cues[3].ass.as_ref().unwrap()));
         let again = forced_cues(&cues, "Default", &forced);
         assert!(std::sync::Arc::ptr_eq(again[3].ass.as_ref().unwrap(), forced[3].ass.as_ref().unwrap()));
+        // Turned on over a scene that was not forced: the tags still go.
+        let tagged = [ass_cue("Default", "{\\c&H0000FF&\\rSign\\t(0,500,\\fs90\\blur2)}fala")];
+        let forced = forced_cues(&tagged, "Default", &tagged);
+        let spans = &forced[0].ass.as_ref().unwrap().event.spans;
+        let tags: Vec<&rpv_ass::Tag> = spans
+            .iter()
+            .filter_map(|s| match s {
+                rpv_ass::Span::Tags(t) => Some(t),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            matches!(tags[..], [rpv_ass::Tag::Transform(t)] if matches!(t.tags[..], [rpv_ass::Tag::Blur(_)])),
+            "{tags:?}"
+        );
+    }
+
+    #[test]
+    fn the_main_style_of_a_track_holds_through_a_song() {
+        let mut main = MainStyle::default();
+        let mut talk: Vec<crate::subtitle::Cue> = (0..3)
+            .map(|i| {
+                let mut c = ass_cue("Main", "fala");
+                std::sync::Arc::make_mut(c.ass.as_mut().unwrap()).read_order = i;
+                c
+            })
+            .collect();
+        assert_eq!(main.update(Some(2), &talk).as_deref(), Some("Main"));
+        // The window moves to the opening: sung lines and one unplaced song line.
+        let song: Vec<crate::subtitle::Cue> = (10..14)
+            .map(|i| {
+                let mut c = ass_cue(if i == 10 { "OP" } else { "OP-k" }, "{\\k20}la");
+                if i == 10 {
+                    c = ass_cue("OP", "la la");
+                }
+                std::sync::Arc::make_mut(c.ass.as_mut().unwrap()).read_order = i;
+                c
+            })
+            .collect();
+        assert_eq!(main.update(Some(2), &song).as_deref(), Some("Main"));
+        assert_eq!(main_style(&song).as_deref(), Some("OP"), "the window alone moves");
+        // Another track starts over.
+        talk.truncate(1);
+        assert_eq!(main.update(Some(3), &song).as_deref(), Some("OP"));
     }
 
     /// The two tracks of Bokurano 18, with their own style lines and events.

@@ -304,6 +304,8 @@ struct App {
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
+    /// The dialogue style of the subtitle track, for a look forced over ASS.
+    main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
     subtitle_attachments: std::sync::Arc<Vec<rpv_core::Attachment>>,
     subtitle_ready: bool,
@@ -1870,7 +1872,8 @@ impl App {
                                     }
                                 });
                             let main = revision.4.as_ref().map(|_| {
-                                rpv::sub_style::main_style(media.subtitle_cues())
+                                self.main_style
+                                    .update(media.subtitle_index, media.subtitle_cues())
                                     .unwrap_or_else(|| "Default".into())
                             });
                             let cues = match &main {
@@ -2280,7 +2283,8 @@ fn picked(active: usize, clicked: Option<usize>, count: usize) -> Option<usize> 
     match clicked {
         Some(i) if i == active => None,
         Some(i) => Some(i),
-        None => Some((active + 1) % count),
+        // A setting with no fixed choices (a look by name) has no next one.
+        None => (count > 0).then(|| (active + 1) % count),
     }
 }
 
@@ -2816,6 +2820,7 @@ fn main() -> ExitCode {
         ),
         subtitle_worker: Default::default(),
         subtitle_scene: None,
+        main_style: Default::default(),
         subtitle_revision: None,
         subtitle_attachments: std::sync::Arc::new(
             playback

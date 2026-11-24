@@ -1191,7 +1191,8 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     let has_shadow = flags & NONZERO_SHADOW != 0;
     let mut shadow = Mask::empty();
     if has_shadow {
-        let base = if has_border { &outline } else { &fill };
+        // An opaque box casts its shadow even with a zero border.
+        let base = if has_border || first.border_style == 3 { &outline } else { &fill };
         shadow = shift_quantized(
             base,
             first.shadow.0 * scales.border_x,
@@ -1205,7 +1206,11 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
         outline.subtract_half(&fill);
     }
     // An opaque box stays the outline image, in the outline colour; its shadow, in the back
-    // colour, is the same box shifted (checked against libass 0.17.4).
+    // colour, is the same box shifted (checked against libass 0.17.4). With a zero border
+    // libass draws the box only as that shadow.
+    if first.border_style == 3 && !has_border {
+        outline = Mask::empty();
+    }
     RunMasks {
         fill,
         outline,

@@ -228,6 +228,7 @@ fn opaque_boxes_and_bold_match_libass() {
         ("box-shadow", "&H00000000", "&H80000000", "0", "3,6,4"),
         ("box-colours", "&H80402418", "&H000000FF", "0", "3,10,0"),
         ("box-colours-shadow", "&H80402418", "&H000000FF", "0", "3,10,6"),
+        ("box-no-border-shadow", "&H00402418", "&H000000FF", "0", "3,0,4"),
         // Noto Sans is only a variable font here: bold must pick its "Bold" named instance.
         ("outline-bold", "&H00000000", "&H80000000", "-1", "1,3,1.5"),
     ];
