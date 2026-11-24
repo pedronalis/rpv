@@ -330,6 +330,10 @@ struct App {
     settings_path: std::path::PathBuf,
     /// The subtitle looks saved in `sub-styles.conf`.
     sub_styles: Vec<rpv::sub_style::SubStyle>,
+    /// The fonts a look can take, the episode's first; read when the font list first opens.
+    font_families: Option<Vec<String>>,
+    /// Text input is on for the name being typed, and an input method is composing it.
+    ime: (bool, bool),
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -728,8 +732,17 @@ impl App {
     }
     /// A left click at `(x, y)`: the interface control there, if it is showing.
     fn click(&mut self, el: &ActiveEventLoop, x: f32, y: f32) {
-        use rpv::ui::{Action, Panel};
-        let Some(hit) = rpv::ui::layout::hit(&self.hits, x, y) else {
+        use rpv::ui::{Action, LooksPage, Panel};
+        let hit = rpv::ui::layout::hit(&self.hits, x, y);
+        if self.ui.name_edit.is_some() {
+            // A click in the name being typed keeps typing; any other click takes the name.
+            let active = self.active_look_index();
+            if hit.is_some_and(|h| h.action == Action::Look(active as u8)) {
+                return;
+            }
+            self.commit_name();
+        }
+        let Some(hit) = hit else {
             return;
         };
         match hit.action {
@@ -769,7 +782,61 @@ impl App {
             }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Section(i) => self.ui.open_section(i),
-            Action::Inside | Action::Scroll(_) => {}
+            Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..) => {}
+            Action::Looks => self.ui.open_looks(LooksPage::Open),
+            Action::LooksBack => self.ui.open_looks(LooksPage::Closed),
+            Action::Fonts if self.ui.looks == LooksPage::Fonts => {
+                self.ui.open_looks(LooksPage::Open)
+            }
+            Action::Fonts => {
+                if self.font_families.is_none() {
+                    let started = Instant::now();
+                    let attached: Vec<_> = self
+                        .subtitle_attachments
+                        .iter()
+                        .map(|a| (a.name.clone(), a.data.clone()))
+                        .collect();
+                    let families =
+                        rpv_text::catalog::Catalog::discover(&attached, None).families();
+                    eprintln!(
+                        "rpv: {} fontes lidas em {:.0} ms",
+                        families.len(),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                    self.font_families = Some(families);
+                }
+                self.ui.open_looks(LooksPage::Fonts);
+            }
+            Action::Look(i) => {
+                if let Some(look) = self.looks().get(usize::from(i)) {
+                    let name = look.name.clone();
+                    self.activate_look(&name);
+                }
+            }
+            Action::Field(field, i) => self.change_field(el, field, i),
+            Action::Family(i) => {
+                // The list stays where it is, not centred on the new font.
+                if let Some((_, now)) = rpv::ui::layout::font_room(&self.hits, None) {
+                    self.ui.font_scroll = now;
+                }
+                let Some(family) = self
+                    .font_families
+                    .as_ref()
+                    .and_then(|f| f.get(usize::from(i)))
+                    .cloned()
+                else {
+                    return;
+                };
+                let before = self.active_look();
+                let look = rpv::sub_style::SubStyle {
+                    family,
+                    ..before.clone()
+                };
+                if look != before {
+                    self.save_look(&before, look);
+                }
+            }
+            Action::LookOp(op) => self.look_op(op),
             Action::Continue => self.open_recent(0),
             Action::OpenRecent(i) => self.open_recent(i),
             Action::OpenPicker => self.open_picker(),
@@ -933,7 +1000,9 @@ impl App {
         use rpv::ui::Notice;
         let notice = match action {
             KeyAction::ClosePanel => {
-                self.ui.panel = rpv::ui::Panel::None;
+                if !self.ui.back() {
+                    self.ui.panel = rpv::ui::Panel::None;
+                }
                 None
             }
             KeyAction::Scroll(steps) => {
@@ -1182,6 +1251,7 @@ impl App {
         self.subtitle_scene = None;
         self.subtitle_revision = None;
         self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
+        self.font_families = None;
         self.overlay_key.clear();
         self.ui_file = None;
         self.rate = Default::default();
@@ -1396,6 +1466,233 @@ impl App {
                 );
                 self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
             }
+        }
+    }
+    /// Every subtitle look, the player's first.
+    fn looks(&self) -> Vec<rpv::sub_style::SubStyle> {
+        rpv::sub_style::all(&self.sub_styles, self.settings.sub_size)
+    }
+    fn active_look_index(&self) -> usize {
+        self.looks()
+            .iter()
+            .position(|l| l.name == self.settings.sub_style)
+            .unwrap_or(0)
+    }
+    fn active_look(&self) -> rpv::sub_style::SubStyle {
+        rpv::sub_style::find(
+            &self.sub_styles,
+            self.settings.sub_size,
+            &self.settings.sub_style,
+        )
+    }
+    /// `base`, or with the next free number: no two looks show the same name, in any
+    /// language of the interface. Look `except` (being renamed) does not count.
+    fn free_name(&self, base: &str, except: Option<&str>) -> String {
+        let looks = self.looks();
+        rpv::sub_style::unique_name(base, |name| {
+            looks.iter().filter(|l| Some(l.name.as_str()) != except).any(|l| {
+                l.name == name
+                    || rpv::ui::UiLang::ALL
+                        .iter()
+                        .any(|&lang| rpv::ui::text::look_name(&l.name, lang) == name)
+            })
+        })
+    }
+    /// Makes look `name` the one subtitles are drawn in, and writes it to `rpv.conf`.
+    fn activate_look(&mut self, name: &str) {
+        use rpv::settings::Key;
+        if self.settings.sub_style == name {
+            return;
+        }
+        self.settings.sub_style = name.to_owned();
+        let changes = [(Key::SubStyle, self.settings.value(Key::SubStyle))];
+        match rpv::settings::save(&self.settings_path, &changes) {
+            Ok(()) => eprintln!("rpv: estilo de legenda {name}"),
+            Err(e) => {
+                // The look still holds until the player closes.
+                eprintln!(
+                    "rpv: estilo de legenda {name} não salvo em {}: {e}",
+                    self.settings_path.display()
+                );
+                self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
+            }
+        }
+    }
+    /// Writes `new` in place of saved look `old` (as a new one for `None`; `new` `None`
+    /// deletes it) and reads the file back. `false`, with a notice, when it was not written.
+    fn put_look(&mut self, old: Option<&str>, new: Option<&rpv::sub_style::SubStyle>) -> bool {
+        let path = rpv::sub_style::path();
+        let written = rpv::sub_style::put(&path, old, new);
+        if let Err(e) = &written {
+            eprintln!("rpv: estilo de legenda não salvo em {}: {e}", path.display());
+            self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
+        }
+        match rpv::sub_style::load(&path) {
+            // Refused or not, the list now shows what the file holds.
+            Ok(saved) => self.sub_styles = saved,
+            Err(e) => {
+                eprintln!("rpv: estilos de legenda não lidos de {}: {e}", path.display());
+                if written.is_ok() {
+                    // Written but not read back: the list takes the change itself.
+                    self.sub_styles.retain(|l| {
+                        Some(l.name.as_str()) != old && new.is_none_or(|n| n.name != l.name)
+                    });
+                    self.sub_styles.extend(new.cloned());
+                }
+            }
+        }
+        written.is_ok()
+    }
+    /// Saves `look`, changed from `before`. The player's own looks stay as they ship: a
+    /// change to one is a new look, named after it, that becomes the active one.
+    fn save_look(&mut self, before: &rpv::sub_style::SubStyle, mut look: rpv::sub_style::SubStyle) {
+        if before.is_factory() {
+            look.name = self.free_name(rpv::ui::text::look_name(&before.name, self.ui_lang), None);
+            if self.put_look(None, Some(&look)) {
+                self.activate_look(&look.name);
+            }
+        } else {
+            self.put_look(Some(&before.name), Some(&look));
+        }
+    }
+    /// A click on choice `i` of a field of the active look. The size of the player's own
+    /// looks is `sub-size`, shared by them all.
+    fn change_field(&mut self, el: &ActiveEventLoop, field: rpv::sub_style::Field, i: u8) {
+        let before = self.active_look();
+        if before.is_factory() && field == rpv::sub_style::Field::Size {
+            return self.change_setting(el, rpv::settings::Key::SubSize, Some(i));
+        }
+        let mut look = before.clone();
+        field.set(&mut look, usize::from(i));
+        if look != before {
+            self.save_look(&before, look);
+        }
+    }
+    /// New, Duplicate, Rename, Delete and Copy on the page of looks.
+    fn look_op(&mut self, op: rpv::ui::LookOp) {
+        use rpv::ui::{LookOp, Msg};
+        let active = self.active_look();
+        let lang = self.ui_lang;
+        match op {
+            LookOp::New => {
+                let look = rpv::sub_style::SubStyle {
+                    name: self.free_name(Msg::NewStyle.text(lang), None),
+                    ..rpv::sub_style::factory(self.settings.sub_size).swap_remove(0)
+                };
+                if self.put_look(None, Some(&look)) {
+                    self.activate_look(&look.name);
+                    self.edit_name(&look.name);
+                }
+            }
+            LookOp::Duplicate => {
+                let look = rpv::sub_style::SubStyle {
+                    name: self.free_name(rpv::ui::text::look_name(&active.name, lang), None),
+                    ..active
+                };
+                if self.put_look(None, Some(&look)) {
+                    self.activate_look(&look.name);
+                }
+            }
+            LookOp::Rename if !active.is_factory() => self.edit_name(&active.name),
+            LookOp::Delete if !active.is_factory() => {
+                let at = self.active_look_index();
+                if self.put_look(Some(&active.name), None) {
+                    // The one before it in the list as read back.
+                    let looks = self.looks();
+                    let previous = looks[at.saturating_sub(1).min(looks.len() - 1)].name.clone();
+                    self.activate_look(&previous);
+                }
+            }
+            LookOp::Rename | LookOp::Delete => {}
+            LookOp::Copy => {
+                let Some(media) = &self.playback else {
+                    return;
+                };
+                let header = media
+                    .demux
+                    .streams()
+                    .iter()
+                    .find(|s| {
+                        Some(s.index) == media.subtitle_index && s.codec == rpv_core::Codec::Ass
+                    })
+                    .map(|s| String::from_utf8_lossy(&s.extradata).into_owned());
+                let series = self.opts.file.as_deref().map(rpv::ui::episode::of_path);
+                let base = series
+                    .and_then(|e| e.serie.or(e.titulo))
+                    .unwrap_or_else(|| Msg::NewStyle.text(lang).to_owned());
+                let copied = header.and_then(|h| {
+                    rpv::sub_style::copy(&h, media.subtitle_cues(), &self.free_name(&base, None))
+                });
+                match copied {
+                    Some(look) => {
+                        if self.put_look(None, Some(&look)) {
+                            self.activate_look(&look.name);
+                        }
+                    }
+                    None => eprintln!("rpv: nenhum estilo de diálogo para copiar"),
+                }
+            }
+        }
+    }
+    /// The name typed for the active look: renames it (a free name; an empty or unchanged
+    /// one keeps the old). Text the input method is still composing is left out.
+    fn commit_name(&mut self) {
+        let Some(edit) = self.ui.name_edit.take() else {
+            return;
+        };
+        let look = self.active_look();
+        let typed = edit.text.trim();
+        if look.is_factory() || typed.is_empty() || typed == look.name {
+            return;
+        }
+        let renamed = rpv::sub_style::SubStyle {
+            name: self.free_name(typed, Some(&look.name)),
+            ..look.clone()
+        };
+        if self.put_look(Some(&look.name), Some(&renamed)) {
+            self.activate_look(&renamed.name);
+        }
+    }
+    /// A key while a name is typed: Enter takes it, Esc drops it, the rest types (through
+    /// the input method when one composes).
+    fn name_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.ime.1 {
+            // The input method owns every key while it composes.
+            return;
+        }
+        let Some(edit) = &mut self.ui.name_edit else {
+            return;
+        };
+        match event.logical_key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.commit_name(),
+            Key::Named(NamedKey::Escape) => self.ui.name_edit = None,
+            Key::Named(NamedKey::Backspace) => edit.backspace(),
+            _ => {
+                if let Some(text) = &event.text {
+                    edit.insert(text);
+                }
+            }
+        }
+    }
+    /// Starts typing a new name for look `name`, with nothing composed yet.
+    fn edit_name(&mut self, name: &str) {
+        self.ui.name_edit = Some(rpv::ui::NameEdit::new(name));
+        self.ime.1 = false;
+    }
+    /// Text input is on exactly while a name is typed, which ends when the page of looks
+    /// closes any way (the panel shut, a file opened, the end reached).
+    fn sync_ime(&mut self) {
+        let typing = self.ui.panel == rpv::ui::Panel::Settings
+            && self.ui.looks != rpv::ui::LooksPage::Closed;
+        if !typing {
+            self.ui.name_edit = None;
+        }
+        let wanted = self.ui.name_edit.is_some();
+        if wanted != self.ime.0 {
+            if let Some(w) = &self.window {
+                w.set_ime_allowed(wanted);
+            }
+            self.ime = (wanted, false);
         }
     }
     /// Esc on the countdown, or autoplay turned off during it: no next file; the player
@@ -1782,6 +2079,14 @@ impl App {
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
+                            looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
+                            families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
+                                self.font_families.clone().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            },
+                            can_copy: media.rich_subtitles()
+                                && media.subtitle_codec() == Some(&rpv_core::Codec::Ass),
                             ..rpv::ui::SettingsView::new(
                                 &self.settings,
                                 media.demux.streams(),
@@ -1951,6 +2256,8 @@ impl App {
                     ui_frame.as_ref().map(|f| (
                         f.state.hover,
                         f.state.panel,
+                        (f.state.section, f.state.scroll, f.state.looks, f.state.font_scroll),
+                        &f.state.name_edit,
                         f.state.notice.map(|n| n.0),
                         f.state.visible_until.is_some(),
                         &f.data
@@ -2409,7 +2716,17 @@ fn ui_frame(
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
         matches!(
             hit.action,
-            Action::Audio(_) | Action::Subtitle(_) | Action::Setting(..) | Action::Section(_)
+            Action::Audio(_)
+                | Action::Subtitle(_)
+                | Action::Setting(..)
+                | Action::Section(_)
+                | Action::Looks
+                | Action::LooksBack
+                | Action::Look(_)
+                | Action::LookOp(_)
+                | Action::Field(..)
+                | Action::Fonts
+                | Action::Family(_)
         )
         .then(|| {
             let r = hit.rect;
@@ -2425,6 +2742,9 @@ fn ui_frame(
             next: state.next,
             section: state.section,
             scroll: state.scroll,
+            looks: state.looks,
+            font_scroll: state.font_scroll,
+            name_edit: state.name_edit.clone(),
         },
         data: rpv::ui::UiData {
             episode: file.episode.clone(),
@@ -2641,6 +2961,21 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. }
+                if let Some((max, now)) = self
+                    .ui
+                    .hover
+                    .and_then(|at| rpv::ui::layout::font_room(&self.hits, Some(at))) =>
+            {
+                let by = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * PANEL_STEP_PX,
+                    MouseScrollDelta::PixelDelta(p) => -p.y as f32,
+                };
+                self.ui.scroll_fonts_by(now, by, max);
+                if let Some(at) = self.ui.hover {
+                    self.ui.moved(at, Instant::now());
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. }
                 if let Some(max) = self
                     .ui
                     .hover
@@ -2686,6 +3021,33 @@ impl ApplicationHandler for App {
                     self.fail(el, e);
                 }
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.ui.name_edit.is_some() =>
+            {
+                self.name_key(&event);
+            }
+            WindowEvent::Ime(ime) => match ime {
+                winit::event::Ime::Enabled => self.ime.1 = false,
+                winit::event::Ime::Disabled => {
+                    self.ime.1 = false;
+                    if let Some(edit) = &mut self.ui.name_edit {
+                        edit.preedit.clear();
+                    }
+                }
+                winit::event::Ime::Preedit(text, _) => {
+                    self.ime.1 = !text.is_empty();
+                    if let Some(edit) = &mut self.ui.name_edit {
+                        edit.preedit = text;
+                    }
+                }
+                winit::event::Ime::Commit(text) => {
+                    self.ime.1 = false;
+                    if let Some(edit) = &mut self.ui.name_edit {
+                        edit.preedit.clear();
+                        edit.insert(&text);
+                    }
+                }
+            },
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.home.is_some() {
                     if let Some(action) = home_key_action(event.logical_key.as_ref()) {
@@ -2727,6 +3089,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        self.sync_ime();
         self.picked_file();
         #[cfg(all(unix, not(target_vendor = "apple")))]
         for drag in self.drops.as_mut().map_or(Vec::new(), |d| d.poll()) {
@@ -2847,6 +3210,8 @@ fn main() -> ExitCode {
             eprintln!("rpv: {}: {e}", rpv::sub_style::path().display());
             Vec::new()
         }),
+        font_families: None,
+        ime: (false, false),
         next_file: None,
         stopped_at_end: false,
         level: None,

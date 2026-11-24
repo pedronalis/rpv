@@ -8,16 +8,17 @@ pub mod episode;
 mod home;
 pub mod icons;
 pub mod layout;
+mod looks;
 mod panels;
 pub mod text;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, NextUp, Notice, Panel,
-    Recent, SettingsView, TrackItem, UiData, UiState,
+    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, LooksPage, NameEdit,
+    NextUp, Notice, Panel, Recent, SettingsView, TrackItem, UiData, UiState,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
-pub use layout::{Action, DrawItem, HitRect, layout};
+pub use layout::{Action, DrawItem, HitRect, LookOp, layout};
 pub use text::{Msg, UiLang};
 
 /// The interface drawn over one screen: OSD words and the areas a click acts on.
@@ -63,10 +64,46 @@ pub enum Screen {
     Leg,
     /// The settings copying the episode's subtitle style.
     Copia,
+    /// The page of subtitle looks with the font list open.
+    Fonte,
+}
+
+/// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
+fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
+    use crate::sub_style::{Backdrop, Outline, Rgb, Shadow, SubStyle};
+    use crate::settings::SubSize;
+    let mine = SubStyle {
+        name: "Meu anime".into(),
+        family: "Noto Sans".into(),
+        bold: true,
+        italic: false,
+        size: SubSize::Medium,
+        color: Rgb(0xFF, 0xF1, 0xA0),
+        outline: Outline::Thin,
+        outline_color: Rgb(0, 0, 0),
+        shadow: Shadow::Soft,
+        backdrop: Backdrop::None,
+    };
+    let mut looks = vec![mine];
+    if copied {
+        looks.push(SubStyle {
+            name: "Bokurano".into(),
+            family: "Open Sans".into(),
+            bold: true,
+            italic: false,
+            size: SubSize::Large,
+            color: Rgb(0xF4, 0xF1, 0xE6),
+            outline: Outline::Thick,
+            outline_color: Rgb(0x1B, 0x24, 0x40),
+            shadow: Shadow::Strong,
+            backdrop: Backdrop::None,
+        });
+    }
+    looks
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 13] = [
+    const NAMES: [(&str, Screen); 14] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -80,7 +117,15 @@ impl Screen {
         ("arraste", Screen::Arraste),
         ("leg", Screen::Leg),
         ("copia", Screen::Copia),
+        ("fonte", Screen::Fonte),
     ];
+
+    fn settings_shown(self) -> bool {
+        matches!(
+            self,
+            Screen::Config | Screen::Leg | Screen::Copia | Screen::Fonte
+        )
+    }
 
     /// Parses a `--ui-test` argument.
     pub fn from_arg(name: &str) -> Result<Screen, String> {
@@ -101,15 +146,6 @@ impl Screen {
     }
     /// [`Self::fixture`] with the episode named as a viewer of `lang` would find it.
     pub fn fixture_in(self, screen: (u32, u32), lang: UiLang) -> Option<(UiState, UiData, f64)> {
-        // shortcut: Leg and Copia show the settings as they are until the subtitle section
-        // exists (step 6 of the responsive interface plan).
-        let this = match self {
-            Screen::Leg | Screen::Copia => Screen::Config,
-            other => other,
-        };
-        this.fixture_as(screen, lang)
-    }
-    fn fixture_as(self, screen: (u32, u32), lang: UiLang) -> Option<(UiState, UiData, f64)> {
         if let Some(data) = self.home() {
             // Bokurano 18 where it was left, behind the start screen.
             return Some((UiState::default(), UiData { lang, ..data }, 64.39));
@@ -133,14 +169,16 @@ impl Screen {
                 true,
             ),
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
-            Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
+            Screen::Faixas
+            | Screen::Config
+            | Screen::Leg
+            | Screen::Copia
+            | Screen::Fonte => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
             Screen::Card
             | Screen::Inicio
             | Screen::Primeira
-            | Screen::Arraste
-            | Screen::Leg
-            | Screen::Copia => return None,
+            | Screen::Arraste => return None,
         };
         let instant = if self == Screen::Proximo {
             1004.0
@@ -243,7 +281,7 @@ impl Screen {
             } else {
                 Vec::new()
             },
-            settings: (self == Screen::Config).then(|| {
+            settings: self.settings_shown().then(|| {
                 // The mockup's choices: Japanese audio first, Portuguese subtitles, image
                 // quality and debanding on, medium subtitles at the bottom.
                 let language = |code: &str| LanguageChoice {
@@ -276,14 +314,35 @@ impl Screen {
                     interp: crate::interp::Mode::All,
                     cadence_dedup: true,
                     ui_lang: Some(lang),
-                    sub_style: "Meu anime".into(),
+                    sub_style: if self == Screen::Copia {
+                        "Bokurano".into()
+                    } else {
+                        "Meu anime".into()
+                    },
                     sub_style_ass: false,
                 };
                 SettingsView {
                     audio: vec![language("jpn"), language("por"), language("eng")],
                     subtitle: vec![language("por"), language("eng")],
+                    looks: crate::sub_style::all(&looks(self == Screen::Copia), values.sub_size),
                     values,
                     full_refused: true,
+                    // The mockup's fonts, the look's first.
+                    families: [
+                        "Atkinson Hyperlegible",
+                        "Comfortaa",
+                        "Inter",
+                        "Lato",
+                        "Montserrat",
+                        "Noto Sans",
+                        "Noto Sans CJK JP",
+                        "Open Sans",
+                        "Oswald",
+                        "Source Serif 4",
+                    ]
+                    .map(Into::into)
+                    .into(),
+                    can_copy: true,
                 }
             }),
             next: (self == Screen::Proximo).then(|| NextUp {
@@ -311,6 +370,17 @@ impl Screen {
             }
             Screen::Info => state.panel = Panel::Info,
             Screen::Config => state.panel = Panel::Settings,
+            Screen::Leg | Screen::Copia | Screen::Fonte => {
+                // On a one-column panel the page is the subtitle section.
+                state.panel = Panel::Settings;
+                state.section = 3;
+                state.looks = if self == Screen::Fonte {
+                    LooksPage::Fonts
+                } else {
+                    LooksPage::Open
+                };
+                state.font_scroll = -1.0;
+            }
             Screen::Proximo => {
                 state.next = Some(Countdown {
                     until: far,

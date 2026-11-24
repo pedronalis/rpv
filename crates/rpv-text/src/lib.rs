@@ -260,6 +260,15 @@ impl Font {
             cache: HashMap::new(),
         })
     }
+    /// Starts the glyph atlas `rows` high instead of 128 (it still doubles as glyphs come):
+    /// for a face that draws one short line, such as a font's name in a list of fonts.
+    pub fn with_atlas_rows(mut self, rows: u32) -> Self {
+        if self.cache.is_empty() {
+            self.atlas.height = rows.max(1);
+            self.atlas.alpha = vec![0; (self.atlas.width * self.atlas.height) as usize];
+        }
+        self
+    }
     pub fn layout(&mut self, text: &str, size: f32) -> Result<Layout> {
         // The start screen's episode number is 354 px tall on a 2160-line screen.
         if !size.is_finite() || !(1.0..=1024.0).contains(&size) || text.len() > 16384 {

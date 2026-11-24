@@ -151,6 +151,12 @@ pub struct SettingsView {
     pub values: crate::settings::Settings,
     /// The engine refuses complete motion for this file (a restoration network runs).
     pub full_refused: bool,
+    /// Every subtitle look, the player's own first; the active one is `values.sub_style`.
+    pub looks: Vec<crate::sub_style::SubStyle>,
+    /// The system's font families for the font list: the episode's attached ones first.
+    pub families: Vec<String>,
+    /// A styled subtitle track is on, so its look can be copied.
+    pub can_copy: bool,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -201,7 +207,18 @@ impl SettingsView {
             subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle, lang),
             values: values.clone(),
             full_refused: false,
+            looks: Vec::new(),
+            families: Vec::new(),
+            can_copy: false,
         }
+    }
+    /// The active look and where it is in [`SettingsView::looks`].
+    pub fn look(&self) -> Option<(usize, &crate::sub_style::SubStyle)> {
+        self.looks
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.name == self.values.sub_style)
+            .or_else(|| self.looks.first().map(|l| (0, l)))
     }
 }
 
@@ -370,6 +387,60 @@ pub struct UiState {
     pub section: u8,
     /// How far the open panel is scrolled, in window pixels; the layout keeps it in range.
     pub scroll: f32,
+    /// The settings' page of subtitle looks.
+    pub looks: LooksPage,
+    /// How far the font list of that page is scrolled.
+    pub font_scroll: f32,
+    /// The new name being typed for the active look.
+    pub name_edit: Option<NameEdit>,
+}
+
+/// The settings' page of subtitle looks, open from the subtitle section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LooksPage {
+    #[default]
+    Closed,
+    Open,
+    /// With the list of fonts beside the fields.
+    Fonts,
+}
+
+/// The name field of a look being renamed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NameEdit {
+    pub text: String,
+    /// The whole name is selected: what is typed replaces it.
+    pub selected: bool,
+    /// Text the input method is still composing, drawn after `text`.
+    pub preedit: String,
+}
+
+impl NameEdit {
+    pub fn new(name: &str) -> Self {
+        NameEdit {
+            text: name.to_owned(),
+            selected: true,
+            preedit: String::new(),
+        }
+    }
+    /// Typed or committed text; line breaks and tabs never go in a name.
+    pub fn insert(&mut self, typed: &str) {
+        let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+        if typed.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        }
+        self.text.push_str(&typed);
+    }
+    pub fn backspace(&mut self) {
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        } else {
+            self.text.pop();
+        }
+    }
 }
 
 impl UiState {
@@ -400,10 +471,44 @@ impl UiState {
             panel
         };
         (self.section, self.scroll) = (0, 0.0);
+        self.close_looks();
     }
     /// Opens section `section` of the one-column panel, at its top.
     pub fn open_section(&mut self, section: u8) {
         (self.section, self.scroll) = (section, 0.0);
+        self.close_looks();
+    }
+    /// Opens the page of subtitle looks at its top, or the font list on it; `Closed` goes
+    /// back to the settings.
+    pub fn open_looks(&mut self, page: LooksPage) {
+        if self.looks == LooksPage::Closed || page == LooksPage::Closed {
+            self.scroll = 0.0;
+        }
+        self.looks = page;
+        // Below zero: the layout opens the list with the look's font in its middle.
+        self.font_scroll = if page == LooksPage::Fonts { -1.0 } else { 0.0 };
+        self.name_edit = None;
+    }
+    fn close_looks(&mut self) {
+        (self.looks, self.font_scroll, self.name_edit) = (LooksPage::Closed, 0.0, None);
+    }
+    /// Esc on the page of looks: drops the name being typed, closes the font list, then the
+    /// page. `false` when there is nothing of it open.
+    pub fn back(&mut self) -> bool {
+        if self.name_edit.take().is_some() {
+            return true;
+        }
+        match self.looks {
+            LooksPage::Closed => return false,
+            LooksPage::Fonts => self.open_looks(LooksPage::Open),
+            LooksPage::Open => self.open_looks(LooksPage::Closed),
+        }
+        true
+    }
+    /// Scrolls the font list, which the layout shows scrolled by `now`, by `by` pixels
+    /// within `max`.
+    pub fn scroll_fonts_by(&mut self, now: f32, by: f32, max: f32) {
+        self.font_scroll = (now + by).clamp(0.0, max.max(0.0));
     }
     /// Scrolls the open panel by `by` pixels (down for more), within the `max` its layout gave.
     pub fn scroll_by(&mut self, by: f32, max: f32) {

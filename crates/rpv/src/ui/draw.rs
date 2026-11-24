@@ -198,6 +198,24 @@ pub struct TextStyle {
     /// Optical size; `None` follows the text size, like CSS `font-optical-sizing: auto`.
     pub opsz: Option<f32>,
     pub color: u32,
+    /// A system family to set the text in (a subtitle look's name, a font of the list),
+    /// interned by [`family`]; `None` is the interface typeface.
+    pub family: Option<&'static str>,
+}
+
+/// `name` as a [`TextStyle::family`].
+///
+/// shortcut: names are kept for the life of the player, which sees at most the system's
+/// families and the looks' own; intern them per catalog if a long session ever grows it.
+pub fn family(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = names.iter().find(|n| **n == name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.push(leaked);
+    leaked
 }
 
 impl TextStyle {
@@ -208,6 +226,7 @@ impl TextStyle {
             italic: false,
             opsz: None,
             color,
+            family: None,
         }
     }
     pub const fn italic(mut self) -> Self {
@@ -216,6 +235,11 @@ impl TextStyle {
     }
     pub const fn opsz(mut self, opsz: f32) -> Self {
         self.opsz = Some(opsz);
+        self
+    }
+    /// The text in the system family `name` (see [`family`]).
+    pub fn in_family(mut self, name: &str) -> Self {
+        self.family = Some(family(name));
         self
     }
     fn key(&self) -> (bool, u32, u32) {
@@ -243,6 +267,9 @@ pub struct Fonts {
     catalog: Option<rpv_text::catalog::Catalog>,
     /// The system face chosen for each character that fell back; `None` when none covers it.
     fallback: std::collections::HashMap<char, Option<rpv_text::catalog::FaceRef>>,
+    /// The face of each family a style names, by weight and italic; `None` when the system
+    /// lacks it.
+    families: std::collections::HashMap<(&'static str, u16, bool), Option<rpv_text::catalog::FaceRef>>,
 }
 
 impl Fonts {
@@ -267,6 +294,7 @@ impl Fonts {
             lang: super::text::UiLang::from_env(),
             catalog: None,
             fallback: Default::default(),
+            families: Default::default(),
         }
     }
     /// The interface language, which orders the system faces a character falls back to.
@@ -293,7 +321,7 @@ impl Fonts {
         if let Some(index) = self.faces.iter().position(|(k, _)| *k == key) {
             return Ok(index);
         }
-        let mut font = match system {
+        let font = match system {
             None if style.italic => Font::new(self.italic.clone())?,
             None => Font::new(self.roman.clone())?,
             Some(face) => {
@@ -314,6 +342,9 @@ impl Fonts {
                 Font::new_face(data, face.index)?
             }
         };
+        // A frame stacks the atlas of every face it uses, under 4096 rows: the page of
+        // subtitle looks uses dozens of faces, most for a word or two.
+        let mut font = font.with_atlas_rows(32);
         // Axes a face lacks are ignored: a CJK face takes the weight, not the optical size.
         font.set_variations(&[("wght", style.weight), ("opsz", f32::from_bits(opsz))]);
         font.set_features(&[(*b"lnum", 1), (*b"tnum", 1)]);
@@ -347,14 +378,36 @@ impl Fonts {
         self.fallback.insert(c, found.clone());
         found
     }
-    /// `text` cut into runs of one rasterizer each: the interface typeface, or a system face
-    /// for the characters it lacks. Spaces stay in the run they follow.
+    /// The system face of the family `style` names, at its weight and slant.
+    fn family_face(&mut self, style: &TextStyle) -> Option<rpv_text::catalog::FaceRef> {
+        let family = style.family?;
+        let weight = style.weight.round().clamp(100.0, 900.0) as u16;
+        let key = (family, weight, style.italic);
+        if let Some(found) = self.families.get(&key) {
+            return found.clone();
+        }
+        let catalog = self
+            .catalog
+            .get_or_insert_with(|| rpv_text::catalog::Catalog::discover(&[], None));
+        // `select` takes any covering face when the family is missing: keep only its own.
+        let found = catalog
+            .select(family, weight, style.italic, 'a')
+            .filter(|f| f.family.eq_ignore_ascii_case(family));
+        self.families.insert(key, found.clone());
+        found
+    }
+    /// `text` cut into runs of one rasterizer each: the interface typeface (or the family the
+    /// style names), or a system face for the characters it lacks. Spaces stay in the run
+    /// they follow.
     fn runs<'t>(
         &mut self,
         style: &TextStyle,
         text: &'t str,
     ) -> Result<Vec<(usize, &'t str)>, String> {
-        let own = self.face(style)?;
+        let own = match self.family_face(style) {
+            Some(face) => self.instance(style, Some(&face))?,
+            None => self.face(style)?,
+        };
         // Each run's face and the byte it starts at.
         let mut starts: Vec<(usize, usize)> = Vec::new();
         for (i, c) in text.char_indices() {
@@ -617,7 +670,8 @@ impl Canvas {
             rows += height(source);
         }
         if rows > ATLAS_ROWS {
-            return Err("interface atlas exceeds 4096 rows".into());
+            let heights: Vec<u32> = sources.iter().map(height).collect();
+            return Err(format!("interface atlas exceeds 4096 rows: {heights:?}"));
         }
         let mut words =
             Vec::with_capacity(2 + 8 * self.items.len() + (rows * ATLAS_WIDTH) as usize);

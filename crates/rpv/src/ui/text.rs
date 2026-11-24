@@ -155,6 +155,25 @@ messages! {
     Position => ["Posição", "Position", "位置", "位置"],
     Autoplay => ["Próximo episódio automático", "Autoplay next episode", "自动播放下一集", "次のエピソードを自動再生"],
     Resume => ["Retomar de onde parou", "Resume where you left off", "从上次位置继续", "続きから再生"],
+    // The subtitle looks.
+    Style => ["Estilo", "Style", "样式", "スタイル"],
+    LookDefault => ["Padrão", "Default", "默认", "標準"],
+    LookClassic => ["Clássica", "Classic", "经典", "クラシック"],
+    LookBlackBox => ["Caixa preta", "Black box", "黑底", "黒背景"],
+    LookYellow => ["Amarelo", "Yellow", "黄色", "黄色"],
+    NewStyle => ["Novo estilo", "New style", "新建样式", "新規スタイル"],
+    CopyStyle => ["Copiar da legenda do episódio", "Copy from this episode's subtitles", "复制本集字幕样式", "この話の字幕スタイルをコピー"],
+    Duplicate => ["Duplicar", "Duplicate", "复制", "複製"],
+    Rename => ["Renomear", "Rename", "重命名", "名前を変更"],
+    Delete => ["Apagar", "Delete", "删除", "削除"],
+    ApplyStyled => ["Aplicar em legendas estilizadas", "Apply to styled subtitles", "同时应用于特效字幕", "スタイル付き字幕にも適用"],
+    Font => ["Fonte", "Font", "字体", "フォント"],
+    Weight => ["Peso", "Weight", "粗细", "太さ"],
+    Italic => ["Itálico", "Italic", "斜体", "斜体"],
+    Color => ["Cor", "Color", "颜色", "色"],
+    OutlineRow => ["Contorno", "Outline", "描边", "縁取り"],
+    ShadowRow => ["Sombra", "Shadow", "阴影", "影"],
+    Background => ["Fundo", "Background", "背景", "背景"],
     // Choices.
     OnMasc => ["Ligado", "On", "开", "オン"],
     OffMasc => ["Desligado", "Off", "关", "オフ"],
@@ -170,6 +189,15 @@ messages! {
     Top => ["Em cima", "Top", "顶部", "上"],
     AutoplayOn => ["Ligado · 10 s", "On · 10 s", "开 · 10 秒", "オン · 10 秒"],
     BandsOnly => ["Só faixas", "Bands only", "仅去色带", "バンディングのみ"],
+    Regular => ["Normal", "Regular", "常规", "標準"],
+    Bold => ["Negrito", "Bold", "粗体", "太字"],
+    NoneMasc => ["Nenhum", "None", "无", "なし"],
+    NoneFem => ["Nenhuma", "None", "无", "なし"],
+    Thin => ["Fino", "Thin", "细", "細"],
+    Thick => ["Grosso", "Thick", "粗", "太"],
+    Soft => ["Suave", "Soft", "柔和", "弱め"],
+    Strong => ["Forte", "Strong", "强", "強め"],
+    BoxBackground => ["Caixa", "Box", "底框", "ボックス"],
     // The episode header, the bar and the next episode.
     EpisodeOf => ["de {}", "of {}", "集 · 共 {} 集", "話・全{}話"],
     EndsAt => ["termina {}", "ends {}", "{} 结束", "{} 終了"],
@@ -212,6 +240,17 @@ impl Msg {
     /// The text with its `{}` replaced by `value`.
     pub fn fill(self, lang: UiLang, value: impl std::fmt::Display) -> String {
         self.text(lang).replacen("{}", &value.to_string(), 1)
+    }
+}
+
+/// The name a subtitle look shows: the player's own looks translated, the others as saved.
+pub fn look_name(name: &str, lang: UiLang) -> &str {
+    match name {
+        crate::sub_style::DEFAULT => Msg::LookDefault.text(lang),
+        "classic" => Msg::LookClassic.text(lang),
+        "black-box" => Msg::LookBlackBox.text(lang),
+        "yellow" => Msg::LookYellow.text(lang),
+        other => other,
     }
 }
 

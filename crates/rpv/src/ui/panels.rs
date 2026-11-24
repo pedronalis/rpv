@@ -6,7 +6,7 @@
 //! taller than its room, between the header and the bar, scrolls: the rows past the window are
 //! left out whole and the rows near a cut edge fade, row by row.
 
-use super::data::{InfoRow, LanguageChoice, SettingsView, TrackItem, UiState};
+use super::data::{InfoRow, LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiState};
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
     Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
@@ -38,7 +38,7 @@ struct Row {
 }
 
 impl Rows {
-    fn new(p: &Page, top: f32, bottom: f32) -> Self {
+    pub(super) fn new(p: &Page, top: f32, bottom: f32) -> Self {
         Rows {
             top,
             bottom,
@@ -49,7 +49,7 @@ impl Rows {
     }
 
     /// Ends the row drawn since the last one.
-    fn end(&mut self, p: &Page, top: f32, baseline: f32, bottom: f32) {
+    pub(super) fn end(&mut self, p: &Page, top: f32, baseline: f32, bottom: f32) {
         self.rows.push(Row {
             items: p.items.len(),
             hits: p.hits.len(),
@@ -62,7 +62,7 @@ impl Rows {
     /// Scrolls the rows by `scroll`, kept in range, between `left` and `right`. The window
     /// takes the clicks between the rows: [`Action::Scroll`] when the rows pass it, else
     /// [`Action::Inside`].
-    fn show(self, p: &mut Page, scroll: f32, left: f32, right: f32) {
+    pub(super) fn show(self, p: &mut Page, scroll: f32, left: f32, right: f32) {
         let end = self.rows.iter().map(|r| r.bottom).fold(self.top, f32::max);
         let room = self.bottom - self.top;
         let fade = p.f(48.0, 28.0);
@@ -87,6 +87,7 @@ impl Rows {
         });
         let dy = -scroll as i32;
         let (top, bottom) = (self.top.round() as i32, self.bottom.round() as i32);
+        let target = (FLOOR_TARGET * p.density()).round() as i32;
         let (mut item, mut hit) = (0, 0);
         for row in &self.rows {
             let (row_items, row_hits) = (
@@ -114,7 +115,8 @@ impl Rows {
                     (h.rect.y + dy).max(top),
                     (h.rect.y + h.rect.h as i32 + dy).min(bottom),
                 );
-                if y1 > y0 {
+                // A row half under the fade answers once scrolled in, never on a sliver.
+                if y1 - y0 >= target.min(h.rect.h as i32) {
                     p.hits.push(HitRect {
                         rect: super::draw::Rect {
                             y: y0,
@@ -139,7 +141,7 @@ fn faded(color: u32, alpha: f32) -> u32 {
 }
 
 /// `item` moved down by `dy` pixels, its ink times `alpha`.
-fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
+pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
     match item {
         DrawItem::Shape(mut s) => {
             s.rect.y += dy;
@@ -194,7 +196,7 @@ fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
 }
 
 /// A round dot of `side` pixels centered on `(x, y)`.
-fn dot(p: &mut Page, x: f32, y: f32, side: f32, color: u32) {
+pub(super) fn dot(p: &mut Page, x: f32, y: f32, side: f32, color: u32) {
     let rect = p.rect(
         x - side / 2.0,
         y - side / 2.0,
@@ -204,7 +206,7 @@ fn dot(p: &mut Page, x: f32, y: f32, side: f32, color: u32) {
     p.shape(Shape::solid(rect, rect.w.min(rect.h) as f32 / 2.0, color));
 }
 
-fn hovered(state: &UiState, rect: super::draw::Rect) -> bool {
+pub(super) fn hovered(state: &UiState, rect: super::draw::Rect) -> bool {
     state.hover.is_some_and(|(x, y)| {
         HitRect {
             rect,
@@ -216,21 +218,21 @@ fn hovered(state: &UiState, rect: super::draw::Rect) -> bool {
 
 /// A line of names that wraps, the active one white after a dot: the sections of a
 /// one-column panel (`.secs`), the network's kinds (`.kind`) and the information's labels.
-struct Names {
-    style: TextStyle,
-    gap: f32,
-    row_gap: f32,
+pub(super) struct Names {
+    pub(super) style: TextStyle,
+    pub(super) gap: f32,
+    pub(super) row_gap: f32,
     /// The height of a line.
-    line: f32,
+    pub(super) line: f32,
     /// The dot's side; the word follows it by a dot and 2 px.
-    dot: f32,
+    pub(super) dot: f32,
     /// The dot's bottom over the baseline.
-    lift: f32,
+    pub(super) lift: f32,
 }
 
 impl Names {
     /// Each name's left edge and line, from `left`, a new line when the next passes `right`.
-    fn flow(
+    pub(super) fn flow(
         &self,
         p: &Page,
         names: &[&str],
@@ -331,6 +333,8 @@ enum Block {
     Ladder(Key),
     /// An `.op` row: the setting's name and its choices.
     Op(Key, Msg),
+    /// The subtitle looks: the row that opens their page, or on a one-column panel the page.
+    Looks,
 }
 
 /// Variant C's sections in their order: modes first.
@@ -362,8 +366,9 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
     (
         Msg::Subtitles,
         &[
-            Block::Op(Key::SubSize, Msg::Size),
+            Block::Looks,
             Block::Op(Key::SubPosition, Msg::Position),
+            Block::Op(Key::SubStyleAss, Msg::ApplyStyled),
         ],
     ),
     (
@@ -375,21 +380,23 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
     ),
 ];
 
+/// The subtitle section.
+const SUBTITLES: usize = 3;
 /// "Completa", the last step of motion: struck through while the engine refuses it.
 const FULL_MOTION: usize = 3;
 /// "Redesenhada", the last step of the image: the network, whose kinds show under it.
 const REDRAWN: usize = 4;
 
 /// The sizes of the panel's text, as variant C's responsive CSS sets them.
-struct Cfg {
-    head: TextStyle,
-    name: TextStyle,
-    choice: TextStyle,
-    rank: TextStyle,
-    word: TextStyle,
-    pad: f32,
-    row_gap: f32,
-    kinds: Names,
+pub(super) struct Cfg {
+    pub(super) head: TextStyle,
+    pub(super) name: TextStyle,
+    pub(super) choice: TextStyle,
+    pub(super) rank: TextStyle,
+    pub(super) word: TextStyle,
+    pub(super) pad: f32,
+    pub(super) row_gap: f32,
+    pub(super) kinds: Names,
 }
 
 impl Cfg {
@@ -428,8 +435,18 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
     let cfg = Cfg::new(p);
     let (w, u) = (p.width, p.v(1.0));
     let start = p.header + p.f(40.0, 16.0);
-    let bottom = p.bar_top() - p.f(24.0, 16.0);
-    let (columns, top, heads): (Vec<Column>, f32, bool) = if one_column(p) {
+    let mut bottom = p.bar_top() - p.f(24.0, 16.0);
+    if let Some((Notice::NotSaved | Notice::NotApplied, _)) = state.notice {
+        // The rows stop over that line while it shows; the rest scrolls in.
+        let (style, baseline) = super::layout::setting_notice_line(p);
+        bottom = bottom.min(baseline - style.size - p.f(24.0, 8.0));
+    }
+    let one = one_column(p);
+    if !one && state.looks != LooksPage::Closed {
+        let top = (318.0 * p.v(1.0)).max(start);
+        return super::looks::page(p, state, view, &cfg, (top, bottom), measure);
+    }
+    let (columns, top, heads): (Vec<Column>, f32, bool) = if one {
         let edge = p.v(EDGE);
         let width = if p.class == Class::Tall {
             w - 2.0 * edge
@@ -467,6 +484,9 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
             measure,
         );
         let top = below + 18.0 * secs.size / 36.0;
+        if open == SUBTITLES && state.looks == LooksPage::Fonts {
+            return super::looks::font_list(p, state, view, &cfg, (edge, width, top, bottom), measure);
+        }
         (vec![(edge, width, vec![open])], top, false)
     } else if p.class == Class::Wide {
         // Centred at its 16:9 width on an ultrawide window.
@@ -520,6 +540,24 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
                         view,
                         &cfg,
                         key,
+                        (*x, *width, y),
+                        measure,
+                    ),
+                    Block::Looks if heads => super::looks::style_row(
+                        p,
+                        &mut rows,
+                        state,
+                        view,
+                        &cfg,
+                        (*x, *width, y),
+                        measure,
+                    ),
+                    Block::Looks => super::looks::column(
+                        p,
+                        &mut rows,
+                        state,
+                        view,
+                        &cfg,
                         (*x, *width, y),
                         measure,
                     ),
@@ -682,11 +720,9 @@ fn ladder(
     y + p.f(30.0, 8.0)
 }
 
-/// One `.op` row whose top (its rule) is at `top`: the name at the left and the choices at the
-/// right on its baseline, or on a line of their own under it when both do not fit. Returns
-/// the bottom.
+/// One `.op` row of setting `key` whose top (its rule) is at `top`: see [`op_offer`].
 #[allow(clippy::too_many_arguments)]
-fn op(
+pub(super) fn op(
     p: &mut Page,
     rows: &mut Rows,
     state: &UiState,
@@ -697,28 +733,18 @@ fn op(
     measure: &mut Measure,
 ) -> f32 {
     let start = p.items.len();
-    let right = x + width;
-    // A CSS pixel.
-    let rule = p.density();
-    p.fill(x, top, right, top + rule, white(0.16));
     let size = cfg.choice.size;
-    let line = 1.15 * cfg.name.size;
-    let first = top + rule + cfg.pad;
-    let baseline = baseline_in(first, line, cfg.name.size);
-    p.text(cfg.name, name, x, baseline, 0.0);
-    let name_right = x + measure(&cfg.name, name, 0.0);
     // The choices: their words, each with the room before it (a dot or a rank) and its color.
     let languages: Option<&[LanguageChoice]> = match key {
         Key::AudioLang => Some(&view.audio),
         Key::SubLang => Some(&view.subtitle),
         _ => None,
     };
-    let dot_side = 9.0 * size / 27.0;
-    let mut ranks = Vec::new();
-    let choices: Vec<(String, f32, Option<f32>)> = match languages {
+    let offer = match languages {
         Some(languages) => {
             let mut rank = 0;
-            languages
+            let mut ranks = Vec::new();
+            let choices = languages
                 .iter()
                 .map(|l| {
                     let mark = if l.ranked {
@@ -734,7 +760,8 @@ fn op(
                     let alpha = if l.ranked { DIM } else { FAINT };
                     (l.name.clone(), mark, Some(alpha))
                 })
-                .collect()
+                .collect();
+            Offer { choices, ranks }
         }
         None => {
             // The language row shows the language the interface speaks, whatever set it.
@@ -743,31 +770,113 @@ fn op(
             } else {
                 view.values.active(key)
             };
-            choice_names(key, p.lang)
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let on = i == active;
-                    let mark = if on {
-                        2.0 * dot_side + 2.0 * p.density()
-                    } else {
-                        0.0
-                    };
-                    (c.to_string(), mark, on.then_some(1.0))
-                })
-                .collect()
+            Offer::dotted(p, cfg, &choice_names(key, p.lang), Some(active))
         }
     };
+    let name_action = languages.is_none().then_some(Action::Setting(key, None));
+    let wrap = key == Key::SubStyleAss;
+    let bottom = op_offer(
+        p,
+        rows,
+        state,
+        cfg,
+        (name, name_action, wrap),
+        &offer,
+        &|i| Action::Setting(key, Some(i as u8)),
+        (x, width, top),
+        measure,
+    );
+    if key == Key::ImageEdgeUpscale && !view.values.image_quality {
+        // The contour upscale belongs to the image graph, which "Original" turns off.
+        for item in &mut p.items[start..] {
+            *item = moved(item.clone(), 0, 0.45);
+        }
+    }
+    bottom
+}
+
+/// The choices at the right of an `.op` row.
+pub(super) struct Offer {
+    /// Each choice's word, the room before it (a dot or a rank) and its alpha; `None` is
+    /// faint, and soft under the cursor.
+    choices: Vec<(String, f32, Option<f32>)>,
+    /// The language ranks drawn in the room before each word; empty for a dotted row.
+    ranks: Vec<Option<String>>,
+}
+
+impl Offer {
+    /// `words`, the `active` one white after a dot.
+    pub(super) fn dotted(p: &Page, cfg: &Cfg, words: &[&str], active: Option<usize>) -> Self {
+        let dot_side = 9.0 * cfg.choice.size / 27.0;
+        let choices = words
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let on = Some(i) == active;
+                let mark = if on {
+                    2.0 * dot_side + 2.0 * p.density()
+                } else {
+                    0.0
+                };
+                (c.to_string(), mark, on.then_some(1.0))
+            })
+            .collect();
+        Offer {
+            choices,
+            ranks: Vec::new(),
+        }
+    }
+}
+
+/// One `.op` row whose top (its rule) is at `top`: the name at the left and the choices at the
+/// right on its baseline, or on a line of their own under it when both do not fit; `wrap`
+/// (`.op.wk`) breaks the name instead while two lines of it fit. A click on choice `i` gives
+/// `action(i)`, on the name `name_action`. Returns the bottom.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn op_offer(
+    p: &mut Page,
+    rows: &mut Rows,
+    state: &UiState,
+    cfg: &Cfg,
+    (name, name_action, wrap): (&str, Option<Action>, bool),
+    offer: &Offer,
+    action: &dyn Fn(usize) -> Action,
+    (x, width, top): (f32, f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    let right = x + width;
+    // A CSS pixel.
+    let rule = p.density();
+    p.fill(x, top, right, top + rule, white(0.16));
+    let size = cfg.choice.size;
+    let line = 1.15 * cfg.name.size;
+    let first = top + rule + cfg.pad;
+    let baseline = baseline_in(first, line, cfg.name.size);
     let gap = 26.0 * size / 27.0;
-    let widths: Vec<f32> = choices
+    let widths: Vec<f32> = offer
+        .choices
         .iter()
         .map(|(c, mark, _)| mark + measure(&cfg.choice, c, 0.0))
         .collect();
     let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    let space = 30.0 * size / 27.0;
+    let mut names = vec![name.to_owned()];
+    let mut together = x + measure(&cfg.name, name, 0.0) + space + total <= right;
+    if !together && wrap {
+        let lines = wrap_parts(name, " ", &cfg.name, right - total - space - x, measure);
+        if lines.len() <= 2 && lines.iter().all(|l| !l.ends_with('…')) {
+            (names, together) = (lines, true);
+        }
+    }
+    let mut name_right = x;
+    for (n, text) in names.iter().enumerate() {
+        p.text(cfg.name, text, x, baseline + n as f32 * line, 0.0);
+        name_right = name_right.max(x + measure(&cfg.name, text, 0.0));
+    }
+    let name_bottom = first + line * names.len() as f32;
     // `.op` wraps: the choices go under the name, still at the right.
-    let together = name_right + 30.0 * size / 27.0 + total <= right;
     let (line_top, choices_baseline, bottom, split) = if together {
-        let bottom = first + line + cfg.pad;
+        let bottom = name_bottom + cfg.pad;
         (top, baseline, bottom, bottom)
     } else {
         // Two lines, each a click target tall: the row grows under its choices if need be.
@@ -777,17 +886,18 @@ fn op(
         let bottom = (second + size + cfg.pad).max(split + target);
         (split, baseline_in(second, size, size), bottom, split)
     };
+    let dot_side = 9.0 * size / 27.0;
     // shortcut: choices wider than the panel start at its left and run past the right; shrink
     // them if a window that narrow shows up.
     let mut cx = (right - total).max(x);
-    for (i, ((choice, mark, alpha), width)) in choices.iter().zip(&widths).enumerate() {
+    for (i, ((choice, mark, alpha), width)) in offer.choices.iter().zip(&widths).enumerate() {
         let rect = p.rect(cx - gap / 2.0, line_top, cx + width + gap / 2.0, bottom);
         let alpha = match alpha {
             Some(a) => *a,
             None if hovered(state, rect) => SOFT,
             None => FAINT,
         };
-        if languages.is_none() && *mark > 0.0 {
+        if offer.ranks.is_empty() && *mark > 0.0 {
             // `span.on::before`: the dot sits .07 em over the baseline.
             let dot_bottom = choices_baseline - 0.07 * size;
             dot(
@@ -798,7 +908,7 @@ fn op(
                 white(1.0),
             );
         }
-        if let Some(Some(rank)) = ranks.get(i) {
+        if let Some(Some(rank)) = offer.ranks.get(i) {
             p.text(
                 cfg.rank,
                 rank,
@@ -814,30 +924,24 @@ fn op(
         p.text(style, choice, cx + mark, choices_baseline, 0.0);
         p.hits.push(HitRect {
             rect,
-            action: Action::Setting(key, Some(i as u8)),
+            action: action(i),
         });
         cx += width + gap;
     }
-    if languages.is_none() {
+    if let Some(name_action) = name_action {
         // A short name ("Size", "位置") still makes a whole target.
         let area = p.rect(
             x,
             top,
             name_right.max(x + FLOOR_TARGET * p.density()),
-            split,
+            split.max(name_bottom),
         );
         p.hits.push(HitRect {
             rect: area,
-            action: Action::Setting(key, None),
+            action: name_action,
         });
     }
-    if key == Key::ImageEdgeUpscale && !view.values.image_quality {
-        // The contour upscale belongs to the image graph, which "Original" turns off.
-        for item in &mut p.items[start..] {
-            *item = moved(item.clone(), 0, 0.45);
-        }
-    }
-    rows.end(p, top, choices_baseline, bottom);
+    rows.end(p, top, choices_baseline.max(baseline + (names.len() - 1) as f32 * line), bottom);
     bottom
 }
 

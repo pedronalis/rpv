@@ -95,6 +95,23 @@ pub enum Action {
     /// The visible room of a panel that scrolls, by at most this many pixels; a click there
     /// does nothing, as [`Action::Inside`].
     Scroll(u16),
+    /// The subtitle section's look row: open the page of looks.
+    Looks,
+    /// The heading of the page of looks: back to the settings.
+    LooksBack,
+    /// A look on the page, by its place in [`super::SettingsView::looks`]: make it active.
+    Look(u8),
+    /// An action on the looks.
+    LookOp(LookOp),
+    /// Choice `u8` of a field of the active look.
+    Field(crate::sub_style::Field, u8),
+    /// The font row: open or close the list of fonts.
+    Fonts,
+    /// A font of the list, by its place in [`super::SettingsView::families`].
+    Family(u16),
+    /// The room of the font list, which scrolls by at most this many pixels and is scrolled
+    /// by the second.
+    ScrollFonts(u32, u32),
     /// The countdown screen: open the next episode now.
     NextEpisode,
     /// The start screen: play the newest unfinished file from where it was left.
@@ -103,6 +120,18 @@ pub enum Action {
     OpenRecent(usize),
     /// The start screen: choose a file to open.
     OpenPicker,
+}
+
+/// What the page of looks does to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LookOp {
+    /// A new look from "Padrão", active, its name ready to type.
+    New,
+    /// A new look from the main style of the subtitle track on screen.
+    Copy,
+    Duplicate,
+    Rename,
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +163,17 @@ pub fn hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitRect> {
 pub fn scroll_room(hits: &[HitRect], at: Option<(f32, f32)>) -> Option<f32> {
     hits.iter().rev().find_map(|h| match h.action {
         Action::Scroll(max) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        _ => None,
+    })
+}
+
+/// How far the font list under `at` (anywhere, for `None`) scrolls at most, and how far it
+/// is scrolled.
+pub fn font_room(hits: &[HitRect], at: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    hits.iter().rev().find_map(|h| match h.action {
+        Action::ScrollFonts(max, now) if at.is_none_or(|(x, y)| h.contains(x, y)) => {
+            Some((max as f32, now as f32))
+        }
         _ => None,
     })
 }
@@ -1304,6 +1344,14 @@ fn progress(
     }
 }
 
+/// The style and baseline of the line a refused setting leaves over the panel.
+pub(super) fn setting_notice_line(p: &Page) -> (TextStyle, f32) {
+    let style = p.style(34.0, 400.0, white(1.0)).italic();
+    let baseline = (p.height - p.v(1440.0 - 1250.0))
+        .min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
+    (style, baseline)
+}
+
 /// `.vig.r` and `.notice` of mockup 3: the volume gauge with its number, or the same corner
 /// with the track now playing or the jump just made.
 fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
@@ -1315,12 +1363,9 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     };
     if let Some(text) = setting {
         // It comes from the settings panel, whose veil already sets the picture back: one
-        // line at the right edge between the panel and the time, clear of both.
-        let style = p.style(34.0, 400.0, white(1.0)).italic();
+        // line at the right edge between the panel and the time; the panel ends above it.
+        let (style, baseline) = setting_notice_line(p);
         let x = w - p.v(EDGE) - measure(&style, text, 0.0);
-        let bar_top = p.bar.iter().map(|r| r.y as f32).fold(p.height, f32::min);
-        let baseline =
-            (p.height - p.v(1440.0 - 1250.0)).min(bar_top - p.f(40.0, 12.0) - DESCENT * style.size);
         p.text(style, text, x, baseline, 0.0);
         return;
     }
@@ -2342,14 +2387,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in each mode's column, seven in the third.
+        // A rule over every row: two in each mode's column, eight in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 2 + 7);
+        assert_eq!(rules, 2 + 2 + 8);
         answers(
             &hits,
             &[
@@ -2365,8 +2410,9 @@ mod tests {
                 Action::Setting(Key::CadenceDedup, Some(1)),
                 Action::Setting(Key::AudioLang, Some(1)),
                 Action::Setting(Key::SubLang, Some(0)),
-                Action::Setting(Key::SubSize, Some(2)),
+                Action::Looks,
                 Action::Setting(Key::SubPosition, Some(1)),
+                Action::Setting(Key::SubStyleAss, Some(1)),
                 Action::Setting(Key::AutoplayNext, Some(1)),
                 Action::Setting(Key::Resume, Some(0)),
                 Action::Setting(Key::Resume, None),

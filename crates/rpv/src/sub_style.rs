@@ -359,6 +359,177 @@ pub fn save(path: &Path, styles: &[SubStyle]) -> std::io::Result<()> {
     crate::settings::replace(path, |original| rewrite(original, styles))
 }
 
+/// `original` with the lines of look `old` (and of `new`'s name) replaced by `new` where the
+/// first of them was, or `new` added at the end; with `new` `None`, those lines go. Every
+/// other line stays as it is.
+pub fn rewrite_one(original: &str, old: Option<&str>, new: Option<&SubStyle>) -> String {
+    let mut text = String::with_capacity(original.len() + 160);
+    let mut placed = false;
+    let push = |text: &mut String, style: &SubStyle| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line(style));
+        text.push('\n');
+    };
+    for l in original.split_inclusive('\n') {
+        let hit = parse_line(l).is_some_and(|s| {
+            Some(s.name.as_str()) == old || new.is_some_and(|n| n.name == s.name)
+        });
+        if !hit {
+            text.push_str(l);
+        } else if !placed {
+            placed = true;
+            if let Some(style) = new {
+                push(&mut text, style);
+            }
+        }
+    }
+    if !placed && let Some(style) = new {
+        if text.trim().is_empty() {
+            text = FILE_HEADER.into();
+        }
+        push(&mut text, style);
+    }
+    text
+}
+
+/// Saves one look against the file as it is now, so a look another player saved meanwhile
+/// stays: `new` replaces look `old` (or is added), and `None` takes `old` out. The player's
+/// own looks are never written. Refused, with the file unchanged, when `new`'s name is
+/// another look's (`AlreadyExists`) or look `old` is no longer there (`NotFound`): another
+/// player renamed or deleted it since this one read the file.
+pub fn put(path: &Path, old: Option<&str>, new: Option<&SubStyle>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if old.is_some_and(|n| FACTORY.contains(&n)) || new.is_some_and(SubStyle::is_factory) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the player's own looks are not saved",
+        ));
+    }
+    // `replace` holds the folder's lock from the read to the rename.
+    let mut refused = None;
+    crate::settings::replace(path, |original| {
+        refused = conflict(original, old, new);
+        match refused {
+            Some(_) => original.to_owned(),
+            None => rewrite_one(original, old, new),
+        }
+    })?;
+    match refused {
+        Some(kind) => Err(Error::new(kind, "the saved looks changed meanwhile")),
+        None => Ok(()),
+    }
+}
+
+/// Why `new` cannot go in place of `old` in `original`, if it cannot.
+fn conflict(original: &str, old: Option<&str>, new: Option<&SubStyle>) -> Option<std::io::ErrorKind> {
+    let names: Vec<String> = original.lines().filter_map(parse_line).map(|s| s.name).collect();
+    if new.is_some_and(|n| names.iter().any(|s| *s == n.name && Some(s.as_str()) != old)) {
+        Some(std::io::ErrorKind::AlreadyExists)
+    } else if new.is_some() && old.is_some_and(|o| !names.iter().any(|s| s == o)) {
+        Some(std::io::ErrorKind::NotFound)
+    } else {
+        None
+    }
+}
+
+/// `base`, or `base 2`, `base 3`… : the first that `taken` refuses.
+pub fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = base.trim();
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| !taken(name))
+        .expect("a free name")
+}
+
+// ---- Editing in the settings ---------------------------------------------------------------
+
+/// The six colours the panel offers, for the text and for its outline.
+pub const SWATCHES: [Rgb; 6] = [
+    WHITE,
+    Rgb(0xFF, 0xF1, 0xA0),
+    Rgb(0xA9, 0xEC, 0xF6),
+    Rgb(0xBD, 0xF0, 0xA9),
+    Rgb(0xC9, 0xC9, 0xC9),
+    BLACK,
+];
+
+/// A field of a look the settings change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Weight,
+    Italic,
+    Size,
+    Color,
+    Outline,
+    OutlineColor,
+    Shadow,
+    Backdrop,
+}
+
+/// The swatch of `color`; a colour none of them is (a copied one) comes after the six.
+pub fn swatch(color: Rgb) -> usize {
+    SWATCHES
+        .iter()
+        .position(|&s| s == color)
+        .unwrap_or(SWATCHES.len())
+}
+
+impl Field {
+    /// The choice `style` shows active, in the panel's order: Normal/Negrito, Ligado/Desligado,
+    /// the sizes, the swatches, None/Thin/Thick, None/Soft/Strong, None/Box.
+    pub fn active(self, style: &SubStyle) -> usize {
+        match self {
+            Field::Weight => usize::from(style.bold),
+            Field::Italic => usize::from(!style.italic),
+            Field::Size => match style.size {
+                SubSize::Small => 0,
+                SubSize::Medium => 1,
+                SubSize::Large => 2,
+            },
+            Field::Color => swatch(style.color),
+            Field::Outline => match style.outline {
+                Outline::None => 0,
+                Outline::Thin => 1,
+                Outline::Thick => 2,
+            },
+            Field::OutlineColor => swatch(style.outline_color),
+            Field::Shadow => match style.shadow {
+                Shadow::None => 0,
+                Shadow::Soft => 1,
+                Shadow::Strong => 2,
+            },
+            Field::Backdrop => usize::from(style.backdrop != Backdrop::None),
+        }
+    }
+
+    /// Sets choice `i` of the field on `style`. A choice past the field's, the copied colour
+    /// and "Caixa" on a box already there change nothing, so a half box stays half.
+    pub fn set(self, style: &mut SubStyle, i: usize) {
+        if i == self.active(style) {
+            return;
+        }
+        match (self, i) {
+            (Field::Weight, 0 | 1) => style.bold = i == 1,
+            (Field::Italic, 0 | 1) => style.italic = i == 0,
+            (Field::Size, 0..=2) => style.size = [SubSize::Small, SubSize::Medium, SubSize::Large][i],
+            (Field::Color, 0..=5) => style.color = SWATCHES[i],
+            (Field::Outline, 0..=2) => {
+                style.outline = [Outline::None, Outline::Thin, Outline::Thick][i]
+            }
+            (Field::OutlineColor, 0..=5) => style.outline_color = SWATCHES[i],
+            (Field::Shadow, 0..=2) => style.shadow = [Shadow::None, Shadow::Soft, Shadow::Strong][i],
+            (Field::Backdrop, 0) => style.backdrop = Backdrop::None,
+            (Field::Backdrop, 1) => style.backdrop = Backdrop::Full,
+            _ => {}
+        }
+    }
+}
+
 // ---- The ASS look --------------------------------------------------------------------------
 
 /// The synthetic script's height; sizes below are in its pixels.
@@ -1071,5 +1242,112 @@ mod tests {
         assert!(backdrop.w > fill.w && backdrop.h > fill.h, "{backdrop:?} around {fill:?}");
         // Bottom: the text sits a twelfth of the height over the edge.
         assert!((fill.y + fill.h as i32) < 1080 - 80, "{fill:?}");
+    }
+
+    #[test]
+    fn one_look_is_saved_in_its_place_and_the_others_stay() {
+        let other = SubStyle {
+            name: "Outro".into(),
+            ..mine()
+        };
+        let original = format!(
+            "# mine\n{}\n# not a look\n{}\n{}",
+            line(&mine()),
+            line(&other),
+            line(&mine())
+        );
+        let renamed = SubStyle {
+            name: "Novo\tnome".into(),
+            bold: false,
+            ..mine()
+        };
+        let text = rewrite_one(&original, Some("Meu anime"), Some(&renamed));
+        assert_eq!(
+            text,
+            format!("# mine\n{}\n# not a look\n{}\n", line(&renamed), line(&other))
+        );
+        assert_eq!(parse(&text), vec![renamed.clone(), other.clone()]);
+        // Taken out, and added at the end of a file that ends without a line break.
+        let text = rewrite_one(&text, Some("Novo\tnome"), None);
+        assert_eq!(parse(&text), vec![other.clone()]);
+        let text = rewrite_one(text.trim_end(), None, Some(&mine()));
+        assert_eq!(parse(&text), vec![other, mine()]);
+        assert!(rewrite_one("", None, Some(&mine())).starts_with(FILE_HEADER));
+    }
+
+    #[test]
+    fn the_players_own_looks_are_never_saved_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("rpv-put-{}", std::process::id()));
+        let path = dir.join("sub-styles.conf");
+        let factory = factory(SubSize::Medium).swap_remove(1);
+        assert!(put(&path, None, Some(&factory)).is_err());
+        assert!(put(&path, Some(DEFAULT), Some(&mine())).is_err());
+        put(&path, None, Some(&mine())).unwrap();
+        put(&path, Some("Meu anime"), None).unwrap();
+        assert_eq!(load(&path).unwrap(), Vec::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_from_a_stale_list_never_overwrites_or_brings_back_a_look() {
+        use std::io::ErrorKind;
+        let dir = std::env::temp_dir().join(format!("rpv-put-stale-{}", std::process::id()));
+        let path = dir.join("sub-styles.conf");
+        let other = SubStyle {
+            name: "Outro".into(),
+            ..mine()
+        };
+        put(&path, None, Some(&mine())).unwrap();
+        put(&path, None, Some(&other)).unwrap();
+        // Another player saved a look of the same name meanwhile: neither one is lost.
+        let clash = SubStyle {
+            color: Rgb(1, 2, 3),
+            ..mine()
+        };
+        assert_eq!(put(&path, None, Some(&clash)).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        let renamed = SubStyle {
+            name: "Outro".into(),
+            ..mine()
+        };
+        let err = put(&path, Some("Meu anime"), Some(&renamed)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(load(&path).unwrap(), vec![mine(), other.clone()]);
+        // Another player deleted it meanwhile: a change to it does not bring it back.
+        put(&path, Some("Meu anime"), None).unwrap();
+        let err = put(&path, Some("Meu anime"), Some(&clash)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(load(&path).unwrap(), vec![other]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_field_shows_and_takes_its_choices() {
+        let mut look = mine();
+        assert_eq!(Field::Color.active(&look), SWATCHES.len(), "a copied colour");
+        assert_eq!(Field::Weight.active(&look), 1);
+        assert_eq!(Field::Italic.active(&look), 1, "Desligado");
+        Field::Color.set(&mut look, SWATCHES.len());
+        assert_eq!(look.color, mine().color, "the copied swatch keeps it");
+        Field::Color.set(&mut look, 1);
+        assert_eq!(look.color, SWATCHES[1]);
+        Field::Italic.set(&mut look, 0);
+        assert!(look.italic);
+        Field::Size.set(&mut look, 0);
+        assert_eq!(look.size, SubSize::Small);
+        look.backdrop = Backdrop::Half;
+        Field::Backdrop.set(&mut look, 1);
+        assert_eq!(look.backdrop, Backdrop::Half, "Caixa keeps a half box");
+        Field::Backdrop.set(&mut look, 0);
+        Field::Backdrop.set(&mut look, 1);
+        assert_eq!(look.backdrop, Backdrop::Full);
+        Field::Shadow.set(&mut look, 9);
+        assert_eq!(look.shadow, mine().shadow, "a choice past the field's");
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_next_number() {
+        let taken = ["Meu anime", "Meu anime 2"];
+        assert_eq!(unique_name("Meu anime", |n| taken.contains(&n)), "Meu anime 3");
+        assert_eq!(unique_name(" Outro ", |n| taken.contains(&n)), "Outro");
     }
 }
