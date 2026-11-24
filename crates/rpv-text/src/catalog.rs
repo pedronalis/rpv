@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone)]
 enum Source {
     File(PathBuf),
     Attached(Arc<[u8]>),
@@ -42,12 +43,16 @@ pub struct FaceRef {
     pub postscript_outlines: bool,
     /// Stable position of the face in the catalog; distinguishes same-named attachments.
     pub order: u32,
+    /// The variable font's named instance this face draws, as fontconfig lists each one;
+    /// `None` is the font's default instance.
+    pub instance: Option<u16>,
 }
 
 struct Face {
     source: Source,
     index: u32,
-    coverage: Vec<u32>,
+    instance: Option<u16>,
+    coverage: Arc<[u32]>,
     /// Primary full name, used in the renderer log.
     name: String,
     families: Vec<String>,
@@ -109,7 +114,8 @@ impl Face {
         Self {
             source,
             index,
-            coverage: vec![],
+            instance: None,
+            coverage: Arc::from([]),
             name: String::new(),
             families: vec![],
             fullnames: vec![],
@@ -147,8 +153,64 @@ impl Face {
             bold: self.bold,
             postscript_outlines: self.postscript_outlines,
             order: self.order as u32,
+            instance: self.instance,
         }
     }
+}
+
+/// One face per named instance that differs from `base` only in weight, as fontconfig lists
+/// them for libass: "Noto Sans Bold" out of `NotoSans[wght].ttf`. Instances that also move
+/// another axis (a condensed width, say) are left out, since selection knows only weight.
+fn weight_instances(font: &FontRef, base: &Face) -> Vec<Face> {
+    let axes = font.axes();
+    let Some(wght) = axes.iter().position(|a| a.tag() == "wght") else {
+        return vec![];
+    };
+    let default = axes.get(wght).map_or(400.0, |a| a.default_value());
+    let mut out = Vec::new();
+    for (i, instance) in font.named_instances().iter().enumerate() {
+        let coords: Vec<f32> = instance.user_coords().collect();
+        let others_default = axes
+            .iter()
+            .enumerate()
+            .all(|(n, axis)| n == wght || coords.get(n) == Some(&axis.default_value()));
+        let Some(&weight) = coords.get(wght) else {
+            continue;
+        };
+        if !others_default || weight == default || i > usize::from(u16::MAX) {
+            continue;
+        }
+        let Some(subfamily) = localized_names(font, instance.subfamily_name_id()).into_iter().next()
+        else {
+            continue;
+        };
+        let mut face = Face::new(base.source.clone(), base.index);
+        face.coverage = base.coverage.clone();
+        face.families = base.families.clone();
+        face.italic = base.italic;
+        face.postscript_outlines = base.postscript_outlines;
+        face.variable = true;
+        face.weight = base.weight;
+        face.attachment_name = base.attachment_name.clone();
+        face.instance = Some(i as u16);
+        face.tt_weight = weight.round() as i32;
+        face.bold = weight >= 700.0;
+        face.fullnames = base
+            .families
+            .iter()
+            .map(|family| format!("{family} {subfamily}"))
+            .collect();
+        face.name = face.fullnames.first().cloned().unwrap_or_default();
+        face.postscript_names = instance
+            .postscript_name_id()
+            .map(|id| localized_names(font, id))
+            .unwrap_or_default();
+        face.postscript = face.postscript_names.first().cloned();
+        // The default instance keeps first place in the fallback order.
+        face.score = base.score + 500 + (weight - 650.0).abs() as u32;
+        out.push(face);
+    }
+    out
 }
 
 /// Family substitutions fontconfig applies on this system.
@@ -390,7 +452,7 @@ impl Catalog {
             };
             let order = self.faces.len();
             let mut face = Face::new(source, index);
-            face.coverage = coverage;
+            face.coverage = coverage.into();
             face.name = name;
             face.families = families;
             face.fullnames = fullnames;
@@ -405,7 +467,16 @@ impl Catalog {
             face.score = score;
             face.order = order;
             face.attachment_name = attached_name.cloned();
+            let instances = if variable {
+                weight_instances(&font, &face)
+            } else {
+                vec![]
+            };
             self.faces.push(face);
+            for mut instance in instances {
+                instance.order = self.faces.len();
+                self.faces.push(instance);
+            }
         }
     }
 
@@ -1014,6 +1085,22 @@ mod tests {
             .unwrap();
         assert_eq!(face.index, 0, "{face:?}");
         assert_eq!(face.family, "Noto Sans CJK JP");
+    }
+
+    #[test]
+    fn bold_from_a_variable_font_picks_its_bold_named_instance() {
+        let noto = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf";
+        if !Path::new(noto).exists() {
+            eprintln!("skipping: variable Noto Sans not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[noto]);
+        let regular = catalog.select("Noto Sans", 0, false, 'A').unwrap();
+        assert_eq!(regular.instance, None, "{regular:?}");
+        let bold = catalog.select("Noto Sans", 1, false, 'A').unwrap();
+        assert!(bold.instance.is_some() && bold.bold, "{bold:?}");
+        assert_eq!((bold.weight, bold.full_name.as_str()), (700, "Noto Sans Bold"));
+        assert_eq!(catalog.families(), ["Noto Sans"]);
     }
 
     #[test]

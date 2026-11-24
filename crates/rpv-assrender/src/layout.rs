@@ -773,7 +773,7 @@ impl FontManager {
                     data
                 }
             };
-            let shaper = FaceShaper::new(data, face.index).ok()?;
+            let shaper = FaceShaper::with_instance(data, face.index, face.instance).ok()?;
             self.shapers.insert(face.order, shaper);
         }
         self.shapers.get(&face.order)
