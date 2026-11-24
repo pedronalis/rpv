@@ -84,6 +84,11 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   mais larga que a do R1L (b094 4,26 contra 3,95; b135 3,23 contra 3,25): o ganho de resolução sobre o R1L some no
   traço. Textura /3 igual à do R2E (0,88-0,91): o peso 4x na área lisa não mudou nada. T60 /3 entre R1L e R2E.
   Voto 5 publicado: https://claude.ai/artifact/E2kBQoBRn3JWMGjHDXnwVp (chave `blur-diag/page5-key.json`, f/e/b).
+  Voto 5 (23/11): R2F em 8 de 8 linhas, as duas da b135 inclusive; o R2E e o R1L em nenhuma. Instalado na hora no
+  lançador "RPV — Dobro (teste)": pasta nova `~/.local/share/rpv/previews/dobro-18c7ddbf/` (binário `18c7ddbf…`,
+  rede 2x `71c32c4a…`, origem `pilot/r2f-30k` 844384f = `ec9307d` + o hash listado); só o `.desktop` mudou,
+  cópia de retorno em `rpv-dobro/target/installed-before-r2f/`, pasta antiga `dobro-66b6a0eb` intacta. Mesmo grafo
+  e custo da R2T2: nas capturas, plano de rede e linhas de atraso iguais às do R2E.
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
