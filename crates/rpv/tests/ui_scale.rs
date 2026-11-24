@@ -1,7 +1,8 @@
 //! The interface at 1080, 1440 and 2160 lines: the mockups' picture scaled by the height,
-//! with every text and icon inside the screen and clear of the others.
+//! with every text and icon inside the screen and clear of the others; and at every shape of
+//! window the responsive mockups draw, above the contract's floors.
 
-use rpv::ui::{DrawItem, Fonts, Screen, layout};
+use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiState, layout};
 
 const SCREENS: [Screen; 8] = [
     Screen::Barra,
@@ -40,7 +41,11 @@ impl Ink {
 
 fn inks(screen: Screen, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
     let (state, data, _) = screen.fixture(size).unwrap();
-    let (items, _) = layout(&state, &data, size, &mut |style, text, tracking| {
+    inks_of(&state, &data, size, fonts)
+}
+
+fn inks_of(state: &UiState, data: &UiData, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
+    let (items, _) = layout(state, data, size, &mut |style, text, tracking| {
         fonts.advance(style, text, tracking).unwrap()
     });
     items
@@ -76,6 +81,158 @@ fn inks(screen: Screen, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
             DrawItem::Shape(_) | DrawItem::Picture { .. } => None,
         })
         .collect()
+}
+
+/// The seven sizes of the responsive mockups and one under the smallest window.
+const SHAPES: [(u32, u32); 8] = [
+    (640, 360),
+    (1080, 1920),
+    (1280, 720),
+    (1280, 1440),
+    (1920, 1080),
+    (2560, 1440),
+    (3440, 1440),
+    (480, 270),
+];
+/// The screens step 2 of the responsive plan lays out at every shape; the panels follow in
+/// step 3.
+const SHAPED: [Screen; 7] = [
+    Screen::Barra,
+    Screen::Pausa,
+    Screen::Volume,
+    Screen::Proximo,
+    Screen::Inicio,
+    Screen::Primeira,
+    Screen::Arraste,
+];
+
+fn inside_and_apart(screen: Screen, size: (u32, u32), inks: &[Ink]) {
+    for ink in inks {
+        assert!(
+            ink.left >= 0.0
+                && ink.top >= 0.0
+                && ink.right <= size.0 as f32
+                && ink.bottom <= size.1 as f32,
+            "{screen:?} {size:?}: {ink:?} is cut by the screen edge"
+        );
+    }
+    for (i, a) in inks.iter().enumerate() {
+        for b in &inks[i + 1..] {
+            // The logo is one mark drawn as layers in the same square.
+            let layers = a.what.starts_with("icon")
+                && b.what.starts_with("icon")
+                && (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
+            assert!(
+                layers || !a.overlaps(b),
+                "{screen:?} {size:?}: {a:?} runs into {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
+    let mut fonts = Fonts::new(None);
+    for size in SHAPES {
+        for screen in SHAPED {
+            let (state, data, _) = screen.fixture(size).unwrap();
+            let inks = inks_of(&state, &data, size, &mut fonts);
+            assert!(!inks.is_empty(), "{screen:?} {size:?}");
+            inside_and_apart(screen, size, &inks);
+            let (items, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+                fonts.advance(style, text, tracking).unwrap()
+            });
+            for item in &items {
+                match item {
+                    DrawItem::Text { style, text, .. } => assert!(
+                        style.size >= 14.0 - 1e-3,
+                        "{screen:?} {size:?}: {text:?} at {} px",
+                        style.size
+                    ),
+                    DrawItem::Icon { size: side, path, .. } => assert!(
+                        *side >= 20,
+                        "{screen:?} {size:?}: icon {} at {side} px",
+                        &path[..path.len().min(16)]
+                    ),
+                    _ => {}
+                }
+            }
+            for hit in &hits {
+                assert!(
+                    hit.rect.w >= 32 && hit.rect.h >= 32,
+                    "{screen:?} {size:?}: {:?} answers on {:?}",
+                    hit.action,
+                    hit.rect
+                );
+            }
+            // Buttons apart: a click lands on one. The line and the whole-screen areas sit
+            // under the buttons on purpose.
+            use rpv::ui::Action;
+            let buttons: Vec<_> = hits
+                .iter()
+                .filter(|h| !matches!(h.action, Action::Seek | Action::NextEpisode | Action::ClosePanel))
+                .collect();
+            for (i, a) in buttons.iter().enumerate() {
+                for b in &buttons[i + 1..] {
+                    let (a, b) = (a.rect, b.rect);
+                    let apart = a.x + a.w as i32 <= b.x
+                        || b.x + b.w as i32 <= a.x
+                        || a.y + a.h as i32 <= b.y
+                        || b.y + b.h as i32 <= a.y;
+                    assert!(apart, "{screen:?} {size:?}: {a:?} over {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_screen_draws_at_every_shape_of_window() {
+    for size in SHAPES {
+        // One player session draws at one size, its glyph caches keeping what it has shown.
+        let mut fonts = Fonts::new(None);
+        for screen in SCREENS.iter().chain(&SHAPED).chain(&[Screen::Config]) {
+            let (state, data, _) = screen.fixture(size).unwrap();
+            rpv::ui::draw(&state, &data, size, &mut fonts)
+                .unwrap_or_else(|e| panic!("{screen:?} {size:?}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_doubled_desktop_scale_draws_the_same_picture_twice_as_large() {
+    let mut fonts = Fonts::new(None);
+    for (w, h) in [(640, 360), (1280, 720), (540, 960)] {
+        for screen in SHAPED {
+            let (state, data, _) = screen.fixture((w, h)).unwrap();
+            let single = inks_of(&state, &data, (w, h), &mut fonts);
+            let single_hover = state.hover;
+            let (mut state, mut data, _) = screen.fixture((2 * w, 2 * h)).unwrap();
+            data.scale_factor = 2.0;
+            // The same cursor, on a screen of twice as many pixels.
+            state.hover = single_hover.map(|(x, y)| (2.0 * x, 2.0 * y));
+            let double = inks_of(&state, &data, (2 * w, 2 * h), &mut fonts);
+            assert_eq!(
+                single.iter().map(|i| &i.what).collect::<Vec<_>>(),
+                double.iter().map(|i| &i.what).collect::<Vec<_>>(),
+                "{screen:?} {w}x{h}"
+            );
+            for (a, b) in single.iter().zip(&double) {
+                for (here, there) in [
+                    (a.left, b.left),
+                    (a.top, b.top),
+                    (a.right, b.right),
+                    (a.bottom, b.bottom),
+                ] {
+                    assert!(
+                        (2.0 * here - there).abs() <= 4.0,
+                        "{screen:?} {w}x{h} {:?}: {there} against {here} doubled",
+                        a.what
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

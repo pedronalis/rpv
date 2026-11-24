@@ -275,6 +275,7 @@ impl Screen {
             home: None,
             dragging: None,
             lang,
+            scale_factor: 1.0,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
@@ -293,12 +294,21 @@ impl Screen {
             _ => state.visible_until = Some(far),
         }
         if self == Screen::Barra {
-            // The mockup's cursor over the line at 14:02 (842 s of 1397).
-            let scale = screen.1 as f32 / 1440.0;
-            state.hover = Some((
-                (842.0 / 1397.0 * screen.0 as f64) as f32,
-                screen.1 as f32 - 8.0 * scale,
-            ));
+            // The mockup's cursor over the line at 14:02 (842 s of 1397), wherever the window's
+            // shape puts the line: its band is where a click seeks. Text measured at half an em
+            // a character finds it within a few pixels of the real fonts.
+            let (_, hits) = layout::layout(&state, &data, screen, &mut |style, text, _| {
+                text.chars().count() as f32 * style.size * 0.5
+            });
+            if let Some(band) = hits.iter().find(|h| h.action == Action::Seek).map(|h| h.rect) {
+                let scale = screen.1 as f32 / 1440.0;
+                let y = if band.y + band.h as i32 >= screen.1 as i32 {
+                    screen.1 as f32 - 8.0 * scale
+                } else {
+                    band.y as f32 + band.h as f32 / 2.0
+                };
+                state.hover = Some((band.x as f32 + 842.0 / 1397.0 * band.w as f32, y));
+            }
         }
         Some((state, data, instant))
     }

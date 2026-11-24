@@ -2,9 +2,13 @@
 //! 2), the quick notice (3), the tracks panel (4), the information panel (5), the next
 //! episode countdown (6) and the settings panel (7).
 //!
-//! Every measure is the mockup's CSS on its 2560 x 1440 page, scaled by the screen height:
-//! a 1080 or 2160 screen is the same picture at 0.75 or 1.5 times. Corners stay anchored to
-//! their edges, so a wider screen only spreads them apart.
+//! Every measure is the mockup's CSS on its 2560 x 1440 page, scaled by `u`, the smaller of
+//! the height over 1440 and the width over the class's reference width (2560 Wide, 1800
+//! Medium, 1440 Tall): a 1080 or 2160 screen is the same picture at 0.75 or 1.5 times.
+//! Corners stay anchored to their edges, so a wider screen only spreads them apart. Below a
+//! size the contract keeps floors: text 14 px, primary text 18, the time 32, icons 20 and
+//! click targets 32, in physical pixels times the desktop's scale factor
+//! (`docs/design/interface/mockups/config-v2/responsivo`).
 
 use super::data::{
     InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView, TrackItem, UiData, UiState,
@@ -21,7 +25,7 @@ const FAINT: f32 = 0.48;
 
 /// Newsreader's ascent and descent (hhea and typo metrics, 1470 and 530 of 2000 units), so
 /// CSS `line-height: normal` is one em.
-const ASCENT: f32 = 0.735;
+pub(super) const ASCENT: f32 = 0.735;
 const DESCENT: f32 = 0.265;
 
 /// Baseline of `size` text in a line box of `line` pixels starting at `top`, as Chrome sets it
@@ -38,10 +42,6 @@ const EDGE: f32 = 96.0;
 const SERIES_BASELINE: f32 = 92.0;
 const TITLE_BASELINE: f32 = 135.0;
 const TIME_BASELINE: f32 = 1374.0;
-const CONTROLS_CENTER: f32 = 1350.0;
-const LABEL_BASELINE: f32 = 1356.0;
-/// Height of the clickable band along the bottom edge (`.prog::before`).
-const SEEK_BAND: f32 = 48.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawItem {
@@ -127,30 +127,99 @@ pub fn hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitRect> {
     hits.iter().rev().find(|h| h.contains(x, y)).copied()
 }
 
-/// Whether the cursor at `(x, y)` is over the progress line of a `screen` (it thickens and
-/// shows the time under the cursor).
-pub fn over_progress(screen: (u32, u32), at: (f32, f32)) -> bool {
-    let scale = screen.1 as f32 / 1440.0;
-    at.1 >= screen.1 as f32 - SEEK_BAND * scale
-        && at.1 < screen.1 as f32
-        && at.0 >= 0.0
-        && at.0 < screen.0 as f32
+/// The band of the progress line under the cursor at `at`, where the line thickens and
+/// shows the time under the cursor; `None` when a control or nothing seeks there.
+pub fn over_progress(hits: &[HitRect], at: (f32, f32)) -> Option<Rect> {
+    hit(hits, at.0, at.1)
+        .filter(|h| h.action == Action::Seek)
+        .map(|h| h.rect)
 }
+
+/// The window's shape: Wide from 1.6 times as wide as tall, Medium from 0.85, Tall below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Wide,
+    Medium,
+    Tall,
+}
+
+impl Class {
+    pub fn of(width: f32, height: f32) -> Self {
+        let aspect = width / height.max(1.0);
+        if aspect >= 1.6 {
+            Self::Wide
+        } else if aspect >= 0.85 {
+            Self::Medium
+        } else {
+            Self::Tall
+        }
+    }
+    /// The width the mockup's measures fill at scale 1.
+    fn reference_width(self) -> f32 {
+        match self {
+            Self::Wide => 2560.0,
+            Self::Medium => 1800.0,
+            Self::Tall => 1440.0,
+        }
+    }
+}
+
+/// The contract's floors, in logical pixels.
+pub(super) const FLOOR_TEXT: f32 = 14.0;
+pub(super) const FLOOR_PRIMARY: f32 = 18.0;
+pub(super) const FLOOR_TIME: f32 = 32.0;
+const FLOOR_ICON: f32 = 20.0;
+const FLOOR_TARGET: f32 = 32.0;
 
 /// Measures text: the advance of `text` set in `style` with `tracking`, in pixels.
 pub type Measure<'a> = dyn FnMut(&TextStyle, &str, f32) -> f32 + 'a;
 
 pub(super) struct Page {
     scale: f32,
+    /// The desktop's scale factor: the floors are logical pixels.
+    density: f32,
+    pub(super) class: Class,
+    /// Under 1280 x 720 logical pixels: the bar sheds its least needed parts to fit.
+    pub(super) compact: bool,
     pub(super) width: f32,
     pub(super) height: f32,
     items: Vec<DrawItem>,
     pub(super) hits: Vec<HitRect>,
+    /// What the bar draws, for the hover label to keep clear of.
+    bar: Vec<Rect>,
 }
 
 impl Page {
+    pub(super) fn new(screen: (u32, u32), density: f64) -> Self {
+        let (width, height) = (screen.0 as f32, screen.1 as f32);
+        let density = (density as f32).max(1.0);
+        let class = Class::of(width, height);
+        Page {
+            scale: (height / 1440.0).min(width / class.reference_width()),
+            density,
+            class,
+            compact: height / density < 720.0 || width / density < 1280.0,
+            width,
+            height,
+            items: Vec::new(),
+            hits: Vec::new(),
+            bar: Vec::new(),
+        }
+    }
     pub(super) fn v(&self, design: f32) -> f32 {
         design * self.scale
+    }
+    /// Screen row of the 1440 page's row `design`, the page centered on the screen: the
+    /// notices keep to the middle of a window of any height.
+    pub(super) fn mid(&self, design: f32) -> f32 {
+        self.v(design) + (self.height - self.v(1440.0)) / 2.0
+    }
+    pub(super) fn density(&self) -> f32 {
+        self.density
+    }
+    /// `design` pixels, never under `floor` logical pixels.
+    pub(super) fn f(&self, design: f32, floor: f32) -> f32 {
+        self.v(design).max(floor * self.density)
     }
     /// A rectangle from screen-pixel edges, rounded so neighbors share their edges.
     pub(super) fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Rect {
@@ -172,11 +241,20 @@ impl Page {
         let rect = self.rect(left, top, right, bottom);
         self.shape(Shape::solid(rect, 0.0, color));
     }
-    /// `size` design pixels. The optical size stays the design's, as the mockup's CSS sets it
-    /// on its 1440 page: following the screen pixels would draw a wider, softer cut on a 2160
-    /// screen and a narrower one on 1080, and the rows would no longer scale together.
+    /// `size` design pixels, at least the 14 px text floor. The optical size stays the
+    /// design's, as the mockup's CSS sets it on its 1440 page: following the screen pixels
+    /// would draw a wider, softer cut on a 2160 screen and a narrower one on 1080, and the rows
+    /// would no longer scale together.
     pub(super) fn style(&self, size: f32, weight: f32, color: u32) -> TextStyle {
-        TextStyle::new(self.v(size), weight, color).opsz(size)
+        self.style_min(size, FLOOR_TEXT, weight, color)
+    }
+    /// [`Self::style`] with another floor: primary text and the time.
+    /// Text held at its floor takes the optical size of the floor, as Chrome draws the
+    /// responsive mockups: the sturdier cut small text is made for.
+    pub(super) fn style_min(&self, size: f32, floor: f32, weight: f32, color: u32) -> TextStyle {
+        let px = self.f(size, floor);
+        let opsz = if px > self.v(size) { floor } else { size };
+        TextStyle::new(px, weight, color).opsz(opsz)
     }
     pub(super) fn text(
         &mut self,
@@ -222,7 +300,20 @@ impl Page {
         stroke: f32,
         color: u32,
     ) -> Rect {
-        let side = self.v(size).round() as u32;
+        let side = self.f(size, FLOOR_ICON);
+        self.icon_px(path, x, center, side, stroke, color)
+    }
+    /// [`Self::icon_colored`] with the side already in screen pixels.
+    pub(super) fn icon_px(
+        &mut self,
+        path: &'static str,
+        x: f32,
+        center: f32,
+        side: f32,
+        stroke: f32,
+        color: u32,
+    ) -> Rect {
+        let side = side.round() as u32;
         let rect = Rect {
             x: x.round() as i32,
             y: (center - side as f32 / 2.0).round() as i32,
@@ -234,13 +325,18 @@ impl Page {
             x: rect.x,
             y: rect.y,
             size: side,
-            stroke: stroke * side as f32 / 48.0,
+            // At the floor a 3.2 stroke would be a pixel and a third: 1.6 at least.
+            stroke: (stroke * side as f32 / 48.0).max(1.6 * self.density),
             color,
         });
         rect
     }
+    /// `rect` grown by `pad` design pixels into the area a click acts on, at least the 32 px
+    /// target floor on each side.
     pub(super) fn hit(&mut self, rect: Rect, pad: f32, action: Action) {
-        let pad = self.v(pad).round() as i32;
+        let floor = FLOOR_TARGET * self.density;
+        let short = floor - rect.w.min(rect.h) as f32;
+        let pad = self.v(pad).round().max((short / 2.0).ceil()) as i32;
         self.hits.push(HitRect {
             rect: Rect {
                 x: rect.x - pad,
@@ -321,18 +417,7 @@ pub fn layout(
     screen: (u32, u32),
     measure: &mut Measure,
 ) -> (Vec<DrawItem>, Vec<HitRect>) {
-    let mut p = Page {
-        scale: screen.1 as f32 / 1440.0,
-        width: screen.0 as f32,
-        height: screen.1 as f32,
-        items: Vec::new(),
-        hits: Vec::new(),
-    };
-    // The start and drop screens keep the mockup's proportions on a window narrower than
-    // 16:9: Hyprland tiles the player beside the file manager a file is dragged from.
-    if data.home.is_some() || data.dragging.is_some() {
-        p.scale = p.scale.min(p.width / 2560.0);
-    }
+    let mut p = Page::new(screen, data.scale_factor);
     let (w, h) = (p.width, p.height);
     if let Some(file) = &data.dragging {
         // Over the start screen's first page, the drop screen keeps its black.
@@ -360,8 +445,14 @@ pub fn layout(
         });
         bottom_corners(&mut p);
         next_up(&mut p, next, measure);
-        let time_left = time(&mut p, data, false, measure);
-        progress(&mut p, state, data, screen, time_left, measure);
+        let bar = Bar::new(&p, data, false, false, measure);
+        let band = bar.band(&p);
+        p.hits.push(HitRect {
+            rect: band,
+            action: Action::Seek,
+        });
+        let time_left = time(&mut p, data, &bar, measure);
+        progress(&mut p, state, data, &bar, time_left, measure);
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
@@ -393,9 +484,16 @@ pub fn layout(
         Panel::None => {}
     }
     if shown {
-        controls(&mut p, state, data, measure);
-        let time_left = time(&mut p, data, !panel, measure);
-        progress(&mut p, state, data, screen, time_left, measure);
+        let bar = Bar::new(&p, data, !panel, true, measure);
+        // The line first: a button over the band wins the click.
+        let band = bar.band(&p);
+        p.hits.push(HitRect {
+            rect: band,
+            action: Action::Seek,
+        });
+        controls(&mut p, state, data, &bar, measure);
+        let time_left = time(&mut p, data, &bar, measure);
+        progress(&mut p, state, data, &bar, time_left, measure);
     }
     if let Some((notice, _)) = state.notice {
         quick_notice(&mut p, notice, data, measure);
@@ -452,44 +550,100 @@ fn lower_corners(p: &mut Page) {
     );
 }
 
-/// `.ep`: number, "de N", series in italic over the title, on one baseline.
+/// `.ep`: number, "de N", series in italic over the title, on one baseline. A compact window
+/// sheds "de N" and then the series while the title does not fit.
 fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
-    let mut x = p.v(EDGE);
-    let baseline = p.v(TITLE_BASELINE);
     let e = &data.episode;
-    if let Some(number) = e.numero {
-        let style = p.style(96.0, 360.0, white(1.0)).opsz(72.0);
-        let tracking = p.v(-0.02 * 96.0);
-        let text = number.to_string();
-        let advance = measure(&style, &text, tracking);
-        p.text(style, &text, x, baseline, tracking);
-        x += advance;
-        if let Some(total) = data.total {
-            // 22 px gap less the -10 px margin of `.of`.
-            x += p.v(12.0);
-            let style = p.style(26.0, 400.0, white(SOFT));
-            let text = format!("de {total}");
-            let advance = measure(&style, &text, 0.0);
-            p.text(style, &text, x, baseline, 0.0);
-            x += advance;
-        }
-        // 22 px gap plus the 14 px margin of `.stack`.
-        x += p.v(36.0);
-    }
     let (series, title) = match (&e.serie, &e.titulo) {
         (Some(series), Some(title)) if e.numero.is_some() => (Some(series), title),
         (Some(series), None) => (None, series),
         (_, Some(title)) => (None, title),
         (None, None) => return,
     };
-    if let Some(series) = series {
-        let style = p.style(26.0, 500.0, white(1.0)).italic();
-        p.text(style, series, x, p.v(SERIES_BASELINE), 0.0);
+    let edge = p.v(EDGE);
+    let number_style = p
+        .style_min(96.0, FLOOR_PRIMARY, 360.0, white(1.0))
+        .opsz(72.0);
+    let number_tracking = -0.02 * number_style.size;
+    let of_style = p.style(26.0, 400.0, white(SOFT));
+    let series_style = p.style(26.0, 500.0, white(1.0)).italic();
+    let title_style = p
+        .style_min(44.0, FLOOR_PRIMARY, 400.0, white(1.0))
+        .opsz(72.0);
+    let number = e.numero.map(|n| n.to_string());
+    let of = data.total.filter(|_| e.numero.is_some()).map(|t| format!("de {t}"));
+    let number_advance = number
+        .as_ref()
+        .map_or(0.0, |n| measure(&number_style, n, number_tracking));
+    let of_advance = of.as_ref().map_or(0.0, |o| measure(&of_style, o, 0.0));
+    let series_advance = series.map_or(0.0, |s| measure(&series_style, s, 0.0));
+    let title_advance = measure(&title_style, title, 0.0);
+    let (of_gap, stack_gap) = (p.f(12.0, 4.0), p.f(36.0, 8.0));
+    let stack_left = |with_of: bool| {
+        if number.is_none() {
+            return edge;
+        }
+        let of = if with_of && of.is_some() {
+            of_gap + of_advance
+        } else {
+            0.0
+        };
+        edge + number_advance + of + stack_gap
+    };
+    let (wide, width, number_size) = (p.class == Class::Wide && !p.compact, p.width, number_style.size);
+    let room = |x: f32| {
+        if wide {
+            width / 2.0 - x
+        } else {
+            (width - 2.0 * edge - 3.0 * number_size).min(width - edge - x)
+        }
+    };
+    // shortcut: one line cut with an ellipsis where the mockup wraps the title to two lines;
+    // wrap it if long titles show up cut at the compact sizes.
+    let (mut with_of, mut with_series) = (true, series.is_some());
+    if p.compact {
+        let fits = |with_of, with_series: bool| {
+            let need = title_advance.max(if with_series { series_advance } else { 0.0 });
+            need <= room(stack_left(with_of))
+        };
+        if !fits(true, with_series) {
+            with_of = false;
+            if !fits(false, with_series) {
+                with_series = false;
+            }
+        }
     }
-    let style = p.style(44.0, 400.0, white(1.0)).opsz(72.0);
-    let room = p.width / 2.0 - x;
-    let title = fit(title, &style, room, measure);
-    p.text(style, &title, x, baseline, 0.0);
+    // `align-items: last baseline` from 64 px under the top: the tallest of the number and
+    // the stack sets the baseline, never higher than the mockup's.
+    let top = p.v(64.0);
+    let mut baseline = p.v(TITLE_BASELINE).max(top + 0.76 * title_style.size);
+    if number.is_some() {
+        baseline = baseline.max(top + ASCENT * number_style.size);
+    }
+    if with_series {
+        baseline = baseline.max(top + 1.25 * series_style.size + 0.76 * title_style.size);
+    }
+    let mut x = edge;
+    if let Some(number) = &number {
+        p.text(number_style, number, x, baseline, number_tracking);
+        x += number_advance;
+        if let (true, Some(of)) = (with_of, &of) {
+            x += of_gap;
+            p.text(of_style, of, x, baseline, 0.0);
+            x += of_advance;
+        }
+        x += stack_gap;
+    }
+    if let (true, Some(series)) = (with_series, series) {
+        // The series' 1.25 line over the title's 1.05 one, as the stack sets them.
+        let lift = p.v(TITLE_BASELINE - SERIES_BASELINE)
+            + 0.39 * (series_style.size - p.v(26.0))
+            + 0.76 * (title_style.size - p.v(44.0));
+        let series = fit(series, &series_style, room(x), measure);
+        p.text(series_style, &series, x, baseline - lift, 0.0);
+    }
+    let title = fit(title, &title_style, room(x), measure);
+    p.text(title_style, &title, x, baseline, 0.0);
 }
 
 /// `text`, cut with an ellipsis to fit `room` pixels.
@@ -508,128 +662,384 @@ pub(super) fn fit(text: &str, style: &TextStyle, room: f32, measure: &mut Measur
     "…".to_owned()
 }
 
-/// `.ctl`: previous, play or pause, next; volume; tracks; info, settings, full screen.
-fn controls(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
-    let center = p.v(CONTROLS_CENTER);
-    let gap = p.v(34.0);
-    let inner = p.v(16.0);
-    let label = p.style(26.0, 400.0, white(SOFT));
-    let label_baseline = p.v(LABEL_BASELINE);
-    let mut x = p.v(EDGE - 6.0);
-    let mut underline = None;
+/// The parts of the bar, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Prev,
+    PlayPause,
+    Next,
+    Volume,
+    Slider,
+    VolumeNumber,
+    Tracks,
+    TracksLabel,
+    Info,
+    Settings,
+    Fullscreen,
+}
 
-    let prev = p.icon(icons::PREV, x, center, 44.0, 3.2);
-    p.hit(prev, 12.0, Action::Prev);
-    x += prev.w as f32 + gap;
-    let pp = p.icon(
-        if data.paused {
-            icons::PLAY
-        } else {
-            icons::PAUSE
-        },
-        x,
-        center,
-        60.0,
-        3.0,
-    );
-    p.hit(pp, 8.0, Action::PlayPause);
-    x += pp.w as f32 + gap;
-    let next = p.icon(icons::NEXT, x, center, 44.0, 3.2);
-    p.hit(next, 12.0, Action::Next);
-    x += next.w as f32 + gap + p.v(26.0) + gap;
+/// A part of a row: its drawn width, the target padding around it, and the design gap and
+/// floor that set its drawn edge apart from the part before.
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    part: Part,
+    width: f32,
+    inset: f32,
+    gap: f32,
+    floor: f32,
+    /// Added to the spacing: the target padding of the part before a shed tracks label,
+    /// which the mockup keeps where the label was.
+    extra: f32,
+}
 
-    // Volume: icon, 130 x 4 slider, number.
-    let volume = p.icon(
-        if data.muted {
-            icons::VOL_MUTED
-        } else {
-            icons::VOL
-        },
-        x,
-        center,
-        44.0,
-        3.2,
-    );
-    p.hit(volume, 12.0, Action::Mute);
-    x += volume.w as f32 + inner;
-    let (left, right) = (x, x + p.v(130.0));
-    let (top, bottom) = (center - p.v(2.0), center + p.v(2.0));
-    p.fill(left, top, right, bottom, white(0.30));
-    let level = if data.muted {
-        0.0
-    } else {
-        f32::from(data.volume.min(100)) / 100.0
-    };
-    p.fill(left, top, left + (right - left) * level, bottom, white(1.0));
-    let slider = p.rect(left, center - p.v(22.0), right, center + p.v(22.0));
-    p.hits.push(HitRect {
-        rect: slider,
-        action: Action::Volume,
-    });
-    x = right + inner;
-    let text = data.volume.to_string();
-    p.text(label, &text, x, label_baseline, 0.0);
-    x += measure(&label, &text, 0.0) + gap + p.v(26.0) + gap;
+/// Where the bar puts its parts. A Wide window sets them in one row with the time at the
+/// right and the line along the bottom edge; Medium and Tall in two, the time and the line
+/// over the buttons. A compact window sheds the clock, the volume number and the tracks
+/// label, in that order, until the row fits; a Wide one still too narrow takes two rows.
+struct Bar {
+    rows: u8,
+    /// How many of the clock, the volume number and the tracks label are shed.
+    shed: u8,
+    with_clock: bool,
+    /// Middle of the row of buttons.
+    center: f32,
+    icon: f32,
+    play: f32,
+    pad: f32,
+    play_pad: f32,
+    /// The least space between two buttons' drawn edges.
+    gap: f32,
+    /// Two rows: the baseline of the elapsed and the total time over the buttons.
+    time_baseline: f32,
+    /// The line's left and right ends; two rows: its middle.
+    line: (f32, f32),
+    line_center: f32,
+}
 
-    // Active tracks: icon and "Português · Português".
-    let tracks = p.icon(icons::TRACKS, x, center, 44.0, 3.2);
-    if state.panel == Panel::Tracks {
-        underline = Some(tracks);
-    }
-    x += tracks.w as f32 + inner;
-    let advance = measure(&label, &data.tracks, 0.0);
-    p.text(label, &data.tracks, x, label_baseline, 0.0);
-    let group = p.rect(
-        tracks.x as f32,
-        tracks.y as f32,
-        x + advance,
-        (tracks.y + tracks.h as i32) as f32,
-    );
-    p.hit(group, 12.0, Action::Tracks);
-    x += advance + gap;
-
-    for (path, action, panel) in [
-        (icons::INFO, Action::Info, Panel::Info),
-        (icons::GEAR, Action::Settings, Panel::Settings),
-        (
-            if data.fullscreen {
-                icons::EXITFS
-            } else {
-                icons::ENTERFS
-            },
-            Action::Fullscreen,
-            Panel::None,
-        ),
-    ] {
-        let rect = p.icon(path, x, center, 44.0, 3.2);
-        p.hit(rect, 12.0, action);
-        if panel != Panel::None && state.panel == panel {
-            underline = Some(rect);
+impl Bar {
+    fn new(p: &Page, data: &UiData, with_clock: bool, controls: bool, measure: &mut Measure) -> Self {
+        let icon = p.f(44.0, FLOOR_ICON);
+        let play = icon * 60.0 / 44.0;
+        let target = FLOOR_TARGET * p.density;
+        let pad = p.v(12.0).max((target - icon) / 2.0);
+        let mut bar = Bar {
+            rows: 1,
+            shed: 0,
+            with_clock,
+            center: p.height - p.v(90.0),
+            icon,
+            play,
+            pad,
+            play_pad: p.v(8.0).max((target - play) / 2.0),
+            gap: p.v(34.0).max(2.0 * pad),
+            time_baseline: 0.0,
+            line: (0.0, p.width),
+            line_center: p.height,
+        };
+        if !controls {
+            return bar;
         }
-        x += rect.w as f32 + gap;
+        let rows: &[u8] = if p.class == Class::Wide { &[1, 2] } else { &[2] };
+        let most = if p.compact { 3 } else { 0 };
+        'search: for &r in rows {
+            bar.rows = r;
+            for shed in 0..=most {
+                bar.shed = shed;
+                if bar.fits(p, data, measure) {
+                    break 'search;
+                }
+            }
+        }
+        if bar.rows == 2 {
+            let (elapsed, total, elapsed_style, total_style) = bar.row_times(p, data);
+            bar.time_baseline =
+                bar.center - (play + 2.0 * bar.play_pad) / 2.0 - p.f(36.0, 12.0);
+            bar.line_center = bar.time_baseline - 0.35 * elapsed_style.size;
+            let left = p.v(EDGE) + measure(&elapsed_style, &elapsed, 0.0) + bar.gap;
+            let right = total.map_or(p.width - p.v(EDGE), |t| {
+                p.width - p.v(EDGE) - measure(&total_style, &t, 0.0) - bar.gap
+            });
+            bar.line = (left, right.max(left));
+        }
+        bar
     }
 
-    // `.on::after`: a 28 x 3 line 14 px under the icon of the open panel.
-    if let Some(icon) = underline {
-        let left = icon.x as f32 + p.v(8.0);
-        let bottom = (icon.y + icon.h as i32) as f32 + p.v(14.0);
-        p.fill(
-            left,
-            bottom - p.v(3.0),
-            left + p.v(28.0),
-            bottom,
-            white(1.0),
-        );
+    /// The elapsed and the total time of the row over the buttons, and their styles.
+    fn row_times(&self, p: &Page, data: &UiData) -> (String, Option<String>, TextStyle, TextStyle) {
+        let elapsed_style = p
+            .style_min(76.0, FLOOR_TIME, 380.0, white(1.0))
+            .opsz(72.0);
+        let total_style = p.style(34.0, 450.0, white(DIM));
+        let elapsed = time_text(data.position, data.duration);
+        let total = data.duration.map(|d| time_text(d, Some(d)));
+        (elapsed, total, elapsed_style, total_style)
+    }
+
+    /// The parts of the left and the right group; one row keeps them all on the left.
+    fn cells(&self, p: &Page, data: &UiData, measure: &mut Measure) -> (Vec<Cell>, Vec<Cell>) {
+        let label = p.style(26.0, 400.0, white(SOFT));
+        let icon = |part, gap, floor| Cell {
+            part,
+            width: self.icon,
+            inset: self.pad,
+            gap,
+            floor,
+            extra: 0.0,
+        };
+        let mut left = vec![
+            icon(Part::Prev, 0.0, 0.0),
+            Cell {
+                part: Part::PlayPause,
+                width: self.play,
+                inset: self.play_pad,
+                gap: 34.0,
+                floor: 12.0,
+                extra: 0.0,
+            },
+            icon(Part::Next, 34.0, 12.0),
+            icon(Part::Volume, 94.0, 24.0),
+            Cell {
+                part: Part::Slider,
+                width: p.f(130.0, 48.0),
+                inset: 0.0,
+                gap: 16.0,
+                floor: 6.0,
+                extra: 0.0,
+            },
+        ];
+        if self.rows == 1 && self.shed < 2 {
+            left.push(Cell {
+                part: Part::VolumeNumber,
+                width: measure(&label, &data.volume.to_string(), 0.0),
+                inset: 0.0,
+                gap: 16.0,
+                floor: 6.0,
+                extra: 0.0,
+            });
+        }
+        let mut right = if self.rows == 1 {
+            vec![icon(Part::Tracks, 94.0, 24.0)]
+        } else {
+            vec![icon(Part::Tracks, 0.0, 0.0)]
+        };
+        if self.shed < 3 {
+            right.push(Cell {
+                part: Part::TracksLabel,
+                width: measure(&label, &data.tracks, 0.0),
+                inset: 0.0,
+                gap: 16.0,
+                floor: 6.0,
+                extra: 0.0,
+            });
+        }
+        let info = Cell {
+            extra: if self.shed < 3 { 0.0 } else { self.pad },
+            ..icon(Part::Info, 34.0, 12.0)
+        };
+        right.extend([
+            info,
+            icon(Part::Settings, 34.0, 12.0),
+            icon(Part::Fullscreen, 34.0, 12.0),
+        ]);
+        if self.rows == 1 {
+            left.append(&mut right);
+        }
+        (left, right)
+    }
+
+    /// The space between the drawn edges of `before` and `cell`: the design gap, its floor,
+    /// and never so little that their targets overlap.
+    fn spacing(p: &Page, before: &Cell, cell: &Cell) -> f32 {
+        p.v(cell.gap)
+            .max(cell.floor * p.density)
+            .max(before.inset + cell.inset)
+            + cell.extra
+    }
+
+    /// The drawn width of a row of `cells`.
+    fn span(p: &Page, cells: &[Cell]) -> f32 {
+        let gaps: f32 = cells
+            .windows(2)
+            .map(|pair| Self::spacing(p, &pair[0], &pair[1]))
+            .sum();
+        cells.iter().map(|c| c.width).sum::<f32>() + gaps
+    }
+
+    /// The width of one row's time: the clock, the elapsed and "/ total".
+    fn time_width(&self, p: &Page, data: &UiData, measure: &mut Measure) -> f32 {
+        let (elapsed, duration, clock) = time_texts(data);
+        let (clock_style, elapsed_style, duration_style) = time_styles(p);
+        let mut width = measure(&elapsed_style, &elapsed, 0.0);
+        if let Some(duration) = duration {
+            width += p.f(16.0, 6.0) + measure(&duration_style, &duration, 0.0);
+        }
+        if self.with_clock && self.shed < 1 {
+            width += p.f(16.0, 6.0) + p.f(22.0, 4.0) + measure(&clock_style, &clock, 0.0);
+        }
+        width
+    }
+
+    fn fits(&self, p: &Page, data: &UiData, measure: &mut Measure) -> bool {
+        let (left, right) = self.cells(p, data, measure);
+        let edge = p.v(EDGE);
+        let last = left.last().map_or(0.0, |c| c.inset);
+        if self.rows == 1 {
+            let end = edge - p.v(6.0) + Self::span(p, &left);
+            end + last + self.gap <= p.width - edge - self.time_width(p, data, measure)
+        } else {
+            let end = edge + Self::span(p, &left);
+            let first = right.first().map_or(0.0, |c| c.inset);
+            end + last + self.gap <= p.width - edge - Self::span(p, &right) - first
+        }
+    }
+
+    /// The band along the line that seeks.
+    fn band(&self, p: &Page) -> Rect {
+        let half = p.f(24.0, FLOOR_TARGET / 2.0);
+        if self.rows == 1 {
+            p.rect(0.0, p.height - 2.0 * half, p.width, p.height)
+        } else {
+            p.rect(
+                self.line.0,
+                self.line_center - half,
+                self.line.1,
+                self.line_center + half,
+            )
+        }
     }
 }
 
-/// `.time`: clock and end time (not under a panel, as in mockups 4 and 5), elapsed,
-/// duration; right-aligned on one baseline.
-fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) -> f32 {
-    let baseline = p.v(TIME_BASELINE);
-    let clock_style = p.style(26.0, 400.0, white(SOFT));
-    let elapsed_style = p.style(76.0, 380.0, white(1.0)).opsz(72.0);
-    let duration_style = p.style(34.0, 450.0, white(DIM));
+/// `.ctl`: previous, play or pause, next; volume; tracks; info, settings, full screen.
+fn controls(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &mut Measure) {
+    let (left, right) = bar.cells(p, data, measure);
+    if bar.rows == 1 {
+        bar_row(p, state, data, bar, &left, p.v(EDGE - 6.0));
+    } else {
+        bar_row(p, state, data, bar, &left, p.v(EDGE));
+        let start = p.width - p.v(EDGE) - Bar::span(p, &right);
+        bar_row(p, state, data, bar, &right, start);
+    }
+}
+
+/// The text box of `style` text from `x` with `advance`, on `baseline`.
+fn text_box(p: &Page, style: &TextStyle, x: f32, advance: f32, baseline: f32) -> Rect {
+    p.rect(
+        x,
+        baseline - ASCENT * style.size,
+        x + advance,
+        baseline + DESCENT * style.size,
+    )
+}
+
+/// One group of the bar's `cells`, its first drawn edge at `start`.
+fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cell], start: f32) {
+    let center = bar.center;
+    let label = p.style(26.0, 400.0, white(SOFT));
+    // A 26 px line set on the row's middle.
+    let label_baseline = center + (ASCENT - 0.5) * label.size;
+    let mut underline = None;
+    let mut x = start;
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            x += Bar::spacing(p, &cells[i - 1], cell);
+        }
+        let icon = |p: &mut Page, path| p.icon_px(path, x, center, bar.icon, 3.2, white(1.0));
+        match cell.part {
+            Part::Prev | Part::Next | Part::Volume => {
+                let (path, action) = match cell.part {
+                    Part::Prev => (icons::PREV, Action::Prev),
+                    Part::Next => (icons::NEXT, Action::Next),
+                    _ if data.muted => (icons::VOL_MUTED, Action::Mute),
+                    _ => (icons::VOL, Action::Mute),
+                };
+                let rect = icon(p, path);
+                p.hit(rect, 12.0, action);
+                p.bar.push(rect);
+            }
+            Part::PlayPause => {
+                let path = if data.paused { icons::PLAY } else { icons::PAUSE };
+                let rect = p.icon_px(path, x, center, bar.play, 3.0, white(1.0));
+                p.hit(rect, 8.0, Action::PlayPause);
+                p.bar.push(rect);
+            }
+            Part::Slider => {
+                // A 4 px track, its target 44 px tall.
+                let (left, right) = (x, x + cell.width);
+                let half = p.f(2.0, 1.5);
+                let (top, bottom) = (center - half, center + half);
+                p.fill(left, top, right, bottom, white(0.30));
+                let level = if data.muted {
+                    0.0
+                } else {
+                    f32::from(data.volume.min(100)) / 100.0
+                };
+                p.fill(left, top, left + (right - left) * level, bottom, white(1.0));
+                let reach = p.f(22.0, FLOOR_TARGET / 2.0);
+                let slider = p.rect(left, center - reach, right, center + reach);
+                p.hits.push(HitRect {
+                    rect: slider,
+                    action: Action::Volume,
+                });
+                p.bar.push(p.rect(left, top, right, bottom));
+            }
+            Part::VolumeNumber | Part::TracksLabel => {
+                let text = match cell.part {
+                    Part::VolumeNumber => data.volume.to_string(),
+                    _ => data.tracks.clone(),
+                };
+                p.text(label, &text, x, label_baseline, 0.0);
+                let rect = text_box(p, &label, x, cell.width, label_baseline);
+                p.bar.push(rect);
+            }
+            Part::Tracks => {
+                let rect = icon(p, icons::TRACKS);
+                if state.panel == Panel::Tracks {
+                    underline = Some(rect);
+                }
+                // One target over the icon and its label.
+                let label_end = cells
+                    .get(i + 1)
+                    .filter(|c| c.part == Part::TracksLabel)
+                    .map_or(rect.w as f32, |c| {
+                        rect.w as f32 + Bar::spacing(p, cell, c) + c.width
+                    });
+                let group = p.rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.x as f32 + label_end,
+                    (rect.y + rect.h as i32) as f32,
+                );
+                p.hit(group, 12.0, Action::Tracks);
+                p.bar.push(rect);
+            }
+            Part::Info | Part::Settings | Part::Fullscreen => {
+                let (path, action, panel) = match cell.part {
+                    Part::Info => (icons::INFO, Action::Info, Panel::Info),
+                    Part::Settings => (icons::GEAR, Action::Settings, Panel::Settings),
+                    _ if data.fullscreen => (icons::EXITFS, Action::Fullscreen, Panel::None),
+                    _ => (icons::ENTERFS, Action::Fullscreen, Panel::None),
+                };
+                let rect = icon(p, path);
+                p.hit(rect, 12.0, action);
+                if panel != Panel::None && state.panel == panel {
+                    underline = Some(rect);
+                }
+                p.bar.push(rect);
+            }
+        }
+        x += cell.width;
+    }
+    // `.on::after`: a 28 x 3 line 14 px under the icon of the open panel.
+    if let Some(icon) = underline {
+        let left = icon.x as f32 + p.f(8.0, 4.0);
+        let bottom = (icon.y + icon.h as i32) as f32 + p.f(14.0, 5.0);
+        let (width, height) = (p.f(28.0, 12.0), p.f(3.0, 2.0));
+        p.fill(left, bottom - height, left + width, bottom, white(1.0));
+    }
+}
+
+/// The clock (and when the episode ends), the elapsed and "/ total".
+fn time_texts(data: &UiData) -> (String, Option<String>, String) {
     let clock = match data.ends_at() {
         Some(end) => format!("{} · termina {}", data.clock.text(), end.text()),
         None => data.clock.text(),
@@ -638,64 +1048,119 @@ fn time(p: &mut Page, data: &UiData, with_clock: bool, measure: &mut Measure) ->
     let duration = data
         .duration
         .map(|d| format!("/ {}", time_text(d, Some(d))));
+    (elapsed, duration, clock)
+}
+
+fn time_styles(p: &Page) -> (TextStyle, TextStyle, TextStyle) {
+    (
+        p.style(26.0, 400.0, white(SOFT)),
+        p.style_min(76.0, FLOOR_TIME, 380.0, white(1.0)).opsz(72.0),
+        p.style(34.0, 450.0, white(DIM)),
+    )
+}
+
+/// `.time`: clock and end time (not under a panel, as in mockups 4 and 5), elapsed,
+/// duration; right-aligned on one baseline. Two rows set the elapsed at the left edge and
+/// the total at the right, the line between them. Returns where the time begins.
+fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
+    if bar.rows == 2 {
+        let (elapsed, total, elapsed_style, total_style) = bar.row_times(p, data);
+        let baseline = bar.time_baseline;
+        let x = p.v(EDGE);
+        let advance = measure(&elapsed_style, &elapsed, 0.0);
+        p.text(elapsed_style, &elapsed, x, baseline, 0.0);
+        p.bar.push(text_box(p, &elapsed_style, x, advance, baseline));
+        if let Some(total) = total {
+            let advance = measure(&total_style, &total, 0.0);
+            let x = p.width - p.v(EDGE) - advance;
+            p.text(total_style, &total, x, baseline, 0.0);
+            p.bar.push(text_box(p, &total_style, x, advance, baseline));
+        }
+        return p.width;
+    }
+    let baseline = p.height - p.v(1440.0 - TIME_BASELINE);
+    let (clock_style, elapsed_style, duration_style) = time_styles(p);
+    let (elapsed, duration, clock) = time_texts(data);
     let mut x = p.width - p.v(EDGE);
     if let Some(duration) = duration {
-        x -= measure(&duration_style, &duration, 0.0);
+        let advance = measure(&duration_style, &duration, 0.0);
+        x -= advance;
         p.text(duration_style, &duration, x, baseline, 0.0);
-        x -= p.v(16.0);
+        p.bar.push(text_box(p, &duration_style, x, advance, baseline));
+        x -= p.f(16.0, 6.0);
     }
-    x -= measure(&elapsed_style, &elapsed, 0.0);
+    let advance = measure(&elapsed_style, &elapsed, 0.0);
+    x -= advance;
     p.text(elapsed_style, &elapsed, x, baseline, 0.0);
-    if !with_clock {
+    p.bar.push(text_box(p, &elapsed_style, x, advance, baseline));
+    if !bar.with_clock || bar.shed >= 1 {
         return x;
     }
     // 16 px gap plus the 22 px margin of `.clock`.
-    x -= p.v(38.0) + measure(&clock_style, &clock, 0.0);
+    let advance = measure(&clock_style, &clock, 0.0);
+    x -= p.f(16.0, 6.0) + p.f(22.0, 4.0) + advance;
     p.text(clock_style, &clock, x, baseline, 0.0);
+    p.bar.push(text_box(p, &clock_style, x, advance, baseline));
     x
 }
 
-/// `.prog`: the line along the bottom edge with chapter cuts, no position dot; under the
-/// cursor it thickens and `.hov` names the time and chapter there.
-/// `time_left` is where the time drawn over the line begins: the label stops short of it.
+/// `.prog`: the line with chapter cuts, no position dot; under the cursor it thickens and
+/// `.hov` names the time and chapter there. One row lays it along the bottom edge, two rows
+/// between the elapsed and the total time. `time_left` is where one row's time begins: the
+/// label stops short of it, and rises over any part of the bar it would touch.
 fn progress(
     p: &mut Page,
     state: &UiState,
     data: &UiData,
-    screen: (u32, u32),
+    bar: &Bar,
     time_left: f32,
     measure: &mut Measure,
 ) {
-    let (w, h) = (p.width, p.height);
-    p.hits.push(HitRect {
-        rect: p.rect(0.0, h - p.v(SEEK_BAND), w, h),
-        action: Action::Seek,
+    let band = bar.band(p);
+    let hover = state.hover.filter(|&(x, y)| {
+        x >= band.x as f32
+            && y >= band.y as f32
+            && x < (band.x + band.w as i32) as f32
+            && y < (band.y + band.h as i32) as f32
     });
-    let hover = state.hover.filter(|&at| over_progress(screen, at));
-    let thick = p.v(if hover.is_some() { 16.0 } else { 10.0 });
-    let top = h - thick;
+    let thick = if hover.is_some() {
+        p.f(16.0, 6.0)
+    } else {
+        p.f(10.0, 4.0)
+    };
+    let (top, bottom) = if bar.rows == 1 {
+        (p.height - thick, p.height)
+    } else {
+        (bar.line_center - thick / 2.0, bar.line_center + thick / 2.0)
+    };
+    let (left, right) = bar.line;
+    let length = right - left;
     let duration = data.duration.filter(|d| *d > 0.0);
-    let at = |seconds: f64| duration.map_or(0.0, |d| (seconds / d).clamp(0.0, 1.0) as f32 * w);
+    let at = |seconds: f64| {
+        left + duration.map_or(0.0, |d| (seconds / d).clamp(0.0, 1.0) as f32 * length)
+    };
     let played = at(data.position);
-    p.fill(0.0, top, w, h, black(0.45));
-    p.fill(0.0, top, w, h, white(0.34));
-    p.fill(0.0, top, played, h, white(1.0));
-    if let Some((x, _)) = hover {
-        p.fill(played, top, x.max(played), h, white(0.62));
+    p.fill(left, top, right, bottom, black(0.45));
+    p.fill(left, top, right, bottom, white(0.34));
+    p.fill(left, top, played, bottom, white(1.0));
+    let hover = hover.map(|(x, _)| x.clamp(left, right));
+    if let Some(x) = hover {
+        p.fill(played, top, x.max(played), bottom, white(0.62));
     }
     if duration.is_some() {
+        let cut = p.f(5.0, 2.0);
         for chapter in &data.chapters {
             if chapter.start > 0.0 {
-                let x = at(chapter.start) - p.v(2.0);
-                p.fill(x, top, x + p.v(5.0), h, black(0.9));
+                let x = at(chapter.start) - cut * 0.4;
+                p.fill(x, top, x + cut, bottom, black(0.9));
             }
         }
     }
 
-    let (Some((x, _)), Some(duration)) = (hover, duration) else {
+    let (Some(x), Some(duration)) = (hover, duration) else {
         return;
     };
-    let seconds = f64::from(x / w) * duration;
+    let seconds = f64::from((x - left) / length.max(1.0)) * duration;
     let time_style = p.style(32.0, 450.0, white(1.0));
     let chapter_style = p.style(32.0, 400.0, white(DIM)).italic();
     let time = time_text(seconds, Some(duration));
@@ -709,29 +1174,58 @@ fn progress(
     let chapter_width = chapter
         .as_ref()
         .map_or(0.0, |c| measure(&chapter_style, c, 0.0));
-    // `.hov i`: a 3 x 20 tick 16 px over the bottom edge, then the label 12 px above it.
-    let tick_bottom = h - p.v(16.0);
-    let tick_top = tick_bottom - p.v(20.0);
+    let (pad_top, pad_side, pad_bottom) = (p.f(10.0, 4.0), p.f(16.0, 6.0), p.f(12.0, 5.0));
+    let (stem, stem_width, tip_gap) = (p.f(20.0, 8.0), p.f(3.0, 2.0), p.f(12.0, 4.0));
+    // `.hov i`: a 3 x 20 tick on the line, then the label 12 px above it.
+    let tick_bottom = top;
+    let mut tick_top = tick_bottom - stem;
+    let box_width = 2.0 * pad_side + time_width + chapter_width;
+    let box_height = pad_top + time_style.size + pad_bottom;
+    let mut box_bottom = tick_top - tip_gap;
+    // Toward the ends it slides in, never over the time at the right; the tick stays.
+    let limit = if bar.rows == 1 {
+        time_left - p.v(16.0)
+    } else {
+        p.width
+    };
+    let left_edge = (x - box_width / 2.0)
+        .floor()
+        .clamp(0.0, (limit - box_width).max(0.0));
+    // Over a part of the bar, the label rises above the row and the tick reaches up to it.
+    let near = |r: &Rect| {
+        (r.x as f32) < left_edge + box_width + bar.gap
+            && (r.x + r.w as i32) as f32 > left_edge - bar.gap
+    };
+    let touches = |r: &Rect, bottom: f32| {
+        (r.x as f32) < left_edge + box_width
+            && (r.x + r.w as i32) as f32 > left_edge
+            && (r.y as f32) < bottom
+            && (r.y + r.h as i32) as f32 > bottom - box_height
+    };
+    if p.bar.iter().any(|r| touches(r, box_bottom)) {
+        let highest = p
+            .bar
+            .iter()
+            .filter(|r| near(r))
+            .map(|r| r.y as f32)
+            .fold(box_bottom + tip_gap, f32::min);
+        box_bottom = highest - tip_gap;
+        tick_top = box_bottom + tip_gap;
+    }
     // Centered on the cursor, snapped left as Chrome snaps the mockup's half pixels.
-    let tick_left = (x - p.v(1.5)).floor();
+    let tick_left = (x - stem_width / 2.0).floor();
     p.fill(
         tick_left,
         tick_top,
-        tick_left + p.v(3.0),
+        tick_left + stem_width,
         tick_bottom,
         white(1.0),
     );
-    let box_width = p.v(32.0) + time_width + chapter_width;
-    let box_bottom = tick_top - p.v(12.0);
-    let box_top = box_bottom - p.v(54.0);
-    // Toward the ends it slides in, never over the time at the right; the tick stays.
-    let left = (x - box_width / 2.0)
-        .floor()
-        .clamp(0.0, (time_left - p.v(16.0) - box_width).max(0.0));
-    let rect = p.rect(left, box_top, left + box_width, box_bottom);
-    p.shape(Shape::solid(rect, p.v(6.0), black(0.74)));
-    let baseline = box_top + p.v(34.0);
-    let text_x = left + p.v(16.0);
+    let box_top = box_bottom - box_height;
+    let rect = p.rect(left_edge, box_top, left_edge + box_width, box_bottom);
+    p.shape(Shape::solid(rect, p.f(6.0, 3.0), black(0.74)));
+    let baseline = box_top + pad_top + 0.75 * time_style.size;
+    let text_x = left_edge + pad_side;
     p.text(time_style, &time, text_x, baseline, 0.0);
     if let Some(chapter) = chapter {
         p.text(chapter_style, &chapter, text_x + time_width, baseline, 0.0);
@@ -752,11 +1246,14 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         // line at the right edge between the panel and the time, clear of both.
         let style = p.style(34.0, 400.0, white(1.0)).italic();
         let x = w - p.v(EDGE) - measure(&style, text, 0.0);
-        p.text(style, text, x, p.v(1250.0), 0.0);
+        let bar_top = p.bar.iter().map(|r| r.y as f32).fold(p.height, f32::min);
+        let baseline = (p.height - p.v(1440.0 - 1250.0))
+            .min(bar_top - p.f(40.0, 12.0) - DESCENT * style.size);
+        p.text(style, text, x, baseline, 0.0);
         return;
     }
     // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
-    let rect = p.rect(w - p.v(800.0), p.v(270.0), w, p.v(1170.0));
+    let rect = p.rect(w - p.v(800.0), p.mid(270.0), w, p.mid(1170.0));
     p.vignette_in(
         rect,
         GradientDir::Horizontal,
@@ -771,7 +1268,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             let text = Notice::seek_text(seconds);
             let x = right - measure(&style, &text, 0.0);
             // One 112 px line centered on the screen's middle.
-            p.text(style, &text, x, p.v(baseline_in(664.0, 112.0, 112.0)), 0.0);
+            p.text(style, &text, x, p.mid(baseline_in(664.0, 112.0, 112.0)), 0.0);
         }
         Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
@@ -804,12 +1301,12 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
             let head = p.style(38.0, 400.0, white(DIM)).italic();
             let x = right - measure(&head, label, 0.0);
-            p.text(head, label, x, p.v(baseline_in(top, 38.0, 38.0)), 0.0);
+            p.text(head, label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
             let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
             let name = fit(name, &style, p.v(760.0), measure);
             let x = right - measure(&style, &name, 0.0);
             let baseline = baseline_in(top + 52.0, 85.68, 84.0);
-            p.text(style, &name, x, p.v(baseline), 0.0);
+            p.text(style, &name, x, p.mid(baseline), 0.0);
         }
     }
 }
@@ -818,7 +1315,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
 fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
     let gauge_right = p.width - p.v(EDGE);
     let gauge_left = gauge_right - p.v(5.0);
-    let (top, bottom) = (p.v(470.0), p.v(970.0));
+    let (top, bottom) = (p.mid(470.0), p.mid(970.0));
     let level = f32::from(data.volume.min(100)) / 100.0;
     let filled = if data.muted { 0.0 } else { level };
     p.fill(gauge_left, top, gauge_right, bottom, black(0.4));
@@ -851,7 +1348,7 @@ fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
     let value_top = 470.0 + 500.0 * (1.0 - level) - 0.6 * 112.0;
     let baseline = baseline_in(value_top, 112.0, 112.0).min(916.0);
     let x = read_right - measure(&style, &text, 0.0);
-    p.text(style, &text, x, p.v(baseline), 0.0);
+    p.text(style, &text, x, p.mid(baseline), 0.0);
     // `.ico`: 40 px, 2 px in from the right of `.read`, its bottom 6 px under the gauge.
     let side = p.v(40.0);
     let center = bottom + p.v(6.0) - side / 2.0;
@@ -1455,50 +1952,55 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
     let left = p.v(EDGE);
     let h = p.height;
     // `bottom: calc(var(--base) + 4px)`: the countdown is a 30 px line, 28 px under the row.
-    let cd_top = h - p.v(64.0 + 30.0);
-    let center = cd_top + p.v(15.0);
+    // Sizes come from the styles, which keep the floors on a small window.
+    let style = p.style(30.0, 450.0, white(1.0));
+    let line = style.size.max(p.v(30.0));
+    let cd_top = h - p.v(64.0) - line;
+    let center = cd_top + line / 2.0;
     let line_right = left + p.v(400.0);
-    let (top, bottom) = (center - p.v(2.0), center + p.v(2.0));
+    let half = p.f(2.0, 1.5);
+    let (top, bottom) = (center - half, center + half);
     p.fill(left, top, line_right, bottom, black(0.4));
     p.fill(left, top, line_right, bottom, white(0.3));
     let fraction = (next.remaining / super::data::COUNTDOWN.as_secs_f32()).clamp(0.0, 1.0);
     p.fill(left, top, left + p.v(400.0) * fraction, bottom, white(1.0));
     let seconds = next.remaining.ceil().max(0.0) as u32;
-    let style = p.style(30.0, 450.0, white(1.0));
     p.text(
         style,
         &seconds.to_string(),
-        line_right + p.v(18.0),
-        cd_top + p.v(baseline_in(0.0, 30.0, 30.0)),
+        line_right + p.f(18.0, 6.0),
+        cd_top + baseline_in(0.0, line, style.size),
         0.0,
     );
     // `.row`, last baselines aligned: the number's 0.9 line hangs 20.4 px under its baseline,
     // deeper than the title's, so the shared baseline is 20.4 px over the row's bottom.
+    let number_style = p.style(96.0, 360.0, white(1.0)).opsz(72.0);
+    let label = p.style(28.0, 500.0, white(1.0)).italic();
+    let title_style = p.style(56.0, 400.0, white(1.0)).opsz(72.0);
+    let (n, l, t) = (number_style.size, label.size * 1.2, title_style.size);
     let row_bottom = cd_top - p.v(28.0);
-    let number_below = 96.0 * 0.9 - baseline_in(0.0, 96.0 * 0.9, 96.0);
-    let title_baseline = 28.0 * 1.2 + 2.0 + baseline_in(0.0, 56.0, 56.0);
-    let title_below = 28.0 * 1.2 + 2.0 + 56.0 - title_baseline;
+    let number_below = n * 0.9 - baseline_in(0.0, n * 0.9, n);
+    let title_baseline = l + p.v(2.0) + baseline_in(0.0, t, t);
+    let title_below = l + p.v(2.0) + t - title_baseline;
     let below = if next.episode.numero.is_some() {
         number_below.max(title_below)
     } else {
         title_below
     };
-    let baseline = row_bottom - p.v(below);
+    let baseline = row_bottom - below;
     let mut x = left;
     if let Some(number) = next.episode.numero {
-        let style = p.style(96.0, 360.0, white(1.0)).opsz(72.0);
-        let tracking = p.v(-0.02 * 96.0);
+        let tracking = -0.02 * n;
         let text = number.to_string();
-        p.text(style, &text, x, baseline, tracking);
-        x += measure(&style, &text, tracking) + p.v(30.0);
+        p.text(number_style, &text, x, baseline, tracking);
+        x += measure(&number_style, &text, tracking) + p.f(30.0, 8.0);
     }
-    let stack_top = baseline - p.v(title_baseline);
-    let label = p.style(28.0, 500.0, white(1.0)).italic();
+    let stack_top = baseline - title_baseline;
     p.text(
         label,
         "Próximo",
         x,
-        stack_top + p.v(baseline_in(0.0, 28.0 * 1.2, 28.0)),
+        stack_top + baseline_in(0.0, l, label.size),
         0.0,
     );
     let e = &next.episode;
@@ -1507,9 +2009,8 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
         .as_deref()
         .or(e.serie.as_deref())
         .unwrap_or_default();
-    let style = p.style(56.0, 400.0, white(1.0)).opsz(72.0);
-    let title = fit(title, &style, p.width / 2.0 - x, measure);
-    p.text(style, &title, x, baseline, 0.0);
+    let title = fit(title, &title_style, p.width / 2.0 - x, measure);
+    p.text(title_style, &title, x, baseline, 0.0);
 }
 
 #[cfg(test)]

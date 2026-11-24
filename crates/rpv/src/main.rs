@@ -1754,8 +1754,10 @@ impl App {
                 } else {
                     None
                 };
+                let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 let ui_frame = ui_frame.map(|mut frame| {
                     frame.data.lang = self.ui_lang;
+                    frame.data.scale_factor = scale_factor;
                     frame
                 });
                 if let Some(window) = &self.window {
@@ -2273,8 +2275,8 @@ fn ui_frame(
     // Only the cursor over the line or over a panel entry changes the picture: keep the
     // line's column, or the entry's center.
     let hover = state.hover.and_then(|at| {
-        if rpv::ui::layout::over_progress(screen, at) {
-            return Some((at.0.floor() + 0.5, screen.1 as f32 - 1.0));
+        if let Some(band) = rpv::ui::layout::over_progress(hits, at) {
+            return Some((at.0.floor() + 0.5, band.y as f32 + band.h as f32 / 2.0));
         }
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
         matches!(
@@ -2323,6 +2325,7 @@ fn ui_frame(
             dragging: None,
             // Set for every frame where the frames meet.
             lang: Default::default(),
+        scale_factor: 1.0,
         },
     }
 }
@@ -2391,7 +2394,8 @@ impl ApplicationHandler for App {
         };
         let attrs = Window::default_attributes()
             .with_title("rpv")
-            .with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+            .with_fullscreen(Some(Fullscreen::Borderless(monitor)))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 360.0));
         // Window class / app id "rpv", so compositor rules can target the player (sets X11 WM_CLASS too).
         // On Windows this is a documented no-op: Win32 uses winit's default window class and has
         // no per-window application id.

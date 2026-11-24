@@ -106,6 +106,9 @@ pub struct UiData {
     pub dragging: Option<Option<Episode>>,
     /// The language the interface speaks.
     pub lang: super::text::UiLang,
+    /// The desktop's scale factor; the floors of text, icons and targets grow with it.
+    /// Under 1 counts as 1.
+    pub scale_factor: f64,
 }
 
 /// One file left unfinished, on the start screen.
